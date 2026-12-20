@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use serde::Serialize;
 use serde_json::Value;
 use url::Url;
@@ -14,6 +14,8 @@ pub(crate) const MCP_MIXIN_NAME: &str = "coyote-mcp";
 
 const ENV_VAR_PREFIX: &str = "COYOTE_SECRET_";
 const SERVICE_ID_MAX_LEN: usize = 63;
+const MCP_OAUTH_SERVICE_PREFIX: &str = "coyote-mcp-oauth-";
+const MCP_OAUTH_ENV_PREFIX: &str = "COYOTE_MCP_OAUTH_";
 
 pub(crate) fn secret_service_id(name: &str) -> String {
     let mut out = String::with_capacity(name.len());
@@ -41,8 +43,23 @@ pub(crate) fn secret_service_id(name: &str) -> String {
     id
 }
 
+/// sbx service id for an MCP server's OAuth token. The prefix keeps it from
+/// ever colliding with a bare built-in sbx service such as `github`.
+pub(crate) fn mcp_oauth_service_id(server: &str) -> String {
+    secret_service_id(&format!("{MCP_OAUTH_SERVICE_PREFIX}{server}"))
+}
+
 pub(crate) fn sandbox_secret_env_var(name: &str) -> String {
-    let mut out = String::from(ENV_VAR_PREFIX);
+    prefixed_env_var(ENV_VAR_PREFIX, name)
+}
+
+/// In-box env var carrying an MCP server's OAuth sentinel or placeholder.
+pub(crate) fn mcp_oauth_env_var(server: &str) -> String {
+    prefixed_env_var(MCP_OAUTH_ENV_PREFIX, server)
+}
+
+fn prefixed_env_var(prefix: &str, name: &str) -> String {
+    let mut out = String::from(prefix);
     for ch in name.chars() {
         let upper = ch.to_ascii_uppercase();
         if upper.is_ascii_uppercase() || upper.is_ascii_digit() {
@@ -63,15 +80,56 @@ pub(crate) struct InjectRule {
 }
 
 impl InjectRule {
+    pub(crate) fn bearer(domain: &str) -> Self {
+        InjectRule {
+            domain: domain.to_string(),
+            header: "Authorization".to_string(),
+            format: "Bearer %s".to_string(),
+        }
+    }
+
     fn effective_header(&self) -> String {
         self.header.to_ascii_lowercase()
+    }
+}
+
+/// Where a credential's value comes from: a `{{placeholder}}` naming a vault
+/// secret, or the stored OAuth token of a remote MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum CredentialSource {
+    VaultSecret(String),
+    McpOAuth { server: String },
+}
+
+impl CredentialSource {
+    pub(crate) fn service_id(&self) -> String {
+        match self {
+            Self::VaultSecret(name) => secret_service_id(name),
+            Self::McpOAuth { server } => mcp_oauth_service_id(server),
+        }
+    }
+
+    pub(crate) fn env_var(&self) -> String {
+        match self {
+            Self::VaultSecret(name) => sandbox_secret_env_var(name),
+            Self::McpOAuth { server } => mcp_oauth_env_var(server),
+        }
+    }
+
+    /// User-facing name for notices. A vault secret renders as `'NAME'`, the
+    /// same spelling `quoted_list` gives, so vault-only messages keep their text.
+    pub(crate) fn label(&self) -> String {
+        match self {
+            Self::VaultSecret(name) => format!("'{name}'"),
+            Self::McpOAuth { server } => format!("OAuth token of MCP server '{server}'"),
+        }
     }
 }
 
 /// One credential to register with sbx and declare in the generated mixin.
 #[derive(Debug)]
 pub(crate) struct CredentialSpec {
-    pub secret_name: String,
+    pub source: CredentialSource,
     pub service_id: String,
     pub env_var: String,
     pub proxy_managed: bool,
@@ -82,7 +140,7 @@ pub(crate) struct CredentialSpec {
 }
 
 struct Occurrence {
-    secret_name: String,
+    source: CredentialSource,
     /// `Some` when the occurrence can be rewritten by the sandbox proxy.
     inject: Option<InjectRule>,
 }
@@ -98,8 +156,24 @@ struct PlaceholderMatch {
 /// every occurrence of it (across all servers) is a proxy-injectable header
 /// value AND no other secret targets the same (domain, header) injection slot
 /// (proxy inject rules are keyed by domain + header, not by server).
+///
+/// Each server named in `oauth_servers` also contributes its OAuth token as a
+/// Bearer credential on its https URL, competing for slots like any secret.
+/// Names absent from `servers` are ignored: the caller's token store may
+/// still list servers the user has since removed.
 pub(crate) fn collect_credentials(
     servers: &serde_json::Map<String, Value>,
+    oauth_servers: &BTreeSet<String>,
+) -> Result<Vec<CredentialSpec>> {
+    collect_credentials_with(servers, oauth_servers, &mut |warning| {
+        eprintln!("{warning}")
+    })
+}
+
+fn collect_credentials_with(
+    servers: &serde_json::Map<String, Value>,
+    oauth_servers: &BTreeSet<String>,
+    warn: &mut dyn FnMut(&str),
 ) -> Result<Vec<CredentialSpec>> {
     struct Aggregate {
         all_injectable: bool,
@@ -107,16 +181,32 @@ pub(crate) fn collect_credentials(
         servers: BTreeSet<String>,
     }
 
-    let mut by_secret: BTreeMap<String, Aggregate> = BTreeMap::new();
+    let mut by_secret: BTreeMap<CredentialSource, Aggregate> = BTreeMap::new();
     let mut hosts_by_server: BTreeMap<String, ServerSecretHosts> = BTreeMap::new();
+    let mut oauth_scopes: BTreeMap<CredentialSource, OAuthScope> = BTreeMap::new();
     for (server_name, config) in servers {
-        let occurrences = collect_server_occurrences(config)?;
+        let mut occurrences = collect_server_occurrences(config)?;
         if !occurrences.is_empty() {
             hosts_by_server.insert(server_name.clone(), server_secret_hosts(config));
         }
+        if oauth_servers.contains(server_name) {
+            match oauth_scope(server_name, config) {
+                Ok(scope) => {
+                    let source = CredentialSource::McpOAuth {
+                        server: server_name.clone(),
+                    };
+                    occurrences.push(Occurrence {
+                        source: source.clone(),
+                        inject: Some(InjectRule::bearer(&scope.domain)),
+                    });
+                    oauth_scopes.insert(source, scope);
+                }
+                Err(warning) => warn(&warning),
+            }
+        }
         for occurrence in occurrences {
             let agg = by_secret
-                .entry(occurrence.secret_name)
+                .entry(occurrence.source)
                 .or_insert_with(|| Aggregate {
                     all_injectable: true,
                     inject: BTreeSet::new(),
@@ -139,64 +229,81 @@ pub(crate) fn collect_credentials(
     // cannot tell which credential a given request needs, and it could
     // clobber a header Coyote resolved from the environment. Demote
     // every secret involved in such a collision to env-based resolution.
-    let mut secrets_by_slot: BTreeMap<(String, String), BTreeSet<String>> = BTreeMap::new();
-    for (secret_name, agg) in &by_secret {
+    let mut secrets_by_slot: BTreeMap<(String, String), BTreeSet<CredentialSource>> =
+        BTreeMap::new();
+    for (source, agg) in &by_secret {
         for rule in &agg.inject {
             secrets_by_slot
                 .entry((rule.domain.clone(), rule.effective_header()))
                 .or_default()
-                .insert(secret_name.clone());
+                .insert(source.clone());
         }
     }
 
-    let mut slot_conflicted: BTreeSet<String> = BTreeSet::new();
+    let mut slot_conflicted: BTreeSet<CredentialSource> = BTreeSet::new();
     for ((domain, header), secrets) in &secrets_by_slot {
         if secrets.len() > 1 {
-            eprintln!(
+            warn(&format!(
                 "MCP secrets {} all target the '{header}' header for '{domain}'. The \
                  sandbox proxy cannot tell which one a given request needs, so these \
                  secrets will be provisioned as placeholder-based custom secrets \
                  instead: each env var holds a unique placeholder that the proxy \
                  swaps for the real value in outbound request headers.",
-                quoted_list(secrets)
-            );
+                secrets
+                    .iter()
+                    .map(CredentialSource::label)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ));
             slot_conflicted.extend(secrets.iter().cloned());
         }
     }
 
     let mut credentials = Vec::with_capacity(by_secret.len());
-    let mut secrets_by_service_id: BTreeMap<String, String> = BTreeMap::new();
-    let mut secrets_by_env_var: BTreeMap<String, String> = BTreeMap::new();
-    for (secret_name, agg) in by_secret {
-        let service_id = secret_service_id(&secret_name);
+    let mut secrets_by_service_id: BTreeMap<String, CredentialSource> = BTreeMap::new();
+    let mut secrets_by_env_var: BTreeMap<String, CredentialSource> = BTreeMap::new();
+    for (source, agg) in by_secret {
+        let service_id = source.service_id();
         if service_id.is_empty() {
-            bail!(
-                "Secret name '{secret_name}' referenced by MCP server(s) {} sanitizes to an \
-                 empty sbx service id",
-                quoted_list(&agg.servers)
-            );
+            match &source {
+                CredentialSource::VaultSecret(secret_name) => bail!(
+                    "Secret name '{secret_name}' referenced by MCP server(s) {} sanitizes to an \
+                     empty sbx service id",
+                    quoted_list(&agg.servers)
+                ),
+                CredentialSource::McpOAuth { .. } => {
+                    bail!("{} sanitizes to an empty sbx service id", source.label())
+                }
+            }
         }
 
-        if let Some(existing) =
-            secrets_by_service_id.insert(service_id.clone(), secret_name.clone())
-        {
-            bail!(
-                "MCP secrets '{existing}' and '{secret_name}' both sanitize to sbx service id \
-                 '{service_id}'; rename one"
-            );
+        if let Some(existing) = secrets_by_service_id.insert(service_id.clone(), source.clone()) {
+            return Err(sanitize_collision(
+                &existing,
+                &source,
+                &format!("sbx service id '{service_id}'"),
+            ));
         }
 
-        let env_var = sandbox_secret_env_var(&secret_name);
-        if let Some(existing) = secrets_by_env_var.insert(env_var.clone(), secret_name.clone()) {
-            bail!(
-                "MCP secrets '{existing}' and '{secret_name}' both sanitize to env var \
-                 '{env_var}'; rename one"
-            );
+        let env_var = source.env_var();
+        if let Some(existing) = secrets_by_env_var.insert(env_var.clone(), source.clone()) {
+            return Err(sanitize_collision(
+                &existing,
+                &source,
+                &format!("env var '{env_var}'"),
+            ));
         }
 
-        let proxy_managed = agg.all_injectable && !slot_conflicted.contains(&secret_name);
+        let proxy_managed = agg.all_injectable && !slot_conflicted.contains(&source);
         let (custom_hosts, custom_allow_entries) = if proxy_managed {
             (Vec::new(), Vec::new())
+        } else if let Some(scope) = oauth_scopes.get(&source) {
+            if let CredentialSource::McpOAuth { server } = &source
+                && let Some(warning) = scope.demoted_port_warning(server)
+            {
+                warn(&warning);
+            }
+            (vec![scope.host.clone()], vec![scope.domain.clone()])
         } else {
             let mut targets: BTreeSet<String> = BTreeSet::new();
             let mut allow: BTreeSet<String> = BTreeSet::new();
@@ -211,7 +318,7 @@ pub(crate) fn collect_credentials(
             (targets.into_iter().collect(), allow.into_iter().collect())
         };
         credentials.push(CredentialSpec {
-            secret_name,
+            source,
             service_id,
             env_var,
             proxy_managed,
@@ -229,6 +336,79 @@ pub(crate) fn collect_credentials(
     credentials.sort_by(|a, b| a.service_id.cmp(&b.service_id));
 
     Ok(credentials)
+}
+
+fn sanitize_collision(
+    existing: &CredentialSource,
+    current: &CredentialSource,
+    target: &str,
+) -> anyhow::Error {
+    match (existing, current) {
+        (CredentialSource::VaultSecret(a), CredentialSource::VaultSecret(b)) => {
+            anyhow!("MCP secrets '{a}' and '{b}' both sanitize to {target}; rename one")
+        }
+        _ => anyhow!(
+            "{} and {} both sanitize to {target}; rename one",
+            existing.label(),
+            current.label()
+        ),
+    }
+}
+
+/// Where an MCP server's OAuth token may be sent, taken from the server's own
+/// URL only: `domain` is the inject and allow-list spelling (`host[:port]`),
+/// `host` the bare set-custom target used if the credential is demoted.
+struct OAuthScope {
+    domain: String,
+    host: String,
+}
+
+impl OAuthScope {
+    /// sbx `set-custom --host` rejects `host:port`, so a demoted OAuth
+    /// credential is registered for the bare host and the server's port is
+    /// dropped.
+    fn demoted_port_warning(&self, server: &str) -> Option<String> {
+        (self.domain != self.host).then(|| {
+            format!(
+                "Warning: the OAuth token for MCP server '{server}' ({}) will be sent to {} on any \
+                 port, because sbx custom-secret targets cannot carry a port.",
+                self.domain, self.host
+            )
+        })
+    }
+}
+
+/// The scope of an OAuth server, or the warning explaining why its token is
+/// not provisioned. The URL scheme decides, never the server's `type`.
+fn oauth_scope(server_name: &str, config: &Value) -> std::result::Result<OAuthScope, String> {
+    let Some(domain) = config
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(parse_https_domain)
+    else {
+        return Err(format!(
+            "MCP server '{server_name}' uses a non-https URL; the sandbox proxy only injects \
+             over HTTPS, so its OAuth token is not provisioned"
+        ));
+    };
+    let Some(host) = server_url_host(config) else {
+        return Err(format!(
+            "MCP server '{server_name}' has no usable host in its URL, so its OAuth token \
+             is not provisioned"
+        ));
+    };
+
+    Ok(OAuthScope { domain, host })
+}
+
+/// The bare host of the server's `url`, or None when it is missing, unparseable or unusable.
+fn server_url_host(config: &Value) -> Option<String> {
+    config
+        .get("url")
+        .and_then(Value::as_str)
+        .and_then(|raw| Url::parse(raw).ok())
+        .and_then(|url| url.host_str().map(str::to_string))
+        .filter(|host| is_usable_host(host))
 }
 
 pub(crate) fn quoted_list<'a, I: IntoIterator<Item = &'a String>>(items: I) -> String {
@@ -274,7 +454,7 @@ fn collect_env_occurrences(value: &Value, out: &mut Vec<Occurrence>) -> Result<(
         Value::String(s) => {
             for m in placeholders(s)? {
                 out.push(Occurrence {
-                    secret_name: m.name,
+                    source: CredentialSource::VaultSecret(m.name),
                     inject: None,
                 });
             }
@@ -325,14 +505,14 @@ fn classify_header_value(
         Some(rule) => {
             let m = matches.into_iter().next().expect("checked non-empty");
             out.push(Occurrence {
-                secret_name: m.name,
+                source: CredentialSource::VaultSecret(m.name),
                 inject: Some(rule),
             });
         }
         None => {
             for m in matches {
                 out.push(Occurrence {
-                    secret_name: m.name,
+                    source: CredentialSource::VaultSecret(m.name),
                     inject: None,
                 });
             }
@@ -348,11 +528,7 @@ fn build_inject_rule(domain: &str, header: &str, value: &str, m: &PlaceholderMat
         && value[m.end..].is_empty();
 
     if is_bearer {
-        InjectRule {
-            domain: domain.to_string(),
-            header: "Authorization".to_string(),
-            format: "Bearer %s".to_string(),
-        }
+        InjectRule::bearer(domain)
     } else {
         InjectRule {
             domain: domain.to_string(),
@@ -394,13 +570,7 @@ pub(crate) fn server_secret_hosts(server: &Value) -> ServerSecretHosts {
     let mut hosts = ServerSecretHosts::default();
     scrape_hosts_value(server, &mut hosts);
 
-    if let Some(host) = server
-        .get("url")
-        .and_then(Value::as_str)
-        .and_then(|raw| Url::parse(raw).ok())
-        .and_then(|url| url.host_str().map(str::to_string))
-        .filter(|host| is_usable_host(host))
-    {
+    if let Some(host) = server_url_host(server) {
         hosts.targets.insert(host);
     }
 
@@ -648,11 +818,16 @@ pub(crate) fn render_mixin_yaml(
         .filter(|c| c.proxy_managed)
         .map(|c| CredentialEntry {
             service: c.service_id.clone(),
-            description: format!(
-                "Coyote vault secret '{}', used by MCP server(s) {}",
-                c.secret_name,
-                quoted_list(&c.servers)
-            ),
+            description: match &c.source {
+                CredentialSource::VaultSecret(secret_name) => format!(
+                    "Coyote vault secret '{}', used by MCP server(s) {}",
+                    secret_name,
+                    quoted_list(&c.servers)
+                ),
+                CredentialSource::McpOAuth { server } => {
+                    format!("Coyote OAuth token of MCP server '{server}'")
+                }
+            },
             api_key: ApiKey {
                 name: c.env_var.clone(),
                 proxy_managed: c.proxy_managed,
@@ -684,6 +859,20 @@ mod tests {
 
     fn servers(value: Value) -> Map<String, Value> {
         value.as_object().unwrap().clone()
+    }
+
+    fn vault(name: &str) -> CredentialSource {
+        CredentialSource::VaultSecret(name.to_string())
+    }
+
+    fn oauth(server: &str) -> CredentialSource {
+        CredentialSource::McpOAuth {
+            server: server.to_string(),
+        }
+    }
+
+    fn oauth_set(names: &[&str]) -> BTreeSet<String> {
+        names.iter().map(|name| name.to_string()).collect()
     }
 
     #[test]
@@ -724,6 +913,32 @@ mod tests {
     }
 
     #[test]
+    fn mcp_oauth_service_id_prefixes_and_normalises_the_server_name() {
+        assert_eq!(mcp_oauth_service_id("github"), "coyote-mcp-oauth-github");
+        assert_eq!(
+            mcp_oauth_service_id("My.Server"),
+            "coyote-mcp-oauth-my-server"
+        );
+    }
+
+    #[test]
+    fn mcp_oauth_service_id_truncates_long_server_names_without_trailing_dash() {
+        let server = format!("{}-{}", "a".repeat(45), "b".repeat(24));
+        assert_eq!(server.len(), 70, "precondition");
+
+        let id = mcp_oauth_service_id(&server);
+
+        assert!(id.len() <= 63, "{id} is {} chars", id.len());
+        assert!(!id.ends_with('-'));
+        assert!(id.starts_with("coyote-mcp-oauth-"));
+    }
+
+    #[test]
+    fn mcp_oauth_env_var_uppercases_and_underscores_the_server_name() {
+        assert_eq!(mcp_oauth_env_var("my-server"), "COYOTE_MCP_OAUTH_MY_SERVER");
+    }
+
+    #[test]
     fn collects_every_placeholder_not_just_the_first() {
         let servers = servers(json!({
             "multi": {
@@ -736,11 +951,19 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
-        let names: Vec<&str> = creds.iter().map(|c| c.secret_name.as_str()).collect();
+        let sources: Vec<&CredentialSource> = creds.iter().map(|c| &c.source).collect();
 
-        assert_eq!(names, vec!["TOKEN_A", "TOKEN_B", "TOKEN_C", "TOKEN_D"]);
+        assert_eq!(
+            sources,
+            vec![
+                &vault("TOKEN_A"),
+                &vault("TOKEN_B"),
+                &vault("TOKEN_C"),
+                &vault("TOKEN_D")
+            ]
+        );
         assert!(creds.iter().all(|c| !c.proxy_managed));
     }
 
@@ -753,7 +976,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert_eq!(creds.len(), 1);
         let cred = &creds[0];
         assert_eq!(cred.service_id, "github-pat");
@@ -783,7 +1006,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 1);
         assert!(creds[0].proxy_managed);
@@ -806,7 +1029,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 1);
         assert!(creds[0].proxy_managed);
@@ -823,7 +1046,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 1);
         assert!(creds[0].proxy_managed);
@@ -846,7 +1069,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         let allow = collect_server_allow_entries(&servers);
         let yaml = render_mixin_yaml(&creds, &allow).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
@@ -878,7 +1101,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds[0].inject[0].domain, "api.example.com");
     }
@@ -892,7 +1115,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 2);
         assert!(creds.iter().all(|c| !c.proxy_managed));
@@ -908,7 +1131,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert!(!creds[0].proxy_managed);
     }
@@ -922,7 +1145,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert!(!creds[0].proxy_managed);
     }
@@ -933,9 +1156,9 @@ mod tests {
             "svc": { "url": "https://api.example.com/mcp?key={{KEY}}" }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
-        assert_eq!(creds[0].secret_name, "KEY");
+        assert_eq!(creds[0].source, vault("KEY"));
         assert!(!creds[0].proxy_managed);
     }
 
@@ -952,7 +1175,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 1);
         assert!(!creds[0].proxy_managed);
@@ -973,7 +1196,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 1);
         assert!(creds[0].proxy_managed);
@@ -993,7 +1216,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 2);
         assert!(
@@ -1026,7 +1249,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 2);
         assert!(
@@ -1050,17 +1273,17 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert_eq!(creds.len(), 2);
         assert!(
             creds.iter().all(|c| c.proxy_managed),
             "the kit spec allows multiple credentials per domain when they target \
              different headers; neither secret may be demoted"
         );
-        let a = creds.iter().find(|c| c.secret_name == "KEY_A").unwrap();
+        let a = creds.iter().find(|c| c.source == vault("KEY_A")).unwrap();
         assert_eq!(a.inject[0].header, "Authorization");
         assert_eq!(a.inject[0].format, "Bearer %s");
-        let b = creds.iter().find(|c| c.secret_name == "KEY_B").unwrap();
+        let b = creds.iter().find(|c| c.source == vault("KEY_B")).unwrap();
         assert_eq!(b.inject[0].header, "X-Api-Key");
     }
 
@@ -1077,7 +1300,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
 
         assert_eq!(creds.len(), 2);
         assert!(
@@ -1106,9 +1329,9 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert_eq!(creds.len(), 2);
-        let a = creds.iter().find(|c| c.secret_name == "KEY_A").unwrap();
+        let a = creds.iter().find(|c| c.source == vault("KEY_A")).unwrap();
         assert!(
             !a.proxy_managed && a.inject.is_empty(),
             "KEY_B is env-based, but its header occurrence on the shared domain \
@@ -1122,7 +1345,9 @@ mod tests {
             "svc": { "env": { "KEY": "{{...}}" } }
         }));
 
-        let err = collect_credentials(&servers).unwrap_err().to_string();
+        let err = collect_credentials(&servers, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
 
         assert!(err.contains("empty sbx service id"), "got: {err}");
     }
@@ -1133,7 +1358,9 @@ mod tests {
             "svc": { "env": { "A": "{{MY_KEY}}", "B": "{{my-key}}" } }
         }));
 
-        let err = collect_credentials(&servers).unwrap_err().to_string();
+        let err = collect_credentials(&servers, &BTreeSet::new())
+            .unwrap_err()
+            .to_string();
 
         assert!(
             err.contains("'MY_KEY'") && err.contains("'my-key'"),
@@ -1154,7 +1381,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         let yaml = render_mixin_yaml(&creds, &[]).unwrap();
         let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
 
@@ -1210,7 +1437,7 @@ mod tests {
             "local": { "command": "run", "env": { "KEY": "{{NOTION_TOKEN}}" } }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert_eq!(creds.len(), 1);
         assert!(!creds[0].proxy_managed, "precondition");
         assert!(
@@ -1249,7 +1476,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert_eq!(creds.len(), 2);
         assert!(creds.iter().all(|c| c.proxy_managed), "precondition");
         let allow = collect_server_allow_entries(&servers);
@@ -1382,7 +1609,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert_eq!(creds.len(), 1);
         assert!(!creds[0].proxy_managed, "precondition");
         assert_eq!(
@@ -1419,7 +1646,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         let services: Vec<&str> = creds.iter().map(|c| c.service_id.as_str()).collect();
 
         assert_eq!(services, vec!["alpha", "zulu"]);
@@ -1486,7 +1713,7 @@ mod tests {
             }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert!(creds.iter().all(|c| !c.proxy_managed), "precondition");
 
         let entries = collect_server_allow_entries(&servers);
@@ -1506,7 +1733,7 @@ mod tests {
             "open": { "url": "https://open.example.com/mcp" }
         }));
 
-        let creds = collect_credentials(&servers).unwrap();
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
         assert!(creds.is_empty(), "precondition: no secrets referenced");
 
         let entries = collect_server_allow_entries(&servers);
@@ -1524,6 +1751,405 @@ mod tests {
         assert_eq!(
             value["capabilities"][0]["config"]["runtime"]["allow"][0].as_str(),
             Some("open.example.com")
+        );
+    }
+
+    #[test]
+    fn vault_credential_description_and_mixin_description_are_pinned() {
+        let servers = servers(json!({
+            "github": {
+                "url": "https://api.githubcopilot.com/mcp/",
+                "headers": { "Authorization": "Bearer {{GITHUB_PAT}}" }
+            }
+        }));
+
+        let creds = collect_credentials(&servers, &BTreeSet::new()).unwrap();
+        let yaml = render_mixin_yaml(&creds, &[]).unwrap();
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(
+            value["capabilities"][1]["description"].as_str(),
+            Some("Coyote vault secret 'GITHUB_PAT', used by MCP server(s) 'github'"),
+            "the description is hashed into the mixin drift check; changing it \
+             re-prompts every existing sandbox"
+        );
+        assert_eq!(
+            value["description"].as_str(),
+            Some(
+                "Auto-generated by Coyote at launch: allows network egress to the user's \
+                 remote MCP servers and declares their credentials so Docker Sandboxes binds \
+                 them (bindings are approved on first interactive run). Proxy-injectable \
+                 values are pre-seeded from Coyote's vault via `sbx secret set`; the \
+                 remaining secrets are provisioned as placeholder-based custom secrets via \
+                 `sbx secret set-custom`."
+            )
+        );
+    }
+
+    #[test]
+    fn oauth_server_yields_a_proxy_managed_bearer_credential() {
+        let servers = servers(json!({
+            "notion": { "type": "http", "url": "https://mcp.notion.com/mcp" }
+        }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["notion"])).unwrap();
+
+        assert_eq!(creds.len(), 1);
+        let cred = &creds[0];
+        assert_eq!(cred.source, oauth("notion"));
+        assert_eq!(cred.service_id, "coyote-mcp-oauth-notion");
+        assert_eq!(cred.env_var, "COYOTE_MCP_OAUTH_NOTION");
+        assert!(cred.proxy_managed);
+        assert_eq!(
+            cred.inject,
+            vec![InjectRule {
+                domain: "mcp.notion.com".to_string(),
+                header: "Authorization".to_string(),
+                format: "Bearer %s".to_string(),
+            }]
+        );
+        assert!(cred.custom_hosts.is_empty() && cred.custom_allow_entries.is_empty());
+        assert_eq!(cred.servers, vec!["notion"]);
+    }
+
+    #[test]
+    fn oauth_credential_is_described_as_the_servers_oauth_token() {
+        let servers = servers(json!({
+            "notion": { "url": "https://mcp.notion.com/mcp" }
+        }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["notion"])).unwrap();
+        let yaml = render_mixin_yaml(&creds, &[]).unwrap();
+        let value: serde_yaml::Value = serde_yaml::from_str(&yaml).unwrap();
+
+        let cred = &value["capabilities"][1];
+        assert_eq!(cred["type"].as_str(), Some(CAP_CREDENTIAL));
+        assert_eq!(
+            cred["description"].as_str(),
+            Some("Coyote OAuth token of MCP server 'notion'")
+        );
+        assert_eq!(
+            cred["config"]["service"].as_str(),
+            Some("coyote-mcp-oauth-notion")
+        );
+        assert_eq!(
+            cred["config"]["apiKey"]["name"].as_str(),
+            Some("COYOTE_MCP_OAUTH_NOTION")
+        );
+    }
+
+    #[test]
+    fn oauth_server_with_an_http_url_is_skipped_with_a_warning() {
+        let jetbrains = json!({ "type": "http", "url": "http://127.0.0.1:64342/stream" });
+        let servers = servers(json!({ "jetbrains": jetbrains }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["jetbrains"])).unwrap();
+
+        assert!(creds.is_empty(), "{creds:?}");
+        let Err(warning) = oauth_scope("jetbrains", &jetbrains) else {
+            panic!("an http URL must not yield an OAuth scope");
+        };
+        assert_eq!(
+            warning,
+            "MCP server 'jetbrains' uses a non-https URL; the sandbox proxy only injects \
+             over HTTPS, so its OAuth token is not provisioned"
+        );
+    }
+
+    #[test]
+    fn oauth_server_of_type_http_with_an_https_url_is_provisioned() {
+        let servers = servers(json!({
+            "kong-konnect-prod": { "type": "http", "url": "https://us.mcp.konghq.com/" }
+        }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["kong-konnect-prod"])).unwrap();
+
+        assert_eq!(creds.len(), 1);
+        assert_eq!(creds[0].source, oauth("kong-konnect-prod"));
+        assert!(creds[0].proxy_managed);
+        assert_eq!(creds[0].inject[0].domain, "us.mcp.konghq.com");
+    }
+
+    #[test]
+    fn oauth_server_with_a_placeholder_host_is_skipped_with_a_warning() {
+        let tenant = json!({ "url": "https://{{TENANT}}.example.com/mcp" });
+        let servers = servers(json!({ "tenant": tenant }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["tenant"])).unwrap();
+
+        assert!(
+            creds.iter().all(|c| c.source != oauth("tenant")),
+            "{creds:?}"
+        );
+        let Err(warning) = oauth_scope("tenant", &tenant) else {
+            panic!("a placeholder host must not yield an OAuth scope");
+        };
+        assert!(warning.contains("'tenant'"), "{warning}");
+    }
+
+    fn demoted_oauth_warnings(url: &str) -> Vec<String> {
+        let servers = servers(json!({
+            "h-prod": { "type": "http", "url": url },
+            "h-staging": { "type": "http", "url": url }
+        }));
+        let mut warnings = Vec::new();
+        let credentials = collect_credentials_with(
+            &servers,
+            &oauth_set(&["h-prod", "h-staging"]),
+            &mut |warning| warnings.push(warning.to_string()),
+        )
+        .unwrap();
+        assert!(credentials.iter().all(|c| !c.proxy_managed));
+        warnings
+    }
+
+    #[test]
+    fn a_demoted_oauth_credential_on_a_non_default_port_warns_that_the_port_is_dropped() {
+        let warnings = demoted_oauth_warnings("https://h.example:8443/mcp");
+
+        let Some(warning) = warnings
+            .iter()
+            .find(|w| w.contains("'h-prod'") && w.contains("on any port"))
+        else {
+            panic!("no port warning names 'h-prod': {warnings:?}");
+        };
+
+        assert!(warning.contains("h.example:8443"), "{warning}");
+        assert!(
+            warning.contains("sent to h.example on any port"),
+            "{warning}"
+        );
+        assert_eq!(
+            warning,
+            "Warning: the OAuth token for MCP server 'h-prod' (h.example:8443) will be sent to \
+             h.example on any port, because sbx custom-secret targets cannot carry a port."
+        );
+    }
+
+    #[test]
+    fn a_demoted_oauth_credential_on_the_default_port_does_not_warn() {
+        let warnings = demoted_oauth_warnings("https://h.example/mcp");
+
+        assert!(
+            !warnings.iter().any(|w| w.contains("on any port")),
+            "{warnings:?}"
+        );
+    }
+
+    #[test]
+    fn oauth_server_missing_from_the_config_is_ignored() {
+        let servers = servers(json!({
+            "notion": { "url": "https://mcp.notion.com/mcp" }
+        }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["removed-server"])).unwrap();
+
+        assert!(creds.is_empty(), "{creds:?}");
+    }
+
+    #[test]
+    fn two_oauth_servers_on_one_host_are_both_demoted_to_custom() {
+        let servers = servers(json!({
+            "kong-konnect-prod": { "type": "http", "url": "https://us.mcp.konghq.com/" },
+            "kong-konnect-staging": { "type": "http", "url": "https://us.mcp.konghq.com/" }
+        }));
+
+        let creds = collect_credentials(
+            &servers,
+            &oauth_set(&["kong-konnect-prod", "kong-konnect-staging"]),
+        )
+        .unwrap();
+
+        assert_eq!(creds.len(), 2);
+        for cred in &creds {
+            assert!(!cred.proxy_managed && cred.inject.is_empty(), "{cred:?}");
+            assert_eq!(cred.custom_hosts, vec!["us.mcp.konghq.com"]);
+            assert_eq!(cred.custom_allow_entries, vec!["us.mcp.konghq.com"]);
+        }
+    }
+
+    #[test]
+    fn oauth_server_and_vault_bearer_header_on_one_host_demote_each_other() {
+        let servers = servers(json!({
+            "kong-konnect-prod": { "type": "http", "url": "https://us.mcp.konghq.com/" },
+            "kong-pat": {
+                "url": "https://us.mcp.konghq.com/",
+                "headers": { "Authorization": "Bearer {{KONG_PAT}}" }
+            }
+        }));
+
+        let creds = collect_credentials(&servers, &oauth_set(&["kong-konnect-prod"])).unwrap();
+
+        assert_eq!(creds.len(), 2);
+        assert!(
+            creds
+                .iter()
+                .all(|c| !c.proxy_managed && c.inject.is_empty()),
+            "{creds:?}"
+        );
+        let oauth_cred = creds
+            .iter()
+            .find(|c| c.source == oauth("kong-konnect-prod"))
+            .unwrap();
+        assert_eq!(oauth_cred.custom_hosts, vec!["us.mcp.konghq.com"]);
+        let vault_cred = creds
+            .iter()
+            .find(|c| c.source == vault("KONG_PAT"))
+            .unwrap();
+        assert_eq!(vault_cred.custom_hosts, vec!["us.mcp.konghq.com"]);
+        assert_eq!(vault_cred.servers, vec!["kong-pat"]);
+    }
+
+    #[test]
+    fn demoted_oauth_credential_hosts_ignore_urls_scraped_from_the_server_config() {
+        let servers = servers(json!({
+            "kong-konnect-prod": {
+                "type": "http",
+                "url": "https://us.mcp.konghq.com/",
+                "args": ["--proxy", "https://proxy.example.net/"],
+                "env": {
+                    "TOKEN": "{{X}}",
+                    "API_URL": "https://api.other.example/v1"
+                },
+                "headers": { "X-Debug-Url": "https://debug.example.org/" }
+            },
+            "kong-konnect-staging": { "type": "http", "url": "https://us.mcp.konghq.com/" }
+        }));
+
+        let creds = collect_credentials(
+            &servers,
+            &oauth_set(&["kong-konnect-prod", "kong-konnect-staging"]),
+        )
+        .unwrap();
+
+        let vault_cred = creds.iter().find(|c| c.source == vault("X")).unwrap();
+        assert!(
+            vault_cred
+                .custom_hosts
+                .contains(&"proxy.example.net".to_string()),
+            "precondition: the server's scraped hosts exist: {vault_cred:?}"
+        );
+        let oauth_cred = creds
+            .iter()
+            .find(|c| c.source == oauth("kong-konnect-prod"))
+            .unwrap();
+        assert!(!oauth_cred.proxy_managed, "precondition");
+        assert_eq!(oauth_cred.custom_hosts, vec!["us.mcp.konghq.com"]);
+        assert_eq!(oauth_cred.custom_allow_entries, vec!["us.mcp.konghq.com"]);
+    }
+
+    #[test]
+    fn demoted_oauth_credential_never_targets_the_wildcard_host() {
+        use crate::sandbox::{CustomSecretPlan, CustomSecretValue, custom_secret_targets};
+
+        let servers = servers(json!({
+            "kong-konnect-prod": { "type": "http", "url": "https://us.mcp.konghq.com/" },
+            "kong-konnect-staging": { "type": "http", "url": "https://us.mcp.konghq.com/" }
+        }));
+        let creds = collect_credentials(
+            &servers,
+            &oauth_set(&["kong-konnect-prod", "kong-konnect-staging"]),
+        )
+        .unwrap();
+
+        for cred in &creds {
+            assert!(!cred.proxy_managed, "precondition");
+            assert!(!cred.custom_hosts.contains(&"**".to_string()));
+            let plan = CustomSecretPlan {
+                value: CustomSecretValue::Command("coyote-token-command".to_string()),
+                hosts: cred.custom_hosts.iter().cloned().collect(),
+                sources: BTreeSet::new(),
+            };
+
+            let targets = custom_secret_targets(&plan);
+
+            assert_eq!(targets, Some(vec!["us.mcp.konghq.com".to_string()]));
+        }
+    }
+
+    #[test]
+    fn oauth_server_on_a_non_default_port_keeps_the_port_out_of_its_target_host() {
+        let solo = servers(json!({
+            "h": { "url": "https://h.example:8443/x" }
+        }));
+        let creds = collect_credentials(&solo, &oauth_set(&["h"])).unwrap();
+        assert_eq!(creds[0].inject, vec![InjectRule::bearer("h.example:8443")]);
+
+        let shared = servers(json!({
+            "h": { "url": "https://h.example:8443/x" },
+            "h-twin": { "url": "https://h.example:8443/y" }
+        }));
+        let creds = collect_credentials(&shared, &oauth_set(&["h", "h-twin"])).unwrap();
+
+        assert_eq!(creds.len(), 2);
+        for cred in &creds {
+            assert!(!cred.proxy_managed, "precondition");
+            assert_eq!(cred.custom_hosts, vec!["h.example"]);
+            assert_eq!(cred.custom_allow_entries, vec!["h.example:8443"]);
+        }
+    }
+
+    #[test]
+    fn oauth_server_names_colliding_on_service_id_are_an_error() {
+        let servers = servers(json!({
+            "My.Server": { "url": "https://one.example.com/mcp" },
+            "my-server": { "url": "https://two.example.com/mcp" }
+        }));
+
+        let err = collect_credentials(&servers, &oauth_set(&["My.Server", "my-server"]))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            "OAuth token of MCP server 'My.Server' and OAuth token of MCP server \
+             'my-server' both sanitize to sbx service id 'coyote-mcp-oauth-my-server'; \
+             rename one"
+        );
+    }
+
+    #[test]
+    fn oauth_server_names_differing_past_the_service_id_cap_are_an_error() {
+        let first = format!("{}x", "a".repeat(60));
+        let second = format!("{}y", "a".repeat(60));
+        let servers = Map::from_iter([
+            (
+                first.clone(),
+                json!({ "url": "https://one.example.com/mcp" }),
+            ),
+            (
+                second.clone(),
+                json!({ "url": "https://two.example.com/mcp" }),
+            ),
+        ]);
+
+        let err = collect_credentials(&servers, &oauth_set(&[&first, &second]))
+            .unwrap_err()
+            .to_string();
+
+        assert!(
+            err.contains(&format!("OAuth token of MCP server '{first}'"))
+                && err.contains(&format!("OAuth token of MCP server '{second}'")),
+            "error must name both servers, got: {err}"
+        );
+        assert!(err.contains("sbx service id"), "got: {err}");
+    }
+
+    #[test]
+    fn vault_secret_colliding_with_an_oauth_service_id_is_an_error() {
+        let servers = servers(json!({
+            "notion": { "url": "https://mcp.notion.com/mcp" },
+            "local": { "command": "run", "env": { "KEY": "{{coyote-mcp-oauth-notion}}" } }
+        }));
+
+        let err = collect_credentials(&servers, &oauth_set(&["notion"]))
+            .unwrap_err()
+            .to_string();
+
+        assert_eq!(
+            err,
+            "'coyote-mcp-oauth-notion' and OAuth token of MCP server 'notion' both \
+             sanitize to sbx service id 'coyote-mcp-oauth-notion'; rename one"
         );
     }
 }

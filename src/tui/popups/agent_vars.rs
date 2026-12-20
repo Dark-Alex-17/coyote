@@ -8,8 +8,8 @@ use super::kit::form::{Field, FormState, FormView, Value};
 use super::kit::frame::{HintLadder, hint_line};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::{
-    Agent, AgentVariable, AgentVariables, RequestContext, SessionScope, labeled_session_names,
-    list_agents_with_descriptions, live_prefix, session_scope_dirs, try_load_agent_variables,
+    Agent, AgentVariable, AgentVariables, RequestContext, SessionSummary, list_agents, live_prefix,
+    read_session_summary, saved_session_files, try_load_agent_variables,
 };
 use crate::tui::help::MARGIN;
 use crate::tui::keys::PopupPane;
@@ -21,9 +21,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Widget};
-use serde::Deserialize;
-use serde::de::IgnoredAny;
-use std::fs::{metadata, read_to_string};
 use std::time::SystemTime;
 
 const FORM_WIDTH: u16 = 76;
@@ -44,15 +41,17 @@ const UNAVAILABLE_HINTS: HintLadder = &[&["Esc back"]];
 
 #[derive(Debug, Default)]
 pub(crate) struct Data {
-    agents: Vec<AgentEntry>,
+    /// `None` when the chosen agent is not installed.
+    agent: Option<AgentEntry>,
 }
 
 #[derive(Debug)]
 struct AgentEntry {
-    name: String,
     /// The error when the agent's definition file does not read.
     variables: Result<Vec<AgentVariable>, String>,
-    sessions: Vec<SavedSession>,
+    /// The saved session to resume, `None` when none is chosen or the
+    /// chosen one is not saved.
+    session: Option<SavedSession>,
 }
 
 #[derive(Debug)]
@@ -61,13 +60,7 @@ struct SavedSession {
     /// How long ago it was saved, `None` when that can't be read.
     age: Option<String>,
     /// `None` when the session file can't be read or parsed.
-    contents: Option<SessionContents>,
-}
-
-#[derive(Debug)]
-struct SessionContents {
-    messages: usize,
-    variables: AgentVariables,
+    contents: Option<SessionSummary>,
 }
 
 impl SavedSession {
@@ -89,70 +82,54 @@ impl SavedSession {
     }
 }
 
-/// The parts of a saved session file the resume view shows.
-#[derive(Deserialize)]
-struct SessionFile {
-    #[serde(default)]
-    messages: Vec<IgnoredAny>,
-    #[serde(default)]
-    agent_variables: AgentVariables,
-}
-
 #[derive(Debug, Default)]
 pub(crate) struct Detail {}
 
-/// Every agent's variables and saved sessions. The agent and session the
-/// pop-up opens for travel in its filter, so the load takes neither.
-pub(crate) async fn load(_ctx: &RequestContext) -> anyhow::Result<Data> {
-    let now = SystemTime::now();
-    let agents = list_agents_with_descriptions()
-        .into_iter()
-        .map(|(name, _)| AgentEntry {
-            variables: try_load_agent_variables(&name).map_err(|error| format!("{error:#}")),
-            sessions: saved_sessions(&name, now),
-            name,
-        })
-        .collect();
-    Ok(Data { agents })
+/// The variables of the agent `filter` names, as `StartTarget::to_filter`
+/// writes it, and the saved session it names, if any. No other agent and
+/// no other session file is read.
+pub(crate) async fn load(_ctx: &RequestContext, filter: Option<&str>) -> anyhow::Result<Data> {
+    let Some(target) = filter.and_then(StartTarget::from_filter) else {
+        return Ok(Data::default());
+    };
+    let agent = tokio::task::spawn_blocking(move || agent_entry(&target)).await?;
+    Ok(Data { agent })
 }
 
 pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Result<Detail> {
     Ok(Detail::default())
 }
 
-/// The agent's saved sessions in both scopes, a workspace one shadowing a
-/// global one of the same name, as `.agent` finds them.
-fn saved_sessions(agent: &str, now: SystemTime) -> Vec<SavedSession> {
-    let (workspace, global) = session_scope_dirs(Some(agent));
-    labeled_session_names(&workspace, &global)
+/// `target`'s agent, `None` when `.agent` would not find it installed.
+fn agent_entry(target: &StartTarget) -> Option<AgentEntry> {
+    let agent = &target.agent;
+    if !list_agents().contains(agent) {
+        return None;
+    }
+    Some(AgentEntry {
+        variables: try_load_agent_variables(agent).map_err(|error| format!("{error:#}")),
+        session: target
+            .session
+            .as_deref()
+            .and_then(|session| saved_session(agent, session)),
+    })
+}
+
+/// Agent `agent`'s saved session `session`, found as `.agent` finds it,
+/// with its file read for the resume view.
+fn saved_session(agent: &str, session: &str) -> Option<SavedSession> {
+    let file = saved_session_files(agent)
         .into_iter()
-        .map(|(name, scope)| {
-            let dir = match scope {
-                SessionScope::Workspace => &workspace,
-                SessionScope::Global => &global,
-            };
-            let file = dir.join(format!("{name}.yaml"));
-            let contents = read_to_string(&file)
-                .ok()
-                .and_then(|contents| serde_yaml::from_str::<SessionFile>(&contents).ok())
-                .map(|saved| SessionContents {
-                    messages: saved.messages.len(),
-                    variables: saved.agent_variables,
-                });
-            let saved_ago = metadata(&file)
-                .and_then(|meta| meta.modified())
-                .ok()
-                .map(|modified| {
-                    let secs = now.duration_since(modified).unwrap_or_default().as_secs();
-                    age(i64::try_from(secs).unwrap_or(i64::MAX), 0)
-                });
-            SavedSession {
-                age: saved_ago,
-                contents,
-                name,
-            }
-        })
-        .collect()
+        .find(|file| file.name == session)?;
+    let now = SystemTime::now();
+    Some(SavedSession {
+        age: file.modified.map(|modified| {
+            let secs = now.duration_since(modified).unwrap_or_default().as_secs();
+            age(i64::try_from(secs).unwrap_or(i64::MAX), 0)
+        }),
+        contents: read_session_summary(&file.path),
+        name: file.name,
+    })
 }
 
 pub(crate) struct State {
@@ -191,6 +168,11 @@ impl State {
             target: opts.filter.as_deref().and_then(StartTarget::from_filter),
             mode: Mode::Loading,
         }
+    }
+
+    /// The filter the load reads the chosen agent and session from.
+    pub(crate) fn load_filter(&self) -> Option<String> {
+        self.target.as_ref().map(StartTarget::to_filter)
     }
 
     /// Only the first load builds the view, so a later one keeps what the
@@ -278,18 +260,14 @@ fn mode(target: Option<&StartTarget>, data: Data) -> Mode {
         return unavailable("Start an agent", "No agent was chosen.".to_string());
     };
     let agent = &target.agent;
-    let Some(entry) = data.agents.into_iter().find(|entry| entry.name == *agent) else {
+    let Some(entry) = data.agent else {
         return unavailable(
             &format!("Start {agent}"),
             format!("Agent '{agent}' is not installed."),
         );
     };
     match &target.session {
-        Some(session) => match entry
-            .sessions
-            .into_iter()
-            .find(|saved| saved.name == *session)
-        {
+        Some(session) => match entry.session {
             Some(saved) => Mode::Resume(Box::new(ResumeView::new(agent, saved))),
             None => unavailable(
                 &format!("Resume {agent}: {session}"),
@@ -461,12 +439,12 @@ impl ResumeView {
         match &saved.contents {
             Some(contents) => {
                 fields.push(Field::note("Set when the session started."));
-                if contents.variables.is_empty() {
+                if contents.agent_variables.is_empty() {
                     fields.push(Field::note("The session has none."));
                 }
                 fields.extend(
                     contents
-                        .variables
+                        .agent_variables
                         .iter()
                         .map(|(name, value)| Field::text(name, value).locked()),
                 );
@@ -548,7 +526,7 @@ mod tests {
     use super::*;
     use crate::config::paths;
     use crate::testing::TestConfigDirGuard;
-    use crate::tui::popups::agents::tests::read_back;
+    use crate::tui::popups::agents::tests::{load_within_timeout, read_back};
     use crossterm::event::KeyEvent;
     use indexmap::IndexMap;
     use ratatui::Terminal;
@@ -574,7 +552,9 @@ mod tests {
         }
     }
 
-    fn writer() -> AgentEntry {
+    /// Agent `writer` as the load reads it for `session`, of which only
+    /// `launch-blog` is saved.
+    fn writer(session: Option<&str>) -> AgentEntry {
         let saved = [
             ("audience", "developers new to the product"),
             ("tone", "friendly"),
@@ -582,7 +562,6 @@ mod tests {
             ("output_dir", "~/drafts/launch"),
         ];
         AgentEntry {
-            name: "writer".to_string(),
             variables: Ok(vec![
                 variable("audience", "who the piece is for.", None),
                 variable("tone", "How it reads.", Some("friendly")),
@@ -593,17 +572,17 @@ mod tests {
                 variable("references", "Links to draw from.", Some("")),
                 variable("deadline", "", Some("")),
             ]),
-            sessions: vec![SavedSession {
+            session: (session == Some("launch-blog")).then(|| SavedSession {
                 name: "launch-blog".to_string(),
                 age: Some("3d".to_string()),
-                contents: Some(SessionContents {
+                contents: Some(SessionSummary {
                     messages: 24,
-                    variables: saved
+                    agent_variables: saved
                         .iter()
                         .map(|(name, value)| (name.to_string(), value.to_string()))
                         .collect(),
                 }),
-            }],
+            }),
         }
     }
 
@@ -616,7 +595,7 @@ mod tests {
             filter: Some(target.to_filter()),
         });
         state.set_data(Data {
-            agents: vec![writer()],
+            agent: Some(writer(session)),
         });
         state
     }
@@ -825,33 +804,145 @@ mod tests {
         );
     }
 
-    #[test]
-    #[serial]
-    fn a_session_file_that_does_not_parse_says_so() {
-        let _guard = TestConfigDirGuard::new("agent-vars-unparsed");
+    /// Agent `writer` with a saved session `good` and one that does not
+    /// parse, and agent `other`, whose definition and session file are
+    /// both broken.
+    fn agents_on_disk() {
+        for agent in ["writer", "other"] {
+            fs::create_dir_all(paths::agent_sessions_dir(agent)).unwrap();
+        }
+        fs::write(
+            paths::agent_config_file("writer"),
+            "name: writer\ninstructions: hi\n\
+             variables:\n  - name: audience\n    description: who reads it\n",
+        )
+        .unwrap();
         let sessions = paths::agent_sessions_dir("writer");
-        fs::create_dir_all(&sessions).unwrap();
+        fs::write(
+            sessions.join("good.yaml"),
+            "model: dryrun:dry-model\nagent_variables:\n  audience: devs\n\
+             messages:\n  - role: user\n    content: a\n  - role: assistant\n    content: b\n",
+        )
+        .unwrap();
         fs::write(sessions.join("broken.yaml"), "messages: [unclosed\n").unwrap();
-        let saved = saved_sessions("writer", SystemTime::now());
-        assert_eq!(saved.len(), 1);
-        assert!(saved[0].contents.is_none());
+        fs::write(paths::agent_config_file("other"), "variables: [unclosed\n").unwrap();
+        fs::write(
+            paths::agent_sessions_dir("other").join("broken.yaml"),
+            "messages: [unclosed\n",
+        )
+        .unwrap();
+    }
 
+    async fn loaded(agent: &str, session: Option<&str>) -> State {
         let target = StartTarget {
-            agent: "writer".to_string(),
-            session: Some("broken".to_string()),
+            agent: agent.to_string(),
+            session: session.map(str::to_string),
         };
         let mut state = State::new(OpenOpts {
             filter: Some(target.to_filter()),
         });
-        state.set_data(Data {
-            agents: vec![AgentEntry {
-                sessions: saved,
-                ..writer()
-            }],
-        });
+        let filter = state.load_filter();
+        let data =
+            load_within_timeout(move |ctx| async move { load(&ctx, filter.as_deref()).await })
+                .await;
+        state.set_data(data);
+        state
+    }
+
+    /// The load reads the chosen agent alone: another agent's broken files
+    /// leave it untouched, and each view says what it found.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_load_reads_only_the_chosen_agent() {
+        let _guard = TestConfigDirGuard::new("agent-vars-chosen");
+        agents_on_disk();
+
+        let start = loaded("writer", None).await;
+        let Mode::Start(form) = &start.mode else {
+            panic!("the form is not open");
+        };
+        assert_eq!(form.agent, "writer");
+        let names: Vec<&str> = form
+            .variables
+            .iter()
+            .map(|declared| declared.name.as_str())
+            .collect();
+        assert_eq!(names, ["audience"]);
+
+        let wide = draw(&loaded("writer", Some("good")).await, 120, 36);
+        assert!(wide.contains("good · now · 2 messages"), "{wide}"); // debris-exempt: the note's separators
+        assert!(wide.contains("devs"), "{wide}");
+
+        let wide = draw(&loaded("writer", Some("gone")).await, 120, 36);
+        assert!(
+            wide.contains("Agent 'writer' has no saved session 'gone'."),
+            "{wide}"
+        );
+        let wide = draw(&loaded("missing", None).await, 120, 36);
+        assert!(wide.contains("Agent 'missing' is not installed."), "{wide}");
+        let wide = draw(&loaded("other", None).await, 120, 36);
+        let joined: String = wide
+            .chars()
+            .filter(|c| !c.is_whitespace() && !matches!(c, '│' | '"'))
+            .collect();
+        assert!(
+            joined.contains("Thedefinitionofagent'other'can'tberead"),
+            "{wide}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn a_session_file_that_does_not_parse_says_so() {
+        let _guard = TestConfigDirGuard::new("agent-vars-unparsed");
+        agents_on_disk();
+        let state = loaded("writer", Some("broken")).await;
         let wide = draw(&state, 120, 36);
         assert!(wide.contains("The session file can't be read."), "{wide}");
         assert!(!wide.contains("The session has none."), "{wide}");
         assert!(!wide.contains("0 messages"), "{wide}");
+    }
+
+    /// Twenty other agents whose definitions do not parse and whose saved
+    /// sessions are named pipes, and pipes among writer's own sessions: the
+    /// start form and the resume view load all the same, as each opens
+    /// writer's definition and at most the session it resumes.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    #[serial]
+    async fn the_load_opens_no_other_agent_or_session() {
+        use crate::tui::popups::agents::tests::mkfifo;
+
+        let _guard = TestConfigDirGuard::new("agent-vars-pipes");
+        agents_on_disk();
+        for n in 0..20 {
+            let agent = format!("agent-{n:02}");
+            let sessions = paths::agent_sessions_dir(&agent);
+            fs::create_dir_all(&sessions).unwrap();
+            fs::write(paths::agent_config_file(&agent), "variables: [unclosed\n").unwrap();
+            for pipe in 0..10 {
+                mkfifo(&sessions.join(format!("pipe-{pipe}.yaml")));
+            }
+        }
+        for pipe in 0..10 {
+            mkfifo(&paths::agent_sessions_dir("writer").join(format!("pipe-{pipe}.yaml")));
+        }
+
+        let start = loaded("writer", None).await;
+        let Mode::Start(form) = &start.mode else {
+            panic!("the form is not open");
+        };
+        let names: Vec<&str> = form
+            .variables
+            .iter()
+            .map(|declared| declared.name.as_str())
+            .collect();
+        assert_eq!(names, ["audience"]);
+
+        let resume = loaded("writer", Some("good")).await;
+        assert!(matches!(resume.mode, Mode::Resume(_)));
+        let wide = draw(&resume, 120, 36);
+        assert!(wide.contains("good · now · 2 messages"), "{wide}"); // debris-exempt: the note's separators
+        assert!(wide.contains("devs"), "{wide}");
     }
 }

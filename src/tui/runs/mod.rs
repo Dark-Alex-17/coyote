@@ -29,9 +29,9 @@ use std::cell::Cell;
 const FINISHED_SHOWN: usize = 5;
 /// The letters that act on the highlighted run or group without the menu.
 const DIRECT_KEYS: [char; 9] = ['p', 's', 'x', 'd', 'r', 'S', 'e', '+', '-'];
-/// What a command line pasted or edited into the new-run box may start
-/// with besides the box's own label; the box drops it.
-const CLI_SUBMIT_PREFIX: &str = "coyote --run";
+/// The command lines a line pasted or edited into the new-run box may
+/// start with besides the box's own label; the box drops them.
+const CLI_SUBMIT_PREFIXES: [&str; 2] = ["coyote runs submit", "coyote --run"];
 
 /// What the feed and the actions the screen started report back.
 #[derive(Debug)]
@@ -128,7 +128,7 @@ impl Target {
     fn args(&self) -> String {
         match self {
             Target::Run(id) => id.to_string(),
-            Target::Group(name) => format!("--run-group {}", shell_words::quote(name)),
+            Target::Group(name) => format!("--group {}", shell_words::quote(name)),
         }
     }
 }
@@ -444,7 +444,8 @@ fn submit_label() -> String {
 }
 
 /// `text` as one line for the new-run box, without a leading `.runs
-/// submit` or `coyote --run`, which the box's label already stands for.
+/// submit`, `coyote runs submit` or `coyote --run`, which the box's label
+/// already stands for.
 fn box_text(text: &str) -> String {
     let line = strip_control(
         &text
@@ -453,7 +454,7 @@ fn box_text(text: &str) -> String {
     );
     let label = submit_label();
     let trimmed = line.trim_start();
-    for prefix in [label.as_str(), CLI_SUBMIT_PREFIX] {
+    for prefix in std::iter::once(label.as_str()).chain(CLI_SUBMIT_PREFIXES) {
         if let Some(rest) = trimmed.strip_prefix(prefix)
             && (rest.is_empty() || rest.starts_with(char::is_whitespace))
         {
@@ -658,8 +659,8 @@ impl RunsScreen {
         }
     }
 
-    /// Opens the new-run box on `--run-group <selected> -a <agent> -m
-    /// <model>`, leaving out what is not set.
+    /// Opens the new-run box on `--group <selected> -a <agent> -m <model>`,
+    /// leaving out what is not set.
     pub(super) fn open_new_run(&mut self, agent: Option<&str>, model: &str) {
         let mut args: Vec<String> = Vec::new();
         if let Some(group) = &self.group {
@@ -709,7 +710,7 @@ impl RunsScreen {
     fn submit_new_run(&self, new_run: &mut NewRun) {
         let parsed = shell_words::split(&new_run.text)
             .map_err(anyhow::Error::from)
-            .and_then(|tokens| SubmitRequest::from_args(&tokens));
+            .and_then(|tokens| SubmitRequest::from_submit_args(&tokens));
         match parsed {
             Ok(request) => {
                 new_run.pending = true;

@@ -8277,7 +8277,7 @@ impl RequestContext {
                 for (id, reason) in auth_required {
                     eprintln!(
                         "Warning: {}",
-                        self.render_hints(&McpAuthRequired { server: id, reason }.to_string())
+                        self.render_hints(&McpAuthRequired::new(&id, reason).to_string())
                     );
                 }
             }

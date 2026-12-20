@@ -76,11 +76,16 @@ const BARE_SPAWNS: [&str; 8] = [
 const PATH_CALL: &str = concat!("bin::", "path()");
 // Every sanctioned use of the binary path outside tests/support/bin.rs, with
 // its exact count. None of them spawns the binary in a bare Command.
-const PATH_USES: [(&str, usize, &str); 4] = [
+const PATH_USES: [(&str, usize, &str); 5] = [
     (
         "tests/binary_harness_pins.rs",
         1,
         "the get_program comparison in the coyote_command pin",
+    ),
+    (
+        "tests/common/runs.rs",
+        1,
+        "the binary the runs login tests copy and link, and that command_running spawns through isolate",
     ),
     (
         "tests/graph_session_block_binary.rs",

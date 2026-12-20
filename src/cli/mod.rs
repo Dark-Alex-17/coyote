@@ -5,9 +5,10 @@ pub mod json_output;
 use crate::cli::commands::CommandGroup;
 pub(crate) use crate::cli::commands::add_prompt_quoting_tip;
 use crate::cli::completer::{
-    ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_server_completer,
-    model_completer, oauth_client_completer, rag_completer, role_completer, run_group_completer,
-    run_id_completer, secrets_completer, session_completer, unfinished_run_id_completer,
+    ShellCompletion, agent_completer, bundle_completer, macro_completer, mcp_any_server_completer,
+    mcp_server_completer, model_completer, oauth_client_completer, rag_completer, role_completer,
+    run_group_completer, run_id_completer, secrets_completer, session_completer,
+    unfinished_run_id_completer,
 };
 use crate::config::paths;
 use crate::config::{AssetCategory, InstallFilter, MemoryScope, MigrateScope};
@@ -67,6 +68,7 @@ pub enum McpScopeArg {
 				"run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
 				"run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
 				"run_stash", "run_enqueue", "run_clean", "run_group_add", "run_group_remove",
+				"install_daemon", "uninstall_daemon",
 			])
 			.multiple(false)
 	),
@@ -203,7 +205,8 @@ pub struct Cli {
             "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
             "run_show", "run_log", "run_lines", "run_follow", "run_wait", "run_start",
             "run_pause", "run_kill", "run_rerun", "run_remove", "run_stash", "run_enqueue",
-            "run_clean", "run_group_add", "run_group_remove", "run_parallel",
+            "run_clean", "run_group_add", "run_group_remove", "run_parallel", "install_daemon",
+            "uninstall_daemon",
         ]
     )]
     pub memory_migrate: Option<MigrateScope>,
@@ -412,11 +415,18 @@ pub struct Cli {
         conflicts_with_all = [
             "run", "list_runs", "list_run_groups", "run_show", "run_log", "run_follow",
             "run_wait", "run_start", "run_pause", "run_kill", "run_rerun", "run_remove",
-            "run_stash", "run_enqueue", "run_clean", "run_group_remove",
+            "run_stash", "run_enqueue", "run_clean", "run_group_remove", "install_daemon",
+            "uninstall_daemon",
         ],
         help_heading = RUNS_HELP_HEADING
     )]
     pub run_parallel: Option<usize>,
+    /// Start the runs daemon at login, so queued and scheduled runs resume after a reboot
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub install_daemon: bool,
+    /// Stop starting the runs daemon at login; a daemon with active runs keeps serving
+    #[arg(long, help_heading = RUNS_HELP_HEADING)]
+    pub uninstall_daemon: bool,
 
     /// Install assets from a remote git repository (a URL or <owner>/<repo> shorthand, optionally suffixed with #<ref>), or update an already-installed bundle by name
     #[arg(
@@ -540,6 +550,9 @@ pub struct Cli {
     /// List all secrets stored in the Coyote vault
     #[arg(long, exclusive = true, help_heading = "Vault & Secrets")]
     pub list_secrets: bool,
+    /// Print a stored MCP OAuth access token, refreshing it first if needed
+    #[arg(long, hide = true, exclusive = true, value_name = "SERVER_NAME")]
+    pub mcp_oauth_token: Option<String>,
 
     /// Authenticate with an LLM provider using OAuth (e.g., --authenticate client_name)
     #[arg(
@@ -558,13 +571,13 @@ pub struct Cli {
     #[arg(long, value_name = "NAME", help_heading = "MCP Servers")]
     pub mcp_add: Option<String>,
     /// Remove an MCP server by name
-    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_server_completer))]
+    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_any_server_completer))]
     pub mcp_remove: Option<String>,
     /// List all configured MCP servers (user + workspace scopes)
     #[arg(long, help_heading = "MCP Servers")]
     pub mcp_list: bool,
     /// Show the JSON config for one MCP server
-    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_server_completer))]
+    #[arg(long, value_name = "NAME", help_heading = "MCP Servers", add = ArgValueCompleter::new(mcp_any_server_completer))]
     pub mcp_get: Option<String>,
     /// Transport for --mcp-add: stdio (default when `--` present), http, or sse
     #[arg(
@@ -1028,6 +1041,40 @@ mod tests {
     #[test]
     fn yes_is_rejected_next_to_install() {
         assert!(Cli::try_parse_from(["coyote", "--install", "x", "--yes"]).is_err());
+    }
+
+    #[test]
+    fn parse_mcp_oauth_token_flag_takes_a_server_name() {
+        let cli = parse(&[crate::mcp::oauth::MCP_OAUTH_TOKEN_FLAG, "x"]);
+        assert_eq!(cli.mcp_oauth_token, Some("x".to_string()));
+    }
+
+    #[test]
+    fn mcp_oauth_token_is_rejected_next_to_another_flag() {
+        let err = Cli::try_parse_from([
+            "coyote",
+            crate::mcp::oauth::MCP_OAUTH_TOKEN_FLAG,
+            "x",
+            "--model",
+            "m",
+        ])
+        .unwrap_err();
+        assert_eq!(err.kind(), clap::error::ErrorKind::ArgumentConflict);
+        assert!(
+            Cli::try_parse_from([
+                "coyote",
+                crate::mcp::oauth::MCP_OAUTH_TOKEN_FLAG,
+                "x",
+                "--list-secrets"
+            ])
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn mcp_oauth_token_is_hidden_from_help() {
+        let help = Cli::command().render_long_help().to_string();
+        assert!(!help.contains("mcp-oauth-token"), "{help}");
     }
 
     #[test]
