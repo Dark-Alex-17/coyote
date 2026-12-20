@@ -14,6 +14,7 @@ mod rich_blocks;
 mod run_loop;
 mod runs;
 mod todo_tree;
+mod todo_tree_usage;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
