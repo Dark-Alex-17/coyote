@@ -691,7 +691,12 @@ impl EnvoyRunner {
         hooks::fire_resolved(
             HookEvent::AgentStarted,
             started,
-            hooks::base_envs_parts(HookEvent::AgentStarted, None, Some(ENVOY_AGENT_NAME)),
+            hooks::base_envs_parts(
+                HookEvent::AgentStarted,
+                None,
+                Some(ENVOY_AGENT_NAME),
+                &crate::events::Origin::detached(),
+            ),
             &[
                 ("COYOTE_AGENT_ID", terminal.agent_id.clone()),
                 ("COYOTE_AGENT_NAME", ENVOY_AGENT_NAME.to_string()),
@@ -1317,7 +1322,12 @@ impl EnvoyRunner {
         hooks::fire_resolved(
             event,
             resolved,
-            hooks::base_envs_parts(event, None, Some(ENVOY_AGENT_NAME)),
+            hooks::base_envs_parts(
+                event,
+                None,
+                Some(ENVOY_AGENT_NAME),
+                &crate::events::Origin::detached(),
+            ),
             &extras,
             None,
         );
@@ -2937,6 +2947,8 @@ mod tests {
                 .unwrap_or_else(|| panic!("{name} did not fire: {captures:?}"));
             assert_eq!(capture.envs["COYOTE_AGENT_NAME"], "envoy");
             assert!(capture.envs["COYOTE_AGENT_ID"].starts_with("envoy-"));
+            assert_eq!(capture.envs["COYOTE_AGENT_DEPTH"], "0");
+            assert_eq!(capture.envs["COYOTE_IS_SUBAGENT"], "false");
             assert!(capture.payload.is_none());
             assert!(
                 !capture.envs.values().any(|value| value.contains(secret)),

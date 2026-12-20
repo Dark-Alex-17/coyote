@@ -4753,6 +4753,50 @@ fn a_drafts_markdown_is_coloured_unless_the_setting_is_off() {
     );
 }
 
+/// A sent line's markdown is coloured in the transcript whatever
+/// `tui_composer_markdown` says, and left plain bold without colour.
+#[test]
+fn a_sent_lines_markdown_is_coloured_even_with_the_composer_setting_off() {
+    const LINE: &str = "say **hi** to `bob`";
+    let config = Arc::new(AppConfig {
+        tui_composer_markdown: false,
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    let mut harness = Harness::new(80, 24, config, footer);
+    for no_color in [false, true] {
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn(LINE, false);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        let bar = if no_color { "> " } else { "\u{258E} " };
+        let row = screen_row(&harness, &format!("{bar}{LINE}"));
+        let buffer = harness.terminal.backend().buffer();
+        let cell = |x: u16| &buffer[(x, row)];
+        let text = 2..2 + u16::try_from(LINE.len()).unwrap();
+        assert!(
+            text.clone()
+                .all(|x| cell(x).modifier.contains(Modifier::BOLD)),
+            "{frame}"
+        );
+        if no_color {
+            assert!(text.clone().all(|x| cell(x).fg == Color::Reset), "{frame}");
+            assert!(
+                text.clone()
+                    .all(|x| !cell(x).modifier.contains(Modifier::DIM)),
+                "{frame}"
+            );
+        } else {
+            let styles = harness.app.theme.composer_markdown.as_ref().unwrap();
+            assert!(cell(6).modifier.contains(Modifier::DIM), "{frame}");
+            assert_eq!(Some(cell(17).fg), styles.code.fg, "{frame}");
+        }
+    }
+}
+
 /// Checks the composer's two rules in the last drawn frame: `style` on
 /// both ends of each, and `label` ending the top one or no title on it.
 fn assert_composer_rules(harness: &Harness, style: ratatui::style::Style, label: Option<&str>) {
