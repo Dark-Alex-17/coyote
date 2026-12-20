@@ -162,6 +162,18 @@ mod tests {
     }
 
     #[test]
+    fn render_for_model_of_a_flat_list_is_pinned() {
+        let mut list = TodoList::new("Map Labs");
+        list.add("Discover");
+        list.add("Map");
+        list.mark_done(1);
+        assert_eq!(
+            list.render_for_model(),
+            "Goal: Map Labs\nProgress: 1/2 completed\n  ✓ 1. Discover\n  ○ 2. Map"
+        );
+    }
+
+    #[test]
     fn test_clear() {
         let mut list = TodoList::new("Some goal");
         list.add("Task 1");
