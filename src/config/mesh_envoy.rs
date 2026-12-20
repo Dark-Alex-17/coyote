@@ -284,9 +284,219 @@ pub(crate) enum EnvoyOutcome {
     },
 }
 
+impl EnvoyOutcome {
+    /// Whether the run was stopped before it came to an end of its own: the ceiling, an
+    /// interrupt or shutdown, or a hold cut short.
+    fn cut_off(&self) -> bool {
+        match self {
+            Self::TimedOut | Self::Interrupted | Self::Escalated { cut_short: true } => true,
+            Self::Answered(_)
+            | Self::Declined(_)
+            | Self::Escalated { cut_short: false }
+            | Self::Unavailable(_)
+            | Self::Failed(_)
+            | Self::ProviderFailed(_)
+            | Self::Refused(_)
+            | Self::ProviderRefused { .. } => false,
+        }
+    }
+
+    /// Whether the node said something of its own to the peer for this outcome, as
+    /// opposed to a fallback line standing in for a run that came to nothing.
+    fn spoke_to_peer(&self) -> bool {
+        match self {
+            Self::Answered(_) | Self::Declined(_) | Self::Escalated { .. } | Self::Refused(_) => {
+                true
+            }
+            Self::TimedOut
+            | Self::Interrupted
+            | Self::Unavailable(_)
+            | Self::Failed(_)
+            | Self::ProviderFailed(_)
+            | Self::ProviderRefused { .. } => false,
+        }
+    }
+
+    fn provider_refused(&self) -> bool {
+        match self {
+            Self::ProviderRefused { .. } => true,
+            Self::Answered(_)
+            | Self::Declined(_)
+            | Self::Escalated { .. }
+            | Self::TimedOut
+            | Self::Interrupted
+            | Self::Unavailable(_)
+            | Self::Failed(_)
+            | Self::ProviderFailed(_)
+            | Self::Refused(_) => false,
+        }
+    }
+
+    /// The envoy's own last word to the peer: its answer or its decline.
+    fn own_words(&self) -> Option<&str> {
+        match self {
+            Self::Answered(text) | Self::Declined(text) => Some(text),
+            Self::Escalated { .. }
+            | Self::TimedOut
+            | Self::Interrupted
+            | Self::Unavailable(_)
+            | Self::Failed(_)
+            | Self::ProviderFailed(_)
+            | Self::Refused(_)
+            | Self::ProviderRefused { .. } => None,
+        }
+    }
+
+    fn refusal(&self) -> Option<&PeerRefusal> {
+        match self {
+            Self::Refused(refusal) => Some(refusal),
+            Self::Answered(_)
+            | Self::Declined(_)
+            | Self::Escalated { .. }
+            | Self::TimedOut
+            | Self::Interrupted
+            | Self::Unavailable(_)
+            | Self::Failed(_)
+            | Self::ProviderFailed(_)
+            | Self::ProviderRefused { .. } => None,
+        }
+    }
+
+    /// The words the peer is sent for the run on message `id`, and the error the result
+    /// hook carries, if any. A failed run is logged here, once per call.
+    fn peer_text_and_error(&self, id: &str) -> (String, Option<String>) {
+        match self {
+            Self::Answered(text) | Self::Declined(text) => (text.clone(), None),
+            Self::Escalated { .. } => (
+                format!("escalated to the human; no answer yet (ref {id})"),
+                None,
+            ),
+            Self::TimedOut => (
+                TIMED_OUT_REPLY_TEXT.to_string(),
+                Some(format!("timed out after {ENVOY_RUN_TIMEOUT_SECS} s")),
+            ),
+            Self::Interrupted => (
+                SHUTTING_DOWN_REPLY_TEXT.to_string(),
+                Some("shutting down".to_string()),
+            ),
+            Self::Unavailable(reason) => (
+                UNAVAILABLE_REPLY_TEXT.to_string(),
+                Some(format!("unavailable: {reason}")),
+            ),
+            Self::Failed(err) | Self::ProviderFailed(err) => {
+                warn!("Mesh envoy run for {id} failed: {}", redact_hashes(err));
+                (UNAVAILABLE_REPLY_TEXT.to_string(), Some(err.clone()))
+            }
+            Self::Refused(refusal) => (
+                refusal.reason.peer_text().to_string(),
+                Some(format!("refused: {}", refusal.reason.as_str())),
+            ),
+            Self::ProviderRefused { category } => (
+                PROVIDER_REFUSAL_TEXT.to_string(),
+                Some(format!(
+                    "provider refusal: {}",
+                    refusal_category_label(category.as_deref())
+                )),
+            ),
+        }
+    }
+
+    /// How the reply for this outcome is framed when no human answer stands in for it.
+    fn disposition(&self) -> ReplyForm<'_> {
+        match self {
+            Self::Answered(_) => ReplyForm::Final(Disposition::Answered),
+            Self::Escalated { .. } => ReplyForm::Escalation,
+            Self::Refused(refusal) => ReplyForm::Refusal(refusal),
+            Self::Declined(_)
+            | Self::TimedOut
+            | Self::Interrupted
+            | Self::Unavailable(_)
+            | Self::Failed(_)
+            | Self::ProviderFailed(_)
+            | Self::ProviderRefused { .. } => ReplyForm::Final(Disposition::Refused),
+        }
+    }
+
+    /// What the owner's record of the exchange shows: the human's held answer when the
+    /// run took one, else what this outcome came to.
+    fn owner_note<'a>(&'a self, human_answer: Option<&'a str>) -> OwnerRecord<'a> {
+        if let Some(text) = human_answer {
+            return OwnerRecord::Exchange(text);
+        }
+        match self {
+            Self::Answered(text) | Self::Declined(text) => OwnerRecord::Exchange(text),
+            Self::Escalated { .. } => OwnerRecord::Escalated,
+            Self::TimedOut => OwnerRecord::Fallback("envoy timed out".to_string()),
+            Self::Interrupted => OwnerRecord::Fallback("envoy interrupted".to_string()),
+            Self::Unavailable(reason) => {
+                OwnerRecord::Fallback(format!("envoy unavailable: {reason}"))
+            }
+            Self::Failed(err) => OwnerRecord::Fallback(format!("envoy failed: {err}")),
+            Self::ProviderFailed(err) => OwnerRecord::SwitchModel(format!("envoy failed: {err}")),
+            Self::Refused(refusal) => OwnerRecord::Refusal(refusal),
+            Self::ProviderRefused { category } => OwnerRecord::SwitchModel(format!(
+                "envoy declined (provider refusal: {})",
+                refusal_category_label(category.as_deref())
+            )),
+        }
+    }
+}
+
+/// The shape of the reply an outcome goes out as.
+enum ReplyForm<'a> {
+    /// A final `Reply` carrying this disposition.
+    Final(Disposition),
+    /// The escalation `Message`, which carries no disposition.
+    Escalation,
+    /// The typed refusal reply, with its fields and retry hint.
+    Refusal(&'a PeerRefusal),
+}
+
+/// What `deliver` records for the owner once the peer has been answered.
+enum OwnerRecord<'a> {
+    /// The words the node said to the peer, filed as the exchange.
+    Exchange(&'a str),
+    Escalated,
+    /// The original goes to the inbox with this reason.
+    Fallback(String),
+    /// A fallback whose next step is switching the envoy's model.
+    SwitchModel(String),
+    Refusal(&'a PeerRefusal),
+}
+
 struct HeldEscalation {
     id: String,
     reply_tx: oneshot::Sender<String>,
+}
+
+/// The state of the job the worker is running. `run_job` installs a fresh one per job
+/// and takes it out for the delivery, so nothing a run leaves behind reaches the next.
+struct CurrentRun {
+    /// Taken by the first `interrupt`, so a second finds nothing to cancel.
+    cancel: Option<CancellationToken>,
+    /// Taken by the first `interrupt` or `stop`.
+    abort: Option<AbortSignal>,
+    held: Option<HeldEscalation>,
+    /// The human's answers the held run took, in order. The peer hears them word for
+    /// word in place of whatever the run then comes to.
+    answers: Option<String>,
+    /// Raised by the run's model calls when a reply came with a provider refusal.
+    refused_after_output: Arc<AtomicBool>,
+    /// The reason the run's `envoy__refuse` call recorded, taken when its run ends.
+    refusal: Arc<Mutex<Option<String>>>,
+}
+
+impl CurrentRun {
+    fn new(cancel: CancellationToken, abort: AbortSignal) -> Self {
+        Self {
+            cancel: Some(cancel),
+            abort: Some(abort),
+            held: None,
+            answers: None,
+            refused_after_output: Arc::new(AtomicBool::new(false)),
+            refusal: Arc::new(Mutex::new(None)),
+        }
+    }
 }
 
 /// The result hooks of one run, resolved from the child context before the run so they
@@ -400,19 +610,9 @@ struct NoticeBound<'a> {
 pub(crate) struct EnvoyRunner {
     app: ArcSwap<AppState>,
     jobs: mpsc::Sender<EnvoyJob>,
-    held: Mutex<Option<HeldEscalation>>,
-    /// The human's answers a held run took, in order. The peer hears them word for word
-    /// in place of whatever the run then comes to.
-    consumed_answer: Mutex<Option<String>>,
-    /// Raised by the running job's model calls when a reply came with a provider
-    /// refusal, and taken by its delivery.
-    refused_after_output: Arc<AtomicBool>,
-    /// The reason the running job's `envoy__refuse` call recorded, taken when its run
-    /// ends.
-    refusal: Arc<Mutex<Option<String>>>,
+    /// `None` between jobs, and once a job's run is over and it is being delivered.
+    current: Mutex<Option<CurrentRun>>,
     cancel: CancellationToken,
-    current_abort: Mutex<Option<AbortSignal>>,
-    current_cancel: Mutex<Option<CancellationToken>>,
     worker: Mutex<Option<JoinHandle<()>>>,
     /// Whether a job runs only while a node is installed. Always so in production;
     /// tests that drive the runner without a node lift it.
@@ -443,13 +643,8 @@ impl EnvoyRunner {
         let runner = Arc::new(Self {
             app: ArcSwap::from(app),
             jobs,
-            held: Mutex::new(None),
-            consumed_answer: Mutex::new(None),
-            refused_after_output: Arc::new(AtomicBool::new(false)),
-            refusal: Arc::new(Mutex::new(None)),
+            current: Mutex::new(None),
             cancel: CancellationToken::new(),
-            current_abort: Mutex::new(None),
-            current_cancel: Mutex::new(None),
             worker: Mutex::new(None),
             node_required,
         });
@@ -510,7 +705,12 @@ impl EnvoyRunner {
     pub(crate) async fn stop(&self) {
         self.detach();
         self.cancel.cancel();
-        if let Some(abort) = self.current_abort.lock().take() {
+        let abort = self
+            .current
+            .lock()
+            .as_mut()
+            .and_then(|run| run.abort.take());
+        if let Some(abort) = abort {
             abort.set_ctrlc();
         }
         let worker = self.worker.lock().take();
@@ -549,15 +749,12 @@ impl EnvoyRunner {
     /// job releases its reservation.
     async fn run_job(self: &Arc<Self>, drive: &EnvoyDrive, job: EnvoyJob) {
         // Installed before anything else so an interrupt landing between the node
-        // check and the run, or while the agent loads, is honoured, not lost. Cancel
-        // first, then abort: the order `interrupt` takes them in.
+        // check and the run, or while the agent loads, is honoured, not lost.
         let abort = create_abort_signal();
         let cancel = self.cancel.child_token();
-        *self.current_cancel.lock() = Some(cancel.clone());
-        *self.current_abort.lock() = Some(abort.clone());
+        *self.current.lock() = Some(CurrentRun::new(cancel.clone(), abort.clone()));
         if self.node_required && self.app.load().mesh.get().is_none() {
-            *self.current_abort.lock() = None;
-            *self.current_cancel.lock() = None;
+            self.current.lock().take();
             debug!(
                 "Mesh {} {} from {} not run: the node is off",
                 job.message.kind,
@@ -586,10 +783,8 @@ impl EnvoyRunner {
             agent_id: format!("envoy-{}", &uuid::Uuid::new_v4().simple().to_string()[..8]),
             ..TerminalHooks::default()
         };
-        let (outcome, escalated) = match admitted {
+        let ran = match admitted {
             Err(refusal) => {
-                *self.current_abort.lock() = None;
-                *self.current_cancel.lock() = None;
                 debug!(
                     "Mesh {} {} from {} refused at run time: {}",
                     message.kind,
@@ -599,28 +794,24 @@ impl EnvoyRunner {
                 );
                 (EnvoyOutcome::Refused(refusal), false)
             }
-            Ok(()) => {
-                let result = match self
-                    .prepare(
-                        &message,
-                        &card,
-                        &mut terminal,
-                        abort,
-                        cancel.clone(),
-                        memory.as_ref(),
-                    )
-                    .await
-                {
-                    Ok(prepared) => self.drive(drive, prepared, &message).await,
-                    Err(_) if cancel.is_cancelled() => (EnvoyOutcome::Interrupted, false),
-                    Err(outcome) => (outcome, false),
-                };
-                *self.current_abort.lock() = None;
-                *self.current_cancel.lock() = None;
-                result
-            }
+            Ok(()) => match self
+                .prepare(
+                    &message,
+                    &card,
+                    &mut terminal,
+                    abort,
+                    cancel.clone(),
+                    memory.as_ref(),
+                )
+                .await
+            {
+                Ok(prepared) => self.drive(drive, prepared, &message).await,
+                Err(_) if cancel.is_cancelled() => (EnvoyOutcome::Interrupted, false),
+                Err(outcome) => (outcome, false),
+            },
         };
-        self.deliver(message, &card, outcome, escalated, terminal, memory)
+        let run = self.current.lock().take();
+        self.deliver(message, &card, ran, run, terminal, memory)
             .await;
         drop(reservation);
     }
@@ -715,8 +906,17 @@ impl EnvoyRunner {
         ctx.current_depth = 1;
         let queue = Arc::new(EscalationQueue::new());
         ctx.escalation_queue = Some(Arc::clone(&queue));
-        ctx.refused_after_output = Some(Arc::clone(&self.refused_after_output));
-        ctx.refusal = Some(Arc::clone(&self.refusal));
+        (ctx.refused_after_output, ctx.refusal) = self
+            .current
+            .lock()
+            .as_ref()
+            .map(|run| {
+                (
+                    Arc::clone(&run.refused_after_output),
+                    Arc::clone(&run.refusal),
+                )
+            })
+            .unzip();
         ctx.self_agent_id = Some(terminal.agent_id.clone());
         ctx.ensure_supervisor_with_jobs_cap(Some(0));
 
@@ -852,14 +1052,22 @@ impl EnvoyRunner {
                     };
                 }
                 res = &mut run => {
-                    let refusal = self.refusal.lock().take();
+                    let refusal = self
+                        .current
+                        .lock()
+                        .as_ref()
+                        .and_then(|current| current.refusal.lock().take());
                     let text = match res {
                         Ok(text) => text,
                         Err(err) => break run_error_outcome(&err),
                     };
                     // Once the owner's answer is taken it is the reply, so a refusal or
                     // the model's final text after it is not read.
-                    let answer = self.consumed_answer.lock().clone();
+                    let answer = self
+                        .current
+                        .lock()
+                        .as_ref()
+                        .and_then(|current| current.answers.clone());
                     if let Some(answer) = answer {
                         break EnvoyOutcome::Answered(answer);
                     }
@@ -901,7 +1109,7 @@ impl EnvoyRunner {
                 } => break EnvoyOutcome::Escalated { cut_short: false },
                 _ = poll.tick() => {
                     // A hold the human has answered is over; the run goes on.
-                    if hold_until.is_some() && self.held.lock().is_none() {
+                    if hold_until.is_some() && !self.holding() {
                         hold_until = None;
                     }
                     if hold_until.is_none()
@@ -927,7 +1135,7 @@ impl EnvoyRunner {
                             break EnvoyOutcome::Failed(err);
                         }
                         // The answer may have arrived while the notice was in flight.
-                        if hold_until.is_some() && self.held.lock().is_none() {
+                        if hold_until.is_some() && !self.holding() {
                             hold_until = None;
                         }
                         if hold.is_none() {
@@ -937,12 +1145,18 @@ impl EnvoyRunner {
                 }
             }
         };
-        self.held.lock().take();
-        // A run cut off before it finished leaves its refusal unread; the next job must
-        // not inherit it.
-        self.refusal.lock().take();
+        if let Some(run) = self.current.lock().as_mut() {
+            run.held.take();
+        }
         self.debit(&message.source_identity, &usage, prompt_estimate, &outcome);
         (outcome, escalated)
+    }
+
+    fn holding(&self) -> bool {
+        self.current
+            .lock()
+            .as_ref()
+            .is_some_and(|run| run.held.is_some())
     }
 
     /// Charges the run to the sender's window: the provider's figures when it reported
@@ -960,21 +1174,10 @@ impl EnvoyRunner {
         outcome: &EnvoyOutcome,
     ) {
         let snapshot = usage.snapshot();
-        let cut_off = matches!(
-            outcome,
-            EnvoyOutcome::TimedOut
-                | EnvoyOutcome::Interrupted
-                | EnvoyOutcome::Escalated { cut_short: true }
-        );
         let tokens = if snapshot.calls == 0 || snapshot.total_tokens() == 0 {
-            let answer = match outcome {
-                EnvoyOutcome::Answered(text) | EnvoyOutcome::Declined(text) => {
-                    text.len() as u64 / 4
-                }
-                _ => 0,
-            };
+            let answer = outcome.own_words().map_or(0, |text| text.len() as u64 / 4);
             prompt_estimate.saturating_add(answer)
-        } else if cut_off {
+        } else if outcome.cut_off() {
             snapshot.total_tokens().saturating_add(prompt_estimate)
         } else {
             snapshot.total_tokens()
@@ -1037,18 +1240,22 @@ impl EnvoyRunner {
             session_thread: bound.session_thread.to_string(),
         };
         let (wait, displaced) = {
-            let mut held = self.held.lock();
+            let mut current = self.current.lock();
             let wait = hold.map(|(reply_tx, wait)| {
-                *held = Some(HeldEscalation {
-                    id: message.message_id.clone(),
-                    reply_tx,
-                });
+                if let Some(run) = current.as_mut() {
+                    run.held = Some(HeldEscalation {
+                        id: message.message_id.clone(),
+                        reply_tx,
+                    });
+                }
                 wait
             });
             match store.upsert(record, now) {
                 Ok(displaced) => (wait, displaced),
                 Err(err) => {
-                    held.take();
+                    if let Some(run) = current.as_mut() {
+                        run.held.take();
+                    }
                     warn!(
                         "Mesh envoy could not file the escalated question {} from {}: {}",
                         message.message_id,
@@ -1168,65 +1375,27 @@ impl EnvoyRunner {
         &self,
         message: PeerMessage,
         card: &PeerCard,
-        outcome: EnvoyOutcome,
-        escalated: bool,
+        (outcome, escalated): (EnvoyOutcome, bool),
+        run: Option<CurrentRun>,
         terminal: TerminalHooks,
         memory: Option<RunMemory>,
     ) {
         let id = message.message_id.clone();
         let app = self.app.load();
-        // Always taken, so an answer consumed by this run can never be replayed to the
-        // next job's peer.
-        let human_answer = self
-            .consumed_answer
-            .lock()
-            .take()
-            .and_then(|text| display_text(&text, PEER_CONTENT_MAX_CHARS));
-        let refused_after_output = self.refused_after_output.swap(false, Ordering::Relaxed);
+        let (answers, refused_after_output) = run.map_or((None, false), |run| {
+            (
+                run.answers,
+                run.refused_after_output.load(Ordering::Relaxed),
+            )
+        });
+        let human_answer = answers.and_then(|text| display_text(&text, PEER_CONTENT_MAX_CHARS));
         // The filed question is settled only by the envoy's own last word on an
         // escalated run or by the human's; an escalation or a failure leaves it open.
-        let settles_question = human_answer.is_some()
-            || (escalated
-                && matches!(
-                    outcome,
-                    EnvoyOutcome::Answered(_) | EnvoyOutcome::Declined(_)
-                ));
-        let (reply_text, error) = match &outcome {
-            EnvoyOutcome::Answered(text) | EnvoyOutcome::Declined(text) => (text.clone(), None),
-            EnvoyOutcome::Escalated { .. } => (
-                format!("escalated to the human; no answer yet (ref {id})"),
-                None,
-            ),
-            EnvoyOutcome::TimedOut => (
-                TIMED_OUT_REPLY_TEXT.to_string(),
-                Some(format!("timed out after {ENVOY_RUN_TIMEOUT_SECS} s")),
-            ),
-            EnvoyOutcome::Interrupted => (
-                SHUTTING_DOWN_REPLY_TEXT.to_string(),
-                Some("shutting down".to_string()),
-            ),
-            EnvoyOutcome::Unavailable(reason) => (
-                UNAVAILABLE_REPLY_TEXT.to_string(),
-                Some(format!("unavailable: {reason}")),
-            ),
-            EnvoyOutcome::Failed(err) | EnvoyOutcome::ProviderFailed(err) => {
-                warn!("Mesh envoy run for {id} failed: {}", redact_hashes(err));
-                (UNAVAILABLE_REPLY_TEXT.to_string(), Some(err.clone()))
-            }
-            EnvoyOutcome::Refused(refusal) => (
-                refusal.reason.peer_text().to_string(),
-                Some(format!("refused: {}", refusal.reason.as_str())),
-            ),
-            EnvoyOutcome::ProviderRefused { category } => (
-                PROVIDER_REFUSAL_TEXT.to_string(),
-                Some(format!(
-                    "provider refusal: {}",
-                    refusal_category_label(category.as_deref())
-                )),
-            ),
-        };
-        let owed = match &outcome {
-            EnvoyOutcome::Refused(refusal) if message.via == PeerVia::StoreAndForward => app
+        let settles_question =
+            human_answer.is_some() || (escalated && outcome.own_words().is_some());
+        let (reply_text, error) = outcome.peer_text_and_error(&id);
+        let owed = match outcome.refusal() {
+            Some(refusal) if message.via == PeerVia::StoreAndForward => app
                 .mesh
                 .limits()
                 .claim_peer_reply(&message.source_identity, refusal.reason, Instant::now()),
@@ -1236,15 +1405,8 @@ impl EnvoyRunner {
             None
         } else {
             let said_something = !refused_after_output
-                && !matches!(outcome, EnvoyOutcome::ProviderRefused { .. })
-                && (human_answer.is_some()
-                    || matches!(
-                        outcome,
-                        EnvoyOutcome::Answered(_)
-                            | EnvoyOutcome::Declined(_)
-                            | EnvoyOutcome::Escalated { .. }
-                            | EnvoyOutcome::Refused(_)
-                    ));
+                && !outcome.provider_refused()
+                && (human_answer.is_some() || outcome.spoke_to_peer());
             if let Some(memory) = memory.filter(|_| said_something) {
                 // The sender's standing is judged again here, not at run start: an
                 // owner who blocked or untrusted it meanwhile had its threads forgotten,
@@ -1309,56 +1471,24 @@ impl EnvoyRunner {
         } else if settles_question {
             self.forget_question(&id);
         }
-        match (&outcome, &human_answer) {
-            (_, Some(text)) => app.mesh.record_envoy_exchange(&message, text),
-            (EnvoyOutcome::Answered(text) | EnvoyOutcome::Declined(text), None) => {
-                app.mesh.record_envoy_exchange(&message, text)
+        match outcome.owner_note(human_answer.as_deref()) {
+            OwnerRecord::Exchange(text) => app.mesh.record_envoy_exchange(&message, text),
+            OwnerRecord::Escalated => app.mesh.record_envoy_escalated(message, &id),
+            OwnerRecord::Fallback(reason) => app.mesh.record_envoy_fallback(message, &reason),
+            OwnerRecord::SwitchModel(reason) => {
+                app.mesh
+                    .record_envoy_fallback_with_next(message, &reason, SWITCH_MODEL_NEXT_STEP)
             }
-            (EnvoyOutcome::Escalated { .. }, None) => app.mesh.record_envoy_escalated(message, &id),
-            (EnvoyOutcome::TimedOut, None) => {
-                app.mesh.record_envoy_fallback(message, "envoy timed out")
-            }
-            (EnvoyOutcome::Interrupted, None) => {
-                app.mesh.record_envoy_fallback(message, "envoy interrupted")
-            }
-            (EnvoyOutcome::Unavailable(reason), None) => app
-                .mesh
-                .record_envoy_fallback(message, &format!("envoy unavailable: {reason}")),
-            (EnvoyOutcome::Failed(err), None) => app
-                .mesh
-                .record_envoy_fallback(message, &format!("envoy failed: {err}")),
-            (EnvoyOutcome::ProviderFailed(err), None) => app.mesh.record_envoy_fallback_with_next(
-                message,
-                &format!("envoy failed: {err}"),
-                SWITCH_MODEL_NEXT_STEP,
-            ),
-            (EnvoyOutcome::Refused(refusal), None) => {
-                app.mesh.record_envoy_refusal(message, refusal)
-            }
-            (EnvoyOutcome::ProviderRefused { category }, None) => {
-                app.mesh.record_envoy_fallback_with_next(
-                    message,
-                    &format!(
-                        "envoy declined (provider refusal: {})",
-                        refusal_category_label(category.as_deref())
-                    ),
-                    SWITCH_MODEL_NEXT_STEP,
-                )
-            }
+            OwnerRecord::Refusal(refusal) => app.mesh.record_envoy_refusal(message, refusal),
         }
         let mut extras = vec![
             ("COYOTE_AGENT_ID", terminal.agent_id),
             ("COYOTE_AGENT_NAME", ENVOY_AGENT_NAME.to_string()),
         ];
-        let (event, resolved) = match (&outcome, error) {
-            (
-                EnvoyOutcome::TimedOut
-                | EnvoyOutcome::Interrupted
-                | EnvoyOutcome::Escalated { cut_short: true },
-                _,
-            ) => (HookEvent::AgentInterrupted, terminal.interrupted),
-            (_, None) => (HookEvent::AgentCompleted, terminal.completed),
-            (_, Some(err)) => {
+        let (event, resolved) = match error {
+            _ if outcome.cut_off() => (HookEvent::AgentInterrupted, terminal.interrupted),
+            None => (HookEvent::AgentCompleted, terminal.completed),
+            Some(err) => {
                 extras.push(("COYOTE_AGENT_ERROR", err));
                 (HookEvent::AgentFailed, terminal.failed)
             }
@@ -1430,39 +1560,51 @@ impl EnvoySink for EnvoyRunner {
     }
 
     fn answer(&self, id: &str, text: &str) -> bool {
-        let mut held = self.held.lock();
-        if held.as_ref().is_none_or(|held| held.id != id) {
+        let mut current = self.current.lock();
+        let Some(run) = current
+            .as_mut()
+            .filter(|run| run.held.as_ref().is_some_and(|held| held.id == id))
+        else {
             return false;
-        }
+        };
         // Set before the send so the run can never deliver without it on record. A run
         // that asks more than once owes the peer every answer it took.
-        let earlier = self.consumed_answer.lock().clone();
-        *self.consumed_answer.lock() = Some(match &earlier {
+        let earlier = run.answers.clone();
+        run.answers = Some(match &earlier {
             Some(earlier) => format!("{earlier} / {text}"),
             None => text.to_string(),
         });
-        let taken = held
+        let taken = run
+            .held
             .take()
             .is_some_and(|held| held.reply_tx.send(text.to_string()).is_ok());
         if !taken {
-            *self.consumed_answer.lock() = earlier;
+            run.answers = earlier;
         }
         taken
     }
 
     fn holds(&self, id: &str) -> bool {
-        self.held.lock().as_ref().is_some_and(|held| held.id == id)
+        self.current
+            .lock()
+            .as_ref()
+            .and_then(|run| run.held.as_ref())
+            .is_some_and(|held| held.id == id)
     }
 
     fn interrupt(&self) {
-        if let Some(cancel) = self.current_cancel.lock().take() {
+        let mut current = self.current.lock();
+        let Some(run) = current.as_mut() else {
+            return;
+        };
+        if let Some(cancel) = run.cancel.take() {
             cancel.cancel();
         }
-        if let Some(abort) = self.current_abort.lock().take() {
+        if let Some(abort) = run.abort.take() {
             abort.set_ctrlc();
         }
         // Dropping the held reply sender frees the run waiting on the human's answer.
-        self.held.lock().take();
+        run.held.take();
     }
 }
 
@@ -1832,29 +1974,19 @@ pub(crate) fn envoy_reply(
     reply_text: String,
     message: &PeerMessage,
 ) -> Result<OutboundPeer, SendError> {
-    let (kind, disposition, reply_text) = match (outcome, human_answer) {
-        (_, Some(text)) => (
+    let (kind, disposition, reply_text) = match human_answer {
+        Some(text) => (
             PeerKind::Reply,
             Some(Disposition::Answered),
             text.to_string(),
         ),
-        (EnvoyOutcome::Answered(_), None) => {
-            (PeerKind::Reply, Some(Disposition::Answered), reply_text)
-        }
-        (EnvoyOutcome::Escalated { .. }, None) => (PeerKind::Message, None, reply_text),
-        (EnvoyOutcome::Refused(refusal), None) => {
-            return refusal_reply(&message.message_id, Some(message.thread()), refusal);
-        }
-        (
-            EnvoyOutcome::Declined(_)
-            | EnvoyOutcome::TimedOut
-            | EnvoyOutcome::Interrupted
-            | EnvoyOutcome::Unavailable(_)
-            | EnvoyOutcome::Failed(_)
-            | EnvoyOutcome::ProviderFailed(_)
-            | EnvoyOutcome::ProviderRefused { .. },
-            None,
-        ) => (PeerKind::Reply, Some(Disposition::Refused), reply_text),
+        None => match outcome.disposition() {
+            ReplyForm::Final(disposition) => (PeerKind::Reply, Some(disposition), reply_text),
+            ReplyForm::Escalation => (PeerKind::Message, None, reply_text),
+            ReplyForm::Refusal(refusal) => {
+                return refusal_reply(&message.message_id, Some(message.thread()), refusal);
+            }
+        },
     };
     let out = OutboundPeer::new(kind, &reply_text, None, Some(&message.message_id), None)?
         .with_thread(Some(message.thread().to_string()))?;
@@ -3069,6 +3201,113 @@ mod tests {
         runner.stop().await;
         assert_eq!(idle.count("envoy interrupted"), 1, "{:?}", idle.texts());
         assert_eq!(reply_contents(&app), ["the second answer"]);
+        source.remove_dir();
+    }
+
+    /// Everything a run leaves on the runner (the human's answer it took, a refusal, a
+    /// provider refusal after output and a hold still open) stays with that run: the
+    /// next job starts with none of it and gets its own answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_run_leaves_none_of_its_state_to_the_next_job() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-run-isolation");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let first_started = Arc::new(AtomicBool::new(false));
+        let first_release = Arc::new(AtomicBool::new(false));
+        let second_started = Arc::new(AtomicBool::new(false));
+        let second_release = Arc::new(AtomicBool::new(false));
+        // The refusal and the refused-after-output flag the second run's context began with.
+        let seen = Arc::new(Mutex::new(None::<(Option<String>, bool)>));
+        let runner = EnvoyRunner::start_with(Arc::clone(&app), {
+            let first_started = Arc::clone(&first_started);
+            let first_release = Arc::clone(&first_release);
+            let second_started = Arc::clone(&second_started);
+            let second_release = Arc::clone(&second_release);
+            let seen = Arc::clone(&seen);
+            drive_of(move |ctx, input, _| {
+                let first_started = Arc::clone(&first_started);
+                let first_release = Arc::clone(&first_release);
+                let second_started = Arc::clone(&second_started);
+                let second_release = Arc::clone(&second_release);
+                let seen = Arc::clone(&seen);
+                async move {
+                    let mut ctx = ctx;
+                    let (started, release) = if input.text().contains("first") {
+                        call_refuse(&mut ctx, "stale reason").await;
+                        if let Some(flag) = &ctx.refused_after_output {
+                            flag.store(true, Ordering::SeqCst);
+                        }
+                        (first_started, first_release)
+                    } else {
+                        *seen.lock() = Some((
+                            ctx.refusal.as_ref().and_then(|slot| slot.lock().clone()),
+                            ctx.refused_after_output
+                                .as_ref()
+                                .is_some_and(|flag| flag.load(Ordering::SeqCst)),
+                        ));
+                        (second_started, second_release)
+                    };
+                    started.store(true, Ordering::SeqCst);
+                    while !release.load(Ordering::SeqCst) {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                    Ok("the second answer".to_string())
+                }
+            })
+        });
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-iso-1", "the first ask").message);
+        wait_until("the first run to start", || {
+            first_started.load(Ordering::SeqCst)
+        })
+        .await;
+        let (answered_tx, _answered_rx) = oneshot::channel();
+        let (open_tx, _open_rx) = oneshot::channel();
+        if let Some(run) = runner.current.lock().as_mut() {
+            run.held = Some(HeldEscalation {
+                id: "held-1".into(),
+                reply_tx: answered_tx,
+            });
+        }
+        assert!(runner.answer("held-1", "the owner's word"));
+        if let Some(run) = runner.current.lock().as_mut() {
+            run.held = Some(HeldEscalation {
+                id: "held-2".into(),
+                reply_tx: open_tx,
+            });
+        }
+        first_release.store(true, Ordering::SeqCst);
+        wait_until("the first reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 2
+        })
+        .await;
+
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-iso-2", "the second ask").message);
+        wait_until("the second run to start", || {
+            second_started.load(Ordering::SeqCst)
+        })
+        .await;
+        assert!(!runner.holds("held-2"));
+        let fresh = runner
+            .current
+            .lock()
+            .as_ref()
+            .is_some_and(|run| run.held.is_none() && run.answers.is_none());
+        assert!(fresh, "the second run inherited a hold or an answer");
+        assert_eq!(*seen.lock(), Some((None, false)));
+        second_release.store(true, Ordering::SeqCst);
+        wait_until("the second reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 4
+        })
+        .await;
+        runner.stop().await;
+        assert_eq!(
+            reply_contents(&app),
+            ["the owner's word", "the second answer"]
+        );
         source.remove_dir();
     }
 
@@ -4430,15 +4669,23 @@ mod tests {
             );
             let (reply_tx, reply_rx) = oneshot::channel();
             drop(reply_rx);
-            *runner.held.lock() = Some(HeldEscalation {
-                id: "q-1".into(),
-                reply_tx,
+            *runner.current.lock() = Some(CurrentRun {
+                held: Some(HeldEscalation {
+                    id: "q-1".into(),
+                    reply_tx,
+                }),
+                answers: Some("a".into()),
+                ..CurrentRun::new(CancellationToken::new(), create_abort_signal())
             });
-            *runner.consumed_answer.lock() = Some("a".into());
 
             assert!(!runner.answer("q-1", "b"));
 
-            assert_eq!(runner.consumed_answer.lock().as_deref(), Some("a"));
+            let answers = runner
+                .current
+                .lock()
+                .as_ref()
+                .and_then(|run| run.answers.clone());
+            assert_eq!(answers.as_deref(), Some("a"));
             runner.stop().await;
         }
     }
@@ -7272,7 +7519,11 @@ mod tests {
                 .is_ok()
         );
         wait_until("the run's cancel token to be installed", || {
-            runner.current_cancel.lock().is_some()
+            runner
+                .current
+                .lock()
+                .as_ref()
+                .is_some_and(|run| run.cancel.is_some())
         })
         .await;
         runner.interrupt();
@@ -12381,7 +12632,11 @@ mod tests {
             let turns = turns_of(&store, &PEER_IDENTITY, "q-1");
             assert!(turns.is_empty(), "{turns:?}");
             assert!(
-                !runner.refused_after_output.load(Ordering::Relaxed),
+                runner
+                    .current
+                    .lock()
+                    .as_ref()
+                    .is_none_or(|run| !run.refused_after_output.load(Ordering::Relaxed)),
                 "the next job starts clear"
             );
             source.remove_dir();
