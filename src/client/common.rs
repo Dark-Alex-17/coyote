@@ -1978,6 +1978,7 @@ fn prompt_input_string(
 #[cfg(test)]
 pub(crate) mod test_fakes {
     use super::*;
+    use futures_util::future::BoxFuture;
 
     /// A provider that answers every request with one fixed text and no
     /// tool calls, so a turn loop driven by it ends after a single round:
@@ -2114,6 +2115,75 @@ pub(crate) mod test_fakes {
             _data: ChatCompletionsData,
         ) -> Result<()> {
             bail!("the recording client does not stream")
+        }
+    }
+
+    pub(crate) type ProviderStreamFn =
+        for<'a> fn(RequestBuilder, &'a mut SseHandler) -> BoxFuture<'a, Result<()>>;
+
+    /// A provider whose streaming path runs one real provider's stream parser on
+    /// the response to `request`, typically a mock server's canned body. It
+    /// serves one streaming call.
+    pub(crate) struct ProviderStreamClient {
+        config: AppConfig,
+        model: Model,
+        request: Mutex<Option<RequestBuilder>>,
+        stream: ProviderStreamFn,
+    }
+
+    impl ProviderStreamClient {
+        pub(crate) fn new(request: RequestBuilder, stream: ProviderStreamFn) -> Self {
+            Self {
+                config: AppConfig::default(),
+                model: Model::default(),
+                request: Mutex::new(Some(request)),
+                stream,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Client for ProviderStreamClient {
+        fn app_config(&self) -> &AppConfig {
+            &self.config
+        }
+
+        fn extra_config(&self) -> Option<&ExtraConfig> {
+            None
+        }
+
+        fn patch_config(&self) -> Option<&RequestPatch> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            "provider-stream"
+        }
+
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn chat_completions_inner(
+            &self,
+            _client: &ReqwestClient,
+            _data: ChatCompletionsData,
+        ) -> Result<ChatCompletionsOutput> {
+            bail!("the provider stream client only streams")
+        }
+
+        async fn chat_completions_streaming_inner(
+            &self,
+            _client: &ReqwestClient,
+            handler: &mut SseHandler,
+            _data: ChatCompletionsData,
+        ) -> Result<()> {
+            let request = self
+                .request
+                .lock()
+                .take()
+                .context("the provider stream client serves one call")?;
+            (self.stream)(request, handler).await
         }
     }
 }

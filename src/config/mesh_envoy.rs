@@ -12489,11 +12489,60 @@ mod tests {
 
     mod refusal_memory_tests {
         use super::*;
+        use crate::client::call_chat_completions_streaming;
 
         fn cyber() -> ProviderRefusal {
             ProviderRefusal {
                 category: Some("cyber".into()),
                 explanation: None,
+            }
+        }
+
+        /// A provider that streams "Port 22 is open." and then ends the stream on a
+        /// refusal.
+        struct RefusingStreamClient {
+            config: AppConfig,
+            model: Model,
+        }
+
+        #[async_trait::async_trait]
+        impl Client for RefusingStreamClient {
+            fn app_config(&self) -> &AppConfig {
+                &self.config
+            }
+
+            fn extra_config(&self) -> Option<&ExtraConfig> {
+                None
+            }
+
+            fn patch_config(&self) -> Option<&RequestPatch> {
+                None
+            }
+
+            fn name(&self) -> &str {
+                "refusing-stream"
+            }
+
+            fn model(&self) -> &Model {
+                &self.model
+            }
+
+            async fn chat_completions_inner(
+                &self,
+                _client: &reqwest::Client,
+                _data: ChatCompletionsData,
+            ) -> Result<ChatCompletionsOutput> {
+                anyhow::bail!("this client only streams")
+            }
+
+            async fn chat_completions_streaming_inner(
+                &self,
+                _client: &reqwest::Client,
+                handler: &mut SseHandler,
+                _data: ChatCompletionsData,
+            ) -> Result<()> {
+                handler.text("Port 22 is open.")?;
+                handler.refusal(cyber())
             }
         }
 
@@ -12625,6 +12674,56 @@ mod tests {
                     .is_none_or(|run| !run.usage.snapshot().refused_after_output),
                 "the next job starts clear"
             );
+            source.remove_dir();
+        }
+
+        /// The streaming twin of the case above: text streamed before the refusal is
+        /// sent, and the thread remembers nothing of the run.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_streamed_reply_that_ended_on_a_refusal_is_sent_but_not_remembered() {
+            let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-streamed-refusal");
+            let (source, _source) = stub_envoy_source();
+            let tmp = TempDir::new("mesh-envoy-memory-streamed-refusal");
+            let app = test_app();
+            let store = memory_for(&app, &tmp);
+            let idle = RecordingIdleSink::attach(&app);
+            let client = Arc::new(RefusingStreamClient {
+                config: AppConfig::default(),
+                model: Model::from_config("refusing", &[ModelData::new("refusing")]).remove(0),
+            });
+            let runner = EnvoyRunner::start_with(
+                Arc::clone(&app),
+                drive_of(move |ctx, input, abort| {
+                    let client = Arc::clone(&client);
+                    async move {
+                        let mut ctx = ctx;
+                        let (output, _) = call_chat_completions_streaming(
+                            &input,
+                            client.as_ref(),
+                            &mut ctx,
+                            abort,
+                        )
+                        .await?;
+                        Ok(output)
+                    }
+                }),
+            );
+            assert!(
+                runner
+                    .accept(threaded_job(&PEER_IDENTITY, "q-1", "t-1", "scan a port"))
+                    .is_ok()
+            );
+            wait_until("the reply to land", || {
+                idle.has("envoy replied: Port 22 is open.")
+            })
+            .await;
+            runner.stop().await;
+
+            let turns = turns_of(&store, &PEER_IDENTITY, "t-1");
+            assert!(turns.is_empty(), "{turns:?}");
+            let turns = turns_of(&store, &PEER_IDENTITY, "q-1");
+            assert!(turns.is_empty(), "{turns:?}");
             source.remove_dir();
         }
     }
