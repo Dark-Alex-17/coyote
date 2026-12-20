@@ -530,7 +530,7 @@ fn list_todo_renders_a_mixed_tree_with_indentation_and_info_hides_removed() {
         ],
         "the pop-up over the mixed tree",
     );
-    // Down to gamma (row 3), then delta (row 4).
+    // Three rows down from alpha is delta, which went with gamma's removal.
     for _ in 0..3 {
         pty.send(b"j").unwrap();
         pty.read_for(Duration::from_millis(150));
