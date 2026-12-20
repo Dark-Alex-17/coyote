@@ -9299,7 +9299,7 @@ pub(crate) mod network {
                 branch: Some("b".repeat(BRANCH_MAX_CHARS + 50)),
             });
             snapshot.todo.goal = "g".repeat(TODO_GOAL_MAX_CHARS + 50);
-            snapshot.todo.add("one");
+            snapshot.todo.add("one", None).unwrap();
             Self {
                 snapshot: Some(snapshot),
                 objective_override: None,

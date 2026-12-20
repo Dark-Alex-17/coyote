@@ -1634,7 +1634,7 @@ mod tests {
             let at = start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1);
             {
                 let mut turn = ctx.write();
-                turn.edit_todos(|t| t.add("write the seam"));
+                turn.edit_todos(|t| t.add("write the seam", None)).unwrap();
                 driver.maybe_refresh_in_turn(&turn, at, model.fetch(FIXED_DIGEST));
             }
             wait_for_task(&mut driver).await;
@@ -1805,7 +1805,7 @@ mod tests {
             {
                 let mut turn = ctx.write();
                 assert!(turn.enter_delegate_turn());
-                turn.edit_todos(|t| t.add("write the seam"));
+                turn.edit_todos(|t| t.add("write the seam", None)).unwrap();
                 driver.maybe_refresh_in_turn(
                     &turn,
                     start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1),
@@ -1851,7 +1851,7 @@ mod tests {
                     "nothing changed since the last digest"
                 );
 
-                turn.edit_todos(|t| t.add("write the seam"));
+                turn.edit_todos(|t| t.add("write the seam", None)).unwrap();
                 driver.maybe_refresh_in_turn(
                     &turn,
                     start + MESH_DIGEST_MIN_INTERVAL / 2,
@@ -1873,7 +1873,7 @@ mod tests {
 
             {
                 let mut turn = ctx.write();
-                turn.edit_todos(|t| t.mark_done(1));
+                turn.edit_todos(|t| t.mark_done(1)).unwrap();
                 driver.maybe_refresh_in_turn(
                     &turn,
                     after_interval + Duration::from_secs(1),
@@ -1915,7 +1915,7 @@ mod tests {
             let in_turn_at = start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1);
             {
                 let mut turn = ctx.write();
-                turn.edit_todos(|t| t.add("write the seam"));
+                turn.edit_todos(|t| t.add("write the seam", None)).unwrap();
                 driver.maybe_refresh_in_turn(&turn, in_turn_at, model.fetch(FIXED_DIGEST));
             }
             wait_for_task(&mut driver).await;
@@ -1958,7 +1958,7 @@ mod tests {
         async fn the_first_turn_seeded_as_the_repl_does_digests_in_turn() {
             let mut ctx = test_ctx(MeshBrief::Auto);
             add_n_turns(&mut ctx, 4);
-            ctx.edit_todos(|t| t.add("write the seam"));
+            ctx.edit_todos(|t| t.add("write the seam", None)).unwrap();
             let model = Arc::new(FakeModel::default());
             let mut driver = MeshDigestDriver::without_node_gate();
             let now = Instant::now();
@@ -1977,7 +1977,7 @@ mod tests {
         async fn a_busy_driver_skips_the_progress_point() {
             let mut ctx = test_ctx(MeshBrief::Auto);
             add_n_turns(&mut ctx, 4);
-            ctx.edit_todos(|t| t.add("write the seam"));
+            ctx.edit_todos(|t| t.add("write the seam", None)).unwrap();
             let hook = Arc::new(parking_lot::Mutex::new(
                 MeshDigestDriver::without_node_gate(),
             ));
@@ -2011,7 +2011,7 @@ mod tests {
             let mut ctx = test_ctx(MeshBrief::Auto);
             Arc::get_mut(&mut ctx.app).unwrap().mesh = Arc::new(MeshSlot::without_node_gate());
             add_n_turns(&mut ctx, 4);
-            ctx.edit_todos(|t| t.add("write the seam"));
+            ctx.edit_todos(|t| t.add("write the seam", None)).unwrap();
             let shared_ctx = shared(ctx);
             let model = Arc::new(FakeModel::default());
             let mut driver = MeshDigestDriver::without_node_gate();
@@ -2031,7 +2031,7 @@ mod tests {
 
                 mesh_progress_point(&ctx);
                 assert!(hook.driver.lock().task.is_none(), "nothing changed yet");
-                ctx.edit_todos(|t| t.mark_done(1));
+                ctx.edit_todos(|t| t.mark_done(1)).unwrap();
                 mesh_progress_point(&ctx);
                 assert!(
                     ctx.app.mesh.pending_progress_for_tests().is_some(),

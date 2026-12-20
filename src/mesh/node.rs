@@ -9207,7 +9207,7 @@ mod tests {
         let mut manual = snapshot_fixture();
         manual.brief.mode = MeshBrief::Manual;
         manual.todo.goal = "ship it".into();
-        manual.todo.add("write the seam");
+        manual.todo.add("write the seam", None).unwrap();
         slot.publish_digest(Some(Digest {
             text: "- from the digest".into(),
             generated_at: SystemTime::now(),

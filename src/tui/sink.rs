@@ -1235,7 +1235,7 @@ mod tests {
             todos: vec![TodoItem {
                 id: 1,
                 desc: "write the test".to_string(),
-                done: false,
+                ..Default::default()
             }],
         };
         sink.on_event(&Event::TodoUpdated { list: list.clone() });

@@ -2406,7 +2406,7 @@ impl RequestContext {
             );
         }
 
-        if self.todo.list().is_empty() {
+        if self.todo.list().model_view_is_empty() {
             return Ok("No todos in the running list.\n".to_string());
         }
 
@@ -10447,14 +10447,15 @@ impl RequestContext {
             .clone()
             .unwrap_or_else(|| SUMMARY_CONTEXT_PROMPT.into());
 
-        let todo_prefix = if self.auto_continue_config().enabled && !self.todo.list().is_empty() {
-            format!(
-                "[ACTIVE TODO LIST]\n{}\n\n",
-                self.todo.list().render_for_model()
-            )
-        } else {
-            String::new()
-        };
+        let todo_prefix =
+            if self.auto_continue_config().enabled && !self.todo.list().model_view_is_empty() {
+                format!(
+                    "[ACTIVE TODO LIST]\n{}\n\n",
+                    self.todo.list().render_for_model()
+                )
+            } else {
+                String::new()
+            };
 
         let loaded_before = self.skill_registry.loaded_names();
         let skills_section = self
@@ -12749,14 +12750,20 @@ mod tests {
     fn edit_todos_publishes_root_list_changes_and_syncs_saved_changes() {
         const PROBE: &str = "edit-todos-probe-x7x";
         type Edit = fn(&mut TodoState);
-        let edits: [(&str, Edit, bool, bool); 3] = [
+        let edits: [(&str, Edit, bool, bool); 4] = [
             (
                 "list change",
                 |t| {
-                    t.add("edit-todos-added-x7x");
+                    t.add("edit-todos-added-x7x", None).unwrap();
                 },
                 true,
                 true,
+            ),
+            (
+                "rejected edit",
+                |t| assert!(t.add("edit-todos-added-x7x", Some(99)).is_err()),
+                false,
+                false,
             ),
             ("pause-only change", |t| t.pause("why"), false, true),
             ("no change", |_| {}, false, false),
@@ -12771,7 +12778,7 @@ mod tests {
                         ctx.self_agent_id = Some("agent-todo-x7x".into());
                     }
                     let mut list = TodoList::new("g");
-                    list.add(PROBE);
+                    list.add(PROBE, None).unwrap();
                     ctx.edit_todos(|t| t.adopt(TodoState::from_saved(list, None)));
                     if with_session {
                         // A YAML round trip yields a clean session that already
@@ -21837,14 +21844,26 @@ mod tests {
     }
 
     #[test]
+    fn todo_info_returns_empty_message_when_every_item_is_removed() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Map Labs"));
+        ctx.edit_todos(|t| t.add("Discover columns", None)).unwrap();
+        ctx.edit_todos(|t| t.remove(1, "not needed")).unwrap();
+
+        assert!(!ctx.todo().list().is_empty());
+        assert_eq!(ctx.todo_info().unwrap(), "No todos in the running list.\n");
+    }
+
+    #[test]
     fn todo_info_renders_running_list() {
         let mut ctx = create_test_ctx();
         ctx.update_app_config(|app| app.auto_continue = true);
         ctx.edit_todos(|t| t.init("Map Labs"));
-        ctx.edit_todos(|t| t.add("Discover columns"));
-        ctx.edit_todos(|t| t.add("Write report"));
+        ctx.edit_todos(|t| t.add("Discover columns", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Write report", None)).unwrap();
 
-        ctx.edit_todos(|t| t.mark_done(1));
+        ctx.edit_todos(|t| t.mark_done(1)).unwrap();
 
         let info = ctx.todo_info().unwrap();
         assert!(
@@ -28344,7 +28363,7 @@ mod tests {
         ctx.session = Some(Session::default());
 
         ctx.edit_todos(|t| t.init("Ship feature"));
-        let id = ctx.edit_todos(|t| t.add("Write code"));
+        let id = ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
         {
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.todo_list().goal, "Ship feature");
@@ -28352,7 +28371,7 @@ mod tests {
             assert!(session.dirty());
         }
 
-        ctx.edit_todos(|t| t.mark_done(id));
+        ctx.edit_todos(|t| t.mark_done(id)).unwrap();
         assert!(ctx.session.as_ref().unwrap().todo_list().todos[0].done);
 
         ctx.edit_todos(|t| t.pause("Need credentials"));
@@ -28398,7 +28417,7 @@ mod tests {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         ctx.edit_todos(|t| t.init("Ship feature"));
-        ctx.edit_todos(|t| t.add(PROBE));
+        ctx.edit_todos(|t| t.add(PROBE, None)).unwrap();
         ctx.edit_todos(|t| t.pause("Which database?"));
         let session_path = ctx.session_file("same-todos");
         ensure_parent_exists(&session_path).unwrap();
@@ -28424,7 +28443,7 @@ mod tests {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         ctx.edit_todos(|t| t.init("stale goal"));
-        ctx.edit_todos(|t| t.add("stale task"));
+        ctx.edit_todos(|t| t.add("stale task", None)).unwrap();
         ctx.edit_todos(|t| t.pause("stale question"));
         let session_path = ctx.session_file("plain");
         ensure_parent_exists(&session_path).unwrap();
@@ -28447,7 +28466,7 @@ mod tests {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         ctx.edit_todos(|t| t.init("Ship feature"));
-        ctx.edit_todos(|t| t.add("Write code"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
         ctx.edit_todos(|t| t.pause("Which database?"));
         let app = ctx.app.config.clone();
 
@@ -33495,7 +33514,7 @@ mod tests {
         // No session attached: use_agent bails on an existing one, so the
         // pre-agent state only ever lives on the bare ctx.
         ctx.edit_todos(|t| t.init("pre-agent goal"));
-        ctx.edit_todos(|t| t.add("pre-agent task"));
+        ctx.edit_todos(|t| t.add("pre-agent task", None)).unwrap();
         ctx.edit_todos(|t| t.pause("pre-agent question"));
 
         let app = ctx.app.config.clone();

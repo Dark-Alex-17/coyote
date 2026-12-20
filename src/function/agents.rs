@@ -14893,7 +14893,7 @@ mod tests {
     fn todo_continuation_fires_for_child_with_incomplete_todos() {
         let mut ctx = auto_continue_ctx();
         ctx.edit_todos(|t| t.init("ship feature"));
-        ctx.edit_todos(|t| t.add("build the thing"));
+        ctx.edit_todos(|t| t.add("build the thing", None)).unwrap();
 
         let prompt = todo_continuation_prompt(&mut ctx).expect("child should auto-continue");
 
@@ -14907,13 +14907,13 @@ mod tests {
         // All todos complete → run may end.
         let mut ctx = auto_continue_ctx();
         ctx.edit_todos(|t| t.init("ship feature"));
-        let id = ctx.edit_todos(|t| t.add("build the thing"));
-        ctx.edit_todos(|t| t.mark_done(id));
+        let id = ctx.edit_todos(|t| t.add("build the thing", None)).unwrap();
+        ctx.edit_todos(|t| t.mark_done(id)).unwrap();
         assert!(todo_continuation_prompt(&mut ctx).is_none());
 
         // Defense-in-depth: children cannot call todo__pause, but a set flag
         // must still stop the continuation loop.
-        ctx.edit_todos(|t| t.add("deploy the thing"));
+        ctx.edit_todos(|t| t.add("deploy the thing", None)).unwrap();
         ctx.edit_todos(|t| t.pause("blocked on credentials"));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
         ctx.edit_todos(|t| t.resume());
@@ -14927,7 +14927,7 @@ mod tests {
         // Auto-continue disabled → run may end even with incomplete todos.
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
         ctx.edit_todos(|t| t.init("ship feature"));
-        ctx.edit_todos(|t| t.add("build the thing"));
+        ctx.edit_todos(|t| t.add("build the thing", None)).unwrap();
         assert!(todo_continuation_prompt(&mut ctx).is_none());
     }
 

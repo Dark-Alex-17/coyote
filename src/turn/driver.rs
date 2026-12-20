@@ -898,7 +898,7 @@ mod tests {
     #[serial]
     fn pause_banner_is_published_as_an_auto_continue_notice() {
         let mut ctx = silent_ctx();
-        ctx.edit_todos(|t| t.add("pending work"));
+        ctx.edit_todos(|t| t.add("pending work", None)).unwrap();
         ctx.edit_todos(|t| t.pause("probe-pause-x7x"));
         let sink = RecordingSink::install();
 
@@ -926,7 +926,7 @@ mod tests {
     #[serial]
     fn a_child_context_notice_carries_its_agent_id_and_depth() {
         let mut ctx = silent_child_ctx("child-notice-x7x");
-        ctx.edit_todos(|t| t.add("pending work"));
+        ctx.edit_todos(|t| t.add("pending work", None)).unwrap();
         ctx.edit_todos(|t| t.pause("probe-child-pause-x7x"));
         let sink = RecordingSink::install();
 
@@ -967,7 +967,7 @@ mod tests {
     #[serial]
     async fn repl_turn_publishes_the_pause_banner_when_auto_continue_is_paused() {
         let mut ctx = silent_ctx();
-        ctx.edit_todos(|t| t.add("pending work"));
+        ctx.edit_todos(|t| t.add("pending work", None)).unwrap();
         ctx.edit_todos(|t| t.pause("probe-driver-pause-x7x"));
         let mut runner = completion_runner(|_input, _ctx, _abort| {
             boxed_completion(async { Ok(("done".to_string(), vec![])) })
@@ -1003,8 +1003,8 @@ mod tests {
             app.dry_run = true;
         });
         ctx.edit_todos(|t| t.init("Ship feature"));
-        ctx.edit_todos(|t| t.add("Write code"));
-        ctx.edit_todos(|t| t.add("Write tests"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Write tests", None)).unwrap();
         ctx
     }
 

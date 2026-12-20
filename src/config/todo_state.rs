@@ -3,7 +3,7 @@
 //! One per RequestContext. The session saves the list and the pause, not the
 //! count.
 
-use super::todo::TodoList;
+use super::todo::{TodoError, TodoList};
 
 /// What the context's config says about auto-continue, resolved once.
 pub struct ContinuePolicy {
@@ -77,17 +77,24 @@ impl TodoState {
         std::mem::replace(&mut self.list, TodoList::new(goal))
     }
 
-    pub fn add(&mut self, task: &str) -> usize {
+    pub fn add(&mut self, task: &str, parent: Option<usize>) -> Result<usize, TodoError> {
+        let id = self.list.add(task, parent)?;
         self.list_rev += 1;
-        self.list.add(task)
+        Ok(id)
     }
 
-    pub fn mark_done(&mut self, id: usize) -> bool {
-        let marked = self.list.mark_done(id);
-        if marked {
-            self.list_rev += 1;
-        }
-        marked
+    pub fn mark_done(&mut self, id: usize) -> Result<(), TodoError> {
+        self.list.mark_done(id)?;
+        self.list_rev += 1;
+        Ok(())
+    }
+
+    /// Returns the removed ids, `id` first.
+    #[allow(dead_code)] // TASK-1184 adds the todo__remove caller
+    pub fn remove(&mut self, id: usize, reason: &str) -> Result<Vec<usize>, TodoError> {
+        let removed = self.list.remove(id, reason)?;
+        self.list_rev += 1;
+        Ok(removed)
     }
 
     /// Returns the dropped list.
@@ -170,7 +177,7 @@ mod tests {
     fn populated() -> TodoState {
         let mut state = TodoState::default();
         state.init("Ship feature");
-        state.add("Write code");
+        state.add("Write code", None).unwrap();
         state.pause("Which database?");
         state.set_continues(2);
         state
@@ -217,7 +224,7 @@ mod tests {
     fn adopt_replaces_list_and_pause_and_zeroes_the_count() {
         let mut state = populated();
         let mut saved_list = TodoList::new("Saved goal");
-        saved_list.add("Saved task");
+        saved_list.add("Saved task", None).unwrap();
         let mut saved = TodoState::from_saved(saved_list.clone(), Some("Saved question".into()));
         saved.set_continues(5);
 
@@ -298,7 +305,7 @@ mod tests {
                 true,
                 || {
                     let mut state = active();
-                    assert!(state.mark_done(1));
+                    state.mark_done(1).unwrap();
                     state
                 },
                 false,
@@ -367,12 +374,31 @@ mod tests {
             (
                 "add",
                 |t| {
-                    t.add("task");
+                    t.add("task", None).unwrap();
                 },
                 true,
             ),
-            ("mark_done", |t| assert!(t.mark_done(1)), true),
-            ("mark_done missing", |t| assert!(!t.mark_done(99)), false),
+            (
+                "add under a missing parent",
+                |t| assert!(t.add("task", Some(99)).is_err()),
+                false,
+            ),
+            ("mark_done", |t| t.mark_done(1).unwrap(), true),
+            (
+                "mark_done missing",
+                |t| assert!(t.mark_done(99).is_err()),
+                false,
+            ),
+            (
+                "remove",
+                |t| assert_eq!(t.remove(1, "why"), Ok(vec![1])),
+                true,
+            ),
+            (
+                "remove missing",
+                |t| assert!(t.remove(99, "why").is_err()),
+                false,
+            ),
             ("pause", |t| t.pause("why"), false),
             ("resume", TodoState::resume, false),
             ("end_turn", TodoState::end_turn, false),

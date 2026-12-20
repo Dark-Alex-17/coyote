@@ -3454,11 +3454,12 @@ fn todo_items() -> Vec<crate::config::todo::TodoItem> {
             id: 1,
             desc: "wire the panel".to_string(),
             done: true,
+            ..Default::default()
         },
         TodoItem {
             id: 2,
             desc: "snapshot it narrow".to_string(),
-            done: false,
+            ..Default::default()
         },
     ]
 }
@@ -6446,7 +6447,7 @@ fn a_long_todo_list_scrolls_by_alt_page_keys_and_the_wheel_over_it() {
         .map(|id| TodoItem {
             id,
             desc: format!("step {id}"),
-            done: false,
+            ..Default::default()
         })
         .collect();
     harness
@@ -6510,7 +6511,7 @@ fn numbered_todos(count: usize) -> Vec<crate::config::todo::TodoItem> {
         .map(|id| crate::config::todo::TodoItem {
             id,
             desc: format!("step {id}"),
-            done: false,
+            ..Default::default()
         })
         .collect()
 }
@@ -6634,7 +6635,7 @@ fn a_long_todo_item_wraps_whole_in_the_popup() {
         vec![TodoItem {
             id: 1,
             desc: words.join(" "),
-            done: false,
+            ..Default::default()
         }],
     )));
     harness.app.handle_key(alt(KeyCode::Char('x')));
@@ -6698,18 +6699,19 @@ fn the_todo_popup_snapshots() {
                     id: 1,
                     desc: "wire the panel".to_string(),
                     done: true,
+                    ..Default::default()
                 },
                 TodoItem {
                     id: 2,
                     desc: "snapshot the pop-up at two sizes, so the long item shows how \
                            it wraps under its own text"
                         .to_string(),
-                    done: false,
+                    ..Default::default()
                 },
                 TodoItem {
                     id: 3,
                     desc: "ship it".to_string(),
-                    done: false,
+                    ..Default::default()
                 },
             ],
         ));

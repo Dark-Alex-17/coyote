@@ -128,7 +128,7 @@ mod tests {
         ctx.edit_todos(|t| {
             t.init("ship it");
         });
-        ctx.edit_todos(|t| t.add("write the seam"));
+        ctx.edit_todos(|t| t.add("write the seam", None)).unwrap();
         let state = TurnState::working_now();
 
         let snap = ctx.mesh_snapshot(state);
@@ -533,11 +533,11 @@ mod progress_point_tests {
         publish_mesh_snapshot(&ctx, TurnState::working_now());
         let start = Instant::now();
 
-        ctx.edit_todos(|t| t.add("first"));
+        ctx.edit_todos(|t| t.add("first", None)).unwrap();
         mesh_progress_point_at(&ctx, start);
         assert_eq!(published(&ctx).todo.todos.len(), 1);
 
-        ctx.edit_todos(|t| t.add("second"));
+        ctx.edit_todos(|t| t.add("second", None)).unwrap();
         mesh_progress_point_at(
             &ctx,
             start + MESH_PROGRESS_MIN_INTERVAL - Duration::from_millis(1),
@@ -553,7 +553,7 @@ mod progress_point_tests {
         let mut ctx = todo_ctx();
         let working = TurnState::working_now();
         publish_mesh_snapshot(&ctx, working);
-        ctx.edit_todos(|t| t.add("first"));
+        ctx.edit_todos(|t| t.add("first", None)).unwrap();
 
         mesh_progress_point_at(&ctx, Instant::now());
 
@@ -624,13 +624,13 @@ mod progress_point_tests {
     async fn a_throttled_change_is_published_when_the_interval_ends() {
         let mut ctx = todo_ctx();
         publish_mesh_snapshot(&ctx, TurnState::working_now());
-        ctx.edit_todos(|t| t.add("first"));
+        ctx.edit_todos(|t| t.add("first", None)).unwrap();
         mesh_progress_point_at(&ctx, Instant::now());
         let first = published(&ctx);
         assert_eq!(first.todo.todos.len(), 1);
 
         tokio::time::advance(Duration::from_secs(2)).await;
-        ctx.edit_todos(|t| t.add("second"));
+        ctx.edit_todos(|t| t.add("second", None)).unwrap();
         mesh_progress_point_at(&ctx, Instant::now());
         assert!(Arc::ptr_eq(&published(&ctx), &first), "too soon to publish");
 
@@ -649,7 +649,7 @@ mod progress_point_tests {
         let mut ctx = todo_ctx();
         publish_mesh_snapshot(&ctx, TurnState::working_now());
         mesh_progress_point_at(&ctx, Instant::now());
-        ctx.edit_todos(|t| t.add("first"));
+        ctx.edit_todos(|t| t.add("first", None)).unwrap();
         mesh_progress_point_at(&ctx, Instant::now());
         assert!(ctx.app.mesh.pending_progress_for_tests().is_some());
 
@@ -697,7 +697,7 @@ mod progress_point_tests {
     #[test]
     fn a_forked_branch_publishes_the_roots_todo_list() {
         let mut root = todo_ctx();
-        root.edit_todos(|t| t.add("the root's task"));
+        root.edit_todos(|t| t.add("the root's task", None)).unwrap();
 
         let branch = root.fork_for_branch();
 
@@ -710,7 +710,7 @@ mod progress_point_tests {
     #[tokio::test]
     async fn a_real_child_context_never_reaches_the_roots_slot() {
         let mut root = todo_ctx();
-        root.edit_todos(|t| t.add("the root's task"));
+        root.edit_todos(|t| t.add("the root's task", None)).unwrap();
         publish_mesh_snapshot(&root, TurnState::working_now());
         let before = published(&root);
         let mut child = RequestContext::new_for_child(
@@ -738,7 +738,7 @@ mod progress_point_tests {
     #[tokio::test]
     async fn an_envoy_or_child_batch_on_the_shared_slot_leaves_the_snapshot_alone() {
         let mut root = todo_ctx();
-        root.edit_todos(|t| t.add("the root's task"));
+        root.edit_todos(|t| t.add("the root's task", None)).unwrap();
         publish_mesh_snapshot(&root, TurnState::working_now());
         let before = published(&root);
 

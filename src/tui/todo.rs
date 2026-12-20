@@ -325,7 +325,7 @@ mod tests {
             vec![TodoItem {
                 id: 1,
                 desc: "write".to_string(),
-                done: false,
+                ..Default::default()
             }],
         ));
         panel.set(list(
@@ -334,6 +334,7 @@ mod tests {
                 id: 1,
                 desc: "write".to_string(),
                 done: true,
+                ..Default::default()
             }],
         ));
         assert_eq!(panel.goal, "ship it");
@@ -355,7 +356,7 @@ mod tests {
             .map(|id| TodoItem {
                 id,
                 desc: format!("step {id}"),
-                done: false,
+                ..Default::default()
             })
             .collect()
     }
@@ -464,11 +465,12 @@ mod tests {
                 id: 1,
                 desc: "write the parser".to_string(),
                 done: true,
+                ..Default::default()
             },
             TodoItem {
                 id: 2,
                 desc: "wire it into the loop and test it".to_string(),
-                done: false,
+                ..Default::default()
             },
         ];
         let lines = popup_lines("ship it", &items, 16, &theme);

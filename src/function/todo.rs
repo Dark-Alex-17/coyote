@@ -271,8 +271,10 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             if task.is_empty() {
                 return Ok(json!({"error": "task description is required"}));
             }
-            let id = ctx.edit_todos(|t| t.add(task));
-            Ok(json!({"status": "ok", "id": id}))
+            match ctx.edit_todos(|t| t.add(task, None)) {
+                Ok(id) => Ok(json!({"status": "ok", "id": id})),
+                Err(e) => Ok(json!({"error": e.to_string()})),
+            }
         }
         "done" => {
             let id = args
@@ -283,13 +285,12 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
                 })
                 .map(|v| v as usize);
             match id {
-                Some(id) => {
-                    if ctx.edit_todos(|t| t.mark_done(id)) {
+                Some(id) => match ctx.edit_todos(|t| t.mark_done(id)) {
+                    Ok(()) => {
                         Ok(json!({"status": "ok", "message": format!("Marked todo {id} as done")}))
-                    } else {
-                        Ok(json!({"error": format!("Todo {id} not found")}))
                     }
-                }
+                    Err(e) => Ok(json!({"error": e.to_string()})),
+                },
                 None => Ok(json!({"error": "id is required and must be a number"})),
             }
         }
@@ -400,7 +401,7 @@ mod tests {
             vec![TodoItem {
                 id: 1,
                 desc: PROBE.to_string(),
-                done: false,
+                ..TodoItem::default()
             }]
         );
 

@@ -2064,11 +2064,12 @@ async fn dispatch_repl_line(
                             "Auto-continue is not enabled. Set 'auto_continue: true' in your config to enable it."
                         );
                     }
+                    // `io::stdout()` for the same reason as the help usage above.
                     if ctx.todo().list().is_empty() {
-                        println!("Todo list is already empty.");
+                        writeln!(io::stdout(), "Todo list is already empty.")?;
                     } else {
                         ctx.edit_todos(TodoState::clear);
-                        println!("Todo list cleared.");
+                        writeln!(io::stdout(), "Todo list cleared.")?;
                     }
                 }
                 Some("images") => {
@@ -5267,7 +5268,7 @@ local_hello() {\n\
         run_async(async {
             let mut ctx = engage_graph_agent(repl_ctx(), &name).await;
             ctx.edit_todos(|t| t.init("Ship feature"));
-            ctx.edit_todos(|t| t.add("Write code"));
+            ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
             ctx.edit_todos(|t| t.set_continues(3));
             ctx.edit_todos(|t| t.pause("Which database?"));
             assert_eq!(
@@ -5295,7 +5296,7 @@ local_hello() {\n\
             config.max_auto_continues = 1;
         });
         ctx.edit_todos(|t| t.init("Ship feature"));
-        ctx.edit_todos(|t| t.add("Write code"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
         ctx.edit_todos(|t| t.set_continues(1));
         ctx.edit_todos(|t| t.pause("Which database?"));
         format!(
@@ -7385,10 +7386,10 @@ local_hello() {\n\
                     }
                     if chat_calls == 1 {
                         ctx.edit_todos(|t| t.init("finish the probe"));
-                        ctx.edit_todos(|t| t.add("one more step"));
+                        ctx.edit_todos(|t| t.add("one more step", None)).unwrap();
                         return Ok(("working".to_string(), vec![]));
                     }
-                    ctx.edit_todos(|t| t.mark_done(1));
+                    ctx.edit_todos(|t| t.mark_done(1)).unwrap();
                     Ok(("done".to_string(), vec![]))
                 })
             });
@@ -7570,7 +7571,7 @@ local_hello() {\n\
                         config.enabled_skills = Some(vec!["not-installed".to_string()]);
                     });
                     ctx.edit_todos(|t| t.init("keep going"));
-                    ctx.edit_todos(|t| t.add("one more step"));
+                    ctx.edit_todos(|t| t.add("one more step", None)).unwrap();
                     Ok(("working".to_string(), vec![]))
                 })
             });
@@ -11931,6 +11932,25 @@ local_hello() {\n\
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn clear_todo_clears_a_list_holding_only_removed_items() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| config.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+        ctx.edit_todos(|t| t.remove(1, "not needed")).unwrap();
+        assert!(ctx.todo().list().model_view_is_empty());
+
+        let (result, out) = repl_command_capturing_stdout(&mut ctx, ".clear todo");
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(out.contains("Todo list cleared."), "{out:?}");
+        assert!(ctx.todo().list().is_empty());
+    }
+
     #[test]
     #[serial]
     fn help_usage_ignores_other_arguments_and_commands() {
@@ -12280,8 +12300,8 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_paused_with_incomplete_todos() {
         let mut ctx = banner_ctx();
-        ctx.edit_todos(|t| t.add("write code"));
-        ctx.edit_todos(|t| t.add("run tests"));
+        ctx.edit_todos(|t| t.add("write code", None)).unwrap();
+        ctx.edit_todos(|t| t.add("run tests", None)).unwrap();
         ctx.edit_todos(|t| t.pause("Which database?"));
 
         let text = pause_banner_text(&ctx).unwrap();
@@ -12292,8 +12312,8 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_none_when_all_todos_complete() {
         let mut ctx = banner_ctx();
-        let id = ctx.edit_todos(|t| t.add("write code"));
-        ctx.edit_todos(|t| t.mark_done(id));
+        let id = ctx.edit_todos(|t| t.add("write code", None)).unwrap();
+        ctx.edit_todos(|t| t.mark_done(id)).unwrap();
         ctx.edit_todos(|t| t.pause("Which database?"));
 
         assert_eq!(pause_banner_text(&ctx), None);
@@ -12302,7 +12322,7 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_none_when_unpaused() {
         let mut ctx = banner_ctx();
-        ctx.edit_todos(|t| t.add("write code"));
+        ctx.edit_todos(|t| t.add("write code", None)).unwrap();
 
         assert_eq!(pause_banner_text(&ctx), None);
     }

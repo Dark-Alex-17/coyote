@@ -5512,9 +5512,9 @@ last_run:
     fn session_todo_state_survives_yaml_round_trip() {
         let mut session = Session::default();
         let mut todo_list = TodoList::new("Ship feature");
-        todo_list.add("Write code");
-        todo_list.add("Write tests");
-        todo_list.mark_done(1);
+        todo_list.add("Write code", None).unwrap();
+        todo_list.add("Write tests", None).unwrap();
+        todo_list.mark_done(1).unwrap();
         session.sync_todo_state(&TodoState::from_saved(
             todo_list.clone(),
             Some("Which database should tests target?".into()),
@@ -5528,6 +5528,56 @@ last_run:
         assert_eq!(
             reloaded.auto_continue_paused.as_deref(),
             Some("Which database should tests target?")
+        );
+        let list_yaml = serde_yaml::to_string(&reloaded.todo_list).unwrap();
+        assert!(!list_yaml.contains("parent"), "{list_yaml}");
+        assert!(!list_yaml.contains("removed"), "{list_yaml}");
+    }
+
+    #[test]
+    fn session_todo_list_without_parent_or_removed_keys_loads() {
+        let yaml = "model: provider:test\nmessages: []\ntodo_list:\n  goal: Ship feature\n  todos:\n  - id: 1\n    desc: Write code\n    done: true\n  - id: 2\n    desc: Write tests\n    done: false\n";
+
+        let session: Session = serde_yaml::from_str(yaml).unwrap();
+
+        let todos = &session.todo_list.todos;
+        assert_eq!(todos.len(), 2);
+        assert!(
+            todos
+                .iter()
+                .all(|t| t.parent.is_none() && t.removed.is_none())
+        );
+        assert!(todos[0].done);
+        assert_eq!(
+            session.todo_list.render_for_model().lines().nth(1),
+            Some("Progress: 1/2 completed")
+        );
+    }
+
+    #[test]
+    fn session_nested_todo_list_with_a_removed_subtree_survives_yaml_round_trip() {
+        let mut session = Session::default();
+        let mut todo_list = TodoList::new("Ship feature");
+        todo_list.add("Write code", None).unwrap();
+        todo_list.add("Parser", Some(1)).unwrap();
+        todo_list.add("Old approach", None).unwrap();
+        todo_list.add("Prototype", Some(3)).unwrap();
+        todo_list.remove(3, "switched designs").unwrap();
+        session.sync_todo_state(&TodoState::from_saved(todo_list.clone(), None));
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.todo_list, todo_list);
+        assert!(yaml.contains("parent: 1"), "{yaml}");
+        assert!(yaml.contains("removed_with: 3"), "{yaml}");
+        assert_eq!(
+            reloaded.todo_list.todos[3]
+                .removed
+                .as_ref()
+                .unwrap()
+                .removed_with,
+            Some(3)
         );
     }
 
