@@ -9,7 +9,7 @@
 use super::help::{MARGIN, hint};
 use super::render;
 use super::theme::{DIM, Theme};
-use crate::config::todo::TodoItem;
+use crate::config::todo::{TodoItem, TodoList};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::text::{Line, Span};
@@ -51,19 +51,13 @@ impl TodoPanel {
         self.visible
     }
 
-    pub(super) fn set(&mut self, goal: String, items: Vec<TodoItem>) {
+    pub(super) fn set(&mut self, list: TodoList) {
         // A new goal is a new list, read from its top.
-        if goal != self.goal {
+        if list.goal != self.goal {
             self.top = 0;
         }
-        self.goal = goal;
-        self.items = items;
-    }
-
-    /// The items alone: the event that carries them says nothing about
-    /// the goal, which stays as the context last gave it.
-    pub(super) fn set_items(&mut self, items: Vec<TodoItem>) {
-        self.items = items;
+        self.goal = list.goal;
+        self.items = list.todos;
     }
 
     /// Moves the list by `delta` lines, down when positive, within what
@@ -326,24 +320,34 @@ mod tests {
     #[test]
     fn items_replace_the_list_but_keep_the_goal() {
         let mut panel = TodoPanel::default();
-        panel.set(
-            "ship it".to_string(),
+        panel.set(list(
+            "ship it",
             vec![TodoItem {
                 id: 1,
                 desc: "write".to_string(),
                 done: false,
             }],
-        );
-        panel.set_items(vec![TodoItem {
-            id: 1,
-            desc: "write".to_string(),
-            done: true,
-        }]);
+        ));
+        panel.set(list(
+            "ship it",
+            vec![TodoItem {
+                id: 1,
+                desc: "write".to_string(),
+                done: true,
+            }],
+        ));
         assert_eq!(panel.goal, "ship it");
         assert!(panel.items[0].done);
         assert!(!panel.visible());
         panel.toggle();
         assert!(panel.visible());
+    }
+
+    fn list(goal: &str, todos: Vec<TodoItem>) -> TodoList {
+        TodoList {
+            goal: goal.to_string(),
+            todos,
+        }
     }
 
     fn items(count: usize) -> Vec<TodoItem> {
@@ -380,7 +384,7 @@ mod tests {
     fn a_long_list_scrolls_and_counts_what_is_out_of_view() {
         let mut panel = TodoPanel::default();
         panel.toggle();
-        panel.set(String::new(), items(12));
+        panel.set(list("", items(12)));
         let rows = draw(&mut panel);
         assert!(rows[1].contains("[ ] step 1"), "{rows:#?}");
         assert!(rows[5].contains("[ ] step 5"), "{rows:#?}");
@@ -409,12 +413,12 @@ mod tests {
         assert!(!rows[0].contains("above"), "{rows:#?}");
 
         panel.page(1);
-        panel.set_items(items(12));
+        panel.set(list("", items(12)));
         assert!(
             draw(&mut panel)[0].contains("above"),
             "an update moved a scrolled list"
         );
-        panel.set("a new goal".to_string(), items(12));
+        panel.set(list("a new goal", items(12)));
         let rows = draw(&mut panel);
         assert!(
             rows[1].contains("a new goal"),
@@ -427,7 +431,7 @@ mod tests {
     fn a_list_that_fits_does_not_scroll() {
         let mut panel = TodoPanel::default();
         panel.toggle();
-        panel.set("goal".to_string(), items(3));
+        panel.set(list("goal", items(3)));
         draw(&mut panel);
         panel.page(1);
         let rows = draw(&mut panel);
@@ -508,7 +512,7 @@ mod tests {
     #[test]
     fn the_popup_scrolls_within_the_list() {
         let mut panel = TodoPanel::default();
-        panel.set("goal".to_string(), items(9));
+        panel.set(list("goal", items(9)));
         let mut popup = TodoPopup::default();
         let rows = draw_popup(&mut popup, &panel);
         assert!(
@@ -537,7 +541,7 @@ mod tests {
     #[test]
     fn a_half_page_scrolls_half_the_rows_shown_and_back() {
         let mut panel = TodoPanel::default();
-        panel.set("goal".to_string(), items(9));
+        panel.set(list("goal", items(9)));
         let mut popup = TodoPopup::default();
         draw_popup(&mut popup, &panel);
         assert_eq!(popup.page, 4);

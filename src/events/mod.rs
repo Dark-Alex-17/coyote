@@ -1,6 +1,6 @@
 use crate::config::RequestContext;
 use crate::config::child_sessions::ChildSessionRoot;
-use crate::config::todo::TodoItem;
+use crate::config::todo::TodoList;
 use crate::hooks::HookEvent;
 use crate::prompt::PromptAction;
 use std::panic::{AssertUnwindSafe, catch_unwind};
@@ -208,7 +208,7 @@ pub enum Event {
         origin: Origin,
     },
     TodoUpdated {
-        items: Vec<TodoItem>,
+        list: TodoList,
     },
     PromptRequested {
         id: String,

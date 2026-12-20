@@ -56,6 +56,7 @@ mod transcript;
 
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::{Notice, NoticeChange, NoticeSource, NoticeStore};
+use crate::config::todo::TodoList;
 use crate::config::{
     AppConfig, CommandPrefix, RequestContext, RunNotifications, jobs_enabled,
     vision_unsupported_message,
@@ -1091,8 +1092,7 @@ impl App {
             self.forget_pasted_images();
             self.pasted_images = std::mem::take(&mut ctx.pending_prefill_images);
         }
-        let todo = ctx.todo().list();
-        self.todo.set(todo.goal.clone(), todo.todos.clone());
+        self.set_todo_list(ctx.todo().list().clone());
         self.notices.sync_with(ctx);
         // Read again on every return, never kept from the start: `.agent`
         // swaps the supervisor and drops the queue. The queue is made here
@@ -1112,6 +1112,10 @@ impl App {
         self.child_root = ctx.child_session_root.clone();
         self.control = Some(Arc::new(ctx.fork_for_branch()));
         self.schedule_frame();
+    }
+
+    fn set_todo_list(&mut self, list: TodoList) {
+        self.todo.set(list);
     }
 
     /// Appends a divider when the agent, role, session or RAG differs
@@ -3545,7 +3549,7 @@ impl App {
                 self.prune_child_threads();
                 self.dismiss_prompts(|prompt| prompt.asked_by_agent(&agent_id));
             }
-            UiMsg::TodoUpdated(items) => self.todo.set_items(items),
+            UiMsg::TodoUpdated(list) => self.set_todo_list(list),
             UiMsg::QueuedInputSent(text, images) => {
                 // The cell is committed whether or not a held line matched:
                 // the model received the text either way, and the strip may

@@ -77,7 +77,7 @@ fn ctrl_d_and_ctrl_u_move_each_overlay_by_half_a_page() {
         counted_turn(&mut harness, 60);
         harness
             .app
-            .handle_msg(UiMsg::TodoUpdated(numbered_todos(40)));
+            .handle_msg(UiMsg::TodoUpdated(todo_list("", numbered_todos(40))));
         start_children(&mut harness);
         for (name, open, kind) in half_page_overlays() {
             open(&mut harness);

@@ -369,7 +369,7 @@ mod tests {
             .drain()
             .into_iter()
             .filter_map(|event| match event {
-                Event::TodoUpdated { items } => Some(items),
+                Event::TodoUpdated { list } => Some(list.todos),
                 _ => None,
             })
             .collect()

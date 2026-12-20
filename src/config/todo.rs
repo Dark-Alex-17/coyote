@@ -24,7 +24,7 @@ pub struct TodoItem {
     pub done: bool,
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TodoList {
     #[serde(default)]
     pub goal: String,

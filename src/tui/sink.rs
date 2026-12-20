@@ -12,7 +12,7 @@ use crate::client::SseEvent;
 use crate::client::oauth::{SignInEvent, SignInUi};
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::NoticeSource;
-use crate::config::todo::TodoItem;
+use crate::config::todo::TodoList;
 use crate::config::{AppConfig, RequestContext};
 pub(crate) use crate::events::AgentOutcome;
 use crate::events::{Event, EventSink, NoticeKind, Origin, OutputStream};
@@ -134,7 +134,7 @@ pub(crate) enum UiMsg {
         agent_id: String,
         outcome: AgentOutcome,
     },
-    TodoUpdated(Vec<TodoItem>),
+    TodoUpdated(TodoList),
     /// A queued line the model has just been handed; the transcript
     /// records it where it was read, with the images pasted into it.
     QueuedInputSent(String, Vec<String>),
@@ -587,7 +587,7 @@ impl EventSink for TuiSink {
                     other => other.clone(),
                 },
             }),
-            Event::TodoUpdated { items } => self.send(UiMsg::TodoUpdated(items.clone())),
+            Event::TodoUpdated { list } => self.send(UiMsg::TodoUpdated(list.clone())),
             Event::QueuedInputSent { text, images } => {
                 self.send(UiMsg::QueuedInputSent(text.clone(), images.clone()))
             }
@@ -804,6 +804,7 @@ impl Drop for SeatedPopupPrompter<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::todo::TodoItem;
     use tokio::sync::mpsc::unbounded_channel;
 
     fn tool_started(name: &str, call_id: &str, args: &str, origin: Origin) -> Event {
@@ -1229,15 +1230,16 @@ mod tests {
     #[test]
     fn todo_updates_reach_the_panel() {
         let (sink, mut rx) = sink();
-        let items = vec![TodoItem {
-            id: 1,
-            desc: "write the test".to_string(),
-            done: false,
-        }];
-        sink.on_event(&Event::TodoUpdated {
-            items: items.clone(),
-        });
-        assert!(matches!(rx.try_recv(), Ok(UiMsg::TodoUpdated(got)) if got == items));
+        let list = TodoList {
+            goal: "ship it".to_string(),
+            todos: vec![TodoItem {
+                id: 1,
+                desc: "write the test".to_string(),
+                done: false,
+            }],
+        };
+        sink.on_event(&Event::TodoUpdated { list: list.clone() });
+        assert!(matches!(rx.try_recv(), Ok(UiMsg::TodoUpdated(got)) if got == list));
     }
 
     /// Queueing a line is the composer's own doing and already on screen;

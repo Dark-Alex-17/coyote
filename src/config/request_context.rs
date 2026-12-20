@@ -2242,7 +2242,7 @@ impl RequestContext {
     fn publish_todo_update(&self) {
         if self.self_agent_id.is_none() {
             events::bus().publish(Event::TodoUpdated {
-                items: self.todo.list().todos.clone(),
+                list: self.todo.list().clone(),
             });
         }
     }
@@ -12736,8 +12736,8 @@ mod tests {
             .drain()
             .into_iter()
             .filter_map(|event| match event {
-                Event::TodoUpdated { items } if items.iter().any(|item| item.desc == desc) => {
-                    Some(items)
+                Event::TodoUpdated { list } if list.todos.iter().any(|item| item.desc == desc) => {
+                    Some(list.todos)
                 }
                 _ => None,
             })
