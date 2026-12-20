@@ -90,7 +90,6 @@ impl TodoState {
     }
 
     /// Returns the removed ids, `id` first.
-    #[allow(dead_code)] // TASK-1184 adds the todo__remove caller
     pub fn remove(&mut self, id: usize, reason: &str) -> Result<Vec<usize>, TodoError> {
         let removed = self.list.remove(id, reason)?;
         self.list_rev += 1;

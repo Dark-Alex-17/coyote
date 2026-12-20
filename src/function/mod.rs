@@ -5787,6 +5787,7 @@ mod tests {
         assert!(f.contains("todo__init"));
         assert!(f.contains("todo__add"));
         assert!(f.contains("todo__done"));
+        assert!(f.contains("todo__remove"));
         assert!(f.contains("todo__list"));
         assert!(f.contains("todo__clear"));
         assert!(f.contains("todo__pause"));
@@ -10468,7 +10469,8 @@ mod tests {
         run_async(call_with_args("todo__init", json!({"goal": "new"})).eval(&mut ctx)).unwrap();
         assert!(ctx.todo().paused().is_none());
         ctx.edit_todos(|t| t.pause("stale again"));
-        run_async(call_with_args("todo__clear", json!({})).eval(&mut ctx)).unwrap();
+        run_async(call_with_args("todo__clear", json!({"reason": "task dropped"})).eval(&mut ctx))
+            .unwrap();
         assert!(ctx.todo().paused().is_none());
     }
 

@@ -15157,6 +15157,7 @@ mod tests {
             "todo__init",
             "todo__add",
             "todo__done",
+            "todo__remove",
             "todo__list",
             "todo__clear",
         ] {
