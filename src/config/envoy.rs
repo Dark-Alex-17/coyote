@@ -711,18 +711,38 @@ mod tests {
             .expect("embedded config parses")
             .instructions;
         for expected in [
-            crate::config::mesh_envoy::REFUSAL_MARKER,
+            "call envoy__refuse with a one-line reason for the peer, then end your turn",
             "/access",
             "mesh__request_access",
             "never attempted and never escalated",
         ] {
             assert!(instructions.contains(expected), "{instructions}");
         }
-        let marker_lines = instructions
+        assert!(!instructions.contains("REFUSED:"), "{instructions}");
+        let refuse_lines = instructions
             .lines()
-            .filter(|line| line.contains(crate::config::mesh_envoy::REFUSAL_MARKER))
+            .filter(|line| line.contains("envoy__refuse"))
             .count();
-        assert_eq!(marker_lines, 1, "{instructions}");
+        assert_eq!(refuse_lines, 1, "{instructions}");
+    }
+
+    /// An envoy unsure what kind of request it holds escalates; the line follows the
+    /// escalation rule it qualifies.
+    #[test]
+    fn embedded_instructions_escalate_when_the_envoy_is_unsure() {
+        let instructions = &embedded_config()
+            .expect("embedded config parses")
+            .instructions;
+        let lines: Vec<&str> = instructions.lines().collect();
+        let escalate = lines
+            .iter()
+            .position(|line| line.contains("escalate to the user"))
+            .unwrap_or_else(|| panic!("no escalation line in {instructions}"));
+        assert_eq!(
+            lines.get(escalate + 1).copied(),
+            Some("If you are unsure which kind of request it is, escalate."),
+            "{instructions}"
+        );
     }
 
     /// The shipped instructions keep the escalation rule but do not ask the envoy to tell
@@ -752,7 +772,7 @@ mod tests {
         );
         let tell_the_peer: Vec<&str> = instructions
             .lines()
-            .filter(|line| line.contains("tell the peer"))
+            .filter(|line| line.contains("tell the peer") || line.contains("tells the peer"))
             .collect();
         assert_eq!(tell_the_peer.len(), 1, "{tell_the_peer:?}");
         assert!(
