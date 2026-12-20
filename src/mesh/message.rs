@@ -15,7 +15,7 @@ use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::node::MeshRuntime;
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{MESH_NOTIFICATION_QUEUE_CAPACITY, NoticeText, mesh_events_dropped};
 use crate::mesh::peers::PeerRecord;
 use crate::mesh::pending::sibling_owner;
 use crate::mesh::people::WHO_MAX_CHARS;
@@ -40,9 +40,7 @@ use crate::mesh::{
     CappedText, age_text, canonical_hash, capped_peer_text, display_text, hex_lower,
 };
 use crate::supervisor::mailbox::{Envelope, EnvelopePayload};
-use crate::supervisor::notification::{
-    MESH_NOTIFICATION_QUEUE_CAPACITY, SystemNotification, fold_into, mesh_events_dropped,
-};
+use crate::supervisor::notification::{SystemNotification, fold_into};
 
 use async_trait::async_trait;
 use futures_util::{StreamExt, stream};
@@ -4703,11 +4701,11 @@ mod tests {
         KNOCK_TYPE, KnockIntro, KnockSurface, RecordingSurface as KeyChangeSurface, knock_message,
     };
     use crate::mesh::limits::{PeerLimitConfig, PeerLimits, RefusalReason};
+    use crate::mesh::notify::MESH_EVENTS_DROPPED_EVENT;
     use crate::mesh::propagation::{build_signed_message, lxmf_delivery_hash};
     use crate::mesh::request::{PathHash, RequestId};
     use crate::mesh::test_support::{TempDir, TrustList};
     use crate::mesh::wire_extent::array_items;
-    use crate::supervisor::notification::MESH_EVENTS_DROPPED_EVENT;
 
     use lxmf_core::constants::{
         DESTINATION_LENGTH, FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE, SIGNATURE_LENGTH,
@@ -6351,7 +6349,7 @@ mod tests {
     fn model_notes_cap_evicts_the_oldest_and_take_appends_one_summary() {
         let notes = ModelNotes::default();
         for n in 0..MESH_NOTIFICATION_QUEUE_CAPACITY + 2 {
-            notes.push(crate::supervisor::notification::mesh_notification(
+            notes.push(crate::mesh::notify::mesh_notification(
                 "peer_message",
                 &format!("m{n}"),
                 "mesh",
@@ -6380,7 +6378,7 @@ mod tests {
     fn model_notes_fold_an_identical_note_before_the_cap_counts_it() {
         let notes = ModelNotes::default();
         let note = |tool: &str| {
-            crate::supervisor::notification::mesh_notification(
+            crate::mesh::notify::mesh_notification(
                 "peer_message",
                 "peer:abababab",
                 tool,
@@ -6416,7 +6414,7 @@ mod tests {
     fn model_notes_evicting_a_folded_note_counts_every_event_it_held_as_dropped() {
         let notes = ModelNotes::default();
         let note = |n: usize| {
-            crate::supervisor::notification::mesh_notification(
+            crate::mesh::notify::mesh_notification(
                 "peer_message",
                 &format!("m{n}"),
                 "mesh",

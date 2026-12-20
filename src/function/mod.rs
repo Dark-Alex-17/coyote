@@ -663,10 +663,12 @@ pub async fn eval_tool_calls(
         } else {
             vec![]
         };
-        mesh::merge_slot_notes(ctx);
+        let mut notifications = Vec::new();
+        mesh::mesh_notification_pass(ctx, &mut notifications);
         let live = drain_live_notifications(ctx);
         let room = MAX_ATTACHMENTS_PER_TOOL_RESULT.saturating_sub(last.attachments.len());
-        let (notifications, user_images) = load_user_images(ctx, &live, room).await;
+        let (others, user_images) = load_user_images(ctx, &live, room).await;
+        notifications.extend(others);
         let accepts_user_after_tool = ctx.current_model().accepts_user_after_tool();
         merge_system_channel(last, escalations, notifications, accepts_user_after_tool);
         last.user_images
@@ -4438,10 +4440,11 @@ mod tests {
         FIXTURE_LOG_TEXT, FIXTURE_LOG_URI, FixtureServer, fixture_runtime,
     };
     use crate::config::{Agent, AgentConfig, AppConfig, AppState, Session, WorkingMode};
+    use crate::mesh::notify::mesh_notification;
     use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
     use crate::supervisor::mailbox::Inbox;
     use crate::supervisor::notification::{
-        SystemNotification, agent_notification, job_notification, mesh_notification,
+        SystemNotification, agent_notification, job_notification,
     };
     use crate::supervisor::{
         AgentExitStatus, AgentHandle, AgentResult, JobHandle, JobResult, JobState, JobStatus,

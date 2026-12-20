@@ -62,6 +62,7 @@ use crate::mesh::message::{
     held_sentence, left_mesh_hint_when, own_session_refusal, unanswered_path_request,
     unreachable_cause, unreachable_head,
 };
+use crate::mesh::notify::mesh_notification;
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
 use crate::mesh::request::{
@@ -139,7 +140,6 @@ use crate::repl::mesh::{
     UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY, USER_KNOWN, USER_NOW_KNOWN, VIA_DIRECT,
     VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
 };
-use crate::supervisor::notification::mesh_notification;
 use crate::testing::EnvVarGuard;
 use crate::utils::get_env_name;
 use crate::utils::untrusted_content::{
