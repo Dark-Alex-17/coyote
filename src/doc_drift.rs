@@ -9351,10 +9351,10 @@ mod mesh_docs {
     fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
         let format = "\"{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}\"";
         let lead = "{LOCAL_JOIN_FAILURE_LEAD}";
-        let body = fn_body("src/mesh/node.rs", "join_local");
+        let body = fn_body("src/mesh/node/interfaces.rs", "join_local");
         assert!(
             formats(&body, format),
-            "src/mesh/node.rs's join_local no longer formats {format}, the pieces doc_drift holds the pages to"
+            "src/mesh/node/interfaces.rs's join_local no longer formats {format}, the pieces doc_drift holds the pages to"
         );
         let literals: Vec<String> = string_literals(&body)
             .into_iter()
@@ -9363,7 +9363,7 @@ mod mesh_docs {
         assert_eq!(
             literals.len(),
             1,
-            "join_local in src/mesh/node.rs does not format exactly one literal opening {lead:?}: {literals:?}"
+            "join_local in src/mesh/node/interfaces.rs does not format exactly one literal opening {lead:?}: {literals:?}"
         );
     }
 
@@ -9373,7 +9373,7 @@ mod mesh_docs {
     /// `upstream_line` is private, so its format strings are read here.
     #[test]
     fn the_upstream_line_is_built_from_the_pieces_doc_drift_quotes() {
-        let body = fn_body("src/mesh/node.rs", "upstream_line");
+        let body = fn_body("src/mesh/node/watcher.rs", "upstream_line");
         for format in [
             "\"{}{UPSTREAM_RECONNECTED_TAIL}\", change.reconnected.join(\" and \")",
             "UPSTREAM_NETWORK_CHANGED.to_string()",
@@ -9383,7 +9383,7 @@ mod mesh_docs {
         ] {
             assert!(
                 formats(&body, format),
-                "src/mesh/node.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_greeting_lines holds the pages to"
+                "src/mesh/node/watcher.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_greeting_lines holds the pages to"
             );
         }
     }
