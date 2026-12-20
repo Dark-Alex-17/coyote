@@ -24,7 +24,6 @@ const NETNS_SETUP: &str = "scripts/mesh-netns/setup.sh";
 const NETNS_TEARDOWN: &str = "scripts/mesh-netns/teardown.sh";
 
 const IMAGE_SMOKE: &str = "scripts/image-smoke.sh";
-const PN_CONTEXT: &str = "deployment/propagation-node";
 
 /// Variables pipx and uv read for where a tool install lands.
 const INSTALL_DIRS: [&str; 4] = [
@@ -162,7 +161,6 @@ fn position(steps: &[Value], what: &str, matches: impl Fn(&Value) -> bool) -> us
 struct DockerBuild<'a> {
     tag: &'a str,
     context: &'a str,
-    load: bool,
     build_args: Vec<&'a str>,
 }
 
@@ -186,28 +184,24 @@ fn docker_builds(steps: &[Value]) -> Vec<DockerBuild<'_>> {
             Some(DockerBuild {
                 tag,
                 context: words.last()?,
-                load: words.contains(&"--load"),
                 build_args: after("--build-arg"),
             })
         })
         .collect()
 }
 
-/// The image and the `--pn` image an `image-smoke.sh` command line runs.
-fn smoked_images(step: &Value) -> (&str, &str) {
+/// The image an `image-smoke.sh` command line runs.
+fn smoked_image(step: &Value) -> &str {
     let line = run(step)
         .lines()
         .find(|line| line.contains(IMAGE_SMOKE))
         .unwrap_or_else(|| panic!("the step {:?} does not run {IMAGE_SMOKE}", step_name(step)));
     let words: Vec<&str> = line.split_whitespace().collect();
-    let after = |flag: &str| {
-        words
-            .windows(2)
-            .find(|pair| pair[0] == flag)
-            .map(|pair| pair[1])
-            .unwrap_or_else(|| panic!("nothing follows {flag} in: {line}"))
-    };
-    (after(IMAGE_SMOKE), after("--pn"))
+    words
+        .windows(2)
+        .find(|pair| pair[0] == IMAGE_SMOKE)
+        .map(|pair| pair[1])
+        .unwrap_or_else(|| panic!("nothing follows {IMAGE_SMOKE} in: {line}"))
 }
 
 /// Being outside `needs` is all that makes a job informational. It must not also be
@@ -500,10 +494,10 @@ fn image_builds_export_no_layer_cache() {
     }
 }
 
-/// The CI image smoke runs the image and the propagation node the job just built, not
-/// whatever an earlier run left under another tag.
+/// The CI image smoke runs the image the job just built, not whatever an earlier run
+/// left under another tag.
 #[test]
-fn the_ci_image_smoke_runs_the_images_it_built() {
+fn the_ci_image_smoke_runs_the_image_it_built() {
     let Some(ci) = workflow("ci.yaml") else {
         return;
     };
@@ -511,17 +505,11 @@ fn the_ci_image_smoke_runs_the_images_it_built() {
     let smoke = position(steps, &format!("runs {IMAGE_SMOKE}"), |step| {
         run(step).contains(IMAGE_SMOKE)
     });
-    let (image, pn) = smoked_images(&steps[smoke]);
+    let image = smoked_image(&steps[smoke]);
     let builds = docker_builds(&steps[..smoke]);
     assert!(
         builds.iter().any(|b| b.tag == image && b.context == "."),
         "the smoke runs {image}, which no earlier `docker build ... -t {image} .` produces"
-    );
-    assert!(
-        builds
-            .iter()
-            .any(|b| b.tag == pn && b.context == PN_CONTEXT),
-        "the smoke's --pn runs {pn}, which no earlier `docker build -t {pn} {PN_CONTEXT}` produces"
     );
 }
 
@@ -663,19 +651,12 @@ fn the_release_smokes_the_image_before_the_push() {
         );
     }
 
-    let (image, pn) = smoked_images(&steps[smoke]);
+    let image = smoked_image(&steps[smoke]);
     assert!(
         builds
             .iter()
             .any(|build| build["with"]["tags"].as_str() == Some(image)),
         "the smoke runs {image}, which is not the tag of the smoke build"
-    );
-    assert!(
-        docker_builds(&steps[..smoke])
-            .iter()
-            .any(|b| b.tag == pn && b.context == PN_CONTEXT && b.load),
-        "the smoke's --pn runs {pn}, which no earlier `docker build --load -t {pn} {PN_CONTEXT}` produces; \
-         without --load a buildx container builder leaves it outside the daemon"
     );
 
     let with = &steps[push]["with"];
@@ -912,8 +893,8 @@ fn the_scripts_job_runs_both_powershells() {
 }
 
 /// shellcheck reads every shell script the repo ships, at the strictest severity
-/// (`-S style`): the top-level scripts, the ones a directory deeper, and the propagation
-/// node's entrypoint. It runs on the Linux leg, the one runner image that carries it.
+/// (`-S style`): the top-level scripts and the ones a directory deeper. It runs on the
+/// Linux leg, the one runner image that carries it.
 #[test]
 fn shellcheck_covers_every_shell_script_on_linux() {
     let Some(ci) = workflow("ci.yaml") else {
@@ -946,11 +927,7 @@ fn shellcheck_covers_every_shell_script_on_linux() {
             words.join(" ")
         );
     }
-    for target in [
-        "scripts/*.sh",
-        "scripts/*/*.sh",
-        "deployment/propagation-node/entrypoint.sh",
-    ] {
+    for target in ["scripts/*.sh", "scripts/*/*.sh"] {
         assert!(
             checks.iter().any(|words| words.contains(&target)),
             "shellcheck must cover {target}"

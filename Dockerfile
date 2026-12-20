@@ -67,8 +67,8 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | \
     cargo install --locked iwec && \
     cargo install --locked ast-grep
 
-# The rns version the mesh interop harness is verified against; the propagation-node
-# Dockerfile declares the same value and tests/scripts_pins.rs holds the two together.
+# The rns version the mesh interop harness is verified against. This is the single place
+# it is declared; tests/scripts_pins.rs holds the relay scripts to it.
 ARG RNS_VERSION=1.6.2
 
 # rnsd for the entrypoint. A uv-managed CPython 3.12 (the pinned rns is interop-verified on 3.12)

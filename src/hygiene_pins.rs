@@ -1536,9 +1536,6 @@ const UNDISPATCHED_MESH_PATHS: &[(&str, &str)] = &[
     ("tests/mesh_autostart_repl", "access knocks"),
     ("tests/mesh_autostart_repl", "access untrust"),
     ("tests/mesh_autostart_repl", "reply"),
-    ("tests/propagation_node_image", "fetch"),
-    ("tests/propagation_node_image", "knock"),
-    ("tests/propagation_node_image", "sync"),
 ];
 
 /// Whether the `/`-separated crate-relative `file` lies in `scope`: it is `<scope>.rs`

@@ -8,8 +8,8 @@
 //! The scripts write a Reticulum config once and never overwrite it, so a wrong
 //! first write is permanent for that host; these tests hold the tokens that make
 //! the written config and the service environment work: the rns version the
-//! interop harness is verified against (read from the propagation-node
-//! Dockerfile rather than duplicated here), the `[logging]` section without
+//! interop harness is verified against (read from the root Dockerfile rather
+//! than duplicated here), the `[logging]` section without
 //! which `rnsd -v` is ignored, the unbuffered-stdout environment every service
 //! log sink needs, and the shell/PowerShell strict-mode scaffolding.
 
@@ -39,13 +39,10 @@ const IMAGE_SCRIPTS: [&str; 3] = [
     "reticulum.config.tmpl",
 ];
 
-/// The value of `ARG RNS_VERSION=` in the propagation-node Dockerfile, the
-/// single place the interop-verified rns version is declared.
+/// The value of `ARG RNS_VERSION=` in the root Dockerfile, the single place the
+/// interop-verified rns version is declared.
 fn dockerfile_rns_version() -> String {
-    let path = repo_root()
-        .join("deployment")
-        .join("propagation-node")
-        .join("Dockerfile");
+    let path = repo_root().join("Dockerfile");
     let dockerfile = read(&path);
     dockerfile
         .lines()
@@ -63,7 +60,7 @@ fn relay_scripts_default_to_the_dockerfile_rns_version() {
         let script = read(scripts_dir().join(name));
         assert!(
             script.contains(&spec),
-            "{name} must install `{spec}`: deployment/propagation-node/Dockerfile says `ARG RNS_VERSION={version}` and that is the version the interop harness verified; bump both together"
+            "{name} must install `{spec}`: the root Dockerfile says `ARG RNS_VERSION={version}` and that is the version the interop harness verified; bump both together"
         );
         for (line_no, line) in script.lines().enumerate() {
             for found in version_literal.find_iter(line) {
@@ -670,100 +667,13 @@ fn the_bash_scripts_stay_within_bash_3_2() {
     }
 }
 
-/// Both relay scripts say, in the same words, why the shipped propagation node announces
-/// every 61 minutes, with the interval `lxmd.config` actually ships; the note is a script
-/// comment, so the config either script writes is unchanged by it.
+/// The two relay scripts write the same config body and print the same firewall
+/// sentence, so a Linux and a Windows host end up with daemons that behave alike.
 #[test]
-fn relay_scripts_say_why_the_propagation_node_announces_past_the_hour() {
-    let lxmd = read(
-        repo_root()
-            .join("deployment")
-            .join("propagation-node")
-            .join("lxmd.config"),
-    );
-    let interval = lxmd
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("announce_interval = "))
-        .expect("lxmd.config sets announce_interval")
-        .trim()
-        .to_string();
-    let note = [
-        "# The team relay is often the propagation node from deployment/propagation-node. Its"
-            .to_string(),
-        format!(
-            "# lxmd.config announces every {interval} minutes, not 60: this rnsd, like every transport node,"
-        ),
-        "# rate-limits announces per destination (announce_rate_target 3600 s, grace 5, a strict"
-            .to_string(),
-        "# compare) and stops forwarding a node that announces hourly or faster, so a session that"
-            .to_string(),
-        "# joins later would never hear the node through it.".to_string(),
-    ];
-    for name in RELAY_SCRIPTS {
-        let script = read(scripts_dir().join(name));
-        let lines: Vec<&str> = script.lines().map(str::trim).collect();
-        let at = lines
-            .iter()
-            .position(|line| *line == note[0])
-            .unwrap_or_else(|| panic!("{name} lacks the propagation-node announce note"));
-        assert_eq!(
-            lines[at..at + note.len()].to_vec(),
-            note.iter().map(String::as_str).collect::<Vec<_>>(),
-            "{name} carries the announce note in other words than its twin"
-        );
-        let teams_relay = lines
-            .iter()
-            .position(|line| line.contains("# Your team's relay"))
-            .unwrap_or_else(|| panic!("{name} lacks the Team Relay stanza"));
-        let closing = match name {
-            "mesh-relay.sh" => "EOF",
-            "mesh-relay.ps1" => "'@",
-            other => panic!("no closing marker known for {other}"),
-        };
-        assert!(
-            at > 0 && lines[at - 1] == closing && at < teams_relay,
-            "{name}: the announce note no longer sits before the Team Relay stanza, outside the text the script writes (the line above it must close that text with {closing})"
-        );
-    }
-}
-
-/// The comment above `ingress_control = No` is copied from the propagation-node config,
-/// so the two files explain the same setting in the same words; and the two relay
-/// scripts write the same config body and print the same firewall sentence, so a
-/// Linux and a Windows host end up with daemons that behave alike.
-#[test]
-fn relay_scripts_are_config_twins_and_copy_the_propagation_node_comment() {
-    let pn_config = read(
-        repo_root()
-            .join("deployment")
-            .join("propagation-node")
-            .join("reticulum.config"),
-    );
-    let pn_lines: Vec<&str> = pn_config.lines().collect();
-    let ingress_at = pn_lines
-        .iter()
-        .position(|line| line.trim() == "ingress_control = No")
-        .expect("the propagation-node config turns ingress_control off");
-    let pn_comment: Vec<&str> = pn_lines[..ingress_at]
-        .iter()
-        .rev()
-        .take_while(|line| line.trim_start().starts_with('#'))
-        .map(|line| line.trim())
-        .collect();
-    assert!(
-        !pn_comment.is_empty(),
-        "the propagation-node config explains ingress_control in a comment above it"
-    );
-
+fn relay_scripts_are_config_twins() {
     let sh = read(scripts_dir().join("mesh-relay.sh"));
     let ps1 = read(scripts_dir().join("mesh-relay.ps1"));
     for (name, script) in [("mesh-relay.sh", &sh), ("mesh-relay.ps1", &ps1)] {
-        for line in &pn_comment {
-            assert!(
-                script.lines().any(|l| l.trim() == *line),
-                "{name} must carry the propagation-node's ingress_control comment verbatim: {line:?}"
-            );
-        }
         // Both scripts emit the same stanzas and settings.
         for needle in [
             "enable_transport = True",
@@ -782,8 +692,7 @@ fn relay_scripts_are_config_twins_and_copy_the_propagation_node_comment() {
                 "{name} config text lacks {needle:?}"
             );
         }
-        let shared_instance =
-            "Coyote's shipped `type: local` entry attaches to this shared instance";
+        let shared_instance = "Coyote attaches to this shared instance by default";
         for (needle, why) in [
             ("[logging]", "rnsd applies -v flags only when it exists"),
             (
@@ -883,12 +792,11 @@ fn relay_configs_explain_the_shared_instance_keys_and_leave_the_type_unset() {
     }
 }
 
-/// The matching-config snippet both relay scripts print after the diagnostics line is the
-/// bare `type: local` entry, with no `type: private` pointing at the 4242 listener.
-/// After it, a `--relay` run ends with one line pointing at `mesh.propagation_nodes`,
-/// printed only when a relay was given.
+/// Both relay scripts say after the diagnostics line that there is no coyote config to
+/// add, and print no yaml snippet. After it, a `--relay` run ends with one line pointing
+/// at `mesh.propagation_nodes`, printed only when a relay was given.
 #[test]
-fn relay_scripts_print_the_local_entry_as_the_matching_config() {
+fn relay_scripts_say_there_is_no_matching_config_to_add() {
     let body = |name: &str, open: &str| -> String {
         let text = read(scripts_dir().join(name));
         let at = text
@@ -910,18 +818,23 @@ fn relay_scripts_print_the_local_entry_as_the_matching_config() {
             body("mesh-relay.ps1", "function Write-NextStep {"),
         ),
     ] {
+        let matching = "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port).";
         assert!(
-            snippet.contains("\nmesh:\n  interfaces:\n    - type: local\n"),
-            "{name}'s matching-config snippet is not the bare `- type: local` entry:\n{snippet}"
+            snippet.matches(matching).count() == 1,
+            "{name}'s next steps do not say once that there is no coyote config to add:\n{snippet}"
         );
         assert!(
-            !snippet.contains("type: private"),
-            "{name}'s matching-config snippet still carries `type: private`:\n{snippet}"
+            !snippet.contains("\nmesh:\n") && !snippet.contains("interfaces:"),
+            "{name}'s next steps still print a coyote config snippet:\n{snippet}"
         );
-        let pointer = "If that relay also runs a propagation node, add the destination hash of that propagation node (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.";
+        let pointer = "A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.";
         let next = snippet
             .rfind("Next: start coyote")
             .unwrap_or_else(|| panic!("{name}'s next steps lack the Next line:\n{snippet}"));
+        assert!(
+            snippet.find(matching).is_some_and(|at| at < next),
+            "{name}'s nothing-to-add line does not come before the Next line:\n{snippet}"
+        );
         assert!(
             snippet.matches(pointer).count() == 1
                 && snippet.find(pointer).is_some_and(|at| at > next),
@@ -947,7 +860,7 @@ fn relay_scripts_stop_on_a_config_that_cannot_serve_coyote_and_edit_only_their_o
             "has enable_transport off",
             ", so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.",
             "Note: this config also dials ",
-            " public Reticulum $nodes; your announces reach them (see mesh.display_name_on_public).",
+            " public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set.",
             "Added [[Team Relay]] -> ",
             "Next: add the [[Team Relay]] stanza above to ",
         ] {
@@ -1202,7 +1115,7 @@ fn installers_pin_https_tls12_and_gate_the_prompt_on_a_tty() {
 /// `COYOTE_MESH_READY_TIMEOUT`, and exit 3 when no listener comes up.
 ///
 /// The relay config needles live elsewhere: the script sources in
-/// `relay_scripts_are_config_twins_and_copy_the_propagation_node_comment`, including the
+/// `relay_scripts_are_config_twins`, including the
 /// `share_instance = No` negative; the template in
 /// `the_image_template_and_entrypoint_carry_the_rnsd_logging_contract`; and the written
 /// configs in `assert_matches_the_template`, called from each executor's
@@ -1361,8 +1274,7 @@ fn scripts_are_ascii_lf_and_free_of_plan_labels() {
 }
 
 #[test]
-fn the_image_dockerfile_installs_the_propagation_node_rns_version() {
-    let version = dockerfile_rns_version();
+fn the_image_dockerfile_installs_the_pinned_rns_under_tini() {
     let dockerfile = read(repo_root().join("Dockerfile"));
     let mut lines = dockerfile.lines();
     assert_eq!(
@@ -1374,10 +1286,6 @@ fn the_image_dockerfile_installs_the_propagation_node_rns_version() {
         lines.next(),
         Some("# check=error=true"),
         "Dockerfile must fail the build on BuildKit check warnings instead of printing them"
-    );
-    assert!(
-        dockerfile.contains(&format!("ARG RNS_VERSION={version}")),
-        "Dockerfile must declare `ARG RNS_VERSION={version}`: deployment/propagation-node/Dockerfile says so and that is the version the interop harness verified; bump both together"
     );
     assert!(
         dockerfile.contains("\"rns==${RNS_VERSION}\""),
@@ -1460,7 +1368,7 @@ fn the_image_template_and_entrypoint_carry_the_rnsd_logging_contract() {
     ] {
         assert!(
             template.contains(needle),
-            "reticulum.config.tmpl must write `{needle}`: Coyote's shipped `type: local` entry attaches to this shared instance"
+            "reticulum.config.tmpl must write `{needle}`: Coyote attaches to this shared instance by default"
         );
     }
 
@@ -1532,33 +1440,13 @@ fn the_image_template_and_entrypoint_carry_the_rnsd_logging_contract() {
 }
 
 #[test]
-fn the_image_smoke_asserts_the_post_connect_relay_line() {
+fn the_image_smoke_is_bash_and_lints_clean_without_directives() {
     let smoke = read(scripts_dir().join("image-smoke.sh"));
     assert_eq!(
         smoke.lines().next(),
         Some("#!/usr/bin/env bash"),
         "image-smoke.sh is bash (/dev/tcp, [[ ]], here-strings)"
     );
-    assert!(
-        smoke.contains(
-            "TCP connection for TCPInterface\\[Team Relay/[^]]*\\] established|Reconnected socket for TCPInterface\\[Team Relay/"
-        ),
-        "image-smoke.sh must match the post-connect line (`] established`) or the reconnect line: a bare `TCP connection for TCPInterface[Team Relay` matches the pre-connect line and could never fail"
-    );
-    for needle in [
-        "TCPInterface.py:248",
-        ":269 logs",
-        "gate at :310",
-        ":311",
-        "rnstatus",
-        "COYOTE_MESH_RNSD=0",
-        "/dev/tcp/127.0.0.1/4242",
-    ] {
-        assert!(
-            smoke.contains(needle),
-            "image-smoke.sh must contain `{needle}`: the regex citations, the in-container diagnostic on failure, and the rnsd-less prober"
-        );
-    }
     assert!(
         !smoke.contains("# shellcheck"),
         "image-smoke.sh must lint clean without shellcheck directives; fix the finding instead of disabling it"
@@ -2332,7 +2220,7 @@ fn no_shipped_file_names_the_upstream_transport_as_the_dependency_or_cites_the_r
 /// The interop verification record says which host it was taken on and keeps the Python
 /// reference pinned where the harness pins it: the two commits in the README's table are
 /// the ones `setup.sh` checks out and `Reference::spawn` re-checks, and the RNS release
-/// named in the record is the one the propagation-node image installs.
+/// named in the record is the one the root Dockerfile installs.
 #[test]
 fn the_interop_record_names_its_host_and_its_python_pins_match_the_harness() {
     let readme = read(scripts_dir().join("mesh-interop").join("README.md"));
@@ -2349,7 +2237,7 @@ fn the_interop_record_names_its_host_and_its_python_pins_match_the_harness() {
     let rns = dockerfile_rns_version();
     assert!(
         record.contains(&format!("RNS `{rns}`")),
-        "the record must name the Python side at RNS `{rns}`, the release the propagation-node image installs"
+        "the record must name the Python side at RNS `{rns}`, the release the root Dockerfile installs"
     );
     let table_pin = |repo: &str| -> String {
         let row = Regex::new(&format!(

@@ -9518,6 +9518,8 @@ mod mesh_docs {
             "--with-mesh",
             "-WithMesh",
             "scripts/mesh-relay.sh",
+            "**Optional: a store-and-forward node for a team.** Any LXMF propagation node works: an `lxmd` your team runs, or a public store-and-forward node your rnsd reaches.",
+            "The relay between machines is still rnsd; sessions on one machine never need a propagation node to reach each other.",
         ] {
             assert!(
                 intro.contains(needle),
@@ -10198,6 +10200,16 @@ mod mesh_docs {
             page.contains("\"Private\" means network reachability, not access control."),
             "Mesh-Deployment.md no longer says what \"private\" means"
         );
+        let team = flat(&section(
+            "Mesh-Deployment.md",
+            &page,
+            "### 2. The team: a relay in rnsd's config",
+        ));
+        let relay_is_rnsd = "The relay is an rnsd on a host your team reaches (scripts/mesh-relay.sh there, with listen_ip opened); a propagation node is optional, see [Propagation nodes](#propagation-nodes).";
+        assert!(
+            team.contains(relay_is_rnsd),
+            "Mesh-Deployment.md's team rung does not say {relay_is_rnsd:?}:\n{team}"
+        );
 
         let setup = section("Mesh-Deployment.md", &page, "## Setting up rnsd");
         let setup_lines: Vec<&str> = setup.lines().map(str::trim).collect();
@@ -10217,6 +10229,11 @@ mod mesh_docs {
             "An unchanged definition restarts nothing.",
             "Stop-ScheduledTask -TaskName 'Coyote rnsd'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.Contains('--config \"<config dir>\"') -and $_.ProcessId -ne $PID } | ForEach-Object { taskkill.exe /PID $_.ProcessId /T /F }; Start-ScheduledTask -TaskName 'Coyote rnsd'",
             "Stop-ScheduledTask 'Coyote rnsd' ends only the task's cmd.exe",
+            "Note: this config also dials <N> public Reticulum nodes; your announces reach them, with mesh.display_name when it is set.",
+            "# Your team's relay: an rnsd reachable over the network. A propagation node there is optional.",
+            "# shared instance (Coyote's default; mesh.rnsd names another).",
+            "# (Coyote's default; no mesh.rnsd needed), as do rnstatus, rnpath, Sideband and",
+            "# The TCP listener other hosts' rnsd dial when this host is their relay. It listens on # loopback only: for other hosts to dial it, set listen_ip to an",
         ] {
             assert!(
                 setup_prose.contains(needle),
@@ -10454,9 +10471,9 @@ mod mesh_docs {
     /// variable fails this until the page names it), says the AutoInterface needs
     /// `--network host`, never to publish `4242`, and quotes the Dockerfile's
     /// `rns==<RNS_VERSION>`; the Sandboxes and Installation pages name the opt-out and the
-    /// relay variable; the "from v0.10.4" qualifier is spelled the same in both READMEs and
-    /// every `vX.Y.Z` token on the Containers page and in the Sandboxes mesh section is that
-    /// release. The repo-side checks run on every run.
+    /// relay variable; the README spells the "from v0.10.4" qualifier, and every `vX.Y.Z`
+    /// token on the Containers page and in the Sandboxes mesh section is that release. The
+    /// repo-side checks run on every run.
     #[test]
     fn the_containers_page_names_the_entrypoint_variables() {
         let entrypoint = read(repo_root().join("scripts/docker-entrypoint.sh"));
@@ -10488,18 +10505,10 @@ mod mesh_docs {
             .expect("Dockerfile declares ARG RNS_VERSION=")
             .trim();
         let readme = flat(&read(repo_root().join("README.md")));
-        let node_readme = flat(&read(
-            repo_root().join("deployment/propagation-node/README.md"),
-        ));
-        for (label, prose) in [
-            ("README.md", &readme),
-            ("deployment/propagation-node/README.md", &node_readme),
-        ] {
-            assert!(
-                prose.contains(IMAGE_RNSD_SINCE),
-                "{label} does not say {IMAGE_RNSD_SINCE:?} about the image's rnsd"
-            );
-        }
+        assert!(
+            readme.contains(IMAGE_RNSD_SINCE),
+            "README.md does not say {IMAGE_RNSD_SINCE:?} about the image's rnsd"
+        );
         let release = image_rnsd_release();
         let docker_readme = section(
             "README.md",
@@ -10585,41 +10594,29 @@ mod mesh_docs {
     }
 
     /// The README names the image's rnsd twice (the `## Prerequisites` line, which the
-    /// `from v0.10.4` needle finds, and the `### Docker` paragraph) and the propagation node's
-    /// README once; this sweeps the `### Docker` section and the node README so every `vX.Y.Z`
-    /// token there is that one release and neither site drifts from the other. Repo-side; runs
-    /// without the wiki.
+    /// `from v0.10.4` needle finds, and the `### Docker` paragraph); this sweeps the
+    /// `### Docker` section so every `vX.Y.Z` token there is that one release and the two
+    /// sites do not drift apart. Repo-side; runs without the wiki.
     #[test]
-    fn the_readme_docker_section_and_the_node_readme_name_only_the_image_rnsd_release() {
+    fn the_readme_docker_section_names_only_the_image_rnsd_release() {
         let release = image_rnsd_release();
         let readme = read(repo_root().join("README.md"));
         let docker = section("README.md", &readme, "### Docker");
-        let node_readme = read(repo_root().join("deployment/propagation-node/README.md"));
-        for (label, text) in [
-            ("README.md's `### Docker` section", docker.as_str()),
-            (
-                "deployment/propagation-node/README.md",
-                node_readme.as_str(),
-            ),
-        ] {
-            let tokens = release_tokens(text);
-            assert!(
-                !tokens.is_empty(),
-                "{label} no longer qualifies the image's rnsd with a release"
-            );
-            let stale: Vec<&String> = tokens.iter().filter(|token| *token != release).collect();
-            assert!(
-                stale.is_empty(),
-                "{label} names releases other than {release}: {stale:?}; the image's rnsd qualifier is spelled from {IMAGE_RNSD_SINCE:?}"
-            );
-        }
+        let tokens = release_tokens(&docker);
+        assert!(
+            !tokens.is_empty(),
+            "README.md's `### Docker` section no longer qualifies the image's rnsd with a release"
+        );
+        let stale: Vec<&String> = tokens.iter().filter(|token| *token != release).collect();
+        assert!(
+            stale.is_empty(),
+            "README.md's `### Docker` section names releases other than {release}: {stale:?}; the image's rnsd qualifier is spelled from {IMAGE_RNSD_SINCE:?}"
+        );
     }
 
     /// The README names the daemon prerequisite with both one-liners and the installer flags,
-    /// says a set `mesh.rnsd.port` is dialed over TCP on every platform, and says what the
-    /// propagation node is and is not for; the node's own README points hosts at `--relay`
-    /// with all four recipes and describes the existing-config path as `write_config` in
-    /// `scripts/mesh-relay.sh` takes it. Reads only the repo, so it runs without the wiki.
+    /// says a set `mesh.rnsd.port` is dialed over TCP on every platform, and says what a
+    /// propagation node is and is not for. Reads only the repo, so it runs without the wiki.
     #[test]
     fn the_readme_names_the_daemon_prerequisite_and_the_local_default() {
         let readme = read(repo_root().join("README.md"));
@@ -10651,41 +10648,6 @@ mod mesh_docs {
                 "README.md's `### Mesh` section does not say {needle:?}:\n{mesh}"
             );
         }
-        let node_readme = read(repo_root().join("deployment/propagation-node/README.md"));
-        assert!(
-            node_readme.contains("scripts/mesh-relay.sh --relay"),
-            "deployment/propagation-node/README.md does not say \"scripts/mesh-relay.sh --relay\""
-        );
-        let write_config = bash_fn_body("scripts/mesh-relay.sh", "write_config");
-        for needle in ["-f \"$RNS_CONFIG\"", "already exists, not touched"] {
-            assert!(
-                write_config.contains(needle),
-                "scripts/mesh-relay.sh's write_config no longer carries {needle:?}; update the propagation node README and this test"
-            );
-        }
-        let coyote_side = flat(&section(
-            "deployment/propagation-node/README.md",
-            &node_readme,
-            "## Coyote side",
-        ));
-        for needle in [
-            "no `~/.reticulum/config` yet",
-            "prints the stanza to add by hand",
-            "systemctl --user restart coyote-rnsd",
-            "launchctl kickstart -k gui/<uid>/com.coyote.rnsd",
-            "`Stop-ScheduledTask 'Coyote rnsd'`, then ending the rnsd process tree it leaves running, then `Start-ScheduledTask 'Coyote rnsd'`",
-            "On Linux and macOS, when the setup script itself rewrites a changed service definition it restarts the service for you",
-            "runs `launchctl bootout`, waits for launchd to unload the agent, then `launchctl bootstrap`",
-            "on Windows the task is re-registered in place and the restart (stop the task, end the rnsd process tree it leaves running, start it) is printed for you to run",
-            "--relay <node host>:4242",
-            "bash -s -- --relay",
-            "-ExecutionPolicy Bypass -File .\\mesh-relay.ps1",
-        ] {
-            assert!(
-                coyote_side.contains(needle),
-                "deployment/propagation-node/README.md's `## Coyote side` does not say {needle:?}:\n{coyote_side}"
-            );
-        }
     }
 
     /// `path:line: spells <needle>` for every line of `text` that carries one of `needles`,
@@ -10714,7 +10676,6 @@ mod mesh_docs {
         ];
         let mut files = vec![
             repo_root().join("README.md"),
-            repo_root().join("deployment/propagation-node/README.md"),
             repo_root().join("src/doc_drift.rs"),
         ];
         if let Some(wiki) = wiki_dir() {
@@ -13048,23 +13009,11 @@ mod mesh_docs {
         );
     }
 
-    /// The propagation-node section gives the shipped `announce_interval` as `lxmd.config`
-    /// holds it, says why it is over an hour (a relay's announce rate check, strict compare),
-    /// that the node table survives a restart, and how an existing node takes the new value.
+    /// The propagation-node section says a node's `announce_interval` belongs above an hour
+    /// and why (a relay's announce rate check, strict compare), and that the node table
+    /// survives a restart.
     #[test]
-    fn mesh_deployment_says_why_the_shipped_propagation_node_announces_every_61_minutes() {
-        let config = read(repo_root().join("deployment/propagation-node/lxmd.config"));
-        let interval = config
-            .lines()
-            .find_map(|line| line.trim().strip_prefix("announce_interval = "))
-            .expect("lxmd.config sets announce_interval")
-            .trim()
-            .to_string();
-        assert_eq!(
-            interval, "61",
-            "the page says 61 minutes; reword it and this pin with the config"
-        );
-
+    fn mesh_deployment_says_why_a_propagation_node_announces_past_the_hour() {
         let Some(wiki) = wiki_dir() else { return };
         let page = read(wiki.join("Mesh-Deployment.md"));
         let text = flat(&section(
@@ -13075,16 +13024,64 @@ mod mesh_docs {
         for needle in [
             "The node table keeps the nodes heard within the last day across restarts (`propagation-nodes.json`)",
             "one that has not heard the node within the last day waits for its next announce",
-            "(up to `announce_interval`, 61 minutes with the shipped `lxmd.config`)",
-            "The shipped node announces every 61 minutes, not every hour or more often.",
+            "(up to the node's `announce_interval`)",
+            "Set a propagation node's announce_interval above an hour (61 minutes or more).",
             "(RNS `announce_rate_target` 3600 s, `announce_rate_grace` 5) with a strict compare",
             "stops forwarding the node's announces, and a Coyote that joins after that never hears the node",
-            "`lxmd.config` is copied to `/data/lxmd/config` only on the first start, so on a node set up from an earlier image, set `announce_interval = 61` there and restart the container.",
+            "Coyote is never a propagation node itself, and running one is optional: use any `lxmd` your team runs or a public store-and-forward node your rnsd reaches.",
+            "lists the Coyote node's `identity:` hash (from `.mesh on` or `.mesh config show`, not its destination) in its `allowed` file",
+            "`scripts/mesh-relay.sh --relay` ends by pointing at the key.",
         ] {
             assert!(
                 text.contains(needle),
                 "Mesh-Deployment.md's propagation-node section lacks {needle:?}"
             );
+        }
+    }
+
+    /// Every page that mentions where a propagation node comes from calls it optional and
+    /// names no Coyote image for it: the relay between machines is rnsd.
+    #[test]
+    fn the_mesh_pages_call_a_propagation_node_optional() {
+        let Some(wiki) = wiki_dir() else { return };
+        let containers = read(wiki.join("Mesh-Containers.md"));
+        for (label, text, needle) in [
+            (
+                "Mesh-Containers.md's `## Propagation nodes`",
+                flat(&section(
+                    "Mesh-Containers.md",
+                    &containers,
+                    "## Propagation nodes",
+                )),
+                "Coyote ships no propagation node image, and one is optional. A container's rnsd dials your team's relay with `COYOTE_MESH_RELAY=<host>:4242`; any lxmd or public store-and-forward node reachable from there serves held messages, see [Mesh Deployment](Mesh-Deployment#propagation-nodes).",
+            ),
+            (
+                "Mesh-Platform-Support.md",
+                flat(&read(wiki.join("Mesh-Platform-Support.md"))),
+                "The alternative is a relay both reach: an `rnsd` on another host with",
+            ),
+            (
+                "Mesh-Commands.md",
+                flat(&read(wiki.join("Mesh-Commands.md"))),
+                "(the node's announce_interval apart, see [Mesh Deployment](Mesh-Deployment#propagation-nodes))",
+            ),
+            (
+                "Mesh-Deployment.md",
+                flat(&read(wiki.join("Mesh-Deployment.md"))),
+                "A propagation node is optional; if your team uses one, list its hash under",
+            ),
+        ] {
+            assert!(text.contains(needle), "{label} does not say {needle:?}");
+        }
+        for page in mesh_pages(&wiki) {
+            let text = read(&page);
+            for stale in ["deployment/propagation-node", "propagation node container"] {
+                assert!(
+                    !text.contains(stale),
+                    "{} still names {stale:?}",
+                    page.display()
+                );
+            }
         }
     }
 
