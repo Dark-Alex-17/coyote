@@ -23,6 +23,7 @@ mod context;
 mod control;
 mod debug_timing;
 mod events;
+mod fold;
 mod help;
 mod history;
 mod keys;
@@ -55,6 +56,7 @@ mod transcript;
 
 use crate::config::child_sessions::ChildSessionRoot;
 use crate::config::notices::{Notice, NoticeChange, NoticeSource, NoticeStore};
+use crate::config::todo::TodoList;
 use crate::config::{
     AppConfig, CommandPrefix, RequestContext, RunNotifications, jobs_enabled,
     vision_unsupported_message,
@@ -421,7 +423,9 @@ impl Overlay {
             Overlay::Help(_) => OverlayKind::Help,
             Overlay::Tasks(_) => OverlayKind::Tasks,
             Overlay::Threads(_) => OverlayKind::Threads,
-            Overlay::Todo(_) => OverlayKind::Todo,
+            Overlay::Todo(popup) => OverlayKind::Todo {
+                reason_open: popup.reason_open,
+            },
             Overlay::Notices(center) => center.kind(),
             Overlay::Popup(popup) => OverlayKind::Popup(popup.pane()),
             Overlay::SignIn(popup) => OverlayKind::SignIn(popup.pane()),
@@ -1083,8 +1087,7 @@ impl App {
             self.forget_pasted_images();
             self.pasted_images = std::mem::take(&mut ctx.pending_prefill_images);
         }
-        self.todo
-            .set(ctx.todo_list.goal.clone(), ctx.todo_list.todos.clone());
+        self.set_todo_list(ctx.todo().list().clone());
         self.notices.sync_with(ctx);
         // Read again on every return, never kept from the start: `.agent`
         // swaps the supervisor and drops the queue. The queue is made here
@@ -1104,6 +1107,10 @@ impl App {
         self.child_root = ctx.child_session_root.clone();
         self.control = Some(Arc::new(ctx.fork_for_branch()));
         self.schedule_frame();
+    }
+
+    fn set_todo_list(&mut self, list: TodoList) {
+        self.todo.set(list);
     }
 
     /// Appends a divider when the agent, role, session or RAG differs
@@ -2256,7 +2263,7 @@ impl App {
                         OverlayKind::Help
                         | OverlayKind::Tasks
                         | OverlayKind::Threads
-                        | OverlayKind::Todo
+                        | OverlayKind::Todo { .. }
                         | OverlayKind::Notices
                         | OverlayKind::Notice(_)
                         | OverlayKind::Popup(_)
@@ -2808,9 +2815,39 @@ impl App {
                 }
                 None
             }
-            Action::TodoPopupScroll(delta) => {
+            Action::TodoPopupMove(delta) => {
                 if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
-                    popup.scroll(delta);
+                    popup.move_highlight(delta, &self.todo);
+                }
+                None
+            }
+            Action::TodoPopupFold => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.fold_selected(&mut self.todo);
+                }
+                None
+            }
+            Action::TodoPopupUnfold => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.unfold_selected(&mut self.todo);
+                }
+                None
+            }
+            Action::TodoPopupToggleFold => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.toggle_selected_fold(&mut self.todo);
+                }
+                None
+            }
+            Action::TodoPopupShowReason => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.show_reason(&self.todo);
+                }
+                None
+            }
+            Action::TodoReasonClose => {
+                if let Some(Overlay::Todo(popup)) = self.overlay.as_mut() {
+                    popup.close_reason();
                 }
                 None
             }
@@ -3537,7 +3574,7 @@ impl App {
                 self.prune_child_threads();
                 self.dismiss_prompts(|prompt| prompt.asked_by_agent(&agent_id));
             }
-            UiMsg::TodoUpdated(items) => self.todo.set_items(items),
+            UiMsg::TodoUpdated(list) => self.set_todo_list(list),
             UiMsg::QueuedInputSent(text, images) => {
                 // The cell is committed whether or not a held line matched:
                 // the model received the text either way, and the strip may

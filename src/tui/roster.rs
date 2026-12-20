@@ -7,8 +7,10 @@
 //! UI's hands, so they follow a turn that is running.
 
 use super::bottom_pane::{first_line, step_highlight};
+use super::fold;
+use super::help::fitting_hint;
 use super::theme::Theme;
-use super::thread_tree::{StatusClass, Tree, TreeItem, popup_area, toggle_fold, window_start};
+use super::thread_tree::{StatusClass, Tree, TreeItem, popup_area, window_start};
 use super::throbber::Tick;
 use super::{ChromeKind, DIM, chrome_style};
 use crate::events::NoticeKind;
@@ -23,7 +25,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use std::collections::HashSet;
 use std::sync::Arc;
-use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Tasks";
 const HINT: &str = "j/k = move  h/l = fold  x = cancel  o = open  Enter = answer  q/Esc = close";
@@ -345,10 +346,7 @@ impl RosterState {
         let Some(at) = self.focused_task() else {
             return;
         };
-        let Some(child) = self.tree.first_child(at) else {
-            return;
-        };
-        if !self.folds.remove(self.tree.key(at)) {
+        if let Some(child) = fold::unfold(&self.tree, &mut self.folds, at) {
             self.focus_on(Shown::Task(child));
         }
     }
@@ -359,17 +357,14 @@ impl RosterState {
         let Some(at) = self.focused_task() else {
             return;
         };
-        let key = self.tree.key(at).to_string();
-        if self.tree.has_children(at) && !self.folds.contains(&key) {
-            self.folds.insert(key);
-        } else if let Some(parent) = self.tree.parent(at) {
+        if let Some(parent) = fold::fold(&self.tree, &mut self.folds, at) {
             self.focus_on(Shown::Task(parent));
         }
     }
 
     pub(super) fn toggle(&mut self) {
-        if let Some(at) = self.focused_task().filter(|&at| self.tree.has_children(at)) {
-            toggle_fold(&mut self.folds, self.tree.key(at));
+        if let Some(at) = self.focused_task() {
+            fold::toggle(&self.tree, &mut self.folds, at);
         }
     }
 
@@ -417,8 +412,8 @@ impl RosterState {
         self.focus_on(clicked);
         if let Shown::Task(at) = clicked {
             let arrow = usize::from(column - inner.x).checked_sub(self.tree.arrow_column(at));
-            if self.tree.has_children(at) && arrow.is_some_and(|offset| offset < 2) {
-                toggle_fold(&mut self.folds, self.tree.key(at));
+            if arrow.is_some_and(|offset| offset < 2) {
+                fold::toggle(&self.tree, &mut self.folds, at);
             }
         }
     }
@@ -437,15 +432,6 @@ pub(super) struct RosterPopup<'a> {
     pub(super) offset: FixedOffset,
 }
 
-/// The longest hint whose text fits between the corners of a pop-up
-/// `width` columns wide.
-fn hint(width: u16) -> &'static str {
-    [HINT, NARROW_HINT]
-        .into_iter()
-        .find(|hint| hint.width() + 2 <= usize::from(width))
-        .unwrap_or(SHORT_HINT)
-}
-
 impl Widget for RosterPopup<'_> {
     fn render(self, area: Rect, buf: &mut Buffer) {
         let area = area.intersection(*buf.area());
@@ -453,7 +439,7 @@ impl Widget for RosterPopup<'_> {
         if popup.height < 3 || popup.width < 3 {
             return;
         }
-        let hint = hint(popup.width);
+        let hint = fitting_hint(popup.width, &[HINT, NARROW_HINT, SHORT_HINT]);
         let block = Block::bordered()
             .title(Span::styled(TITLE, self.theme.heading))
             .title_bottom(Line::styled(hint, DIM));

@@ -103,7 +103,7 @@ fn a_stuck_background_agent_does_not_cost_the_exit_its_session_save() {
                 .await
                 .unwrap();
             ctx.set_save_session_this_time().unwrap();
-            ctx.init_todo_list("persist me e6w");
+            ctx.edit_todos(|t| t.init("persist me e6w"));
             let session_files = [
                 ctx.session_file_for(name, crate::config::SessionScope::Global),
                 ctx.session_file_for(name, crate::config::SessionScope::Workspace),

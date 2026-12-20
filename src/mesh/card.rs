@@ -434,13 +434,13 @@ pub(crate) fn build_card(
         });
     let todo = snapshot.and_then(|snapshot| {
         let goal = display_text(&snapshot.todo.goal, TODO_GOAL_MAX_CHARS);
-        let total = snapshot.todo.todos.len();
+        let total = snapshot.todo.total_count();
         if total == 0 && goal.is_none() {
             return None;
         }
         Some(CardTodo {
             goal,
-            done: count(snapshot.todo.todos.iter().filter(|item| item.done).count()),
+            done: count(snapshot.todo.completed_count()),
             total: count(total),
         })
     });
@@ -920,11 +920,12 @@ mod tests {
             id: 1,
             desc: "ITEM-SECRET-1".into(),
             done: true,
+            ..TodoItem::default()
         });
         todo.todos.push(TodoItem {
             id: 2,
             desc: "ITEM-SECRET-2".into(),
-            done: false,
+            ..TodoItem::default()
         });
         MeshSnapshot {
             objective: Some("x".repeat(10 * 1024)),
@@ -946,6 +947,24 @@ mod tests {
             cwd: PathBuf::from("/home/u/SECRET-DIR/proj/sub"),
             captured_at: now() - Duration::from_secs(7),
         }
+    }
+
+    #[test]
+    fn card_todo_counts_come_from_the_model_view() {
+        let mut snapshot = snapshot_fixture();
+        snapshot.todo = TodoList::new("ship it");
+        snapshot.todo.add("design", None).unwrap();
+        snapshot.todo.add("build", None).unwrap();
+        snapshot.todo.add("old approach", None).unwrap();
+        snapshot.todo.add("prototype", Some(3)).unwrap();
+        snapshot.todo.mark_done(1).unwrap();
+        snapshot.todo.mark_done(4).unwrap();
+        snapshot.todo.remove(3, "switched designs").unwrap();
+
+        let card = build_card(Some(&snapshot), None, None, None, None, &[], now());
+
+        let todo = card.todo.unwrap();
+        assert_eq!((todo.done, todo.total), (1, 2));
     }
 
     #[test]
