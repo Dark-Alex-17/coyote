@@ -221,7 +221,7 @@ fn list_text_parent_forms_and_every_rejected_remove() {
     assert!(r[4].contains("error"), "{r:?}");
     assert!(r[5].contains("error"), "{r:?}");
     // done on a parent with an open child names the child.
-    assert!(r[6].contains("error") && r[6].contains('2'), "{r:?}");
+    assert!(r[6].contains("Todo1hasopensub-todos:2."), "{r:?}");
     // remove id errors.
     assert!(r[7].contains("idisrequiredandmustbeanumber"), "{r:?}");
     assert!(r[8].contains("idisrequiredandmustbeanumber"), "{r:?}");
@@ -255,5 +255,119 @@ fn list_text_parent_forms_and_every_rejected_remove() {
         r[18].contains("Noincompletetodosremain,soauto-continuewillstop"),
         "{r:?}"
     );
+    finish(pty);
+}
+
+/// The tool declarations the model is offered: `todo__remove` takes a
+/// required `id` and `reason`, `todo__clear` a required `reason`, and
+/// `todo__add` an optional `parent`.
+#[test]
+fn the_model_is_offered_remove_and_the_new_arguments() {
+    let (mut pty, fake, _guard) = run_script("sub-todos-decls", vec![], "declarations checked q8z");
+    wait_for_squeezed_after(&mut pty, "declarations checked q8z", 0, "the reply");
+    let bodies = fake.bodies();
+    let body: serde_json::Value = serde_json::from_str(&bodies[0]).expect("a JSON body");
+    let tools = body["tools"].as_array().expect("a tools array");
+    let decl = |name: &str| -> serde_json::Value {
+        tools
+            .iter()
+            .map(|t| t["function"].clone())
+            .find(|f| f["name"] == name)
+            .unwrap_or_else(|| panic!("{name} is offered: {body}"))
+    };
+    let required = |f: &serde_json::Value| -> Vec<String> {
+        f["parameters"]["required"]
+            .as_array()
+            .map(|r| {
+                r.iter()
+                    .filter_map(|v| v.as_str().map(String::from))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let remove = decl("todo__remove");
+    let mut req = required(&remove);
+    req.sort();
+    assert_eq!(req, ["id", "reason"], "{remove}");
+    let clear = decl("todo__clear");
+    assert!(required(&clear).contains(&"reason".to_string()), "{clear}");
+    let add = decl("todo__add");
+    assert!(
+        add["parameters"]["properties"]["parent"].is_object(),
+        "{add}"
+    );
+    assert!(!required(&add).contains(&"parent".to_string()), "{add}");
+    finish(pty);
+}
+
+/// `done` on a todo names every open descendant in tree order; nesting stops
+/// at 5 levels; nothing can be added under a done or removed parent;
+/// removing a parent takes its done child with it; the remove message
+/// counts the sub-todos.
+#[test]
+fn deep_trees_done_refusal_depth_limit_and_removed_parents() {
+    let script = vec![
+        tool_call("todo__init", r#"{"goal": "deep d2k"}"#),
+        tool_call("todo__add", r#"{"task": "l1"}"#), // 1
+        tool_call("todo__add", r#"{"task": "l2", "parent": 1}"#), // 2
+        tool_call("todo__add", r#"{"task": "l3", "parent": 2}"#), // 3
+        tool_call("todo__add", r#"{"task": "l4", "parent": 3}"#), // 4
+        tool_call("todo__add", r#"{"task": "l5", "parent": 4}"#), // 5
+        tool_call("todo__add", r#"{"task": "l6", "parent": 5}"#), // rejected
+        tool_call("todo__add", r#"{"task": "side", "parent": 1}"#), // 6
+        tool_call("todo__done", r#"{"id": 1}"#),
+        tool_call("todo__add", r#"{"task": "other"}"#), // 7
+        tool_call("todo__add", r#"{"task": "kid", "parent": 7}"#), // 8
+        tool_call("todo__done", r#"{"id": 8}"#),
+        tool_call("todo__add", r#"{"task": "under done", "parent": 8}"#), // rejected
+        tool_call("todo__remove", r#"{"id": 7, "reason": "gone p4r"}"#),
+        tool_call("todo__add", r#"{"task": "under removed", "parent": 7}"#), // rejected
+        tool_call("todo__done", r#"{"id": 7}"#),                             // rejected: removed
+        tool_call("todo__list", "{}"),
+    ];
+    let (mut pty, fake, _guard) = run_script("sub-todos-deep", script, "deep checked q8z");
+    wait_for_squeezed_after(
+        &mut pty,
+        "Removed todo 7 (+1 sub-todos): gone p4r",
+        0,
+        "the removal notice",
+    );
+    wait_for_squeezed_after(&mut pty, "deep checked q8z", 0, "the final reply");
+
+    let r = tool_results(&fake);
+    assert_eq!(r.len(), 17, "{r:?}");
+    for i in 1..=5 {
+        assert!(!r[i].contains("error"), "level {i} add: {r:?}");
+    }
+    assert!(
+        r[6].contains("Todo5isatthedeepestlevel"),
+        "a 6th level is refused: {r:?}"
+    );
+    assert!(r[7].contains(r#""id":6"#), "{r:?}");
+    // Every open descendant, by id, in tree order: 2, 3, 4, 5, then 6.
+    let done = &r[8];
+    assert!(
+        done.contains("Todo1hasopensub-todos:2,3,4,5,6."),
+        "tree order: {done}"
+    );
+    assert!(
+        r[12].contains("Todo8isdone;addsub-todosonlyunderanopentodo"),
+        "add under a done parent: {r:?}"
+    );
+    assert!(r[13].contains(r#""removed":[7,8]"#), "{r:?}");
+    assert!(
+        r[13].contains("Removedtodo7and1sub-todos"),
+        "remove message: {r:?}"
+    );
+    assert!(
+        r[14].contains("Todo7wasremoved;addsub-todosonlyunderanopentodo"),
+        "add under a removed parent: {r:?}"
+    );
+    assert!(
+        r[15].contains(r#""error":"Todo7wasremoved""#),
+        "done on a removed item: {r:?}"
+    );
+    assert!(!r[16].contains("other") && !r[16].contains("kid"), "{r:?}");
+    assert!(r[16].contains("0/6"), "progress over six live items: {r:?}");
     finish(pty);
 }
