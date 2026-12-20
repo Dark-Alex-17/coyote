@@ -21,11 +21,11 @@
 - Support persisting paused todo lists to sessions so users can exit and resume paused todo sessions; Also fixed a bug so todo list pausing is only supported when being used in a session since it typically requires multi-turn communication
 - Support token caching to reduce LLM costs in Anthropic models (not typically handled automatically by APIs)
 - callers escalate on GAUNTLET_REVIEW_INCOMPLETE instead of findings-routing
-- review-gauntlet incomplete-review machine line + ×N attempt details
+- review-gauntlet incomplete-review machine line + xN attempt details
 - review-gauntlet fault-only lane re-run loop
 - escalation_timeout 0 waits indefinitely and is the default
 - **graph**: stream llm-node completions so node timeout governs long generations
-- deep-research hardening — fail-safe scripts, fault fallbacks, pipeline notes
+- deep-research hardening: fail-safe scripts, fault fallbacks, pipeline notes
 - finding-verifier + step-runner fail-closed hardening
 - code-reviewer fail-closed review pipeline
 - review-gauntlet lane degradation + verification passthrough
@@ -68,7 +68,7 @@
 
 - empty tool results can't cause errors in bedrock, claude, openai, or vertexai clients anymore
 - proper support for reasoning/thinking in bedrock models
-- enforce incomplete⇒BLOCKED structurally; anchor adversary degraded detection
+- enforce incomplete=>BLOCKED structurally; anchor adversary degraded detection
 - pin example-doc wording; make not-found escalation hint match queue semantics
 - pin global-template exclusion, tighten timeout boundary test, reword stale hint
 - **adversary**: red verification runs block CONFORMS; re-derive timeout envelope; robust runner
@@ -179,9 +179,9 @@
 - upgraded to v2 mixin schema
 - improved first-time run experience and included a templated configuration file that now has comments like the config.example.yaml so users don't have to go to the repo to see all the knobs
 - carry the quality bar through sisyphus and architect
-- reviewer routing — code-reviewer quality-bar resolution, domain linter pass, surface-skill routing, rigor folding; file-reviewer surface-skill whitelist + convention/correctness marker
-- add surface skills batch B — worker-review, iac-review, migration-review, cicd-review
-- add surface skills batch A — rest-api-review, cli-review, library-review
+- reviewer routing: code-reviewer quality-bar resolution, domain linter pass, surface-skill routing, rigor folding; file-reviewer surface-skill whitelist + convention/correctness marker
+- add surface skills batch B: worker-review, iac-review, migration-review, cicd-review
+- add surface skills batch A: rest-api-review, cli-review, library-review
 - add rigor/surfaces declaration layer to planning skills
 - **repl**: color .info mcp-server verdicts and complete only running servers
 - **cli**: rename mcp_config asset category to mcp-config with snake_case alias
