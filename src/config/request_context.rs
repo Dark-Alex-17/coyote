@@ -5563,6 +5563,9 @@ impl RequestContext {
             if matches!(role.can_spawn_agents(), Some(false)) {
                 functions.retain(|v| !is_spawn_tool(&v.name));
             }
+
+            let todo_access = TodoAccess::of(self);
+            functions.retain(|v| todo_access.offers(&v.name));
         }
 
         functions
@@ -5680,8 +5683,6 @@ impl RequestContext {
         let mut functions = vec![];
         functions.extend(self.select_enabled_functions(role));
         functions.extend(self.select_enabled_mcp_servers(role));
-        let todo_access = TodoAccess::of(self);
-        functions.retain(|f| todo_access.offers(&f.name));
         self.apply_job_tool_visibility(&mut functions);
 
         if functions.is_empty() {

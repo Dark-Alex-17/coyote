@@ -15146,7 +15146,7 @@ mod tests {
     /// must never be offered `todo__pause` (they are driven to completion
     /// autonomously), while the rest of the todo tools stay offered.
     #[tokio::test]
-    async fn sync_strips_todo_pause_declaration_for_child_contexts() {
+    async fn child_context_is_offered_todo_tools_but_not_pause() {
         let mut ctx = child_ctx_with_todo_tools();
 
         sync_agent_functions_to_ctx(&mut ctx).unwrap();
