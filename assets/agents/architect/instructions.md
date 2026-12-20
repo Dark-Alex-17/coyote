@@ -781,10 +781,10 @@ every batch member belongs to the group in flight.
    generated code (regeneration collides), or dependency manifests/lockfiles (`go.mod`,
    `package.json`/lockfiles, `Cargo.toml`, ...). A task touching any of these is NEVER
    parallel-eligible — run it sequentially between parallel batches.
-4. Cap concurrent code tasks at 3. Ineligible or doubtful → sequential. When in doubt, sequential.
+4. Cap concurrent code tasks at {{max_parallel_lanes}}. Ineligible or doubtful -> sequential. When in doubt, sequential.
 <!-- when:task_granularity=micro -->
 5. Micro tasks are naturally file-disjoint (one seam each) so more of them qualify, but the cap
-   of 3 concurrent code tasks stands, a `protected` task always runs alone, and a batch's
+   of {{max_parallel_lanes}} concurrent code tasks stands, a `protected` task always runs alone, and a batch's
    gauntlet waits for every in-flight member of that batch to merge.
 <!-- end -->
 

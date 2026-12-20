@@ -67,6 +67,9 @@ variables:
   - name: parallel_tasks
     description: 'Opt-in worktree-based parallel task execution: 0 = sequential (default, one task at a time on the run branch), 1 = eligible tasks run as concurrent Sisyphus agents in isolated git worktrees, merged back one at a time'
     default: '0'
+  - name: max_parallel_lanes
+    description: 'Maximum number of code tasks run concurrently when parallel_tasks is enabled (ignored when parallel_tasks=0)'
+    default: '3'
   - name: pr_strategy
     description: "PR packaging: 'single' = the whole design doc lands as ONE draft PR opened in Phase F (default); 'multi' = the plan partitions tasks into PR groups, each landing as its own stacked draft PR opened at group close-out — for larger plans where one PR would be unreviewable"
     default: 'single'
