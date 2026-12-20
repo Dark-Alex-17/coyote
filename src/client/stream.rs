@@ -1,5 +1,5 @@
 use super::{
-    ApiStatusError, ChatCompletionsOutput, ThinkingBlock, TokenUsage, ToolCall,
+    ApiStatusError, ChatCompletionsOutput, ProviderRefusal, ThinkingBlock, TokenUsage, ToolCall,
     catch_error_with_headers, retry_after_from,
 };
 use crate::events::{Event, Origin, bus};
@@ -301,6 +301,16 @@ impl SseHandler {
     /// response to the caller.
     pub fn has_received_visible_output(&self) -> bool {
         !self.buffer.is_empty() || !self.tool_calls.is_empty()
+    }
+
+    /// A refusal the stream ended on is the call's error while nothing visible has
+    /// streamed; after visible output the partial reply stands and the refusal is dropped.
+    pub fn refusal(&self, refusal: ProviderRefusal) -> Result<()> {
+        if !self.has_received_visible_output() {
+            return Err(refusal.into());
+        }
+        debug!("stream ended with a provider refusal after partial output");
+        Ok(())
     }
 
     /// What the reply streamed so far would cost in output tokens, for a

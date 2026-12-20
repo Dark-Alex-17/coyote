@@ -274,10 +274,7 @@ pub async fn gemini_chat_completions_streaming(
                 }
             }
             if let Some(category) = gemini_refusal_category(&data) {
-                if !handler.has_received_visible_output() {
-                    return Err(gemini_refusal(category).into());
-                }
-                debug!("stream ended with a provider refusal after partial output");
+                handler.refusal(gemini_refusal(category))?;
             }
             Ok(())
         };
@@ -368,12 +365,6 @@ fn gemini_extract_chat_completions_text(data: &Value) -> Result<ChatCompletionsO
 
     let text = text_parts.join("\n\n");
     let refusal = gemini_refusal_category(data).map(gemini_refusal);
-    if text.is_empty() && tool_calls.is_empty() {
-        if let Some(refusal) = refusal {
-            return Err(refusal.into());
-        }
-        bail!("Invalid response data: {data}");
-    }
     let output = ChatCompletionsOutput {
         text,
         tool_calls,
@@ -382,7 +373,7 @@ fn gemini_extract_chat_completions_text(data: &Value) -> Result<ChatCompletionsO
         usage: gemini_parse_usage(&data["usageMetadata"]),
         ..Default::default()
     };
-    Ok(output)
+    finish_extract(data, output)
 }
 
 /// A part carrying the model's thought summary rather than its reply. It

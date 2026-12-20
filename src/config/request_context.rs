@@ -100,7 +100,6 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, read_dir, read_to_string, remove_dir_all, remove_file};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{env, fs, slice};
@@ -872,10 +871,6 @@ pub struct RequestContext {
     /// will run, consumed by `run_agent_for_graph`.
     pub peer_assignment: Option<(String, Arc<Inbox>)>,
     pub escalation_queue: Option<Arc<EscalationQueue>>,
-    /// Raised when a call in this run came back with text and a provider refusal. Only
-    /// the envoy sets one, to keep such a reply out of its thread memory; branches share
-    /// it and children start without.
-    pub refused_after_output: Option<Arc<AtomicBool>>,
     /// The reason the envoy's `envoy__refuse` call gave, which the envoy runner reads
     /// when the run ends; the first call wins. Only the runner sets one; branches share
     /// it and children start without.
@@ -996,7 +991,6 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            refused_after_output: None,
             refusal: None,
             run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
@@ -1104,7 +1098,6 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            refused_after_output: None,
             run_stats: Arc::new(RunStats::default()),
             refusal: None,
             notification_queue: Arc::new(NotificationQueue::new()),
@@ -1245,7 +1238,6 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: self.escalation_queue.clone(),
-            refused_after_output: self.refused_after_output.clone(),
             refusal: self.refusal.clone(),
             run_stats: self.run_stats.clone(),
             notification_queue: self.notification_queue.clone(),
@@ -1337,7 +1329,6 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: parent.escalation_queue.clone(),
-            refused_after_output: None,
             refusal: None,
             run_stats: parent.run_stats.clone(),
             notification_queue: Arc::new(NotificationQueue::new()),
@@ -1437,12 +1428,6 @@ impl RequestContext {
 
     pub fn root_escalation_queue(&self) -> Option<&Arc<EscalationQueue>> {
         self.escalation_queue.as_ref()
-    }
-
-    pub fn note_refusal_after_output(&self) {
-        if let Some(flag) = &self.refused_after_output {
-            flag.store(true, Ordering::Relaxed);
-        }
     }
 
     /// A context that carries a session signal was handed the turn's interrupt

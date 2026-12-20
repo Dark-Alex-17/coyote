@@ -52,7 +52,6 @@ use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
@@ -480,8 +479,9 @@ struct CurrentRun {
     /// The human's answers the held run took, in order. The peer hears them word for
     /// word in place of whatever the run then comes to.
     answers: Option<String>,
-    /// Raised by the run's model calls when a reply came with a provider refusal.
-    refused_after_output: Arc<AtomicBool>,
+    /// The run's usage handle, which its model calls also mark when a reply came with
+    /// a provider refusal.
+    usage: Arc<RunUsage>,
     /// The reason the run's `envoy__refuse` call recorded, taken when its run ends.
     refusal: Arc<Mutex<Option<String>>>,
 }
@@ -493,7 +493,7 @@ impl CurrentRun {
             abort: Some(abort),
             held: None,
             answers: None,
-            refused_after_output: Arc::new(AtomicBool::new(false)),
+            usage: Arc::new(RunUsage::default()),
             refusal: Arc::new(Mutex::new(None)),
         }
     }
@@ -906,17 +906,10 @@ impl EnvoyRunner {
         ctx.current_depth = 1;
         let queue = Arc::new(EscalationQueue::new());
         ctx.escalation_queue = Some(Arc::clone(&queue));
-        (ctx.refused_after_output, ctx.refusal) = self
-            .current
-            .lock()
-            .as_ref()
-            .map(|run| {
-                (
-                    Arc::clone(&run.refused_after_output),
-                    Arc::clone(&run.refusal),
-                )
-            })
-            .unzip();
+        if let Some(run) = self.current.lock().as_ref() {
+            ctx.run_usage = Arc::clone(&run.usage);
+            ctx.refusal = Some(Arc::clone(&run.refusal));
+        }
         ctx.self_agent_id = Some(terminal.agent_id.clone());
         ctx.ensure_supervisor_with_jobs_cap(Some(0));
 
@@ -1383,10 +1376,7 @@ impl EnvoyRunner {
         let id = message.message_id.clone();
         let app = self.app.load();
         let (answers, refused_after_output) = run.map_or((None, false), |run| {
-            (
-                run.answers,
-                run.refused_after_output.load(Ordering::Relaxed),
-            )
+            (run.answers, run.usage.snapshot().refused_after_output)
         });
         let human_answer = answers.and_then(|text| display_text(&text, PEER_CONTENT_MAX_CHARS));
         // The filed question is settled only by the envoy's own last word on an
@@ -3235,16 +3225,12 @@ mod tests {
                     let mut ctx = ctx;
                     let (started, release) = if input.text().contains("first") {
                         call_refuse(&mut ctx, "stale reason").await;
-                        if let Some(flag) = &ctx.refused_after_output {
-                            flag.store(true, Ordering::SeqCst);
-                        }
+                        ctx.run_usage.record_refusal();
                         (first_started, first_release)
                     } else {
                         *seen.lock() = Some((
                             ctx.refusal.as_ref().and_then(|slot| slot.lock().clone()),
-                            ctx.refused_after_output
-                                .as_ref()
-                                .is_some_and(|flag| flag.load(Ordering::SeqCst)),
+                            ctx.run_usage.snapshot().refused_after_output,
                         ));
                         (second_started, second_release)
                     };
@@ -12636,7 +12622,7 @@ mod tests {
                     .current
                     .lock()
                     .as_ref()
-                    .is_none_or(|run| !run.refused_after_output.load(Ordering::Relaxed)),
+                    .is_none_or(|run| !run.usage.snapshot().refused_after_output),
                 "the next job starts clear"
             );
             source.remove_dir();
