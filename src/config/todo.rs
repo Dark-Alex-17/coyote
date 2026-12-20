@@ -316,7 +316,7 @@ impl TodoList {
         Ok(marked)
     }
 
-    /// Counts the model view's open rows.
+    /// True when any row in the model view is still open.
     pub fn has_incomplete(&self) -> bool {
         self.model_rows().iter().any(|row| row.item.is_open())
     }
