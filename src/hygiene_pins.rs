@@ -1516,14 +1516,11 @@ fn every_file_a_pattern_matches_carries_the_attribute() {
 
 /// (scope, path) pairs a string literal may spell although the `.mesh` table does not
 /// dispatch them: the tests that type a retired or unknown verb to assert the
-/// unknown-command error or its absence from the help or from a README, the
-/// completer tests that type a partial word, and the notifier tests whose hint text only
-/// checks how the command prefix is spelled. A scope is a module as its crate-relative
+/// unknown-command error or its absence from the help or from a README, and the
+/// completer tests that type a partial word. A scope is a module as its crate-relative
 /// path without `.rs`, and covers the module's file and every file under its directory
 /// (`in_scope`), so a test moved into a child file keeps its entry.
 const UNDISPATCHED_MESH_PATHS: &[(&str, &str)] = &[
-    ("src/mesh/node", "trust"),
-    ("src/mesh/notify", "trust"),
     ("src/repl/completer", "access tr"),
     ("src/repl/completer", "he"),
     ("src/repl/completer", "mes"),
