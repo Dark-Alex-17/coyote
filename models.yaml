@@ -6955,7 +6955,7 @@
     max_input_tokens: 262144
     input_price: 0.375
     output_price: 2.25
-    cache_read_price: 0.105
+    cache_read_price: 0.108
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -7954,9 +7954,9 @@
   - name: amazon/ergo-1.0
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.78
-    output_price: 2.34
-    cache_read_price: 0.0257
+    input_price: 1.0
+    output_price: 3.0
+    cache_read_price: 0.03
     max_output_tokens: 131072
     supports_function_calling: true
     supports_structured_output: true
@@ -9644,9 +9644,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -9868,9 +9868,10 @@
   - name: moonshotai/kimi-k2.5
     type: chat
     max_input_tokens: 262144
-    input_price: 0.6
-    output_price: 3.0
-    max_output_tokens: 131072
+    input_price: 0.5
+    output_price: 2.5
+    cache_read_price: 0.15
+    max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -11578,9 +11579,9 @@
   - name: qwen/qwen3.6-35b-a3b
     type: chat
     max_input_tokens: 262144
-    input_price: 0.117
-    output_price: 0.878
-    cache_read_price: 0.105
+    input_price: 0.12
+    output_price: 0.9
+    cache_read_price: 0.108
     max_output_tokens: 65536
     supports_vision: true
     supports_function_calling: true
@@ -12785,6 +12786,21 @@
     max_input_tokens: 131072
 - provider: deepinfra
   models:
+  - name: meta-models/Muse-Glimmer-1.5-30B
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.3
+    output_price: 1.2
+    cache_read_price: 0.04
+    max_output_tokens: 1048576
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+    reasoning_levels:
+    - low
+    - medium
+    - high
+    - xhigh
   - name: deepseek-ai/DeepSeek-V4.1-Flash-1214
     type: chat
     max_input_tokens: 1048576
