@@ -8,6 +8,138 @@ use serde_json::{Value, json};
 
 pub const TODO_FUNCTION_PREFIX: &str = "todo__";
 
+pub(crate) struct TodoFacts {
+    /// The context runs a built-in agent (envoy and the like): never any todo tool.
+    pub builtin_agent: bool,
+    pub function_calling: bool,
+    pub auto_continue: bool,
+    pub inject_instructions: bool,
+    pub in_graph_llm_node: bool,
+    pub subagent: bool,
+    pub session: bool,
+}
+
+impl TodoFacts {
+    pub fn of(ctx: &RequestContext) -> Self {
+        let auto_continue = ctx.auto_continue_config();
+        Self {
+            builtin_agent: ctx.agent.as_ref().is_some_and(Agent::is_builtin),
+            function_calling: ctx.app.config.function_calling_support,
+            auto_continue: auto_continue.enabled,
+            inject_instructions: auto_continue.inject_instructions,
+            in_graph_llm_node: ctx.in_graph_llm_node,
+            subagent: ctx.self_agent_id.is_some(),
+            session: ctx.session.is_some(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TodoDenied {
+    BuiltinAgent,
+    FunctionCallingOff,
+    GraphLlmNode,
+    AutoContinueOff,
+    Subagent,
+    NoSession,
+}
+
+impl TodoDenied {
+    /// The tool-call answer for a refused todo call. Configuration problems
+    /// fail the call; the rest teach the model what to do instead.
+    pub fn into_response(self) -> Result<Value> {
+        match self {
+            Self::BuiltinAgent => Ok(json!({
+                "status": "error",
+                "message": "Todo tools are never available to a built-in agent.",
+            })),
+            Self::FunctionCallingOff => {
+                bail!("Cannot use todo tools: function calling is disabled.")
+            }
+            Self::GraphLlmNode => Ok(json!({
+                "error": "todo tools are unavailable inside graph llm nodes: they drive chat turn \
+                          loops (auto_continue), and llm nodes have no turn loop. Node \
+                          continuation is owned by the node loop, max_iterations, and graph \
+                          edges. For driven multi-step work, use an agent node whose agent sets \
+                          auto_continue: true."
+            })),
+            Self::AutoContinueOff => bail!(
+                "Auto-continue is not enabled. Set 'auto_continue: true' in your config to use todo tools."
+            ),
+            Self::Subagent => Ok(json!({
+                "error": "todo__pause is unavailable to subagents: you are driven to \
+                          completion autonomously and there is no interactive user at your \
+                          turn boundary. If you need input, ask via a user__* tool \u{2014} it \
+                          escalates to the root agent mid-turn and blocks until answered, so \
+                          you can keep working. If you are blocked on an action outside your \
+                          scope, finish what you can and report the blocker in your final \
+                          output."
+            })),
+            Self::NoSession => Ok(json!({
+                "error": "todo__pause requires an active session: without one there is no \
+                          cross-turn history, so the user's answer would arrive with no \
+                          context to resume from. Ask the user your question directly in \
+                          your reply instead, then end your turn."
+            })),
+        }
+    }
+}
+
+/// The one rule for whether the `todo__*` tools are offered and callable.
+pub(crate) struct TodoAccess {
+    pub tools: Result<(), TodoDenied>,
+    pause: Result<(), TodoDenied>,
+    pub instructions: bool,
+}
+
+impl TodoAccess {
+    /// The first failing check wins, in the order written.
+    pub fn from_facts(facts: TodoFacts) -> Self {
+        let tools = if facts.builtin_agent {
+            Err(TodoDenied::BuiltinAgent)
+        } else if !facts.function_calling {
+            Err(TodoDenied::FunctionCallingOff)
+        } else if facts.in_graph_llm_node {
+            Err(TodoDenied::GraphLlmNode)
+        } else if !facts.auto_continue {
+            Err(TodoDenied::AutoContinueOff)
+        } else {
+            Ok(())
+        };
+        let pause = tools.and(if facts.subagent {
+            Err(TodoDenied::Subagent)
+        } else if !facts.session {
+            Err(TodoDenied::NoSession)
+        } else {
+            Ok(())
+        });
+        Self {
+            tools,
+            pause,
+            instructions: tools.is_ok() && facts.inject_instructions,
+        }
+    }
+
+    pub fn of(ctx: &RequestContext) -> Self {
+        Self::from_facts(TodoFacts::of(ctx))
+    }
+
+    pub fn offers(&self, name: &str) -> bool {
+        match name.strip_prefix(TODO_FUNCTION_PREFIX) {
+            None => true,
+            Some(action) => self.check_call(action).is_ok(),
+        }
+    }
+
+    pub fn check_call(&self, action: &str) -> Result<(), TodoDenied> {
+        self.tools?;
+        if action == "pause" {
+            self.pause?;
+        }
+        Ok(())
+    }
+}
+
 pub fn todo_function_declarations() -> Vec<FunctionDeclaration> {
     vec![
         FunctionDeclaration {
@@ -124,31 +256,8 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
         .strip_prefix(TODO_FUNCTION_PREFIX)
         .unwrap_or(cmd_name);
 
-    if ctx.agent.as_ref().is_some_and(Agent::is_builtin) {
-        return Ok(json!({
-            "status": "error",
-            "message": "Todo tools are never available to a built-in agent.",
-        }));
-    }
-
-    if !ctx.app.config.function_calling_support {
-        bail!("Cannot use todo tools: function calling is disabled.");
-    }
-    if ctx.in_graph_llm_node {
-        return Ok(json!({
-            "error": "todo tools are unavailable inside graph llm nodes: they drive chat turn \
-                      loops (auto_continue), and llm nodes have no turn loop. Node \
-                      continuation is owned by the node loop, max_iterations, and graph \
-                      edges. For driven multi-step work, use an agent node whose agent sets \
-                      auto_continue: true."
-        }));
-    }
-
-    let auto_config = ctx.auto_continue_config();
-    if !auto_config.enabled {
-        bail!(
-            "Auto-continue is not enabled. Set 'auto_continue: true' in your config to use todo tools."
-        );
+    if let Err(denied) = TodoAccess::of(ctx).check_call(action) {
+        return denied.into_response();
     }
 
     match action {
@@ -197,27 +306,6 @@ pub fn handle_todo_tool(ctx: &mut RequestContext, cmd_name: &str, args: &Value) 
             Ok(json!({"status": "ok", "message": "Todo list cleared"}))
         }
         "pause" => {
-            if ctx.self_agent_id.is_some() {
-                return Ok(json!({
-                    "error": "todo__pause is unavailable to subagents: you are driven to \
-                              completion autonomously and there is no interactive user at your \
-                              turn boundary. If you need input, ask via a user__* tool — it \
-                              escalates to the root agent mid-turn and blocks until answered, so \
-                              you can keep working. If you are blocked on an action outside your \
-                              scope, finish what you can and report the blocker in your final \
-                              output."
-                }));
-            }
-
-            if ctx.session.is_none() {
-                return Ok(json!({
-                    "error": "todo__pause requires an active session: without one there is no \
-                              cross-turn history, so the user's answer would arrive with no \
-                              context to resume from. Ask the user your question directly in \
-                              your reply instead, then end your turn."
-                }));
-            }
-
             let reason = args
                 .get("reason")
                 .and_then(Value::as_str)
@@ -415,5 +503,113 @@ mod tests {
             );
         }
         assert!(ctx.todo().list().is_default());
+    }
+
+    fn all_allowed() -> TodoFacts {
+        TodoFacts {
+            builtin_agent: false,
+            function_calling: true,
+            auto_continue: true,
+            inject_instructions: true,
+            in_graph_llm_node: false,
+            subagent: false,
+            session: true,
+        }
+    }
+
+    #[test]
+    fn from_facts_applies_each_denial_in_precedence_order() {
+        use TodoDenied::*;
+        type Outcome = Result<(), TodoDenied>;
+
+        let cases: Vec<(&str, TodoFacts, Outcome, Outcome)> = vec![
+            ("all allowed", all_allowed(), Ok(()), Ok(())),
+            (
+                "built-in agent beats function calling off",
+                TodoFacts {
+                    builtin_agent: true,
+                    function_calling: false,
+                    in_graph_llm_node: true,
+                    auto_continue: false,
+                    ..all_allowed()
+                },
+                Err(BuiltinAgent),
+                Err(BuiltinAgent),
+            ),
+            (
+                "function calling off beats graph node",
+                TodoFacts {
+                    function_calling: false,
+                    in_graph_llm_node: true,
+                    auto_continue: false,
+                    ..all_allowed()
+                },
+                Err(FunctionCallingOff),
+                Err(FunctionCallingOff),
+            ),
+            (
+                "graph node beats auto_continue off",
+                TodoFacts {
+                    in_graph_llm_node: true,
+                    auto_continue: false,
+                    subagent: true,
+                    ..all_allowed()
+                },
+                Err(GraphLlmNode),
+                Err(GraphLlmNode),
+            ),
+            (
+                "auto_continue off",
+                TodoFacts {
+                    auto_continue: false,
+                    subagent: true,
+                    session: false,
+                    ..all_allowed()
+                },
+                Err(AutoContinueOff),
+                Err(AutoContinueOff),
+            ),
+            (
+                "subagent beats no session",
+                TodoFacts {
+                    subagent: true,
+                    session: false,
+                    ..all_allowed()
+                },
+                Ok(()),
+                Err(Subagent),
+            ),
+            (
+                "no session",
+                TodoFacts {
+                    session: false,
+                    ..all_allowed()
+                },
+                Ok(()),
+                Err(NoSession),
+            ),
+        ];
+
+        for (label, facts, tools, pause) in cases {
+            let access = TodoAccess::from_facts(facts);
+            assert_eq!(access.tools, tools, "{label}: tools");
+            assert_eq!(access.pause, pause, "{label}: pause");
+            assert_eq!(access.instructions, tools.is_ok(), "{label}: instructions");
+            assert_eq!(access.check_call("init"), tools, "{label}: init call");
+            assert_eq!(access.check_call("pause"), pause, "{label}: pause call");
+            assert_eq!(access.offers("todo__init"), tools.is_ok(), "{label}");
+            assert_eq!(access.offers("todo__pause"), pause.is_ok(), "{label}");
+            assert!(access.offers("user__select"), "{label}");
+        }
+    }
+
+    #[test]
+    fn from_facts_withholds_instructions_when_injection_is_off() {
+        let access = TodoAccess::from_facts(TodoFacts {
+            inject_instructions: false,
+            ..all_allowed()
+        });
+        assert_eq!(access.tools, Ok(()));
+        assert!(!access.instructions);
     }
 }

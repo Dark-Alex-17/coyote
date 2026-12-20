@@ -1,4 +1,3 @@
-use super::todo::TODO_FUNCTION_PREFIX;
 use super::{FunctionDeclaration, JsonSchema};
 use crate::client::{Model, ModelType, call_chat_completions};
 use crate::config::child_sessions::{
@@ -1401,13 +1400,6 @@ fn sync_agent_functions_to_ctx(ctx: &mut RequestContext) -> Result<()> {
     };
 
     ctx.tool_scope.functions = functions;
-    // Agent::init builds one function set regardless of how the agent runs;
-    // this sync is only ever called for spawned children.
-    if ctx.self_agent_id.is_some() {
-        ctx.tool_scope
-            .functions
-            .remove_function(&format!("{TODO_FUNCTION_PREFIX}pause"));
-    }
 
     Ok(())
 }
@@ -15128,29 +15120,58 @@ mod tests {
         assert!(!functions.contains("mcp_invoke_fixture"));
     }
 
-    /// `Agent::init` registers the full todo tool set (incl. `todo__pause`)
-    /// whenever the agent config enables auto_continue, because the same
-    /// function set serves top-level `--agent` sessions. Spawned children
-    /// must never advertise `todo__pause` (they are driven to completion
-    /// autonomously), so the child-only sync strips that one declaration
-    /// while leaving the rest of the todo tools intact.
-    #[tokio::test]
-    async fn sync_strips_todo_pause_declaration_for_child_contexts() {
+    fn child_ctx_with_todo_tools() -> RequestContext {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
-        let mut agent = Agent::test_new(AgentConfig::default());
+        let mut agent = Agent::test_new(AgentConfig {
+            auto_continue: true,
+            ..AgentConfig::default()
+        });
         agent.functions_mut().append_todo_functions();
         ctx.agent = Some(agent);
         ctx.self_agent_id = Some("agent_sisyphus_abc123".to_string());
+        ctx
+    }
+
+    fn selected_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.select_functions(&crate::config::Role::new("r", "p"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    /// `Agent::init` registers the full todo tool set (incl. `todo__pause`)
+    /// whenever the agent config enables auto_continue, because the same
+    /// function set serves top-level `--agent` sessions. Spawned children
+    /// must never be offered `todo__pause` (they are driven to completion
+    /// autonomously), while the rest of the todo tools stay offered.
+    #[tokio::test]
+    async fn sync_strips_todo_pause_declaration_for_child_contexts() {
+        let mut ctx = child_ctx_with_todo_tools();
 
         sync_agent_functions_to_ctx(&mut ctx).unwrap();
 
-        let functions = &ctx.tool_scope.functions;
-        assert!(!functions.contains("todo__pause"));
-        assert!(functions.contains("todo__init"));
-        assert!(functions.contains("todo__add"));
-        assert!(functions.contains("todo__done"));
-        assert!(functions.contains("todo__list"));
-        assert!(functions.contains("todo__clear"));
+        let names = selected_names(&ctx);
+        assert!(!names.iter().any(|n| n == "todo__pause"), "{names:?}");
+        for name in [
+            "todo__init",
+            "todo__add",
+            "todo__done",
+            "todo__list",
+            "todo__clear",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn select_functions_withholds_todo_pause_from_a_child_with_a_session() {
+        let mut ctx = child_ctx_with_todo_tools();
+        ctx.session = Some(Session::default());
+
+        let names = selected_names(&ctx);
+        assert!(!names.iter().any(|n| n == "todo__pause"), "{names:?}");
+        assert!(names.iter().any(|n| n == "todo__init"), "{names:?}");
     }
 
     fn app_state_with_fixture_mcp_config() -> Arc<AppState> {
@@ -17712,7 +17733,7 @@ mod tests {
         crate::function::mesh::MESH_FUNCTION_PREFIX,
         crate::function::rag_query::RAG_FUNCTION_PREFIX,
         crate::function::skill::SKILL_FUNCTION_PREFIX,
-        TODO_FUNCTION_PREFIX,
+        crate::function::todo::TODO_FUNCTION_PREFIX,
     ];
     #[cfg(unix)]
     const ENVOY_BUNDLED_TOOLS: [&str; 3] = ["fs_read", "fs_grep", "fs_glob"];

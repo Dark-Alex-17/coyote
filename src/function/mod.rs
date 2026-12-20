@@ -1548,10 +1548,6 @@ impl Functions {
             .retain(|f| !f.name.starts_with(TODO_FUNCTION_PREFIX));
     }
 
-    pub fn remove_function(&mut self, name: &str) {
-        self.declarations.retain(|f| f.name != name);
-    }
-
     pub fn append_memory_functions(&mut self) {
         self.declarations
             .extend(memory::memory_function_declarations());

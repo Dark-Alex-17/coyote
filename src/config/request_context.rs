@@ -47,7 +47,7 @@ use crate::function::{
     mesh::{MESH_FUNCTION_PREFIX, trust_label},
     rag_query::RAG_FUNCTION_PREFIX,
     skill::{SKILL_FUNCTION_PREFIX, report_withheld_tools},
-    todo::TODO_FUNCTION_PREFIX,
+    todo::{TODO_FUNCTION_PREFIX, TodoAccess, TodoFacts},
     undeclared_mcp_server_error,
     user_interaction::USER_FUNCTION_PREFIX,
 };
@@ -3549,11 +3549,8 @@ impl RequestContext {
     ) -> Result<(Role, Option<SystemPromptSplit>)> {
         let mut role = self.base_role(app);
 
-        if self.agent.is_none() && self.app.config.function_calling_support {
-            let config = self.auto_continue_config();
-            if config.enabled && config.inject_instructions {
-                role.append_to_prompt(prompts::DEFAULT_TODO_INSTRUCTIONS);
-            }
+        if self.agent.is_none() && TodoAccess::of(self).instructions {
+            role.append_to_prompt(prompts::DEFAULT_TODO_INSTRUCTIONS);
         }
 
         let policy = SkillPolicy::effective(
@@ -5506,9 +5503,7 @@ impl RequestContext {
                         ((!self.in_graph_llm_node && v.name.starts_with(USER_FUNCTION_PREFIX))
                             || (!matches!(role.skills_enabled(), Some(false))
                                 && v.name.starts_with(SKILL_FUNCTION_PREFIX))
-                            || (!self.in_graph_llm_node
-                                && self.auto_continue_config().enabled
-                                && v.name.starts_with(TODO_FUNCTION_PREFIX))
+                            || v.name.starts_with(TODO_FUNCTION_PREFIX)
                             || v.name.starts_with(RAG_FUNCTION_PREFIX)
                             || v.name.starts_with(JOB_FUNCTION_PREFIX)
                             || (!self.in_graph_llm_node
@@ -5531,15 +5526,13 @@ impl RequestContext {
 
                 if let Some(ref tool_names) = role_filter {
                     agent_functions.retain(|v| {
-                        !(self.in_graph_llm_node
-                            && (v.name.starts_with(TODO_FUNCTION_PREFIX)
-                                || v.name.starts_with(MESH_FUNCTION_PREFIX)))
+                        !(self.in_graph_llm_node && v.name.starts_with(MESH_FUNCTION_PREFIX))
                             && (tool_names.contains(&v.name)
                                 || (!matches!(agent.skills_enabled(), Some(false))
                                     && v.name.starts_with(SKILL_FUNCTION_PREFIX))
                                 || (!self.in_graph_llm_node
-                                    && (v.name.starts_with(USER_FUNCTION_PREFIX)
-                                        || v.name.starts_with(TODO_FUNCTION_PREFIX)))
+                                    && v.name.starts_with(USER_FUNCTION_PREFIX))
+                                || v.name.starts_with(TODO_FUNCTION_PREFIX)
                                 || v.name.starts_with(AGENT_FUNCTION_PREFIX)
                                 || v.name.starts_with(MEMORY_FUNCTION_PREFIX)
                                 || v.name.starts_with(RAG_FUNCTION_PREFIX)
@@ -5687,17 +5680,9 @@ impl RequestContext {
         let mut functions = vec![];
         functions.extend(self.select_enabled_functions(role));
         functions.extend(self.select_enabled_mcp_servers(role));
+        let todo_access = TodoAccess::of(self);
+        functions.retain(|f| todo_access.offers(&f.name));
         self.apply_job_tool_visibility(&mut functions);
-
-        // Pausing only makes sense with cross-turn history to resume from;
-        // without a session the user's answer would arrive with no context,
-        // so the declaration is withheld (handle_todo_tool also rejects).
-        // Macro contexts are deliberately sessionless, so pause is stripped
-        // inside isolated macros by design.
-        if self.session.is_none() {
-            let pause_name = format!("{TODO_FUNCTION_PREFIX}pause");
-            functions.retain(|f| f.name != pause_name);
-        }
 
         if functions.is_empty() {
             None
@@ -7398,9 +7383,7 @@ impl RequestContext {
                 } else {
                     self.update_app_config(|app| app.auto_continue = value);
                 }
-                let should_register = self.agent.is_none()
-                    && self.app.config.function_calling_support
-                    && self.auto_continue_config().enabled;
+                let should_register = self.agent.is_none() && TodoAccess::of(self).tools.is_ok();
                 let already_registered = self.tool_scope.functions.contains("todo__init");
 
                 if should_register && !already_registered {
@@ -8248,8 +8231,12 @@ impl RequestContext {
             functions.append_user_interaction_functions();
         }
         if self.agent.is_none()
-            && app.function_calling_support
-            && self.auto_continue_config().enabled
+            && TodoAccess::from_facts(TodoFacts {
+                function_calling: app.function_calling_support,
+                ..TodoFacts::of(self)
+            })
+            .tools
+            .is_ok()
         {
             functions.append_todo_functions();
         }
@@ -20599,6 +20586,7 @@ mod tests {
     #[test]
     fn select_functions_all_enabled_tools_returns_all_non_mcp() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_todo_functions();
         ctx.tool_scope.functions.append_user_interaction_functions();
 
@@ -20614,24 +20602,25 @@ mod tests {
     #[test]
     fn select_functions_comma_separated_filters() {
         let mut ctx = create_test_ctx();
-        ctx.tool_scope.functions.append_todo_functions();
+        ctx.tool_scope.functions.append_memory_functions();
 
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec![
-            "todo__init".to_string(),
-            "todo__add".to_string(),
+            "memory__read".to_string(),
+            "memory__write".to_string(),
         ]));
 
         let fns = ctx.select_functions(&role).unwrap();
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
-        assert!(names.contains(&"todo__init"));
-        assert!(names.contains(&"todo__add"));
-        assert!(!names.contains(&"todo__done"));
+        assert!(names.contains(&"memory__read"));
+        assert!(names.contains(&"memory__write"));
+        assert!(!names.contains(&"memory__list"));
     }
 
     #[test]
     fn select_functions_strips_todo_pause_without_session() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_todo_functions();
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
@@ -20665,6 +20654,7 @@ mod tests {
     #[test]
     fn select_functions_suppresses_skill_tools_when_role_skills_enabled_false() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_skill_functions();
         ctx.tool_scope.functions.append_todo_functions();
 
@@ -21107,6 +21097,69 @@ mod tests {
         let fns = ctx.select_functions(&role).unwrap();
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
         assert!(names.contains(&"todo__init"));
+    }
+
+    #[test]
+    fn select_functions_graph_llm_node_drops_todo_tools_named_through_a_tool_alias() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| {
+            app.mapping_tools
+                .insert("planning".to_string(), "todo__init,todo__add".to_string());
+        });
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            auto_continue: true,
+            ..AgentConfig::default()
+        }));
+        ctx.tool_scope.functions.append_todo_functions();
+        ctx.tool_scope.functions.append_user_interaction_functions();
+
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec![
+            "planning".to_string(),
+            "user__select".to_string(),
+        ]));
+
+        ctx.in_graph_llm_node = true;
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(TODO_FUNCTION_PREFIX)),
+            "{names:?}"
+        );
+        assert!(names.contains(&"user__select"), "{names:?}");
+
+        ctx.in_graph_llm_node = false;
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"todo__init"), "{names:?}");
+    }
+
+    #[test]
+    fn select_functions_offers_a_builtin_agent_no_todo_tools() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        let mut agent = Agent::test_new(AgentConfig {
+            name: "envoy".into(),
+            auto_continue: true,
+            ..AgentConfig::default()
+        });
+        assert!(agent.is_builtin());
+        agent.functions_mut().append_todo_functions();
+        agent.functions_mut().append_user_interaction_functions();
+        ctx.agent = Some(agent);
+        ctx.session = Some(Session::default());
+
+        let names: Vec<String> = ctx
+            .select_functions(&Role::new("r", "p"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(TODO_FUNCTION_PREFIX)),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|n| n == "user__select"), "{names:?}");
     }
 
     #[test]
@@ -21806,6 +21859,7 @@ mod tests {
     #[test]
     fn tools_info_lists_enabled_tool_names_alphabetically() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_todo_functions();
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
