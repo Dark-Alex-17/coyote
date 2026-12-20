@@ -1,4 +1,5 @@
 pub(crate) mod agents;
+pub(crate) mod envoy_refuse;
 pub(crate) mod jobs;
 pub(crate) mod memory;
 pub(crate) mod mesh;
@@ -44,6 +45,7 @@ use crate::utils::fs::TempFileGuard;
 use crate::utils::spill::spill;
 use agents::AGENT_FUNCTION_PREFIX;
 use anyhow::{Context, Result, anyhow, bail};
+use envoy_refuse::ENVOY_REFUSE_FUNCTION;
 use futures_util::future;
 use indexmap::IndexMap;
 use indoc::formatdoc;
@@ -1605,6 +1607,11 @@ impl Functions {
             .extend(user_interaction::user_interaction_function_declarations());
     }
 
+    pub fn append_envoy_refuse_function(&mut self) {
+        self.declarations
+            .push(envoy_refuse::envoy_refuse_function_declaration());
+    }
+
     pub fn append_rag_query_functions(&mut self) {
         self.declarations
             .extend(rag_query::rag_query_function_declarations());
@@ -2786,6 +2793,9 @@ impl ToolCall {
                         );
                         json!({"tool_call_error": error_msg})
                     })
+            }
+            _ if cmd_name == ENVOY_REFUSE_FUNCTION => {
+                envoy_refuse::handle_envoy_refuse(ctx, &json_data)?
             }
             _ if cmd_name.starts_with(RAG_FUNCTION_PREFIX) => {
                 rag_query::handle_rag_tool(ctx, &cmd_name, &json_data)

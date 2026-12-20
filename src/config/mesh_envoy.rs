@@ -68,11 +68,11 @@ pub(crate) const ENVOY_RUN_TIMEOUT_SECS: u64 = 120;
 pub(crate) const ENVOY_ESCALATION_POLL: Duration = Duration::from_millis(100);
 /// How long `stop` waits for the worker before aborting it.
 pub(crate) const ENVOY_STOP_GRACE: Duration = Duration::from_secs(5);
-/// The envoy's final text leads with this when it will not handle the request; the
-/// words after it are what the peer hears.
-pub(crate) const REFUSAL_MARKER: &str = "REFUSED:";
-/// What the peer hears for a marker with no words after it.
+/// What the peer hears for an `envoy__refuse` call with a blank reason.
 pub(crate) const DECLINED_FALLBACK_TEXT: &str = "this session will not handle that request";
+/// Leads the owner's line for a run the runner escalated because it ended with no
+/// answer, refusal or question of its own.
+const UNCLASSIFIED_ESCALATION_PREFIX: &str = "the envoy could not classify this; ";
 /// What the peer hears when the provider refused to answer; the category stays local.
 pub(crate) const PROVIDER_REFUSAL_TEXT: &str = "the envoy declined to answer";
 /// What the peer hears when the envoy run outlived `ENVOY_RUN_TIMEOUT_SECS`.
@@ -260,8 +260,8 @@ fn envoy_parts_summary(message: &PeerMessage) -> String {
 
 pub(crate) enum EnvoyOutcome {
     Answered(String),
-    /// The envoy declined the request in its own words; a refusal that is not a
-    /// run-time limit.
+    /// The envoy refused the request through `envoy__refuse`, with its reason as the
+    /// words; a refusal that is not a run-time limit.
     Declined(String),
     /// The question was handed to the human; `cut_short` when the run ceiling or a
     /// shutdown ended the hold rather than the configured wait.
@@ -407,6 +407,9 @@ pub(crate) struct EnvoyRunner {
     /// Raised by the running job's model calls when a reply came with a provider
     /// refusal, and taken by its delivery.
     refused_after_output: Arc<AtomicBool>,
+    /// The reason the running job's `envoy__refuse` call recorded, taken when its run
+    /// ends.
+    refusal: Arc<Mutex<Option<String>>>,
     cancel: CancellationToken,
     current_abort: Mutex<Option<AbortSignal>>,
     current_cancel: Mutex<Option<CancellationToken>>,
@@ -443,6 +446,7 @@ impl EnvoyRunner {
             held: Mutex::new(None),
             consumed_answer: Mutex::new(None),
             refused_after_output: Arc::new(AtomicBool::new(false)),
+            refusal: Arc::new(Mutex::new(None)),
             cancel: CancellationToken::new(),
             current_abort: Mutex::new(None),
             current_cancel: Mutex::new(None),
@@ -712,6 +716,7 @@ impl EnvoyRunner {
         let queue = Arc::new(EscalationQueue::new());
         ctx.escalation_queue = Some(Arc::clone(&queue));
         ctx.refused_after_output = Some(Arc::clone(&self.refused_after_output));
+        ctx.refusal = Some(Arc::clone(&self.refusal));
         ctx.self_agent_id = Some(terminal.agent_id.clone());
         ctx.ensure_supervisor_with_jobs_cap(Some(0));
 
@@ -803,8 +808,9 @@ impl EnvoyRunner {
     /// Runs the envoy to an outcome, watching for the run's deadline, a cancellation
     /// (`interrupt` or a shutdown) and the first escalation; the flag says whether the
     /// run escalated. A run cut off while a hold is or was open is still an escalation, so
-    /// the peer's correlation stays open for the human's answer. Whatever the outcome,
-    /// the run is charged to the sender's window before returning.
+    /// the peer's correlation stays open for the human's answer. A run that finishes
+    /// with no outcome of its own and never escalated is escalated here, with no hold.
+    /// Whatever the outcome, the run is charged to the sender's window before returning.
     async fn drive(
         self: &Arc<Self>,
         drive: &EnvoyDrive,
@@ -845,15 +851,40 @@ impl EnvoyRunner {
                         EnvoyOutcome::Interrupted
                     };
                 }
-                res = &mut run => break match res {
-                    // Once the owner's answer is taken it is the reply, so the model's
-                    // final text after it is not read for a decline.
-                    Ok(text) => match self.consumed_answer.lock().clone() {
-                        Some(answer) => EnvoyOutcome::Answered(answer),
-                        None => classify_answer(&text),
-                    },
-                    Err(err) => run_error_outcome(&err),
-                },
+                res = &mut run => {
+                    let refusal = self.refusal.lock().take();
+                    let text = match res {
+                        Ok(text) => text,
+                        Err(err) => break run_error_outcome(&err),
+                    };
+                    // Once the owner's answer is taken it is the reply, so a refusal or
+                    // the model's final text after it is not read.
+                    let answer = self.consumed_answer.lock().clone();
+                    if let Some(answer) = answer {
+                        break EnvoyOutcome::Answered(answer);
+                    }
+                    break match classify_run(refusal.as_deref(), &text) {
+                        RunClass::Answered(text) => EnvoyOutcome::Answered(text),
+                        RunClass::Declined(reason) => EnvoyOutcome::Declined(reason),
+                        // The question the run escalated is on file already.
+                        RunClass::Unclassified if escalated => {
+                            EnvoyOutcome::Escalated { cut_short: false }
+                        }
+                        RunClass::Unclassified => {
+                            escalated = true;
+                            let bound = NoticeBound {
+                                first: true,
+                                cancel: &cancel,
+                                remaining: ceiling.saturating_sub(started.elapsed()),
+                                session_thread: &session_thread,
+                            };
+                            match self.escalate(message, None, None, &mut hold_until, bound).await {
+                                Ok(()) => EnvoyOutcome::Escalated { cut_short: false },
+                                Err(err) => EnvoyOutcome::Failed(err),
+                            }
+                        }
+                    };
+                }
                 _ = &mut deadline => {
                     abort.set_ctrlc();
                     break if escalated {
@@ -887,8 +918,10 @@ impl EnvoyRunner {
                         let hold = (timeout_secs > 0).then(|| {
                             Duration::from_secs(timeout_secs).min(bound.remaining)
                         });
+                        let question = strip_tool_tag(&request.question);
+                        let held = hold.map(|hold| (request.reply_tx, hold));
                         if let Err(err) = self
-                            .escalate(message, request, hold, &mut hold_until, bound)
+                            .escalate(message, Some(question), held, &mut hold_until, bound)
                             .await
                         {
                             break EnvoyOutcome::Failed(err);
@@ -905,6 +938,9 @@ impl EnvoyRunner {
             }
         };
         self.held.lock().take();
+        // A run cut off before it finished leaves its refusal unread; the next job must
+        // not inherit it.
+        self.refusal.lock().take();
         self.debit(&message.source_identity, &usage, prompt_estimate, &outcome);
         (outcome, escalated)
     }
@@ -950,9 +986,11 @@ impl EnvoyRunner {
             .debit(identity, tokens, snapshot.cost_usd, Instant::now());
     }
 
-    /// Files the question, tells the human, holds the run open for the answer for `hold`
-    /// when the config allows a wait, and then tells the peer its question has gone to
-    /// the human. With no wait the request is dropped along with the run.
+    /// Files the question, tells the human, holds the run open for the answer when `hold`
+    /// carries the channel the answer goes back on and how long to wait, and then tells
+    /// the peer its question has gone to the human. `envoy_question` is the question the
+    /// envoy put through a `user__` tool; with none the run came to no outcome of its
+    /// own, so the human's line shows the peer's own words, marked as unclassified.
     ///
     /// The hold is taken before the question is filed, under the one lock `holds` and
     /// `answer` read, so a human who sees the question on file can always answer it
@@ -964,12 +1002,11 @@ impl EnvoyRunner {
     async fn escalate(
         &self,
         message: &PeerMessage,
-        request: EscalationRequest,
-        hold: Option<Duration>,
+        envoy_question: Option<&str>,
+        hold: Option<(oneshot::Sender<String>, Duration)>,
         hold_until: &mut Option<Pin<Box<Sleep>>>,
         bound: NoticeBound<'_>,
     ) -> Result<(), String> {
-        let question = strip_tool_tag(&request.question);
         // A full load: the notice send below can wait out the run's whole ceiling, too
         // long to hold a swap guard.
         let app = self.app.load_full();
@@ -990,7 +1027,8 @@ impl EnvoyRunner {
             thread: message.thread().to_string(),
             question: display_text(&message.content, PENDING_QUESTION_MAX_CHARS)
                 .unwrap_or_default(),
-            envoy_question: display_text(question, INBOUND_ENVOY_QUESTION_MAX_CHARS)
+            envoy_question: envoy_question
+                .and_then(|question| display_text(question, INBOUND_ENVOY_QUESTION_MAX_CHARS))
                 .unwrap_or_default(),
             received_at: Rfc3339::at(now),
             kind: InboundKind::Question,
@@ -998,16 +1036,17 @@ impl EnvoyRunner {
             reason: String::new(),
             session_thread: bound.session_thread.to_string(),
         };
-        let displaced = {
+        let (wait, displaced) = {
             let mut held = self.held.lock();
-            if hold.is_some() {
+            let wait = hold.map(|(reply_tx, wait)| {
                 *held = Some(HeldEscalation {
                     id: message.message_id.clone(),
-                    reply_tx: request.reply_tx,
+                    reply_tx,
                 });
-            }
+                wait
+            });
             match store.upsert(record, now) {
-                Ok(displaced) => displaced,
+                Ok(displaced) => (wait, displaced),
                 Err(err) => {
                     held.take();
                     warn!(
@@ -1021,17 +1060,22 @@ impl EnvoyRunner {
             }
         };
         app.mesh.announce_expired(displaced);
+        let who = app.mesh.sender(message);
+        let line = match envoy_question {
+            Some(question) => escalation_line(&who, question, &message.message_id),
+            None => unclassified_escalation_line(&who, &message.content, &message.message_id),
+        };
         app.mesh.push_idle_escalation(
             IdleNotify {
                 source: Source::Message,
                 origin: Origin::Peer(short(&message.source_identity).to_string()),
-                text: escalation_line(&app.mesh.sender(message), question, &message.message_id),
+                text: line,
                 model_note: None,
             },
             answer_command(&message.message_id),
         );
-        if let Some(hold) = hold {
-            *hold_until = Some(Box::pin(tokio::time::sleep(hold)));
+        if let Some(wait) = wait {
+            *hold_until = Some(Box::pin(tokio::time::sleep(wait)));
         }
         // The asker's correlation is one-shot: a second `escalated` reply to the same
         // question would be refused on the far side, so only the first is sent.
@@ -1531,6 +1575,18 @@ pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> No
     ))
 }
 
+/// `escalation_line` for a run the runner escalated because it came to no outcome of its
+/// own, behind a frame saying so in both the cut and the whole form.
+pub(crate) fn unclassified_escalation_line(
+    who: &str,
+    question: &str,
+    message_id: &str,
+) -> NoticeText {
+    NoticeText::default()
+        .frame(UNCLASSIFIED_ESCALATION_PREFIX)
+        .then(escalation_line(who, question, message_id))
+}
+
 /// The command that answers the escalated question `message_id`, with the
 /// answer left empty for the person to fill in. None when the id is not a
 /// plain token: the command is put in the composer for the person to send,
@@ -1618,21 +1674,30 @@ mod peer_text_prefix_tests {
     }
 }
 
-/// Reads the envoy's final text as its outcome: words after a leading `REFUSED:` are a
-/// decline, anything else is its answer, and blank text is a failure. The marker must
-/// lead, so a mention of it mid-sentence stays an answer. The text is cleaned the way
-/// peer-facing text is before the marker is looked for, so an invisible character
-/// ahead of it cannot turn a decline into an answer.
-pub(crate) fn classify_answer(text: &str) -> EnvoyOutcome {
-    let Some(clean) = display_text(text, PEER_CONTENT_MAX_CHARS) else {
-        return EnvoyOutcome::Failed("empty answer".into());
-    };
-    match clean.strip_prefix(REFUSAL_MARKER) {
-        Some(rest) if rest.trim().is_empty() => {
-            EnvoyOutcome::Declined(DECLINED_FALLBACK_TEXT.to_string())
-        }
-        Some(rest) => EnvoyOutcome::Declined(rest.trim_start().to_string()),
-        None => EnvoyOutcome::Answered(clean),
+/// What a run that finished on its own came to, before the owner's held answer, which
+/// wins over all of it, is weighed.
+pub(crate) enum RunClass {
+    Answered(String),
+    Declined(String),
+    /// No refusal and no text: the runner escalates the peer's own words.
+    Unclassified,
+}
+
+/// Reads a finished run from the reason its `envoy__refuse` call recorded and its final
+/// text, never deriving a refusal from the text. A recorded reason is the decline,
+/// whatever the text says, with the fixed sentence for a blank one; otherwise non-blank
+/// text is the answer word for word. Both are cleaned and capped the way reply content
+/// is.
+pub(crate) fn classify_run(refusal: Option<&str>, text: &str) -> RunClass {
+    if let Some(reason) = refusal {
+        return RunClass::Declined(
+            display_text(reason, PEER_CONTENT_MAX_CHARS)
+                .unwrap_or_else(|| DECLINED_FALLBACK_TEXT.to_string()),
+        );
+    }
+    match display_text(text, PEER_CONTENT_MAX_CHARS) {
+        Some(clean) => RunClass::Answered(clean),
+        None => RunClass::Unclassified,
     }
 }
 
@@ -2090,46 +2155,92 @@ mod tests {
         assert!(line.ends_with("`.mesh envoy answer 0123456789abcdef0123456789abcdef \"<text>\"`"));
     }
 
+    /// The unclassified line is the escalation line behind one frame span, in its cut
+    /// form and its whole one alike.
     #[test]
-    fn a_leading_refused_marker_makes_the_answer_a_decline() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
-        let answered = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Answered(words) => words,
+    fn the_unclassified_line_leads_both_forms_of_the_escalation_line() {
+        use crate::config::CommandPrefix;
+        use crate::mesh::notify::Notification;
+
+        assert_eq!(
+            unclassified_escalation_line("alice", "Should we merge?", "q-1").plain(),
+            "the envoy could not classify this; alice asks: Should we merge?; answer with `.mesh envoy answer q-1 \"<text>\"`"
+        );
+        let question = (0..30)
+            .map(|i| format!("word{i:07}"))
+            .collect::<Vec<_>>()
+            .join(" ");
+        let text = unclassified_escalation_line("alice", &question, "q-1");
+        assert_eq!(
+            text.plain(),
+            format!(
+                "the envoy could not classify this; {}",
+                escalation_line("alice", &question, "q-1").plain()
+            )
+        );
+        let full = Notification::new(Source::Message, text)
+            .render()
+            .render_full_lines(CommandPrefix::Dot);
+        assert_eq!(
+            full,
+            [format!(
+                "[mesh:message] the envoy could not classify this; alice asks: {question}; answer with `.mesh envoy answer q-1 \"<text>\"`"
+            )]
+        );
+    }
+
+    fn answered(text: &str) -> String {
+        match classify_run(None, text) {
+            RunClass::Answered(words) => words,
             _ => panic!("{text:?} was not an answer"),
-        };
-        assert_eq!(declined("REFUSED: ask via /access"), "ask via /access");
-        assert_eq!(declined("  \n REFUSED: ask via /access"), "ask via /access");
-        assert_eq!(declined("REFUSED:"), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED:   "), DECLINED_FALLBACK_TEXT);
-        assert_eq!(answered("refused: x"), "refused: x");
-        assert_eq!(answered("I REFUSED: x"), "I REFUSED: x");
-        assert_eq!(answered("four"), "four");
-        assert!(matches!(
-            classify_answer(""),
-            EnvoyOutcome::Failed(why) if why == "empty answer"
-        ));
-        assert!(matches!(
-            classify_answer("  \n"),
-            EnvoyOutcome::Failed(why) if why == "empty answer"
-        ));
+        }
+    }
+
+    fn declined(reason: &str, text: &str) -> String {
+        match classify_run(Some(reason), text) {
+            RunClass::Declined(words) => words,
+            _ => panic!("{reason:?} was not a decline"),
+        }
     }
 
     #[test]
-    fn an_invisible_character_ahead_of_the_refused_marker_still_makes_a_decline() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
+    fn final_text_is_the_answer_whatever_it_leads_with_and_blank_text_is_unclassified() {
         assert_eq!(
-            declined("\u{200B}REFUSED: ask via /access"),
+            answered("REFUSED: ask via /access"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(
+            answered("  \n REFUSED: ask via /access"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(answered("REFUSED:"), "REFUSED:");
+        assert_eq!(answered("refused: x"), "refused: x");
+        assert_eq!(answered("I REFUSED: x"), "I REFUSED: x");
+        assert_eq!(answered("four"), "four");
+        for blank in ["", "  \n", "\u{200B}\x1b[0m \n"] {
+            assert!(
+                matches!(classify_run(None, blank), RunClass::Unclassified),
+                "{blank:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_recorded_refusal_is_the_decline_whatever_the_final_text_says() {
+        assert_eq!(declined("ask via /access", ""), "ask via /access");
+        assert_eq!(declined("ask via /access", "four"), "ask via /access");
+        assert_eq!(
+            declined("ask via /access", "REFUSED: something else"),
             "ask via /access"
         );
-        assert_eq!(declined("\u{200B}REFUSED:"), DECLINED_FALLBACK_TEXT);
+        assert_eq!(declined("", "four"), DECLINED_FALLBACK_TEXT);
+        assert_eq!(declined("   ", ""), DECLINED_FALLBACK_TEXT);
         assert_eq!(
-            declined("\u{200B} REFUSED: \u{200B}ask via /access"),
+            declined("\u{200B} \u{FEFF}\t", "four"),
+            DECLINED_FALLBACK_TEXT
+        );
+        assert_eq!(
+            declined("\u{200B} ask via \x1b[31m/access\x1b[0m\n", ""),
             "ask via /access"
         );
     }
@@ -2544,7 +2655,7 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn the_envoy_child_has_only_user_tools_and_the_read_only_trio() {
+    async fn the_envoy_child_has_only_user_tools_the_refuse_tool_and_the_read_only_trio() {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-tools");
         let (source, _source) = stub_envoy_source();
         let app = test_app();
@@ -2616,14 +2727,19 @@ mod tests {
             declared.iter().any(|name| name.starts_with("user__")),
             "{declared:?}"
         );
+        assert!(
+            declared.iter().any(|name| name == "envoy__refuse"),
+            "{declared:?}"
+        );
         let others: Vec<&String> = declared
             .iter()
             .filter(|name| !name.starts_with("user__"))
             .collect();
         assert!(
-            others
-                .iter()
-                .all(|name| matches!(name.as_str(), "fs_read" | "fs_grep" | "fs_glob")),
+            others.iter().all(|name| matches!(
+                name.as_str(),
+                "envoy__refuse" | "fs_read" | "fs_grep" | "fs_glob"
+            )),
             "{others:?}"
         );
         source.remove_dir();
@@ -2688,6 +2804,272 @@ mod tests {
             .await?;
             Ok(reply(&value))
         })
+    }
+
+    /// What the refuse tool tells the envoy once its reason is on record.
+    const REFUSAL_RECORDED: &str =
+        "Refusal recorded; the peer will be told your reason. End your turn now.";
+
+    /// The result of calling the refuse tool with `reason`, or the error it gave.
+    async fn call_refuse(ctx: &mut RequestContext, reason: &str) -> String {
+        match ToolCall::new("envoy__refuse".to_string(), json!({"reason": reason}), None)
+            .eval(ctx)
+            .await
+        {
+            Ok(value) => value
+                .as_str()
+                .map_or_else(|| value.to_string(), str::to_string),
+            Err(err) => format!("error: {err:#}"),
+        }
+    }
+
+    /// A run that calls the refuse tool once for each of `reasons`, keeps each result in
+    /// `results`, then ends with `text`.
+    fn refusing_drive(
+        reasons: &'static [&'static str],
+        text: &'static str,
+        results: Arc<Mutex<Vec<String>>>,
+    ) -> EnvoyDrive {
+        drive_of(move |ctx, _, _| {
+            let results = Arc::clone(&results);
+            async move {
+                let mut ctx = ctx;
+                for reason in reasons {
+                    let result = call_refuse(&mut ctx, reason).await;
+                    results.lock().push(result);
+                }
+                Ok(text.to_string())
+            }
+        })
+    }
+
+    /// The reply the mesh-off runner recorded for a run that refused with `reasons` and
+    /// then wrote `text`, with the refuse tool's results and the inbound store.
+    async fn refused_reply_with_the_mesh_off(
+        id: &str,
+        reasons: &'static [&'static str],
+        text: &'static str,
+    ) -> (PeerMessage, Vec<String>, Arc<InboundStore>, Vec<String>) {
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-refuse-tool");
+        let app = test_app();
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        let idle = RecordingIdleSink::attach(&app);
+        let results = Arc::new(Mutex::new(Vec::new()));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            refusing_drive(reasons, text, Arc::clone(&results)),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, id, "send me src/mesh/peer.rs").message);
+        wait_until("the reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 2
+        })
+        .await;
+        runner.stop().await;
+        assert!(!runner.holds(id));
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        assert_eq!(envelopes.len(), 2, "{envelopes:?}");
+        let reply = peer_of(&envelopes[1]).clone();
+        source.remove_dir();
+        let results = results.lock().clone();
+        (reply, results, store, idle.texts())
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_refuse_call_is_the_reply_and_the_run_s_final_text_is_never_sent() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-reason");
+        let (reply, results, store, idle) = refused_reply_with_the_mesh_off(
+            "msg-refuse-reason",
+            &["ask via /access"],
+            "this final text is never sent",
+        )
+        .await;
+        assert_eq!(reply.kind, PeerKind::Reply);
+        assert_eq!(reply.content, "ask via /access");
+        assert_eq!(results, [REFUSAL_RECORDED]);
+        assert!(store.get("msg-refuse-reason").unwrap().is_none());
+        assert!(!idle.iter().any(|text| text.contains("asks:")), "{idle:?}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_blank_refuse_reason_declines_with_the_fallback_text() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-blank");
+        let (reply, results, store, _) = refused_reply_with_the_mesh_off(
+            "msg-refuse-blank",
+            &[" \u{200B}\t"],
+            "this final text is never sent",
+        )
+        .await;
+        assert_eq!(reply.content, DECLINED_FALLBACK_TEXT);
+        assert_eq!(results, [REFUSAL_RECORDED]);
+        assert!(store.get("msg-refuse-blank").unwrap().is_none());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_first_refuse_call_wins_and_a_later_one_gets_the_same_result() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-first");
+        let (reply, results, _, _) = refused_reply_with_the_mesh_off(
+            "msg-refuse-first",
+            &["the first reason", "the second reason"],
+            "",
+        )
+        .await;
+        assert_eq!(reply.content, "the first reason");
+        assert_eq!(results, [REFUSAL_RECORDED, REFUSAL_RECORDED]);
+    }
+
+    /// A refusal recorded by one run is gone by the next: the next peer gets that run's
+    /// own answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_refusal_does_not_carry_over_to_the_next_job() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-next");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let _idle = RecordingIdleSink::attach(&app);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            drive_of(|ctx, input, _| async move {
+                let mut ctx = ctx;
+                if input.text().contains("first") {
+                    call_refuse(&mut ctx, "not this one").await;
+                }
+                Ok("an answer".to_string())
+            }),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-next-1", "the first ask").message);
+        wait_until("the first reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 2
+        })
+        .await;
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-next-2", "the second ask").message);
+        wait_until("the second reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 4
+        })
+        .await;
+        runner.stop().await;
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        let replies: Vec<&str> = envelopes
+            .iter()
+            .map(peer_of)
+            .filter(|message| message.kind == PeerKind::Reply)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(replies, ["not this one", "an answer"]);
+        source.remove_dir();
+    }
+
+    /// A drive whose first job records a refusal and then never finishes, so the run is
+    /// cut off before its refusal is read; every later job answers `answer`.
+    fn refusing_then_stuck_drive(refused: Arc<AtomicBool>, answer: &'static str) -> EnvoyDrive {
+        drive_of(move |ctx, input, _| {
+            let refused = Arc::clone(&refused);
+            async move {
+                let mut ctx = ctx;
+                if input.text().contains("first") {
+                    call_refuse(&mut ctx, "stale reason").await;
+                    refused.store(true, Ordering::SeqCst);
+                    return std::future::pending::<Result<String>>().await;
+                }
+                Ok(answer.to_string())
+            }
+        })
+    }
+
+    /// The replies in the drained inbox, in order.
+    fn reply_contents(app: &AppState) -> Vec<String> {
+        let (envelopes, _) = app.mesh.peer_inbox().drain();
+        envelopes
+            .iter()
+            .map(peer_of)
+            .filter(|message| message.kind == PeerKind::Reply)
+            .map(|message| message.content.clone())
+            .collect()
+    }
+
+    /// A run that refused and then hit the ceiling leaves its refusal unread; the next
+    /// job on the runner still gets its own answer.
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn a_refusal_in_a_timed_out_run_does_not_carry_over_to_the_next_job() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-timeout");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        let refused = Arc::new(AtomicBool::new(false));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            refusing_then_stuck_drive(Arc::clone(&refused), "the second answer"),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-1", "the first ask").message);
+        let started = tokio::time::Instant::now();
+        while !idle.has("envoy timed out") {
+            assert!(
+                started.elapsed() < Duration::from_secs(ENVOY_RUN_TIMEOUT_SECS * 4),
+                "the run never timed out: {:?}",
+                idle.texts()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        assert!(refused.load(Ordering::SeqCst));
+        assert_eq!(app.mesh.peer_inbox().len(), 1);
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-2", "the second ask").message);
+        wait_until("the second reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 3
+        })
+        .await;
+        runner.stop().await;
+        assert_eq!(idle.count("envoy timed out"), 1, "{:?}", idle.texts());
+        assert_eq!(reply_contents(&app), ["the second answer"]);
+        source.remove_dir();
+    }
+
+    /// A run that refused and was then interrupted leaves its refusal unread; the next
+    /// job on the runner still gets its own answer.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_refusal_in_an_interrupted_run_does_not_carry_over_to_the_next_job() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-refuse-interrupt");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let idle = RecordingIdleSink::attach(&app);
+        let refused = Arc::new(AtomicBool::new(false));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            refusing_then_stuck_drive(Arc::clone(&refused), "the second answer"),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-1", "the first ask").message);
+        wait_until("the first run to refuse", || refused.load(Ordering::SeqCst)).await;
+        runner.interrupt();
+        wait_until("the cut run to be recorded", || {
+            idle.has("envoy interrupted")
+        })
+        .await;
+        assert_eq!(app.mesh.peer_inbox().len(), 1);
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-cut-2", "the second ask").message);
+        wait_until("the second reply to be recorded", || {
+            app.mesh.peer_inbox().len() >= 3
+        })
+        .await;
+        runner.stop().await;
+        assert_eq!(idle.count("envoy interrupted"), 1, "{:?}", idle.texts());
+        assert_eq!(reply_contents(&app), ["the second answer"]);
+        source.remove_dir();
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -3878,11 +4260,11 @@ mod tests {
     }
 
     const FILE_REFUSAL: &str =
-        "REFUSED: I don't send files; ask via /access; your tool is mesh__request_access.";
+        "I don't send files; ask via /access; your tool is mesh__request_access.";
 
-    /// A request for a file's contents the envoy declines in its own words goes back as
-    /// a `refused` reply with no retry hint, and nothing is escalated: no hold, no filed
-    /// question, no line for the human.
+    /// A request for a file's contents the envoy refuses through the tool goes back as a
+    /// `refused` reply carrying the reason, with no retry hint, and nothing is escalated:
+    /// no hold, no filed question, no line for the human.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
@@ -3896,9 +4278,13 @@ mod tests {
         let runs = Arc::new(AtomicUsize::new(0));
         let runner = EnvoyRunner::start_with(Arc::clone(&app), {
             let runs = Arc::clone(&runs);
-            drive_of(move |_, _, _| {
+            drive_of(move |ctx, _, _| {
                 runs.fetch_add(1, Ordering::SeqCst);
-                async { Ok(FILE_REFUSAL.into()) }
+                async move {
+                    let mut ctx = ctx;
+                    call_refuse(&mut ctx, FILE_REFUSAL).await;
+                    Ok("REFUSED: this final text is never sent".into())
+                }
             })
         });
         runner.attach();
@@ -3919,17 +4305,7 @@ mod tests {
         assert_eq!(refusal.retry_after, None);
         assert_eq!(refusal.fields, None);
         assert_eq!(refusal.thread.as_deref(), Some("live-file"));
-        assert!(refusal.content.contains("/access"), "{}", refusal.content);
-        assert!(
-            refusal.content.contains("mesh__request_access"),
-            "{}",
-            refusal.content
-        );
-        assert!(
-            !refusal.content.starts_with(REFUSAL_MARKER),
-            "{}",
-            refusal.content
-        );
+        assert_eq!(refusal.content, FILE_REFUSAL);
         assert_eq!(runs.load(Ordering::SeqCst), 1);
         assert!(!runner.holds("live-file"));
         assert!(store.get("live-file").unwrap().is_none());
@@ -3941,8 +4317,8 @@ mod tests {
         source.remove_dir();
     }
 
-    /// The same decline with the mesh off: the reply is recorded for the leader in the
-    /// envoy's own words, and nothing is held or filed.
+    /// The same refusal with the mesh off: the reply is recorded for the leader as the
+    /// refusal's reason, and nothing is held or filed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn a_declined_request_is_recorded_as_the_envoy_reply_and_never_escalated() {
@@ -3955,7 +4331,7 @@ mod tests {
         let idle = RecordingIdleSink::attach(&app);
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app),
-            drive_of(|_, _, _| async { Ok(FILE_REFUSAL.into()) }),
+            refusing_drive(&[FILE_REFUSAL], "", Arc::default()),
         );
         runner.attach();
         app.mesh
@@ -3971,10 +4347,7 @@ mod tests {
         let reply = peer_of(&envelopes[1]);
         assert_eq!(reply.kind, PeerKind::Reply);
         assert_eq!(reply.in_reply_to.as_deref(), Some("msg-file"));
-        assert_eq!(
-            reply.content,
-            "I don't send files; ask via /access; your tool is mesh__request_access."
-        );
+        assert_eq!(reply.content, FILE_REFUSAL);
         assert!(!runner.holds("msg-file"));
         assert!(store.get("msg-file").unwrap().is_none());
         assert!(!idle.has("asks:"), "{:?}", idle.texts());
@@ -4075,7 +4448,7 @@ mod tests {
         use super::*;
 
         /// The owner's answer given inside the hold is what the peer hears, word for word
-        /// and `answered`, even though the model then writes a decline of its own.
+        /// and `answered`, even though the model then refuses through the tool.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
         async fn the_owner_s_in_hold_answer_reaches_the_peer_verbatim_as_answered() {
@@ -4087,7 +4460,17 @@ mod tests {
             let store = app.mesh.inbound_store().expect("install opens the store");
             let runner = EnvoyRunner::start_with(
                 Arc::clone(&app),
-                escalating_drive(|_| "REFUSED: the owner has turned this down".to_string()),
+                drive_of(|ctx, _, _| async move {
+                    let mut ctx = ctx;
+                    handle_user_tool(
+                        &mut ctx,
+                        "user__input",
+                        &json!({"question": "Should we merge?"}),
+                    )
+                    .await?;
+                    call_refuse(&mut ctx, "the owner has turned this down").await;
+                    Ok(String::new())
+                }),
             );
             runner.attach();
             app.mesh
@@ -4172,6 +4555,104 @@ mod tests {
         assert!(!runner.holds("live-nowait"));
         assert!(store.get("live-nowait").unwrap().is_some());
         assert!(!runner.answer("live-nowait", "too late"));
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    /// A run that ends with no text, no refusal and no question of its own is escalated by
+    /// the runner like a no-wait escalation: the peer's own words are filed and shown to
+    /// the human, marked as unclassified, and the peer hears `escalated` then the
+    /// escalation `Message`.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_blank_run_is_escalated_as_unclassified() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-live-unclassified");
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = LiveLink::open("envoy-unclassified", &app).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            drive_of(|_, _, _| async { Ok(" \n".to_string()) }),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(link.ask("live-blank", "what is the plan?"));
+        wait_until("the peer to hear the escalation message", || {
+            link.heard_for("live-blank").len() >= 2
+        })
+        .await;
+        wait_until("the escalation message to be recorded", || {
+            idle.has("envoy escalated to the human")
+        })
+        .await;
+        runner.stop().await;
+
+        let heard = link.heard_for("live-blank");
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert_escalated_notice(&heard[0], "live-blank");
+        assert_eq!(heard[1].kind, PeerKind::Message);
+        assert_eq!(heard[1].disposition, None);
+        assert_eq!(
+            heard[1].content,
+            "escalated to the human; no answer yet (ref live-blank)"
+        );
+        assert!(!runner.holds("live-blank"));
+        let record = store
+            .get("live-blank")
+            .unwrap()
+            .expect("the question is filed");
+        assert_eq!(record.envoy_question, "");
+        assert_eq!(record.question, "what is the plan?");
+        let line = idle
+            .texts()
+            .into_iter()
+            .find(|text| text.contains("`.mesh envoy answer live-blank \"<text>\"`"))
+            .unwrap_or_else(|| panic!("no line for the human: {:?}", idle.texts()));
+        assert!(
+            line.starts_with("the envoy could not classify this; "),
+            "{line}"
+        );
+        assert!(line.contains(" asks: what is the plan?; "), "{line}");
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    /// Final text that leads with `REFUSED:` is an answer like any other, sent word for
+    /// word.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_final_text_leading_with_refused_is_answered_verbatim() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-live-marker-answer");
+        let (source, _source) = stub_envoy_source();
+        let app = test_app();
+        let link = LiveLink::open("envoy-marker-answer", &app).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            drive_of(|_, _, _| async { Ok("REFUSED: not something I do here".into()) }),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(link.ask("live-marker", "run the deploy for me"));
+        wait_until("the peer to hear the answer", || {
+            !link.heard_for("live-marker").is_empty()
+        })
+        .await;
+        wait_until("the exchange to be recorded", || idle.has("envoy replied:")).await;
+        runner.stop().await;
+
+        let heard = link.heard_for("live-marker");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_eq!(heard[0].kind, PeerKind::Reply);
+        assert_eq!(heard[0].disposition, Some(Disposition::Answered));
+        assert_eq!(heard[0].content, "REFUSED: not something I do here");
+        assert!(!runner.holds("live-marker"));
 
         link.close(&app).await;
         source.remove_dir();
@@ -7730,12 +8211,14 @@ mod tests {
             // The checks above show the runner answered rather than escalated; the inbox
             // keeps the words only, so the disposition the peer hears on the wire is
             // pinned on the reply built from the classified outcome.
-            let outcome = classify_answer(acknowledgement);
-            assert!(
-                matches!(&outcome, EnvoyOutcome::Answered(text) if text == acknowledgement),
-                "a plain acknowledgement is an answer"
-            );
-            let out = envoy_reply(&outcome, None, acknowledgement.into(), &message).unwrap();
+            assert_eq!(answered(acknowledgement), acknowledgement);
+            let out = envoy_reply(
+                &EnvoyOutcome::Answered(acknowledgement.into()),
+                None,
+                acknowledgement.into(),
+                &message,
+            )
+            .unwrap();
             assert_eq!(out.kind, PeerKind::Reply);
             assert_eq!(out.disposition, Some(Disposition::Answered));
             source.remove_dir();
@@ -7963,8 +8446,8 @@ mod tests {
         source.remove_dir();
     }
 
-    /// A decline is in the asker's thread too: `refused`, no retry hint, the envoy's own
-    /// words, `thread` inherited from the ask rather than its id.
+    /// A decline is in the asker's thread too: `refused`, no retry hint, the refusal's
+    /// reason, `thread` inherited from the ask rather than its id.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
@@ -7976,7 +8459,7 @@ mod tests {
         let idle = RecordingIdleSink::attach(&app);
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app),
-            drive_of(|_, _, _| async { Ok("REFUSED: not something I do here".into()) }),
+            refusing_drive(&["not something I do here"], "", Arc::default()),
         );
         runner.attach();
         let mut ask = link.ask("live-dthr", "run the deploy for me");
@@ -8257,14 +8740,11 @@ mod tests {
         );
     }
 
-    /// The envoy's words after `REFUSED:` are capped like any reply content; an
-    /// over-long decline still goes out as one well-formed `refused` reply.
+    /// A refusal's reason is capped like any reply content; an over-long decline still
+    /// goes out as one well-formed `refused` reply.
     #[test]
     fn an_over_long_decline_is_capped_and_still_a_well_formed_refused_reply() {
-        let long = format!("REFUSED: {}", "x".repeat(PEER_CONTENT_MAX_CHARS * 2));
-        let EnvoyOutcome::Declined(words) = classify_answer(&long) else {
-            panic!("not a decline");
-        };
+        let words = declined(&"x".repeat(PEER_CONTENT_MAX_CHARS * 2), "");
         assert!(
             words.chars().count() <= PEER_CONTENT_MAX_CHARS,
             "{}",
@@ -8602,36 +9082,34 @@ mod tests {
         source.remove_dir();
     }
 
-    /// The marker is read after the text is cleaned the way peer-facing text is, and only
-    /// when it leads: a byte-order mark, a terminal escape or blank lines ahead of
-    /// `REFUSED:` still make a decline whose words omit the marker and lead with no
-    /// blank; a marker whose words are all invisible falls back to the fixed sentence;
-    /// a marker mid-sentence or in another case stays an answer, cleaned the same way.
+    /// Final text is cleaned the way peer-facing text is and sent as the answer, a
+    /// leading `REFUSED:` included; a refusal's reason is cleaned the same way, and one
+    /// that is all invisible falls back to the fixed sentence.
     #[test]
-    fn the_refused_marker_is_read_after_cleaning_and_only_when_it_leads() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
-        let answered = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Answered(words) => words,
-            _ => panic!("{text:?} was not an answer"),
-        };
+    fn final_text_and_refusal_reasons_are_cleaned_like_reply_content() {
         assert_eq!(
-            declined("\u{FEFF}REFUSED: ask via /access"),
+            answered("\u{FEFF}REFUSED: ask via /access"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(
+            answered("\x1b[31mREFUSED: ask via /access\x1b[0m"),
+            "REFUSED: ask via /access"
+        );
+        assert_eq!(
+            answered("\n\n  REFUSED:  ask via /access\n"),
+            "REFUSED:  ask via /access"
+        );
+        assert_eq!(
+            answered("REFUSED:ask via /access"),
+            "REFUSED:ask via /access"
+        );
+        assert_eq!(declined("\u{FEFF}ask via /access", ""), "ask via /access");
+        assert_eq!(
+            declined("\x1b[31mask via /access\x1b[0m", ""),
             "ask via /access"
         );
         assert_eq!(
-            declined("\x1b[31mREFUSED: ask via /access\x1b[0m"),
-            "ask via /access"
-        );
-        assert_eq!(
-            declined("\n\n  REFUSED:  ask via /access\n"),
-            "ask via /access"
-        );
-        assert_eq!(declined("REFUSED:ask via /access"), "ask via /access");
-        assert_eq!(
-            declined("REFUSED: \u{200B}\u{FEFF}\t"),
+            declined(" \u{200B}\u{FEFF}\t", "four"),
             DECLINED_FALLBACK_TEXT
         );
         assert_eq!(answered("I REFUSED: nothing"), "I REFUSED: nothing");
@@ -8641,8 +9119,8 @@ mod tests {
             "The word REFUSED: mid-sentence is an answer"
         );
         assert!(matches!(
-            classify_answer("\u{200B}\x1b[0m \n"),
-            EnvoyOutcome::Failed(_)
+            classify_run(None, "\u{200B}\x1b[0m \n"),
+            RunClass::Unclassified
         ));
     }
 
@@ -9717,10 +10195,10 @@ mod tests {
     }
 
     /// Over two real nodes, an informational ask collected with `wait: true` comes back
-    /// `replied`/`answered` in one call, and a request the envoy declines with the
-    /// `REFUSED:` marker closes the asker's question as `replied` with
-    /// `disposition: refused`, the words after the marker, no `retry_after`, nothing held
-    /// or filed on B and no line for B's human.
+    /// `replied`/`answered` in one call, and a request the envoy refuses through the tool
+    /// closes the asker's question as `replied` with `disposition: refused`, the
+    /// refusal's reason, no `retry_after`, nothing held or filed on B and no line for B's
+    /// human.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
@@ -9733,14 +10211,18 @@ mod tests {
         let store_b = app_b.mesh.inbound_store().expect("install opens the store");
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app_b),
-            drive_of(|_, input, _| async move {
+            drive_of(|ctx, input, _| async move {
                 let asked = input.text();
-                Ok(if asked.contains("src/mesh/peer.rs") {
-                    "REFUSED: I don't send files; ask via /access (mesh__request_access)."
-                        .to_string()
-                } else {
-                    "four".to_string()
-                })
+                if !asked.contains("src/mesh/peer.rs") {
+                    return Ok("four".to_string());
+                }
+                let mut ctx = ctx;
+                call_refuse(
+                    &mut ctx,
+                    "I don't send files; ask via /access (mesh__request_access).",
+                )
+                .await;
+                Ok(String::new())
             }),
         );
         runner.attach();
@@ -10477,19 +10959,10 @@ mod tests {
         source.remove_dir();
     }
 
-    /// The marker only counts when it leads the cleaned text byte-for-byte: behind a
-    /// markdown quote, emphasis, heading or bullet it is part of an answer; a marker with
-    /// nothing or only blanks after it declines with the fixed sentence.
+    /// No form of the old marker makes a decline: bare, behind markdown or with only
+    /// blanks after it, the text is the answer; only the refuse tool declines.
     #[test]
-    fn a_marker_behind_markdown_is_an_answer_and_a_bare_marker_declines_with_the_fallback() {
-        let declined = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Declined(words) => words,
-            _ => panic!("{text:?} was not a decline"),
-        };
-        let answered = |text: &str| match classify_answer(text) {
-            EnvoyOutcome::Answered(words) => words,
-            _ => panic!("{text:?} was not an answer"),
-        };
+    fn the_marker_in_any_form_is_an_answer() {
         for text in [
             "> REFUSED: quoted",
             "**REFUSED:** emphasised",
@@ -10498,13 +10971,14 @@ mod tests {
             "`REFUSED:` code",
             "Refused: title case",
             "REFUSED - no colon",
+            "REFUSED:",
+            "REFUSED: no.",
         ] {
             assert_eq!(answered(text), text, "{text:?}");
         }
-        assert_eq!(declined("REFUSED:"), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED:   "), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED: \n\n\t\n"), DECLINED_FALLBACK_TEXT);
-        assert_eq!(declined("REFUSED: no.\n"), "no.");
+        assert_eq!(answered("REFUSED:   "), "REFUSED:");
+        assert_eq!(answered("REFUSED: \n\n\t\n"), "REFUSED:");
+        assert_eq!(answered("REFUSED: no.\n"), "REFUSED: no.");
     }
 
     const OTHER_IDENTITY: [u8; 16] = [0xee; 16];

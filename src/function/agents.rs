@@ -17733,9 +17733,11 @@ mod tests {
     ];
     #[cfg(unix)]
     const ENVOY_BUNDLED_TOOLS: [&str; 3] = ["fs_read", "fs_grep", "fs_glob"];
+    #[cfg(unix)]
+    const ENVOY_REFUSE_TOOL: &str = "envoy__refuse";
 
-    /// The envoy's catalog is exactly the user tools plus its bundled
-    /// read-only file tools; nothing else may appear.
+    /// The envoy's catalog is exactly the user tools, its refuse tool and its
+    /// bundled read-only file tools; nothing else may appear.
     #[cfg(unix)]
     fn assert_no_forbidden_envoy_tools(names: &[String], via: &str) {
         for name in names {
@@ -17747,14 +17749,17 @@ mod tests {
                 "{via}: the envoy must not see '{name}': {names:?}"
             );
             assert!(
-                name.starts_with("user__") || ENVOY_BUNDLED_TOOLS.contains(&name.as_str()),
-                "{via}: the envoy only gets the user and bundled tools, found '{name}': {names:?}"
+                name.starts_with("user__")
+                    || name == ENVOY_REFUSE_TOOL
+                    || ENVOY_BUNDLED_TOOLS.contains(&name.as_str()),
+                "{via}: the envoy only gets the user, refuse and bundled tools, found '{name}': {names:?}"
             );
         }
         let mut expected: Vec<String> =
             crate::function::user_interaction::user_interaction_function_declarations()
                 .into_iter()
                 .map(|f| f.name)
+                .chain([ENVOY_REFUSE_TOOL.to_string()])
                 .chain(ENVOY_BUNDLED_TOOLS.iter().map(|s| s.to_string()))
                 .collect();
         expected.sort();
@@ -17863,6 +17868,20 @@ mod tests {
         assert!(!marker.exists(), "a refused call must not run anything");
         assert!(ctx.app.mesh.get().is_some());
 
+        // Run directly, the envoy answers no peer, so its refusal goes nowhere.
+        let noted = crate::function::ToolCall::new(
+            ENVOY_REFUSE_TOOL.into(),
+            json!({"reason": "not here"}),
+            None,
+        )
+        .eval(&mut ctx)
+        .await
+        .unwrap();
+        assert_eq!(
+            noted,
+            json!("Refusal noted; this run is not answering a peer.")
+        );
+
         // MCP meta calls take a separate lane in eval_tool_calls; the
         // built-in gate has to hold there too.
         assert!(ctx.tool_scope.mcp_runtime.is_empty());
@@ -17970,6 +17989,62 @@ mod tests {
         assert!(ctx.app.mesh.stop().await.unwrap());
         started.relay_handle.abort();
         source.remove_dir();
+    }
+
+    /// Only the built-in envoy declares the refuse tool: a user agent's catalog and the
+    /// selection a graph node makes over it leave it out, and a call from its context is
+    /// refused like any undeclared tool.
+    #[test]
+    #[serial]
+    fn a_non_envoy_agent_never_sees_or_calls_the_refuse_tool() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let agent_name = unique_agent_name("test_no_envoy_refuse");
+        write_config_only_agent(&agent_name);
+        let app_state = AppState::test_with(|config| config.function_calling_support = true);
+        let mut ctx = RequestContext::new(app_state, WorkingMode::Cmd);
+        let app = Arc::clone(&ctx.app.config);
+        run_async(ctx.use_agent(&app, &agent_name, None, create_abort_signal())).unwrap();
+
+        let declared: Vec<String> = ctx
+            .agent
+            .as_ref()
+            .unwrap()
+            .functions()
+            .declarations()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        assert!(
+            declared.iter().any(|name| name.starts_with("user__")),
+            "{declared:?}"
+        );
+        assert!(
+            !declared.iter().any(|name| name == "envoy__refuse"),
+            "{declared:?}"
+        );
+        let role = ctx.extract_role(&app).unwrap();
+        for in_graph_llm_node in [false, true] {
+            ctx.in_graph_llm_node = in_graph_llm_node;
+            let selected: Vec<String> = ctx
+                .select_functions(&role)
+                .unwrap_or_default()
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+            assert!(!selected.is_empty(), "graph node {in_graph_llm_node}");
+            assert!(
+                !selected.iter().any(|name| name == "envoy__refuse"),
+                "graph node {in_graph_llm_node}: {selected:?}"
+            );
+        }
+        ctx.in_graph_llm_node = false;
+
+        let err = run_async(
+            crate::function::ToolCall::new("envoy__refuse".into(), json!({"reason": "no"}), None)
+                .eval(&mut ctx),
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains("Unexpected call"), "{err:#}");
     }
 
     #[test]

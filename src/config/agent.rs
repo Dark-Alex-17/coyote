@@ -20,7 +20,7 @@ use crate::config::prompts::{
     DEFAULT_JOB_INSTRUCTIONS, DEFAULT_SPAWN_INSTRUCTIONS, DEFAULT_TEAMMATE_INSTRUCTIONS,
     DEFAULT_TODO_INSTRUCTIONS, DEFAULT_USER_INTERACTION_INSTRUCTIONS,
 };
-use crate::config::reserved_agents::ReservedAgentFilter;
+use crate::config::reserved_agents::{ENVOY_AGENT_NAME, ReservedAgentFilter};
 use crate::config::{
     BuiltinAgentUnavailable, RESERVED_AGENT_NAMES, UnavailableReason, builtin_agent_description,
     builtin_agent_dir, builtin_agent_unavailable_reason, builtin_default_description,
@@ -594,6 +594,9 @@ impl Agent {
             functions.append_teammate_functions();
         }
         functions.append_user_interaction_functions();
+        if name == ENVOY_AGENT_NAME {
+            functions.append_envoy_refuse_function();
+        }
 
         if !builtin
             && app.function_calling_support

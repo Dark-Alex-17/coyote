@@ -184,14 +184,16 @@ fn repl_agent_envoy_materializes_privately_shows_only_read_only_and_escalation_t
             );
         }
         assert!(
-            tool.starts_with("user__") || read_only.contains(&tool.as_str()),
-            ".info tools: the envoy catalog holds `{tool}`, which is neither a user escalation tool nor a bundled read-only tool\nall tools: {tools:?}"
+            tool.starts_with("user__")
+                || read_only.contains(&tool.as_str())
+                || tool == "envoy__refuse",
+            ".info tools: the envoy catalog holds `{tool}`, which is neither a user escalation tool, a bundled read-only tool nor envoy__refuse\nall tools: {tools:?}"
         );
     }
-    for tool in read_only {
+    for tool in read_only.into_iter().chain(["envoy__refuse"]) {
         assert!(
             tools.iter().any(|t| t == tool),
-            ".info tools: the bundled read-only tool `{tool}` is missing\nall tools: {tools:?}"
+            ".info tools: the envoy tool `{tool}` is missing\nall tools: {tools:?}"
         );
     }
 

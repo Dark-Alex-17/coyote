@@ -1542,6 +1542,10 @@ pub struct RequestContext {
     /// the envoy sets one, to keep such a reply out of its thread memory; branches share
     /// it and children start without.
     pub refused_after_output: Option<Arc<AtomicBool>>,
+    /// The reason the envoy's `envoy__refuse` call gave, which the envoy runner reads
+    /// when the run ends; the first call wins. Only the runner sets one; branches share
+    /// it and children start without.
+    pub refusal: Option<Arc<parking_lot::Mutex<Option<String>>>>,
     /// Usage accumulator for the whole run, shared with every branch fork
     /// and spawned child.
     pub run_stats: Arc<RunStats>,
@@ -1659,6 +1663,7 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: None,
             refused_after_output: None,
+            refusal: None,
             run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
@@ -1767,6 +1772,7 @@ impl RequestContext {
             escalation_queue: None,
             refused_after_output: None,
             run_stats: Arc::new(RunStats::default()),
+            refusal: None,
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             auto_continue_count: 0,
@@ -1906,6 +1912,7 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: self.escalation_queue.clone(),
             refused_after_output: self.refused_after_output.clone(),
+            refusal: self.refusal.clone(),
             run_stats: self.run_stats.clone(),
             notification_queue: self.notification_queue.clone(),
             current_depth: self.current_depth,
@@ -1997,6 +2004,7 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: parent.escalation_queue.clone(),
             refused_after_output: None,
+            refusal: None,
             run_stats: parent.run_stats.clone(),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth,
