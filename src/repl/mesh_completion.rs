@@ -1578,15 +1578,19 @@ impl RequestContext {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
     use crate::config::mesh_config::MeshConfig;
     use crate::config::{HelperConfigDirGuard, create_test_ctx};
+    use crate::testing::EnvVarGuard;
     #[cfg(unix)]
     use crate::testing::debug_snapshot;
-    use crate::testing::{EnvVarGuard, install_log_collector, warn_snapshot};
+    #[cfg(unix)]
+    use crate::testing::{install_log_collector, warn_snapshot};
     use crate::utils::get_env_name;
     use serial_test::serial;
     use std::path::Path;
     use std::sync::Arc;
+    #[cfg(unix)]
     use std::time::Duration;
 
     #[test]
