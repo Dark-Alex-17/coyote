@@ -16,7 +16,9 @@
 //! persist of its dedup store, so the node keeps holding those bodies and the next fetch
 //! hands some of them to the sink again: the sink is at-least-once, and nothing is lost.
 
-use crate::config::{AppState, RequestContext};
+mod context_target;
+
+use crate::config::{AppState, CommandPrefix};
 use crate::mesh::idle::{
     Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, Origin, RateLimiter,
     SyncSchedule,
@@ -25,10 +27,9 @@ use crate::mesh::notify::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
 };
 use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
-use crate::supervisor::notification::SystemNotification;
+use crate::supervisor::notification::{NotificationQueue, SystemNotification};
 
 use log::{debug, warn};
-use parking_lot::RwLock;
 use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -47,6 +48,14 @@ pub(crate) const IDLE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// mesh cap so the held notes fit in an empty queue without evicting each other; the
 /// drop summary that follows them is pushed outside the cap.
 pub(crate) const IDLE_PENDING_NOTES_MAX: usize = MESH_NOTIFICATION_QUEUE_CAPACITY - 1;
+
+/// Where the driver leaves model notes: the notification queue the session holds at the
+/// moment of delivery, reached without waiting on a turn.
+pub(crate) trait ModelNoteTarget: Send + Sync + 'static {
+    /// Runs `deliver` against the current queue and command prefix, or does nothing
+    /// while a turn holds the target.
+    fn try_deliver(&self, deliver: &mut dyn FnMut(&NotificationQueue, CommandPrefix));
+}
 
 pub(crate) enum IdleEvent {
     Notify(IdleNotify),
@@ -125,7 +134,7 @@ pub(crate) struct IdleDriver {
 impl IdleDriver {
     /// Installs the driver as the mesh slot's idle sink and starts its loop. Must be called
     /// from inside the runtime.
-    pub(crate) fn start(ctx: Arc<RwLock<RequestContext>>, app: Arc<AppState>) -> Self {
+    pub(crate) fn start(target: impl ModelNoteTarget, app: Arc<AppState>) -> Self {
         let (tx, rx) = mpsc::channel(IDLE_QUEUE_CAPACITY);
         let handle = IdleHandle::new(tx);
         app.mesh
@@ -134,7 +143,7 @@ impl IdleDriver {
         let mut tasks = JoinSet::new();
         tasks.spawn(
             DriverLoop::new(
-                ctx,
+                target,
                 Arc::clone(&app),
                 rx,
                 Arc::clone(&handle.overflow),
@@ -199,7 +208,7 @@ impl Drop for IdleDriver {
 }
 
 struct DriverLoop {
-    ctx: Arc<RwLock<RequestContext>>,
+    target: Box<dyn ModelNoteTarget>,
     app: Arc<AppState>,
     rx: mpsc::Receiver<IdleEvent>,
     /// Shared with the producers' handle; read and reset at each coalesce tick so the
@@ -246,7 +255,7 @@ impl Drop for DriverLoop {
 
 impl DriverLoop {
     fn new(
-        ctx: Arc<RwLock<RequestContext>>,
+        target: impl ModelNoteTarget,
         app: Arc<AppState>,
         rx: mpsc::Receiver<IdleEvent>,
         overflow: Arc<AtomicUsize>,
@@ -258,7 +267,7 @@ impl DriverLoop {
             app.config.mesh.announce,
         );
         Self {
-            ctx,
+            target: Box::new(target),
             app,
             rx,
             overflow,
@@ -311,7 +320,7 @@ impl DriverLoop {
                     self.on_sync_finished(joined);
                 }
             }
-            self.flush_ctx_work();
+            self.flush_model_notes();
             self.arm_timers();
         }
         self.sync_task.take()
@@ -400,34 +409,28 @@ impl DriverLoop {
         }
     }
 
-    /// Everything that needs the context, done under one short guard that this synchronous
-    /// block drops before the loop awaits again. Notes need only the read side, since the
-    /// queue's `push` takes `&self`.
-    fn flush_ctx_work(&mut self) {
-        let ctx = Arc::clone(&self.ctx);
-        if !self.pending_model_notes.is_empty()
-            && let Some(guard) = ctx.try_read()
-        {
-            self.flush_model_notes(&guard);
+    fn flush_model_notes(&mut self) {
+        if self.pending_model_notes.is_empty() {
+            return;
         }
-    }
-
-    fn flush_model_notes(&mut self, ctx: &RequestContext) {
-        let prefix = ctx.app.mesh.command_prefix().load();
-        for note in self.pending_model_notes.drain(..) {
-            ctx.notification_queue.push_mesh(note.with_hints_in(prefix));
-        }
-        if self.dropped_model_notes > 0 {
-            let dropped = std::mem::take(&mut self.dropped_model_notes);
-            // The summary is the model's only word about the notes it stands for, so it
-            // goes in outside the mesh cap: pushed under it, it could evict one more
-            // genuine event and need a summary of its own.
-            ctx.notification_queue.push(mesh_events_dropped(
-                dropped,
-                "idle-driver",
-                "while a turn held the context",
-            ));
-        }
+        let pending = &mut self.pending_model_notes;
+        let dropped_model_notes = &mut self.dropped_model_notes;
+        self.target.try_deliver(&mut |queue, prefix| {
+            for note in pending.drain(..) {
+                queue.push_mesh(note.with_hints_in(prefix));
+            }
+            if *dropped_model_notes > 0 {
+                let dropped = std::mem::take(dropped_model_notes);
+                // The summary is the model's only word about the notes it stands for, so
+                // it goes in outside the mesh cap: pushed under it, it could evict one more
+                // genuine event and need a summary of its own.
+                queue.push(mesh_events_dropped(
+                    dropped,
+                    "idle-driver",
+                    "while a turn held the context",
+                ));
+            }
+        });
     }
 
     /// Starts a propagation fetch when the schedule allows one and there is a node to
@@ -557,7 +560,7 @@ pub(crate) mod testing {
 mod tests {
     use super::*;
 
-    use crate::config::WorkingMode;
+    use crate::config::{RequestContext, WorkingMode};
     use crate::mesh::idle::{
         IDLE_COALESCE_MAX_PEERS, IDLE_NOTIFY_BURST, IDLE_NOTIFY_REFILL_INTERVAL,
     };
@@ -566,6 +569,7 @@ mod tests {
     };
     use crate::supervisor::Supervisor;
     use crate::supervisor::notification::{Channel, NotificationQueue};
+    use parking_lot::RwLock;
     use std::sync::mpsc as std_mpsc;
     use std::thread;
     use tokio::time::sleep;
