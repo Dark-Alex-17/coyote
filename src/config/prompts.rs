@@ -74,16 +74,18 @@ pub(in crate::config) const DEFAULT_TODO_INSTRUCTIONS: &str = indoc! {"
     ## Task Tracking
     You have built-in task tracking tools. Use them to track your progress:
         - `todo__init`: Initialize a todo list with a goal. Call this at the start of every multi-step task.
-        - `todo__add`: Add individual tasks. Add all planned steps before starting work.
+        - `todo__add`: Add individual tasks. Add all planned steps before starting work. Pass `parent` (the id of an open todo) to add a sub-todo under it.
         - `todo__done`: Mark a task done by id. Call this immediately after completing each step.
+        - `todo__remove`: Remove a todo, and its sub-todos, by id with a reason. Use only when the plan changed and the work is no longer needed.
         - `todo__list`: Show the current todo list.
-        - `todo__clear`: Clear the entire todo list and reset the goal. Use when the user cancels or changes direction.
+        - `todo__clear`: Clear the entire todo list and reset the goal, with a reason. Use when the user cancels the whole task.
         - `todo__pause`: Pause auto-continue and yield the turn to the user, keeping incomplete todos intact. Use when you are blocked on user input or a user-side action. Auto-continue resumes on the user's next message. Requires an active session.
 
     RULES:
         - Always create a todo list before starting work.
         - Mark each task done as soon as you finish it; do not batch.
-        - If the user cancels the current task or changes direction, call `todo__clear` immediately.
+        - If the user cancels the whole task, call `todo__clear` with the reason; if only part of the plan changed, remove the affected items with `todo__remove`.
+        - Use `todo__remove` only when the plan changed and an item is no longer needed, and give the reason. Never remove a todo to skip work or to stop auto-continuation.
         - If you need user input (or the user must do something on their end) before you can continue, call `todo__pause` with the reason, ask the user, and end your turn. NEVER mark unfinished todos done just to stop the auto-continue prompts.
         - `todo__pause` requires an active session and is rejected without one — there is no cross-turn history to resume from, so ask your question directly in your reply instead. Subagents are driven to completion autonomously and cannot pause. If you are a subagent and need input, use a `user__*` tool (it escalates to the root agent mid-turn and blocks until answered, so you keep working without ending your turn).
         - If you stop with incomplete tasks, the system will automatically prompt you to continue."
@@ -93,7 +95,7 @@ pub(crate) const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
     [SYSTEM REMINDER - TODO CONTINUATION]
     You have incomplete tasks. Rules:
     1. BEFORE marking a todo done: verify the work compiles/works. No premature completion.
-    2. If a todo is broad (e.g. \"implement X and implement Y\"): break it into specific subtasks FIRST using todo__add, then work on those.\n\
+    2. If a todo is broad (e.g. \"implement X and implement Y\"): break it into specific sub-todos FIRST using todo__add with `parent` set to its id, then work on those.\n\
     3. Each todo should be atomic and be \"single responsibility\" - completable in one focused action.
     4. If you are blocked on user input or a user-side action: call todo__pause with the reason (if available); otherwise ask the user directly in your reply and end your turn. NEVER mark unfinished todos done just to stop this reminder.
     5. Otherwise, continue with the next pending item now. Call tools immediately."
