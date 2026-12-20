@@ -906,6 +906,8 @@ fn mesh_section_quotes_the_sandbox_mesh_warnings() {
         const_str(&mesh, "ABSTRACT_SOCKET_SKIP_LEAD"),
         format!("Warning: {port_zero}"),
         const_str(&mesh, "UNREACHABLE_LEAD"),
+        const_str(&mesh, "UNREACHABLE_FIX"),
+        const_str(&mesh, "UNREACHABLE_TAIL"),
         const_str(&mesh, "TCP_INSTANCE_FIX"),
     ]
     .map(|needle| needle.trim().to_string());

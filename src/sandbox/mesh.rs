@@ -34,8 +34,8 @@ pub(crate) const PORT_ZERO_SKIP_TAIL: &str = "' will not join the mesh. Fix mesh
 /// where the sandbox will dial rnsd.
 pub(crate) const UNREACHABLE_LEAD: &str = "Warning: nothing accepted a TCP connection on ";
 pub(crate) const UNREACHABLE_SANDBOX: &str = ", where Coyote in sandbox '";
-pub(crate) const UNREACHABLE_FIX: &str = "' expects the host rnsd shared instance; it will not join the mesh until rnsd answers there. Start rnsd on the host";
-pub(crate) const UNREACHABLE_TAIL: &str = " and run .mesh on in the sandbox.";
+pub(crate) const UNREACHABLE_FIX: &str = "' expects the host rnsd shared instance; until rnsd answers there, Coyote in the sandbox reports a lost rnsd connection and keeps redialing it. Start rnsd on the host";
+pub(crate) const UNREACHABLE_TAIL: &str = "; the sandbox reconnects and announces by itself.";
 
 /// How Coyote in a sandbox relates to the host's mesh.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -519,7 +519,9 @@ mod tests {
             "{warning}"
         );
         assert!(warning.contains("Start rnsd on the host"), "{warning}");
-        assert!(warning.contains(".mesh on"), "{warning}");
+        assert!(warning.contains("keeps redialing"), "{warning}");
+        assert!(!warning.contains("will not join the mesh"), "{warning}");
+        assert!(!warning.contains(".mesh on"), "{warning}");
         assert!(!warning.contains(TCP_INSTANCE_FIX), "{warning}");
     }
 
@@ -533,7 +535,14 @@ mod tests {
             )),
             "{warning}"
         );
-        assert!(warning.contains(".mesh on"), "{warning}");
+        assert!(warning.contains("127.0.0.1:4242"), "{warning}");
+        assert!(
+            warning.contains(&format!("sandbox '{SANDBOX}'")),
+            "{warning}"
+        );
+        assert!(warning.contains("keeps redialing"), "{warning}");
+        assert!(!warning.contains("will not join the mesh"), "{warning}");
+        assert!(!warning.contains(".mesh on"), "{warning}");
     }
 
     #[test]
