@@ -222,6 +222,14 @@ pub(crate) struct AnnounceStamp {
     pub emitted: u64,
 }
 
+/// The newest emission this run noted for a row, and whether any announce carrying it
+/// was filed as a sighting.
+#[derive(Debug, Clone, Copy)]
+struct HeldEmission {
+    emitted: u64,
+    counted: bool,
+}
+
 fn unix_millis(at: SystemTime) -> i64 {
     match at.duration_since(SystemTime::UNIX_EPOCH) {
         Ok(after) => i64::try_from(after.as_millis()).unwrap_or(i64::MAX),
@@ -291,7 +299,7 @@ pub(crate) struct PeerTable {
     /// The newest `emitted` this run filed or followed for each row, held in memory only
     /// like `presence`, so an announce older than it is known for a stored copy and a
     /// fetched farewell is ordered on its sender's clock.
-    latest_emitted: Mutex<BTreeMap<String, u64>>,
+    latest_emitted: Mutex<BTreeMap<String, HeldEmission>>,
     /// The node this table marks `served_instances` for, set by `claim_served`; until
     /// then nothing is marked.
     own_instance: Mutex<Option<String>>,
@@ -370,7 +378,22 @@ impl PeerTable {
     /// The newest `emitted` this run filed or followed for `destination_hash`; `None` for
     /// a row first heard this run before any, and for every row after a restart.
     pub(crate) fn latest_emitted(&self, destination_hash: &str) -> Option<u64> {
-        self.latest_emitted.lock().get(destination_hash).copied()
+        self.latest_emitted
+            .lock()
+            .get(destination_hash)
+            .map(|held| held.emitted)
+    }
+
+    /// `latest_emitted` when an announce carrying it was a sighting, and `None` when every
+    /// announce carrying it only followed the route, as a path response after a restart
+    /// does: such an emission cannot say the instance was heard, so the first sighting
+    /// of it still counts.
+    pub(crate) fn counted_emission(&self, destination_hash: &str) -> Option<u64> {
+        self.latest_emitted
+            .lock()
+            .get(destination_hash)
+            .filter(|held| held.counted)
+            .map(|held| held.emitted)
     }
 
     /// The latest presence held for `destination_hash`, from a request over a live link,
@@ -476,18 +499,25 @@ impl PeerTable {
         emitted_millis(stamp.emitted) <= unix_millis(left_at)
     }
 
-    /// Notes that an announce stamped `stamp` was filed or followed for `destination_hash`;
-    /// the newest emission is kept. A destination the table does not know is left unknown.
-    pub(crate) fn note_emitted(&self, destination_hash: &str, stamp: AnnounceStamp) {
+    /// Notes that an announce stamped `stamp` was filed as a sighting (`counted`) or only
+    /// followed for `destination_hash`; the newest emission is kept, counted once any
+    /// announce carrying it was. A destination the table does not know is left unknown.
+    pub(crate) fn note_emitted(&self, destination_hash: &str, stamp: AnnounceStamp, counted: bool) {
         let peers = self.inner.lock();
         if !peers.contains_key(destination_hash) {
             return;
         }
         let mut latest = self.latest_emitted.lock();
-        let held = latest
-            .entry(destination_hash.to_string())
-            .or_insert(stamp.emitted);
-        *held = (*held).max(stamp.emitted);
+        let noted = HeldEmission {
+            emitted: stamp.emitted,
+            counted,
+        };
+        let held = latest.entry(destination_hash.to_string()).or_insert(noted);
+        if stamp.emitted > held.emitted {
+            *held = noted;
+        } else if stamp.emitted == held.emitted {
+            held.counted |= counted;
+        }
     }
 
     /// Notes that `destination_hash` was heard over a live link at `now`. A destination
@@ -567,7 +597,11 @@ impl PeerTable {
         }
         let presence = self.presence.lock().get(destination_hash).copied();
         let at = time.at();
-        let latest = self.latest_emitted.lock().get(destination_hash).copied();
+        let latest = self
+            .latest_emitted
+            .lock()
+            .get(destination_hash)
+            .map(|held| held.emitted);
         let heard_since = match (time, latest) {
             (FarewellTime::Stamped(sent), Some(latest)) => {
                 unix_millis(sent) <= emitted_millis(latest)
@@ -1273,7 +1307,7 @@ mod tests {
     fn hear_behind(table: &PeerTable, heard: SystemTime) -> AnnounceStamp {
         let stamp = stamp(heard - Duration::from_secs(3600));
         table.observe(sighting("aa", None), heard);
-        table.note_emitted("aa", stamp);
+        table.note_emitted("aa", stamp, true);
         stamp
     }
 
@@ -1305,7 +1339,7 @@ mod tests {
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
         let emitted = t0 + Duration::from_secs(30);
-        table.note_emitted("aa", stamp(emitted));
+        table.note_emitted("aa", stamp(emitted), false);
         assert_eq!(
             table.mark_left(
                 "aa",
@@ -1430,7 +1464,7 @@ mod tests {
         let (table, _tmp) = table("peers-left-millisecond");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0 + Duration::from_secs(60));
-        table.note_emitted("aa", stamp(t0));
+        table.note_emitted("aa", stamp(t0), true);
 
         assert_eq!(
             table.mark_left("aa", FarewellTime::Stamped(t0)),
@@ -1449,7 +1483,7 @@ mod tests {
         let (table, _tmp) = table("peers-left-no-emitted");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
-        table.note_emitted("unknown", stamp(t0));
+        table.note_emitted("unknown", stamp(t0), true);
         assert_eq!(
             table.mark_left("aa", FarewellTime::Stamped(t0 - Duration::from_secs(3590))),
             LeftMark::HeardSince
@@ -1467,14 +1501,35 @@ mod tests {
     fn newest_emission_is_swept_with_its_row() {
         let (table, _tmp) = table("peers-emitted-swept");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        table.note_emitted("aa", stamp(t0));
+        table.note_emitted("aa", stamp(t0), true);
         assert_eq!(table.latest_emitted("aa"), None);
         table.observe(sighting("aa", None), t0);
-        table.note_emitted("aa", stamp(t0));
-        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)));
+        table.note_emitted("aa", stamp(t0), true);
+        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)), true);
         assert_eq!(table.latest_emitted("aa"), Some(stamp(t0).emitted));
         table.sweep(t0 + PEER_TTL);
         assert_eq!(table.latest_emitted("aa"), None);
+    }
+
+    /// The newest emission is counted once a sighting carried it: one only followed
+    /// stays uncounted until a sighting of the same emission, and a newer one only
+    /// followed replaces it uncounted. An older one changes nothing.
+    #[test]
+    fn the_newest_emission_is_counted_once_a_sighting_carried_it() {
+        let (table, _tmp) = table("peers-emitted-counted");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        table.observe(sighting("aa", None), t0);
+        table.note_emitted("aa", stamp(t0), false);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(t0).emitted));
+        assert_eq!(table.counted_emission("aa"), None);
+        table.note_emitted("aa", stamp(t0), true);
+        assert_eq!(table.counted_emission("aa"), Some(stamp(t0).emitted));
+        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)), false);
+        assert_eq!(table.counted_emission("aa"), Some(stamp(t0).emitted));
+        let later = t0 + Duration::from_secs(10);
+        table.note_emitted("aa", stamp(later), false);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(later).emitted));
+        assert_eq!(table.counted_emission("aa"), None);
     }
 
     /// Presence is kept for rows only, and a swept row takes its presence with it, so a
@@ -1652,7 +1707,7 @@ mod tests {
             );
         }
         table.note_presence("0000", t0 + Duration::from_secs(5));
-        table.note_emitted("0000", stamp(t0));
+        table.note_emitted("0000", stamp(t0), true);
         assert!(table.presence_keys().contains(&"0000".to_string()));
         assert!(table.latest_emitted("0000").is_some());
 

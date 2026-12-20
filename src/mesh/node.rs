@@ -3626,12 +3626,12 @@ impl AnnounceFiler<'_> {
     /// `None`, so the callers start nothing they start for a filed announce: one emitted
     /// before the newest held, as a relay sends a stored copy long after the instance
     /// left, a path response no newer than it, or, on a row marked left, any announce no
-    /// newer than it. Any other announce made no later than the row's farewell, which a
-    /// relay may forward after it, follows the route and keeps the mark. Otherwise a plain
-    /// announce files as `file`, and so does a path response for a destination without a
-    /// row or one newer than the newest held. A path response for a known row with no
-    /// emission held, as after a restart, only follows the route and is no presence,
-    /// since a relay may answer from a copy it stored.
+    /// newer than it once a sighting carried it. Any other announce made no later than the
+    /// row's farewell, which a relay may forward after it, follows the route and keeps the
+    /// mark. Otherwise a plain announce files as `file`, and so does a path response for a
+    /// destination without a row or one newer than the newest held. A path response for a
+    /// known row with no emission held, as after a restart, only follows the route and is
+    /// no presence, since a relay may answer from a copy it stored.
     fn file_stamped(
         &mut self,
         announced: AnnouncedDestination,
@@ -3647,28 +3647,29 @@ impl AnnounceFiler<'_> {
             .peers
             .get(&destination_hash)
             .is_some_and(|row| row.left_at.is_some());
-        let change = if left && latest.is_some_and(|latest| stamp.emitted <= latest) {
+        let counted = self.peers.counted_emission(&destination_hash);
+        let (change, sighting) = if left && counted.is_some_and(|held| stamp.emitted <= held) {
             self.follow_stored_copy(&announced, app_data, hops);
             return None;
         } else if self.peers.emitted_before_left(&destination_hash, &stamp) {
-            self.follow_or_file(announced, app_data, hops, now)
+            self.follow_or_file(announced, app_data, hops, now)?
         } else if !path_response {
             if latest.is_some_and(|latest| stamp.emitted < latest) {
                 self.follow_stored_copy(&announced, app_data, hops);
                 return None;
             }
-            self.file(announced, app_data, hops, now)
+            (self.file(announced, app_data, hops, now)?, true)
         } else if self.peers.get(&destination_hash).is_none()
             || latest.is_some_and(|latest| stamp.emitted > latest)
         {
-            self.file(announced, app_data, hops, now)
+            (self.file(announced, app_data, hops, now)?, true)
         } else if latest.is_some() {
             self.follow_stored_copy(&announced, app_data, hops);
             return None;
         } else {
-            self.follow_or_file(announced, app_data, hops, now)
-        }?;
-        self.peers.note_emitted(&destination_hash, stamp);
+            self.follow_or_file(announced, app_data, hops, now)?
+        };
+        self.peers.note_emitted(&destination_hash, stamp, sighting);
         Some(change)
     }
 
@@ -3676,24 +3677,24 @@ impl AnnounceFiler<'_> {
     /// known row. Keyed on the announced destination, never on the identity, so it moves
     /// no sighting time and fires no discovery, while a rotated key is still a rotated key.
     /// A destination without a row, swept meanwhile or never filed, files as a first
-    /// sighting through `file`.
+    /// sighting through `file`. The flag says whether it filed a sighting.
     fn follow_or_file(
         &mut self,
         announced: AnnouncedDestination,
         app_data: &[u8],
         hops: u8,
         now: SystemTime,
-    ) -> Option<PeerChange> {
+    ) -> Option<(PeerChange, bool)> {
         let decoded = decode_announce(&announced.destination_hash, app_data, hops)?;
         if !self.follow_route(&announced, decoded) {
-            return self.file(announced, app_data, hops, now);
+            return Some((self.file(announced, app_data, hops, now)?, true));
         }
         debug!(
             "Followed the route to session {} from an announce it may not have made now",
             short(&announced.destination_hash)
         );
         self.note_key_change(&announced.identity_hash, &announced.name_hash, now);
-        Some(PeerChange::Refreshed)
+        Some((PeerChange::Refreshed, false))
     }
 
     fn follow_stored_copy(&self, announced: &AnnouncedDestination, app_data: &[u8], hops: u8) {
@@ -15442,7 +15443,7 @@ mod tests {
             4,
             responded_at,
         );
-        assert_eq!(change, Some(PeerChange::Refreshed));
+        assert_eq!(change, Some((PeerChange::Refreshed, false)));
         let row = peers.get(&a_destination).unwrap();
         assert_eq!(row.last_seen, heard_at, "a path response is not a sighting");
         assert_eq!(row.first_seen, heard_at);
@@ -15501,7 +15502,7 @@ mod tests {
             1,
             rotated_at,
         );
-        assert_eq!(change, Some(PeerChange::Refreshed));
+        assert_eq!(change, Some((PeerChange::Refreshed, false)));
         assert_eq!(peers.get(&b_destination).unwrap().last_seen, heard_at);
         let a_record = trust
             .records()
@@ -15524,7 +15525,7 @@ mod tests {
         );
         assert_eq!(
             change,
-            Some(PeerChange::Added),
+            Some((PeerChange::Added, true)),
             "a destination without a row is a first sighting, path response or not"
         );
         let envs = one_fire(&sink, HookEvent::MeshPeerDiscovered);
