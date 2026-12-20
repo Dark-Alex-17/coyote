@@ -379,7 +379,6 @@ impl TodoList {
 
     /// The user's view: every item, removed ones struck through with their
     /// reason, under the model's progress numbers. No trailing newline.
-    #[allow(dead_code)] // TASK-1185 adds the .list todo caller
     pub fn render_markdown(&self) -> String {
         let mut lines = Vec::new();
         if !self.goal.is_empty() {

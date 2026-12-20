@@ -371,3 +371,68 @@ fn deep_trees_done_refusal_depth_limit_and_removed_parents() {
     assert!(r[16].contains("0/6"), "progress over six live items: {r:?}");
     finish(pty);
 }
+
+/// Repaints until every marker shows and returns that frame.
+fn frame_showing(pty: &mut Pty, markers: &[&str], what: &str) -> String {
+    let (rows, cols) = pty.size().unwrap();
+    let at = repaint_showing(pty, rows, cols, markers);
+    let frame = since(pty, at);
+    let flat = squeezed(&frame);
+    for marker in markers {
+        assert!(
+            flat.contains(&squeezed(marker)),
+            "{what}: no {marker:?} in\n{frame}"
+        );
+    }
+    frame
+}
+
+/// `.list todo` prints removed rows struck through with their reason, the
+/// Alt+X pop-up shows them as `[-]` rows, and Enter on the removed parent
+/// opens the box with the reason the model gave.
+#[test]
+fn list_todo_and_the_popup_show_removed_rows_with_their_reason() {
+    let script = vec![
+        tool_call("todo__init", r#"{"goal": "list removed q8z"}"#),
+        tool_call("todo__add", r#"{"task": "a"}"#),
+        tool_call("todo__add", r#"{"task": "b", "parent": 1}"#),
+        tool_call("todo__remove", r#"{"id": 1, "reason": "plan changed q8z"}"#),
+    ];
+    let (mut pty, _fake, _guard) = run_script("sub-todos-list", script, "list checked q8z");
+    wait_for_squeezed_after(&mut pty, "list checked q8z", 0, "the final reply");
+    pty.read_for(HOTKEY_GAP);
+
+    pty.send(b".list todo\r").unwrap();
+    pty.read_for(Duration::from_millis(500));
+    frame_showing(
+        &mut pty,
+        &[
+            "**Goal:** list removed q8z",
+            "Progress: 0/0 completed",
+            "- ~~1. a~~ (removed: plan changed q8z)",
+            "- ~~2. b~~ (removed with todo 1)",
+        ],
+        "the .list todo output",
+    );
+
+    pty.send(b"\x1bx").unwrap();
+    pty.read_for(HOTKEY_GAP);
+    frame_showing(
+        &mut pty,
+        &["\u{250c}Todo", "[-] a", "[-] b", "Enter why removed"],
+        "the todo pop-up highlighting the removed parent",
+    );
+
+    pty.send(b"\r").unwrap();
+    pty.read_for(HOTKEY_GAP);
+    frame_showing(
+        &mut pty,
+        &["\u{250c}Removed\u{2500}", "\u{2502}plan changed q8z"],
+        "the reason box for the removed parent",
+    );
+
+    pty.send(ESC).unwrap();
+    pty.read_for(HOTKEY_GAP);
+    pty.send(ESC).unwrap();
+    finish(pty);
+}

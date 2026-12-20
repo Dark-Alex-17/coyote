@@ -589,7 +589,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".list",
-            "List roles, sessions, agents, RAGs, macros, skills, prompts, tools, MCP servers, or bundles",
+            "List roles, sessions, agents, RAGs, macros, skills, prompts, tools, MCP servers, bundles, runs, or the todo list",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -2486,6 +2486,7 @@ pub(crate) async fn info_output(ctx: &RequestContext, args: Option<&str>) -> Res
 pub(crate) async fn list_output(ctx: &RequestContext, args: Option<&str>) -> Result<String> {
     match args.map(str::trim) {
         Some("prompts") => Ok(ctx.mcp_prompts_listing().await),
+        Some("todo") => ctx.todo_markdown(),
         Some("runs") => runs::list_output(None).await,
         Some(kind) if kind.starts_with("runs ") => {
             runs::list_output(Some(kind["runs ".len()..].trim())).await
@@ -2494,7 +2495,7 @@ pub(crate) async fn list_output(ctx: &RequestContext, args: Option<&str>) -> Res
         None => Ok(format!(
             "{}\n",
             ctx.render_hints(
-                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles|runs [GROUP]>"
+                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles|todo|runs [GROUP]>"
             )
         )),
     }
@@ -10912,6 +10913,27 @@ local_hello() {\n\
             let ctx = ctx_with_hooks(&[], "list-usage");
             let usage = list_output(&ctx, None).await.unwrap();
             assert!(usage.contains("|runs [GROUP]>"), "{usage}");
+        });
+    }
+
+    #[test]
+    fn list_todo_prints_the_markdown_list() {
+        run_async(async {
+            let mut ctx = ctx_with_hooks(&[], "list-todo");
+            with_app_config(&mut ctx, |config| config.auto_continue = true);
+            ctx.edit_todos(|t| t.init("Ship X"));
+            ctx.edit_todos(|t| t.add("Implement", None)).unwrap();
+            ctx.edit_todos(|t| t.add("Old approach", None)).unwrap();
+            ctx.edit_todos(|t| t.add("Prototype", Some(2))).unwrap();
+            ctx.edit_todos(|t| t.remove(2, "switched to the event bus"))
+                .unwrap();
+
+            assert_eq!(
+                list_output(&ctx, Some("todo")).await.unwrap(),
+                format!("{}\n", ctx.todo().list().render_markdown())
+            );
+            let usage = list_output(&ctx, None).await.unwrap();
+            assert!(usage.contains("|todo|"), "{usage}");
         });
     }
 

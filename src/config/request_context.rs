@@ -2396,7 +2396,7 @@ impl RequestContext {
         }
     }
 
-    pub fn todo_info(&self) -> Result<String> {
+    fn ensure_auto_continue_enabled(&self) -> Result<()> {
         if !self.auto_continue_config().enabled {
             bail!(
                 "{}",
@@ -2405,12 +2405,29 @@ impl RequestContext {
                 )
             );
         }
+        Ok(())
+    }
+
+    pub fn todo_info(&self) -> Result<String> {
+        self.ensure_auto_continue_enabled()?;
 
         if self.todo.list().model_view_is_empty() {
             return Ok("No todos in the running list.\n".to_string());
         }
 
         let mut out = self.todo.list().render_for_model();
+        out.push('\n');
+        Ok(out)
+    }
+
+    pub fn todo_markdown(&self) -> Result<String> {
+        self.ensure_auto_continue_enabled()?;
+
+        if self.todo.list().is_empty() {
+            return Ok("No todos in the running list.\n".to_string());
+        }
+
+        let mut out = self.todo.list().render_markdown();
         out.push('\n');
         Ok(out)
     }
@@ -7670,6 +7687,7 @@ impl RequestContext {
                     "tools",
                     "mcp-servers",
                     "bundles",
+                    "todo",
                     "runs",
                 ]),
                 ".vault" => {
@@ -21892,6 +21910,71 @@ mod tests {
         assert!(
             info.contains("Write report"),
             "expected second task, got: {info}"
+        );
+    }
+
+    #[test]
+    fn todo_markdown_errors_like_todo_info_when_auto_continue_disabled() {
+        let ctx = create_test_ctx();
+
+        assert_eq!(
+            ctx.todo_markdown().unwrap_err().to_string(),
+            ctx.todo_info().unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn todo_markdown_returns_empty_message_when_list_is_empty() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+
+        assert_eq!(
+            ctx.todo_markdown().unwrap(),
+            "No todos in the running list.\n"
+        );
+    }
+
+    #[test]
+    fn todo_markdown_prints_a_list_of_only_removed_items() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Map Labs"));
+        ctx.edit_todos(|t| t.add("Discover columns", None)).unwrap();
+        ctx.edit_todos(|t| t.remove(1, "not needed")).unwrap();
+
+        assert_eq!(
+            ctx.todo_markdown().unwrap(),
+            "**Goal:** Map Labs\n\nProgress: 0/0 completed\n\n- ~~1. Discover columns~~ (removed: not needed)\n"
+        );
+    }
+
+    #[test]
+    fn todo_markdown_renders_nested_list_with_removed_subtree() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Ship X"));
+        ctx.edit_todos(|t| t.add("Design", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Implement", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Parser", Some(2))).unwrap();
+        ctx.edit_todos(|t| t.add("Old approach", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Prototype", Some(4))).unwrap();
+        ctx.edit_todos(|t| t.mark_done(1)).unwrap();
+        ctx.edit_todos(|t| t.remove(4, "switched to the event bus"))
+            .unwrap();
+
+        let markdown = ctx.todo_markdown().unwrap();
+
+        assert_eq!(
+            markdown,
+            format!("{}\n", ctx.todo().list().render_markdown())
+        );
+        assert!(
+            markdown.contains("- ~~4. Old approach~~ (removed: switched to the event bus)\n"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("  - ~~5. Prototype~~ (removed with todo 4)\n"),
+            "{markdown}"
         );
     }
 
@@ -45055,6 +45138,13 @@ mod tests {
             crate::testing::completion_pairs(ctx.repl_complete(".list", &["runs", ""], "")),
             [("reviews".to_string(), None)]
         );
+    }
+
+    #[test]
+    fn repl_complete_list_offers_todo() {
+        let ctx = create_test_ctx();
+        let lists = crate::testing::completion_pairs(ctx.repl_complete(".list", &[""], ""));
+        assert!(lists.contains(&("todo".to_string(), None)), "{lists:?}");
     }
 
     #[test]

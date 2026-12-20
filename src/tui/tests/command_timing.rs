@@ -22,6 +22,7 @@ const DISPATCHER_ONLY: &[&str] = &[
     ".list tools",
     ".list mcp-servers",
     ".list bundles",
+    ".list todo",
     ".list runs",
     ".vault add",
     ".vault get",
