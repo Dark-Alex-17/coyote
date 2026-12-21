@@ -226,11 +226,11 @@ mod tests {
         for path in rust_sources() {
             for line in source_scan::code(&path) {
                 if line.contains(needles::TRANSPORT_CONFIG_NEW) {
-                    builders.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    builders.push(source_scan::crate_relative(&path));
                 }
             }
         }
-        assert_eq!(builders, ["node.rs"]);
+        assert_eq!(builders, ["src/mesh/node/runtime.rs"]);
     }
 
     #[test]
