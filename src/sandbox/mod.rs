@@ -1625,6 +1625,7 @@ fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
     ));
     // Not recursive: an existing dir at this path is refused rather than reused.
     let mut builder = fs::DirBuilder::new();
+    builder.recursive(false);
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder
