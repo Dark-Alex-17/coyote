@@ -1490,7 +1490,6 @@ fn build_create_args(
 /// What `copy_host_files` did with a replacement for the sandbox's config.yaml.
 #[derive(Debug)]
 enum OverrideOutcome {
-    /// No replacement was asked for.
     NotRequested,
     /// A replacement was asked for but no config.yaml entry was sent.
     Missing,
