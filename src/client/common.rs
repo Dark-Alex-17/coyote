@@ -442,8 +442,9 @@ pub struct ChatCompletionsOutput {
     pub display_thinking: Vec<String>,
     pub usage: Option<TokenUsage>,
     /// Set when the provider stopped on a refusal after writing some of the reply. The
-    /// text is still returned as the answer; the non-streaming callers call
-    /// `RunUsage::record_refusal` for it and nothing else changes.
+    /// text is still returned as the answer; the callers call `RunUsage::record_refusal`
+    /// for it and nothing else changes. A stream reports the same case through
+    /// `SseHandler::refused_after_output`.
     pub refusal: Option<ProviderRefusal>,
 }
 
@@ -1240,6 +1241,7 @@ pub async fn call_chat_completions_streaming_to(
     let aborted_ctrld = handler.abort().aborted_ctrld();
     let output_estimate = handler.output_token_estimate();
     let has_content = handler.has_received_content();
+    let refused_after_output = handler.refused_after_output();
 
     // Record usage before any early return: the provider bills an interrupted
     // call's input tokens (reported in message_start), so abort and error
@@ -1259,6 +1261,9 @@ pub async fn call_chat_completions_streaming_to(
         RunCallOutcome::Failed
     });
     ctx.record_token_usage_estimated(usage, client.model(), estimate);
+    if refused_after_output {
+        ctx.run_usage.record_refusal();
+    }
 
     if aborted_ctrld {
         hooks::fire(
@@ -1450,6 +1455,7 @@ pub async fn call_chat_completions_streaming_quiet(
 
     let output_estimate = handler.output_token_estimate();
     let has_content = handler.has_received_content();
+    let refused_after_output = handler.refused_after_output();
     let (text, tool_calls, thinking, usage) = handler.take();
     let aborted = abort_signal.aborted();
     let (usage, estimate) = streamed_usage(
@@ -1465,6 +1471,9 @@ pub async fn call_chat_completions_streaming_quiet(
         succeeded_call(usage.as_ref(), client.model())
     });
     ctx.record_token_usage_estimated(usage, client.model(), estimate);
+    if refused_after_output {
+        ctx.run_usage.record_refusal();
+    }
 
     if aborted {
         hooks::fire(
@@ -1978,6 +1987,7 @@ fn prompt_input_string(
 #[cfg(test)]
 pub(crate) mod test_fakes {
     use super::*;
+    use futures_util::future::BoxFuture;
 
     /// A provider that answers every request with one fixed text and no
     /// tool calls, so a turn loop driven by it ends after a single round:
@@ -2114,6 +2124,75 @@ pub(crate) mod test_fakes {
             _data: ChatCompletionsData,
         ) -> Result<()> {
             bail!("the recording client does not stream")
+        }
+    }
+
+    pub(crate) type ProviderStreamFn =
+        for<'a> fn(RequestBuilder, &'a mut SseHandler) -> BoxFuture<'a, Result<()>>;
+
+    /// A provider whose streaming path runs one real provider's stream parser on
+    /// the response to `request`, typically a mock server's canned body. It
+    /// serves one streaming call.
+    pub(crate) struct ProviderStreamClient {
+        config: AppConfig,
+        model: Model,
+        request: Mutex<Option<RequestBuilder>>,
+        stream: ProviderStreamFn,
+    }
+
+    impl ProviderStreamClient {
+        pub(crate) fn new(request: RequestBuilder, stream: ProviderStreamFn) -> Self {
+            Self {
+                config: AppConfig::default(),
+                model: Model::default(),
+                request: Mutex::new(Some(request)),
+                stream,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Client for ProviderStreamClient {
+        fn app_config(&self) -> &AppConfig {
+            &self.config
+        }
+
+        fn extra_config(&self) -> Option<&ExtraConfig> {
+            None
+        }
+
+        fn patch_config(&self) -> Option<&RequestPatch> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            "provider-stream"
+        }
+
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn chat_completions_inner(
+            &self,
+            _client: &ReqwestClient,
+            _data: ChatCompletionsData,
+        ) -> Result<ChatCompletionsOutput> {
+            bail!("the provider stream client only streams")
+        }
+
+        async fn chat_completions_streaming_inner(
+            &self,
+            _client: &ReqwestClient,
+            handler: &mut SseHandler,
+            _data: ChatCompletionsData,
+        ) -> Result<()> {
+            let request = self
+                .request
+                .lock()
+                .take()
+                .context("the provider stream client serves one call")?;
+            (self.stream)(request, handler).await
         }
     }
 }
