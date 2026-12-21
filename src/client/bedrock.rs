@@ -2551,6 +2551,9 @@ mod refusal_tests {
 
     mod partial_and_broken_stream_tests {
         use super::*;
+        use crate::config::{AppState, Input, RequestContext, WorkingMode};
+        use futures_util::future::BoxFuture;
+        use std::sync::Arc;
 
         /// Serves the frames under a `Content-Length` longer than them and then
         /// closes, so the client reads every frame and then a broken body.
@@ -2601,6 +2604,38 @@ mod refusal_tests {
             res.unwrap();
             let (text, _, _, _) = handler.take();
             assert_eq!(text, "partial");
+        }
+
+        fn stream_bedrock(
+            request: RequestBuilder,
+            handler: &mut SseHandler,
+        ) -> BoxFuture<'_, Result<()>> {
+            Box::pin(chat_completions_streaming(request, handler))
+        }
+
+        #[tokio::test]
+        async fn a_refusal_after_streamed_text_is_recorded_on_the_run() {
+            let request = ReqwestClient::builder()
+                .no_proxy()
+                .build()
+                .unwrap()
+                .post(serve_events(text_then(Some("content_filtered"))).await);
+            let client = test_fakes::ProviderStreamClient::new(request, stream_bedrock);
+            let mut ctx =
+                RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+            let input = Input::from_str(&ctx, "hi", None).unwrap();
+
+            let (text, _) = call_chat_completions_streaming_quiet(
+                &input,
+                &client,
+                &mut ctx,
+                crate::utils::create_abort_signal(),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(text, "partial");
+            assert!(ctx.run_usage.snapshot().refused_after_output);
         }
 
         #[tokio::test]

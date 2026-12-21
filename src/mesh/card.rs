@@ -1,11 +1,11 @@
 use crate::mesh::brief::{Digest, digest_objective_for};
 use crate::mesh::decline::{DeclineKind, DeclineLog, PeerDecline};
-use crate::mesh::message::Route;
 use crate::mesh::node::{MeshRuntime, MeshSlot};
 use crate::mesh::request::{
     AdmittedRequest, DispatchError, Handler, NAME_HASH_LEN, Reply, RequestError, RequestOptions,
     STATUS_PATH, request_remedy, short,
 };
+use crate::mesh::route::Route;
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
 use crate::mesh::trust::{Decision, TrustStore};
 use crate::mesh::wire::{Dupes, MapBuilder, MapReader};

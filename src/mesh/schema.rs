@@ -218,7 +218,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     ("people.rs", &["PersonEntry", "SessionNames"]),
     ("knocks.rs", &["KnockRecord"]),
     ("pending.rs", &["PendingRecord", "InboundRecord"]),
-    ("message.rs", &["PeerMessage", "Part"]),
+    ("message/wire.rs", &["PeerMessage", "Part"]),
     ("identity.rs", &["Predecessor"]),
     ("peers.rs", &["PeerTableFile", "PeerRecord"]),
     ("protocol.rs", &["Compatibility"]),
@@ -273,9 +273,9 @@ mod tests {
         ("pending.rs", "PendingState"),
         ("pending.rs", "InboundKind"),
         ("pending.rs", "CorrelationKind"),
-        ("message.rs", "PeerKind"),
-        ("message.rs", "PeerVia"),
-        ("message.rs", "Disposition"),
+        ("message/wire.rs", "PeerKind"),
+        ("message/wire.rs", "PeerVia"),
+        ("message/wire.rs", "Disposition"),
         ("envoy_sessions.rs", "EnvoyRole"),
     ];
 

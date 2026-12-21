@@ -821,6 +821,9 @@ mod tests {
 
     mod safety_refusal_tests {
         use super::*;
+        use crate::config::{AppState, Input, RenderMode, RequestContext, WorkingMode};
+        use futures_util::future::BoxFuture;
+        use std::sync::Arc;
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
         /// Serves one canned JSON response to the first request, then closes.
@@ -932,6 +935,49 @@ mod tests {
             res.unwrap();
             let (text, _, _, _) = handler.take();
             assert_eq!(text, "partial");
+        }
+
+        fn stream_gemini(
+            request: RequestBuilder,
+            handler: &mut SseHandler,
+        ) -> BoxFuture<'_, Result<()>> {
+            Box::pin(async move {
+                gemini_chat_completions_streaming(
+                    request,
+                    handler,
+                    &Model::new("vertexai", "gemini-test"),
+                )
+                .await
+            })
+        }
+
+        #[tokio::test]
+        async fn a_streamed_safety_stop_after_text_is_recorded_on_the_run() {
+            let request = serve(
+                "200 OK",
+                json!([
+                    {"candidates": [{"content": {"parts": [{"text": "partial"}]}}]},
+                    {"candidates": [{"finishReason": "SAFETY"}]}
+                ]),
+            )
+            .await;
+            let client = test_fakes::ProviderStreamClient::new(request, stream_gemini);
+            let mut ctx =
+                RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+            ctx.render_mode = RenderMode::Silent;
+            let input = Input::from_str(&ctx, "hi", None).unwrap();
+
+            let (text, _) = call_chat_completions_streaming(
+                &input,
+                &client,
+                &mut ctx,
+                crate::utils::create_abort_signal(),
+            )
+            .await
+            .unwrap();
+
+            assert_eq!(text, "partial");
+            assert!(ctx.run_usage.snapshot().refused_after_output);
         }
     }
 

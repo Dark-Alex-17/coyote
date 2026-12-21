@@ -48,6 +48,7 @@ mod propagation_nodes;
 mod protocol;
 pub(crate) mod request;
 mod rfc3339;
+mod route;
 mod routes;
 // pub(crate): the REPL pins the shared refusal wording in its tests.
 pub(crate) mod schema;
@@ -139,6 +140,10 @@ pub(crate) fn destination_address(
 pub(crate) mod test_support;
 
 #[cfg(test)]
+#[path = "tests/mod.rs"]
+mod scenarios;
+
+#[cfg(test)]
 mod tests {
     use super::test_support::rust_sources;
     use super::*;
@@ -221,11 +226,11 @@ mod tests {
         for path in rust_sources() {
             for line in source_scan::code(&path) {
                 if line.contains(needles::TRANSPORT_CONFIG_NEW) {
-                    builders.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                    builders.push(source_scan::crate_relative(&path));
                 }
             }
         }
-        assert_eq!(builders, ["node.rs"]);
+        assert_eq!(builders, ["src/mesh/node/runtime.rs"]);
     }
 
     #[test]
@@ -359,7 +364,11 @@ mod tests {
             .into_iter()
             .filter(|path| !source_scan::is_test_file(path))
             .collect();
-        sources.push(src.join("function").join("mesh.rs"));
+        sources.extend(
+            source_scan::rust_files(&[&src.join("function").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path)),
+        );
         sources.push(src.join("repl").join("mesh.rs"));
         let removals = ["remove_file(", "remove_dir_all(", "remove_dir("];
         let inbox_tokens = ["inbox", "Inbox", ".staged", "Part::File"];
@@ -461,10 +470,13 @@ mod tests {
                 ));
             }
         };
-        for path in [
-            src.join("repl").join("mesh.rs"),
-            src.join("function").join("mesh.rs"),
-        ] {
+        let function_mesh = source_scan::rust_files(&[&src.join("function").join("mesh")])
+            .into_iter()
+            .filter(|path| !source_scan::is_test_file(path));
+        for path in [src.join("repl").join("mesh.rs")]
+            .into_iter()
+            .chain(function_mesh)
+        {
             scan(&path, 1, &production_code(&path));
         }
         let display_headers = ["impl fmt::Display for ", "impl std::fmt::Display for "];
@@ -609,7 +621,11 @@ mod tests {
                 sources.push(path);
             }
         }
-        sources.push(src.join("function").join("mesh.rs"));
+        sources.extend(
+            source_scan::rust_files(&[&src.join("function").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path)),
+        );
         sources.push(src.join("repl").join("mesh.rs"));
         for (suffix, _) in literal_filtered_sources() {
             sources.push(src.join(suffix));

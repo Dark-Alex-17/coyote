@@ -8875,7 +8875,10 @@ mod mesh_docs {
                 "{label}'s knock_retention_hours no longer says must be 1 or more: {line}"
             );
         }
-        let sweep = const_secs("src/function/mesh.rs", "STATUS_REQUEST_TIMEOUT");
+        let sweep = const_secs(
+            "src/function/mesh/declarations.rs",
+            "STATUS_REQUEST_TIMEOUT",
+        );
         for key in timer_keys {
             null_timer(
                 "assets/config-template.yaml",
@@ -9351,10 +9354,10 @@ mod mesh_docs {
     fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
         let format = "\"{LOCAL_JOIN_FAILURE_LEAD}{endpoint}{LOCAL_JOIN_FAILURE_REASON}{reason}{LOCAL_JOIN_FAILURE_TAIL}\"";
         let lead = "{LOCAL_JOIN_FAILURE_LEAD}";
-        let body = fn_body("src/mesh/node.rs", "join_local");
+        let body = fn_body("src/mesh/node/interfaces.rs", "join_local");
         assert!(
             formats(&body, format),
-            "src/mesh/node.rs's join_local no longer formats {format}, the pieces doc_drift holds the pages to"
+            "src/mesh/node/interfaces.rs's join_local no longer formats {format}, the pieces doc_drift holds the pages to"
         );
         let literals: Vec<String> = string_literals(&body)
             .into_iter()
@@ -9363,7 +9366,7 @@ mod mesh_docs {
         assert_eq!(
             literals.len(),
             1,
-            "join_local in src/mesh/node.rs does not format exactly one literal opening {lead:?}: {literals:?}"
+            "join_local in src/mesh/node/interfaces.rs does not format exactly one literal opening {lead:?}: {literals:?}"
         );
     }
 
@@ -9373,7 +9376,7 @@ mod mesh_docs {
     /// `upstream_line` is private, so its format strings are read here.
     #[test]
     fn the_upstream_line_is_built_from_the_pieces_doc_drift_quotes() {
-        let body = fn_body("src/mesh/node.rs", "upstream_line");
+        let body = fn_body("src/mesh/node/watcher.rs", "upstream_line");
         for format in [
             "\"{}{UPSTREAM_RECONNECTED_TAIL}\", change.reconnected.join(\" and \")",
             "UPSTREAM_NETWORK_CHANGED.to_string()",
@@ -9383,7 +9386,7 @@ mod mesh_docs {
         ] {
             assert!(
                 formats(&body, format),
-                "src/mesh/node.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_greeting_lines holds the pages to"
+                "src/mesh/node/watcher.rs's upstream_line no longer formats {format}, the splice order the_pages_quote_the_upstream_greeting_lines holds the pages to"
             );
         }
     }
@@ -9393,7 +9396,7 @@ mod mesh_docs {
     /// its format strings are read here.
     #[test]
     fn the_return_line_is_built_from_the_pieces_doc_drift_quotes() {
-        let body = fn_body("src/mesh/node.rs", "return_line");
+        let body = fn_body("src/mesh/node/slot.rs", "return_line");
         for format in [
             "\"{RETURN_LINE_FROM}{}\", age_text(now, sent)",
             "\"{RETURN_LINE_FROM}an unknown time\"",
@@ -9402,7 +9405,7 @@ mod mesh_docs {
         ] {
             assert!(
                 formats(&body, format),
-                "src/mesh/node.rs's return_line no longer formats {format}, the order doc_drift splices the pieces in"
+                "src/mesh/node/slot.rs's return_line no longer formats {format}, the order doc_drift splices the pieces in"
             );
         }
     }
@@ -11313,12 +11316,12 @@ mod mesh_docs {
                 && synced.contains("LEFT_FOR_ANOTHER_SESSION,"),
             "the idle sync line no longer counts the replies it left:\n{synced}"
         );
-        let send = fn_body("src/function/mesh.rs", "handle_send");
+        let send = fn_body("src/function/mesh/handlers.rs", "handle_send");
         assert!(
             send.contains("if out.kind == PeerKind::Reply {") && send.contains("Held::Reply"),
             "mesh__send no longer words a held reply for the session that asked:\n{send}"
         );
-        let departed = fn_body("src/function/mesh.rs", "departed_result");
+        let departed = fn_body("src/function/mesh/results.rs", "departed_result");
         assert!(
             departed.contains("Held::Reply => format!(\"{who}{status}{HELD_REPLY_FOR_DEPARTED}\")"),
             "the tools' held reply no longer reads as the REPL's:\n{departed}"
@@ -11333,7 +11336,7 @@ mod mesh_docs {
     /// correlation before it sends, so a reply that beats the acknowledgement still matches.
     #[test]
     fn a_failed_mesh_send_logs_before_it_abandons_its_correlation() {
-        let send = fn_body("src/function/mesh.rs", "handle_send");
+        let send = fn_body("src/function/mesh/handlers.rs", "handle_send");
         assert_in_squeezed_source_order(
             "handle_send",
             &send,
@@ -11346,7 +11349,7 @@ mod mesh_docs {
                 ".await?;",
             ],
         );
-        let tracked = method_body("src/mesh/node.rs", "send_tracked");
+        let tracked = method_body("src/mesh/node/slot.rs", "send_tracked");
         assert_in_squeezed_source_order(
             "send_tracked",
             &tracked,
@@ -11575,18 +11578,18 @@ mod mesh_docs {
             "access_not_a_question no longer quotes the id as typed:\n{access_source}"
         );
         assert!(
-            method_body("src/mesh/node.rs", "refuse_dismiss_held_by_envoy")
+            method_body("src/mesh/node/slot.rs", "refuse_dismiss_held_by_envoy")
                 .contains("return Err(dismiss_held_by_envoy(id));"),
             "refuse_dismiss_held_by_envoy no longer words the hold with dismiss_held_by_envoy"
         );
-        let held_source = fn_body("src/mesh/node.rs", "dismiss_held_by_envoy");
+        let held_source = fn_body("src/mesh/node/delivery.rs", "dismiss_held_by_envoy");
         assert!(
             held_source.contains(r#"&[("id", id)]"#),
             "dismiss_held_by_envoy no longer quotes the id as typed:\n{held_source}"
         );
         assert_in_source_order(
             "dismiss_inbound",
-            &method_body("src/mesh/node.rs", "dismiss_inbound"),
+            &method_body("src/mesh/node/slot.rs", "dismiss_inbound"),
             &[
                 "Err(decline_not_told(",
                 "&self.who(&record.peer_identity, &record.peer_destination),",
@@ -11597,7 +11600,7 @@ mod mesh_docs {
         // The order the doc_drift page checks splice the two pieces and the error in.
         assert_in_squeezed_source_order(
             "decline_not_told",
-            &fn_body("src/mesh/node.rs", "decline_not_told"),
+            &fn_body("src/mesh/node/delivery.rs", "decline_not_told"),
             &[
                 "DECLINE_NOT_TOLD_LEAD,",
                 r#"&[("name", name)]"#,
@@ -11606,17 +11609,18 @@ mod mesh_docs {
                 r#"&[("short", short(id)), ("id", id)],"#,
             ],
         );
-        let race_source = fn_body("src/mesh/node.rs", "already_closed");
+        let race_source = fn_body("src/mesh/node/delivery.rs", "already_closed");
         assert!(
             race_source.contains(r#"&[("id", id)]"#),
             "already_closed no longer quotes the id as typed:\n{race_source}"
         );
         assert!(
-            method_body("src/mesh/node.rs", "open_question").contains("bail!(already_closed(id))"),
+            method_body("src/mesh/node/slot.rs", "open_question")
+                .contains("bail!(already_closed(id))"),
             "open_question no longer words a question gone under the verb with the race sentence"
         );
         assert!(
-            fn_body("src/mesh/node.rs", "take_question")
+            fn_body("src/mesh/node/delivery.rs", "take_question")
                 .contains("bail!(already_closed(&record.id))"),
             "take_question no longer words a question taken by another process with the race sentence"
         );
@@ -11640,7 +11644,7 @@ mod mesh_docs {
                 && all_source.contains("stayed.push(record.id.clone())"),
             "dismiss_all no longer tells the race apart by its typed marker and leaves it uncounted:\n{all_source}"
         );
-        let sweep_source = method_body("src/mesh/node.rs", "sweep_expired_pending");
+        let sweep_source = method_body("src/mesh/node/slot.rs", "sweep_expired_pending");
         assert!(
             sweep_source.contains("self.announce_expired(expired)"),
             "sweep_expired_pending no longer announces what it pruned through announce_expired:\n{sweep_source}"
@@ -11648,7 +11652,7 @@ mod mesh_docs {
         // The order the doc_drift page checks splice each kind's pieces in.
         assert_in_squeezed_source_order(
             "announce_expired",
-            &method_body("src/mesh/node.rs", "announce_expired"),
+            &method_body("src/mesh/node/slot.rs", "announce_expired"),
             &[
                 "InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),",
                 "InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),",
@@ -11660,7 +11664,7 @@ mod mesh_docs {
             ],
         );
         assert!(
-            fn_body("src/mesh/node.rs", "sweep_pending").contains("HEARTBEAT_SECS"),
+            fn_body("src/mesh/node/tasks.rs", "sweep_pending").contains("HEARTBEAT_SECS"),
             "sweep_pending no longer ticks on HEARTBEAT_SECS, so the `once an hour` the doc_drift page checks hold the wiki to has no code behind it"
         );
         assert!(
@@ -11854,7 +11858,7 @@ mod mesh_docs {
             ),
             "the shared list and lock deleted on open moved"
         );
-        let collect = fn_body("src/function/mesh.rs", "asked_by_another_session");
+        let collect = fn_body("src/function/mesh/handlers.rs", "asked_by_another_session");
         assert!(
             collect.contains("\"asked_by_another_session\""),
             "mesh__collect's refusal kind moved:\n{collect}"
@@ -12556,7 +12560,7 @@ mod mesh_docs {
                 "sentence.frame(GONE_COPY_TAIL)",
             ),
             (
-                "src/function/mesh.rs",
+                "src/function/mesh/results.rs",
                 "fetch_result",
                 "push_str(GONE_COPY_TAIL)",
             ),
@@ -12617,7 +12621,7 @@ mod mesh_docs {
     /// this module hold both tool tables to: each `reason` word belongs to its
     /// `NotSharedReason`, the `not_shared` arm sets the keys that come with each and never the
     /// staged result's `staged_path`, and a spent attachment's answer and a paged listing's
-    /// `next_action` name the `mesh__list` call. The producers in `src/function/mesh.rs` are
+    /// `next_action` name the `mesh__list` call. The producers in `src/function/mesh/results.rs` are
     /// private, so their source is read here.
     #[test]
     fn the_fetch_tool_results_are_built_from_the_pieces_doc_drift_quotes() {
@@ -12648,12 +12652,12 @@ mod mesh_docs {
             ),
         ] {
             assert!(
-                formats(&fn_body("src/function/mesh.rs", producer), text),
-                "src/function/mesh.rs's {producer} no longer formats {text}, the pieces the doc_drift test both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns quotes"
+                formats(&fn_body("src/function/mesh/results.rs", producer), text),
+                "src/function/mesh/results.rs's {producer} no longer formats {text}, the pieces the doc_drift test both_tool_tables_name_the_not_shared_reason_words_the_fetch_tool_returns quotes"
             );
         }
         let not_shared_arm = {
-            let body = fn_body("src/function/mesh.rs", "fetch_result");
+            let body = fn_body("src/function/mesh/results.rs", "fetch_result");
             let start = body
                 .find("Ok(Fetched::NotShared)")
                 .expect("fetch_result has a NotShared arm");
@@ -12871,7 +12875,7 @@ mod mesh_docs {
     }
 
     /// The mesh message standard, as a grep over the three user-facing areas: no string literal in the
-    /// production half of `src/repl/mesh.rs`, `src/function/mesh.rs` or the product files
+    /// production half of `src/repl/mesh.rs`, `src/function/mesh/` or the product files
     /// under `src/mesh` spells `DefaultClosed`, `record-less` or `told apart`,
     /// and a wire code such as `0xf1` only follows a plain phrase inside parentheses. The
     /// check is line-shaped: a needle counts only when an odd number of unescaped quotes
@@ -12907,7 +12911,9 @@ mod mesh_docs {
 
         let mut files = vec![
             repo_root().join("src").join("repl").join("mesh.rs"),
-            repo_root().join("src").join("function").join("mesh.rs"),
+            repo_root().join("src/function/mesh/declarations.rs"),
+            repo_root().join("src/function/mesh/handlers.rs"),
+            repo_root().join("src/function/mesh/results.rs"),
         ];
         files.extend(mesh_product_sources());
         assert!(
@@ -12922,7 +12928,7 @@ mod mesh_docs {
         // cut the file at the first one would never read them.
         for (file, markers) in [
             (
-                "src/mesh/node.rs",
+                "src/mesh/node/slot.rs",
                 &["fn record_human_reply(", "fn announce_expired("][..],
             ),
             (
@@ -13246,11 +13252,11 @@ mod mesh_docs {
             ),
         ] {
             assert!(
-                fn_body("src/function/mesh.rs", handler).contains(call),
+                fn_body("src/function/mesh/handlers.rs", handler).contains(call),
                 "{handler} no longer refuses a short hash with {call:?}"
             );
         }
-        let collect = fn_body("src/function/mesh.rs", "asked_by_another_session");
+        let collect = fn_body("src/function/mesh/handlers.rs", "asked_by_another_session");
         assert!(
             collect.contains("\"kind\": \"sent_by_another_session\""),
             "mesh__collect's sibling-message kind moved:\n{collect}"
@@ -13338,10 +13344,12 @@ mod mesh_docs {
             "own_session"
         );
         assert!(
-            fn_body("src/function/mesh.rs", "access_error_kind")
+            fn_body("src/function/mesh/results.rs", "access_error_kind")
                 .contains(r#"AccessError::OwnSession { .. } => "own_session""#)
         );
-        assert!(fn_body("src/function/mesh.rs", "handle_send").contains("is_own_destination"));
+        assert!(
+            fn_body("src/function/mesh/handlers.rs", "handle_send").contains("is_own_destination")
+        );
 
         let Some(wiki) = wiki_dir() else { return };
         let page = flat(&read(wiki.join("Mesh.md")));
@@ -13543,7 +13551,7 @@ mod mesh_docs {
     /// a propagation node is named by its label, and a public hub's ingress hold is told with
     /// the relay you run as the supported roaming shape; each as the source words it.
     /// The doc_drift page checks outside this module hold the Commands page to the late-link
-    /// line itself, and the src/mesh/node.rs test
+    /// line itself, and the src/mesh/node/tests.rs test
     /// a_propagation_node_is_labelled_by_its_short_hash_and_whether_it_is_configured holds
     /// the label the Commands page quotes.
     #[test]
@@ -13590,14 +13598,14 @@ mod mesh_docs {
     /// farewell paragraph of Mesh.md says.
     #[test]
     fn the_farewell_paragraph_says_a_session_never_reads_its_own_farewell() {
-        let node = production_source("src/mesh/node.rs");
+        let node = crate::source_scan::module_text(&repo_root().join("src").join("mesh"), "node");
         for piece in [
             "Mesh cleared the farewell filed for this session's own destination {}; it has joined again",
             "for this session's own destination {dest8} ignored: this session is running",
         ] {
             assert!(
                 node.contains(piece),
-                "src/mesh/node.rs no longer says {piece:?}; update Mesh.md and this test"
+                "the src/mesh/node module no longer says {piece:?}; update Mesh.md and this test"
             );
         }
         let Some(wiki) = wiki_dir() else { return };
