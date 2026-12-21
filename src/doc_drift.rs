@@ -283,10 +283,28 @@ mod source_reads {
         literals
     }
 
+    /// The files `path` stands for: the file, and for a module root with a `<stem>/`
+    /// directory beside it every file of the module, so a pin keyed by the root still reads
+    /// code moved into a child file.
+    fn module_paths(path: &str) -> Vec<PathBuf> {
+        let file = repo_root().join(path);
+        match (
+            file.parent(),
+            file.file_stem().and_then(|stem| stem.to_str()),
+        ) {
+            (Some(dir), Some(stem)) if path.ends_with(".rs") && dir.join(stem).is_dir() => {
+                source_scan::module_files(dir, stem)
+            }
+            _ => vec![file],
+        }
+    }
+
     /// The definitions of `fn name` in `path` whose `fn` line is indented by `indent`
     /// spaces, in file order.
     fn definitions_at(path: &str, name: &str, indent: usize) -> Vec<source_scan::Function> {
-        source_scan::function_definitions_named(name, &[&repo_root().join(path)])
+        let files = module_paths(path);
+        let roots: Vec<&Path> = files.iter().map(PathBuf::as_path).collect();
+        source_scan::function_definitions_named(name, &roots)
             .into_iter()
             .filter(|function| function.text.bytes().take_while(|b| *b == b' ').count() == indent)
             .collect()
@@ -338,13 +356,21 @@ mod source_reads {
     /// as plain ones, for a pin on a literal or declaration the readers above do not
     /// parse.
     pub(super) fn production_source(path: &str) -> String {
-        source_scan::production_code(&repo_root().join(path)).join("\n")
+        module_paths(path)
+            .iter()
+            .flat_map(|file| source_scan::production_code(file))
+            .collect::<Vec<_>>()
+            .join("\n")
     }
 
     /// The value of the one `const NAME: &str = "...";` declaration in `path`, which
     /// rustfmt may wrap onto the next line.
     pub(super) fn const_str(path: &str, name: &str) -> String {
-        let mut code = source_scan::code(&repo_root().join(path)).join("\n");
+        let mut code = module_paths(path)
+            .iter()
+            .flat_map(|file| source_scan::code(file))
+            .collect::<Vec<_>>()
+            .join("\n");
         code.push('\n');
         const_str_in(path, &code, name)
     }
@@ -12908,12 +12934,16 @@ mod mesh_docs {
             "an escaped backslash does not continue the literal onto the next line"
         );
 
-        let mut files = vec![
-            repo_root().join("src").join("repl").join("mesh.rs"),
+        let mut files: Vec<PathBuf> =
+            crate::source_scan::module_files(&repo_root().join("src").join("repl"), "mesh")
+                .into_iter()
+                .filter(|path| !crate::source_scan::is_test_file(path))
+                .collect();
+        files.extend([
             repo_root().join("src/function/mesh/declarations.rs"),
             repo_root().join("src/function/mesh/handlers.rs"),
             repo_root().join("src/function/mesh/results.rs"),
-        ];
+        ]);
         files.extend(mesh_product_sources());
         assert!(
             files.iter().any(|p| p.ends_with("src/mesh/node.rs"))

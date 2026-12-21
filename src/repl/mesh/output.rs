@@ -1,0 +1,579 @@
+use super::*;
+
+/// Runs `work` with the output sink the caller's task has, if any: a spawned task does
+/// not inherit it.
+pub(super) async fn with_output_of_caller<F: Future>(
+    output: Option<Arc<parking_lot::Mutex<String>>>,
+    work: F,
+) -> F::Output {
+    match output {
+        Some(output) => OUTPUT.scope(output, work).await,
+        None => work.await,
+    }
+}
+
+/// Appends `text` as a line to the output sink and returns true, when one is set.
+fn collected(text: &str) -> bool {
+    OUTPUT
+        .try_with(|output| {
+            let mut output = output.lock();
+            output.push_str(text);
+            output.push('\n');
+        })
+        .is_ok()
+}
+
+/// Asks the human when nothing already said yes: `flag_given` skips the prompt, the
+/// full-screen UI asks through `prompter` as a dialog, no terminal on stdin is an
+/// error naming the flag rather than a hang, and any prompt failure or cancel (Esc,
+/// Ctrl-C, EOF, a broken terminal) counts as no.
+pub(crate) fn confirm_or_flag(
+    prompter: &dyn Prompter,
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    confirm_or_flag_showing(prompter, question, None, flag, flag_given)
+}
+
+/// `confirm_or_flag` after printing `preview`. The full-screen UI shows a command's
+/// output only once it returns, so the dialog carries `preview` as its help.
+pub(super) fn confirm_preview_or_flag(
+    prompter: &dyn Prompter,
+    preview: &str,
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    confirm_or_flag_showing(prompter, question, Some(preview), flag, flag_given)
+}
+
+pub(super) fn confirm_or_flag_showing(
+    prompter: &dyn Prompter,
+    question: &str,
+    preview: Option<&str>,
+    flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    #[cfg(test)]
+    if prompt_script::forced_tty().is_some() {
+        return confirm_on_terminal(question, flag, flag_given);
+    }
+    if !flag_given && crate::tui::active() {
+        let answer = match preview {
+            Some(preview) => crate::prompt::confirm_with_help(prompter, question, false, preview),
+            None => crate::prompt::confirm(prompter, question, false),
+        };
+        return Ok(answer.unwrap_or_else(|err| {
+            // The question can carry a peer's name, which mesh log lines never do.
+            debug!(
+                "mesh confirmation for {flag} read as no: {}",
+                redact_hashes(&format!("{err:#}"))
+            );
+            false
+        }));
+    }
+    confirm_on_terminal(question, flag, flag_given)
+}
+
+fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+    // A test never opens a prompt on the terminal it was started from.
+    let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
+    confirm_or_flag_with(question, flag, flag_given, stdin_is_tty, |question| {
+        let req = PromptRequest {
+            default: Some(serde_json::json!(false)),
+            ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
+        };
+        match ask_on_terminal(prompter.as_ref(), req) {
+            Some(PromptAnswer::Confirmed(yes)) => Some(yes),
+            _ => None,
+        }
+    })
+}
+
+/// The prompter a `.mesh` question is drawn by when the full-screen UI does not take it,
+/// with whether stdin is a terminal: `stdin_is_tty`, unless a test script forces it.
+/// Never the caller's prompter, which a headless run seats as one that refuses.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the REPL's terminal; both callers check for the full-screen UI first"
+)]
+fn terminal_prompter(stdin_is_tty: bool) -> (bool, Box<dyn Prompter>) {
+    #[cfg(test)]
+    if let Some(forced_tty) = prompt_script::forced_tty() {
+        return (forced_tty, Box::new(prompt_script::Scripted));
+    }
+    (
+        stdin_is_tty,
+        Box::new(crate::prompt::InquirePrompter::new(Default::default())),
+    )
+}
+
+/// Asks `prompter` directly rather than through `crate::prompt::ask`: a terminal
+/// question publishes no prompt events. A failed prompt is `None`.
+fn ask_on_terminal(prompter: &dyn Prompter, req: PromptRequest) -> Option<PromptAnswer> {
+    prompter.prompt(req).ok()
+}
+
+pub(crate) fn confirm_or_flag_with(
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(&str) -> Option<bool>,
+) -> Result<bool> {
+    if flag_given {
+        return Ok(true);
+    }
+    if !stdin_is_tty {
+        bail!(
+            "{question} Standard input is not a terminal, so there is no prompt to answer; pass {flag} to confirm."
+        );
+    }
+    Ok(prompt(question).unwrap_or(false))
+}
+
+const ANSWER_PROMPT: &str = "Your answer:";
+
+/// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
+/// error naming the one-line form rather than a hang, and an empty or cancelled prompt
+/// (Esc, Ctrl-C, EOF) is `None`.
+pub(super) fn prompt_answer_text(route: AnswerRoute, id: &str) -> Result<Option<String>> {
+    #[cfg(test)]
+    if prompt_script::forced_tty().is_some() {
+        return answer_text_on_terminal(route, id);
+    }
+    if crate::tui::active() {
+        let (group, verb) = route.command();
+        bail!(
+            "`.mesh {group} {verb} {id}` needs the text to send, and the full-screen UI cannot ask for it yet; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
+        );
+    }
+    answer_text_on_terminal(route, id)
+}
+
+fn answer_text_on_terminal(route: AnswerRoute, id: &str) -> Result<Option<String>> {
+    let (stdin_is_tty, prompter) = terminal_prompter(std::io::stdin().is_terminal());
+    prompt_answer_text_with(route, id, stdin_is_tty, |question| {
+        let req = PromptRequest::new(PromptAction::Input, question, Origin::detached());
+        match ask_on_terminal(prompter.as_ref(), req) {
+            Some(PromptAnswer::Text(text)) => Some(text),
+            _ => None,
+        }
+    })
+}
+
+pub(super) fn prompt_answer_text_with(
+    route: AnswerRoute,
+    id: &str,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(&str) -> Option<String>,
+) -> Result<Option<String>> {
+    if !stdin_is_tty {
+        let (group, verb) = route.command();
+        bail!(
+            "{NO_TERMINAL_ANSWER_LEAD}{group} {verb} {id}{NO_TERMINAL_ANSWER_MIDDLE}{group} {verb} {id}{NO_TERMINAL_ANSWER_TAIL}"
+        );
+    }
+    Ok(prompt(ANSWER_PROMPT)
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty()))
+}
+
+pub(crate) const NO_TERMINAL_ANSWER_LEAD: &str = "`.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_MIDDLE: &str = "` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh ";
+pub(crate) const NO_TERMINAL_ANSWER_TAIL: &str = " \"<text>\"`.";
+
+pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
+    stream_is_tty && !no_color
+}
+
+/// `NO_COLOR` goes through the shared `utils` parse, so `.mesh` output honours it exactly
+/// as the rest of the binary does.
+fn err_text_coloured() -> bool {
+    colour_allowed(
+        std::io::stderr().is_terminal(),
+        crate::utils::no_color_env_set(),
+    )
+}
+
+/// Every `.mesh` table: the preset `.list agents` and the other asset listings use, so
+/// the mesh verbs look like the rest of the REPL. comfy-table sizes a dynamic table to
+/// the terminal, which it finds by asking whether stdout is a tty; the test harness
+/// leaves fd 1 a tty while capturing output, so an interactive `cargo test` would get the
+/// developer's window width. Tests therefore force the no-tty path, where the table falls
+/// back to content-width columns, and the snapshots are stable.
+pub(super) fn mesh_table(header: &[&str]) -> comfy_table::Table {
+    let mut table = crate::config::asset_table(header);
+    if cfg!(test) {
+        table.force_no_tty();
+    }
+    table
+}
+
+/// Prints `text` with its command hints in the live prefix, as the human types them.
+pub(crate) fn out_text(text: &str) {
+    MeshOutput.say(text);
+}
+
+/// `out_text` that returns the text as printed, for a dialog that repeats it.
+pub(super) fn out_text_shown(text: &str) -> String {
+    let shown = live_prefix().render_hints(text).into_owned();
+    out_path_text(&shown);
+    shown
+}
+
+pub(crate) fn err_text(text: &str) {
+    MeshOutput.warn(text);
+}
+
+/// Prints `text` byte for byte, for lines that carry a path or a share pattern: a hint
+/// rewrite would turn the file `.vault/key` into `/vault/key`, since `.vault` is also a
+/// command.
+pub(crate) fn out_path_text(text: &str) {
+    if collected(text) {
+        return;
+    }
+    #[cfg(test)]
+    capture::push(capture::Stream::Out, text);
+    println!("{text}");
+}
+
+/// The stderr twin of `out_path_text`.
+pub(crate) fn err_path_text(text: &str) {
+    if collected(text) {
+        return;
+    }
+    #[cfg(test)]
+    capture::push(capture::Stream::Err, text);
+    if err_text_coloured() {
+        eprintln!("{}", nu_ansi_term::Color::Yellow.paint(text));
+    } else {
+        eprintln!("{text}");
+    }
+}
+
+/// Prints `.mesh` output with its frame runs spelled in the live prefix; peer runs stay as
+/// the peer wrote them.
+#[derive(Clone, Copy)]
+pub(crate) struct MeshOutput;
+
+impl MeshOutput {
+    pub(crate) fn say(self, text: impl Into<NoticeText>) {
+        out_path_text(&text.into().render(live_prefix()));
+    }
+
+    pub(crate) fn warn(self, text: impl Into<NoticeText>) {
+        err_path_text(&text.into().render(live_prefix()));
+    }
+
+    pub(crate) fn usage(self, group: &str, verb: &str) {
+        self.say(render_verb_help(group, verb));
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod prompt_script {
+    //! Scripted stand-in for the `.mesh` prompts. The inquire prompter cannot run under
+    //! the test harness, so while a guard is installed `confirm_or_flag` and
+    //! `prompt_answer_text` take their terminal state from the guard and ask `Scripted`,
+    //! which answers each prompt from a queue (one of yes/no answers, one of typed texts),
+    //! or from a closure that runs while the question stands, counting and recording each
+    //! prompt asked. The script is process-global: tests using it must be `#[serial]`.
+
+    use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
+    use anyhow::Result;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+
+    const INACTIVE: usize = 0;
+    const TTY: usize = 1;
+    const NON_TTY: usize = 2;
+
+    type Answerer = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+    static STATE: AtomicUsize = AtomicUsize::new(INACTIVE);
+    static ASKED: AtomicUsize = AtomicUsize::new(0);
+    static ANSWERS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
+    static TEXT_ANSWERS: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+    static ANSWERER: Mutex<Option<Answerer>> = Mutex::new(None);
+    static REQUESTS: Mutex<Vec<PromptRequest>> = Mutex::new(Vec::new());
+
+    /// Forces a terminal on stdin and answers the prompts from `answers`, front to back;
+    /// a prompt beyond the scripted answers panics.
+    #[must_use]
+    pub fn install(answers: &[bool]) -> ScriptGuard {
+        install_with_state(TTY, answers)
+    }
+
+    /// Forces a terminal on stdin and types `answers` at the text prompts, front to
+    /// back, `None` standing for a cancelled prompt; a prompt beyond them panics. Its
+    /// callers start a node, which the tests only do on unix.
+    #[cfg(unix)]
+    #[must_use]
+    pub fn install_text(answers: &[Option<&str>]) -> ScriptGuard {
+        let guard = install_with_state(TTY, &[]);
+        *TEXT_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = answers
+            .iter()
+            .map(|answer| answer.map(str::to_string))
+            .collect();
+        guard
+    }
+
+    /// Forces a terminal on stdin and puts every question to `answer`, which runs
+    /// between the verb's prompt and its write, so a test can change the state it is
+    /// about to write while the question stands.
+    #[must_use]
+    pub fn install_answering(answer: impl Fn(&str) -> bool + Send + Sync + 'static) -> ScriptGuard {
+        let guard = install_with_state(TTY, &[]);
+        *ANSWERER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = Some(Arc::new(answer));
+        guard
+    }
+
+    /// Forces stdin to be no terminal, so the flag-naming refusal is pinned wherever the
+    /// tests run.
+    #[must_use]
+    pub fn install_non_interactive() -> ScriptGuard {
+        install_with_state(NON_TTY, &[])
+    }
+
+    fn install_with_state(state: usize, answers: &[bool]) -> ScriptGuard {
+        *ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = answers.to_vec();
+        TEXT_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        ANSWERER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        ASKED.store(0, Ordering::SeqCst);
+        STATE.store(state, Ordering::SeqCst);
+        ScriptGuard
+    }
+
+    pub struct ScriptGuard;
+
+    impl Drop for ScriptGuard {
+        fn drop(&mut self) {
+            STATE.store(INACTIVE, Ordering::SeqCst);
+            ANSWERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            TEXT_ANSWERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            ANSWERER
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .take();
+            REQUESTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+    }
+
+    /// Number of prompts asked since the script was installed.
+    pub fn prompts_asked() -> usize {
+        ASKED.load(Ordering::SeqCst)
+    }
+
+    /// The requests the scripted prompts were asked since the script was installed.
+    pub fn requests() -> Vec<PromptRequest> {
+        REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    pub(super) fn forced_tty() -> Option<bool> {
+        match STATE.load(Ordering::SeqCst) {
+            TTY => Some(true),
+            NON_TTY => Some(false),
+            _ => None,
+        }
+    }
+
+    /// The prompter that answers every terminal prompt from the installed script.
+    #[derive(Debug)]
+    pub struct Scripted;
+
+    impl Prompter for Scripted {
+        fn prompt(&self, req: PromptRequest) -> Result<PromptAnswer> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            REQUESTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(req.clone());
+            Ok(match req.action {
+                PromptAction::Confirm => PromptAnswer::Confirmed(next_answer(&req.question)),
+                PromptAction::Input => {
+                    next_text(&req.question).map_or(PromptAnswer::Cancelled, PromptAnswer::Text)
+                }
+                other => panic!(
+                    "mesh prompt asked a {other:?} the script cannot answer: {}",
+                    req.question
+                ),
+            })
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn next_answer(question: &str) -> bool {
+        // Cloned out so arbitrary test code never runs under the lock.
+        let answerer = ANSWERER
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(answer) = answerer {
+            return answer(question);
+        }
+        let mut answers = ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            !answers.is_empty(),
+            "mesh prompt asked with no scripted answer left: {question}"
+        );
+        answers.remove(0)
+    }
+
+    fn next_text(question: &str) -> Option<String> {
+        let mut answers = TEXT_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            !answers.is_empty(),
+            "mesh text prompt asked with no scripted answer left: {question}"
+        );
+        answers.remove(0)
+    }
+}
+
+#[cfg(test)]
+pub(crate) mod capture {
+    //! Records what `out_text` and `err_text` print while a guard is installed, in order,
+    //! so a test can assert what the human saw and in which sequence. Process-global like
+    //! `prompt_script`: tests using it must be `#[serial]`.
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub enum Stream {
+        Out,
+        Err,
+    }
+
+    static ACTIVE: AtomicBool = AtomicBool::new(false);
+    static LINES: Mutex<Vec<(Stream, String)>> = Mutex::new(Vec::new());
+
+    #[must_use]
+    pub fn install() -> CaptureGuard {
+        LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
+        ACTIVE.store(true, Ordering::SeqCst);
+        CaptureGuard
+    }
+
+    pub struct CaptureGuard;
+
+    impl Drop for CaptureGuard {
+        fn drop(&mut self) {
+            ACTIVE.store(false, Ordering::SeqCst);
+            LINES
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+        }
+    }
+
+    /// Everything printed since the guard was installed, oldest first.
+    pub fn lines() -> Vec<(Stream, String)> {
+        LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
+    }
+
+    /// What went to stdout since the guard was installed, oldest first.
+    pub fn stdout_lines() -> Vec<String> {
+        lines_of(Stream::Out)
+    }
+
+    /// What went to stderr since the guard was installed, oldest first.
+    pub fn stderr_lines() -> Vec<String> {
+        lines_of(Stream::Err)
+    }
+
+    fn lines_of(wanted: Stream) -> Vec<String> {
+        lines()
+            .into_iter()
+            .filter(|(stream, _)| *stream == wanted)
+            .map(|(_, text)| text)
+            .collect()
+    }
+
+    pub(super) fn push(stream: Stream, text: &str) {
+        if !ACTIVE.load(Ordering::SeqCst) {
+            return;
+        }
+        LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .push((stream, text.to_string()));
+    }
+
+    /// Runs `.mesh <line>` in a REPL context on `app` and returns what it printed, one
+    /// line per print, for callers outside the REPL that have no context of their own.
+    #[cfg(unix)]
+    pub async fn run_line(app: &std::sync::Arc<crate::config::AppState>, line: &str) -> String {
+        assert!(
+            ACTIVE.load(Ordering::SeqCst),
+            "run_line reads what capture recorded; install it first"
+        );
+        let mut ctx = crate::config::RequestContext::new(
+            std::sync::Arc::clone(app),
+            crate::config::WorkingMode::Repl,
+        );
+        let before = LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .len();
+        Box::pin(super::run(
+            &mut ctx,
+            crate::utils::create_abort_signal(),
+            Some(line),
+        ))
+        .await
+        .unwrap_or_else(|err| panic!(".mesh {line} failed: {err}"));
+        LINES
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())[before..]
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests;

@@ -369,7 +369,8 @@ mod tests {
                 .into_iter()
                 .filter(|path| !source_scan::is_test_file(path)),
         );
-        sources.push(src.join("repl").join("mesh.rs"));
+        let repl_mesh = repl_mesh_sources();
+        sources.extend(repl_mesh.iter().cloned());
         let removals = ["remove_file(", "remove_dir_all(", "remove_dir("];
         let inbox_tokens = ["inbox", "Inbox", ".staged", "Part::File"];
         let mut hits = Vec::new();
@@ -382,7 +383,7 @@ mod tests {
                 }
                 if path.ends_with("inbox.rs") {
                     inbox_removals.push(line.trim().to_string());
-                } else if path.ends_with("repl/mesh.rs") {
+                } else if repl_mesh.contains(path) {
                     repl_removals.push(line.trim().to_string());
                 } else if inbox_tokens.iter().any(|token| line.contains(token)) {
                     hits.push(format!("{}:{}: {}", path.display(), index + 1, line.trim()));
@@ -473,10 +474,7 @@ mod tests {
         let function_mesh = source_scan::rust_files(&[&src.join("function").join("mesh")])
             .into_iter()
             .filter(|path| !source_scan::is_test_file(path));
-        for path in [src.join("repl").join("mesh.rs")]
-            .into_iter()
-            .chain(function_mesh)
-        {
+        for path in repl_mesh_sources().into_iter().chain(function_mesh) {
             scan(&path, 1, &production_code(&path));
         }
         let display_headers = ["impl fmt::Display for ", "impl std::fmt::Display for "];
@@ -591,7 +589,7 @@ mod tests {
     /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl hosts
     /// the completion helpers among sinks the redaction rule does not govern.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
-        let completion_file = Path::new("repl").join("mesh_completion.rs");
+        let completion_file = Path::new("repl").join("mesh").join("completion.rs");
         vec![(completion_file, &[".mesh", "mesh_completion"])]
     }
 
@@ -600,6 +598,18 @@ mod tests {
         literal_filtered_sources()
             .into_iter()
             .find_map(|(suffix, markers)| path.ends_with(&suffix).then_some(markers))
+    }
+
+    /// The production files of the `.mesh` REPL module: `src/repl/mesh.rs` and its child
+    /// files, without their test files and without the literal-filtered completion file.
+    fn repl_mesh_sources() -> Vec<PathBuf> {
+        let repl = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl");
+        source_scan::module_files(&repl, "mesh")
+            .into_iter()
+            .filter(|path| !source_scan::is_test_file(path) && literal_markers(path).is_none())
+            .collect()
     }
 
     /// The files the redaction rule governs: the mesh module without the files that are
@@ -626,7 +636,7 @@ mod tests {
                 .into_iter()
                 .filter(|path| !source_scan::is_test_file(path)),
         );
-        sources.push(src.join("repl").join("mesh.rs"));
+        sources.extend(repl_mesh_sources());
         for (suffix, _) in literal_filtered_sources() {
             sources.push(src.join(suffix));
         }
@@ -1135,6 +1145,7 @@ mod tests {
     #[test]
     fn mesh_log_lines_never_carry_peer_text_or_a_full_hash() {
         let sources = redaction_scan_sources();
+        let repl_mesh = repl_mesh_sources();
         let mut hits = Vec::new();
         let mut repl_invocations = 0;
         let mut completion_file_invocations = 0;
@@ -1143,8 +1154,8 @@ mod tests {
                 .into_iter()
                 .filter(|(_, invocation)| in_scan(path, invocation))
                 .collect();
-            if path.ends_with("repl/mesh.rs") {
-                repl_invocations = invocations.len();
+            if repl_mesh.contains(path) {
+                repl_invocations += invocations.len();
             }
             if literal_markers(path).is_some() {
                 completion_file_invocations = invocations.len();
