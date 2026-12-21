@@ -75,7 +75,6 @@ tests/ci_workflow_invariants.rs comment-hygiene
 tests/mesh_relay_ps1_script.rs comment-hygiene
 src/source_scan.rs comment-hygiene
 src/doc_drift.rs comment-hygiene
-src/repl/mesh_completion.rs comment-hygiene
 src/repl/mesh/** comment-hygiene
 src/function/mesh/** comment-hygiene
 src/config/notices.rs comment-hygiene
