@@ -1,5 +1,6 @@
 use super::*;
 use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
+#[cfg(unix)]
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::decline::PeerDecline;
 use crate::mesh::destination_address;
@@ -10,6 +11,7 @@ use crate::mesh::knock::{
     KNOCK_TYPE, KnockIntro, KnockSurface, RecordingSurface as KeyChangeSurface, knock_message,
 };
 use crate::mesh::limits::{PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
+#[cfg(unix)]
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::{MESH_EVENTS_DROPPED_EVENT, MESH_NOTIFICATION_QUEUE_CAPACITY};
 use crate::mesh::propagation::{
