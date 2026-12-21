@@ -337,6 +337,9 @@ pub(crate) struct Renderer {
     /// The theme's accent, which the welcome wordmark is painted in; set
     /// with `faded`.
     pub(super) accent: super::theme::Gradient,
+    /// What the markdown in a user's line is painted with, `None` where
+    /// there is no colour; set with `faded`.
+    pub(super) composer_markdown: Option<super::theme::ComposerMarkdown>,
     /// The instant the frame being laid out is drawn for: what a running
     /// row's throbber and elapsed time read. The App sets it each frame.
     pub(super) tick: Tick,
@@ -372,6 +375,7 @@ impl Renderer {
             user_prompt_bar: Style::new(),
             image_placeholder: Style::new(),
             accent: super::theme::Gradient::PLAIN,
+            composer_markdown: None,
             tick: Tick { origin: now, now },
             rich: true,
             chart_height: chart::DEFAULT_HEIGHT,
@@ -383,6 +387,17 @@ impl Renderer {
 
     pub(super) fn markdown_render(&self) -> &MarkdownRender {
         &self.markdown
+    }
+
+    /// Takes the cells' colours from `theme` and drops the blocks drawn in
+    /// the old ones.
+    pub(super) fn adopt_theme(&mut self, theme: &super::theme::Theme) {
+        self.faded = theme.faded;
+        self.user_prompt_bar = theme.user_prompt_bar;
+        self.image_placeholder = theme.image_placeholder;
+        self.accent = theme.accent;
+        self.composer_markdown = theme.composer_markdown;
+        self.forget_rich_blocks();
     }
 
     /// Drops every drawn block, so the next frame draws them in the

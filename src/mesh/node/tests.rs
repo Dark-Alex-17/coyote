@@ -425,7 +425,7 @@ fn a_digest_racing_an_epoch_clear_never_outlives_the_clear() {
 fn a_publish_drops_a_deferred_progress_snapshot() {
     let slot = Arc::new(MeshSlot::default());
     let mut deferred = snapshot_fixture();
-    deferred.todo.add("deferred");
+    deferred.todo.add("deferred", None).unwrap();
     slot.defer_progress(deferred);
     let pending = slot.pending_progress_for_tests().unwrap();
     assert_eq!(pending.todo.todos.len(), 1);
@@ -445,7 +445,7 @@ fn a_deferral_made_without_an_async_runtime_leaves_the_next_one_free_to_arm_a_ti
     slot.defer_progress(snapshot_fixture());
 
     let mut later = snapshot_fixture();
-    later.todo.add("later");
+    later.todo.add("later", None).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -528,7 +528,7 @@ fn publish_reassembles_the_brief() {
     let mut manual = snapshot_fixture();
     manual.brief.mode = MeshBrief::Manual;
     manual.todo.goal = "ship it".into();
-    manual.todo.add("write the seam");
+    manual.todo.add("write the seam", None).unwrap();
     slot.publish_digest(Some(Digest {
         text: "- from the digest".into(),
         generated_at: SystemTime::now(),

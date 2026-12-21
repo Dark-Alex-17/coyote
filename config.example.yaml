@@ -154,15 +154,15 @@ visible_tools:                   # Which tools are visible to be compiled (and a
 # See the [MCP Servers documentation](https://github.com/Dark-Alex-17/coyote/wiki/MCP-Servers) for more details
 mcp_server_support: true         # Enables or disables MCP servers (globally).
 mapping_mcp_servers:             # Alias for an MCP server or set of servers
-  git: github,gitmcp
+  research: ddg-search,atlassian
 enabled_mcp_servers: null        # Which MCP servers to enable by default.
                                  # Accepts either a YAML list or a comma-separated string. Use 'all' to enable everything.
                                  # Example (list form):
                                  #   enabled_mcp_servers:
-                                 #     - github
+                                 #     - ddg-search
                                  #     - slack
                                  # Example (comma-separated form):
-                                 #   enabled_mcp_servers: github,slack,ddg-search
+                                 #   enabled_mcp_servers: ddg-search,atlassian,slack
 mcp_tools: null                  # Per-server MCP tool allowlists (glob patterns: * and ? supported).
                                  # Tools that match no pattern are hidden from the model as if they
                                  # don't exist. Stacks with the other allowlist layers (mcp.json
@@ -171,7 +171,7 @@ mcp_tools: null                  # Per-server MCP tool allowlists (glob patterns
                                  # An empty list blocks all of a server's tools.
                                  # Example:
                                  #   mcp_tools:
-                                 #     github:
+                                 #     atlassian:
                                  #       - get_*
                                  #       - list_*
                                  #     slack: []

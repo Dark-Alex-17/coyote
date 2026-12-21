@@ -14,7 +14,7 @@ use crate::{
 
 use super::rag_cache::RagKey;
 use crate::config::builtin_manifest;
-use crate::config::conflict::{self, InstallMode, StickyMode};
+use crate::config::conflict::{self, ConflictRun, InstallMode, NonInteractive};
 use crate::config::paths;
 use crate::config::prompts::{
     DEFAULT_JOB_INSTRUCTIONS, DEFAULT_SPAWN_INSTRUCTIONS, DEFAULT_TEAMMATE_INSTRUCTIONS,
@@ -118,15 +118,13 @@ pub(crate) fn install_and_reconcile_agent_hooks(
     agent: &str,
     shipped: &[(String, String)],
     mode: InstallMode,
-    sticky: &mut StickyMode,
-    prompter: &dyn Prompter,
+    run: &mut ConflictRun<'_>,
 ) -> Result<()> {
     let dir = paths::agents_data_dir().join(agent).join("hooks");
     let mut written = BTreeSet::new();
     for (name, content) in shipped {
         let path = dir.join(name);
-        if path.exists()
-            && !conflict::should_replace_existing(&path, content, "agents", mode, sticky, prompter)?
+        if path.exists() && !conflict::should_replace_existing(&path, content, "agents", mode, run)?
         {
             debug!(
                 "Agent hook file already exists, skipping: {}",
@@ -155,8 +153,7 @@ pub(crate) fn install_and_reconcile_agent_hooks(
 fn install_agent_hook_files(
     files: impl IntoIterator<Item = (String, Vec<u8>)>,
     mode: InstallMode,
-    sticky: &mut StickyMode,
-    prompter: &dyn Prompter,
+    run: &mut ConflictRun<'_>,
 ) -> Result<()> {
     let mut shipped: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
     for (file, data) in drop_reserved_agent_files(files) {
@@ -173,7 +170,7 @@ fn install_agent_hook_files(
     }
 
     for (agent, files) in &shipped {
-        install_and_reconcile_agent_hooks(agent, files, mode, sticky, prompter)?;
+        install_and_reconcile_agent_hooks(agent, files, mode, run)?;
     }
 
     Ok(())
@@ -244,7 +241,7 @@ fn install_agent_files(
     mode: InstallMode,
     prompter: &dyn Prompter,
 ) -> Result<()> {
-    let mut sticky = StickyMode::None;
+    let mut run = ConflictRun::without_memory(NonInteractive::Keep, prompter);
     let mut written_hooks: HashMap<String, BTreeSet<String>> = HashMap::new();
     let mut bundled_files: HashMap<String, HashSet<String>> = HashMap::new();
     for (file, data) in drop_reserved_agent_files(files) {
@@ -261,14 +258,7 @@ fn install_agent_files(
         let file_path = paths::agents_data_dir().join(&file);
 
         if file_path.exists()
-            && !conflict::should_replace_existing(
-                &file_path,
-                content,
-                "agents",
-                mode,
-                &mut sticky,
-                prompter,
-            )?
+            && !conflict::should_replace_existing(&file_path, content, "agents", mode, &mut run)?
         {
             debug!(
                 "Agent file already exists, skipping: {}",
@@ -364,12 +354,11 @@ impl Agent {
         install_agent_files(bundled_agent_assets()?, mode, prompter)
     }
 
-    pub fn install_builtin_agent_hooks(
+    pub(crate) fn install_builtin_agent_hooks(
         mode: InstallMode,
-        sticky: &mut StickyMode,
-        prompter: &dyn Prompter,
+        run: &mut ConflictRun<'_>,
     ) -> Result<()> {
-        install_agent_hook_files(bundled_agent_assets()?, mode, sticky, prompter)
+        install_agent_hook_files(bundled_agent_assets()?, mode, run)
     }
 
     /// The prompter arrives as an `Arc` because the RAG build runs inside
@@ -3804,9 +3793,13 @@ nodes: {}
             .collect()
     }
 
+    fn no_memory() -> ConflictRun<'static> {
+        ConflictRun::without_memory(NonInteractive::Keep, &Scripted)
+    }
+
     #[test]
     #[serial_test::serial]
-    fn agent_hooks_prompt_mode_asks_per_conflict_and_honors_sticky() {
+    fn agent_hooks_prompt_mode_asks_per_conflict_and_honors_a_blanket_answer() {
         use crate::config::conflict::prompt_script;
 
         let _guard = TestConfigDirGuard::new("agent-hooks-prompt");
@@ -3816,43 +3809,29 @@ nodes: {}
         fs::write(dir.join("a.sh"), "local a").unwrap();
         fs::write(dir.join("b.sh"), "local b").unwrap();
 
-        // First conflict answered per-file, second by the sticky replace-all.
+        // First conflict answered per-file, second by the replace-all.
         let script = prompt_script::install(&["replace-all"]);
-        let mut sticky = StickyMode::None;
-        install_and_reconcile_agent_hooks(
-            "probe",
-            &shipped,
-            InstallMode::Prompt,
-            &mut sticky,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        let mut run = no_memory();
+        install_and_reconcile_agent_hooks("probe", &shipped, InstallMode::Prompt, &mut run)
+            .unwrap();
         assert_eq!(prompt_script::prompts_asked(), 1);
         assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "new content\n");
         assert_eq!(read_to_string(dir.join("b.sh")).unwrap(), "new content\n");
-        assert_eq!(sticky, StickyMode::ReplaceAll);
         assert_eq!(
             read_to_string(dir.join(builtin_manifest::BUILTIN_MANIFEST_FILE)).unwrap(),
             "a.sh\nb.sh\n"
         );
         drop(script);
 
-        // A sticky mode carried in from an earlier location suppresses all
-        // prompting: `--install-builtins hooks` shares one sticky scope
+        // A blanket answer carried in from an earlier location suppresses all
+        // prompting: `--install-builtins hooks` shares one run
         // across the global, role, and agent hook locations.
         fs::write(dir.join("a.sh"), "local again").unwrap();
         let script = prompt_script::install(&[]);
-        let mut sticky = StickyMode::KeepAll;
-        install_and_reconcile_agent_hooks(
-            "probe",
-            &shipped,
-            InstallMode::Prompt,
-            &mut sticky,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_and_reconcile_agent_hooks("probe", &shipped, InstallMode::Prompt, &mut run)
+            .unwrap();
         assert_eq!(prompt_script::prompts_asked(), 0);
-        assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "local again");
+        assert_eq!(read_to_string(dir.join("a.sh")).unwrap(), "new content\n");
         drop(script);
     }
 
@@ -3866,8 +3845,7 @@ nodes: {}
             "probe",
             &fixture(&[("keep.sh", "v1\n"), ("drop.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
         fs::write(dir.join("user.sh"), "user-owned").unwrap();
@@ -3876,8 +3854,7 @@ nodes: {}
             "probe",
             &fixture(&[("keep.sh", "v2\n"), ("added.sh", "#!/bin/sh\n")]),
             InstallMode::Force,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
 
@@ -3929,14 +3906,12 @@ nodes: {}
             &agent,
             &fixture(&[("stale.sh", "#!/bin/sh\n")]),
             InstallMode::Skip,
-            &mut StickyMode::None,
-            &Scripted,
+            &mut no_memory(),
         )
         .unwrap();
         fs::write(dir.join("user.sh"), "user-owned").unwrap();
 
-        Agent::install_builtin_agent_hooks(InstallMode::Skip, &mut StickyMode::None, &Scripted)
-            .unwrap();
+        Agent::install_builtin_agent_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
         assert!(
             !dir.join("stale.sh").exists(),
@@ -4296,8 +4271,7 @@ nodes: {}
             ),
         ];
 
-        install_agent_hook_files(files, InstallMode::Skip, &mut StickyMode::None, &Scripted)
-            .unwrap();
+        install_agent_hook_files(files, InstallMode::Skip, &mut no_memory()).unwrap();
 
         assert!(
             paths::agents_data_dir()

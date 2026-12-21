@@ -408,11 +408,12 @@ fn snapshot() -> MeshSnapshot {
                     id: 1,
                     desc: "encode".into(),
                     done: true,
+                    ..TodoItem::default()
                 },
                 TodoItem {
                     id: 2,
                     desc: "decode".into(),
-                    done: false,
+                    ..TodoItem::default()
                 },
             ],
         },

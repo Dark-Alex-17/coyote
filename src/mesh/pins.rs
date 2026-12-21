@@ -896,6 +896,9 @@ mod tests {
         for hit in [
             ["// see TASK", "-118 for why"].concat(),
             ["// see task", "-118 for why"].concat(),
+            ["#[allow(dead_code)] // TASK", "-12 adds the caller"].concat(),
+            ["#[ignore] // TASK", "-14 fixes the flake"].concat(),
+            ["todo!(); // TASK", "-15 fills it in"].concat(),
             ["/// Usage probe, criterion", " (b): the root"].concat(),
             ["/// Criterion", " (b): the root"].concat(),
             ["/// acceptance", " (c): the peer"].concat(),

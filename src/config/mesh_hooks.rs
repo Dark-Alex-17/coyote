@@ -35,7 +35,7 @@ impl MeshHookBridge {
 impl MeshHookSink for MeshHookBridge {
     fn fire(&self, event: HookEvent, extras: Vec<(&'static str, String)>, payload: Option<String>) {
         let app = self.app.load();
-        let base_envs = hooks::base_envs_parts(event, None, None);
+        let base_envs = hooks::base_envs_parts(event, None, None, &Origin::detached());
         hooks::publish_hook_event(
             event,
             &base_envs,
@@ -101,6 +101,8 @@ mod tests {
         assert_eq!(envs["COYOTE_HOOK_NAME"], "t_mesh_hooks_started");
         assert_eq!(envs["COYOTE_MESH_INSTANCE_ID"], "inst-1");
         assert_eq!(envs["COYOTE_CONFIG_DIR"], guard.path.display().to_string());
+        assert_eq!(envs["COYOTE_AGENT_DEPTH"], "0");
+        assert_eq!(envs["COYOTE_IS_SUBAGENT"], "false");
         assert!(!envs.contains_key("COYOTE_AGENT_NAME"));
         assert!(!envs.contains_key("COYOTE_SESSION_ID"));
         assert!(!envs.contains_key("COYOTE_ROLE"));

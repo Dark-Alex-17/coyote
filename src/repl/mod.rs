@@ -38,6 +38,7 @@ use crate::config::add_client::{
 };
 use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::remove_client::remove_client;
+use crate::config::todo_state::TodoState;
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
     MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
@@ -55,9 +56,7 @@ use crate::mesh::snapshot::TurnState;
 use crate::prompt::PromptAction;
 use crate::render::{MeshVerbError, render_command_error, render_error};
 use crate::supervisor::Supervisor;
-use crate::turn::driver::{
-    PreflightError, autoname_with_notice, emit_pause_banner, reset_continuation,
-};
+use crate::turn::driver::{PreflightError, autoname_with_notice, emit_pause_banner};
 use crate::turn::{TurnDriver, TurnMode};
 use crate::utils::{
     AbortSignal, ClipboardContent, IMAGE_SLOT, IS_STDOUT_TERMINAL, SHELL, UserInterrupt,
@@ -72,7 +71,6 @@ use crate::{config, graph, mcp, resolve_oauth_client};
 use anyhow::{Context, Error, Result, bail};
 use crossterm::cursor::SetCursorStyle;
 use fancy_regex::Regex;
-use indoc::indoc;
 use log::warn;
 use parking_lot::RwLock;
 use reedline::CursorConfig;
@@ -222,16 +220,6 @@ impl TurnBracket {
         result
     }
 }
-
-pub const DEFAULT_CONTINUATION_PROMPT: &str = indoc! {"
-    [SYSTEM REMINDER - TODO CONTINUATION]
-    You have incomplete tasks. Rules:
-    1. BEFORE marking a todo done: verify the work compiles/works. No premature completion.
-    2. If a todo is broad (e.g. \"implement X and implement Y\"): break it into specific subtasks FIRST using todo__add, then work on those.\n\
-    3. Each todo should be atomic and be \"single responsibility\" - completable in one focused action.
-    4. If you are blocked on user input or a user-side action: call todo__pause with the reason (if available); otherwise ask the user directly in your reply and end your turn. NEVER mark unfinished todos done just to stop this reminder.
-    5. Otherwise, continue with the next pending item now. Call tools immediately."
-};
 
 static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
     [
@@ -602,7 +590,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".list",
-            "List roles, sessions, agents, RAGs, macros, skills, prompts, tools, MCP servers, or bundles",
+            "List roles, sessions, agents, RAGs, macros, skills, prompts, tools, MCP servers, bundles, runs, or the todo list",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -1882,8 +1870,7 @@ async fn dispatch_repl_line(
                 }
                 match args {
                     Some(prompt) => {
-                        reset_continuation(ctx);
-                        ctx.resume_auto_continue();
+                        ctx.edit_todos(TodoState::user_turn);
                         let input = Input::from_str(ctx, prompt, None)?;
                         ask_with_branch(ctx, abort_signal.clone(), input, true, Some(Branch::Run))
                             .await?;
@@ -2085,11 +2072,12 @@ async fn dispatch_repl_line(
                             "Auto-continue is not enabled. Set 'auto_continue: true' in your config to enable it."
                         );
                     }
-                    if ctx.todo_list.is_empty() {
-                        println!("Todo list is already empty.");
+                    // `io::stdout()` for the same reason as the help usage above.
+                    if ctx.todo().list().is_empty() {
+                        writeln!(io::stdout(), "Todo list is already empty.")?;
                     } else {
-                        ctx.clear_todo_list();
-                        println!("Todo list cleared.");
+                        ctx.edit_todos(TodoState::clear);
+                        writeln!(io::stdout(), "Todo list cleared.")?;
                     }
                 }
                 Some("images") => {
@@ -2184,8 +2172,7 @@ async fn dispatch_repl_line(
             } else if let Some(route) = route_image_line(ctx, line) {
                 handle_image_route(ctx, abort_signal.clone(), route).await?;
             } else {
-                reset_continuation(ctx);
-                ctx.resume_auto_continue();
+                ctx.edit_todos(TodoState::user_turn);
                 let input = Input::from_str(ctx, line, None)?;
                 ask(ctx, abort_signal.clone(), input, true).await?;
             }
@@ -2507,6 +2494,7 @@ pub(crate) async fn info_output(ctx: &RequestContext, args: Option<&str>) -> Res
 pub(crate) async fn list_output(ctx: &RequestContext, args: Option<&str>) -> Result<String> {
     match args.map(str::trim) {
         Some("prompts") => Ok(ctx.mcp_prompts_listing().await),
+        Some("todo") => ctx.todo_markdown(),
         Some("runs") => runs::list_output(None).await,
         Some(kind) if kind.starts_with("runs ") => {
             runs::list_output(Some(kind["runs ".len()..].trim())).await
@@ -2515,7 +2503,7 @@ pub(crate) async fn list_output(ctx: &RequestContext, args: Option<&str>) -> Res
         None => Ok(format!(
             "{}\n",
             ctx.render_hints(
-                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles|runs [GROUP]>"
+                "Usage: .list <roles|sessions|agents|rags|macros|skills|prompts|tools|mcp-servers|bundles|todo|runs [GROUP]>"
             )
         )),
     }
@@ -3430,8 +3418,7 @@ async fn handle_image_route(
                 println!("{notice}");
             }
             ctx.pending_images.clear();
-            reset_continuation(ctx);
-            ctx.resume_auto_continue();
+            ctx.edit_todos(TodoState::user_turn);
             ask(ctx, abort_signal, input, true).await?;
         }
     }
@@ -3664,6 +3651,7 @@ fn sweep_pasted_images_older_than(dir: &Path, max_age: Duration) {
 mod tests {
     use super::*;
     use crate::client::{ClientConfig, MessageContent, Model, ModelData, ToolCall};
+    use crate::config::prompts::DEFAULT_CONTINUATION_PROMPT;
     use crate::config::{
         AppState, Role, RoleLike, Session, TEMP_ROLE_NAME, TURN_INTERRUPTED_TEXT, WorkingMode,
     };
@@ -3692,6 +3680,7 @@ mod tests {
     };
     use crate::utils::get_env_name;
     use anyhow::anyhow;
+    use indoc::indoc;
     use serde_json::json;
     use serial_test::serial;
     use std::collections::HashSet;
@@ -5288,10 +5277,10 @@ local_hello() {\n\
         write_graph_agent(&name, SESSION_BLOCK);
         run_async(async {
             let mut ctx = engage_graph_agent(repl_ctx(), &name).await;
-            ctx.init_todo_list("Ship feature");
-            ctx.add_todo("Write code");
-            ctx.auto_continue_count = 3;
-            ctx.pause_auto_continue("Which database?");
+            ctx.edit_todos(|t| t.init("Ship feature"));
+            ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+            ctx.edit_todos(|t| t.set_continues(3));
+            ctx.edit_todos(|t| t.pause("Which database?"));
             assert_eq!(
                 ctx.session.as_ref().unwrap().auto_continue_paused(),
                 Some("Which database?")
@@ -5299,11 +5288,48 @@ local_hello() {\n\
 
             repl_command(&mut ctx, ".run hello").await.unwrap();
 
-            assert_eq!(ctx.auto_continue_paused, None);
-            assert_eq!(ctx.auto_continue_count, 0);
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.auto_continue_paused(), None);
             assert_eq!(session.last_run().unwrap().prompt, "hello");
+        });
+    }
+
+    /// Leaves an auto-continue that only a user turn can restart: paused,
+    /// with the count at the max. Returns the continuation text the turn
+    /// sends once both are cleared.
+    fn exhaust_and_pause_continues(ctx: &mut RequestContext) -> String {
+        with_app_config(ctx, |config| {
+            config.function_calling_support = true;
+            config.auto_continue = true;
+            config.max_auto_continues = 1;
+        });
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+        ctx.edit_todos(|t| t.set_continues(1));
+        ctx.edit_todos(|t| t.pause("Which database?"));
+        format!(
+            "{}\n\n{}",
+            ctx.continue_policy().prompt,
+            ctx.todo().list().render_for_model()
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn a_plain_line_resumes_a_paused_auto_continue_before_its_turn_runs() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        run_async(async {
+            let mut ctx = chat_capable_ctx(CommandPrefix::Dot);
+            let continuation = exhaust_and_pause_continues(&mut ctx);
+
+            repl_command(&mut ctx, "hello").await.unwrap();
+
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
+            let sent = &ctx.last_message.as_ref().unwrap().input;
+            assert_eq!(sent.text(), continuation);
         });
     }
 
@@ -5341,26 +5367,26 @@ local_hello() {\n\
         write_config_agent(&config);
         run_async(async {
             let mut ctx = engage_graph_agent(repl_ctx(), &graph).await;
-            ctx.auto_continue_count = 3;
-            ctx.pause_auto_continue("Which database?");
+            ctx.edit_todos(|t| t.set_continues(3));
+            ctx.edit_todos(|t| t.pause("Which database?"));
 
             repl_command(&mut ctx, ".run").await.unwrap();
 
-            assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
-            assert_eq!(ctx.auto_continue_count, 3);
+            assert_eq!(ctx.todo().paused(), Some("Which database?"));
+            assert_eq!(ctx.todo().continues(), 3);
 
             let mut ctx = repl_ctx();
             let app = ctx.app.config.clone();
             ctx.use_agent(&app, &config, None, create_abort_signal())
                 .await
                 .unwrap();
-            ctx.auto_continue_count = 3;
-            ctx.pause_auto_continue("Which database?");
+            ctx.edit_todos(|t| t.set_continues(3));
+            ctx.edit_todos(|t| t.pause("Which database?"));
 
             repl_command(&mut ctx, ".run x").await.unwrap_err();
 
-            assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
-            assert_eq!(ctx.auto_continue_count, 3);
+            assert_eq!(ctx.todo().paused(), Some("Which database?"));
+            assert_eq!(ctx.todo().continues(), 3);
         });
     }
 
@@ -7369,11 +7395,11 @@ local_hello() {\n\
                         return Ok((r#"{"decision":"chat"}"#.to_string(), vec![]));
                     }
                     if chat_calls == 1 {
-                        ctx.init_todo_list("finish the probe");
-                        ctx.add_todo("one more step");
+                        ctx.edit_todos(|t| t.init("finish the probe"));
+                        ctx.edit_todos(|t| t.add("one more step", None)).unwrap();
                         return Ok(("working".to_string(), vec![]));
                     }
-                    ctx.mark_todo_done(1);
+                    ctx.edit_todos(|t| t.mark_done(1)).unwrap();
                     Ok(("done".to_string(), vec![]))
                 })
             });
@@ -7554,8 +7580,8 @@ local_hello() {\n\
                     with_app_config(ctx, |config| {
                         config.enabled_skills = Some(vec!["not-installed".to_string()]);
                     });
-                    ctx.init_todo_list("keep going");
-                    ctx.add_todo("one more step");
+                    ctx.edit_todos(|t| t.init("keep going"));
+                    ctx.edit_todos(|t| t.add("one more step", None)).unwrap();
                     Ok(("working".to_string(), vec![]))
                 })
             });
@@ -10907,6 +10933,27 @@ local_hello() {\n\
         });
     }
 
+    #[test]
+    fn list_todo_prints_the_markdown_list() {
+        run_async(async {
+            let mut ctx = ctx_with_hooks(&[], "list-todo");
+            with_app_config(&mut ctx, |config| config.auto_continue = true);
+            ctx.edit_todos(|t| t.init("Ship X"));
+            ctx.edit_todos(|t| t.add("Implement", None)).unwrap();
+            ctx.edit_todos(|t| t.add("Old approach", None)).unwrap();
+            ctx.edit_todos(|t| t.add("Prototype", Some(2))).unwrap();
+            ctx.edit_todos(|t| t.remove(2, "switched to the event bus"))
+                .unwrap();
+
+            assert_eq!(
+                list_output(&ctx, Some("todo")).await.unwrap(),
+                format!("{}\n", ctx.todo().list().render_markdown())
+            );
+            let usage = list_output(&ctx, None).await.unwrap();
+            assert!(usage.contains("|todo|"), "{usage}");
+        });
+    }
+
     #[tokio::test]
     #[serial]
     async fn list_runs_and_list_runs_group_print_the_runs_list() {
@@ -11924,6 +11971,25 @@ local_hello() {\n\
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn clear_todo_clears_a_list_holding_only_removed_items() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let mut ctx = repl_ctx();
+        with_app_config(&mut ctx, |config| config.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+        ctx.edit_todos(|t| t.remove(1, "not needed")).unwrap();
+        assert!(ctx.todo().list().model_view_is_empty());
+
+        let (result, out) = repl_command_capturing_stdout(&mut ctx, ".clear todo");
+
+        assert!(result.is_ok(), "{result:?}");
+        assert!(out.contains("Todo list cleared."), "{out:?}");
+        assert!(ctx.todo().list().is_empty());
+    }
+
     #[test]
     #[serial]
     fn help_usage_ignores_other_arguments_and_commands() {
@@ -12273,9 +12339,9 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_paused_with_incomplete_todos() {
         let mut ctx = banner_ctx();
-        ctx.add_todo("write code");
-        ctx.add_todo("run tests");
-        ctx.pause_auto_continue("Which database?");
+        ctx.edit_todos(|t| t.add("write code", None)).unwrap();
+        ctx.edit_todos(|t| t.add("run tests", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("Which database?"));
 
         let text = pause_banner_text(&ctx).unwrap();
         assert!(text.contains("Which database?"), "{text}");
@@ -12285,9 +12351,9 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_none_when_all_todos_complete() {
         let mut ctx = banner_ctx();
-        let id = ctx.add_todo("write code");
-        ctx.mark_todo_done(id);
-        ctx.pause_auto_continue("Which database?");
+        let id = ctx.edit_todos(|t| t.add("write code", None)).unwrap();
+        ctx.edit_todos(|t| t.mark_done(id)).unwrap();
+        ctx.edit_todos(|t| t.pause("Which database?"));
 
         assert_eq!(pause_banner_text(&ctx), None);
     }
@@ -12295,7 +12361,7 @@ local_hello() {\n\
     #[test]
     fn pause_banner_text_none_when_unpaused() {
         let mut ctx = banner_ctx();
-        ctx.add_todo("write code");
+        ctx.edit_todos(|t| t.add("write code", None)).unwrap();
 
         assert_eq!(pause_banner_text(&ctx), None);
     }
@@ -15016,6 +15082,27 @@ local_hello() {\n\
             assert_eq!(input.text(), format!("{line} {IMAGE_SLOT}"));
             assert_eq!(input.medias().len(), 1);
             assert!(input.medias()[0].starts_with("data:image/png"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn a_line_with_an_image_resumes_a_paused_auto_continue_before_its_turn_runs() {
+        let _guard = crate::testing::TestConfigDirGuard::new("repl");
+        let dir = ImageDir::new();
+        let shot = dir.png("shot.png");
+        let line = format!("what is in {shot}");
+        run_async(async {
+            let mut ctx = image_ctx(true);
+            let continuation = exhaust_and_pause_continues(&mut ctx);
+
+            repl_line(&mut ctx, &line, CommandPrefix::Dot)
+                .await
+                .unwrap();
+
+            assert_eq!(ctx.todo().paused(), None);
+            assert_eq!(ctx.todo().continues(), 0);
+            assert_eq!(sent_input(&ctx).text(), continuation);
         });
     }
 

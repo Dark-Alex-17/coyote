@@ -58,8 +58,9 @@ pub(crate) enum OverlayKind {
     /// The session's threads as a tree, over the screen it was opened
     /// from; its keys move the highlight and fold the tree.
     Threads,
-    /// The whole todo list, over the transcript like the help.
-    Todo,
+    /// The whole todo list, over the transcript like the help, with the
+    /// box saying why the highlighted todo was removed open over it or not.
+    Todo { reason_open: bool },
     /// The notifications, newest first, over the transcript like the help.
     Notices,
     /// One notification opened from the list, over it or beside it.
@@ -337,8 +338,15 @@ pub(crate) enum Action {
     CloseNotice,
     FocusNoticeList,
     FocusNoticeBody,
-    /// Move the todo pop-up by this many lines, down when positive.
-    TodoPopupScroll(i32),
+    /// Move the todo pop-up's highlight by this many rows, down when
+    /// positive.
+    TodoPopupMove(i32),
+    TodoPopupFold,
+    TodoPopupUnfold,
+    TodoPopupToggleFold,
+    /// Open the box saying why the highlighted todo was removed.
+    TodoPopupShowReason,
+    TodoReasonClose,
     /// Move the todo pop-up by this many pages, down when positive.
     TodoPopupPage(i32),
     /// Move the todo pop-up by this many half pages, down when positive.
@@ -945,7 +953,19 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
             "q / Alt+Q / Esc / Tab / Ctrl+C",
             "Close the pop-up and go back",
         ),
-        row(TodoPopup, "j / k / Up / Down", "Scroll a line"),
+        row(TodoPopup, "j / k / Up / Down", "Move the highlight"),
+        row(
+            TodoPopup,
+            "l / Right",
+            "Unfold, or go to the first sub-todo",
+        ),
+        row(TodoPopup, "h / Left", "Fold, or go to the parent"),
+        row(TodoPopup, "Space", "Fold or unfold"),
+        row(
+            TodoPopup,
+            "Enter",
+            "Show why the highlighted todo was removed",
+        ),
         row(TodoPopup, "PgUp / PgDn", "Scroll a page"),
         row(
             TodoPopup,
@@ -1262,7 +1282,9 @@ pub(crate) fn map_key(key: KeyEvent, ctx: &KeyContext) -> Action {
         Layer::Overlay(OverlayKind::Help) => return help_key(key, code),
         Layer::Overlay(OverlayKind::Tasks) => return tasks_key(key, code),
         Layer::Overlay(OverlayKind::Threads) => return threads_key(key, code),
-        Layer::Overlay(OverlayKind::Todo) => return todo_key(key, code),
+        Layer::Overlay(OverlayKind::Todo { reason_open }) => {
+            return todo_key(key, code, reason_open);
+        }
         Layer::Overlay(OverlayKind::Notices) => return notices_key(key, code),
         Layer::Overlay(OverlayKind::Notice(focus)) => return notice_key(key, code, focus),
         Layer::Overlay(OverlayKind::Popup(pane) | OverlayKind::SignIn(pane)) => {
@@ -1584,11 +1606,21 @@ fn tasks_key(key: KeyEvent, code: KeyCode) -> Action {
     }
 }
 
-/// The todo pop-up's keys: it scrolls and closes, nothing under it is
-/// reached.
-fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
+/// The todo pop-up's keys: they move the highlight, fold, scroll and
+/// close, and nothing under it is reached. With the reason box open only
+/// its close keys do anything.
+fn todo_key(key: KeyEvent, code: KeyCode, reason_open: bool) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
+    if reason_open {
+        return match code {
+            KeyCode::Enter | KeyCode::Esc => Action::TodoReasonClose,
+            KeyCode::Char('c') if ctrl => Action::TodoReasonClose,
+            KeyCode::Char('q' | 'x') if alt && !ctrl => Action::TodoReasonClose,
+            KeyCode::Char('q') if !ctrl && !alt => Action::TodoReasonClose,
+            _ => Action::Nothing,
+        };
+    }
     match code {
         KeyCode::Esc => Action::ToggleTodoPopup,
         KeyCode::Char('c') if ctrl => Action::ToggleTodoPopup,
@@ -1598,8 +1630,12 @@ fn todo_key(key: KeyEvent, code: KeyCode) -> Action {
         KeyCode::Char('q') if alt && !ctrl => Action::ToggleTodoPopup,
         _ if ctrl || alt => Action::Nothing,
         KeyCode::Char('q') => Action::ToggleTodoPopup,
-        KeyCode::Down | KeyCode::Char('j') => Action::TodoPopupScroll(1),
-        KeyCode::Up | KeyCode::Char('k') => Action::TodoPopupScroll(-1),
+        KeyCode::Down | KeyCode::Char('j') => Action::TodoPopupMove(1),
+        KeyCode::Up | KeyCode::Char('k') => Action::TodoPopupMove(-1),
+        KeyCode::Right | KeyCode::Char('l') => Action::TodoPopupUnfold,
+        KeyCode::Left | KeyCode::Char('h') => Action::TodoPopupFold,
+        KeyCode::Char(' ') => Action::TodoPopupToggleFold,
+        KeyCode::Enter => Action::TodoPopupShowReason,
         KeyCode::PageDown => Action::TodoPopupPage(1),
         KeyCode::PageUp => Action::TodoPopupPage(-1),
         KeyCode::Home => Action::TodoPopupTop,
@@ -3673,7 +3709,7 @@ mod tests {
         ..IDLE
     };
     const TODO: KeyContext = KeyContext {
-        overlay: Some(OverlayKind::Todo),
+        overlay: Some(OverlayKind::Todo { reason_open: false }),
         ..IDLE
     };
     const NOTICES: KeyContext = KeyContext {
@@ -4743,11 +4779,37 @@ mod tests {
                 H::TodoPopup,
                 "j / k / Up / Down",
                 vec![
-                    (letter('j'), TODO, Action::TodoPopupScroll(1)),
-                    (letter('k'), TODO, Action::TodoPopupScroll(-1)),
-                    (plain(KeyCode::Up), TODO, Action::TodoPopupScroll(-1)),
-                    (plain(KeyCode::Down), TODO, Action::TodoPopupScroll(1)),
+                    (letter('j'), TODO, Action::TodoPopupMove(1)),
+                    (letter('k'), TODO, Action::TodoPopupMove(-1)),
+                    (plain(KeyCode::Up), TODO, Action::TodoPopupMove(-1)),
+                    (plain(KeyCode::Down), TODO, Action::TodoPopupMove(1)),
                 ],
+            ),
+            (
+                H::TodoPopup,
+                "l / Right",
+                vec![
+                    (letter('l'), TODO, Action::TodoPopupUnfold),
+                    (plain(KeyCode::Right), TODO, Action::TodoPopupUnfold),
+                ],
+            ),
+            (
+                H::TodoPopup,
+                "h / Left",
+                vec![
+                    (letter('h'), TODO, Action::TodoPopupFold),
+                    (plain(KeyCode::Left), TODO, Action::TodoPopupFold),
+                ],
+            ),
+            (
+                H::TodoPopup,
+                "Space",
+                vec![(letter(' '), TODO, Action::TodoPopupToggleFold)],
+            ),
+            (
+                H::TodoPopup,
+                "Enter",
+                vec![(plain(KeyCode::Enter), TODO, Action::TodoPopupShowReason)],
             ),
             (
                 H::TodoPopup,
@@ -6319,15 +6381,19 @@ mod tests {
         }
     }
 
-    /// The todo pop-up scrolls and closes; no other key reaches the
-    /// composer, the transcript or a panel under it.
+    /// The todo pop-up moves its highlight, folds, scrolls and closes; no
+    /// other key reaches the composer, the transcript or a panel under it.
     #[test]
-    fn the_todo_popup_scrolls_closes_and_takes_every_other_key() {
+    fn the_todo_popup_moves_closes_and_takes_every_other_key() {
         let cases = [
-            (plain(KeyCode::Char('j')), Action::TodoPopupScroll(1)),
-            (plain(KeyCode::Char('k')), Action::TodoPopupScroll(-1)),
-            (plain(KeyCode::Down), Action::TodoPopupScroll(1)),
-            (plain(KeyCode::Up), Action::TodoPopupScroll(-1)),
+            (plain(KeyCode::Char('j')), Action::TodoPopupMove(1)),
+            (plain(KeyCode::Char('k')), Action::TodoPopupMove(-1)),
+            (plain(KeyCode::Down), Action::TodoPopupMove(1)),
+            (plain(KeyCode::Up), Action::TodoPopupMove(-1)),
+            (plain(KeyCode::Char('h')), Action::TodoPopupFold),
+            (plain(KeyCode::Char('l')), Action::TodoPopupUnfold),
+            (plain(KeyCode::Char(' ')), Action::TodoPopupToggleFold),
+            (plain(KeyCode::Enter), Action::TodoPopupShowReason),
             (plain(KeyCode::PageDown), Action::TodoPopupPage(1)),
             (plain(KeyCode::PageUp), Action::TodoPopupPage(-1)),
             (ctrl('d'), Action::TodoPopupHalfPage(1)),
@@ -6343,7 +6409,6 @@ mod tests {
             ),
             (ctrl('z'), Action::Suspend),
             (plain(KeyCode::Char('x')), Action::Nothing),
-            (plain(KeyCode::Enter), Action::Nothing),
             (plain(KeyCode::Tab), Action::Nothing),
             (plain(KeyCode::Char('?')), Action::Nothing),
             (ctrl('x'), Action::Nothing),
@@ -6357,6 +6422,36 @@ mod tests {
         ];
         for (key, expected) in cases {
             assert_eq!(map_key(key, &TODO), expected, "{key:?}");
+        }
+    }
+
+    /// With the reason box open its close keys close only the box, and
+    /// every other key, j included, does nothing.
+    #[test]
+    fn the_reason_box_takes_its_close_keys_and_nothing_else() {
+        let reason = KeyContext {
+            overlay: Some(OverlayKind::Todo { reason_open: true }),
+            ..IDLE
+        };
+        let cases = [
+            (plain(KeyCode::Enter), Action::TodoReasonClose),
+            (plain(KeyCode::Esc), Action::TodoReasonClose),
+            (plain(KeyCode::Char('q')), Action::TodoReasonClose),
+            (ctrl('c'), Action::TodoReasonClose),
+            (
+                press(KeyCode::Char('q'), KeyModifiers::ALT),
+                Action::TodoReasonClose,
+            ),
+            (
+                press(KeyCode::Char('x'), KeyModifiers::ALT),
+                Action::TodoReasonClose,
+            ),
+            (plain(KeyCode::Char('j')), Action::Nothing),
+            (plain(KeyCode::Char('h')), Action::Nothing),
+            (plain(KeyCode::PageDown), Action::Nothing),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(map_key(key, &reason), expected, "{key:?}");
         }
     }
 
@@ -6497,7 +6592,9 @@ mod tests {
         ("Thread picker", |ctx| {
             ctx.overlay == Some(OverlayKind::Threads)
         }),
-        ("Todo pop-up", |ctx| ctx.overlay == Some(OverlayKind::Todo)),
+        ("Todo pop-up", |ctx| {
+            matches!(ctx.overlay, Some(OverlayKind::Todo { .. }))
+        }),
         ("Notifications", |ctx| {
             ctx.overlay == Some(OverlayKind::Notices)
         }),

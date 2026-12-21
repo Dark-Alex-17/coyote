@@ -412,7 +412,9 @@ fn toast_beside_the_panel(harness: &Harness, transcript_width: u16) -> bool {
 }
 
 fn open_the_todo_panel(harness: &mut Harness) {
-    harness.app.handle_msg(UiMsg::TodoUpdated(todo_items()));
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("", todo_items())));
     harness.app.handle_key(ctrl(KeyCode::Char('x')));
     assert!(harness.app.todo.visible());
 }

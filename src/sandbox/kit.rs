@@ -1324,7 +1324,7 @@ mod shipped_kits {
         assert_eq!(types, [CAP_NETWORK_POLICY]);
 
         let allow = runtime_allow(&kit);
-        assert_eq!(allow.len(), 19);
+        assert_eq!(allow.len(), 18);
         assert!(allow.contains(&"export.arxiv.org:80".to_string()));
         assert!(
             only(&kit, CAP_NETWORK_POLICY)
@@ -1337,7 +1337,7 @@ mod shipped_kits {
             kit.summary(),
             KitSummary {
                 install_hooks: 0,
-                runtime_allow: 19,
+                runtime_allow: 18,
                 install_allow: 0,
             }
         );
