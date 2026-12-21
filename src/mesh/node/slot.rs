@@ -44,24 +44,11 @@ impl Default for Notifier {
 /// slot rather than the node so a `.mesh off`/`.mesh on` does not hand a flooding peer
 /// a fresh window; `install` configures it from the node's config.
 ///
-/// `envoy_bodies` is the window of bodies already handed to the envoy, so one that comes
-/// back by store-and-forward after a lost link acknowledgement is filed and not run again.
-///
-/// `held` parks store-and-forward messages the envoy refused only because their sender
-/// already has `peer_max_concurrent` runs in flight, in the order they were fetched, so
-/// several held messages from one sender that arrive in one sync run one after another
-/// instead of all but the first being throttled. `held_count` is how many are parked
-/// across every sender; with the jobs waiting in the envoy's queue it may never pass
-/// `ENVOY_QUEUE_MAX` node-wide. `envoy_admission` is taken by every change that could
-/// raise that total, so the check and the change are one step; the lock order is
-/// `held_turn`, then `envoy_admission`, then `held` or the limits. `held_turn` lets one
-/// dispatch or filing of them run at a time. `this` is the slot's own handle, set the
-/// first time it is asked to watch releases: a sender's run giving its place back
-/// schedules the next of its parked messages through it.
-///
-/// `own_entries` marks the inbox entries this node filed itself, written as they are
-/// filed and read by `is_from_self`; `stop` and `rekey` leave it alone, so an entry filed
-/// before a `.mesh off` or a re-key still reads as this node's.
+/// The envoy, the window of bodies handed to it, the store-and-forward messages parked
+/// for it and the marks of this node's own inbox entries live in `envoy_delivery`; see
+/// `EnvoyDelivery`. `this` is the slot's own handle, set the first time it is asked to
+/// watch releases: a sender's run giving its place back schedules the next of its
+/// parked messages through it.
 ///
 /// `command_prefix()` is the session's configured prefix, kept in step with the config by
 /// whoever writes it, so every line printed for the human shows command hints the way
@@ -75,16 +62,10 @@ impl Default for Notifier {
 pub(crate) struct MeshSlot {
     inner: RwLock<Option<Arc<MeshRuntime>>>,
     brief_board: BriefBoard,
+    pub(super) envoy_delivery: EnvoyDelivery,
     pub(super) notifier: Notifier,
     idle: ArcSwapOption<Arc<dyn IdleSink>>,
-    pub(super) envoy: ArcSwapOption<Arc<dyn EnvoySink>>,
-    envoy_bodies: parking_lot::Mutex<BodyDedup>,
-    pub(super) held: parking_lot::Mutex<HashMap<String, VecDeque<HeldMessage>>>,
-    pub(super) held_count: AtomicUsize,
-    pub(super) held_turn: parking_lot::Mutex<()>,
-    pub(super) envoy_admission: parking_lot::Mutex<()>,
     this: OnceLock<Weak<MeshSlot>>,
-    own_entries: parking_lot::Mutex<OwnEntryMarks>,
     hooks: MeshHooks,
     limits: Arc<PeerLimits>,
     peer_inbox: PeerInbox,
@@ -280,7 +261,7 @@ impl MeshSlot {
         let taken = self.inner.write().take();
         match taken {
             Some(runtime) => {
-                if let Some(envoy) = self.envoy.load_full() {
+                if let Some(envoy) = self.envoy_delivery.envoy() {
                     envoy.interrupt();
                 }
                 self.file_held(HeldEnd::NodeOff);
@@ -429,7 +410,7 @@ impl MeshSlot {
 
     #[cfg(test)]
     pub(super) fn held_queue_free_for_tests(&self) -> bool {
-        self.held.try_lock().is_some()
+        self.envoy_delivery.held.try_lock().is_some()
     }
 
     pub(crate) fn set_objective_override(&self, objective: Option<String>) {
@@ -542,12 +523,11 @@ impl MeshSlot {
     /// Installs the envoy that answers inbound messages and questions. Its owner is the
     /// session that runs it, so the slot holds it behind a hook it can drop at any time.
     pub(crate) fn set_envoy(&self, sink: Arc<dyn EnvoySink>) {
-        self.envoy.store(Some(Arc::new(sink)));
+        self.envoy_delivery.set_envoy(sink);
     }
 
     pub(crate) fn clear_envoy(&self) {
-        self.envoy.store(None);
-        self.file_held(HeldEnd::EnvoyStopping);
+        self.envoy_delivery.clear_envoy(self, &self.hooks);
     }
 
     /// Installs who runs the `mesh.*` hooks, on this slot's handle and on the installed
@@ -579,7 +559,7 @@ impl MeshSlot {
 
     #[cfg(all(test, unix))]
     pub(crate) fn envoy_attached(&self) -> bool {
-        self.envoy.load().is_some()
+        self.envoy_delivery.envoy.load().is_some()
     }
 
     #[cfg(test)]
@@ -948,140 +928,20 @@ impl MeshSlot {
         let answered = self.answer_correlation(&mut message);
         self.remember_references(&message);
         self.remember_received_thread(message.thread());
-        let for_envoy =
-            answered.is_none() && envoy_bound(message.kind, message.in_reply_to.as_deref());
-        let envoy = for_envoy.then(|| self.envoy.load_full()).flatten();
-        let received = ReceivedFacts::of(&message);
-        let routed = match envoy {
-            None => {
-                self.deliver_to_inbox(message, answered);
-                Routed::Inbox
-            }
-            Some(sink) => {
-                let (kind, id) = (message.kind, message.message_id.clone());
-                let id8 = short(&message.source_identity).to_string();
-                let key = BodyDedup::key(&message);
-                if !self.envoy_bodies.lock().insert_at(key.clone(), now) {
-                    debug!(
-                        "Mesh {kind} {id} from {id8} already handed to the envoy; delivering the repeat to the inbox"
-                    );
-                    self.deliver_to_inbox(message, answered);
-                    Routed::Inbox
-                } else {
-                    match self.hand_to_envoy(sink.as_ref().as_ref(), message, &received) {
-                        HandOff::Taken => {
-                            debug!("Mesh {kind} {id} from {id8} handed to the envoy");
-                            Routed::Envoy
-                        }
-                        HandOff::Parked => {
-                            debug!(
-                                "Mesh {kind} {id} from {id8} parked until the sender's run in flight ends"
-                            );
-                            return;
-                        }
-                        HandOff::Refused(message, refusal) => {
-                            self.envoy_bodies.lock().forget(&key);
-                            debug!(
-                                "Mesh {kind} {id} from {id8} refused by the envoy: {}; delivering it to the inbox",
-                                refusal.reason.as_str()
-                            );
-                            self.refuse_for_envoy(*message, refusal);
-                            Routed::Inbox
-                        }
-                    }
-                }
-            }
-        };
-        self.hooks.fire(received.event(routed));
+        self.envoy_delivery
+            .deliver(message, answered, now, self, &self.hooks);
     }
 
-    /// Offers `message` to the envoy. A store-and-forward message whose sender is at
-    /// `peer_max_concurrent` (any run in flight counts, direct or held) is parked behind
-    /// that sender's earlier parked messages instead of being refused, and so is one
-    /// arriving while any are parked, so they run in the order they were fetched; past
-    /// `ENVOY_QUEUE_MAX` parked and waiting in the envoy's queue, across every sender,
-    /// it is refused as before. A message sent directly is offered once and refused
-    /// when there is no room, since its sender is waiting on the answer. Parks only once
-    /// the slot watches releases, since nothing else would ever run a parked message.
-    /// Nothing is offered while `held` is locked: a refused offer gives its reservation
-    /// back, and the release hook that runs then must find the slot's locks free.
-    fn hand_to_envoy(
-        &self,
-        sink: &dyn EnvoySink,
-        message: PeerMessage,
-        received: &ReceivedFacts,
-    ) -> HandOff {
-        let offer = |message: PeerMessage| {
-            sink.accept(EnvoyJob {
-                message,
-                reservation: None,
-            })
-        };
-        if message.via != PeerVia::StoreAndForward || self.this.get().is_none() {
-            return match offer(message.clone()) {
-                Ok(()) => HandOff::Taken,
-                Err(refusal) => HandOff::Refused(Box::new(message), refusal),
-            };
-        }
-        let identity = message.source_identity.clone();
-        let behind_others = self
-            .held
-            .lock()
-            .get(&identity)
-            .is_some_and(|queue| !queue.is_empty());
-        if !behind_others {
-            match offer(message.clone()) {
-                Ok(()) => return HandOff::Taken,
-                Err(refusal)
-                    if refusal.reason == RefusalReason::PeerConcurrency
-                        && self.limits.concurrency_room(&identity).is_some() => {}
-                Err(refusal) => return HandOff::Refused(Box::new(message), refusal),
-            }
-        }
-        let admission = self.envoy_admission.lock();
-        if self.envoy_bound_full(sink.waiting()) {
-            return HandOff::Refused(
-                Box::new(message),
-                PeerRefusal::capacity(RefusalReason::PeerConcurrency),
-            );
-        }
-        let mut held = self.held.lock();
-        held.entry(identity.clone())
-            .or_default()
-            .push_back(HeldMessage {
-                message,
-                received: received.clone(),
-            });
-        self.held_count.fetch_add(1, Ordering::SeqCst);
-        drop(held);
-        drop(admission);
-        // A run that ended between the refusal and the count above found nothing parked
-        // and scheduled nothing, so the room it left is looked at here.
-        if self.limits.concurrency_room(&identity) != Some(false) {
-            self.schedule_held(identity);
-        }
-        HandOff::Parked
-    }
-
-    /// Whether the parked messages and the `waiting` jobs in the envoy's queue leave no
-    /// place under the node-wide `ENVOY_QUEUE_MAX`.
     pub(crate) fn envoy_bound_full(&self, waiting: usize) -> bool {
-        self.held_count.load(Ordering::SeqCst) + waiting >= ENVOY_QUEUE_MAX
+        self.envoy_delivery.bound_full(waiting)
     }
 
-    /// Runs `send`, which must add one job to the envoy's queue, only if the node-wide
-    /// bound has a place for it, judged and taken under `envoy_admission` so no park or
-    /// other admission can claim the same place.
     pub(crate) fn admit_to_envoy(
         &self,
         waiting: impl FnOnce() -> usize,
         send: impl FnOnce() -> Result<(), PeerRefusal>,
     ) -> Result<(), PeerRefusal> {
-        let _admission = self.envoy_admission.lock();
-        if self.envoy_bound_full(waiting()) {
-            return Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy));
-        }
-        send()
+        self.envoy_delivery.admit(waiting, send)
     }
 
     /// Lets this slot run parked messages: a sender's run that gives its place back
@@ -1096,7 +956,7 @@ impl MeshSlot {
         self.limits
             .set_release_hook(Arc::new(move |identity: &str| {
                 if let Some(slot) = slot.upgrade()
-                    && slot.held_count.load(Ordering::SeqCst) > 0
+                    && slot.envoy_delivery.has_held()
                 {
                     slot.schedule_held(identity.to_string());
                 }
@@ -1120,110 +980,13 @@ impl MeshSlot {
         }
     }
 
-    /// Offers `identity`'s parked messages to the envoy in order until one does not fit
-    /// under the sender's cap, which waits for the next release. One the envoy refuses
-    /// for another reason (it already holds its place under the node-wide bound, so
-    /// the sender is over a ceiling or the envoy is stopping) takes the inbox path with
-    /// the typed refusal, as it would have on arrival; with no envoy attached any more
-    /// they are filed as the envoy stopping. The received hook of each fires as it
-    /// leaves. One dispatch or filing runs at a time (`held_turn`), and the message
-    /// offered stays at the front of its queue until the offer is decided, so a message
-    /// arriving meanwhile parks behind it; `held` itself is never locked across an
-    /// offer.
     fn dispatch_held(&self, identity: &str) {
-        let _turn = self.held_turn.lock();
-        loop {
-            let Some(message) = self
-                .held
-                .lock()
-                .get(identity)
-                .and_then(VecDeque::front)
-                .map(|next| next.message.clone())
-            else {
-                return;
-            };
-            let admission = self.envoy_admission.lock();
-            let offered = match self.envoy.load_full() {
-                Some(sink) => sink.accept_parked(EnvoyJob {
-                    message,
-                    reservation: None,
-                }),
-                None => Err(PeerRefusal::capacity(RefusalReason::EnvoyStopping)),
-            };
-            if let Err(refusal) = &offered
-                && refusal.reason == RefusalReason::PeerConcurrency
-                && self.limits.concurrency_room(identity).is_some()
-            {
-                return;
-            }
-            let next = {
-                let mut held = self.held.lock();
-                let Some(queue) = held.get_mut(identity) else {
-                    return;
-                };
-                let next = queue.pop_front();
-                if queue.is_empty() {
-                    held.remove(identity);
-                }
-                next
-            };
-            let Some(next) = next else {
-                return;
-            };
-            self.held_count.fetch_sub(1, Ordering::SeqCst);
-            drop(admission);
-            match offered {
-                Ok(()) => {
-                    debug!(
-                        "Mesh {} {} from {} handed to the envoy after waiting for the sender's run in flight",
-                        next.message.kind,
-                        next.message.message_id,
-                        short(identity)
-                    );
-                    self.hooks.fire(next.received.event(Routed::Envoy));
-                }
-                Err(refusal) => {
-                    debug!(
-                        "Mesh {} {} from {} refused by the envoy after waiting: {}; delivering it to the inbox",
-                        next.message.kind,
-                        next.message.message_id,
-                        short(identity),
-                        refusal.reason.as_str()
-                    );
-                    self.refuse_for_envoy(next.message, refusal);
-                    self.hooks.fire(next.received.event(Routed::Inbox));
-                }
-            }
-        }
+        self.envoy_delivery
+            .dispatch_held(identity, self, &self.hooks);
     }
 
-    /// Files every parked message to the inbox: the propagation node already handed
-    /// them over, so they are not left for a run that will not come. A stopping envoy
-    /// refuses them as it refuses its own queued jobs; `.mesh off` and a re-key file them
-    /// with one idle line each, as a job the node went away under. Waits for a dispatch
-    /// in progress, so a message is never both offered and filed.
     pub(super) fn file_held(&self, end: HeldEnd) {
-        let _turn = self.held_turn.lock();
-        let parked: Vec<HeldMessage> = {
-            let mut held = self.held.lock();
-            let parked: Vec<HeldMessage> = held.drain().flat_map(|(_, queue)| queue).collect();
-            self.held_count.fetch_sub(parked.len(), Ordering::SeqCst);
-            parked
-        };
-        for next in parked {
-            match end {
-                HeldEnd::EnvoyStopping => self.refuse_for_envoy(
-                    next.message,
-                    PeerRefusal::capacity(RefusalReason::EnvoyStopping),
-                ),
-                HeldEnd::NodeOff => self.record_envoy_fallback(next.message, LEFT_BEFORE_ENVOY_RAN),
-                HeldEnd::Rekeyed => self.record_envoy_fallback(
-                    next.message,
-                    "the session forked before the envoy could run",
-                ),
-            }
-            self.hooks.fire(next.received.event(Routed::Inbox));
-        }
+        self.envoy_delivery.file_held(end, self, &self.hooks);
     }
 
     /// The envoy refused `original` with a typed reason: it takes the inbox path and the
@@ -1323,7 +1086,7 @@ impl MeshSlot {
     ) -> Result<(), PeerRefusal> {
         let for_envoy =
             request.via == PeerVia::Direct && envoy_bound(request.kind, request.in_reply_to);
-        let Some(sink) = for_envoy.then(|| self.envoy.load_full()).flatten() else {
+        let Some(sink) = for_envoy.then(|| self.envoy_delivery.envoy()).flatten() else {
             return Ok(());
         };
         self.limits
@@ -1493,8 +1256,8 @@ impl MeshSlot {
     pub(crate) async fn answer_inbound(&self, id: &str, text: &str) -> Result<()> {
         let (store, record) = self.open_question(id, SystemTime::now())?;
         if self
-            .envoy
-            .load_full()
+            .envoy_delivery
+            .envoy()
             .is_some_and(|sink| sink.answer(id, text))
         {
             return Ok(());
@@ -1573,7 +1336,11 @@ impl MeshSlot {
     /// Refuses a dismissal while a live run holds `id`: the run's own reply would follow
     /// the refusal once the hold lapsed, so the peer would hear two answers.
     pub(crate) fn refuse_dismiss_held_by_envoy(&self, id: &str) -> Result<()> {
-        if self.envoy.load_full().is_some_and(|sink| sink.holds(id)) {
+        if self
+            .envoy_delivery
+            .envoy()
+            .is_some_and(|sink| sink.holds(id))
+        {
             return Err(dismiss_held_by_envoy(id));
         }
         Ok(())
@@ -1582,7 +1349,11 @@ impl MeshSlot {
     /// Refuses an answer that cannot go through a live run while that run holds `id`,
     /// so a verb can say so before it prints what it would have sent.
     pub(crate) fn refuse_held_by_envoy(&self, id: &str) -> Result<()> {
-        if self.envoy.load_full().is_some_and(|sink| sink.holds(id)) {
+        if self
+            .envoy_delivery
+            .envoy()
+            .is_some_and(|sink| sink.holds(id))
+        {
             return Err(answer_held_by_envoy(id));
         }
         Ok(())
@@ -1825,7 +1596,7 @@ impl MeshSlot {
     /// reply is marked as this node's own before either is delivered, so `is_from_self`
     /// never sees it filed unmarked.
     fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>) {
-        self.own_entries.lock().mark(&reply);
+        self.envoy_delivery.mark_own(&reply);
         if let Some(answered) = answered {
             self.peer_inbox.deliver(answered);
         }
@@ -2017,14 +1788,8 @@ impl MeshSlot {
         }
     }
 
-    /// Whether this node put `message` in its own inbox: its envoy's reply, or one the
-    /// person typed with `.mesh envoy answer`. Read from the marks those two producers set as
-    /// they filed, keyed on the entry's source destination and message id, which `stop`
-    /// and `rekey` leave alone, so an entry filed before a `.mesh off` or a re-key still
-    /// reads as its own and a bare slot's reply does too. Only the newest
-    /// `OWN_ENTRY_MARKS` filings are remembered.
     pub(crate) fn is_from_self(&self, message: &PeerMessage) -> bool {
-        self.own_entries.lock().contains(message)
+        self.envoy_delivery.is_from_self(message)
     }
 
     /// The inbox path: the message lands in the inbox, the model is told what arrived
@@ -2144,6 +1909,32 @@ pub(super) fn reopen_pending(store: &PendingStore) -> Vec<PendingRecord> {
             );
             Vec::new()
         }
+    }
+}
+
+impl EnvoyHost for MeshSlot {
+    fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>) {
+        MeshSlot::deliver_to_inbox(self, message, answered);
+    }
+
+    fn refuse_for_envoy(&self, message: PeerMessage, refusal: PeerRefusal) {
+        MeshSlot::refuse_for_envoy(self, message, refusal);
+    }
+
+    fn record_envoy_fallback(&self, original: PeerMessage, reason: &str) {
+        MeshSlot::record_envoy_fallback(self, original, reason);
+    }
+
+    fn concurrency_room(&self, identity: &str) -> Option<bool> {
+        self.limits.concurrency_room(identity)
+    }
+
+    fn watches_releases(&self) -> bool {
+        self.this.get().is_some()
+    }
+
+    fn schedule_held(&self, identity: String) {
+        MeshSlot::schedule_held(self, identity);
     }
 }
 

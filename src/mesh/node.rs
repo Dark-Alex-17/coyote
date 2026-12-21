@@ -1,6 +1,7 @@
 mod announces;
 mod brief_board;
 mod delivery;
+mod envoy_delivery;
 mod interfaces;
 mod names;
 mod route_hooks;
@@ -41,6 +42,7 @@ pub(crate) use delivery::{
 };
 #[cfg(test)]
 pub(crate) use delivery::{DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL};
+use envoy_delivery::{EnvoyDelivery, EnvoyHost};
 pub(crate) use interfaces::{
     DialAdvice, DialFailure, InterfaceState, InterfaceStatus, LocalEndpoint, WatchedInterface,
 };

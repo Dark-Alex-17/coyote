@@ -1522,7 +1522,7 @@ fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
     );
 
     let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
-    let delivery = source_scan::functions_named("deliver_peer_at", &roots)
+    let delivery = source_scan::functions_named("deliver", &roots)
         .expect("the delivery path is declared once");
     let delivery_span = delivery.line..delivery.line + delivery.text.lines().count();
     let field = "    envoy_bodies: parking_lot::Mutex<BodyDedup>,";
@@ -1554,7 +1554,7 @@ fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
     );
     assert!(
         strays.is_empty(),
-        "envoy_bodies is touched outside deliver_peer_at:\n{}",
+        "envoy_bodies is touched outside deliver:\n{}",
         strays.join("\n")
     );
 }
@@ -2197,8 +2197,10 @@ async fn a_refused_offer_releases_with_the_held_queue_unlocked() {
         let unlocked = Arc::clone(&unlocked);
         Arc::new(move |identity: &str| {
             if let Some(slot) = slot.upgrade() {
-                unlocked.lock().push(slot.held.try_lock().is_some());
-                if slot.held_count.load(Ordering::SeqCst) > 0 {
+                unlocked
+                    .lock()
+                    .push(slot.envoy_delivery.held.try_lock().is_some());
+                if slot.envoy_delivery.held_count.load(Ordering::SeqCst) > 0 {
                     slot.schedule_held(identity.to_string());
                 }
             }
@@ -2235,8 +2237,8 @@ async fn a_refused_offer_releases_with_the_held_queue_unlocked() {
         [true, true, true],
         "the run's own release, then the dispatch's refused offer"
     );
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
-    assert!(slot.held.lock().is_empty());
+    assert_eq!(slot.envoy_delivery.held_count.load(Ordering::SeqCst), 0);
+    assert!(slot.envoy_delivery.held.lock().is_empty());
 }
 
 /// `held_count` is what the node-wide bound reads for the parked messages, so it
@@ -2269,15 +2271,24 @@ async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
     }
 
     fn assert_held_count_exact(slot: &MeshSlot, parked: usize) {
-        let _turn = slot.held_turn.lock();
-        let queued: usize = slot.held.lock().values().map(VecDeque::len).sum();
-        assert_eq!(slot.held_count.load(Ordering::SeqCst), queued);
+        let _turn = slot.envoy_delivery.held_turn.lock();
+        let queued: usize = slot
+            .envoy_delivery
+            .held
+            .lock()
+            .values()
+            .map(VecDeque::len)
+            .sum();
+        assert_eq!(
+            slot.envoy_delivery.held_count.load(Ordering::SeqCst),
+            queued
+        );
         assert_eq!(queued, parked);
     }
 
     async fn wait_for_held_count(slot: &MeshSlot, parked: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while slot.held_count.load(Ordering::SeqCst) != parked {
+        while slot.envoy_delivery.held_count.load(Ordering::SeqCst) != parked {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the parked count never reached {parked}"
@@ -2589,14 +2600,18 @@ async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue
         .try_reserve(&identity, Instant::now())
         .unwrap();
     slot.deliver_peer(message);
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 1, "parked");
+    assert_eq!(
+        slot.envoy_delivery.held_count.load(Ordering::SeqCst),
+        1,
+        "parked"
+    );
     sink.waiting.store(ENVOY_QUEUE_MAX - 1, Ordering::SeqCst);
     drop(in_flight);
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("the parked message was never offered to the queue");
     assert!(
-        slot.envoy_admission.try_lock().is_none(),
+        slot.envoy_delivery.envoy_admission.try_lock().is_none(),
         "the move into the queue runs without the admission gate"
     );
 
@@ -2614,8 +2629,8 @@ async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue
         .expect("the admission never returned");
     assert_eq!(admitted, Err(RefusalReason::EnvoyBusy));
     assert_eq!(sink.waiting(), ENVOY_QUEUE_MAX);
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
-    assert!(slot.held.lock().is_empty());
+    assert_eq!(slot.envoy_delivery.held_count.load(Ordering::SeqCst), 0);
+    assert!(slot.envoy_delivery.held.lock().is_empty());
 }
 
 /// The store-and-forward path owes a refused sender one typed reply per identity,
@@ -17033,7 +17048,7 @@ async fn stop_interrupts_the_attached_envoy_once_and_leaves_it_attached() {
 
     assert_eq!(envoy.interrupts.load(Ordering::SeqCst), 1);
     assert!(
-        slot.envoy.load_full().is_some(),
+        slot.envoy_delivery.envoy.load_full().is_some(),
         "the envoy belongs to the session, not the node; stop leaves it attached"
     );
     assert!(!slot.stop().await.unwrap());
@@ -18825,12 +18840,15 @@ async fn only_a_rekey_that_takes_files_the_parked_messages() {
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let message = peer_message(PeerKind::Message, "m-parked", None);
     let received = ReceivedFacts::of(&message);
-    slot.held
+    slot.envoy_delivery
+        .held
         .lock()
         .entry(message.source_identity.clone())
         .or_default()
         .push_back(HeldMessage { message, received });
-    slot.held_count.fetch_add(1, Ordering::SeqCst);
+    slot.envoy_delivery
+        .held_count
+        .fetch_add(1, Ordering::SeqCst);
     let unreadable_grants_fork = fresh_instance_id();
     write_unreadable_fork_grants(&cache_dir, &unreadable_grants_fork);
 
@@ -18854,7 +18872,7 @@ async fn only_a_rekey_that_takes_files_the_parked_messages() {
         .unwrap_err();
 
         assert_eq!(
-            slot.held_count.load(Ordering::SeqCst),
+            slot.envoy_delivery.held_count.load(Ordering::SeqCst),
             1,
             "{refused}: still parked"
         );
@@ -18868,8 +18886,8 @@ async fn only_a_rekey_that_takes_files_the_parked_messages() {
     .await
     .unwrap();
 
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
-    assert!(slot.held.lock().is_empty());
+    assert_eq!(slot.envoy_delivery.held_count.load(Ordering::SeqCst), 0);
+    assert!(slot.envoy_delivery.held.lock().is_empty());
     let (envelopes, _) = slot.peer_inbox().drain();
     assert_eq!(peer_ids(&envelopes), ["m-parked"]);
     assert!(
@@ -18990,12 +19008,15 @@ async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
         slot.correlations().open(pending("q-original")).unwrap();
         let message = peer_message(PeerKind::Message, "m-parked", None);
         let received = ReceivedFacts::of(&message);
-        slot.held
+        slot.envoy_delivery
+            .held
             .lock()
             .entry(message.source_identity.clone())
             .or_default()
             .push_back(HeldMessage { message, received });
-        slot.held_count.fetch_add(1, Ordering::SeqCst);
+        slot.envoy_delivery
+            .held_count
+            .fetch_add(1, Ordering::SeqCst);
         let grants_before = runtime.serving().grants();
         let sent_threads_before = runtime.sent_threads();
         let envoy_memory_before = runtime
@@ -19065,7 +19086,7 @@ async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
             "{refused}: the inbound store is the original's file"
         );
         assert_eq!(
-            slot.held_count.load(Ordering::SeqCst),
+            slot.envoy_delivery.held_count.load(Ordering::SeqCst),
             1,
             "{refused}: still parked"
         );
