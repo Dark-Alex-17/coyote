@@ -524,14 +524,11 @@ pub(super) async fn peer_status(
 }
 
 fn say_status_progress(who: &str, destination: &str) {
-    out_text(
-        &NoticeText::from_template(
-            STATUS_PROGRESS_TEMPLATE,
-            &[("hash", &hash_after(who, destination))],
-            &[("who", who)],
-        )
-        .render(live_prefix()),
-    );
+    MeshOutput.say(NoticeText::from_template(
+        STATUS_PROGRESS_TEMPLATE,
+        &[("hash", &hash_after(who, destination))],
+        &[("who", who)],
+    ));
 }
 
 pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
