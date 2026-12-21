@@ -427,6 +427,11 @@ impl MeshSlot {
         self.brief_board.pending_progress_for_tests()
     }
 
+    #[cfg(test)]
+    pub(super) fn held_queue_free_for_tests(&self) -> bool {
+        self.held.try_lock().is_some()
+    }
+
     pub(crate) fn set_objective_override(&self, objective: Option<String>) {
         self.brief_board.set_objective_override(objective, self);
     }
