@@ -41,7 +41,6 @@ const TRANSITIONAL: &[&str] = &[
     "src/function/mesh/**",
     "src/repl/mesh.rs",
     "src/repl/mesh/**",
-    "src/repl/mesh_completion.rs",
     "src/repl/mesh_host.rs",
     "src/repl/mesh_share_vectors.rs",
     "tests/ci_workflow_invariants.rs",

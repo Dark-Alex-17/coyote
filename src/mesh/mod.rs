@@ -585,10 +585,10 @@ mod tests {
 
     /// Files the scan reads selectively: a file listed here is scanned only at the log
     /// invocations whose string literal mentions one of its markers, so a shared file's
-    /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl hosts
-    /// the completion helpers among sinks the redaction rule does not govern.
+    /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl/mesh
+    /// hosts the completion helpers among sinks the redaction rule does not govern.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
-        let completion_file = Path::new("repl").join("mesh_completion.rs");
+        let completion_file = Path::new("repl").join("mesh").join("completion.rs");
         vec![(completion_file, &[".mesh", "mesh_completion"])]
     }
 
