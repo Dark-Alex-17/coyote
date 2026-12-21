@@ -1,4 +1,5 @@
 mod announces;
+mod brief_board;
 mod delivery;
 mod interfaces;
 mod names;
@@ -23,6 +24,7 @@ use announces::{
 };
 #[cfg(all(test, unix))]
 pub(crate) use announces::{delay_next_announce_of, fail_next_announce_of};
+use brief_board::BriefBoard;
 #[cfg(all(test, unix))]
 pub(crate) use delivery::DRAINED_ON_ABANDON;
 #[cfg(all(test, unix))]
