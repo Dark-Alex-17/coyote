@@ -500,14 +500,7 @@ pub(super) async fn peer_status(
             return Ok(());
         }
     };
-    out_text(
-        &NoticeText::from_template(
-            STATUS_PROGRESS_TEMPLATE,
-            &[("hash", &hash_after(&who, &destination))],
-            &[("who", who.as_str())],
-        )
-        .render(live_prefix()),
-    );
+    say_status_progress(&who, &destination);
     result_follows();
     let card = tokio::select! {
         outcome = runtime.request_status(route) => outcome.map_err(|err| match err {
@@ -528,6 +521,14 @@ pub(super) async fn peer_status(
     };
     out_text(&render_for_human(&card, SystemTime::now()));
     Ok(())
+}
+
+fn say_status_progress(who: &str, destination: &str) {
+    MeshOutput.say(NoticeText::from_template(
+        STATUS_PROGRESS_TEMPLATE,
+        &[("hash", &hash_after(who, destination))],
+        &[("who", who)],
+    ));
 }
 
 pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
