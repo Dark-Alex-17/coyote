@@ -1,5 +1,6 @@
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
+use crate::events::Origin;
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
     ValidAccess, validate_access,
@@ -62,18 +63,16 @@ use crate::mesh::{
     human_size, listed_destination, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc,
     session_tail, short, span_text,
 };
-use crate::prompt::Prompter;
+use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
 use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::{
-    AbortSignal, NO_COLOR, drain_stale_tty_input, home_relative, tool_name_text_forced,
-    wait_user_interrupt,
+    AbortSignal, NO_COLOR, home_relative, tool_name_text_forced, wait_user_interrupt,
 };
 
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::{DateTime, Utc};
-use inquire::{Confirm, Text};
 use log::debug;
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap};
@@ -11381,10 +11380,6 @@ fn confirm_preview_or_flag(
     confirm_or_flag_showing(prompter, question, Some(preview), flag, flag_given)
 }
 
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an inquire prompt on the REPL's terminal; under the TUI the question goes to the prompter instead"
-)]
 fn confirm_or_flag_showing(
     prompter: &dyn Prompter,
     question: &str,
@@ -11393,10 +11388,8 @@ fn confirm_or_flag_showing(
     flag_given: bool,
 ) -> Result<bool> {
     #[cfg(test)]
-    if let Some(forced_tty) = prompt_script::forced_tty() {
-        return confirm_or_flag_with(question, flag, flag_given, forced_tty, |question| {
-            Some(prompt_script::next_answer(question))
-        });
+    if prompt_script::forced_tty().is_some() {
+        return confirm_on_terminal(question, flag, flag_given);
     }
     if !flag_given && crate::tui::active() {
         let answer = match preview {
@@ -11412,17 +11405,46 @@ fn confirm_or_flag_showing(
             false
         }));
     }
-    confirm_or_flag_with(
-        question,
-        flag,
-        flag_given,
-        // A test never opens a prompt on the terminal it was started from.
-        !cfg!(test) && std::io::stdin().is_terminal(),
-        |question| {
-            drain_stale_tty_input();
-            Confirm::new(question).with_default(false).prompt().ok()
-        },
+    confirm_on_terminal(question, flag, flag_given)
+}
+
+fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+    // A test never opens a prompt on the terminal it was started from.
+    let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
+    confirm_or_flag_with(question, flag, flag_given, stdin_is_tty, |question| {
+        let req = PromptRequest {
+            default: Some(serde_json::json!(false)),
+            ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
+        };
+        match ask_on_terminal(prompter.as_ref(), req) {
+            Some(PromptAnswer::Confirmed(yes)) => Some(yes),
+            _ => None,
+        }
+    })
+}
+
+/// The prompter a `.mesh` question is drawn by when the full-screen UI does not take it,
+/// with whether stdin is a terminal: `stdin_is_tty`, unless a test script forces it.
+/// Never the caller's prompter, which a headless run seats as one that refuses.
+#[expect(
+    clippy::disallowed_methods,
+    reason = "the REPL's terminal; both callers check for the full-screen UI first"
+)]
+fn terminal_prompter(stdin_is_tty: bool) -> (bool, Box<dyn Prompter>) {
+    #[cfg(test)]
+    if let Some(forced_tty) = prompt_script::forced_tty() {
+        return (forced_tty, Box::new(prompt_script::Scripted));
+    }
+    (
+        stdin_is_tty,
+        Box::new(crate::prompt::InquirePrompter::new(Default::default())),
     )
+}
+
+/// Asks `prompter` directly rather than through `crate::prompt::ask`: a terminal
+/// question publishes no prompt events. A failed prompt is `None`.
+fn ask_on_terminal(prompter: &dyn Prompter, req: PromptRequest) -> Option<PromptAnswer> {
+    prompter.prompt(req).ok()
 }
 
 pub(crate) fn confirm_or_flag_with(
@@ -11465,14 +11487,10 @@ pub(crate) const NOTHING_SENT_TAIL: &str = "{id} \"<text>\".";
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
 /// (Esc, Ctrl-C, EOF) is `None`.
-#[expect(
-    clippy::disallowed_methods,
-    reason = "an inquire prompt on the REPL's terminal; under the TUI the prompt is refused before it is drawn"
-)]
 fn prompt_answer_text(route: AnswerRoute, id: &str) -> Result<Option<String>> {
     #[cfg(test)]
-    if let Some(forced_tty) = prompt_script::forced_tty() {
-        return prompt_answer_text_with(route, id, forced_tty, prompt_script::next_text);
+    if prompt_script::forced_tty().is_some() {
+        return answer_text_on_terminal(route, id);
     }
     if crate::tui::active() {
         let (group, verb) = route.command();
@@ -11480,9 +11498,17 @@ fn prompt_answer_text(route: AnswerRoute, id: &str) -> Result<Option<String>> {
             "`.mesh {group} {verb} {id}` needs the text to send, and the full-screen UI cannot ask for it yet; pass it on the line: `.mesh {group} {verb} {id} \"<text>\"`."
         );
     }
-    prompt_answer_text_with(route, id, std::io::stdin().is_terminal(), |question| {
-        drain_stale_tty_input();
-        Text::new(question).prompt().ok()
+    answer_text_on_terminal(route, id)
+}
+
+fn answer_text_on_terminal(route: AnswerRoute, id: &str) -> Result<Option<String>> {
+    let (stdin_is_tty, prompter) = terminal_prompter(std::io::stdin().is_terminal());
+    prompt_answer_text_with(route, id, stdin_is_tty, |question| {
+        let req = PromptRequest::new(PromptAction::Input, question, Origin::detached());
+        match ask_on_terminal(prompter.as_ref(), req) {
+            Some(PromptAnswer::Text(text)) => Some(text),
+            _ => None,
+        }
     })
 }
 
@@ -11597,13 +11623,15 @@ impl MeshOutput {
 
 #[cfg(test)]
 pub(crate) mod prompt_script {
-    //! Scripted stand-in for the `.mesh` prompts. `inquire::Confirm` and `inquire::Text`
-    //! cannot run under the test harness, so while a guard is installed `confirm_or_flag`
-    //! and `prompt_answer_text` take their terminal state from the guard and answer each
-    //! prompt from a queue (one of yes/no answers, one of typed texts), or from a closure
-    //! that runs while the question stands, counting every prompt asked. The script is
-    //! process-global: tests using it must be `#[serial]`.
+    //! Scripted stand-in for the `.mesh` prompts. The inquire prompter cannot run under
+    //! the test harness, so while a guard is installed `confirm_or_flag` and
+    //! `prompt_answer_text` take their terminal state from the guard and ask `Scripted`,
+    //! which answers each prompt from a queue (one of yes/no answers, one of typed texts),
+    //! or from a closure that runs while the question stands, counting and recording each
+    //! prompt asked. The script is process-global: tests using it must be `#[serial]`.
 
+    use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
+    use anyhow::Result;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -11618,6 +11646,7 @@ pub(crate) mod prompt_script {
     static ANSWERS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
     static TEXT_ANSWERS: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
     static ANSWERER: Mutex<Option<Answerer>> = Mutex::new(None);
+    static REQUESTS: Mutex<Vec<PromptRequest>> = Mutex::new(Vec::new());
 
     /// Forces a terminal on stdin and answers the prompts from `answers`, front to back;
     /// a prompt beyond the scripted answers panics.
@@ -11673,6 +11702,10 @@ pub(crate) mod prompt_script {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .take();
+        REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         ASKED.store(0, Ordering::SeqCst);
         STATE.store(state, Ordering::SeqCst);
         ScriptGuard
@@ -11695,12 +11728,24 @@ pub(crate) mod prompt_script {
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .take();
+            REQUESTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
         }
     }
 
     /// Number of prompts asked since the script was installed.
     pub fn prompts_asked() -> usize {
         ASKED.load(Ordering::SeqCst)
+    }
+
+    /// The requests the scripted prompts were asked since the script was installed.
+    pub fn requests() -> Vec<PromptRequest> {
+        REQUESTS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone()
     }
 
     pub(super) fn forced_tty() -> Option<bool> {
@@ -11711,8 +11756,35 @@ pub(crate) mod prompt_script {
         }
     }
 
-    pub(super) fn next_answer(question: &str) -> bool {
-        ASKED.fetch_add(1, Ordering::SeqCst);
+    /// The prompter that answers every terminal prompt from the installed script.
+    #[derive(Debug)]
+    pub struct Scripted;
+
+    impl Prompter for Scripted {
+        fn prompt(&self, req: PromptRequest) -> Result<PromptAnswer> {
+            ASKED.fetch_add(1, Ordering::SeqCst);
+            REQUESTS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .push(req.clone());
+            Ok(match req.action {
+                PromptAction::Confirm => PromptAnswer::Confirmed(next_answer(&req.question)),
+                PromptAction::Input => {
+                    next_text(&req.question).map_or(PromptAnswer::Cancelled, PromptAnswer::Text)
+                }
+                other => panic!(
+                    "mesh prompt asked a {other:?} the script cannot answer: {}",
+                    req.question
+                ),
+            })
+        }
+
+        fn as_any(&self) -> &dyn std::any::Any {
+            self
+        }
+    }
+
+    fn next_answer(question: &str) -> bool {
         // Cloned out so arbitrary test code never runs under the lock.
         let answerer = ANSWERER
             .lock()
@@ -11731,8 +11803,7 @@ pub(crate) mod prompt_script {
         answers.remove(0)
     }
 
-    pub(super) fn next_text(question: &str) -> Option<String> {
-        ASKED.fetch_add(1, Ordering::SeqCst);
+    fn next_text(question: &str) -> Option<String> {
         let mut answers = TEXT_ANSWERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -16621,6 +16692,76 @@ mod tests {
             err,
             "`.mesh messaging follow-up m1` needs the text to send, and the full-screen UI cannot ask for it yet; pass it on the line: `.mesh messaging follow-up m1 \"<text>\"`."
         );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn the_terminal_confirm_asks_a_tool_less_confirm_defaulting_to_no() {
+        use crate::prompt::PromptAction;
+        let _script = prompt_script::install(&[true]);
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        assert!(confirm_or_flag(&scripted, "Send the bulletin?", "--yes", false).unwrap());
+        let [req] = prompt_script::requests().try_into().unwrap();
+        assert_eq!(req.action, PromptAction::Confirm);
+        assert_eq!(req.question, "Send the bulletin?");
+        assert_eq!(req.default, Some(serde_json::json!(false)));
+        assert_eq!(req.tool, None);
+        assert_eq!(req.help, None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn the_terminal_answer_prompt_asks_a_bare_input() {
+        use crate::prompt::PromptAction;
+        let _script = prompt_script::install_text(&[Some("typed")]);
+        prompt_answer_text(AnswerRoute::Inbound, "p1").unwrap();
+        let [req] = prompt_script::requests().try_into().unwrap();
+        assert_eq!(req.action, PromptAction::Input);
+        assert_eq!(req.question, "Your answer:");
+        assert_eq!(req.default, None);
+        assert_eq!(req.help, None);
+        assert_eq!(req.tool, None);
+    }
+
+    /// The terminal path asks its prompter directly, so no prompt event reaches the bus.
+    #[test]
+    #[serial_test::serial]
+    fn a_terminal_prompt_publishes_no_prompt_event() {
+        use crate::events::{Event, RecordingSink};
+        let sink = RecordingSink::install();
+        let _script = prompt_script::install(&[false]);
+        let scripted = crate::prompt::ScriptedPrompter::refusing();
+        let question = "terminal-confirm-q7x?";
+        assert!(!confirm_or_flag(&scripted, question, "--yes", false).unwrap());
+        assert_eq!(prompt_script::prompts_asked(), 1);
+        let published: Vec<Event> = sink
+            .drain()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, Event::PromptRequested { question: asked, .. } if asked == question)
+            })
+            .collect();
+        assert!(published.is_empty(), "{published:?}");
+    }
+
+    #[test]
+    fn production_code_draws_no_inquire_widget_of_its_own() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl")
+            .join("mesh.rs");
+        let production = source_scan::production_code(&path).join("\n");
+        for needle in [
+            concat!("Confirm", "::new"),
+            concat!("Text", "::new"),
+            concat!("use ", "inquire"),
+        ] {
+            assert!(
+                !production.contains(needle),
+                "{needle} in the production code of src/repl/mesh.rs"
+            );
+        }
     }
 
     #[test]
