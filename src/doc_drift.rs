@@ -12966,10 +12966,7 @@ mod mesh_docs {
                 &["fn forget_identity(", "fn edit_existing("][..],
             ),
             ("src/mesh/file_share/client.rs", &["fn rule_of("][..]),
-            (
-                "src/repl/mesh.rs",
-                &["fn render_pending(", "fn answer_footer("][..],
-            ),
+            ("src/repl/mesh.rs", &["fn asked_by(", "fn time_left("][..]),
         ] {
             let text = swept_text(file, &read(repo_root().join(file)));
             for marker in markers {
