@@ -589,7 +589,7 @@ mod tests {
     /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl hosts
     /// the completion helpers among sinks the redaction rule does not govern.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
-        let completion_file = Path::new("repl").join("mesh").join("completion.rs");
+        let completion_file = Path::new("repl").join("mesh_completion.rs");
         vec![(completion_file, &[".mesh", "mesh_completion"])]
     }
 
