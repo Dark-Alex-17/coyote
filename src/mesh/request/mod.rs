@@ -29,6 +29,8 @@ pub(crate) use handler::{
 pub(crate) use handler::{LibraryHandler, Reply, Settlement};
 #[cfg(test)]
 pub(crate) use link::DEFAULT_REQUEST_TIMEOUT;
+#[cfg(all(test, unix))]
+pub(crate) use link::identify;
 pub(crate) use link::{
     DEFAULT_LINK_TIMEOUT, Deadline, RequestOptions, SizeBranch, link_to, open_link, request,
     request_on_link,

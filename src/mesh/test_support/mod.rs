@@ -4,6 +4,9 @@ pub(crate) const MULTI_SEGMENT_BYTES: usize =
     rns_transport::resource::MAX_EFFICIENT_SIZE + 512 * 1024;
 
 #[cfg(unix)]
+pub(crate) mod network;
+
+#[cfg(unix)]
 use super::access::{AccessOutcome, ValidAccess, access_reply, decode_access};
 #[cfg(unix)]
 use super::announce::AnnounceAppData;
@@ -47,11 +50,6 @@ pub(crate) use super::propagation_fetch::{Delivery, InboundMessage, InboundSink}
 #[cfg(unix)]
 use super::propagation_fetch::{FETCH_TRANSFER_LIMIT_KB, GET_PATH};
 pub(crate) use super::protocol::Compatibility;
-#[cfg(all(test, unix))]
-pub(crate) use super::request::network::{
-    NodePair, Script as ResponderScript, access_body, fetch_body, hook_sink_for, installed_slot,
-    share_docs_from_a, short_options, trusting_b, wire_field, wire_status,
-};
 #[cfg(unix)]
 pub(crate) use super::request::{ACCESS_PATH, FETCH_PATH, LIST_PATH};
 #[cfg(unix)]
@@ -79,6 +77,11 @@ use crate::config::MeshConfig;
 use crate::config::Session;
 use crate::config::mesh_config::{MeshBrief, MeshRnsd};
 use crate::config::todo::TodoList;
+#[cfg(all(test, unix))]
+pub(crate) use network::{
+    NodePair, Script as ResponderScript, access_body, fetch_body, hook_sink_for, installed_slot,
+    share_docs_from_a, short_options, trusting_b, wire_field, wire_status,
+};
 
 #[cfg(unix)]
 use async_trait::async_trait;
