@@ -372,6 +372,95 @@ fn slot_setters_trim_and_treat_blank_as_cleared() {
     assert!(slot.user_brief().is_none());
 }
 
+#[test]
+fn a_blank_override_or_user_brief_serves_the_same_brief_as_none() {
+    let slot = MeshSlot::default();
+    slot.set_user_brief(Some("  ".into()));
+    assert!(slot.brief().is_none(), "no snapshot means no brief");
+
+    slot.publish(snapshot_fixture());
+    let plain = slot.brief().unwrap().text.clone();
+    slot.set_objective_override(Some(" \t".into()));
+    slot.set_user_brief(Some("\n".into()));
+    assert_eq!(slot.brief().unwrap().text, plain);
+    assert!(plain.contains("Objective: ship it"), "{plain}");
+    assert!(!plain.contains("## Note from the user"), "{plain}");
+}
+
+#[test]
+fn a_digest_racing_an_epoch_clear_never_outlives_the_clear() {
+    let digest = Digest {
+        text: "- Working on the mesh".into(),
+        generated_at: SystemTime::now(),
+        covered_messages: 4,
+    };
+    for _ in 0..300 {
+        let slot = MeshSlot::default();
+        slot.publish(snapshot_fixture());
+        let epoch = slot.digest_epoch();
+        let start = std::sync::Barrier::new(2);
+        let (published, cleared) = std::thread::scope(|scope| {
+            let publisher = scope.spawn(|| {
+                start.wait();
+                slot.publish_digest_at(epoch, digest.clone())
+            });
+            let clearer = scope.spawn(|| {
+                start.wait();
+                slot.clear_digest_for_new_epoch()
+            });
+            (publisher.join().unwrap(), clearer.join().unwrap())
+        });
+        // Whichever side won, the clear has run; a digest that was accepted must have
+        // landed before it, so nothing of it may survive.
+        assert_eq!(cleared, epoch + 1);
+        assert_eq!(slot.digest_epoch(), cleared);
+        assert!(slot.digest().is_none(), "published={published}");
+        let text = slot.brief().unwrap().text.clone();
+        assert!(!text.contains("## Digest"), "published={published}: {text}");
+        assert!(!text.contains("Working on the mesh"), "{text}");
+    }
+}
+
+#[test]
+fn a_publish_drops_a_deferred_progress_snapshot() {
+    let slot = Arc::new(MeshSlot::default());
+    let mut deferred = snapshot_fixture();
+    deferred.todo.add("deferred");
+    slot.defer_progress(deferred);
+    let pending = slot.pending_progress_for_tests().unwrap();
+    assert_eq!(pending.todo.todos.len(), 1);
+    assert!(
+        slot.snapshot().is_none(),
+        "a deferral publishes nothing by itself"
+    );
+
+    slot.publish(snapshot_fixture());
+    assert!(slot.pending_progress_for_tests().is_none());
+    assert!(slot.snapshot().unwrap().todo.todos.is_empty());
+}
+
+#[test]
+fn a_deferral_made_without_an_async_runtime_leaves_the_next_one_free_to_arm_a_timer() {
+    let slot = Arc::new(MeshSlot::default());
+    slot.defer_progress(snapshot_fixture());
+
+    let mut later = snapshot_fixture();
+    later.todo.add("later");
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .start_paused(true)
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        slot.defer_progress(later);
+        for _ in 0..3 {
+            tokio::task::yield_now().await;
+        }
+    });
+    assert!(slot.pending_progress_for_tests().is_none());
+    assert_eq!(slot.snapshot().unwrap().todo.todos.len(), 1);
+}
+
 /// The brief's card names the session and its person as `/status` does: the published
 /// session name and `mesh.person_name`, and the label you gave this session in place
 /// of its name once you give it one.
