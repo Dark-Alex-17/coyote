@@ -140,7 +140,6 @@ pub(crate) fn destination_address(
 pub(crate) mod test_support;
 
 #[cfg(test)]
-#[path = "tests/mod.rs"]
 mod scenarios;
 
 #[cfg(test)]
