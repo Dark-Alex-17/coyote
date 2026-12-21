@@ -364,7 +364,11 @@ mod tests {
             .into_iter()
             .filter(|path| !source_scan::is_test_file(path))
             .collect();
-        sources.push(src.join("function").join("mesh.rs"));
+        sources.extend(
+            source_scan::rust_files(&[&src.join("function").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path)),
+        );
         sources.push(src.join("repl").join("mesh.rs"));
         let removals = ["remove_file(", "remove_dir_all(", "remove_dir("];
         let inbox_tokens = ["inbox", "Inbox", ".staged", "Part::File"];
@@ -466,10 +470,13 @@ mod tests {
                 ));
             }
         };
-        for path in [
-            src.join("repl").join("mesh.rs"),
-            src.join("function").join("mesh.rs"),
-        ] {
+        let function_mesh = source_scan::rust_files(&[&src.join("function").join("mesh")])
+            .into_iter()
+            .filter(|path| !source_scan::is_test_file(path));
+        for path in [src.join("repl").join("mesh.rs")]
+            .into_iter()
+            .chain(function_mesh)
+        {
             scan(&path, 1, &production_code(&path));
         }
         let display_headers = ["impl fmt::Display for ", "impl std::fmt::Display for "];
@@ -614,7 +621,11 @@ mod tests {
                 sources.push(path);
             }
         }
-        sources.push(src.join("function").join("mesh.rs"));
+        sources.extend(
+            source_scan::rust_files(&[&src.join("function").join("mesh")])
+                .into_iter()
+                .filter(|path| !source_scan::is_test_file(path)),
+        );
         sources.push(src.join("repl").join("mesh.rs"));
         for (suffix, _) in literal_filtered_sources() {
             sources.push(src.join(suffix));
