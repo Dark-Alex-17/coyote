@@ -1326,6 +1326,35 @@ fn the_envoy_window_forgets_a_body_past_its_horizon() {
     );
 }
 
+/// The window records a body when it arrives, not when the envoy takes it, so a body
+/// that waited parked and was then handed over is filed, not run again, when it
+/// returns by store-and-forward.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_body_handed_to_the_envoy_is_filed_not_run_again_when_it_returns() {
+    let slot = Arc::new(MeshSlot::default());
+    one_run_per_sender(&slot);
+    let envoy = PlaceKeepingEnvoy::attach(&slot);
+    slot.watch_releases();
+    let identity = hex_lower(&PEER_IDENTITY);
+    let stored = stored_from(&identity, "m-parked");
+    let in_flight = slot
+        .limits()
+        .try_reserve(&identity, Instant::now())
+        .unwrap();
+
+    slot.deliver_peer(stored.clone());
+    assert!(envoy.taken_ids().is_empty());
+    assert_eq!(slot.peer_inbox().len(), 0, "parked, not filed");
+    drop(in_flight);
+    envoy.wait_for_taken(1).await;
+    slot.deliver_peer(stored);
+
+    assert_eq!(envoy.taken_ids(), ["m-parked"]);
+    let (envelopes, _) = slot.peer_inbox().drain();
+    assert_eq!(peer_ids(&envelopes), ["m-parked"]);
+    assert_eq!(peer_of(&envelopes[0]).via, PeerVia::StoreAndForward);
+}
+
 /// An inline file is staged and so claims nothing; only a reference the sender left
 /// for this node to fetch is remembered, on the envoy route and the inbox route alike.
 #[cfg(unix)]
@@ -1493,7 +1522,7 @@ fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
     );
 
     let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
-    let delivery = source_scan::functions_named("deliver_peer_at", &roots)
+    let delivery = source_scan::functions_named("deliver", &roots)
         .expect("the delivery path is declared once");
     let delivery_span = delivery.line..delivery.line + delivery.text.lines().count();
     let field = "    envoy_bodies: parking_lot::Mutex<BodyDedup>,";
@@ -1525,7 +1554,7 @@ fn the_envoy_window_is_held_in_memory_alone_and_touched_only_on_delivery() {
     );
     assert!(
         strays.is_empty(),
-        "envoy_bodies is touched outside deliver_peer_at:\n{}",
+        "envoy_bodies is touched outside deliver:\n{}",
         strays.join("\n")
     );
 }
@@ -2168,8 +2197,10 @@ async fn a_refused_offer_releases_with_the_held_queue_unlocked() {
         let unlocked = Arc::clone(&unlocked);
         Arc::new(move |identity: &str| {
             if let Some(slot) = slot.upgrade() {
-                unlocked.lock().push(slot.held.try_lock().is_some());
-                if slot.held_count.load(Ordering::SeqCst) > 0 {
+                unlocked
+                    .lock()
+                    .push(slot.envoy_delivery.held.try_lock().is_some());
+                if slot.envoy_delivery.held_count.load(Ordering::SeqCst) > 0 {
                     slot.schedule_held(identity.to_string());
                 }
             }
@@ -2206,8 +2237,8 @@ async fn a_refused_offer_releases_with_the_held_queue_unlocked() {
         [true, true, true],
         "the run's own release, then the dispatch's refused offer"
     );
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
-    assert!(slot.held.lock().is_empty());
+    assert_eq!(slot.envoy_delivery.held_count.load(Ordering::SeqCst), 0);
+    assert!(slot.envoy_delivery.held.lock().is_empty());
 }
 
 /// `held_count` is what the node-wide bound reads for the parked messages, so it
@@ -2240,15 +2271,24 @@ async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
     }
 
     fn assert_held_count_exact(slot: &MeshSlot, parked: usize) {
-        let _turn = slot.held_turn.lock();
-        let queued: usize = slot.held.lock().values().map(VecDeque::len).sum();
-        assert_eq!(slot.held_count.load(Ordering::SeqCst), queued);
+        let _turn = slot.envoy_delivery.held_turn.lock();
+        let queued: usize = slot
+            .envoy_delivery
+            .held
+            .lock()
+            .values()
+            .map(VecDeque::len)
+            .sum();
+        assert_eq!(
+            slot.envoy_delivery.held_count.load(Ordering::SeqCst),
+            queued
+        );
         assert_eq!(queued, parked);
     }
 
     async fn wait_for_held_count(slot: &MeshSlot, parked: usize) {
         let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        while slot.held_count.load(Ordering::SeqCst) != parked {
+        while slot.envoy_delivery.held_count.load(Ordering::SeqCst) != parked {
             assert!(
                 std::time::Instant::now() < deadline,
                 "the parked count never reached {parked}"
@@ -2304,6 +2344,193 @@ async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
         3,
         "the three still parked were filed"
     );
+}
+
+/// An envoy that takes a job only while its sender has a run place free, keeping that
+/// place until the test finishes the run, and notes each job it takes with whether the
+/// slot's held queue was unlocked as it took it.
+struct PlaceKeepingEnvoy {
+    slot: Weak<MeshSlot>,
+    taken: parking_lot::Mutex<Vec<(String, bool)>>,
+    places: parking_lot::Mutex<VecDeque<crate::mesh::limits::Reservation>>,
+}
+
+impl PlaceKeepingEnvoy {
+    fn attach(slot: &Arc<MeshSlot>) -> Arc<Self> {
+        let envoy = Arc::new(Self {
+            slot: Arc::downgrade(slot),
+            taken: parking_lot::Mutex::default(),
+            places: parking_lot::Mutex::default(),
+        });
+        slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+        envoy
+    }
+
+    fn taken_ids(&self) -> Vec<String> {
+        self.taken.lock().iter().map(|(id, _)| id.clone()).collect()
+    }
+
+    /// Ends the oldest run still holding its place, so the release hook can hand the
+    /// sender's next parked message over.
+    fn finish_oldest(&self) {
+        let place = self.places.lock().pop_front();
+        assert!(place.is_some(), "no run holds a place");
+        drop(place);
+    }
+
+    async fn wait_for_taken(&self, count: usize) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while self.taken.lock().len() < count {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the envoy never took {count} jobs: {:?}",
+                self.taken_ids()
+            );
+            sleep(Duration::from_millis(10)).await;
+        }
+    }
+}
+
+impl EnvoySink for PlaceKeepingEnvoy {
+    fn accept(&self, job: EnvoyJob) -> Result<(), PeerRefusal> {
+        let slot = self.slot.upgrade().expect("the test holds the slot");
+        let place = slot
+            .limits()
+            .try_reserve(&job.message.source_identity, Instant::now())?;
+        let unlocked = slot.held_queue_free_for_tests();
+        self.taken.lock().push((job.message.message_id, unlocked));
+        self.places.lock().push_back(place);
+        Ok(())
+    }
+
+    fn answer(&self, _: &str, _: &str) -> bool {
+        false
+    }
+
+    fn holds(&self, _: &str) -> bool {
+        false
+    }
+
+    fn interrupt(&self) {}
+}
+
+fn stored_from(identity: &str, id: &str) -> PeerMessage {
+    let mut message = peer_message(PeerKind::Message, id, None);
+    message.source_identity = identity.to_string();
+    message.via = PeerVia::StoreAndForward;
+    message
+}
+
+fn one_run_per_sender(slot: &MeshSlot) {
+    slot.limits().configure(PeerLimitConfig {
+        concurrency: 1,
+        messages_per_hour: 0,
+        ..PeerLimitConfig::default()
+    });
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_store_and_forward_messages_reach_the_envoy_in_arrival_order() {
+    let slot = Arc::new(MeshSlot::default());
+    one_run_per_sender(&slot);
+    let envoy = PlaceKeepingEnvoy::attach(&slot);
+    slot.watch_releases();
+    let identity = hex_lower(&PEER_IDENTITY);
+    let in_flight = slot
+        .limits()
+        .try_reserve(&identity, Instant::now())
+        .unwrap();
+
+    for id in ["fifo-0", "fifo-1", "fifo-2"] {
+        slot.deliver_peer(stored_from(&identity, id));
+    }
+    assert!(envoy.taken_ids().is_empty());
+    drop(in_flight);
+    envoy.wait_for_taken(1).await;
+    envoy.finish_oldest();
+    envoy.wait_for_taken(2).await;
+    envoy.finish_oldest();
+    envoy.wait_for_taken(3).await;
+
+    assert_eq!(envoy.taken_ids(), ["fifo-0", "fifo-1", "fifo-2"]);
+    assert_eq!(slot.peer_inbox().len(), 0, "nothing was filed");
+}
+
+/// A sender's parked messages wait only on that sender's runs: one sender's place
+/// coming free hands over its own queue while the other's stays parked.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn held_queues_of_two_senders_are_dispatched_independently() {
+    let slot = Arc::new(MeshSlot::default());
+    one_run_per_sender(&slot);
+    let envoy = PlaceKeepingEnvoy::attach(&slot);
+    slot.watch_releases();
+    let (a, b) = (hex_lower(&[0x4a; 16]), hex_lower(&[0x4b; 16]));
+    let a_in_flight = slot.limits().try_reserve(&a, Instant::now()).unwrap();
+    let b_in_flight = slot.limits().try_reserve(&b, Instant::now()).unwrap();
+
+    for n in 0..2 {
+        slot.deliver_peer(stored_from(&a, &format!("a-{n}")));
+        slot.deliver_peer(stored_from(&b, &format!("b-{n}")));
+    }
+    drop(b_in_flight);
+    envoy.wait_for_taken(1).await;
+    envoy.finish_oldest();
+    envoy.wait_for_taken(2).await;
+    assert_eq!(envoy.taken_ids(), ["b-0", "b-1"], "a's queue stays parked");
+    envoy.finish_oldest();
+
+    drop(a_in_flight);
+    envoy.wait_for_taken(3).await;
+    envoy.finish_oldest();
+    envoy.wait_for_taken(4).await;
+
+    assert_eq!(envoy.taken_ids(), ["b-0", "b-1", "a-0", "a-1"]);
+    assert_eq!(slot.peer_inbox().len(), 0, "nothing was filed");
+}
+
+/// `held` is never locked across an offer, taken or refused: an offer the envoy takes
+/// on arrival, over a link or by store-and-forward, finds it free.
+#[test]
+fn an_offer_taken_on_arrival_runs_with_the_held_queue_unlocked() {
+    let slot = Arc::new(MeshSlot::default());
+    slot.limits().configure(PeerLimitConfig {
+        concurrency: 2,
+        messages_per_hour: 0,
+        ..PeerLimitConfig::default()
+    });
+    let envoy = PlaceKeepingEnvoy::attach(&slot);
+    slot.watch_releases();
+
+    slot.deliver_peer(peer_message(PeerKind::Message, "direct-0", None));
+    slot.deliver_peer(stored_from(&hex_lower(&PEER_IDENTITY), "stored-0"));
+
+    assert_eq!(
+        *envoy.taken.lock(),
+        [
+            ("direct-0".to_string(), true),
+            ("stored-0".to_string(), true)
+        ]
+    );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_parked_offer_taken_on_dispatch_runs_with_the_held_queue_unlocked() {
+    let slot = Arc::new(MeshSlot::default());
+    one_run_per_sender(&slot);
+    let envoy = PlaceKeepingEnvoy::attach(&slot);
+    slot.watch_releases();
+    let identity = hex_lower(&PEER_IDENTITY);
+    let in_flight = slot
+        .limits()
+        .try_reserve(&identity, Instant::now())
+        .unwrap();
+
+    slot.deliver_peer(stored_from(&identity, "parked-0"));
+    assert!(envoy.taken_ids().is_empty());
+    drop(in_flight);
+    envoy.wait_for_taken(1).await;
+
+    assert_eq!(*envoy.taken.lock(), [("parked-0".to_string(), true)]);
 }
 
 /// A parked message moving into the queue keeps its place until it is counted there:
@@ -2373,14 +2600,18 @@ async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue
         .try_reserve(&identity, Instant::now())
         .unwrap();
     slot.deliver_peer(message);
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 1, "parked");
+    assert_eq!(
+        slot.envoy_delivery.held_count.load(Ordering::SeqCst),
+        1,
+        "parked"
+    );
     sink.waiting.store(ENVOY_QUEUE_MAX - 1, Ordering::SeqCst);
     drop(in_flight);
     entered_rx
         .recv_timeout(Duration::from_secs(10))
         .expect("the parked message was never offered to the queue");
     assert!(
-        slot.envoy_admission.try_lock().is_none(),
+        slot.envoy_delivery.envoy_admission.try_lock().is_none(),
         "the move into the queue runs without the admission gate"
     );
 
@@ -2398,8 +2629,8 @@ async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue
         .expect("the admission never returned");
     assert_eq!(admitted, Err(RefusalReason::EnvoyBusy));
     assert_eq!(sink.waiting(), ENVOY_QUEUE_MAX);
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
-    assert!(slot.held.lock().is_empty());
+    assert_eq!(slot.envoy_delivery.held_count.load(Ordering::SeqCst), 0);
+    assert!(slot.envoy_delivery.held.lock().is_empty());
 }
 
 /// The store-and-forward path owes a refused sender one typed reply per identity,
@@ -3038,6 +3269,36 @@ fn is_from_self_marks_what_the_bare_slot_files_and_nothing_delivered_raw() {
     assert!(!slot.is_from_self(&original), "{original:?}");
     assert_eq!(peer_payload(&envelopes[2]), &raw);
     assert!(!slot.is_from_self(&raw), "{raw:?}");
+}
+
+/// A parked message filed when the envoy stops is the peer's, like any message the
+/// envoy refused; only the reply the slot mints for an exchange is marked as its own.
+#[test]
+fn is_from_self_leaves_a_parked_message_filed_by_a_stopping_envoy_unmarked() {
+    let slot = Arc::new(MeshSlot::default());
+    one_run_per_sender(&slot);
+    PlaceKeepingEnvoy::attach(&slot);
+    slot.watch_releases();
+    let identity = hex_lower(&PEER_IDENTITY);
+    let in_flight = slot
+        .limits()
+        .try_reserve(&identity, Instant::now())
+        .unwrap();
+    slot.deliver_peer(stored_from(&identity, "m-parked"));
+    assert_eq!(slot.peer_inbox().len(), 0, "parked, not filed");
+
+    slot.clear_envoy();
+    drop(in_flight);
+    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "answer");
+
+    let (envelopes, _) = slot.peer_inbox().drain();
+    assert_eq!(envelopes.len(), 3, "{envelopes:?}");
+    let parked = peer_payload(&envelopes[0]);
+    assert_eq!(parked.message_id, "m-parked");
+    assert!(!slot.is_from_self(parked), "{parked:?}");
+    let reply = peer_payload(&envelopes[2]);
+    assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
+    assert!(slot.is_from_self(reply), "{reply:?}");
 }
 
 /// A peer that answers one of our replies could echo its id back under its own
@@ -16787,7 +17048,7 @@ async fn stop_interrupts_the_attached_envoy_once_and_leaves_it_attached() {
 
     assert_eq!(envoy.interrupts.load(Ordering::SeqCst), 1);
     assert!(
-        slot.envoy.load_full().is_some(),
+        slot.envoy_delivery.envoy.load_full().is_some(),
         "the envoy belongs to the session, not the node; stop leaves it attached"
     );
     assert!(!slot.stop().await.unwrap());
@@ -18579,12 +18840,15 @@ async fn only_a_rekey_that_takes_files_the_parked_messages() {
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let message = peer_message(PeerKind::Message, "m-parked", None);
     let received = ReceivedFacts::of(&message);
-    slot.held
+    slot.envoy_delivery
+        .held
         .lock()
         .entry(message.source_identity.clone())
         .or_default()
         .push_back(HeldMessage { message, received });
-    slot.held_count.fetch_add(1, Ordering::SeqCst);
+    slot.envoy_delivery
+        .held_count
+        .fetch_add(1, Ordering::SeqCst);
     let unreadable_grants_fork = fresh_instance_id();
     write_unreadable_fork_grants(&cache_dir, &unreadable_grants_fork);
 
@@ -18608,7 +18872,7 @@ async fn only_a_rekey_that_takes_files_the_parked_messages() {
         .unwrap_err();
 
         assert_eq!(
-            slot.held_count.load(Ordering::SeqCst),
+            slot.envoy_delivery.held_count.load(Ordering::SeqCst),
             1,
             "{refused}: still parked"
         );
@@ -18622,8 +18886,8 @@ async fn only_a_rekey_that_takes_files_the_parked_messages() {
     .await
     .unwrap();
 
-    assert_eq!(slot.held_count.load(Ordering::SeqCst), 0);
-    assert!(slot.held.lock().is_empty());
+    assert_eq!(slot.envoy_delivery.held_count.load(Ordering::SeqCst), 0);
+    assert!(slot.envoy_delivery.held.lock().is_empty());
     let (envelopes, _) = slot.peer_inbox().drain();
     assert_eq!(peer_ids(&envelopes), ["m-parked"]);
     assert!(
@@ -18744,12 +19008,15 @@ async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
         slot.correlations().open(pending("q-original")).unwrap();
         let message = peer_message(PeerKind::Message, "m-parked", None);
         let received = ReceivedFacts::of(&message);
-        slot.held
+        slot.envoy_delivery
+            .held
             .lock()
             .entry(message.source_identity.clone())
             .or_default()
             .push_back(HeldMessage { message, received });
-        slot.held_count.fetch_add(1, Ordering::SeqCst);
+        slot.envoy_delivery
+            .held_count
+            .fetch_add(1, Ordering::SeqCst);
         let grants_before = runtime.serving().grants();
         let sent_threads_before = runtime.sent_threads();
         let envoy_memory_before = runtime
@@ -18819,7 +19086,7 @@ async fn a_rekey_refused_at_any_step_leaves_the_previous_scope_in_place() {
             "{refused}: the inbound store is the original's file"
         );
         assert_eq!(
-            slot.held_count.load(Ordering::SeqCst),
+            slot.envoy_delivery.held_count.load(Ordering::SeqCst),
             1,
             "{refused}: still parked"
         );
