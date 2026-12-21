@@ -20889,8 +20889,13 @@ mod tests {
                 ("src/mesh/node.rs", 2),
                 ("src/repl/idle.rs", 1),
             ] {
-                let source = read_source(Path::new(file));
-                let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+                let code = if file == "src/mesh/message.rs" {
+                    source_scan::module_text(Path::new("src/mesh"), "message")
+                } else {
+                    let source = read_source(Path::new(file));
+                    let code = source.split("\n#[cfg(test)]\nmod tests").next().unwrap();
+                    code.to_string()
+                };
                 assert_eq!(
                     code.matches("propagation_node_for(").count()
                         - usize::from(file.ends_with("node.rs")),
