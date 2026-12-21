@@ -731,8 +731,8 @@ fn all_test_step(steps: &[Value]) -> usize {
 }
 
 /// The relay scenario table in the main test step carries the relay scenarios the Scripts
-/// job no longer runs inline, so on the macOS leg it runs under /bin/bash 3.2, the bash
-/// the README one-liner lands in on a Mac. An empty value elsewhere means the PATH bash.
+/// job does not run inline, so on the macOS leg it runs under /bin/bash 3.2, the bash the
+/// README one-liner lands in on a Mac. An empty value elsewhere means the PATH bash.
 #[test]
 fn the_macos_test_leg_runs_the_relay_table_under_bin_bash() {
     let Some(ci) = workflow("ci.yaml") else {
@@ -1311,7 +1311,7 @@ fn the_windows_smoke_keeps_the_checks_its_rows_do_not_make() {
     }
 }
 
-/// What the relay scenario table must do for a row the Scripts job no longer runs inline
+/// What the relay scenario table must do for a row the Scripts job does not run inline
 /// under PowerShell.
 enum Ps1Expectation {
     /// The Windows smoke dropped the scenario because the ps1 executor runs the row.
@@ -1322,7 +1322,7 @@ enum Ps1Expectation {
     Unchecked,
 }
 
-/// The Scripts job no longer runs these relay scenarios inline; the relay scenario table
+/// The Scripts job does not run these relay scenarios inline; the relay scenario table
 /// does, so each row must exist and keep the PowerShell coverage the Windows smoke relies on.
 #[test]
 fn the_scenarios_the_scripts_job_delegated_have_table_rows() {

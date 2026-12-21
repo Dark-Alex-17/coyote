@@ -10,7 +10,7 @@
 //!   stages, refusal and version-refusal decoding. Rust only, every platform.
 //! - `link_vectors`: what only shows on a live link (size branches, the inbound caps,
 //!   handler slots and timeouts, response correlation, version marks), run over the loopback
-//!   fixtures of `request::tests::network`. The table is declared everywhere so its rows are
+//!   fixtures of `test_support::network`. The table is declared everywhere so its rows are
 //!   listed on every platform; the executor is `#[cfg(unix)]` with the fixtures it drives.
 //! - `share_vectors`: the wire-path grammar and the decoders that reuse it, the share set and
 //!   the grant store on a share root built per row, the `/list` and `/fetch` handlers driven
@@ -25,7 +25,7 @@
 //! - `live_vectors`: the file-sharing surface as two nodes see it: the list, access, decision
 //!   and fetch cycle, access admission, the requester's reading of fetch replies, symlinks
 //!   under the share root and the grant a reference attachment lends, run over the loopback
-//!   node pair of `request::tests::network`. The table is declared everywhere so its rows are
+//!   node pair of `test_support::network`. The table is declared everywhere so its rows are
 //!   listed on every platform; the executor is `#[cfg(unix)]` with the fixtures it drives.
 //! - `crate::repl::mesh_share_vectors`: the REPL's attachment predicate over a share root
 //!   built per row (`Attachment`). Defined beside the predicate because its rows build the

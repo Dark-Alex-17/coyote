@@ -60,8 +60,8 @@
 //! receives. What it sends or broadcasts is gated by plain `authorize` and does not change
 //! with the setting.
 //!
-//! The store-and-forward peer-MESSAGE path (`src/mesh/message.rs`) and ACCESS path
-//! (`src/mesh/access.rs`) judge through `authorize_origin` and mark like the link, knock
+//! The store-and-forward peer-MESSAGE path (`src/mesh/message/inbound.rs`) and ACCESS path
+//! (`src/mesh/access.rs`) judge through `admit_stored_origin` and mark like the link, knock
 //! and announce paths: a rotated peer's stored message or access request is served or
 //! dropped by the same verdict and earns the same line.
 //!
