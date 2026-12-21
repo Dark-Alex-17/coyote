@@ -56,12 +56,15 @@ pub use handlers::*;
 pub(crate) use results::*;
 
 #[cfg(test)]
+#[path = "tests/peer_text_prefix_tests.rs"]
 mod peer_text_prefix_tests;
 
 #[cfg(test)]
+#[path = "tests/no_answer_tests.rs"]
 mod no_answer_tests;
 
 #[cfg(test)]
+#[path = "tests/naming_tests.rs"]
 mod naming_tests;
 
 #[cfg(test)]
