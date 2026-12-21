@@ -7249,8 +7249,11 @@ mod tests {
     fn slot_stderr_lines_spell_hints_in_a_prefix_set_after_the_slot_was_built() {
         let slot = MeshSlot::default();
         slot.command_prefix().store(CommandPrefix::Slash);
-        let rendered =
-            Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234").render();
+        let rendered = Notification::new(
+            Source::Knock,
+            "abcd1234 asks; run .mesh access trust abcd1234",
+        )
+        .render();
         let mut out = Vec::new();
         write_lines(
             &rendered.render_notification_lines(slot.notifier.stderr.prefix().load()),
@@ -7258,7 +7261,7 @@ mod tests {
         );
         assert_eq!(
             out,
-            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+            b"[mesh:request] abcd1234 asks; run /mesh access trust abcd1234\n"
         );
     }
 

@@ -587,10 +587,13 @@ mod tests {
     fn write_lines_spells_command_hints_in_the_given_prefix() {
         assert_eq!(
             written(
-                Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234"),
+                Notification::new(
+                    Source::Knock,
+                    "abcd1234 asks; run .mesh access trust abcd1234"
+                ),
                 CommandPrefix::Slash
             ),
-            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+            b"[mesh:request] abcd1234 asks; run /mesh access trust abcd1234\n"
         );
     }
 
@@ -601,10 +604,13 @@ mod tests {
         live.store(CommandPrefix::Slash);
         assert_eq!(
             written(
-                Notification::new(Source::Knock, "abcd1234 asks; run .mesh trust abcd1234"),
+                Notification::new(
+                    Source::Knock,
+                    "abcd1234 asks; run .mesh access trust abcd1234"
+                ),
                 notifier.prefix().load()
             ),
-            b"[mesh:request] abcd1234 asks; run /mesh trust abcd1234\n"
+            b"[mesh:request] abcd1234 asks; run /mesh access trust abcd1234\n"
         );
     }
 
