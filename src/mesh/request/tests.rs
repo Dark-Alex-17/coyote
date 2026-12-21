@@ -286,12 +286,17 @@ fn no_access_is_named_at_exactly_one_site_outside_the_error_module() {
         let in_message_module = path
             .parent()
             .is_some_and(|dir| dir.ends_with("mesh/message"));
-        if name == "error.rs" || in_message_module || source_scan::is_test_file(&path) {
+        let in_node_module = path.parent().is_some_and(|dir| dir.ends_with("mesh/node"));
+        if name == "error.rs"
+            || in_message_module
+            || in_node_module
+            || source_scan::is_test_file(&path)
+        {
             continue;
         }
-        let production = &if name == "message.rs" {
+        let production = &if name == "message.rs" || name == "node.rs" {
             let mesh = path.parent().unwrap();
-            source_scan::module_text(mesh, "message")
+            source_scan::module_text(mesh, name.trim_end_matches(".rs"))
         } else {
             source_scan::production_code(&path).join("\n")
         };

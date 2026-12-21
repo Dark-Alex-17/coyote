@@ -9396,7 +9396,7 @@ mod mesh_docs {
     /// its format strings are read here.
     #[test]
     fn the_return_line_is_built_from_the_pieces_doc_drift_quotes() {
-        let body = fn_body("src/mesh/node.rs", "return_line");
+        let body = fn_body("src/mesh/node/slot.rs", "return_line");
         for format in [
             "\"{RETURN_LINE_FROM}{}\", age_text(now, sent)",
             "\"{RETURN_LINE_FROM}an unknown time\"",
@@ -9405,7 +9405,7 @@ mod mesh_docs {
         ] {
             assert!(
                 formats(&body, format),
-                "src/mesh/node.rs's return_line no longer formats {format}, the order doc_drift splices the pieces in"
+                "src/mesh/node/slot.rs's return_line no longer formats {format}, the order doc_drift splices the pieces in"
             );
         }
     }
@@ -11349,7 +11349,7 @@ mod mesh_docs {
                 ".await?;",
             ],
         );
-        let tracked = method_body("src/mesh/node.rs", "send_tracked");
+        let tracked = method_body("src/mesh/node/slot.rs", "send_tracked");
         assert_in_squeezed_source_order(
             "send_tracked",
             &tracked,
@@ -11578,18 +11578,18 @@ mod mesh_docs {
             "access_not_a_question no longer quotes the id as typed:\n{access_source}"
         );
         assert!(
-            method_body("src/mesh/node.rs", "refuse_dismiss_held_by_envoy")
+            method_body("src/mesh/node/slot.rs", "refuse_dismiss_held_by_envoy")
                 .contains("return Err(dismiss_held_by_envoy(id));"),
             "refuse_dismiss_held_by_envoy no longer words the hold with dismiss_held_by_envoy"
         );
-        let held_source = fn_body("src/mesh/node.rs", "dismiss_held_by_envoy");
+        let held_source = fn_body("src/mesh/node/delivery.rs", "dismiss_held_by_envoy");
         assert!(
             held_source.contains(r#"&[("id", id)]"#),
             "dismiss_held_by_envoy no longer quotes the id as typed:\n{held_source}"
         );
         assert_in_source_order(
             "dismiss_inbound",
-            &method_body("src/mesh/node.rs", "dismiss_inbound"),
+            &method_body("src/mesh/node/slot.rs", "dismiss_inbound"),
             &[
                 "Err(decline_not_told(",
                 "&self.who(&record.peer_identity, &record.peer_destination),",
@@ -11600,7 +11600,7 @@ mod mesh_docs {
         // The order the doc_drift page checks splice the two pieces and the error in.
         assert_in_squeezed_source_order(
             "decline_not_told",
-            &fn_body("src/mesh/node.rs", "decline_not_told"),
+            &fn_body("src/mesh/node/delivery.rs", "decline_not_told"),
             &[
                 "DECLINE_NOT_TOLD_LEAD,",
                 r#"&[("name", name)]"#,
@@ -11609,17 +11609,18 @@ mod mesh_docs {
                 r#"&[("short", short(id)), ("id", id)],"#,
             ],
         );
-        let race_source = fn_body("src/mesh/node.rs", "already_closed");
+        let race_source = fn_body("src/mesh/node/delivery.rs", "already_closed");
         assert!(
             race_source.contains(r#"&[("id", id)]"#),
             "already_closed no longer quotes the id as typed:\n{race_source}"
         );
         assert!(
-            method_body("src/mesh/node.rs", "open_question").contains("bail!(already_closed(id))"),
+            method_body("src/mesh/node/slot.rs", "open_question")
+                .contains("bail!(already_closed(id))"),
             "open_question no longer words a question gone under the verb with the race sentence"
         );
         assert!(
-            fn_body("src/mesh/node.rs", "take_question")
+            fn_body("src/mesh/node/delivery.rs", "take_question")
                 .contains("bail!(already_closed(&record.id))"),
             "take_question no longer words a question taken by another process with the race sentence"
         );
@@ -11643,7 +11644,7 @@ mod mesh_docs {
                 && all_source.contains("stayed.push(record.id.clone())"),
             "dismiss_all no longer tells the race apart by its typed marker and leaves it uncounted:\n{all_source}"
         );
-        let sweep_source = method_body("src/mesh/node.rs", "sweep_expired_pending");
+        let sweep_source = method_body("src/mesh/node/slot.rs", "sweep_expired_pending");
         assert!(
             sweep_source.contains("self.announce_expired(expired)"),
             "sweep_expired_pending no longer announces what it pruned through announce_expired:\n{sweep_source}"
@@ -11651,7 +11652,7 @@ mod mesh_docs {
         // The order the doc_drift page checks splice each kind's pieces in.
         assert_in_squeezed_source_order(
             "announce_expired",
-            &method_body("src/mesh/node.rs", "announce_expired"),
+            &method_body("src/mesh/node/slot.rs", "announce_expired"),
             &[
                 "InboundKind::Question => (EXPIRED_QUESTION_LEAD, EXPIRED_QUESTION_TAIL),",
                 "InboundKind::Access => (EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL),",
@@ -11663,7 +11664,7 @@ mod mesh_docs {
             ],
         );
         assert!(
-            fn_body("src/mesh/node.rs", "sweep_pending").contains("HEARTBEAT_SECS"),
+            fn_body("src/mesh/node/tasks.rs", "sweep_pending").contains("HEARTBEAT_SECS"),
             "sweep_pending no longer ticks on HEARTBEAT_SECS, so the `once an hour` the doc_drift page checks hold the wiki to has no code behind it"
         );
         assert!(
@@ -12927,7 +12928,7 @@ mod mesh_docs {
         // cut the file at the first one would never read them.
         for (file, markers) in [
             (
-                "src/mesh/node.rs",
+                "src/mesh/node/slot.rs",
                 &["fn record_human_reply(", "fn announce_expired("][..],
             ),
             (
@@ -13550,7 +13551,7 @@ mod mesh_docs {
     /// a propagation node is named by its label, and a public hub's ingress hold is told with
     /// the relay you run as the supported roaming shape; each as the source words it.
     /// The doc_drift page checks outside this module hold the Commands page to the late-link
-    /// line itself, and the src/mesh/node.rs test
+    /// line itself, and the src/mesh/node/tests.rs test
     /// a_propagation_node_is_labelled_by_its_short_hash_and_whether_it_is_configured holds
     /// the label the Commands page quotes.
     #[test]
@@ -13597,14 +13598,14 @@ mod mesh_docs {
     /// farewell paragraph of Mesh.md says.
     #[test]
     fn the_farewell_paragraph_says_a_session_never_reads_its_own_farewell() {
-        let node = production_source("src/mesh/node.rs");
+        let node = crate::source_scan::module_text(&repo_root().join("src").join("mesh"), "node");
         for piece in [
             "Mesh cleared the farewell filed for this session's own destination {}; it has joined again",
             "for this session's own destination {dest8} ignored: this session is running",
         ] {
             assert!(
                 node.contains(piece),
-                "src/mesh/node.rs no longer says {piece:?}; update Mesh.md and this test"
+                "the src/mesh/node module no longer says {piece:?}; update Mesh.md and this test"
             );
         }
         let Some(wiki) = wiki_dir() else { return };
