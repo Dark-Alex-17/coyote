@@ -205,13 +205,9 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
                 eprintln!("{warning}");
             }
             let copied = copy_host_files(&name, config_override.content())?;
-            if let Some(warning) = post_copy_warning(
-                &name,
-                &config_dir,
-                &mesh_plan,
-                config_override.content().is_some(),
-                &copied.config_override,
-            ) {
+            if let Some(warning) =
+                post_copy_warning(&name, &config_dir, &mesh_plan, &copied.config_override)
+            {
                 eprintln!("{warning}");
             }
         }
@@ -1494,8 +1490,10 @@ fn build_create_args(
 /// What `copy_host_files` did with a replacement for the sandbox's config.yaml.
 #[derive(Debug)]
 enum OverrideOutcome {
-    /// No replacement was asked for, or the host has no config.yaml to replace.
+    /// No replacement was asked for.
     NotRequested,
+    /// A replacement was asked for but no config.yaml entry was sent.
+    Missing,
     Applied,
     /// The replacement could not be staged, so the host's config.yaml went over unchanged.
     Failed(anyhow::Error),
@@ -1563,14 +1561,11 @@ fn post_copy_warning(
     sandbox: &str,
     config_dir: &Path,
     plan: &MeshSandboxPlan,
-    override_requested: bool,
     outcome: &OverrideOutcome,
 ) -> Option<String> {
     match outcome {
         OverrideOutcome::Failed(err) => Some(mesh::override_failed_warning(sandbox, plan, err)),
-        OverrideOutcome::NotRequested if override_requested => {
-            Some(mesh::no_config_yaml_warning(sandbox, config_dir, plan))
-        }
+        OverrideOutcome::Missing => Some(mesh::no_config_yaml_warning(sandbox, config_dir, plan)),
         OverrideOutcome::NotRequested | OverrideOutcome::Applied => None,
     }
 }
@@ -1654,7 +1649,7 @@ fn copy_config_entries(
     temp_root: &Path,
     mut copy: impl FnMut(&Path) -> Result<()>,
 ) -> Result<OverrideOutcome> {
-    let mut override_outcome = OverrideOutcome::NotRequested;
+    let mut override_outcome = missing_unless_sent(config_override);
     for entry in fs::read_dir(config_dir)
         .with_context(|| format!("Failed to read {}", config_dir.display()))?
     {
@@ -1672,9 +1667,17 @@ fn copy_config_entries(
     Ok(override_outcome)
 }
 
+/// The outcome before any config.yaml has been sent with `config_override`.
+fn missing_unless_sent(config_override: Option<&str>) -> OverrideOutcome {
+    match config_override {
+        Some(_) => OverrideOutcome::Missing,
+        None => OverrideOutcome::NotRequested,
+    }
+}
+
 fn copy_host_files(name: &str, config_override: Option<&str>) -> Result<CopyOutcome> {
     let config_dir = paths::config_dir();
-    let mut config_override_outcome = OverrideOutcome::NotRequested;
+    let mut config_override_outcome = missing_unless_sent(config_override);
 
     if config_dir.exists() {
         let sandbox_config_dir = "/home/agent/.config/coyote";
@@ -2887,12 +2890,29 @@ SCOPE      TYPE      NAME                      SECRET
     }
 
     #[test]
-    fn copy_config_entries_without_a_config_yaml_does_not_apply_the_override() {
+    fn copy_config_entries_without_a_config_yaml_reports_the_override_missing() {
         let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-no-config");
         fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
         let mut sent = Vec::new();
 
         let outcome = copy_config_entries(&host_dir, Some("mesh: {}\n"), &temp_root, |path| {
+            sent.push(path.to_path_buf());
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(matches!(outcome, OverrideOutcome::Missing), "{outcome:?}");
+        assert_eq!(sent, vec![host_dir.join("mcp.json")]);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_without_an_override_is_not_requested() {
+        let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-no-override");
+        fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(&host_dir, None, &temp_root, |path| {
             sent.push(path.to_path_buf());
             Ok(())
         })
@@ -2904,6 +2924,21 @@ SCOPE      TYPE      NAME                      SECRET
         );
         assert_eq!(sent, vec![host_dir.join("mcp.json")]);
         assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn an_override_counts_as_missing_until_a_config_yaml_is_sent() {
+        let requested = missing_unless_sent(Some("mesh: {}\n"));
+        assert!(
+            matches!(requested, OverrideOutcome::Missing),
+            "{requested:?}"
+        );
+
+        let not_requested = missing_unless_sent(None);
+        assert!(
+            matches!(not_requested, OverrideOutcome::NotRequested),
+            "{not_requested:?}"
+        );
     }
 
     #[test]
@@ -2920,10 +2955,7 @@ SCOPE      TYPE      NAME                      SECRET
         })
         .unwrap();
 
-        assert!(
-            matches!(outcome, OverrideOutcome::NotRequested),
-            "{outcome:?}"
-        );
+        assert!(matches!(outcome, OverrideOutcome::Missing), "{outcome:?}");
         sent.sort();
         let mut expected = vec![host_config, host_dir.join("mcp.json")];
         expected.sort();
@@ -3259,7 +3291,7 @@ SCOPE      TYPE      NAME                      SECRET
         let plan = join_plan(4242);
         let outcome = OverrideOutcome::Failed(anyhow!("disk full"));
 
-        let warning = post_copy_warning("box", Path::new(CONFIG_DIR), &plan, true, &outcome);
+        let warning = post_copy_warning("box", Path::new(CONFIG_DIR), &plan, &outcome);
 
         let expected = mesh::override_failed_warning("box", &plan, &anyhow!("disk full"));
         assert_eq!(warning, Some(expected));
@@ -3273,8 +3305,7 @@ SCOPE      TYPE      NAME                      SECRET
             "box",
             Path::new(CONFIG_DIR),
             &plan,
-            true,
-            &OverrideOutcome::NotRequested,
+            &OverrideOutcome::Missing,
         );
 
         assert_eq!(
@@ -3293,18 +3324,12 @@ SCOPE      TYPE      NAME                      SECRET
         let plan = join_plan(4242);
 
         assert_eq!(
-            post_copy_warning("box", config_dir, &plan, true, &OverrideOutcome::Applied),
+            post_copy_warning("box", config_dir, &plan, &OverrideOutcome::Applied),
             None
         );
         for plan in [MeshSandboxPlan::Off, plan] {
             assert_eq!(
-                post_copy_warning(
-                    "box",
-                    config_dir,
-                    &plan,
-                    false,
-                    &OverrideOutcome::NotRequested
-                ),
+                post_copy_warning("box", config_dir, &plan, &OverrideOutcome::NotRequested),
                 None
             );
         }

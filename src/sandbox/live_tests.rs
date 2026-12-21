@@ -3,10 +3,11 @@
 //! observed but too environment-dependent to assert on is printed under a
 //! `record:` prefix for the person running the suite.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpStream};
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -20,7 +21,7 @@ use super::mcp_credentials::{
     self, ApiKey, CredentialEntry, CredentialSource, CredentialSpec, InjectRule, MCP_MIXIN_NAME,
     MixinExtras,
 };
-use super::mesh::MeshForward;
+use super::mesh::{self, MeshForward};
 use super::mixins::DiscoveredKit;
 use crate::config::mesh_config::DEFAULT_LOCAL_RNSD_PORT;
 
@@ -358,6 +359,37 @@ fn inspect_accepts_every_shipped_and_generated_kit() -> Result<()> {
     Ok(())
 }
 
+/// Creates the sandbox `{prefix}-{pid}` from `base_kit`, `mixins` and the
+/// `generated` kit, guarded so it is removed when the returned guard drops.
+/// The same gates the launcher runs between discovery and `sbx create` run
+/// first, so a disagreement between Coyote's own checks and sbx shows up here.
+fn create_live_sandbox(
+    prefix: &str,
+    workspace: &Path,
+    base_kit: &Path,
+    mixins: &[DiscoveredKit],
+    generated: &Path,
+    secret_names: &BTreeMap<String, String>,
+) -> Result<(String, SandboxGuard)> {
+    let base = kit::load(base_kit)?;
+    base.check_workload()?;
+    let generated_kit = kit::load(generated)?;
+    super::preflight::check(&base, mixins, Some(&generated_kit), secret_names)?;
+
+    let name = format!("{prefix}-{}", std::process::id());
+    let args = super::build_create_args(&name, base_kit, mixins, Some(generated))?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let guard = SandboxGuard::new(which::which(super::SBX_BINARY)?, &name);
+    let create = sbx("create", &args, Some(workspace))?;
+    assert!(
+        create.status.success(),
+        "sbx create exited with {}",
+        create.status
+    );
+    Ok((name, guard))
+}
+
 #[test]
 #[ignore = "needs sbx and Docker on the host; run with --ignored"]
 fn create_exec_run_round_trip() -> Result<()> {
@@ -380,28 +412,15 @@ fn create_exec_run_round_trip() -> Result<()> {
         doc: tools.doc,
     }];
     let base_kit = shipped_kit("assets/sbx-kit/coyote");
-
-    // The same gates the launcher runs between discovery and `sbx create`,
-    // so a disagreement between Coyote's own checks and sbx shows up here.
-    let base = kit::load(&base_kit)?;
-    base.check_workload()?;
-    let generated = kit::load(&mcp_dir)?;
-    let secret_names =
-        std::collections::BTreeMap::from([(mcp_service, MCP_SECRET_NAME.to_string())]);
-    super::preflight::check(&base, &mixins, Some(&generated), &secret_names)?;
-
-    let name = format!("coyote-live-{}", std::process::id());
-    let args = super::build_create_args(&name, &base_kit, &mixins, Some(&mcp_dir))?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    let sbx_path = which::which(super::SBX_BINARY)?;
-    let _guard = SandboxGuard::new(sbx_path, &name);
-    let create = sbx("create", &args, Some(&workspace))?;
-    assert!(
-        create.status.success(),
-        "sbx create exited with {}",
-        create.status
-    );
+    let secret_names = BTreeMap::from([(mcp_service, MCP_SECRET_NAME.to_string())]);
+    let (name, _guard) = create_live_sandbox(
+        "coyote-live",
+        &workspace,
+        &base_kit,
+        &mixins,
+        &mcp_dir,
+        &secret_names,
+    )?;
 
     let env_line = sbx_exec(
         "env",
@@ -515,9 +534,7 @@ fn assert_forward_answers(label: &str, name: &str) -> Result<()> {
 /// The forward test's host-side gate: the sandbox forward has nothing to
 /// reach unless something on the host accepts TCP at `addr`.
 fn host_rnsd_skip_reason(addr: SocketAddr) -> Option<String> {
-    TcpStream::connect_timeout(&addr, Duration::from_millis(500))
-        .err()
-        .map(|_| format!("nothing accepts TCP on host {addr}"))
+    (!mesh::tcp_accepts(addr)).then(|| format!("nothing accepts TCP on host {addr}"))
 }
 
 #[test]
@@ -538,29 +555,14 @@ fn mesh_forward_reaches_host_rnsd() -> Result<()> {
     fs::create_dir_all(&workspace)?;
     let mesh_dir = render_mesh_kit(root.path())?;
     let base_kit = shipped_kit("assets/sbx-kit/coyote");
-
-    let base = kit::load(&base_kit)?;
-    base.check_workload()?;
-    let generated = kit::load(&mesh_dir)?;
-    super::preflight::check(
-        &base,
+    let (name, _guard) = create_live_sandbox(
+        "coyote-live-mesh",
+        &workspace,
+        &base_kit,
         &[],
-        Some(&generated),
-        &std::collections::BTreeMap::new(),
+        &mesh_dir,
+        &BTreeMap::new(),
     )?;
-
-    let name = format!("coyote-live-mesh-{}", std::process::id());
-    let args = super::build_create_args(&name, &base_kit, &[], Some(&mesh_dir))?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    let sbx_path = which::which(super::SBX_BINARY)?;
-    let _guard = SandboxGuard::new(sbx_path, &name);
-    let create = sbx("create", &args, Some(&workspace))?;
-    assert!(
-        create.status.success(),
-        "sbx create exited with {}",
-        create.status
-    );
     assert_forward_answers("connect", &name)?;
 
     let stop = sbx("stop", &["stop", &name], None)?;
