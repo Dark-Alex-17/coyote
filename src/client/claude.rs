@@ -374,13 +374,9 @@ fn claude_handle_stream_data(
                 }
                 log_applied_edits(&data["context_management"]);
                 if data["delta"]["stop_reason"].as_str() == Some("refusal") {
-                    if !handler.has_received_visible_output() {
-                        return Err(
-                            ProviderRefusal::from_stop_details(&data["delta"]["stop_details"])
-                                .into(),
-                        );
-                    }
-                    debug!("stream ended with a provider refusal after partial output");
+                    handler.refusal(ProviderRefusal::from_stop_details(
+                        &data["delta"]["stop_details"],
+                    ))?;
                 }
             }
             _ => {}
@@ -881,13 +877,6 @@ pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOu
     }
     let refusal = (data["stop_reason"].as_str() == Some("refusal"))
         .then(|| ProviderRefusal::from_stop_details(&data["stop_details"]));
-    if text.is_empty() && tool_calls.is_empty() {
-        if let Some(refusal) = refusal {
-            return Err(refusal.into());
-        }
-        bail!("Invalid response data: {data}");
-    }
-
     let output = ChatCompletionsOutput {
         text: text.to_string(),
         tool_calls,
@@ -896,7 +885,7 @@ pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOu
         refusal,
         ..Default::default()
     };
-    Ok(output)
+    finish_extract(data, output)
 }
 
 #[cfg(test)]

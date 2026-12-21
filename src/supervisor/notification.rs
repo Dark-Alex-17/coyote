@@ -1,4 +1,5 @@
 use crate::config::CommandPrefix;
+use crate::mesh::notify::{MESH_NOTIFICATION_QUEUE_CAPACITY, mesh_events_dropped};
 
 use fmt::{Debug, Formatter};
 use log::debug;
@@ -161,6 +162,26 @@ pub enum SystemNotification {
 }
 
 impl SystemNotification {
+    /// A task event standing for one occurrence; `success` picks its status.
+    pub(crate) fn task(
+        event: &'static str,
+        id: &str,
+        tool_or_agent: &str,
+        success: bool,
+        next_action: String,
+        channel: Channel,
+    ) -> Self {
+        Self::Task {
+            event,
+            id: id.to_string(),
+            tool_or_agent: tool_or_agent.to_string(),
+            status: if success { "success" } else { "failed" },
+            next_action,
+            channel,
+            count: 1,
+        }
+    }
+
     #[cfg(test)]
     pub fn user_message(text: impl Into<String>) -> Self {
         Self::UserMessage {
@@ -375,72 +396,39 @@ pub(crate) fn fold_into<'a>(
 }
 
 pub fn job_notification(id: &str, tool: &str, success: bool) -> SystemNotification {
-    SystemNotification::Task {
-        event: if success {
+    SystemNotification::task(
+        if success {
             "job_completed"
         } else {
             "job_failed"
         },
-        id: id.to_string(),
-        tool_or_agent: tool.to_string(),
-        status: if success { "success" } else { "failed" },
-        next_action: format!("job__collect --id {id} for output"),
-        channel: Channel::Supervisor,
-        count: 1,
-    }
+        id,
+        tool,
+        success,
+        format!("job__collect --id {id} for output"),
+        Channel::Supervisor,
+    )
 }
 
 pub fn agent_notification(id: &str, agent_name: &str, success: bool) -> SystemNotification {
-    SystemNotification::Task {
-        event: if success {
+    SystemNotification::task(
+        if success {
             "agent_completed"
         } else {
             "agent_failed"
         },
-        id: id.to_string(),
-        tool_or_agent: agent_name.to_string(),
-        status: if success { "success" } else { "failed" },
-        next_action: format!("agent__collect --id {id} for output"),
-        channel: Channel::Supervisor,
-        count: 1,
-    }
+        id,
+        agent_name,
+        success,
+        format!("agent__collect --id {id} for output"),
+        Channel::Supervisor,
+    )
 }
 
-pub fn mesh_notification(
-    event: &'static str,
-    id: &str,
-    tool_or_agent: &str,
-    success: bool,
-    next_action: String,
-) -> SystemNotification {
-    SystemNotification::Task {
-        event,
-        id: id.to_string(),
-        tool_or_agent: tool_or_agent.to_string(),
-        status: if success { "success" } else { "failed" },
-        next_action,
-        channel: Channel::Mesh,
-        count: 1,
-    }
-}
-
-/// Mesh events a queue holds before the oldest are dropped. Supervisor events are not
-/// capped here: each one is backed by a registered handle, which bounds them already.
-pub const MESH_NOTIFICATION_QUEUE_CAPACITY: usize = 64;
-/// Event name of the one-line summary that stands in for mesh events dropped on the
-/// way to the model, whichever bound dropped them.
-pub const MESH_EVENTS_DROPPED_EVENT: &str = "mesh_events_dropped";
-
-/// The summary that stands in for `dropped` mesh events. It reports a loss the model
-/// cannot act on, so its status is informational rather than a failure. `reporter` names
-/// the bound that dropped them; `where_lost` completes "N older mesh events were dropped".
-pub fn mesh_events_dropped(dropped: usize, reporter: &str, where_lost: &str) -> SystemNotification {
-    let text = if dropped == 1 {
-        format!("1 older mesh event was dropped {where_lost}")
-    } else {
-        format!("{dropped} older mesh events were dropped {where_lost}")
-    };
-    mesh_notification(MESH_EVENTS_DROPPED_EVENT, "mesh", reporter, true, text)
+/// The summary of the mesh events this queue dropped to make room, if any were.
+fn queue_drop_summary(dropped_mesh: usize) -> Option<SystemNotification> {
+    (dropped_mesh > 0)
+        .then(|| mesh_events_dropped(dropped_mesh, "notification-queue", "before this drain"))
 }
 
 /// Completion events for background work started by ONE context. Unlike the
@@ -512,14 +500,24 @@ impl NotificationQueue {
             mut notifications,
             dropped_mesh,
         } = std::mem::take(&mut *self.pending.lock());
-        if dropped_mesh > 0 {
-            notifications.push(mesh_events_dropped(
-                dropped_mesh,
-                "notification-queue",
-                "before this drain",
-            ));
-        }
+        notifications.extend(queue_drop_summary(dropped_mesh));
         notifications
+    }
+
+    /// The mesh entries alone, in push order, followed by the summary `drain` would have
+    /// appended; everything else stays queued for the next `drain`. A mesh event pushed
+    /// between this call and that `drain` comes out of the `drain`, so it still lands in
+    /// the same round.
+    pub fn drain_mesh(&self) -> Vec<SystemNotification> {
+        let mut pending = self.pending.lock();
+        let (mut mesh, rest): (Vec<_>, Vec<_>) = std::mem::take(&mut pending.notifications)
+            .into_iter()
+            .partition(SystemNotification::is_mesh);
+        pending.notifications = rest;
+        mesh.extend(queue_drop_summary(std::mem::take(
+            &mut pending.dropped_mesh,
+        )));
+        mesh
     }
 
     /// Whether a message the user sent mid-turn is waiting for the model.
@@ -590,6 +588,7 @@ impl Debug for NotificationQueue {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::notify::{MESH_EVENTS_DROPPED_EVENT, mesh_notification};
 
     mod command_prefix_sinks {
         use super::*;
@@ -812,6 +811,75 @@ mod tests {
                 event.channel().unwrap().as_str()
             )));
         }
+    }
+
+    fn wire(event: &SystemNotification) -> String {
+        serde_json::to_string(&event.to_value()).unwrap()
+    }
+
+    #[test]
+    fn task_events_serialise_byte_for_byte() {
+        assert_eq!(
+            wire(&job_notification("job_a1b2", "execute_command", false)),
+            r#"{"event":"job_failed","id":"job_a1b2","tool_or_agent":"execute_command","status":"failed","next_action":"job__collect --id job_a1b2 for output","channel":"supervisor"}"#
+        );
+        assert_eq!(
+            wire(&agent_notification("agent_explore_a1b2", "explore", true)),
+            r#"{"event":"agent_completed","id":"agent_explore_a1b2","tool_or_agent":"explore","status":"success","next_action":"agent__collect --id agent_explore_a1b2 for output","channel":"supervisor"}"#
+        );
+        let mesh = mesh_notification(
+            "peer_message",
+            "peer:abababab",
+            "mesh",
+            true,
+            "mesh__check_inbox".into(),
+        );
+        assert_eq!(
+            wire(&mesh),
+            r#"{"event":"peer_message","id":"peer:abababab","tool_or_agent":"mesh","status":"success","next_action":"mesh__check_inbox","channel":"mesh"}"#
+        );
+        assert_eq!(
+            wire(&mesh.with_count(3)),
+            r#"{"event":"peer_message","id":"peer:abababab","tool_or_agent":"mesh","status":"success","next_action":"mesh__check_inbox","channel":"mesh","count":3}"#
+        );
+        assert_eq!(
+            wire(&mesh_notification(
+                "mesh_agent_failed",
+                "id",
+                "envoy",
+                false,
+                String::new()
+            )),
+            r#"{"event":"mesh_agent_failed","id":"id","tool_or_agent":"envoy","status":"failed","next_action":"","channel":"mesh"}"#
+        );
+    }
+
+    #[test]
+    fn drop_summaries_serialise_byte_for_byte() {
+        let summary_after = |pushed: usize| {
+            let queue = NotificationQueue::new();
+            for i in 0..pushed {
+                queue.push_mesh(mesh_event(i));
+            }
+            wire(queue.drain().last().unwrap())
+        };
+        assert_eq!(
+            summary_after(65),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"notification-queue","status":"success","next_action":"1 older mesh event was dropped before this drain","channel":"mesh"}"#
+        );
+        assert_eq!(
+            summary_after(67),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"notification-queue","status":"success","next_action":"3 older mesh events were dropped before this drain","channel":"mesh"}"#
+        );
+
+        let slot = crate::mesh::message::ModelNotes::default();
+        for i in 0..66 {
+            slot.push(mesh_event(i));
+        }
+        assert_eq!(
+            wire(slot.take().last().unwrap()),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"mesh-slot","status":"success","next_action":"2 older mesh events were dropped before this tool batch","channel":"mesh"}"#
+        );
     }
 
     #[test]
@@ -1357,5 +1425,35 @@ mod tests {
         let rest = queue.drain();
         assert_eq!(rest.len(), 1);
         assert_eq!(rest[0].id(), Some("job_2"));
+    }
+
+    #[test]
+    fn drain_mesh_then_drain_is_the_mesh_first_split_of_one_drain() {
+        let fill = |queue: &NotificationQueue| {
+            queue.push(job_notification("job_1", "execute_command", true));
+            queue.push(SystemNotification::user_message("first"));
+            for i in 0..MESH_NOTIFICATION_QUEUE_CAPACITY + 2 {
+                queue.push_mesh(mesh_event(i));
+                if i == 3 {
+                    queue.push(agent_notification("agent_a", "explore", false));
+                }
+            }
+            queue.push(SystemNotification::user_message("last"));
+        };
+        let wire_all =
+            |events: Vec<SystemNotification>| -> Vec<String> { events.iter().map(wire).collect() };
+
+        let whole = NotificationQueue::new();
+        fill(&whole);
+        let (mesh, rest): (Vec<_>, Vec<_>) = whole
+            .drain()
+            .into_iter()
+            .partition(SystemNotification::is_mesh);
+
+        let split = NotificationQueue::new();
+        fill(&split);
+        assert_eq!(wire_all(split.drain_mesh()), wire_all(mesh));
+        assert_eq!(wire_all(split.drain()), wire_all(rest));
+        assert!(split.drain().is_empty());
     }
 }

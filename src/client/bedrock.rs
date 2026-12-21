@@ -229,11 +229,7 @@ async fn chat_completions_streaming(
     if !state.refused {
         return streamed;
     }
-    if handler.has_received_visible_output() {
-        debug!("stream ended with a provider refusal after partial output");
-        return Ok(());
-    }
-    Err(ProviderRefusal::default().into())
+    handler.refusal(ProviderRefusal::default())
 }
 
 async fn read_event_stream(
@@ -936,13 +932,6 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
     }
 
     let refusal = is_refusal_stop(&data["stopReason"]).then(ProviderRefusal::default);
-    if text.is_empty() && tool_calls.is_empty() {
-        if let Some(refusal) = refusal {
-            return Err(refusal.into());
-        }
-        bail!("Invalid response data: {data}");
-    }
-
     let output = ChatCompletionsOutput {
         text,
         tool_calls,
@@ -951,7 +940,7 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
         refusal,
         ..Default::default()
     };
-    Ok(output)
+    finish_extract(data, output)
 }
 
 /// Converse reports a model-side refusal as `content_filtered`.
