@@ -1,5 +1,7 @@
 mod announces;
+mod brief_board;
 mod delivery;
+mod envoy_delivery;
 mod interfaces;
 mod names;
 mod route_hooks;
@@ -23,6 +25,7 @@ use announces::{
 };
 #[cfg(all(test, unix))]
 pub(crate) use announces::{delay_next_announce_of, fail_next_announce_of};
+use brief_board::BriefBoard;
 #[cfg(all(test, unix))]
 pub(crate) use delivery::DRAINED_ON_ABANDON;
 #[cfg(all(test, unix))]
@@ -39,6 +42,7 @@ pub(crate) use delivery::{
 };
 #[cfg(test)]
 pub(crate) use delivery::{DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL};
+use envoy_delivery::{EnvoyDelivery, EnvoyHost};
 pub(crate) use interfaces::{
     DialAdvice, DialFailure, InterfaceState, InterfaceStatus, LocalEndpoint, WatchedInterface,
 };
