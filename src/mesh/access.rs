@@ -26,7 +26,7 @@ use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
     Departure, Disposition, FirstContactMiss, NO_LINK_TRIED_TO_A_LEFT_PEER, OutboundPeer,
     PEER_WIRE_VERSION, PartLimits, PeerKind, PeerVia, RawPart, Route, SendError, SendOutcome,
-    is_wire_id, left_mesh_hint_when, own_session_refusal, propagation_remedy, unreachable_cause,
+    is_wire_id, own_session_refusal, propagation_remedy, unreachable_cause,
 };
 use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot, TrustedContact};
 use crate::mesh::notify::{NoticeText, Source};
@@ -41,7 +41,8 @@ use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink};
 use crate::mesh::protocol::describe_version;
 use crate::mesh::request::{
     ACCESS_PATH, AdmittedRequest, DEFAULT_LINK_TIMEOUT, DispatchError, Handler, NAME_HASH_LEN,
-    OriginName, RefusalCode, Reply, RequestError, RequestOptions, refusal_remedy, request_remedy,
+    OriginName, RefusalCode, Reply, RequestError, RequestOptions, left_mesh_hint_when,
+    refusal_remedy, request_remedy,
 };
 use crate::mesh::shares::PeerRef;
 use crate::mesh::shares::{Mutation, ShareSet, WriteScope, quoted_share_write, refused_at_load};

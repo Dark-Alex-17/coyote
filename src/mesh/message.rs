@@ -19,8 +19,6 @@ pub(crate) use send::*;
 pub(crate) use wire::*;
 
 use crate::mesh::request::DEFAULT_LINK_TIMEOUT;
-// pub(crate): access, propagation_fetch and doc_drift import it from here.
-pub(crate) use crate::mesh::request::left_mesh_hint_when;
 pub(crate) use crate::mesh::route::Route;
 
 use std::time::Duration;

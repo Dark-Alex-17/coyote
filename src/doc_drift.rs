@@ -59,14 +59,15 @@ use crate::mesh::message::{
     Departure, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END, HELD_REPLY_FOR_DEPARTED,
     INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS,
     PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError, answered_not_as_coyote,
-    held_sentence, left_mesh_hint_when, own_session_refusal, unanswered_path_request,
-    unreachable_cause, unreachable_head,
+    held_sentence, own_session_refusal, unanswered_path_request, unreachable_cause,
+    unreachable_head,
 };
 use crate::mesh::notify::mesh_notification;
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
 use crate::mesh::request::{
-    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, request_remedy, short,
+    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, left_mesh_hint_when,
+    request_remedy, short,
 };
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{

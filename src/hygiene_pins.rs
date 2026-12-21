@@ -34,21 +34,6 @@ const CI_WORKFLOW: &str = ".github/workflows/ci.yaml";
 const PINS_FILE: &str = "src/hygiene_pins.rs";
 const ATTRIBUTE: &str = "comment-hygiene";
 
-/// Declared patterns allowed to match no tracked file: a pattern may match nothing while
-/// the files it names are being created or removed. The list is expected to empty out.
-const TRANSITIONAL: &[&str] = &[
-    "src/function/mesh.rs",
-    "src/function/mesh/**",
-    "src/repl/mesh.rs",
-    "src/repl/mesh/**",
-    "src/repl/mesh_completion.rs",
-    "src/repl/mesh_host.rs",
-    "src/repl/mesh_share_vectors.rs",
-    "tests/ci_workflow_invariants.rs",
-    "tests/mesh_relay_ps1_script.rs",
-    "tests/support/**",
-];
-
 /// `git <args>` in `root`: stdout on success, trimmed stderr on failure. A `cargo test`
 /// launched from a git hook inherits `GIT_DIR` and friends, which would point every call
 /// at the hook's repository regardless of `-C`; the fixtures below init and write to
@@ -1400,8 +1385,7 @@ fn scope_drift_compares_added_files_with_the_attributed_set() {
     );
 }
 
-/// Every declared pattern is anchored at the root and matches a tracked file, bar those
-/// on `TRANSITIONAL`, each of which must still be declared.
+/// Every declared pattern is anchored at the root and matches a tracked file.
 #[test]
 fn every_attribute_pattern_matches_a_tracked_file() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
@@ -1415,21 +1399,11 @@ fn every_attribute_pattern_matches_a_tracked_file() {
             pattern.trim_end_matches('/').contains('/'),
             "{pattern} is not anchored at the root"
         );
-        if !TRANSITIONAL.contains(&pattern.as_str()) {
-            assert!(
-                !tracked_matches(root, pattern).is_empty(),
-                "{pattern} matches no tracked file"
-            );
-        }
+        assert!(
+            !tracked_matches(root, pattern).is_empty(),
+            "{pattern} matches no tracked file"
+        );
     }
-    let undeclared: Vec<&&str> = TRANSITIONAL
-        .iter()
-        .filter(|pattern| !declared.iter().any(|candidate| candidate == *pattern))
-        .collect();
-    assert!(
-        undeclared.is_empty(),
-        "TRANSITIONAL names patterns .gitattributes does not declare: {undeclared:?}"
-    );
     if let Err(reason) = origin_main_predates_the_pins(root) {
         println!("{reason}; skipping the not-on-main check");
         return;

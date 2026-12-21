@@ -2122,14 +2122,14 @@ mod tests {
     };
     use crate::mesh::knocks::KnockCache;
     use crate::mesh::message::{
-        OutboundPeer, PeerKind, PeerRouting, PeerSurface, farewell_message, left_mesh_hint_when,
-        peer_lxmf_message, unix_now,
+        OutboundPeer, PeerKind, PeerRouting, PeerSurface, farewell_message, peer_lxmf_message,
+        unix_now,
     };
     use crate::mesh::node::{MeshSlot, transport_config};
     use crate::mesh::peers::PeerSighting;
     use crate::mesh::pending::{InboundKind, InboundStore};
     use crate::mesh::propagation::{OutboundMessage, build_signed_message};
-    use crate::mesh::request::{OriginName, request_frame};
+    use crate::mesh::request::{OriginName, left_mesh_hint_when, request_frame};
     use crate::mesh::session_destination_name;
     use crate::mesh::test_support::{
         TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch, warning_naming,
@@ -4945,8 +4945,8 @@ mod tests {
         use crate::mesh::mesh_cache_dir;
         use crate::mesh::node::{MeshRuntime, MeshSlot};
         use crate::mesh::propagation_nodes::{PROPAGATION_NODE_TABLE_FILE, PropagationNodeTable};
-        use crate::mesh::request::network::{request_sent_as, request_went_as};
         use crate::mesh::request::{NAME_HASH_LEN, SizeBranch};
+        use crate::mesh::test_support::network::{request_sent_as, request_went_as};
         use crate::mesh::test_support::{
             Connector, FakeNode, INTEROP_TIMEOUT, LEGACY_LINK_MTU, POLL, StartedRuntime, TestNode,
             TestNodeAttempt, mesh_paths, started_runtime, started_runtime_on, wait_until,
