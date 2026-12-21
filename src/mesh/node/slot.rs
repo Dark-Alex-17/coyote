@@ -24,23 +24,8 @@ impl Default for Notifier {
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
 /// every `AppState` clone so replacing the config never detaches the runtime.
 ///
-/// The snapshot, objective override, digest, user brief and brief live in lock-free slots:
-/// the REPL holds the session context write-locked for a whole turn, so anything that
-/// serves peers must be readable without it.
-///
-/// `snapshot()` is the picture taken at the last turn boundary, or at the last progress
-/// point inside a long turn. `objective_override()`,
-/// `digest()` and `user_brief()` are live and may be newer than it. Consumers overlay
-/// `objective_override()` on `snapshot().objective` when it is `Some`. `brief()` is
-/// derived: `reassemble_brief` rebuilds it from the snapshot, the digest and the user
-/// brief whenever any of them changes. The live `brief()` is authoritative, including
-/// `None`: a cleared brief must not fall back to `snapshot().brief`, which is the value
-/// at capture, kept so a snapshot is self-describing.
-///
-/// `digest_epoch` counts the clears made by `clear_digest_for_new_epoch`. A generation
-/// records the epoch it started under and publishes through `publish_digest_at`, which
-/// refuses once the epoch has moved on, so a digest of one session cannot land after the
-/// switch to another. Both run under `reassembly`, so the check and the store are one step.
+/// The snapshot, the live values overlaid on it, the brief and the progress-point
+/// deferral live in `brief_board`; see `BriefBoard`.
 ///
 /// The notifier slot is where lines meant for the person at the keyboard go, filled by
 /// whichever front end owns the terminal so mesh code never needs to know which one is
@@ -82,26 +67,14 @@ impl Default for Notifier {
 /// whoever writes it, so every line printed for the human shows command hints the way
 /// the human types them. The stderr sink holds it, so its lines follow it too.
 ///
-/// `last_progress_capture` is when a progress point inside a turn last captured a
-/// snapshot, and `digest_hook` is who may regenerate the digest after one; only the
-/// interactive REPL installs a hook.
-///
-/// `pending_progress` is the latest snapshot a progress point captured too soon after
-/// the last one. While it is set, `trailing_armed` marks the one timer task that will
-/// publish it once the interval has passed. Every `publish` clears it under the same
-/// lock, so a turn boundary is never overwritten by an older progress snapshot.
+/// `digest_hook` is who may regenerate the digest after a progress point captures a
+/// snapshot; only the interactive REPL installs a hook.
 ///
 /// `progress_without_node` lets a test slot take progress points with no node running.
 #[derive(Default)]
 pub(crate) struct MeshSlot {
     inner: RwLock<Option<Arc<MeshRuntime>>>,
-    snapshot: ArcSwapOption<MeshSnapshot>,
-    objective_override: ArcSwapOption<String>,
-    digest: ArcSwapOption<Digest>,
-    digest_epoch: AtomicU64,
-    user_brief: ArcSwapOption<String>,
-    brief: ArcSwapOption<Brief>,
-    reassembly: parking_lot::Mutex<()>,
+    brief_board: BriefBoard,
     pub(super) notifier: Notifier,
     idle: ArcSwapOption<Arc<dyn IdleSink>>,
     pub(super) envoy: ArcSwapOption<Arc<dyn EnvoySink>>,
@@ -118,9 +91,6 @@ pub(crate) struct MeshSlot {
     correlations: Correlations,
     model_notes: ModelNotes,
     pub(super) inbound: parking_lot::Mutex<Option<Arc<InboundStore>>>,
-    last_progress_capture: parking_lot::Mutex<Option<tokio::time::Instant>>,
-    pending_progress: parking_lot::Mutex<Option<MeshSnapshot>>,
-    trailing_armed: AtomicBool,
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
@@ -416,31 +386,15 @@ impl MeshSlot {
     }
 
     pub(crate) fn publish(&self, snapshot: MeshSnapshot) {
-        {
-            let mut pending = self.pending_progress.lock();
-            *pending = None;
-            self.snapshot.store(Some(Arc::new(snapshot)));
-        }
-        self.reassemble_brief();
+        self.brief_board.publish(snapshot, self);
     }
 
     pub(crate) fn snapshot(&self) -> Option<Arc<MeshSnapshot>> {
-        self.snapshot.load_full()
+        self.brief_board.snapshot()
     }
 
-    /// Claims the next progress-point capture: `true`, and `now` recorded, when none was
-    /// made in the `MESH_PROGRESS_MIN_INTERVAL` before `now`. A claim already being
-    /// decided elsewhere counts as too soon, so this never waits.
     pub(crate) fn progress_capture_due_at(&self, now: tokio::time::Instant) -> bool {
-        let Some(mut last) = self.last_progress_capture.try_lock() else {
-            return false;
-        };
-        if last.is_some_and(|prev| now.saturating_duration_since(prev) < MESH_PROGRESS_MIN_INTERVAL)
-        {
-            return false;
-        }
-        *last = Some(now);
-        true
+        self.brief_board.progress_capture_due_at(now)
     }
 
     /// Keeps `snapshot`, captured at a progress point that came too soon, for the timer
@@ -448,184 +402,76 @@ impl MeshSlot {
     /// armed at a time; a later deferral only replaces what it will publish. Without an
     /// async runtime there is no timer, and the next publish supersedes the snapshot.
     pub(crate) fn defer_progress(self: &Arc<Self>, snapshot: MeshSnapshot) {
-        *self.pending_progress.lock() = Some(snapshot);
-        if self.trailing_armed.swap(true, Ordering::SeqCst) {
+        if !self.brief_board.defer_progress(snapshot) {
             return;
         }
         let Ok(handle) = tokio::runtime::Handle::try_current() else {
-            self.trailing_armed.store(false, Ordering::SeqCst);
+            self.brief_board.disarm_progress_timer();
             return;
         };
         let slot = Arc::clone(self);
-        handle.spawn(async move { slot.publish_deferred_progress().await });
+        handle.spawn(async move {
+            slot.brief_board
+                .publish_deferred_progress(slot.as_ref())
+                .await
+        });
     }
 
-    /// The armed timer: waits out the interval since the last capture, which a capture
-    /// made meanwhile pushes back, then publishes whatever is still pending. It has no
-    /// context, so it never runs the digest hook.
-    async fn publish_deferred_progress(&self) {
-        loop {
-            let due = self
-                .last_progress_capture
-                .lock()
-                .map(|prev| prev + MESH_PROGRESS_MIN_INTERVAL);
-            match due {
-                Some(due) if due > tokio::time::Instant::now() => {
-                    tokio::time::sleep_until(due).await
-                }
-                _ => break,
-            }
-        }
-        // Disarmed before the take, so a deferral racing it either lands in this publish
-        // or arms the next timer.
-        self.trailing_armed.store(false, Ordering::SeqCst);
-        {
-            let mut pending = self.pending_progress.lock();
-            let Some(snapshot) = pending.take() else {
-                return;
-            };
-            *self.last_progress_capture.lock() = Some(tokio::time::Instant::now());
-            self.snapshot.store(Some(Arc::new(snapshot)));
-        }
-        self.reassemble_brief();
-    }
-
-    /// Moves the last progress-point capture `by` into the past, as if that much time
-    /// had gone by, so a test can cross the interval without sleeping.
     #[cfg(test)]
     pub(crate) fn rewind_progress_clock_for_tests(&self, by: Duration) {
-        let mut last = self.last_progress_capture.lock();
-        *last = last.and_then(|prev| prev.checked_sub(by));
+        self.brief_board.rewind_progress_clock_for_tests(by);
     }
 
     #[cfg(test)]
     pub(crate) fn pending_progress_for_tests(&self) -> Option<MeshSnapshot> {
-        self.pending_progress.lock().clone()
+        self.brief_board.pending_progress_for_tests()
     }
 
     pub(crate) fn set_objective_override(&self, objective: Option<String>) {
-        self.objective_override.store(non_blank(objective));
-        self.reassemble_brief();
+        self.brief_board.set_objective_override(objective, self);
     }
 
     pub(crate) fn objective_override(&self) -> Option<Arc<String>> {
-        self.objective_override.load_full()
+        self.brief_board.objective_override()
     }
 
-    /// Stores or clears the digest unconditionally and rebuilds the brief. Production
-    /// clears through `clear_digest_for_new_epoch` and stores through `publish_digest_at`,
-    /// so a generation that outlived its session is refused; tests seed a digest directly.
     #[cfg(test)]
     pub(crate) fn publish_digest(&self, digest: Option<Digest>) {
-        let rebuilding = self.reassembly.lock();
-        self.digest.store(digest.map(Arc::new));
-        self.reassemble_brief_locked(&rebuilding);
+        self.brief_board.publish_digest(digest, self);
     }
 
     pub(crate) fn digest(&self) -> Option<Arc<Digest>> {
-        self.digest.load_full()
+        self.brief_board.digest()
     }
 
     pub(crate) fn digest_epoch(&self) -> u64 {
-        self.digest_epoch.load(Ordering::Acquire)
+        self.brief_board.digest_epoch()
     }
 
-    /// Clears the digest and opens a new epoch in one step, returning it. A generation
-    /// started under the previous epoch is refused by `publish_digest_at` from here on,
-    /// even if it finishes after this call.
     pub(crate) fn clear_digest_for_new_epoch(&self) -> u64 {
-        let rebuilding = self.reassembly.lock();
-        let epoch = self.digest_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        self.digest.store(None);
-        self.reassemble_brief_locked(&rebuilding);
-        epoch
+        self.brief_board.clear_digest_for_new_epoch(self)
     }
 
-    /// Stores `digest` and rebuilds the brief only while `epoch` is still the current one;
-    /// `false` means the session changed while the digest was being generated and it was
-    /// dropped.
     pub(crate) fn publish_digest_at(&self, epoch: u64, digest: Digest) -> bool {
-        let rebuilding = self.reassembly.lock();
-        if self.digest_epoch.load(Ordering::Acquire) != epoch {
-            return false;
-        }
-        self.digest.store(Some(Arc::new(digest)));
-        if self.reassemble_brief_locked(&rebuilding) {
-            self.fire_brief_updated(BriefUpdateSource::Digest);
-        }
-        true
+        self.brief_board
+            .publish_digest_at(epoch, digest, self, &self.hooks)
     }
 
     pub(crate) fn set_user_brief(&self, text: Option<String>) {
-        let rebuilding = self.reassembly.lock();
-        self.user_brief.store(non_blank(text));
-        if self.reassemble_brief_locked(&rebuilding) {
-            self.fire_brief_updated(BriefUpdateSource::User);
-        }
+        self.brief_board.set_user_brief(text, self, &self.hooks);
     }
 
+    #[cfg(test)]
     pub(crate) fn user_brief(&self) -> Option<Arc<String>> {
-        self.user_brief.load_full()
+        self.brief_board.user_brief()
     }
 
     pub(crate) fn brief(&self) -> Option<Arc<Brief>> {
-        self.brief.load_full()
+        self.brief_board.brief()
     }
 
-    /// Rebuilds the served brief from the current snapshot, digest and user brief, its card
-    /// carrying the session and person names `/status` serves. The
-    /// snapshot's `brief.mode` decides what goes in; with no snapshot yet there is no mode
-    /// to honour, so nothing is served. Rebuilds are serialised: the digest task and the
-    /// turn boundary may both store and rebuild at once, and without the lock the later
-    /// store could be overwritten by a rebuild that read before it.
     pub(crate) fn reassemble_brief(&self) {
-        let rebuilding = self.reassembly.lock();
-        self.reassemble_brief_locked(&rebuilding);
-    }
-
-    /// The rebuild itself; the guard proves the caller holds `reassembly`, which is not
-    /// reentrant. `true` when the served brief changed.
-    fn reassemble_brief_locked(&self, _rebuilding: &parking_lot::MutexGuard<'_, ()>) -> bool {
-        let brief = self.snapshot().and_then(|snapshot| {
-            let now = SystemTime::now();
-            let objective_override = self.objective_override();
-            let digest = self.digest();
-            let digest_objective = digest_objective_for(&snapshot, digest.as_deref());
-            let display_name = CardSource::display_name(self);
-            let about = CardSource::about(self);
-            let card = build_card(
-                Some(&snapshot),
-                objective_override.as_deref().map(String::as_str),
-                digest_objective.as_deref(),
-                display_name.as_deref(),
-                about.as_deref(),
-                &CardSource::caps(self),
-                now,
-            )
-            .with_configured_names(
-                CardSource::person_name(self).as_deref(),
-                CardSource::shared_session(self).as_deref(),
-                true,
-            )
-            .with_session_label(CardSource::session_label(self).as_deref());
-            let user_brief = self.user_brief();
-            assemble_brief(
-                snapshot.brief.mode,
-                Some(&card),
-                digest.as_deref(),
-                user_brief.as_deref().map(String::as_str),
-                &snapshot.todo,
-            )
-        });
-        let changed = self.brief.load().as_deref() != brief.as_ref();
-        self.brief.store(brief.map(Arc::new));
-        changed
-    }
-
-    /// `mesh.brief.updated` with the size of what is served now; never the text.
-    fn fire_brief_updated(&self, source: BriefUpdateSource) {
-        let chars = self.brief().map_or(0, |brief| brief.text.chars().count());
-        self.hooks.fire(MeshEvent::BriefUpdated { source, chars });
+        self.brief_board.reassemble(self);
     }
 
     /// Installs where human-facing lines go. The interactive host installs its sink at
