@@ -411,6 +411,10 @@ fn without_verbatim_disk(path: PathBuf) -> PathBuf {
 pub(crate) mod test_support;
 
 #[cfg(test)]
+#[path = "tests/mod.rs"]
+mod scenarios;
+
+#[cfg(test)]
 mod tests {
     use super::test_support::{TempDir, rust_sources};
     use super::*;
