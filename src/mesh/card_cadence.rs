@@ -622,7 +622,6 @@ impl CardCadence {
             .update(|state| state.heard.insert(destination.to_string()));
     }
 
-    /// Whether `destination` has been heard in this run.
     pub(crate) fn heard_in_run(&self, destination: &str) -> bool {
         self.state.read(|state| state.heard.contains(destination))
     }

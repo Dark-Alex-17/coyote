@@ -1486,14 +1486,12 @@ impl IndexTxn<'_> {
 }
 
 impl EnvoySessionIndex {
-    /// `store_last_used` as a time; `None` when it is absent or does not parse.
     fn store_last_used_at(&self) -> Option<SystemTime> {
         self.store_last_used.as_deref().and_then(parse_rfc3339)
     }
 }
 
 impl EnvoySessionEntry {
-    /// `last_used` as a time; `None` when it does not parse.
     fn last_used_at(&self) -> Option<SystemTime> {
         parse_rfc3339(&self.last_used)
     }
