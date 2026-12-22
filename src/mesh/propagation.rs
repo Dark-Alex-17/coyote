@@ -1275,8 +1275,6 @@ mod tests {
     use std::time::Instant as StdInstant;
     use tokio::time::{MissedTickBehavior, interval, sleep, timeout};
 
-    /// A link error that spells the node's destination hash names the node by its label
-    /// instead; another error is left as it is.
     #[test]
     fn a_link_error_names_the_propagation_node_by_its_label_never_its_hash() {
         let hex = "9af2fd9114dc43947dbcfb810276a19c";
@@ -2583,8 +2581,6 @@ mod tests {
                 Self::start_with(cost, per_transfer_kb, false).await
             }
 
-            /// A post whose client connects through a [`Relay`] rather than to the node
-            /// directly.
             async fn start_relayed(cost: i64, per_transfer_kb: i64) -> Self {
                 Self::start_with(cost, per_transfer_kb, true).await
             }
