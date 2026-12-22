@@ -135,10 +135,8 @@ fn map_pairs(raw: &[u8]) -> Option<impl DoubleEndedIterator<Item = (&[u8], &[u8]
         return None;
     }
     let values = children(raw, usize::MAX)?;
-    let pairs: Vec<_> = values
-        .chunks_exact(2)
-        .map(|pair| (pair[0], pair[1]))
-        .collect();
+    let (pairs, _) = values.as_chunks::<2>();
+    let pairs: Vec<_> = pairs.iter().map(|[key, value]| (*key, *value)).collect();
     Some(pairs.into_iter())
 }
 
