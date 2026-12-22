@@ -7,9 +7,13 @@
 //! stored knock back into the same gate.
 
 use crate::mesh::announce::MAX_DISPLAY_NAME_BYTES;
+use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::IdleNotify;
+#[cfg(test)]
+use crate::mesh::idle::Origin;
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
+use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::{
     KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS, propagation_remedy,
 };
@@ -22,13 +26,14 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, KnockEvent, KnockSink, NAME_HASH_LEN, OriginName, RequestError,
     describe_path, redact_hashes, request_remedy, short,
 };
+use crate::mesh::token_bucket::TokenBucket;
 use crate::mesh::trust::{
-    BindingConflict, Decision, IdentityStanding, KeyChangeOutcome, OriginVerdict, Rule, TrustStore,
-    Verdict, decode_name_hash, parse_hash,
+    Decision, IdentityStanding, Mark, OriginJudgement, Rule, TrustStore, Verdict, decode_name_hash,
+    parse_hash,
 };
-use crate::mesh::{capped_peer_text, destination_address, display_text, hex_lower, rfc3339_utc};
+use crate::mesh::wire::{Dupes, MapReader};
+use crate::mesh::{Rfc3339, capped_peer_text, destination_address, display_text, hex_lower};
 
-use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::hash::AddressHash;
@@ -107,11 +112,7 @@ impl KnockIntro {
 /// The intro out of a `/knock` body. Only a map with a UTF-8 string under `intro` yields
 /// one; the receiver truncates rather than refuses, since the knock counts either way.
 pub(crate) fn intro_from_request_body(body: Option<&Value>) -> Option<String> {
-    let entries = body?.as_map()?;
-    let intro = entries
-        .iter()
-        .find(|(key, _)| key.as_str() == Some("intro"))
-        .and_then(|(_, value)| value.as_str())?;
+    let intro = MapReader::of(body?, Dupes::FirstWins)?.str("intro")?.ok()?;
     display_text(intro, KNOCK_INTRO_MAX_CHARS)
 }
 
@@ -120,20 +121,12 @@ pub(crate) fn intro_from_request_body(body: Option<&Value>) -> Option<String> {
 /// destination from that name and the signer's identity, exactly as the dispatcher does
 /// for a link request, so a knock can only ever name one of the knocker's own instances.
 pub(crate) fn knock_message(intro: &KnockIntro, origin: &OriginName) -> OutboundMessage {
-    OutboundMessage {
-        title: None,
-        content: intro.0.as_bytes().to_vec(),
-        fields: Some(Value::Map(vec![
-            (Value::from(FIELD_CUSTOM_TYPE), Value::from(KNOCK_TYPE)),
-            (
-                Value::from(FIELD_CUSTOM_DATA),
-                Value::Map(vec![(
-                    Value::from("name_hash"),
-                    Value::Binary(origin.0.to_vec()),
-                )]),
-            ),
-        ])),
-    }
+    typed_message(
+        None,
+        intro.0.as_bytes().to_vec(),
+        KNOCK_TYPE,
+        vec![(Value::from("name_hash"), Value::Binary(origin.0.to_vec()))],
+    )
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -147,41 +140,12 @@ pub(crate) enum KnockMessage {
     },
 }
 
-/// Reads a fetched message as a knock. The custom type is accepted as a string or as its
-/// UTF-8 bytes, since msgpack encoders differ on which they emit.
+/// Reads a fetched message as a knock.
 pub(crate) fn decode_knock_message(message: &InboundMessage) -> KnockMessage {
-    let Some(Value::Map(fields)) = &message.fields else {
-        return KnockMessage::NotAKnock;
-    };
-    let field = |key: u8| {
-        fields
-            .iter()
-            .find(|(field, _)| field.as_u64() == Some(u64::from(key)))
-            .map(|(_, value)| value)
-    };
-    let Some(kind) = field(FIELD_CUSTOM_TYPE) else {
-        return KnockMessage::NotAKnock;
-    };
-    let is_knock = match kind {
-        Value::String(text) => text.as_str() == Some(KNOCK_TYPE),
-        Value::Binary(bytes) => bytes == KNOCK_TYPE.as_bytes(),
-        _ => false,
-    };
-    if !is_knock {
-        return KnockMessage::NotAKnock;
-    }
-    let Some(Value::Map(data)) = field(FIELD_CUSTOM_DATA) else {
-        return KnockMessage::Malformed("custom data is missing or not a map");
-    };
-    let name_hash = data
-        .iter()
-        .find(|(key, _)| key.as_str() == Some("name_hash"))
-        .map(|(_, value)| value);
-    let Some(Value::Binary(bytes)) = name_hash else {
-        return KnockMessage::Malformed("name_hash is missing or not binary");
-    };
-    let Ok(name_hash) = <[u8; NAME_HASH_LEN]>::try_from(bytes.as_slice()) else {
-        return KnockMessage::Malformed("name_hash is not 10 bytes");
+    let name_hash = match decode_typed(message, KNOCK_TYPE) {
+        Typed::NotThisType => return KnockMessage::NotAKnock,
+        Typed::Malformed(why) => return KnockMessage::Malformed(why),
+        Typed::Payload { name_hash, .. } => name_hash,
     };
     let intro = message
         .content
@@ -504,9 +468,8 @@ pub(crate) struct DroppedKnocks {
 struct IdentityState {
     last_seen: Instant,
     /// The instances whose knock earned its line this session, oldest first.
-    surfaced: VecDeque<String>,
-    tokens: u32,
-    last_refill: Instant,
+    surfaced: BoundedFifo<String, (), KNOCK_SURFACED_DESTINATIONS_MAX>,
+    bucket: TokenBucket,
     drops: VecDeque<Instant>,
 }
 
@@ -514,40 +477,18 @@ impl IdentityState {
     fn new(now: Instant) -> Self {
         Self {
             last_seen: now,
-            surfaced: VecDeque::new(),
-            tokens: KNOCK_BUCKET_BURST,
-            last_refill: now,
+            surfaced: BoundedFifo::default(),
+            bucket: TokenBucket::anchored_at(KNOCK_BUCKET_BURST, KNOCK_BUCKET_REFILL_INTERVAL, now),
             drops: VecDeque::new(),
         }
     }
 
-    /// Credits the whole refill intervals elapsed since the last credit.
-    fn refill(&mut self, now: Instant) {
-        let elapsed = now.saturating_duration_since(self.last_refill);
-        let intervals = elapsed.as_nanos() / KNOCK_BUCKET_REFILL_INTERVAL.as_nanos();
-        if intervals == 0 {
-            return;
-        }
-        let intervals = u32::try_from(intervals).unwrap_or(u32::MAX);
-        self.tokens = self
-            .tokens
-            .saturating_add(intervals)
-            .min(KNOCK_BUCKET_BURST);
-        self.last_refill = self
-            .last_refill
-            .checked_add(KNOCK_BUCKET_REFILL_INTERVAL.saturating_mul(intervals))
-            .unwrap_or(now);
-    }
-
     fn was_surfaced(&self, destination: &str) -> bool {
-        self.surfaced.iter().any(|surfaced| surfaced == destination)
+        self.surfaced.contains(destination)
     }
 
     fn mark_surfaced(&mut self, destination: &str) {
-        if self.surfaced.len() >= KNOCK_SURFACED_DESTINATIONS_MAX {
-            self.surfaced.pop_front();
-        }
-        self.surfaced.push_back(destination.to_string());
+        self.surfaced.insert(destination.to_string(), ());
     }
 
     /// Spends one token if the bucket has one, crediting whole refill intervals first; a
@@ -555,15 +496,13 @@ impl IdentityState {
     /// counts as seeing the identity, so a flooder cannot hold its slot past the cap by
     /// knocking on an empty bucket.
     fn admit(&mut self, now: Instant) -> bool {
-        self.refill(now);
-        if self.tokens == 0 {
+        if !self.bucket.try_take(now) {
             if self.drops.len() >= KNOCK_DROPS_REMEMBERED {
                 self.drops.pop_front();
             }
             self.drops.push_back(now);
             return false;
         }
-        self.tokens -= 1;
         self.last_seen = now;
         true
     }
@@ -573,15 +512,6 @@ impl IdentityState {
     fn prune_drops(&mut self, now: Instant) {
         self.drops
             .retain(|at| now.saturating_duration_since(*at) <= KNOCK_BUCKET_REFILL_INTERVAL);
-    }
-
-    fn next_token_in(&self, now: Instant) -> Duration {
-        if self.tokens > 0 {
-            return Duration::ZERO;
-        }
-        self.last_refill
-            .checked_add(KNOCK_BUCKET_REFILL_INTERVAL)
-            .map_or(Duration::ZERO, |at| at.saturating_duration_since(now))
     }
 }
 
@@ -674,7 +604,7 @@ impl KnockGate {
         if self.trust.identity_standing(&knock.identity_hash) == IdentityStanding::Unknown {
             return Admission::Unknown;
         }
-        let (verdict, collisions) = self.verdict(&knock, received_at);
+        let (verdict, judgement) = self.verdict(&knock, received_at);
         match (verdict.decision, verdict.rule) {
             (Decision::Refuse, Rule::DefaultClosed) => {}
             (Decision::Allow, _) => {
@@ -682,13 +612,8 @@ impl KnockGate {
                     "Mesh knock from {id8} via {:?} is not a knock: already trusted from {dest8}",
                     knock.via
                 );
-                if !collisions.is_empty() {
-                    self.trust.note_key_change(
-                        &knock.identity_hash,
-                        &knock.name_hash,
-                        KeyChangeOutcome::Served,
-                        received_at,
-                    );
+                if let Some(judgement) = &judgement {
+                    judgement.mark(&knock.identity_hash, &knock.name_hash);
                 }
                 return Admission::AlreadyTrusted;
             }
@@ -697,23 +622,15 @@ impl KnockGate {
                 debug!(
                     "Mesh knock from {id8} for destination {dest8} is not a knock: the instance is bound to another identity"
                 );
-                self.trust.note_key_change(
-                    &knock.identity_hash,
-                    &knock.name_hash,
-                    KeyChangeOutcome::Refused,
-                    received_at,
-                );
+                if let Some(judgement) = &judgement {
+                    judgement.mark(&knock.identity_hash, &knock.name_hash);
+                }
                 return Admission::IdentityChanged;
             }
             (Decision::Refuse, _) => {
                 debug!("Mesh knock from {id8} for destination {dest8} dropped: destination denied");
-                if !collisions.is_empty() {
-                    self.trust.note_key_change(
-                        &knock.identity_hash,
-                        &knock.name_hash,
-                        KeyChangeOutcome::Refused,
-                        received_at,
-                    );
+                if let Some(judgement) = &judgement {
+                    judgement.mark(&knock.identity_hash, &knock.name_hash);
                 }
                 return Admission::Denied;
             }
@@ -727,16 +644,16 @@ impl KnockGate {
             debug!("Mesh knock from {id8} for destination {dest8} dropped: rate limited");
             return Admission::RateLimited;
         }
-        let (display_name, hops) = self.knocker_name_and_hops(&knock);
+        let display_name = self.knocker_name(&knock);
         let record = KnockRecord {
             version: KNOCK_RECORD_VERSION,
-            received_at: rfc3339_utc(received_at),
+            received_at: Rfc3339::at(received_at),
             identity_hash: knock.identity_hash.clone(),
             destination_hash: knock.destination_hash.clone(),
             name_hash: knock.name_hash.clone(),
             display_name: display_name.clone(),
             intro: knock.intro.clone(),
-            hops,
+            hops: 0,
         };
         let cached = match self.cache.append(record, received_at) {
             Ok(()) => true,
@@ -766,10 +683,10 @@ impl KnockGate {
             }
             entry.mark_surfaced(&knock.destination_hash);
         }
-        let shown = surface.surface(IdleNotify {
-            source: Source::Knock,
-            origin: Origin::Peer(id8.to_string()),
-            text: knock_text(
+        let shown = surface.surface(IdleNotify::from_peer(
+            Source::Knock,
+            id8.to_string(),
+            knock_text(
                 &knock,
                 &surface
                     .namer()
@@ -777,8 +694,7 @@ impl KnockGate {
                 display_name.as_deref(),
                 cached,
             ),
-            model_note: None,
-        });
+        ));
         if !shown {
             // The line never reached the terminal, so the instance may try again. An
             // older instance evicted to make room for this mark is not restored; it can
@@ -787,70 +703,61 @@ impl KnockGate {
                 .lock()
                 .entry(&knock.identity_hash, now)
                 .surfaced
-                .retain(|surfaced| *surfaced != knock.destination_hash);
+                .remove(&knock.destination_hash);
         }
         Admission::Admitted { surfaced: shown }
     }
 
-    /// The verdict with the records the knock's origin collides with; none when the hashes
-    /// do not decode and `authorize` alone judges it.
+    /// The verdict with the judgement of the knock's origin at `received_at`, which marks
+    /// on a key change; none when the hashes do not decode and `authorize` alone judges
+    /// it, so such a knock never marks.
     fn verdict(
         &self,
         knock: &InboundKnock,
         received_at: SystemTime,
-    ) -> (Verdict, Vec<BindingConflict>) {
+    ) -> (Verdict, Option<OriginJudgement<'_>>) {
         match (
             parse_hash(&knock.identity_hash),
             decode_name_hash(&knock.name_hash),
         ) {
             (Some(identity), Some(name_hash)) => {
-                let OriginVerdict {
-                    verdict,
-                    collisions,
-                    ..
-                } = self
-                    .trust
-                    .authorize_origin_at(&identity, &name_hash, received_at);
-                (verdict, collisions)
+                let judgement =
+                    self.trust
+                        .judge_origin(&identity, &name_hash, received_at, Mark::OnKeyChange);
+                (judgement.origin.verdict, Some(judgement))
             }
             _ => (
                 self.trust
                     .authorize(&knock.identity_hash, &knock.destination_hash),
-                Vec::new(),
+                None,
             ),
         }
     }
 
-    /// The knocking instance's own peer record names it and says how far it is; when only
-    /// another instance of the identity has announced, that record lends its name and the
-    /// distance is unknown. The name is cleaned and cut to the announce byte cap so the
-    /// cache can never refuse it.
-    fn knocker_name_and_hops(&self, knock: &InboundKnock) -> (Option<String>, u8) {
+    /// The knocking instance's own peer record names it; when only another instance of
+    /// the identity has announced, that record lends its name. The name is cleaned and
+    /// cut to the announce byte cap so the cache can never refuse it.
+    fn knocker_name(&self, knock: &InboundKnock) -> Option<String> {
         let peers = self.peers.snapshot();
-        let (name, hops) = match peers
+        let name = match peers
             .iter()
             .find(|peer| peer.destination_hash == knock.destination_hash)
         {
-            Some(peer) => (peer.display_name.as_deref(), peer.hops),
-            None => (
-                peers
-                    .iter()
-                    .filter(|peer| peer.identity_hash == knock.identity_hash)
-                    .max_by_key(|peer| peer.last_seen)
-                    .and_then(|peer| peer.display_name.as_deref()),
-                0,
-            ),
+            Some(peer) => peer.display_name.as_deref(),
+            None => peers
+                .iter()
+                .filter(|peer| peer.identity_hash == knock.identity_hash)
+                .max_by_key(|peer| peer.last_seen)
+                .and_then(|peer| peer.display_name.as_deref()),
         };
-        let name = name
-            .and_then(|name| display_text(name, MAX_DISPLAY_NAME_BYTES))
+        name.and_then(|name| display_text(name, MAX_DISPLAY_NAME_BYTES))
             .map(|name| {
                 let mut cut = MAX_DISPLAY_NAME_BYTES.min(name.len());
                 while !name.is_char_boundary(cut) {
                     cut -= 1;
                 }
                 name[..cut].trim_end().to_string()
-            });
-        (name, hops)
+            })
     }
 
     /// Drops what the gate and its cache hold of `identity`, so its next knock is judged
@@ -891,11 +798,11 @@ impl KnockGate {
                 if identity_state.drops.is_empty() {
                     return None;
                 }
-                identity_state.refill(now);
+                identity_state.bucket.refill(now);
                 Some(DroppedKnocks {
                     identity_hash: identity.clone(),
                     count: identity_state.drops.len(),
-                    next_token_in: identity_state.next_token_in(now),
+                    next_token_in: identity_state.bucket.next_token_in(now),
                 })
             })
             .collect();
@@ -908,13 +815,13 @@ impl KnockGate {
         self.state.lock().identities.keys().cloned().collect()
     }
 
-    #[cfg(all(test, unix))]
+    #[cfg(test)]
     pub(crate) fn surfaced_instances(&self, identity: &str) -> Vec<String> {
         self.state
             .lock()
             .identities
             .get(&identity.to_ascii_lowercase())
-            .map(|state| state.surfaced.iter().cloned().collect())
+            .map(|state| state.surfaced.keys().cloned().collect())
             .unwrap_or_default()
     }
 }
@@ -1188,8 +1095,9 @@ mod tests {
     use crate::mesh::notify::{NOTIFICATION_LINE_MAX_CHARS, Notification};
     use crate::mesh::peers::{PEER_TTL, PeerSighting};
     use crate::mesh::request::{PathHash, STATUS_PATH};
-    use crate::mesh::test_support::{TempDir, TrustList};
+    use crate::mesh::test_support::{TempDir, TrustList, t_epoch};
     use crate::testing::{debug_snapshot, install_log_collector};
+    use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 
     use rns_transport::destination::link::LinkId;
     use rns_transport::rand_core::OsRng;
@@ -1262,6 +1170,7 @@ mod tests {
             title: None,
             content,
             fields,
+            raw_fields: None,
             stamp_value: None,
         }
     }
@@ -1363,6 +1272,27 @@ mod tests {
             Some(Value::Map(vec![(Value::from("other"), Value::from("x"))])),
         ] {
             assert_eq!(intro_from_request_body(body.as_ref()), None, "{body:?}");
+        }
+    }
+
+    #[test]
+    fn the_intro_is_read_from_its_first_occurrence_and_only_as_a_str() {
+        let intro = |value: Value| (Value::from("intro"), value);
+        assert_eq!(
+            intro_from_request_body(Some(&Value::Map(vec![
+                intro(Value::from("first")),
+                intro(Value::from("second")),
+            ])))
+            .as_deref(),
+            Some("first")
+        );
+        for entries in [
+            vec![intro(Value::Binary(b"hello".to_vec()))],
+            vec![intro(Value::Nil), intro(Value::from("hello"))],
+            vec![intro(Value::from(7)), intro(Value::from("hello"))],
+        ] {
+            let body = Value::Map(entries);
+            assert_eq!(intro_from_request_body(Some(&body)), None, "{body:?}");
         }
     }
 
@@ -1510,6 +1440,173 @@ mod tests {
         );
     }
 
+    /// The type gate runs before the data gate and the data gate before the name hash;
+    /// at every level a repeated key is read as its first occurrence.
+    #[test]
+    fn lxmf_knock_gates_run_in_order_and_the_first_repeated_key_wins() {
+        use crate::mesh::access::ACCESS_TYPE;
+        use crate::mesh::message::PEER_MESSAGE_TYPE;
+        use crate::mesh::test_support::non_utf8_str;
+
+        let fields = |entries: Vec<(Value, Value)>| Some(Value::Map(entries));
+        let kind = |value: Value| (Value::from(FIELD_CUSTOM_TYPE), value);
+        let data = |value: Value| (Value::from(FIELD_CUSTOM_DATA), value);
+        let name_hash = |value: Value| (Value::from("name_hash"), value);
+        let hash = |byte: u8, len: usize| Value::Binary(vec![byte; len]);
+        let knock = || kind(Value::from(KNOCK_TYPE));
+        let good = || data(Value::Map(vec![name_hash(hash(5, NAME_HASH_LEN))]));
+        let hashes =
+            |entries: Vec<(Value, Value)>| fields(vec![knock(), data(Value::Map(entries))]);
+        let accepted = |byte: u8| KnockMessage::Knock {
+            name_hash: [byte; NAME_HASH_LEN],
+            intro: None,
+        };
+        let no_data = "custom data is missing or not a map";
+        let not_binary = "name_hash is missing or not binary";
+        let not_ten = "name_hash is not 10 bytes";
+        let knock_then_invalid = [KNOCK_TYPE.as_bytes(), &[0xff]].concat();
+        let invalid_then_knock = [&[0xff][..], KNOCK_TYPE.as_bytes()].concat();
+
+        let cases = [
+            (Some(Value::Nil), KnockMessage::NotAKnock),
+            (Some(Value::Array(vec![])), KnockMessage::NotAKnock),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(PEER_MESSAGE_TYPE)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![
+                    kind(Value::Binary(PEER_MESSAGE_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::Nil), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(3)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&knock_then_invalid)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&invalid_then_knock)), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(non_utf8_str(&[0xc3, 0x28])), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE))]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![kind(Value::from(ACCESS_TYPE)), knock(), good()]),
+                KnockMessage::NotAKnock,
+            ),
+            (
+                fields(vec![knock(), kind(Value::from(ACCESS_TYPE)), good()]),
+                accepted(5),
+            ),
+            (fields(vec![knock(), good()]), accepted(5)),
+            (
+                fields(vec![
+                    kind(Value::Binary(KNOCK_TYPE.as_bytes().to_vec())),
+                    good(),
+                ]),
+                accepted(5),
+            ),
+            (
+                fields(vec![kind(Value::Binary(KNOCK_TYPE.as_bytes().to_vec()))]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::from(7))]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::Array(vec![]))]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::Nil), good()]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (
+                fields(vec![knock(), data(Value::from("x")), good()]),
+                KnockMessage::Malformed(no_data),
+            ),
+            (fields(vec![knock(), good(), data(Value::Nil)]), accepted(5)),
+            (
+                hashes(vec![name_hash(Value::Nil)]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(Value::from(7))]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![(
+                    Value::Binary(b"name_hash".to_vec()),
+                    hash(5, NAME_HASH_LEN),
+                )]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![
+                    name_hash(Value::Nil),
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                ]),
+                KnockMessage::Malformed(not_binary),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, NAME_HASH_LEN + 1))]),
+                KnockMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![name_hash(hash(5, 0))]),
+                KnockMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN - 1)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                KnockMessage::Malformed(not_ten),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(Value::from("x")),
+                ]),
+                accepted(5),
+            ),
+            (
+                hashes(vec![
+                    name_hash(hash(5, NAME_HASH_LEN)),
+                    name_hash(hash(6, NAME_HASH_LEN)),
+                ]),
+                accepted(5),
+            ),
+        ];
+        for (fields, expected) in cases {
+            assert_eq!(
+                decode_knock_message(&inbound(fields.clone(), None, &hash_of("s"))),
+                expected,
+                "{fields:?}"
+            );
+        }
+    }
+
     #[test]
     fn a_known_identity_from_an_untrusted_instance_is_admitted_surfaced_per_instance_and_cached() {
         let identity = hash_of("id-a");
@@ -1525,7 +1622,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Bea\u{200B}trice".to_string()),
                 protocol_version: 1,
-                hops: 4,
             },
             SystemTime::now(),
         );
@@ -1582,7 +1678,10 @@ mod tests {
         assert_eq!(cached[1].destination_hash, hash_of("inst-a1"));
         assert_eq!(cached[1].intro.as_deref(), Some("hello"));
         assert_eq!(cached[1].display_name.as_deref(), Some("Beatrice"));
-        assert_eq!(cached[1].hops, 4);
+        assert_eq!(
+            cached[1].hops, 0,
+            "the knock does not say how far the knocker is"
+        );
         assert_eq!(cached[1].version, KNOCK_RECORD_VERSION);
     }
 
@@ -1601,7 +1700,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("n".repeat(MAX_DISPLAY_NAME_BYTES)),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -2303,7 +2401,6 @@ mod tests {
                 public_key: None,
                 display_name: None,
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -2372,8 +2469,8 @@ mod tests {
 
     /// The knock's verdict and the owner line are judged at one instant, the `received_at`
     /// the gate is handed, so the peer table rows the two see expired are the same rows.
-    /// The holder's row was heard at t(2000) and lives for `PEER_TTL` after that. A knock
-    /// received one second before that, long after the row has aged out of the real clock,
+    /// The holder's row was heard at t_epoch(2_000) and lives for `PEER_TTL` after that. A
+    /// knock received one second before that, long after the row has aged out of the real clock,
     /// is still a presence collision: refused as identity changed with the one `error:`
     /// line, nothing marked, `trust.yaml` unchanged. A knock received at the very instant
     /// the row expires sees no presence at all: already trusted, no line, so nothing is
@@ -2381,8 +2478,7 @@ mod tests {
     /// into a served knock with an error line or a refused knock with no line.
     #[test]
     fn a_knocks_verdict_and_its_owner_line_see_the_same_peer_table_instant() {
-        let at = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
-        let holder_seen = at(2_000);
+        let holder_seen = t_epoch(2_000);
         let row_gone = holder_seen + PEER_TTL;
         let holder = hash_of("id-held-at-2000");
         let knocker = hash_of("id-knocks-just-before-age-out");
@@ -2419,7 +2515,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: 1,
-                    hops: 1,
                 },
                 holder_seen,
             );
@@ -2636,6 +2731,246 @@ mod tests {
         assert!(texts[0].starts_with("error: "), "{}", texts[0]);
     }
 
+    /// Puts `holder`'s announce of the instance `name_hash` in the rig's peer table, with
+    /// the trust list's key-change lines going to the rig's surface: a knock that marks
+    /// without a record to mark then shows as a presence line there.
+    fn hear_holder(rig: &Rig, holder: &str, name_hash: &[u8; NAME_HASH_LEN]) {
+        rig.gate
+            .trust
+            .attach_surface(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+        rig.gate.trust.attach_presence(
+            Arc::downgrade(&rig.peers) as Weak<dyn crate::mesh::trust::InstancePresence>
+        );
+        rig.peers.observe(
+            PeerSighting {
+                destination_hash: destination_address(
+                    name_hash,
+                    &AddressHash::new_from_hex_string(holder).unwrap(),
+                )
+                .to_hex_string(),
+                identity_hash: holder.to_string(),
+                name_hash: hex_lower(name_hash),
+                public_key: None,
+                display_name: None,
+                protocol_version: 1,
+            },
+            SystemTime::now(),
+        );
+    }
+
+    /// A knock from `identity` for its own instance `name_hash`.
+    fn own_knock(identity: &str, name_hash: &[u8; NAME_HASH_LEN]) -> InboundKnock {
+        InboundKnock {
+            identity_hash: identity.to_string(),
+            destination_hash: destination_address(
+                name_hash,
+                &AddressHash::new_from_hex_string(identity).unwrap(),
+            )
+            .to_hex_string(),
+            name_hash: hex_lower(name_hash),
+            via: KnockVia::StoreAndForward,
+            intro: Some("hello".to_string()),
+        }
+    }
+
+    /// An allowed knock over no colliding record marks nothing, though the peer table
+    /// holds the instance under another identity trusted for all destinations: with
+    /// protection off the knocker's grant admits it and the human hears nothing. Protection
+    /// on is unreachable here, since an identity allow over a heard holder is rewritten to
+    /// identity changed.
+    #[test]
+    fn an_allowed_knock_over_no_colliding_record_marks_nothing() {
+        let holder = hash_of("id-holds-allowed");
+        let knocker = hash_of("id-allowed-no-record");
+        let name_hash = [11u8; NAME_HASH_LEN];
+        let rig = Rig::new(
+            "knock-gate-allowed-no-collision",
+            TrustList::default()
+                .identity(&holder, true)
+                .identity(&knocker, true),
+        );
+        rig.gate.trust.set_collision_protection(false);
+        hear_holder(&rig, &holder, &name_hash);
+        let before = std::fs::read(rig.gate.trust.path()).unwrap();
+
+        let admission = rig
+            .gate
+            .admit(own_knock(&knocker, &name_hash), now(), SystemTime::now());
+
+        assert_eq!(admission, Admission::AlreadyTrusted);
+        assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+        assert!(!rig.gate.cache().path().exists());
+        assert_eq!(std::fs::read(rig.gate.trust.path()).unwrap(), before);
+    }
+
+    /// A denied knock over no colliding record marks nothing, though the peer table holds
+    /// the instance under an identity trusted for all destinations: the deny decides and
+    /// the human hears nothing, with collision protection off or on.
+    #[test]
+    fn a_denied_knock_over_no_colliding_record_marks_nothing() {
+        for protection in [false, true] {
+            let holder = hash_of("id-holds-denied");
+            let knocker = hash_of("id-denied-no-record");
+            let name_hash = [12u8; NAME_HASH_LEN];
+            let knock = own_knock(&knocker, &name_hash);
+            let rig = Rig::new(
+                "knock-gate-denied-no-collision",
+                TrustList::default()
+                    .identity(&holder, true)
+                    .identity(&knocker, false)
+                    .deny(&knock.destination_hash),
+            );
+            rig.gate.trust.set_collision_protection(protection);
+            hear_holder(&rig, &holder, &name_hash);
+            let before = std::fs::read(rig.gate.trust.path()).unwrap();
+
+            let admission = rig.gate.admit(knock, now(), SystemTime::now());
+
+            assert_eq!(admission, Admission::Denied, "protection {protection}");
+            assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+            assert!(!rig.gate.cache().path().exists());
+            assert_eq!(std::fs::read(rig.gate.trust.path()).unwrap(), before);
+        }
+    }
+
+    /// A default-closed knock is a knock and marks nothing, even under collision
+    /// protection with the instance held in the peer table by an identity trusted for
+    /// all destinations: the knock is cached and surfaced, and its line is the only one.
+    #[test]
+    fn a_default_closed_knock_is_a_knock_and_marks_nothing() {
+        let holder = hash_of("id-holds-closed");
+        let knocker = hash_of("id-closed-knocker");
+        let name_hash = [13u8; NAME_HASH_LEN];
+        let rig = Rig::new(
+            "knock-gate-default-closed-no-mark",
+            TrustList::default()
+                .identity(&holder, true)
+                .identity(&knocker, false),
+        );
+        rig.gate.trust.set_collision_protection(true);
+        hear_holder(&rig, &holder, &name_hash);
+        let before = std::fs::read(rig.gate.trust.path()).unwrap();
+
+        let admission = rig
+            .gate
+            .admit(own_knock(&knocker, &name_hash), now(), SystemTime::now());
+
+        assert_eq!(admission, Admission::Admitted { surfaced: true });
+        assert!(rig.gate.cache().path().exists());
+        let texts = rig.surface.texts();
+        assert_eq!(texts.len(), 1, "only the knock's own line: {texts:#?}");
+        assert!(!texts[0].starts_with("error: "), "{}", texts[0]);
+        assert!(!texts[0].starts_with("warning: "), "{}", texts[0]);
+        assert_eq!(std::fs::read(rig.gate.trust.path()).unwrap(), before);
+    }
+
+    /// A knock whose name hash does not decode is judged by `authorize` on the
+    /// destination it names and never marks: a known identity naming an instance the list
+    /// binds to another identity knocks, and one trusted for all destinations is already
+    /// trusted, with the bound record clean both times.
+    #[test]
+    fn a_knock_without_a_readable_name_hash_is_judged_by_authorize_and_never_marks() {
+        let bound = hash_of("id-bound-fallback");
+        let name_hash = [14u8; NAME_HASH_LEN];
+        let bound_destination = destination_address(
+            &name_hash,
+            &AddressHash::new_from_hex_string(&bound).unwrap(),
+        )
+        .to_hex_string();
+        for (knocker, all_destinations, expected) in [
+            (
+                hash_of("id-fallback-some"),
+                false,
+                Admission::Admitted { surfaced: true },
+            ),
+            (hash_of("id-fallback-all"), true, Admission::AlreadyTrusted),
+        ] {
+            let rig = Rig::new(
+                "knock-gate-fallback-no-mark",
+                TrustList::default()
+                    .identity(&knocker, all_destinations)
+                    .destination(&bound_destination, &bound),
+            );
+            rig.gate
+                .trust
+                .attach_surface(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+
+            let admission = rig.gate.admit(
+                knock_from(&knocker, &bound_destination, KnockVia::StoreAndForward),
+                now(),
+                SystemTime::now(),
+            );
+
+            assert_eq!(admission, expected, "all destinations {all_destinations}");
+            assert!(
+                rig.gate
+                    .trust
+                    .records()
+                    .iter()
+                    .all(|record| record.key_changed.is_none()),
+                "all destinations {all_destinations}: {:#?}",
+                rig.gate.trust.records()
+            );
+            assert!(
+                rig.surface
+                    .texts()
+                    .iter()
+                    .all(|text| !text.starts_with("error: ") && !text.starts_with("warning: ")),
+                "all destinations {all_destinations}: {:#?}",
+                rig.surface.texts()
+            );
+        }
+    }
+
+    /// The standing checks come before any judging: a blocked identity and an unknown
+    /// one, each knocking with a readable name hash for an instance the list binds to
+    /// another identity, are answered blocked and unknown with the record left clean and
+    /// the human told nothing.
+    #[test]
+    fn blocked_and_unknown_knockers_are_answered_before_the_origin_is_judged() {
+        let bound = hash_of("id-bound-standing");
+        let blocked = hash_of("id-blocked-standing");
+        let unknown = hash_of("id-unknown-standing");
+        let name_hash = [15u8; NAME_HASH_LEN];
+        let bound_destination = destination_address(
+            &name_hash,
+            &AddressHash::new_from_hex_string(&bound).unwrap(),
+        )
+        .to_hex_string();
+        let rig = Rig::new(
+            "knock-gate-standing-before-judging",
+            TrustList::default()
+                .block(&blocked)
+                .destination(&bound_destination, &bound),
+        );
+        rig.gate
+            .trust
+            .attach_surface(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+
+        for (knocker, expected) in [
+            (&blocked, Admission::Blocked),
+            (&unknown, Admission::Unknown),
+        ] {
+            let admission =
+                rig.gate
+                    .admit(own_knock(knocker, &name_hash), now(), SystemTime::now());
+            assert_eq!(admission, expected, "{knocker}");
+        }
+
+        assert!(
+            rig.gate
+                .trust
+                .records()
+                .iter()
+                .all(|record| record.key_changed.is_none()),
+            "{:#?}",
+            rig.gate.trust.records()
+        );
+        assert!(rig.surface.texts().is_empty(), "{:#?}", rig.surface.texts());
+        assert!(!rig.gate.cache().path().exists());
+        assert!(rig.gate.tracked_identities().is_empty());
+    }
+
     #[test]
     fn without_a_surface_the_knock_is_cached_but_not_marked_surfaced() {
         let identity = hash_of("id-nosurface");
@@ -2690,7 +3025,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Al\u{1b}[2Jex\u{202E}".to_string()),
                 protocol_version: 1,
-                hops: 2,
             },
             SystemTime::now(),
         );
@@ -2725,7 +3059,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("Al\" asks you to trust them: \"".to_string()),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -2877,7 +3210,7 @@ mod tests {
             TrustList::default().identity(&identity, false),
         );
         let base = SystemTime::now();
-        for (n, (destination, name, hops)) in [("inst-old", "Older", 5), ("inst-new", "Newer", 2)]
+        for (n, (destination, name)) in [("inst-old", "Older"), ("inst-new", "Newer")]
             .into_iter()
             .enumerate()
         {
@@ -2889,7 +3222,6 @@ mod tests {
                     public_key: None,
                     display_name: Some(name.to_string()),
                     protocol_version: 1,
-                    hops,
                 },
                 base + Duration::from_secs(n as u64),
             );
@@ -2925,7 +3257,10 @@ mod tests {
             .find(|record| record.destination_hash == hash_of("inst-old"))
             .unwrap();
         assert_eq!(old.display_name.as_deref(), Some("Older"));
-        assert_eq!(old.hops, 5);
+        assert_eq!(
+            old.hops, 0,
+            "the knocker's own row does not say how far it is"
+        );
         assert!(rig.surface.texts()[0].starts_with(&format!(
             "{} / {} (\"Older\") asks you to trust them",
             &identity[..8],
@@ -2948,7 +3283,6 @@ mod tests {
                 public_key: None,
                 display_name: Some("\u{e9}".repeat(MAX_DISPLAY_NAME_BYTES)),
                 protocol_version: 1,
-                hops: 1,
             },
             SystemTime::now(),
         );
@@ -3586,6 +3920,117 @@ mod tests {
                 knock_at(&rig, &identity, "inst-0", later),
                 Admission::Admitted { surfaced: true },
                 "the oldest instance made room past the cap"
+            );
+        }
+
+        fn hashes_of(instances: impl IntoIterator<Item = String>) -> Vec<String> {
+            instances
+                .into_iter()
+                .map(|instance| hash_of(&instance))
+                .collect()
+        }
+
+        #[test]
+        fn a_repeat_knock_keeps_its_place_and_one_past_the_cap_evicts_the_oldest() {
+            let identity = hash_of("id-x");
+            let rig = rig_for("knock-gate-surfaced-repeat-place", &identity);
+            let start = now();
+            let cap = KNOCK_SURFACED_DESTINATIONS_MAX as u32;
+            let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
+            for n in 0..cap {
+                assert_eq!(
+                    knock_at(&rig, &identity, &format!("inst-{n}"), at(n)),
+                    Admission::Admitted { surfaced: true },
+                    "inst-{n}"
+                );
+            }
+            assert_eq!(
+                knock_at(&rig, &identity, "inst-0", at(cap)),
+                Admission::Admitted { surfaced: false }
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                hashes_of((0..cap).map(|n| format!("inst-{n}"))),
+                "at the cap nothing went, and the repeat kept its place"
+            );
+
+            assert_eq!(
+                knock_at(&rig, &identity, &format!("inst-{cap}"), at(cap + 1)),
+                Admission::Admitted { surfaced: true }
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                hashes_of((1..=cap).map(|n| format!("inst-{n}"))),
+                "one past the cap evicts the oldest and only it"
+            );
+        }
+
+        #[test]
+        fn a_line_not_shown_leaves_its_instance_unremembered_and_the_rest_in_order() {
+            let identity = hash_of("id-x");
+            let rig = rig_for("knock-gate-surfaced-rollback", &identity);
+            let start = now();
+            let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
+            for (n, instance) in (0..).zip(["inst-a", "inst-b"]) {
+                assert_eq!(
+                    knock_at(&rig, &identity, instance, at(n)),
+                    Admission::Admitted { surfaced: true }
+                );
+            }
+            let rejecting = Arc::new(RejectingSurface::default());
+            rig.gate
+                .attach(Arc::downgrade(&rejecting) as Weak<dyn KnockSurface>);
+
+            assert_eq!(
+                knock_at(&rig, &identity, "inst-c", at(2)),
+                Admission::Admitted { surfaced: false }
+            );
+            assert_eq!(*rejecting.offered.lock(), 1);
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                [hash_of("inst-a"), hash_of("inst-b")],
+                "the instance whose line was not shown is not remembered"
+            );
+
+            rig.gate
+                .attach(Arc::downgrade(&rig.surface) as Weak<dyn KnockSurface>);
+            assert_eq!(
+                knock_at(&rig, &identity, "inst-c", at(3)),
+                Admission::Admitted { surfaced: true },
+                "its next knock earns the line"
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                [hash_of("inst-a"), hash_of("inst-b"), hash_of("inst-c")]
+            );
+        }
+
+        #[test]
+        fn a_line_not_shown_at_the_cap_still_costs_the_oldest_its_place() {
+            let identity = hash_of("id-x");
+            let rig = rig_for("knock-gate-surfaced-rollback-cap", &identity);
+            let start = now();
+            let cap = KNOCK_SURFACED_DESTINATIONS_MAX as u32;
+            let at = |n: u32| start + KNOCK_BUCKET_REFILL_INTERVAL * n;
+            for n in 0..cap {
+                assert_eq!(
+                    knock_at(&rig, &identity, &format!("inst-{n}"), at(n)),
+                    Admission::Admitted { surfaced: true },
+                    "inst-{n}"
+                );
+            }
+            let rejecting = Arc::new(RejectingSurface::default());
+            rig.gate
+                .attach(Arc::downgrade(&rejecting) as Weak<dyn KnockSurface>);
+
+            assert_eq!(
+                knock_at(&rig, &identity, &format!("inst-{cap}"), at(cap)),
+                Admission::Admitted { surfaced: false }
+            );
+            assert_eq!(
+                rig.gate.surfaced_instances(&identity),
+                hashes_of((1..cap).map(|n| format!("inst-{n}"))),
+                "the oldest made room for the mark and is not restored"
             );
         }
     }

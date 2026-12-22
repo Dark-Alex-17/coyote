@@ -17,7 +17,7 @@ enable_transport = True
 # relays and community nodes keep the default.
 
 # Every Coyote session in this container attaches to this daemon as a shared-instance
-# client (the shipped mesh.interfaces default, type: local), as do rnstatus and rnpath.
+# client (Coyote's default; no mesh.rnsd needed), as do rnstatus and rnpath.
 # The three keys below are Reticulum's own defaults, written out so the contract is
 # visible: on Linux the shared instance is the abstract AF_UNIX socket rns/<instance_name>,
 # so instance_name is the key that matters and shared_instance_port is inert unless
@@ -28,7 +28,7 @@ instance_name = default
 
 [logging]
 
-# rnsd applies its -v flags only when this section exists (Reticulum.py:459-467).
+# rnsd applies its -v flags only when this section exists (Reticulum.py:502-510).
 # 4 = LOG_INFO, the value RNS's own default config ships; -vv on top reaches LOG_DEBUG.
 loglevel = 4
 
@@ -41,7 +41,7 @@ loglevel = 4
     enabled = Yes
 
 #@end
-  # The TCP hop for a session configured with type: private at 127.0.0.1:4242. It listens on
+  # The TCP listener other hosts' rnsd dial when this host is their relay. It listens on
   # loopback only, inside this container; sessions in this container attach over the shared
   # instance instead.
   [[Coyote Sessions]]
@@ -55,7 +55,7 @@ loglevel = 4
     ingress_control = No
 #@if relay
 
-  # Your team's relay (a propagation node or another rnsd reachable over the network).
+  # Your team's relay: an rnsd reachable over the network. A propagation node there is optional.
   [[Team Relay]]
     type = TCPClientInterface
     enabled = Yes

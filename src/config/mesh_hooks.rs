@@ -35,24 +35,25 @@ impl MeshHookBridge {
 impl MeshHookSink for MeshHookBridge {
     fn fire(&self, event: HookEvent, extras: Vec<(&'static str, String)>, payload: Option<String>) {
         let app = self.app.load();
+        let base_envs = hooks::base_envs_parts(event, None, None, &Origin::detached());
+        hooks::publish_hook_event(
+            event,
+            &base_envs,
+            &extras,
+            payload.clone(),
+            Origin::detached(),
+        );
         let resolved = hooks::resolve_global_hooks(event, &app.config.hooks);
         if resolved.is_empty() {
             return;
         }
-        hooks::fire_resolved(
-            event,
-            resolved,
-            hooks::base_envs_parts(event, None, None, &Origin::detached()),
-            &extras,
-            payload,
-        );
+        hooks::fire_resolved(event, resolved, base_envs, &extras, payload);
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::AppConfig;
     use crate::hooks::{HookDef, HooksMap, test_sink};
     use crate::mesh::MeshSlot;
     use crate::mesh::test_support::snapshot_fixture;
@@ -70,20 +71,11 @@ mod tests {
     }
 
     fn app_with_hooks(hooks: HooksMap) -> Arc<AppState> {
-        Arc::new(AppState {
-            config: Arc::new(AppConfig {
-                hooks,
-                ..AppConfig::default()
-            }),
-            ..AppState::test_default()
-        })
+        AppState::test_with(|config| config.hooks = hooks)
     }
 
     fn started_extras() -> Vec<(&'static str, String)> {
-        vec![
-            ("COYOTE_MESH_INSTANCE_ID", "inst-1".to_string()),
-            ("COYOTE_MESH_INTERFACES", "lan".to_string()),
-        ]
+        vec![("COYOTE_MESH_INSTANCE_ID", "inst-1".to_string())]
     }
 
     #[test]
@@ -108,7 +100,6 @@ mod tests {
         assert_eq!(envs["COYOTE_EVENT"], "mesh.started");
         assert_eq!(envs["COYOTE_HOOK_NAME"], "t_mesh_hooks_started");
         assert_eq!(envs["COYOTE_MESH_INSTANCE_ID"], "inst-1");
-        assert_eq!(envs["COYOTE_MESH_INTERFACES"], "lan");
         assert_eq!(envs["COYOTE_CONFIG_DIR"], guard.path.display().to_string());
         assert_eq!(envs["COYOTE_AGENT_DEPTH"], "0");
         assert_eq!(envs["COYOTE_IS_SUBAGENT"], "false");
@@ -135,6 +126,36 @@ mod tests {
                 .iter()
                 .all(|capture| capture.hook_name != "t_mesh_hooks_only_started")
         );
+    }
+
+    #[test]
+    #[serial]
+    fn an_event_with_no_hooks_configured_still_reaches_the_bus() {
+        let _guard = TestConfigDirGuard::new("mesh-hooks-bus");
+        let bus = crate::events::RecordingSink::install();
+        let bridge = MeshHookBridge::new(app_with_hooks(HooksMap::new()));
+
+        bridge.fire(
+            HookEvent::MeshStopped,
+            vec![("COYOTE_MESH_INSTANCE_ID", "inst-bus-7k3".to_string())],
+            Some(r#"{"reason":"off"}"#.to_string()),
+        );
+
+        let published = bus.drain_hooks_with_env("COYOTE_MESH_INSTANCE_ID", "inst-bus-7k3");
+        assert_eq!(published.len(), 1, "{published:?}");
+        let crate::events::Event::Hook {
+            event,
+            envs,
+            payload,
+            origin,
+        } = &published[0]
+        else {
+            unreachable!("drain_hooks_with_env keeps only hook events");
+        };
+        assert_eq!(*event, HookEvent::MeshStopped);
+        assert!(envs.contains(&("COYOTE_EVENT".to_string(), "mesh.stopped".to_string())));
+        assert_eq!(payload.as_deref(), Some(r#"{"reason":"off"}"#));
+        assert_eq!(*origin, Origin::detached());
     }
 
     #[test]

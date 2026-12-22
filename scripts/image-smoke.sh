@@ -1,40 +1,23 @@
 #!/usr/bin/env bash
 # Smoke test for a built coyote image: proves the entrypoint contract (rnsd beside
 # the main command, TERM/INT delivered to the main command and not to rnsd,
-# exit-code passthrough, config rendering and its guards) and that a container
-# reaches a propagation node over COYOTE_MESH_RELAY.
+# exit-code passthrough, config rendering and its guards).
 #
-# Usage: image-smoke.sh <image> [--pn <pn-image>]
-# Without --pn, deployment/propagation-node is built as coyote-pn:smoke.
+# Usage: image-smoke.sh <image>
 set -euo pipefail
 
 usage() {
-  echo "usage: $0 <image> [--pn <pn-image>]" >&2
+  echo "usage: $0 <image>" >&2
   exit 2
 }
 
-image="${1:-}"
+[[ $# -eq 1 ]] || usage
+image="$1"
 [[ -n "$image" ]] || usage
-shift
-pn_image=
-while [[ $# -gt 0 ]]; do
-  case "$1" in
-    --pn)
-      [[ $# -ge 2 ]] || usage
-      pn_image="$2"
-      shift 2
-      ;;
-    *) usage ;;
-  esac
-done
 
-repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 suffix="$$-$(date +%s)"
 t="coyote-smoke-main-$suffix"
 i="coyote-smoke-int-$suffix"
-pn="coyote-smoke-pn-$suffix"
-c="coyote-smoke-relay-$suffix"
-net="coyote-smoke-$suffix"
 scratch="$(mktemp -d)"
 label="coyote-smoke=$suffix"
 
@@ -42,8 +25,7 @@ label="coyote-smoke=$suffix"
 # when the client sees the exit), so the sweep goes by label before the names.
 cleanup() {
   docker ps -aq --filter "label=$label" | xargs -r docker rm -f >/dev/null 2>&1 || true
-  docker rm -f "$t" "$i" "$pn" "$c" >/dev/null 2>&1 || true
-  docker network rm "$net" >/dev/null 2>&1 || true
+  docker rm -f "$t" "$i" >/dev/null 2>&1 || true
   rm -rf "$scratch"
 }
 trap cleanup EXIT
@@ -90,12 +72,6 @@ bounded() {
   fi
 }
 
-if [[ -z "$pn_image" ]]; then
-  pn_image="coyote-pn:smoke"
-  docker build -q -t "$pn_image" "$repo_root/deployment/propagation-node" >/dev/null
-  ok "built $pn_image"
-fi
-
 # 1. The passthrough branch: the Docker Sandboxes keep-alive shape, where rnsd must start too.
 docker run -d --name "$t" --label "$label" "$image" sh -c 'sleep infinity' >/dev/null
 ok "started $t"
@@ -133,7 +109,7 @@ docker exec "$t" bash -c '"$(sed -n "1s/^#!//p" "$(command -v rnsd)")" -c "impor
   || fail_with_logs "$t" "rnsd's interpreter cannot import ssl and cryptography"
 ok "rnsd's python imports ssl and cryptography"
 
-# 5b. The shared instance Coyote attaches to as `type: local` answers on its abstract
+# 5b. The shared instance Coyote attaches to by default answers on its abstract
 # socket (Linux: @rns/default; the 37428 port is inert there).
 rnsd_python="$(docker exec "$t" bash -c 'sed -n "1s/^#!//p" "$(command -v rnsd)"')"
 wait_exec "$t" "'$rnsd_python' -c 'import socket; s = socket.socket(socket.AF_UNIX); s.connect(\"\\0rns/default\")'" \
@@ -162,7 +138,7 @@ exit_code="$(docker inspect --format '{{.State.ExitCode}}' "$t")"
 ok "docker stop took ${elapsed}s and exited 143"
 
 # 8. INT reaches the main command (tini -g, foreground child with default dispositions)
-#    and not rnsd, which exits on SIGINT (RNS Reticulum.py:375): a command that handles
+#    and not rnsd, which exits on SIGINT (RNS Reticulum.py:418): a command that handles
 #    INT keeps running with its daemon, one that does not dies of it as under plain docker.
 #    `docker logs` is captured before grep: under pipefail a `grep -q` that exits on its
 #    first match would leave `docker logs` dead of SIGPIPE and the pipeline failed.
@@ -277,49 +253,5 @@ set -e
 grep -q 'WARNING:' <<<"$no_template_err" || fail "a missing template produced no WARNING:"$'\n'"$no_template_err"
 grep -q 'rnsd not started' <<<"$no_template_err" || fail "a missing template did not skip rnsd:"$'\n'"$no_template_err"
 ok "a missing template warns, skips rnsd and never blocks the main child"
-
-# 16. Two containers on one network: a propagation node and a coyote image dialing it.
-docker network create "$net" >/dev/null
-docker run -d --name "$pn" --label "$label" --network "$net" "$pn_image" >/dev/null
-pn_up=0
-deadline=$(( $(date +%s) + 30 ))
-while (( $(date +%s) < deadline )); do
-  if bounded docker run --rm --label "$label" --network "$net" -e COYOTE_MESH_RNSD=0 "$image" bash -c "exec 3<>/dev/tcp/$pn/4242" >/dev/null 2>&1; then
-    pn_up=1
-    break
-  fi
-  sleep 1
-done
-[[ "$pn_up" == "1" ]] || fail_with_logs "$pn" "propagation node $pn:4242 did not answer within 30 s"
-ok "propagation node answers on $pn:4242"
-
-docker run -d --name "$c" --label "$label" --network "$net" -e COYOTE_MESH_RELAY="$pn:4242" "$image" sh -c 'sleep infinity' >/dev/null
-# The first alternative is the post-connect line: RNS 1.5.2 TCPInterface.py:233 logs
-# `Establishing TCP connection for ...` before connecting and :247 logs
-# `TCP connection for ... established` after, hence the `] established` suffix anchor;
-# a bare `TCP connection for TCPInterface[Team Relay` would match the pre-connect line
-# and could never fail. The second alternative is the retry path, the gate at :290 and
-# its log at :291, when the first attempt failed and a retry connected. `[^]]` is a
-# POSIX bracket expression matching anything but `]`.
-relay_re='TCP connection for TCPInterface\[Team Relay/[^]]*\] established|Reconnected socket for TCPInterface\[Team Relay/'
-connected=0
-logs=
-deadline=$(( $(date +%s) + 30 ))
-while (( $(date +%s) < deadline )); do
-  logs="$(docker logs "$c" 2>&1)"
-  if grep -Eq "$relay_re" <<<"$logs"; then
-    connected=1
-    break
-  fi
-  sleep 1
-done
-if [[ "$connected" != "1" ]]; then
-  echo "--- Team Relay lines in docker logs $c (last 20)" >&2
-  grep -n 'Team Relay' <<<"$logs" | tail -n 20 >&2 || true
-  echo "--- docker exec $c rnstatus" >&2
-  docker exec "$c" rnstatus >&2 || true
-  fail_with_logs "$c" "no established Team Relay connection to $pn within 30 s"
-fi
-ok "Team Relay connection to the propagation node established"
 
 echo "all image smoke assertions passed for $image"

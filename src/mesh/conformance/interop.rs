@@ -4,34 +4,36 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
-use crate::config::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, MeshConfig, MeshInterface};
+use crate::config::mesh_config::{MeshConfig, MeshRnsd};
 use crate::config::{AppState, Session};
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
+use crate::mesh::conformance::interop_node_options;
 use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
 use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
-use crate::mesh::message::{OutboundPeer, PATH_REFRESH_WAIT, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
+use crate::mesh::message::{OutboundPeer, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
-    FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions, RecordingEnvoy,
-    session_destination_name,
+    ANNOUNCE_STAMP_GRACE, FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions,
+    RecordingEnvoy, session_destination_name,
 };
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::FETCH_PATH;
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
-    private_config, snapshot_fixture, wait_until,
+    rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
-use crate::mesh::upstream::UPSTREAM_POLL;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
 
-use rns_transport::hash::AddressHash;
 use rns_transport::rand_core::{OsRng, RngCore};
+use rns_transport::stamp::{
+    DESTINATION_COST, DESTINATION_VALUE, GrindOptions, GrindOutcome, StampLength, generate_stamp,
+};
 use serde_json::{Value, json};
 use serial_test::serial;
 use sha2::{Digest, Sha256};
@@ -48,8 +50,8 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, str};
 use tokio::time::sleep;
 
-const RETICULUM_PIN: &str = "ea98db4f53dcf0defc0e71a16e60d28b1229c4e6";
-const LXMF_PIN: &str = "727830cefda83d9c6e3982b48675425f3f988f9c";
+const RETICULUM_PIN: &str = "88bbf939a8e2a3b61f2504d011cfd685c9de290c";
+const LXMF_PIN: &str = "15ca16fc37e7992cbc6c18cc936479befebad91c";
 const SETUP_SH: &str = include_str!(concat!(
     env!("CARGO_MANIFEST_DIR"),
     "/scripts/mesh-interop/setup.sh"
@@ -80,11 +82,10 @@ const POLL: Duration = Duration::from_millis(50);
 /// How long a sighting must hold still to count as settled; longer than rnsd waits before
 /// it retransmits an announce it relayed.
 const ANNOUNCE_SETTLE: Duration = Duration::from_secs(3);
-/// What a listing may take past `PATH_REFRESH_WAIT` on a loaded box: the tool's own row
-/// building and the last poll of a path. The unit tests pin the bound itself tightly.
-const REFRESH_SLACK: Duration = PATH_REFRESH_WAIT;
-/// How long a node waits on a relay that never answers before it joins without it.
-const UNANSWERED_RELAY_CONNECT: Duration = Duration::from_secs(1);
+/// How long rnsd may take to exit on SIGTERM. Since RNS 1.6.2 an AutoInterface's detach
+/// shuts its UDP listeners down one network interface after another
+/// (RNS/Interfaces/AutoInterface.py:619-632), about a second each on a host with several.
+const RNSD_EXIT_GRACE: Duration = Duration::from_secs(30);
 
 const NO_ACCESS: u64 = 0xf1;
 const INVALID_DATA: u64 = 0xf4;
@@ -217,9 +218,17 @@ pub(super) fn require_reference() -> (PathBuf, PathBuf) {
 }
 
 impl Reference {
-    /// `None` when the suite is not switched on; see `require_reference` for what happens
-    /// once it is.
+    /// `spawn_grinding_its_own_stamps` with the peer destination stamped from here, so
+    /// its announces go out at once; see `stamp`.
     async fn spawn() -> Option<Self> {
+        let mut reference = Self::spawn_grinding_its_own_stamps(&[]).await?;
+        reference.stamp("peer").await;
+        Some(reference)
+    }
+
+    /// `None` when the suite is not switched on; see `require_reference` for what happens
+    /// once it is. The reference grinds its announce stamps itself, as RNS does.
+    async fn spawn_grinding_its_own_stamps(args: &[&str]) -> Option<Self> {
         if !interop_enabled() {
             eprintln!("{}", off_switch_skip_line("scripts/mesh-interop/setup.sh"));
             return None;
@@ -235,6 +244,7 @@ impl Reference {
         );
         let mut child = Command::new(&python)
             .arg(SCRIPT)
+            .args(args)
             .env("PYTHONPATH", pythonpath)
             .env("PYTHONUNBUFFERED", "1")
             .stdin(Stdio::piped())
@@ -287,6 +297,58 @@ impl Reference {
             instance_id: text("instance_id"),
         };
         Some(reference)
+    }
+
+    /// Gives the reference's `destination`, `peer` or `pn`, an announce stamp ground here.
+    /// RNS 1.6.2 grinds one before a destination's first announce, on a single core on
+    /// macOS, which takes longer on average than this suite waits for an announce.
+    async fn stamp(&mut self, destination: &str) {
+        let reply = self
+            .send(
+                "stamp_material",
+                json!({ "destination": destination }),
+                REQUEST_TIMEOUT,
+            )
+            .await;
+        let material = reply["stamp_material"]
+            .as_str()
+            .and_then(decode_hex)
+            .unwrap_or_else(|| {
+                panic!("the reference's stamp_material reply carries no hex material: {reply}")
+            });
+        let options = GrindOptions::default().with_deadline(Instant::now() + REQUEST_TIMEOUT);
+        let outcome = tokio::task::spawn_blocking(move || {
+            generate_stamp(
+                &material,
+                DESTINATION_VALUE,
+                0,
+                StampLength::Network,
+                &options,
+            )
+        })
+        .await
+        .expect("the stamp grind does not panic")
+        .expect("the stamp grind accepts the destination value");
+        let GrindOutcome::Found((stamp, _)) = outcome else {
+            panic!("no stamp for the reference's {destination} destination: {outcome:?}");
+        };
+        self.send(
+            "set_stamp",
+            json!({ "destination": destination, "stamp": hex_lower(&stamp) }),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    }
+
+    /// Starts the reference's propagation node at stamp `cost`, stamps it and announces
+    /// it; the `pn_start` reply.
+    async fn start_propagation_node(&mut self, cost: u32) -> Value {
+        let pn = self
+            .send("pn_start", json!({ "cost": cost }), REQUEST_TIMEOUT)
+            .await;
+        self.stamp("pn").await;
+        self.send("pn_announce", json!({}), REQUEST_TIMEOUT).await;
+        pn
     }
 
     async fn next_line(&mut self, deadline: Instant) -> String {
@@ -447,8 +509,8 @@ fn print_debug_log(mark: Option<usize>) {
 }
 
 /// The pinned Python `rnsd`, sharing its instance where no other daemon listens: this
-/// crate's nodes attach to it as `local` clients, the way they attach to a host's rnsd.
-/// `spawn_relay` runs it as a transport relay the nodes dial over TCP instead.
+/// crate's nodes attach to it as shared-instance clients, the way they attach to a
+/// host's rnsd.
 /// The config dir outlives a `respawn`, so the second rnsd is the first one restarted:
 /// same endpoint, same `storage/`.
 struct Rnsd {
@@ -456,7 +518,7 @@ struct Rnsd {
     config_dir: TempDir,
     python: PathBuf,
     pythonpath: String,
-    entry: MeshInterface,
+    entry: MeshRnsd,
     /// As `Reference::debug_mark`: this crate's debug log from the spawn on is printed
     /// at teardown when `COYOTE_MESH_INTEROP_DEBUG` is set.
     debug_mark: Option<usize>,
@@ -477,26 +539,8 @@ impl Rnsd {
         .await
     }
 
-    /// The pinned `rnsd` as a transport node that shares no instance and serves one
-    /// `TCPServerInterface` on a loopback port of this run's own: the relay a node dials
-    /// with a `private` entry, as it dials a team relay. `None` as for `spawn`.
-    async fn spawn_relay(tag: &str) -> Option<Self> {
-        let port = free_port();
-        Self::spawn_with(
-            tag,
-            &format!(
-                "[reticulum]\nenable_transport = Yes\nshare_instance = No\n[logging]\nloglevel = 6\n[interfaces]\n  [[Relay]]\n    type = TCPServerInterface\n    enabled = Yes\n    listen_ip = 127.0.0.1\n    listen_port = {port}\n"
-            ),
-            MeshInterface::Private {
-                host: "127.0.0.1".to_string(),
-                port,
-            },
-        )
-        .await
-    }
-
     /// rnsd on `config`, ready once `entry` answers.
-    async fn spawn_with(tag: &str, config: &str, entry: MeshInterface) -> Option<Self> {
+    async fn spawn_with(tag: &str, config: &str, entry: MeshRnsd) -> Option<Self> {
         if !interop_enabled() {
             eprintln!("{}", off_switch_skip_line("scripts/mesh-interop/setup.sh"));
             return None;
@@ -526,14 +570,14 @@ impl Rnsd {
     }
 
     /// The `[reticulum]` lines that put the shared instance on an endpoint of this run's
-    /// own, and the `local` entry a node attaches with. rnsd shares on an abstract socket
+    /// own, and the `mesh.rnsd` a node attaches with. rnsd shares on an abstract socket
     /// named by `instance_name` on Linux and Android and on loopback TCP everywhere else.
     #[cfg(any(target_os = "linux", target_os = "android"))]
-    fn instance() -> (String, MeshInterface) {
+    fn instance() -> (String, MeshRnsd) {
         let name = format!("coyote-interop-{}-{}", std::process::id(), unix_nanos());
         (
             format!("instance_name = {name}\n"),
-            MeshInterface::Local {
+            MeshRnsd {
                 port: None,
                 instance: Some(name),
             },
@@ -544,11 +588,11 @@ impl Rnsd {
     /// default is the host rnsd's, so both ports are this run's own. A shared port in
     /// use would turn this rnsd into a client of whoever holds it rather than fail.
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
-    fn instance() -> (String, MeshInterface) {
+    fn instance() -> (String, MeshRnsd) {
         let (shared, control) = two_free_ports();
         (
             format!("shared_instance_port = {shared}\ninstance_control_port = {control}\n"),
-            MeshInterface::Local {
+            MeshRnsd {
                 port: Some(shared),
                 instance: None,
             },
@@ -556,26 +600,34 @@ impl Rnsd {
     }
 
     async fn answers(&self) -> bool {
-        if let MeshInterface::Private { host, port } = &self.entry {
-            return tokio::net::TcpStream::connect((host.as_str(), *port))
-                .await
-                .is_ok();
-        }
-        self.shared_instance_answers().await
+        self.shared_instance_answers().await && self.rpc_answers().await
+    }
+
+    /// Whether rnsd's RPC listener answers an `interface_stats` call. The shared
+    /// instance's port listens from inside its constructor
+    /// (RNS/Interfaces/LocalInterface.py:399-403), before rnsd sets the instance's `OUT`
+    /// flag (RNS/Reticulum.py:443-444), and a client accepted in between is spawned with
+    /// `OUT` still false (LocalInterface.py:422 and :447). rnsd never writes to such a
+    /// client (RNS/Transport.py:1752), so it hears no announce rnsd relays. The RPC
+    /// listener is bound only after that (Reticulum.py:407).
+    async fn rpc_answers(&self) -> bool {
+        RnsdLanReader::new(
+            RnsdLocator {
+                dir_override: Some(self.config_dir.path.clone()),
+            },
+            self.entry.instance(),
+        )
+        .interface_states()
+        .await
+        .is_some()
     }
 
     #[cfg(any(target_os = "linux", target_os = "android"))]
     async fn shared_instance_answers(&self) -> bool {
         use rns_transport::iface::local::{LocalUnixEndpoint, preflight_unix_connect};
-        let MeshInterface::Local {
-            instance: Some(name),
-            ..
-        } = &self.entry
-        else {
-            unreachable!("the Linux arm names its instance")
-        };
         preflight_unix_connect(&LocalUnixEndpoint::from_config_value(&format!(
-            "@rns/{name}"
+            "@rns/{}",
+            self.entry.instance()
         )))
         .await
         .is_ok()
@@ -583,13 +635,10 @@ impl Rnsd {
 
     #[cfg(not(any(target_os = "linux", target_os = "android")))]
     async fn shared_instance_answers(&self) -> bool {
-        let MeshInterface::Local {
-            port: Some(port), ..
-        } = &self.entry
-        else {
+        let Some(port) = self.entry.port else {
             unreachable!("the TCP arm holds its port")
         };
-        tokio::net::TcpStream::connect(("127.0.0.1", *port))
+        tokio::net::TcpStream::connect(("127.0.0.1", port))
             .await
             .is_ok()
     }
@@ -631,25 +680,25 @@ impl Rnsd {
             assert!(
                 Instant::now() < deadline,
                 "rnsd did not listen at {} within {LINK_TIMEOUT:?}; run scripts/mesh-interop/setup.sh",
-                self.entry
+                self.entry.endpoint()
             );
             sleep(POLL).await;
         }
     }
 
-    /// The entry a node joins this rnsd with: `local` for a shared instance, `private`
-    /// for a relay.
-    fn entry(&self) -> MeshInterface {
+    /// The `mesh.rnsd` a node joins this rnsd's shared instance with.
+    fn entry(&self) -> MeshRnsd {
         self.entry.clone()
     }
 
-    /// SIGTERM, then the exit status; a child still running five seconds later is killed.
+    /// SIGTERM, then the exit status; a child still running `RNSD_EXIT_GRACE` later is
+    /// killed.
     fn terminate(&mut self) -> ExitStatus {
         let _ = Command::new("kill")
             .arg("-TERM")
             .arg(self.child.id().to_string())
             .status();
-        let deadline = Instant::now() + Duration::from_secs(5);
+        let deadline = Instant::now() + RNSD_EXIT_GRACE;
         while Instant::now() < deadline {
             if let Ok(Some(status)) = self.child.try_wait() {
                 return status;
@@ -677,12 +726,6 @@ impl Drop for Rnsd {
     }
 }
 
-/// A loopback port nothing holds at the time of the call.
-fn free_port() -> u16 {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.local_addr().unwrap().port()
-}
-
 /// Two distinct loopback ports nothing holds, both bound before either is released so
 /// the second bind cannot be handed the first port back.
 #[cfg(not(any(target_os = "linux", target_os = "android")))]
@@ -704,7 +747,7 @@ fn unix_nanos() -> u128 {
 }
 
 /// A `discovery_port` and `data_port` for an rnsd AutoInterface of this run's own: the
-/// host's own rnsd or `lan` interface holds the defaults. AutoInterface also binds the
+/// host's own rnsd may already hold the defaults. AutoInterface also binds the
 /// port after `discovery_port` for unicast discovery, so that one is held free too, and
 /// all three are bound before any is released.
 fn auto_interface_ports() -> (u16, u16) {
@@ -755,18 +798,13 @@ impl Node {
         Self::join(slot, port, session, Arc::new(tmp)).await
     }
 
-    /// A node whose only interface is `entry`, a `local` client of an `Rnsd`. `port` has
-    /// no meaning for it and reads 0.
-    async fn start_local(
-        tag: &str,
-        entry: MeshInterface,
-        session: Session,
-        trust: &TrustList,
-    ) -> Self {
+    /// A node joined to an `Rnsd` through `entry`. `port` has no meaning for it and
+    /// reads 0.
+    async fn start_local(tag: &str, entry: MeshRnsd, session: Session, trust: &TrustList) -> Self {
         let tmp = TempDir::new(tag);
         trust.write(&mesh_paths(&tmp).config_dir);
         let config = MeshConfig {
-            interfaces: vec![entry],
+            rnsd: entry,
             ..MeshConfig::default()
         };
         Self::join_with(
@@ -779,46 +817,24 @@ impl Node {
         .await
     }
 
-    /// A `local` client of `rnsd` on `slot` and `tmp` that reads rnsd's config, so it can
+    /// A client of `rnsd` on `slot` and `tmp` that reads rnsd's config, so it can
     /// ask rnsd for its path table; started again on the same `tmp`, it is the same user
     /// with the peer table it kept.
     async fn start_reading_rnsd(slot: Arc<MeshSlot>, rnsd: &Rnsd, tmp: Arc<TempDir>) -> Self {
-        Self::start_reading_rnsd_with(
-            slot,
-            rnsd,
-            tmp,
-            Vec::new(),
-            NodeOptions::default().connect_timeout,
-        )
-        .await
-    }
-
-    /// `start_reading_rnsd` with `others` configured after the rnsd entry, each dial
-    /// waiting up to `connect_timeout`.
-    async fn start_reading_rnsd_with(
-        slot: Arc<MeshSlot>,
-        rnsd: &Rnsd,
-        tmp: Arc<TempDir>,
-        others: Vec<MeshInterface>,
-        connect_timeout: Duration,
-    ) -> Self {
         let mut session = Session::default();
-        let mut interfaces = vec![rnsd.entry()];
-        interfaces.extend(others);
         let runtime = MeshRuntime::start(
             &MeshConfig {
-                interfaces,
+                rnsd: rnsd.entry(),
                 ..MeshConfig::default()
             },
             true,
             &mut session,
             mesh_paths(&tmp),
             NodeOptions {
-                connect_timeout,
                 rnsd: RnsdLocator {
                     dir_override: Some(rnsd.config_dir.path.clone()),
                 },
-                ..NodeOptions::default()
+                ..interop_node_options()
             },
         )
         .await
@@ -836,7 +852,7 @@ impl Node {
     }
 
     async fn join(slot: Arc<MeshSlot>, port: u16, session: Session, tmp: Arc<TempDir>) -> Self {
-        Self::join_with(slot, &private_config(port), port, session, tmp).await
+        Self::join_with(slot, &rnsd_config(port), port, session, tmp).await
     }
 
     /// `join_limiting_ingress` with announce ingress control off, so announces sent close
@@ -868,7 +884,7 @@ impl Node {
             true,
             &mut session,
             mesh_paths(&tmp),
-            NodeOptions::default(),
+            interop_node_options(),
         )
         .await
         .unwrap();
@@ -1282,6 +1298,125 @@ async fn the_reference_announce_is_filed_and_it_derives_our_destination_from_our
     drop(reference);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+async fn the_reference_takes_our_announce_for_its_stamp() {
+    let Some(mut reference) = Reference::spawn().await else {
+        return;
+    };
+    let (session, _) = session_with_instance_id();
+    let node = Node::start(
+        "interop-announce-stamp",
+        reference.ready.relay_port,
+        session,
+        &TrustList::default(),
+    )
+    .await;
+    let destination = node.runtime.current_destination_hash();
+    reference
+        .send(
+            "wait_path",
+            json!({
+                "destination_hash": destination,
+                "timeout_secs": LINK_TIMEOUT.as_secs(),
+            }),
+            LINK_TIMEOUT + POLL,
+        )
+        .await;
+
+    let stamp = reference
+        .send(
+            "stamp_value",
+            json!({ "destination_hash": destination }),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    let required = stamp["destination_cost"].as_f64().unwrap();
+    let value = stamp["stamp_value"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the reference kept no stamp value: {stamp}"));
+    assert!(
+        value >= required,
+        "the announce stamp is worth {value}, below the reference's {required}: {stamp}"
+    );
+
+    node.stop().await;
+    drop(reference);
+}
+
+/// The one reference here that grinds its own announce stamp, as RNS 1.6.2 does, while the
+/// node runs its production stamp policy. The reference targets exactly the 23.5 that RNS
+/// 1.6.2 requires of an announce rather than its default 25, so the stamp sits on the
+/// boundary that policy enforces. On a single core on macOS (RNS/Stamps.py:344-347) that
+/// grind averages about 16 s, against about 47 s at 25, which put one run in fifty past
+/// the wait below.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+async fn an_announce_the_reference_stamped_itself_is_filed_and_the_reference_answers() {
+    const PYTHON_GRIND_TIMEOUT: Duration = Duration::from_secs(180);
+    let Some(mut reference) =
+        Reference::spawn_grinding_its_own_stamps(&["--announce-at-required-cost"]).await
+    else {
+        return;
+    };
+    let (session, _) = session_with_instance_id();
+    let node = Node::start(
+        "interop-python-stamp",
+        reference.ready.relay_port,
+        session,
+        &TrustList::default(),
+    )
+    .await;
+    reference.announce(Some("Reference")).await;
+
+    let destination = reference.ready.destination_hash.clone();
+    let peers = node.runtime.peers();
+    let deadline = Instant::now() + PYTHON_GRIND_TIMEOUT;
+    while peers.get(&destination).is_none() {
+        assert!(
+            Instant::now() < deadline,
+            "the node did not file the reference's own stamped announce within {PYTHON_GRIND_TIMEOUT:?}"
+        );
+        sleep(POLL).await;
+    }
+    let stamp = reference
+        .send(
+            "own_stamp_value",
+            json!({ "destination": "peer" }),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    assert_eq!(
+        stamp["destination_cost"].as_f64(),
+        Some(DESTINATION_COST),
+        "{stamp}"
+    );
+    let value = stamp["stamp_value"]
+        .as_f64()
+        .unwrap_or_else(|| panic!("the reference holds no announce stamp: {stamp}"));
+    assert!(
+        value >= DESTINATION_COST,
+        "the reference's own announce stamp is worth {value}, below {DESTINATION_COST}: {stamp}"
+    );
+    node.trust_reference(&reference).await;
+    let desc = node
+        .runtime
+        .resolve_destination(&destination)
+        .await
+        .expect("the reference's announce gives the node a description");
+    let card = node
+        .runtime
+        .request_status(crate::mesh::message::Route::unasked(desc))
+        .await
+        .unwrap();
+    assert_eq!(card.state.code, 1);
+    let heard = reference.next_event("request", REQUEST_TIMEOUT).await;
+    assert_eq!(heard["path"], json!("/status"), "{heard}");
+
+    node.stop().await;
+    drop(reference);
+}
+
 /// Ceiling on the automatic fetch after a rejoin: the join-time sync finds no node yet and
 /// asks again after `PROPAGATION_SYNC_SHORT_RETRY`, by when the node is filed.
 const AUTOMATIC_SYNC_TIMEOUT: Duration = Duration::from_secs(60);
@@ -1355,59 +1490,6 @@ fn peer_row(listed: &Value, destination: &str) -> Value {
         .find(|row| row["destination"] == json!(destination))
         .cloned()
         .unwrap_or_else(|| panic!("no row for {destination}: {listed}"))
-}
-
-/// Why a listing on `node` read `destination` unreachable: how long it took, the restore
-/// pass's debug lines logged from `mark` on, the route book's refresh claim, whether
-/// rnsd's path table still holds the path, and when the path came back after.
-async fn held_path_report(
-    node: &Node,
-    destination: &str,
-    listing: &str,
-    took: Duration,
-    mark: usize,
-) -> String {
-    const RESTORE_LINES: [&str; 3] = [
-        "Mesh asked rnsd for",
-        "Mesh got no answer from rnsd's path table",
-        "Mesh could not read rnsd's path table",
-    ];
-    let debug_lines: Vec<String> = crate::testing::debug_snapshot()
-        .into_iter()
-        .skip(mark)
-        .filter(|line| RESTORE_LINES.iter().any(|prefix| line.starts_with(prefix)))
-        .collect();
-    let hash = AddressHash::new_from_hex_string(destination).unwrap();
-    let key = hash.to_hex_string();
-    let book = node.runtime.route_book();
-    let claim_age = book.refresh_age(&key);
-    let in_flight = book.refresh_in_flight(&key);
-    let rnsd_holds = match node.runtime.transport_handle().await {
-        Some(transport) => node
-            .runtime
-            .routes(&transport)
-            .rnsd_holds(&[hash])
-            .await
-            .map(|held| held.contains(&hash)),
-        None => None,
-    };
-    let started = Instant::now();
-    let mut came_back = None;
-    while started.elapsed() < PATH_REFRESH_WAIT {
-        if node.runtime.path_known(destination).await {
-            came_back = Some(started.elapsed());
-            break;
-        }
-        sleep(POLL).await;
-    }
-    let came_back = came_back.map_or_else(|| "never".to_string(), |at| format!("{at:?}"));
-    format!(
-        "\n{listing} took {took:?} against PATH_REFRESH_WAIT {PATH_REFRESH_WAIT:?}\
-         \ndebug lines during the listing (process-wide): {debug_lines:#?}\
-         \nrefresh claim for B: age {claim_age:?}, in flight {in_flight}\
-         \nrnsd's path table holds B: {rnsd_holds:?}\
-         \nB's path came back after the listing: {came_back}"
-    )
 }
 
 async fn wait_for_propagation_node(node: &Node, pn_hash: &str) {
@@ -1505,9 +1587,7 @@ async fn spooled_message_is_delivered_after_the_rejoin(table: NodeTableAtRejoin)
     // the receiver's.
     trust_peer(&sender, &receiver_destination).await;
 
-    let pn = reference
-        .send("pn_start", json!({ "cost": 0 }), REQUEST_TIMEOUT)
-        .await;
+    let pn = reference.start_propagation_node(0).await;
     let pn_hash = pn["destination_hash"].as_str().unwrap().to_string();
     wait_for_propagation_node(&sender, &pn_hash).await;
     wait_for_propagation_node(&receiver, &pn_hash).await;
@@ -1808,9 +1888,10 @@ async fn reference_requests_hear_the_specified_replies() {
             .get(&reference_destination)
             .and_then(|row| row.left_at)
     };
-    assert!(left_at().is_some(), "the farewell marks the reference left");
+    let marked_at = left_at().expect("the farewell marks the reference left");
     assert_eq!(node.slot.peer_inbox().len(), 0, "a farewell is not filed");
     assert_eq!(messages(), counted, "a farewell is not counted");
+    wait_past_the_second_of(marked_at).await;
     reference.announce(Some("Reference")).await;
     wait_until("the announce to lift the left mark", || left_at().is_none()).await;
 
@@ -2100,6 +2181,73 @@ async fn our_requests_are_decoded_by_the_reference() {
     drop(reference);
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+async fn our_link_request_meets_the_link_cost_the_reference_enforces() {
+    let Some(mut reference) = Reference::spawn().await else {
+        return;
+    };
+    let (session, _) = session_with_instance_id();
+    let node = Node::start(
+        "interop-link-stamp",
+        reference.ready.relay_port,
+        session,
+        &TrustList::default(),
+    )
+    .await;
+    reference.announce(Some("Reference")).await;
+    node.trust_reference(&reference).await;
+
+    let message = OutboundPeer {
+        kind: PeerKind::Message,
+        id: "m-stamped".to_string(),
+        in_reply_to: None,
+        title: None,
+        content: "over a stamped link".to_string(),
+        fields: None,
+        parts: Vec::new(),
+        thread: None,
+        disposition: None,
+        retry_after: None,
+    };
+    let sent = node
+        .runtime
+        .send_peer(&reference.ready.destination_hash, &message)
+        .await
+        .unwrap();
+    assert_eq!(sent.via, PeerVia::Direct, "the message went direct");
+    let heard = reference.next_event("request", REQUEST_TIMEOUT).await;
+    assert_eq!(heard["path"], json!("/message"), "{heard}");
+    assert_eq!(
+        heard["envelope"]["body"]["id"],
+        json!("m-stamped"),
+        "{heard}"
+    );
+
+    let accepted = reference
+        .send("accepted_links", json!({}), REQUEST_TIMEOUT)
+        .await;
+    assert_eq!(accepted["enforced"], json!(true), "{accepted}");
+    let link_cost = accepted["link_cost"].as_f64().unwrap();
+    let links = accepted["links"].as_array().unwrap();
+    assert!(
+        !links.is_empty(),
+        "the reference accepted no link: {accepted}"
+    );
+    for link in links {
+        let stamp_cost = link["stamp_cost"]
+            .as_f64()
+            .unwrap_or_else(|| panic!("an accepted link has no stamp cost: {accepted}"));
+        assert!(
+            stamp_cost >= link_cost,
+            "a link stamp worth {stamp_cost} is below the link cost {link_cost}: {accepted}"
+        );
+    }
+
+    node.stop().await;
+    drop(reference);
+}
+
 /// A file of `MAX_EFFICIENT_SIZE` plus 512 KiB spans two Resource segments. The reference
 /// fetches it from this node over `/fetch` and hands back what Python RNS reassembled, so
 /// the bytes are compared across implementations and not between two copies of this crate.
@@ -2197,9 +2345,7 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
     reference.announce(Some("Reference")).await;
     node.trust_reference(&reference).await;
 
-    let pn = reference
-        .send("pn_start", json!({ "cost": COST }), REQUEST_TIMEOUT)
-        .await;
+    let pn = reference.start_propagation_node(COST).await;
     assert_eq!(
         pn["stamp_cost"],
         json!(COST),
@@ -2255,10 +2401,12 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
     let held = &messages[0];
     assert_eq!(held["content"], json!("words for later"), "{held}");
     assert_eq!(held["title"], json!("held"), "{held}");
+    // LXMF 1.3.2 values a stamp with RNS 1.6.2's fractional `stamp_value`
+    // (LXMF/LXStamper.py:50, RNS/Stamps.py:181), not a whole number of bits.
     assert!(
         held["stamp_value"]
-            .as_u64()
-            .is_some_and(|value| value >= u64::from(COST)),
+            .as_f64()
+            .is_some_and(|value| value >= f64::from(COST)),
         "{held}"
     );
     assert_eq!(
@@ -2283,6 +2431,10 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
 /// renders it from the client's `PeerClosed` reason; a drift there fails this suite
 /// rather than passing it quietly.
 const RNSD_DROP_REASON: &str = "rnsd closed the socket";
+/// The other reason a dying rnsd leaves: it shuts each client socket down and closes it
+/// (RNS/Interfaces/LocalInterface.py:300-317), and a close with bytes it has not read
+/// yet resets the connection instead.
+const RNSD_RESET_REASON: &str = "the connection was reset";
 /// How long after SIGTERM both `local` rows must read lost: the client sees the socket
 /// close as soon as rnsd detaches its interfaces.
 const RNSD_LOST_DEADLINE: Duration = Duration::from_secs(3);
@@ -2338,7 +2490,6 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     )
     .await;
     for node in [&a, &b] {
-        assert_eq!(node.runtime.interface_kinds(), ["local"]);
         assert_eq!(
             node.runtime.interface_states()[0].state,
             InterfaceState::Connected
@@ -2383,24 +2534,21 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     let killed = Instant::now();
     let status = rnsd.terminate();
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
-    let lost = InterfaceState::Disconnected {
-        reason: RNSD_DROP_REASON.to_string(),
+    let lost = |state: &InterfaceState| {
+        matches!(state, InterfaceState::Disconnected { reason }
+            if reason == RNSD_DROP_REASON || reason == RNSD_RESET_REASON)
     };
     for (node, what) in [
         (&a, "A's local row to read lost"),
         (&b, "B's local row to read lost"),
     ] {
-        wait_for_state(
-            &node.runtime,
-            0,
-            what,
-            killed + RNSD_LOST_DEADLINE,
-            |state| *state == lost,
-        )
-        .await;
+        wait_for_state(&node.runtime, 0, what, killed + RNSD_LOST_DEADLINE, lost).await;
         let state = node.runtime.interface_states()[0].state.to_string();
-        assert!(state.starts_with("lost, retrying:"), "{state}");
-        assert_eq!(state, "lost, retrying: rnsd closed the socket");
+        assert!(
+            state == "lost, retrying: rnsd closed the socket"
+                || state == "lost, retrying: the connection was reset",
+            "{state}"
+        );
     }
     eprintln!(
         "both local rows read lost {:?} after SIGTERM",
@@ -2473,14 +2621,14 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
     assert!(status.success(), "rnsd exited {status} on SIGTERM");
 }
 
-/// A `local` client of rnsd that lost its path to a peer rnsd still holds one to lists the
-/// peer reachable again, with its last sighting where it was: `mesh__peers`, then once the
-/// refresh gap has passed `mesh__peers` with a status card, then `.mesh people list`
-/// without `no route`, each after the path was lost again.
+/// A `local` client of rnsd that lost its own path to a peer rnsd still holds one to lists
+/// the peer reachable from rnsd's path table, with its last sighting where it was:
+/// `mesh__peers`, then `mesh__peers` with a status card, then `.mesh people list` without
+/// `no route`. A listing does not ask for a path, so the one loss lasts all three.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial] // the REPL capture `.mesh people list` prints into is process-wide
 #[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
+async fn a_listing_reads_a_lost_path_reachable_while_rnsd_still_holds_it() {
     #[derive(Clone, Copy, Debug, PartialEq)]
     enum Listing {
         PeersTool,
@@ -2513,226 +2661,39 @@ async fn a_listing_restores_a_lost_path_that_rnsd_still_holds() {
     assert!(a.runtime.path_known(&b_hash).await);
     let peers = a.runtime.peers();
     await_settled_sighting(&a, &b_hash).await;
+    let heard = peers.get(&b_hash).unwrap().last_seen;
+    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
 
-    for (index, listing) in [
+    for listing in [
         Listing::PeersTool,
         Listing::PeersToolWithStatus,
         Listing::PeopleList,
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        if index > 0 {
-            sleep(crate::mesh::routes::PATH_REFRESH_GAP).await;
-        }
-        let heard = peers.get(&b_hash).unwrap().last_seen;
-        assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-        assert!(!a.runtime.path_known(&b_hash).await);
-
-        let mark = crate::testing::debug_snapshot().len();
-        let started = Instant::now();
+    ] {
         match listing {
             Listing::PeopleList => {
                 let out = crate::repl::mesh::capture::run_line(&app, "people list").await;
-                let took = started.elapsed();
                 let row = out
                     .lines()
                     .find(|line| line.contains(&format!(" / {}", short(&b_hash))))
                     .unwrap_or_else(|| panic!("no row for B: {out}"));
-                assert!(
-                    !row.contains("no route"),
-                    "{out}{}",
-                    held_path_report(&a, &b_hash, &format!("{listing:?}"), took, mark).await
-                );
+                assert!(!row.contains("no route"), "{out}");
             }
             Listing::PeersTool | Listing::PeersToolWithStatus => {
                 let with_status = listing == Listing::PeersToolWithStatus;
                 let listed = peers_tool(&app, &json!({ "with_status": with_status })).await;
-                let took = started.elapsed();
                 let row = peer_row(&listed, &b_hash);
-                assert_eq!(
-                    row["reachable"],
-                    true,
-                    "{listing:?}: {row}{}",
-                    held_path_report(&a, &b_hash, &format!("{listing:?}"), took, mark).await
-                );
+                assert_eq!(row["reachable"], true, "{listing:?}: {row}");
                 if with_status {
                     assert!(row.get("status").is_some(), "{listing:?}: {row}");
                 }
             }
         }
-        assert!(
-            a.runtime.path_known(&b_hash).await,
-            "{listing:?}: the held path was not restored"
-        );
         assert_eq!(
             peers.get(&b_hash).unwrap().last_seen,
             heard,
-            "{listing:?}: an answered path request is not a sighting"
+            "{listing:?}: a listing is not a sighting"
         );
     }
-
-    a.stop().await;
-    b.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// A user's node started again keeps its peer table but holds no paths, and B, which
-/// announced before the restart, does not announce again until its heartbeat; the warm-up
-/// at join asks rnsd for the path it holds, so A has it back without any listing and
-/// without a new sighting of B.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_rejoined_node_gets_back_the_paths_rnsd_holds_without_a_listing() {
-    let Some(mut rnsd) = Rnsd::spawn("interop-rnsd-warm-up").await else {
-        return;
-    };
-    let tmp = Arc::new(TempDir::new("interop-rnsd-warm-up-a"));
-    let a = Node::start_reading_rnsd(Arc::new(MeshSlot::default()), &rnsd, tmp.clone()).await;
-    let b = Node::start_local(
-        "interop-rnsd-warm-up-b",
-        rnsd.entry(),
-        Session::default(),
-        &TrustList::default(),
-    )
-    .await;
-    let b_hash = b.runtime.current_destination_hash();
-    let peers = a.runtime.peers();
-    wait_until("A to file B's announce relayed by rnsd", || {
-        peers.get(&b_hash).is_some()
-    })
-    .await;
-    await_settled_sighting(&a, &b_hash).await;
-    let heard = peers.get(&b_hash).unwrap().last_seen;
-    a.stop().await;
-
-    let a = Node::start_reading_rnsd(Arc::new(MeshSlot::default()), &rnsd, tmp).await;
-    let peers = a.runtime.peers();
-    assert!(
-        peers.get(&b_hash).is_some(),
-        "the peer table outlived the restart"
-    );
-    let budget = UPSTREAM_POLL * 2 + LINK_TIMEOUT;
-    let deadline = Instant::now() + budget;
-    while !a.runtime.path_known(&b_hash).await {
-        assert!(
-            Instant::now() < deadline,
-            "A did not get its path to B back within {budget:?}"
-        );
-        sleep(POLL).await;
-    }
-    assert_eq!(
-        peers.get(&b_hash).unwrap().last_seen,
-        heard,
-        "the path came back from a new announce, not from rnsd's path table"
-    );
-
-    a.stop().await;
-    b.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// The refresh gap is per destination: a listing that restored a path rnsd holds does it
-/// within the shared wait, and a second listing inside the gap after the path was lost
-/// again does not ask rnsd and reads the peer unreachable.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_second_listing_inside_the_refresh_gap_does_not_ask_rnsd_again() {
-    let Some(mut rnsd) = Rnsd::spawn("interop-held-paths-gap").await else {
-        return;
-    };
-    let app = Arc::new(AppState::test_default());
-    let a = Node::start_reading_rnsd(
-        Arc::clone(&app.mesh),
-        &rnsd,
-        Arc::new(TempDir::new("interop-held-paths-gap-a")),
-    )
-    .await;
-    let b = Node::start_local(
-        "interop-held-paths-gap-b",
-        rnsd.entry(),
-        Session::default(),
-        &TrustList::default(),
-    )
-    .await;
-    let b_hash = b.runtime.current_destination_hash();
-    let peers = a.runtime.peers();
-    wait_until("A to file B", || peers.get(&b_hash).is_some()).await;
-    await_settled_sighting(&a, &b_hash).await;
-    assert!(a.runtime.path_known(&b_hash).await);
-
-    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-    let mark = crate::testing::debug_snapshot().len();
-    let started = Instant::now();
-    let listed = peers_tool(&app, &json!({})).await;
-    let took = started.elapsed();
-    assert_eq!(
-        peer_row(&listed, &b_hash)["reachable"],
-        json!(true),
-        "first listing: {listed}{}",
-        held_path_report(&a, &b_hash, "PeersTool", took, mark).await
-    );
-    assert!(
-        took < PATH_REFRESH_WAIT + REFRESH_SLACK,
-        "the refresh waits up to {PATH_REFRESH_WAIT:?} in all, took {took:?}"
-    );
-
-    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-    let listed = peers_tool(&app, &json!({})).await;
-    assert_eq!(
-        peer_row(&listed, &b_hash)["reachable"],
-        json!(false),
-        "inside PATH_REFRESH_GAP the same path is not asked again: {listed}"
-    );
-
-    a.stop().await;
-    b.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// Nothing is asked unless every interface reaches the network through this host's rnsd:
-/// a node with a second interface dialing a relay on another host (TEST-NET-1, never
-/// answers) does not get a lost path back from a listing, though rnsd holds it. A
-/// `private` entry on loopback counts as this host's rnsd.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
-async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
-    let Some(mut rnsd) = Rnsd::spawn("interop-held-paths-bypass").await else {
-        return;
-    };
-    let app = Arc::new(AppState::test_default());
-    let a = Node::start_reading_rnsd_with(
-        Arc::clone(&app.mesh),
-        &rnsd,
-        Arc::new(TempDir::new("interop-held-paths-bypass-a")),
-        vec![MeshInterface::Private {
-            host: "192.0.2.1".to_string(),
-            port: 4242,
-        }],
-        UNANSWERED_RELAY_CONNECT,
-    )
-    .await;
-    let b = Node::start_local(
-        "interop-held-paths-bypass-b",
-        rnsd.entry(),
-        Session::default(),
-        &TrustList::default(),
-    )
-    .await;
-    let b_hash = b.runtime.current_destination_hash();
-    let peers = a.runtime.peers();
-    wait_until("A to file B", || peers.get(&b_hash).is_some()).await;
-    await_settled_sighting(&a, &b_hash).await;
-    assert!(a.runtime.path_known(&b_hash).await);
-    assert!(crate::mesh::test_support::expire_path(&a.runtime, &b_hash).await);
-
-    let listed = peers_tool(&app, &json!({})).await;
-    let row = peer_row(&listed, &b_hash);
-    assert_eq!(row["reachable"], json!(false), "{row}");
-    assert!(!a.runtime.path_known(&b_hash).await);
 
     a.stop().await;
     b.stop().await;
@@ -2741,24 +2702,18 @@ async fn a_listing_does_not_ask_rnsd_when_another_interface_bypasses_it() {
 }
 
 /// How soon after the second of two sessions of one user begins to start a third client
-/// of the same rnsd must have filed both of their announces; the bound covers the
-/// session's own start, which sends the announce. A shared-instance client used to hold
-/// the second of two local announces sent less than about 0.6 s apart for 360 s.
-const SECOND_SESSION_FILED_WITHIN: Duration = Duration::from_secs(1);
-
-/// Whether the nodes of `OneUserTwoSessions` keep the transport's announce ingress
-/// control on.
-#[derive(Clone, Copy)]
-enum AnnounceIngress {
-    /// As a node runs outside tests.
-    Limited,
-    /// As `Node::join_with` leaves it.
-    Unlimited,
-}
+/// of the same rnsd must have filed both of their announces: the session's own start,
+/// which may spend up to `ANNOUNCE_STAMP_GRACE` grinding the announce's stamp and sending
+/// it, plus 5 s to file it. The stamp grind runs long in a debug build while the rest of
+/// the suite grinds too. A shared-instance client used to hold the second of two local
+/// announces sent less than about 0.6 s apart for 360 s, far past this bound.
+const SECOND_SESSION_FILED_WITHIN: Duration =
+    Duration::from_secs(ANNOUNCE_STAMP_GRACE.as_secs() + 5);
 
 /// Two sessions of one user, A1 and A2, and a third user B, all joined with one config.
 /// The sessions share a dir, so they load one identity and one transport identity,
-/// while each has an instance and a destination of its own.
+/// while each has an instance and a destination of its own. Every node keeps the
+/// transport's announce ingress control on, as a node runs outside tests.
 struct OneUserTwoSessions {
     b: Node,
     a1: Node,
@@ -2784,25 +2739,11 @@ impl OneUserTwoSessions {
     /// B starts first, then A1 and A2 as `second` says. Both know B's identity without
     /// trusting it, so B's knock is answered `NoAccess` (landed) rather than met with the
     /// silence a stranger hears.
-    async fn start(
-        tag: &str,
-        config: &MeshConfig,
-        ingress: AnnounceIngress,
-        second: SecondSession,
-    ) -> Self {
+    async fn start(tag: &str, config: &MeshConfig, second: SecondSession) -> Self {
         let join = |tmp: Arc<TempDir>| {
             let slot = Arc::new(MeshSlot::default());
             let session = Session::default();
-            async move {
-                match ingress {
-                    AnnounceIngress::Limited => {
-                        Node::join_limiting_ingress(slot, config, 0, session, tmp).await
-                    }
-                    AnnounceIngress::Unlimited => {
-                        Node::join_with(slot, config, 0, session, tmp).await
-                    }
-                }
-            }
+            async move { Node::join_limiting_ingress(slot, config, 0, session, tmp).await }
         };
         let b_dir = TempDir::new(&format!("{tag}-b"));
         TrustList::default().write(&mesh_paths(&b_dir).config_dir);
@@ -2938,16 +2879,11 @@ async fn two_sessions_of_one_user_on_one_rnsd() {
         return;
     };
     let config = MeshConfig {
-        interfaces: vec![rnsd.entry()],
+        rnsd: rnsd.entry(),
         ..MeshConfig::default()
     };
-    let sessions = OneUserTwoSessions::start(
-        "interop-rnsd-one-user",
-        &config,
-        AnnounceIngress::Limited,
-        SecondSession::Together,
-    )
-    .await;
+    let sessions =
+        OneUserTwoSessions::start("interop-rnsd-one-user", &config, SecondSession::Together).await;
 
     sessions
         .b_files_both_sessions(SECOND_SESSION_FILED_WITHIN)
@@ -2972,13 +2908,12 @@ async fn the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_
         return;
     };
     let config = MeshConfig {
-        interfaces: vec![rnsd.entry()],
+        rnsd: rnsd.entry(),
         ..MeshConfig::default()
     };
     let sessions = OneUserTwoSessions::start(
         "interop-rnsd-one-user-later",
         &config,
-        AnnounceIngress::Limited,
         SecondSession::OnceTheFirstIsHeard,
     )
     .await;
@@ -2986,35 +2921,6 @@ async fn the_first_of_two_sessions_of_one_user_on_one_rnsd_is_reached_after_the_
     sessions
         .b_files_both_sessions(SECOND_SESSION_FILED_WITHIN)
         .await;
-    sessions.knocks_land_on_the_session_they_name().await;
-
-    sessions.stop().await;
-    let status = rnsd.terminate();
-    assert!(status.success(), "rnsd exited {status} on SIGTERM");
-}
-
-/// Two sessions of one user dialing one rnsd transport relay over TCP, as they dial a
-/// team relay, the second only once the relay holds a path to the first: a link to
-/// either session reaches that session, not the one that connected last.
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
-async fn two_sessions_of_one_user_dialing_a_transport_relay_directly_over_tcp() {
-    let Some(mut rnsd) = Rnsd::spawn_relay("interop-rnsd-relay-one-user").await else {
-        return;
-    };
-    let config = MeshConfig {
-        interfaces: vec![rnsd.entry()],
-        ..MeshConfig::default()
-    };
-    let sessions = OneUserTwoSessions::start(
-        "interop-rnsd-relay-one-user",
-        &config,
-        AnnounceIngress::Unlimited,
-        SecondSession::OnceTheFirstIsHeard,
-    )
-    .await;
-
-    sessions.b_files_both_sessions(LINK_TIMEOUT).await;
     sessions.knocks_land_on_the_session_they_name().await;
 
     sessions.stop().await;
@@ -3051,7 +2957,7 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
     let mut session = Session::default();
     let runtime = MeshRuntime::start(
         &MeshConfig {
-            interfaces: vec![rnsd.entry()],
+            rnsd: rnsd.entry(),
             ..MeshConfig::default()
         },
         true,
@@ -3061,7 +2967,7 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
             rnsd: RnsdLocator {
                 dir_override: Some(rnsd_dir.clone()),
             },
-            ..NodeOptions::default()
+            ..interop_node_options()
         },
     )
     .await
@@ -3071,13 +2977,13 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
     // rnsd binds its RPC listener a few seconds after the shared instance answers.
     let deadline = Instant::now() + LINK_TIMEOUT;
     loop {
-        let readings = runtime.lan_readings(ReadEffort::Patient).await.readings;
-        if readings == [LanReading::Count(0)] {
+        let lan = runtime.lan_reading(ReadEffort::Patient).await.lan;
+        if lan == Some(LanReading::Count(0)) {
             break;
         }
         assert!(
             Instant::now() < deadline,
-            "rnsd's AutoInterface did not read 0 hosts within {LINK_TIMEOUT:?}: {readings:?}"
+            "rnsd's AutoInterface did not read 0 hosts within {LINK_TIMEOUT:?}: {lan:?}"
         );
         sleep(Duration::from_millis(500)).await;
     }
@@ -3089,14 +2995,11 @@ async fn a_node_reads_the_lan_host_count_of_its_rnsd() {
         config.replacen("[reticulum]\n", &wrong_key, 1),
     )
     .unwrap();
-    let MeshInterface::Local { instance, .. } = rnsd.entry() else {
-        unreachable!("a shared instance is joined with a local entry")
-    };
     let reader = RnsdLanReader::new(
         RnsdLocator {
             dir_override: Some(wrong_key_dir.path.clone()),
         },
-        instance.as_deref().unwrap_or(DEFAULT_LOCAL_RNSD_INSTANCE),
+        rnsd.entry().instance(),
     );
     let reading = reader.read().await.lan;
     assert_eq!(reading, Some(LanReading::Unknown));

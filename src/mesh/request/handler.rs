@@ -34,6 +34,8 @@ pub(crate) struct InboundRequest {
     pub request_id: RequestId,
     pub path_hash: PathHash,
     pub data: Value,
+    /// The msgpack bytes of `data` as received.
+    pub data_bytes: Vec<u8>,
 }
 
 /// What the handler answers with. `Silent` sends nothing, the way a `None` response does
@@ -180,13 +182,14 @@ impl LibraryHandler {
         self.admitted.fetch_add(1, Ordering::SeqCst);
         let identity = request.remote_identity().copied();
         let path_hash = request.path_hash();
-        let (data, tracker) = request.into_parts();
+        let (data, data_bytes, tracker) = request.into_parts_with_bytes();
         let inbound = InboundRequest {
             link_id,
             identity,
             request_id,
             path_hash,
             data,
+            data_bytes,
         };
         let reply = match timeout(self.handler_timeout, handler.handle(inbound)).await {
             Ok(reply) => reply,

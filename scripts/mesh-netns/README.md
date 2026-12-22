@@ -27,14 +27,13 @@ coyote-b  [10.77.0.3/24] --coyote-b-h ... coyote-b-r--+
 ```
 
 The test process stays in the root namespace and spawns the pinned Python `rnsd`
-(`scripts/mesh-interop/setup.sh` provides it) inside `coyote-relay`, and this very test
-binary twice, once inside each node namespace, driven over JSON lines on stdin/stdout. Each
-child is entered with `ip netns exec` and dropped back to the invoking user with `setpriv`
-before the program starts. The suite asserts that each node files the other's announce, that
+(`scripts/mesh-interop/setup.sh` provides it) inside `coyote-relay`, one more `rnsd` inside
+each node namespace sharing its instance and dialing the relay, and this very test binary
+twice, once inside each node namespace, driven over JSON lines on stdin/stdout. Each node
+joins its own namespace's rnsd. Each child is entered with `ip netns exec` and dropped back
+to the invoking user with `setpriv` before the program starts. The suite asserts that each node files the other's announce, that
 a `/status` request before trust is refused with `NoAccess`, and that after mutual trust each
-node reads the other's card, every byte of it relayed by `rnsd`. A second test starts two
-`lan` nodes in one namespace and asserts the second fails to bind with the message the
-product prints, without touching the host's own discovery port.
+node reads the other's card, every byte of it relayed by `rnsd`.
 
 ## Running locally
 

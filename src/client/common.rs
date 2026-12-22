@@ -442,8 +442,9 @@ pub struct ChatCompletionsOutput {
     pub display_thinking: Vec<String>,
     pub usage: Option<TokenUsage>,
     /// Set when the provider stopped on a refusal after writing some of the reply. The
-    /// text is still returned as the answer; the non-streaming callers raise the
-    /// context's `refused_after_output` for it and nothing else changes.
+    /// text is still returned as the answer; the callers call `RunUsage::record_refusal`
+    /// for it and nothing else changes. A stream reports the same case through
+    /// `SseHandler::refused_after_output`.
     pub refusal: Option<ProviderRefusal>,
 }
 
@@ -577,6 +578,9 @@ pub struct RunUsageSnapshot {
     pub calls: u32,
     /// Calls whose usage could not be priced, so `cost_usd` undercounts by them.
     pub unpriced_calls: u32,
+    /// Set by [`RunUsage::record_refusal`]. Only the envoy reads it, to keep such a
+    /// reply out of its thread memory.
+    pub refused_after_output: bool,
 }
 
 impl RunUsage {
@@ -588,6 +592,11 @@ impl RunUsage {
             None => inner.unpriced_calls = inner.unpriced_calls.saturating_add(1),
         }
         inner.calls = inner.calls.saturating_add(1);
+    }
+
+    /// Notes that a call in this run came back with text and a provider refusal.
+    pub fn record_refusal(&self) {
+        self.inner.lock().refused_after_output = true;
     }
 
     pub fn snapshot(&self) -> RunUsageSnapshot {
@@ -1130,7 +1139,7 @@ pub async fn call_chat_completions(
             }
             ctx.record_token_usage_estimated(usage, client.model(), estimate);
             if refusal.is_some() {
-                ctx.note_refusal_after_output();
+                ctx.run_usage.record_refusal();
             }
             finish_completion(ctx, text, tool_calls, thinking).await
         }
@@ -1232,6 +1241,7 @@ pub async fn call_chat_completions_streaming_to(
     let aborted_ctrld = handler.abort().aborted_ctrld();
     let output_estimate = handler.output_token_estimate();
     let has_content = handler.has_received_content();
+    let refused_after_output = handler.refused_after_output();
 
     // Record usage before any early return: the provider bills an interrupted
     // call's input tokens (reported in message_start), so abort and error
@@ -1251,6 +1261,9 @@ pub async fn call_chat_completions_streaming_to(
         RunCallOutcome::Failed
     });
     ctx.record_token_usage_estimated(usage, client.model(), estimate);
+    if refused_after_output {
+        ctx.run_usage.record_refusal();
+    }
 
     if aborted_ctrld {
         hooks::fire(
@@ -1411,7 +1424,7 @@ pub async fn call_chat_completions_streaming_quiet(
         });
         ctx.record_token_usage_estimated(usage, client.model(), estimate);
         if refusal.is_some() {
-            ctx.note_refusal_after_output();
+            ctx.run_usage.record_refusal();
         }
         if aborted {
             hooks::fire(
@@ -1442,6 +1455,7 @@ pub async fn call_chat_completions_streaming_quiet(
 
     let output_estimate = handler.output_token_estimate();
     let has_content = handler.has_received_content();
+    let refused_after_output = handler.refused_after_output();
     let (text, tool_calls, thinking, usage) = handler.take();
     let aborted = abort_signal.aborted();
     let (usage, estimate) = streamed_usage(
@@ -1457,6 +1471,9 @@ pub async fn call_chat_completions_streaming_quiet(
         succeeded_call(usage.as_ref(), client.model())
     });
     ctx.record_token_usage_estimated(usage, client.model(), estimate);
+    if refused_after_output {
+        ctx.run_usage.record_refusal();
+    }
 
     if aborted {
         hooks::fire(
@@ -1588,6 +1605,21 @@ impl std::fmt::Display for ProviderRefusal {
 }
 
 impl std::error::Error for ProviderRefusal {}
+
+/// The shared tail of the non-streaming extractors: a reply with neither text nor tool
+/// calls is the provider's refusal when it carries one, else invalid `data`.
+pub fn finish_extract(
+    data: &Value,
+    output: ChatCompletionsOutput,
+) -> Result<ChatCompletionsOutput> {
+    if output.text.is_empty() && output.tool_calls.is_empty() {
+        if let Some(refusal) = output.refusal {
+            return Err(refusal.into());
+        }
+        bail!("Invalid response data: {data}");
+    }
+    Ok(output)
+}
 
 /// An agent node's attempt outlived the node's `timeout`. A retry would
 /// get the same budget for the same work, so it is not worth repeating.
@@ -1955,6 +1987,7 @@ fn prompt_input_string(
 #[cfg(test)]
 pub(crate) mod test_fakes {
     use super::*;
+    use futures_util::future::BoxFuture;
 
     /// A provider that answers every request with one fixed text and no
     /// tool calls, so a turn loop driven by it ends after a single round:
@@ -2091,6 +2124,75 @@ pub(crate) mod test_fakes {
             _data: ChatCompletionsData,
         ) -> Result<()> {
             bail!("the recording client does not stream")
+        }
+    }
+
+    pub(crate) type ProviderStreamFn =
+        for<'a> fn(RequestBuilder, &'a mut SseHandler) -> BoxFuture<'a, Result<()>>;
+
+    /// A provider whose streaming path runs one real provider's stream parser on
+    /// the response to `request`, typically a mock server's canned body. It
+    /// serves one streaming call.
+    pub(crate) struct ProviderStreamClient {
+        config: AppConfig,
+        model: Model,
+        request: Mutex<Option<RequestBuilder>>,
+        stream: ProviderStreamFn,
+    }
+
+    impl ProviderStreamClient {
+        pub(crate) fn new(request: RequestBuilder, stream: ProviderStreamFn) -> Self {
+            Self {
+                config: AppConfig::default(),
+                model: Model::default(),
+                request: Mutex::new(Some(request)),
+                stream,
+            }
+        }
+    }
+
+    #[async_trait::async_trait]
+    impl Client for ProviderStreamClient {
+        fn app_config(&self) -> &AppConfig {
+            &self.config
+        }
+
+        fn extra_config(&self) -> Option<&ExtraConfig> {
+            None
+        }
+
+        fn patch_config(&self) -> Option<&RequestPatch> {
+            None
+        }
+
+        fn name(&self) -> &str {
+            "provider-stream"
+        }
+
+        fn model(&self) -> &Model {
+            &self.model
+        }
+
+        async fn chat_completions_inner(
+            &self,
+            _client: &ReqwestClient,
+            _data: ChatCompletionsData,
+        ) -> Result<ChatCompletionsOutput> {
+            bail!("the provider stream client only streams")
+        }
+
+        async fn chat_completions_streaming_inner(
+            &self,
+            _client: &ReqwestClient,
+            handler: &mut SseHandler,
+            _data: ChatCompletionsData,
+        ) -> Result<()> {
+            let request = self
+                .request
+                .lock()
+                .take()
+                .context("the provider stream client serves one call")?;
+            (self.stream)(request, handler).await
         }
     }
 }
@@ -2231,6 +2333,16 @@ mod tests {
         let snapshot = run.snapshot();
         assert_eq!(snapshot.tokens.total_prompt_tokens(), u64::MAX);
         assert_eq!(snapshot.total_tokens(), u64::MAX);
+    }
+
+    #[test]
+    fn test_run_usage_record_refusal_sets_the_flag_without_counting_a_call() {
+        let run = RunUsage::default();
+        assert!(!run.snapshot().refused_after_output);
+        run.record_refusal();
+        let snapshot = run.snapshot();
+        assert!(snapshot.refused_after_output);
+        assert_eq!(snapshot.calls, 0);
     }
 
     fn priced_model(

@@ -374,13 +374,9 @@ fn claude_handle_stream_data(
                 }
                 log_applied_edits(&data["context_management"]);
                 if data["delta"]["stop_reason"].as_str() == Some("refusal") {
-                    if !handler.has_received_visible_output() {
-                        return Err(
-                            ProviderRefusal::from_stop_details(&data["delta"]["stop_details"])
-                                .into(),
-                        );
-                    }
-                    debug!("stream ended with a provider refusal after partial output");
+                    handler.refusal(ProviderRefusal::from_stop_details(
+                        &data["delta"]["stop_details"],
+                    ))?;
                 }
             }
             _ => {}
@@ -881,13 +877,6 @@ pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOu
     }
     let refusal = (data["stop_reason"].as_str() == Some("refusal"))
         .then(|| ProviderRefusal::from_stop_details(&data["stop_details"]));
-    if text.is_empty() && tool_calls.is_empty() {
-        if let Some(refusal) = refusal {
-            return Err(refusal.into());
-        }
-        bail!("Invalid response data: {data}");
-    }
-
     let output = ChatCompletionsOutput {
         text: text.to_string(),
         tool_calls,
@@ -896,7 +885,7 @@ pub fn claude_extract_chat_completions(data: &Value) -> Result<ChatCompletionsOu
         refusal,
         ..Default::default()
     };
-    Ok(output)
+    finish_extract(data, output)
 }
 
 #[cfg(test)]
@@ -3167,6 +3156,9 @@ mod tests {
 #[cfg(test)]
 mod refusal_tests {
     use super::*;
+    use crate::config::{AppState, Input, RequestContext, WorkingMode};
+    use futures_util::future::BoxFuture;
+    use std::sync::Arc;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
     /// Serves one canned SSE body to the first request, then closes.
@@ -3289,6 +3281,47 @@ mod refusal_tests {
         res.unwrap();
         let (text, _, _, _) = handler.take();
         assert_eq!(text, "partial");
+    }
+
+    fn stream_claude(request: RequestBuilder, handler: &mut SseHandler) -> BoxFuture<'_, Result<()>> {
+        Box::pin(async move {
+            claude_chat_completions_streaming(
+                request,
+                handler,
+                &Model::new("claude", "claude-test"),
+            )
+            .await
+        })
+    }
+
+    #[tokio::test]
+    async fn a_streamed_refusal_after_text_is_recorded_on_the_run() {
+        let body = concat!(
+            "event: content_block_delta\n",
+            "data: {\"type\":\"content_block_delta\",\"delta\":{\"text\":\"partial\"}}\n\n",
+            "event: message_delta\n",
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"refusal\",\"stop_details\":{\"category\":\"cyber\"}}}\n\n",
+        );
+        let request = ReqwestClient::builder()
+            .no_proxy()
+            .build()
+            .unwrap()
+            .post(serve_sse(body).await);
+        let client = test_fakes::ProviderStreamClient::new(request, stream_claude);
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+
+        let (text, _) = call_chat_completions_streaming_quiet(
+            &input,
+            &client,
+            &mut ctx,
+            crate::utils::create_abort_signal(),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(text, "partial");
+        assert!(ctx.run_usage.snapshot().refused_after_output);
     }
 
     mod non_stream_refusal_tests {

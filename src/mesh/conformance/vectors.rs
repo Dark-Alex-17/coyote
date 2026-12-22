@@ -6,12 +6,11 @@
 //! Every row carries a descriptive name and the receiver action expected of it.
 //! A row written faithfully from the spec that the code does not honour is
 //! kept as written and flagged with `known_divergence`; the executor prints such a row
-//! instead of asserting it, and fails when the flag goes stale. No row is flagged.
+//! instead of asserting it, and fails when the flag goes stale.
 
 use super::{Kind, Listed};
-use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL, MeshInterface};
+use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_INLINE_FILE_TOTAL};
 use crate::config::{MeshConfig, Session};
-use crate::function::mesh::inherit_reply_thread;
 use crate::mesh::access::{
     ACCESS_TYPE, AccessMessage, AccessOutcome, AccessRefusal, AccessRouting, ValidAccess,
     access_message, decode_access_message, validate_access,
@@ -23,9 +22,9 @@ use crate::mesh::announce::{
 };
 use crate::mesh::card::{
     ABOUT_MAX_CHARS, BRANCH_MAX_CHARS, CardRepo, CardSource, CardState, CardTodo,
-    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, REPO_NAME_MAX_CHARS, STATE_IDLE,
-    STATE_UNKNOWN, STATE_WORKING, STATUS_CARD_VERSION, StatusCard, StatusError,
-    TODO_GOAL_MAX_CHARS,
+    DISPLAY_NAME_MAX_CHARS, NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, PLAN_TITLE_MAX_CHARS,
+    REPO_NAME_MAX_CHARS, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING, STATUS_CARD_VERSION, StatusCard,
+    StatusError, TODO_GOAL_MAX_CHARS,
 };
 use crate::mesh::events::AccessDecision;
 use crate::mesh::grants::GRANT_RECORD_VERSION;
@@ -41,8 +40,9 @@ use crate::mesh::message::{
     Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_CONTENT_MAX_CHARS,
     PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
     PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf,
-    PeerMessage, PeerVia, RawPart, RawPeerMessage, SendError, decode_peer_lxmf, encode_parts,
-    from_request_body, is_received_reply, is_wire_id, packed_len, peer_lxmf_message,
+    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError, WireSizes, admit_parts,
+    decode_peer_lxmf, decode_received_peer_lxmf, encode_parts, from_received_body,
+    from_request_body, is_received_reply, is_wire_id, kept_fields, packed_len, peer_lxmf_message,
     received_reply, to_request_body,
 };
 use crate::mesh::peers::{
@@ -59,12 +59,12 @@ use crate::mesh::propagation::{
     prepare_envelope,
 };
 use crate::mesh::propagation_fetch::{
-    Delivery, Discard, FetchError, InboundMessage, InboundSink, MAX_FETCHED_MESSAGE_BYTES,
+    Delivery, Discard, InboundMessage, InboundSink, MAX_FETCHED_MESSAGE_BYTES,
     MIN_FETCHED_MESSAGE_BYTES, PROPAGATION_STORE_VERSION, check_bounds,
 };
 use crate::mesh::propagation_nodes::{
-    PROPAGATION_NODE_TABLE_MAX_ENTRIES, PROPAGATION_NODE_TABLE_VERSION, PROPAGATION_NODE_TTL,
-    PropagationNodeFile, PropagationNodeTable, StoredNode,
+    NodeSelectionError, PROPAGATION_NODE_TABLE_MAX_ENTRIES, PROPAGATION_NODE_TABLE_VERSION,
+    PROPAGATION_NODE_TTL, PropagationNodeFile, PropagationNodeTable, StoredNode,
 };
 use crate::mesh::protocol::{
     Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION, VersionRefusal,
@@ -135,8 +135,6 @@ enum Case {
     /// `announce_app_data` under a config, the display name policy.
     AnnouncePolicy {
         display_name: Option<&'static str>,
-        interfaces: Vec<MeshInterface>,
-        on_public: bool,
         expect: Option<&'static str>,
     },
     /// `PropagationNode::from_announce` over app data announced on `lxmf.propagation` or,
@@ -192,6 +190,16 @@ enum Case {
     LxmfPeer {
         message: InboundMessage,
         expect: PeerLxmf,
+    },
+    /// A `/message` body as the bytes a peer sent, decoded as the transport decodes them
+    /// and judged as `PeerMessageHandler` judges it: `from_received_body`, then the
+    /// fields and part caps on the extents it found.
+    ReceivedBody { bytes: Vec<u8>, expect: Admission },
+    /// `decode_received_peer_lxmf` over a fetched message that keeps its LXMF fields as
+    /// received, then the fields and part caps as `PeerRouting` applies them.
+    ReceivedLxmfPeer {
+        message: InboundMessage,
+        expect: Admission,
     },
     /// `display_text` at a cap.
     Text {
@@ -291,6 +299,8 @@ impl Case {
             Self::KnockIntro { .. } => "KnockIntro",
             Self::LxmfKnock { .. } => "LxmfKnock",
             Self::LxmfPeer { .. } => "LxmfPeer",
+            Self::ReceivedBody { .. } => "ReceivedBody",
+            Self::ReceivedLxmfPeer { .. } => "ReceivedLxmfPeer",
             Self::Text { .. } => "Text",
             Self::HashText { .. } => "HashText",
             Self::Trust { .. } => "Trust",
@@ -310,6 +320,68 @@ pub(super) fn listed() -> Vec<Listed> {
             family: vector.case.family(),
         })
         .collect()
+}
+
+/// The bytes each row with fixed-data input hands its codec, packed where the input is a
+/// `Value`, keyed by row name. An encode row records the bytes it expects instead, and a
+/// fetched message is recorded as its title, content and fields. Rows whose input is a
+/// constructor's arguments, text or a check function have no bytes and are left out.
+pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
+    vectors()
+        .into_iter()
+        .filter_map(|vector| {
+            let bytes = match vector.case {
+                Case::Announce { app_data, .. } | Case::PnAnnounce { app_data, .. } => app_data,
+                Case::AnnounceEncode {
+                    expect: EncodeAction::Bytes(bytes),
+                    ..
+                } => bytes,
+                Case::Card { value, .. }
+                | Case::MessageBody { value, .. }
+                | Case::Ack { value, .. } => packed(&value),
+                Case::ReceivedBody { bytes, .. } => bytes,
+                Case::CardEncode { expect, .. } => packed(&expect),
+                Case::KnockBody {
+                    body: Some(body), ..
+                } => packed(&body),
+                Case::LxmfKnock { message, .. }
+                | Case::LxmfPeer { message, .. }
+                | Case::ReceivedLxmfPeer { message, .. } => packed_message(message),
+                Case::AnnounceEncode {
+                    expect: EncodeAction::Refused,
+                    ..
+                }
+                | Case::KnockBody { body: None, .. }
+                | Case::AnnouncePolicy { .. }
+                | Case::MessageBodyEncode { .. }
+                | Case::Outbound { .. }
+                | Case::KnockIntro { .. }
+                | Case::Text { .. }
+                | Case::HashText { .. }
+                | Case::Trust { .. }
+                | Case::Derivation(_)
+                | Case::Registry(_)
+                | Case::Custom(_) => return None,
+            };
+            Some((vector.name, bytes))
+        })
+        .collect()
+}
+
+fn packed_message(message: InboundMessage) -> Vec<u8> {
+    let bytes = |part: Option<Vec<u8>>| part.map_or(Value::Nil, Value::Binary);
+    let Some(raw_fields) = message.raw_fields else {
+        return packed(&Value::Array(vec![
+            bytes(message.title),
+            bytes(message.content),
+            message.fields.unwrap_or(Value::Nil),
+        ]));
+    };
+    let mut array = vec![0x93];
+    array.extend(packed(&bytes(message.title)));
+    array.extend(packed(&bytes(message.content)));
+    array.extend(raw_fields);
+    array
 }
 
 // ---------------------------------------------------------------------------------------
@@ -360,14 +432,10 @@ fn run(case: &Case) -> Result<(), String> {
         }
         Case::AnnouncePolicy {
             display_name,
-            interfaces,
-            on_public,
             expect,
         } => {
             let config = MeshConfig {
                 display_name: display_name.map(str::to_string),
-                interfaces: interfaces.clone(),
-                display_name_on_public: *on_public,
                 ..MeshConfig::default()
             };
             let bytes = announce_app_data(&config, None).map_err(|err| err.to_string())?;
@@ -524,6 +592,26 @@ fn run(case: &Case) -> Result<(), String> {
         Case::LxmfPeer { message, expect } => {
             same("decode_peer_lxmf", &decode_peer_lxmf(message), expect)
         }
+        Case::ReceivedBody { bytes, expect } => {
+            let value = unpacked(bytes);
+            let (body, sizes) = from_received_body(&ReceivedBody::received(&value, bytes))?;
+            same(
+                "admission",
+                &admitted_as_received(body.fields, body.parts, body.dropped_parts, &sizes),
+                expect,
+            )
+        }
+        Case::ReceivedLxmfPeer { message, expect } => {
+            let (PeerLxmf::Peer(peer), sizes) = decode_received_peer_lxmf(message) else {
+                return Err("the fetched message is not a peer message".to_string());
+            };
+            let peer = *peer;
+            same(
+                "admission",
+                &admitted_as_received(peer.fields, peer.parts, peer.dropped_parts, &sizes),
+                expect,
+            )
+        }
         Case::Text {
             input,
             max_chars,
@@ -661,8 +749,10 @@ fn lxmf_desc(aspect: &str) -> DestinationDesc {
     .desc
 }
 
+/// The seven slots every reference version announces; the rows that add slots past them
+/// say so in their names.
 fn slots() -> Vec<Value> {
-    pn_announce_slots(true, 20, 128)
+    pn_announce_slots(true, 20, 128)[..7].to_vec()
 }
 
 fn slots_with(index: usize, value: Value) -> Vec<Value> {
@@ -838,6 +928,7 @@ fn inbound(fields: Option<Value>, title: Option<&[u8]>, content: Option<&[u8]>) 
         title: title.map(<[u8]>::to_vec),
         content: content.map(<[u8]>::to_vec),
         fields,
+        raw_fields: None,
         stamp_value: None,
     }
 }
@@ -912,16 +1003,9 @@ fn raw(fields: Option<serde_json::Value>, title: Option<&str>, content: &str) ->
         title: title.map(str::to_string),
         content: content.to_string(),
         fields,
-        timestamp: 1_700_000_000.0,
         message_id: "m-1".to_string(),
-        in_reply_to: None,
-        kind: PeerKind::Message,
         via: PeerVia::StoreAndForward,
-        thread: None,
-        disposition: None,
-        retry_after: None,
-        parts: Vec::new(),
-        dropped_parts: 0,
+        ..RawPeerMessage::fixture()
     }
 }
 
@@ -978,7 +1062,6 @@ fn sighting(peer: &Announced) -> PeerSighting {
         public_key: None,
         display_name: Some("Bob".to_string()),
         protocol_version: MESH_PROTOCOL_VERSION,
-        hops: 2,
     }
 }
 
@@ -1433,26 +1516,10 @@ fn encode(
     )
 }
 
-fn public() -> MeshInterface {
-    MeshInterface::Public {
-        host: "relay.example.com".to_string(),
-        port: 4242,
-    }
-}
-
-fn private() -> MeshInterface {
-    MeshInterface::Private {
-        host: "relay.internal".to_string(),
-        port: 4242,
-    }
-}
-
 fn policy(
     name: &'static str,
     kind: Kind,
     display_name: Option<&'static str>,
-    interfaces: Vec<MeshInterface>,
-    on_public: bool,
     expect: Option<&'static str>,
 ) -> Vector {
     row(
@@ -1460,8 +1527,6 @@ fn policy(
         kind,
         Case::AnnouncePolicy {
             display_name,
-            interfaces,
-            on_public,
             expect,
         },
     )
@@ -1814,59 +1879,15 @@ fn announce_vectors() -> Vec<Vector> {
             },
         ),
         policy(
-            "policy-without-a-display-name-on-lan-emits-none",
+            "policy-without-a-display-name-emits-none",
             Kind::Valid,
             None,
-            vec![MeshInterface::Lan],
-            false,
             None,
         ),
         policy(
-            "policy-with-a-display-name-on-lan-emits-it",
+            "policy-with-a-display-name-emits-it",
             Kind::Valid,
             Some("Alex"),
-            vec![MeshInterface::Lan],
-            false,
-            Some("Alex"),
-        ),
-        policy(
-            "policy-opted-in-on-public-without-a-name-emits-none",
-            Kind::Valid,
-            None,
-            vec![MeshInterface::Lan],
-            true,
-            None,
-        ),
-        policy(
-            "policy-on-lan-plus-public-withholds-the-display-name",
-            Kind::Invalid,
-            Some("Alex"),
-            vec![MeshInterface::Lan, public()],
-            false,
-            None,
-        ),
-        policy(
-            "policy-on-a-public-interface-withholds-the-display-name",
-            Kind::Invalid,
-            Some("Alex"),
-            vec![public()],
-            false,
-            None,
-        ),
-        policy(
-            "policy-opted-in-on-public-emits-the-display-name",
-            Kind::Valid,
-            Some("Alex"),
-            vec![MeshInterface::Lan, public()],
-            true,
-            Some("Alex"),
-        ),
-        policy(
-            "policy-on-a-private-interface-emits-the-display-name",
-            Kind::Valid,
-            Some("Alex"),
-            vec![MeshInterface::Lan, private()],
-            false,
             Some("Alex"),
         ),
         row(
@@ -1880,7 +1901,6 @@ fn announce_vectors() -> Vec<Vector> {
                     PeerSighting {
                         display_name: decoded.display_name.clone(),
                         protocol_version: decoded.version,
-                        hops: 3,
                         ..sighting(&peer)
                     },
                     t(1_000),
@@ -1895,7 +1915,6 @@ fn announce_vectors() -> Vec<Vector> {
                 same("name hash", &record.name_hash, &peer.name_hash)?;
                 same("display name", record.display_name.as_deref(), Some("Alex"))?;
                 same("version", record.protocol_version, 1)?;
-                same("hops", record.hops, 3)?;
                 same("last seen", record.last_seen, t(1_000))
             }),
         ),
@@ -2526,7 +2545,7 @@ fn pn_vectors() -> Vec<Vector> {
                     "skipped once the ttl has run out",
                     aged.select()
                         .map(|node| node.destination.address_hash.to_hex_string()),
-                    Err(FetchError::NoPropagationNode),
+                    Err(NodeSelectionError::NoPropagationNode),
                 )
             }),
         ),
@@ -3197,8 +3216,8 @@ fn canon_vectors() -> Vec<Vector> {
             },
         ),
         row(
-            "message-body-strings-sent-as-binary-are-read-lossily",
-            Kind::Valid,
+            "message-body-strings-sent-as-binary-are-refused",
+            Kind::Invalid,
             Case::MessageBody {
                 value: set(
                     set(
@@ -3217,19 +3236,12 @@ fn canon_vectors() -> Vec<Vector> {
                     "content",
                     Value::Binary(vec![0xff, b'h', b'i']),
                 ),
-                expect: accepted_body(PeerBody {
-                    kind: PeerKind::Ask,
-                    id: "bin-id".to_string(),
-                    in_reply_to: Some("m-0".to_string()),
-                    title: Some("t".to_string()),
-                    content: "\u{FFFD}hi".to_string(),
-                    ..body()
-                }),
+                expect: refused(KIND_ERR),
             },
         ),
         row(
-            "lxmf-custom-data-strings-sent-as-binary-are-read",
-            Kind::Valid,
+            "lxmf-custom-data-strings-sent-as-binary-are-malformed",
+            Kind::Invalid,
             Case::LxmfPeer {
                 message: peer_inbound(lxmf_fields(
                     Some(Value::Binary(PEER_MESSAGE_TYPE.as_bytes().to_vec())),
@@ -3240,7 +3252,7 @@ fn canon_vectors() -> Vec<Vector> {
                         ("name_hash", Value::Binary(ORIGIN.to_vec())),
                     ])),
                 )),
-                expect: peer(PeerKind::Reply, "m-1", Some("m-0")),
+                expect: peer_malformed("kind is missing or unknown"),
             },
         ),
         row(
@@ -3489,19 +3501,19 @@ fn ext_vectors() -> Vec<Vector> {
             },
         ),
         row(
-            "card-string-plan-from-an-older-build-is-ignored",
-            Kind::Valid,
+            "card-string-plan-is-malformed",
+            Kind::Invalid,
             Case::Card {
                 value: set(card_value(), "plan", Value::from("Ship")),
-                expect: accepted(minimal_card()),
+                expect: malformed("`plan` is not a map"),
             },
         ),
         row(
-            "card-integer-plan-from-an-older-build-is-ignored",
-            Kind::Valid,
+            "card-integer-plan-is-malformed",
+            Kind::Invalid,
             Case::Card {
                 value: set(card_value(), "plan", Value::from(1)),
-                expect: accepted(minimal_card()),
+                expect: malformed("`plan` is not a map"),
             },
         ),
         row(
@@ -4137,7 +4149,7 @@ fn code_vectors() -> Vec<Vector> {
                     "KnockRecord",
                     &KnockRecord {
                         version: KNOCK_RECORD_VERSION,
-                        received_at: "2027-01-15T05:13:20Z".to_string(),
+                        received_at: "2027-01-15T05:13:20Z".into(),
                         identity_hash: "0a".repeat(16),
                         destination_hash: "0b".repeat(16),
                         name_hash: "0c".repeat(10),
@@ -4155,8 +4167,8 @@ fn code_vectors() -> Vec<Vector> {
                         peer_identity: "0a".repeat(16),
                         thread: "q1".to_string(),
                         question: "what time is it".to_string(),
-                        sent_at: "2027-01-15T05:13:20Z".to_string(),
-                        timeout_at: "2027-01-15T05:23:20Z".to_string(),
+                        sent_at: "2027-01-15T05:13:20Z".into(),
+                        timeout_at: "2027-01-15T05:23:20Z".into(),
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
@@ -4172,7 +4184,7 @@ fn code_vectors() -> Vec<Vector> {
                         thread: "q1".to_string(),
                         question: "what time is it".to_string(),
                         envoy_question: String::new(),
-                        received_at: "2027-01-15T05:13:20Z".to_string(),
+                        received_at: "2027-01-15T05:13:20Z".into(),
                         kind: InboundKind::Question,
                         paths: Vec::new(),
                         reason: String::new(),
@@ -4205,7 +4217,7 @@ fn code_vectors() -> Vec<Vector> {
                         display_name: None,
                         protocol_version: 1,
                         compatibility: Compatibility::Compatible,
-                        hops: 1,
+                        retired_hops: None,
                         first_seen: UNIX_EPOCH,
                         last_seen: UNIX_EPOCH,
                         left_at: None,
@@ -4254,7 +4266,7 @@ fn code_vectors() -> Vec<Vector> {
 // Timing, where a pure function exists
 // ---------------------------------------------------------------------------------------
 
-/// Reticulum's `DEFAULT_AR_TARGET` (RNS 1.5.2 Interfaces/Interface.py:90), the per-destination
+/// Reticulum's `DEFAULT_AR_TARGET` (RNS 1.6.2 Interfaces/Interface.py:89), the per-destination
 /// announce interval below which a transport node counts a violation.
 const ANNOUNCE_RATE_TARGET_SECS: u64 = 3600;
 
@@ -4390,7 +4402,6 @@ fn time_vectors() -> Vec<Vector> {
                             public_key: None,
                             display_name: None,
                             protocol_version: 1,
-                            hops: 1,
                         },
                         t(1_000 + index as u64),
                     );
@@ -4404,7 +4415,6 @@ fn time_vectors() -> Vec<Vector> {
                         public_key: None,
                         display_name: None,
                         protocol_version: 1,
-                        hops: 1,
                     },
                     t(9_000),
                 );
@@ -5288,6 +5298,12 @@ fn status_vectors() -> Vec<Vector> {
             accepted(minimal_card()),
         ),
         card(
+            "card-nil-plan-is-treated-as-absent",
+            Kind::Valid,
+            set(card_value(), "plan", Value::Nil),
+            accepted(minimal_card()),
+        ),
+        card(
             "card-repo-with-name-and-branch-is-kept",
             Kind::Valid,
             card_sub(
@@ -5852,6 +5868,60 @@ fn status_vectors() -> Vec<Vector> {
             malformed("`branch` is not a string"),
         ),
         card(
+            "card-empty-plan-map-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-nil-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::Nil)]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-whitespace-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from("  "))]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-plan-title-of-only-invisible-characters-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from("\u{200B}\u{1b}[2J"))]),
+            malformed("`plan.title` is missing or blank"),
+        ),
+        card(
+            "card-integer-plan-title-is-malformed",
+            Kind::Invalid,
+            card_sub("plan", vec![("title", Value::from(7))]),
+            malformed("`title` is not a string"),
+        ),
+        card(
+            "card-plan-title-at-120-chars-is-accepted",
+            Kind::Boundary,
+            card_sub("plan", vec![("title", name(PLAN_TITLE_MAX_CHARS))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-plan-title-of-121-chars-is-accepted",
+            Kind::Boundary,
+            card_sub("plan", vec![("title", name(PLAN_TITLE_MAX_CHARS + 1))]),
+            accepted(minimal_card()),
+        ),
+        card(
+            "card-plan-with-an-unknown-sub-key-is-accepted-without-it",
+            Kind::Valid,
+            card_sub(
+                "plan",
+                vec![
+                    ("title", Value::from("Ship")),
+                    ("owner", Value::from("ada")),
+                ],
+            ),
+            accepted(minimal_card()),
+        ),
+        card(
             "card-nil-repo-branch-is-treated-as-absent",
             Kind::Valid,
             card_sub(
@@ -6393,13 +6463,10 @@ fn message_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "body-kind-bulletin-as-binary-is-accepted",
-            Kind::Valid,
+            "body-kind-as-binary-is-refused",
+            Kind::Invalid,
             set(body_value(), "kind", Value::Binary(b"bulletin".to_vec())),
-            accepted_body(PeerBody {
-                kind: PeerKind::Bulletin,
-                ..body()
-            }),
+            refused(KIND_ERR),
         ),
         message(
             "body-without-id-is-refused",
@@ -6447,6 +6514,12 @@ fn message_vectors() -> Vec<Vector> {
             "body-id-as-integer-is-refused",
             Kind::Invalid,
             set(body_value(), "id", Value::from(7)),
+            refused(ID_ERR),
+        ),
+        message(
+            "body-id-as-binary-is-refused",
+            Kind::Invalid,
+            set(body_value(), "id", Value::Binary(b"m-1".to_vec())),
             refused(ID_ERR),
         ),
         message(
@@ -6524,6 +6597,12 @@ fn message_vectors() -> Vec<Vector> {
             refused(IN_REPLY_TO_ERR),
         ),
         message(
+            "body-in-reply-to-as-binary-is-refused",
+            Kind::Invalid,
+            set(body_value(), "in_reply_to", Value::Binary(b"m-0".to_vec())),
+            refused(IN_REPLY_TO_ERR),
+        ),
+        message(
             "reply-body-without-in-reply-to-is-refused",
             Kind::Invalid,
             set(body_value(), "kind", Value::from("reply")),
@@ -6586,6 +6665,12 @@ fn message_vectors() -> Vec<Vector> {
             "body-title-as-boolean-is-refused",
             Kind::Invalid,
             set(body_value(), "title", Value::Boolean(true)),
+            refused(TITLE_ERR),
+        ),
+        message(
+            "body-title-as-binary-is-refused",
+            Kind::Invalid,
+            set(body_value(), "title", Value::Binary(b"t".to_vec())),
             refused(TITLE_ERR),
         ),
         message(
@@ -6719,10 +6804,10 @@ fn message_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "body-content-as-binary-is-accepted",
-            Kind::Valid,
+            "body-content-as-binary-is-refused",
+            Kind::Invalid,
             set(body_value(), "content", Value::Binary(b"hi".to_vec())),
-            accepted_body(body()),
+            refused(CONTENT_ERR),
         ),
         message(
             "body-fields-as-integer-is-refused",
@@ -6840,7 +6925,7 @@ fn message_vectors() -> Vec<Vector> {
                 let kept = PeerMessage::new(raw(Some(big), None, "hi"));
                 same("oversize fields dropped", kept.fields, None)?;
                 same("the message kept", kept.content, "hi".to_string())?;
-                let fits = serde_json::json!({ "blob": text(PEER_FIELDS_MAX_BYTES - 11) });
+                let fits = fields_at_cap();
                 let kept = PeerMessage::new(raw(Some(fits.clone()), None, "hi"));
                 same("fields at the cap kept", kept.fields, Some(fits))
             }),
@@ -7736,6 +7821,16 @@ fn message_vectors() -> Vec<Vector> {
             peer_malformed("kind is missing or unknown"),
         ),
         lxmf_peer(
+            "lxmf-peer-kind-as-binary-is-malformed",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "kind",
+                Value::Binary(b"message".to_vec()),
+            ))),
+            peer_malformed("kind is missing or unknown"),
+        ),
+        lxmf_peer(
             "lxmf-peer-kind-ask-is-an-ask",
             Kind::Valid,
             peer_inbound(peer_fields(set(peer_data(), "kind", Value::from("ask")))),
@@ -7779,6 +7874,16 @@ fn message_vectors() -> Vec<Vector> {
             "lxmf-peer-id-as-integer-is-malformed",
             Kind::Invalid,
             peer_inbound(peer_fields(set(peer_data(), "id", Value::from(7)))),
+            peer_malformed("id is missing or blank"),
+        ),
+        lxmf_peer(
+            "lxmf-peer-id-as-binary-is-malformed",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "id",
+                Value::Binary(b"m-1".to_vec()),
+            ))),
             peer_malformed("id is missing or blank"),
         ),
         lxmf_peer(
@@ -7831,6 +7936,16 @@ fn message_vectors() -> Vec<Vector> {
             "lxmf-peer-in-reply-to-as-integer-is-malformed",
             Kind::Invalid,
             peer_inbound(peer_fields(set(peer_data(), "in_reply_to", Value::from(7)))),
+            peer_malformed("in_reply_to is not a message id"),
+        ),
+        lxmf_peer(
+            "lxmf-peer-in-reply-to-as-binary-is-malformed",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "in_reply_to",
+                Value::Binary(b"m-0".to_vec()),
+            ))),
             peer_malformed("in_reply_to is not a message id"),
         ),
         lxmf_peer(
@@ -8067,6 +8182,23 @@ fn message_vectors() -> Vec<Vector> {
             }),
         ),
         lxmf_peer(
+            "lxmf-peer-fields-farewell-bulletin-keeps-its-presence",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                set(peer_data(), "kind", Value::from("bulletin")),
+                "fields",
+                map(vec![("presence", Value::from("leaving"))]),
+            ))),
+            peer_text(
+                PeerKind::Bulletin,
+                "m-1",
+                None,
+                Some("ping"),
+                "hi",
+                Some(serde_json::json!({ "presence": "leaving" })),
+            ),
+        ),
+        lxmf_peer(
             "lxmf-peer-unknown-key-is-ignored",
             Kind::Valid,
             peer_inbound(peer_fields(with(peer_data(), "extra", Value::from(1)))),
@@ -8147,6 +8279,23 @@ fn message_vectors() -> Vec<Vector> {
             Kind::Valid,
             inbound(Some(peer_fields(peer_data())), None, None),
             peer_text(PeerKind::Message, "m-1", None, None, "", None),
+        ),
+        lxmf_peer(
+            "lxmf-peer-title-and-content-slots-are-lxmf-bytes-read-as-text",
+            Kind::Valid,
+            inbound(
+                Some(peer_fields(peer_data())),
+                Some(b"ping"),
+                Some(&[b'h', b'i', 0xff]),
+            ),
+            peer_text(
+                PeerKind::Message,
+                "m-1",
+                None,
+                Some("ping"),
+                "hi\u{FFFD}",
+                None,
+            ),
         ),
         row(
             "admitted-peer-title-and-content-are-truncated-and-cleaned",
@@ -8362,6 +8511,13 @@ fn parts_value(parts: Vec<Value>) -> Value {
     set(body_value(), "parts", Value::Array(parts))
 }
 
+/// A parts list whose only known part is its ninth element, past the cap as received.
+fn eight_unknown_types_then_a_text() -> Vec<Value> {
+    let mut parts = vec![map(vec![("type", Value::from("zz"))]); MAX_PARTS];
+    parts.push(text_part_value("ninth"));
+    parts
+}
+
 fn body_with_parts(parts: Vec<RawPart>, dropped_parts: u32) -> PeerBody {
     PeerBody {
         parts,
@@ -8433,9 +8589,17 @@ fn refused_parts(rule: &'static str) -> Result<OutboundPeer, SendError> {
     Err(SendError::InvalidParts(rule))
 }
 
-/// `fields` at exactly `PEER_FIELDS_MAX_BYTES` once serialised.
+/// `fields` at exactly `PEER_FIELDS_MAX_BYTES` once encoded: a fixmap, the `blob` key and
+/// a str16 header take 9 bytes.
 fn fields_at_cap() -> serde_json::Value {
-    serde_json::json!({ "blob": text(PEER_FIELDS_MAX_BYTES - 11) })
+    serde_json::json!({ "blob": text(PEER_FIELDS_MAX_BYTES - 9) })
+}
+
+/// The bytes of a second inline file that bring a full default-cap file's to exactly
+/// `MAX_INLINE_FILE_TOTAL`. Only payloads count toward the total; the bin headers count
+/// toward `MAX_PARTS_BYTES`.
+fn inline_rest() -> usize {
+    usize::try_from(MAX_INLINE_FILE_TOTAL - DEFAULT_INLINE_MAX_BYTES).unwrap()
 }
 
 /// Eight parts whose encoding lands exactly on `MAX_PARTS_BYTES`: two inline files filling
@@ -8445,10 +8609,9 @@ fn fields_at_cap() -> serde_json::Value {
 fn parts_at_the_encoded_cap() -> Result<Vec<RawPart>, String> {
     let name = "n".repeat(WIRE_PATH_MAX_BYTES);
     let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-    let small = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
     let mut parts = vec![
         inline_file("large.bin", vec![0xAB; large]),
-        inline_file("small.bin", vec![0xCD; small]),
+        inline_file("small.bin", vec![0xCD; inline_rest()]),
         data_part(fields_at_cap()),
         RawPart::File {
             name: name.clone(),
@@ -8649,7 +8812,7 @@ fn part_vectors() -> Vec<Vector> {
             ),
         ),
         lxmf_peer(
-            "lxmf-peer-skips-non-map-parts-and-counts-unknown-types",
+            "lxmf-peer-skips-unknown-and-non-map-parts-and-counts-a-text-part-without-text",
             Kind::Invalid,
             peer_inbound(peer_fields(peer_parts_value(vec![
                 map(vec![("type", Value::from("sticker"))]),
@@ -8658,6 +8821,54 @@ fn part_vectors() -> Vec<Vector> {
                 text_part_value("kept"),
             ]))),
             peer_with_parts(vec![text_part("kept")], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-part-type-as-binary-is-skipped",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                text_part_value("x"),
+                "type",
+                Value::Binary(b"text".to_vec()),
+            )]))),
+            peer_with_parts(vec![], 0),
+        ),
+        lxmf_peer(
+            "lxmf-peer-text-part-text-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                text_part_value("x"),
+                "text",
+                Value::Binary(b"x".to_vec()),
+            )]))),
+            peer_with_parts(vec![], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-file-part-name-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                file_part_value("a.bin", b"hello"),
+                "name",
+                Value::Binary(b"a.bin".to_vec()),
+            )]))),
+            peer_with_parts(vec![], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-file-part-ref-path-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(vec![set(
+                reference_part_value("report.pdf", "shared/report.pdf"),
+                "ref",
+                map(vec![("path", Value::Binary(b"shared/report.pdf".to_vec()))]),
+            )]))),
+            peer_with_parts(vec![], 1),
+        ),
+        lxmf_peer(
+            "lxmf-peer-drops-and-counts-a-text-part-received-ninth-after-eight-unknown-types",
+            Kind::Invalid,
+            peer_inbound(peer_fields(peer_parts_value(
+                eight_unknown_types_then_a_text(),
+            ))),
+            peer_with_parts(vec![], 1),
         ),
         row(
             "link-and-lxmf-routes-read-the-same-parts",
@@ -8724,6 +8935,12 @@ fn part_vectors() -> Vec<Vector> {
             accepted_body(body_with_parts(vec![text_part("kept")], 0)),
         ),
         message(
+            "text-part-received-ninth-after-eight-unknown-types-is-dropped-and-counted",
+            Kind::Invalid,
+            parts_value(eight_unknown_types_then_a_text()),
+            accepted_body(body_with_parts(vec![], 1)),
+        ),
+        message(
             "part-without-type-is-skipped",
             Kind::Invalid,
             parts_value(vec![map(vec![("text", Value::from("no type"))])]),
@@ -8748,14 +8965,14 @@ fn part_vectors() -> Vec<Vector> {
             accepted_body(body()),
         ),
         message(
-            "part-type-as-binary-text-is-kept",
-            Kind::Valid,
+            "part-type-as-binary-is-skipped",
+            Kind::Invalid,
             parts_value(vec![set(
                 text_part_value("kept"),
                 "type",
                 Value::Binary(b"text".to_vec()),
             )]),
-            accepted_body(body_with_parts(vec![text_part("kept")], 0)),
+            accepted_body(body_with_parts(vec![], 0)),
         ),
         message(
             "known-type-parts-missing-their-payload-are-dropped-and-counted",
@@ -8797,14 +9014,14 @@ fn part_vectors() -> Vec<Vector> {
             accepted_body(body_with_parts(vec![], 1)),
         ),
         message(
-            "text-part-text-as-binary-is-kept",
-            Kind::Valid,
+            "text-part-text-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
             parts_value(vec![set(
                 text_part_value("x"),
                 "text",
                 Value::Binary(b"kept".to_vec()),
             )]),
-            accepted_body(body_with_parts(vec![text_part("kept")], 0)),
+            accepted_body(body_with_parts(vec![], 1)),
         ),
         row(
             "text-part-over-the-character-cap-is-dropped-and-refused",
@@ -9009,6 +9226,16 @@ fn part_vectors() -> Vec<Vector> {
                 file_part_value("a.bin", b"hello"),
                 "name",
                 Value::from(7),
+            )]),
+            accepted_body(body_with_parts(vec![], 1)),
+        ),
+        message(
+            "file-part-name-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            parts_value(vec![set(
+                file_part_value("a.bin", b"hello"),
+                "name",
+                Value::Binary(b"a.bin".to_vec()),
             )]),
             accepted_body(body_with_parts(vec![], 1)),
         ),
@@ -9259,7 +9486,7 @@ fn part_vectors() -> Vec<Vector> {
             Kind::Invalid,
             Case::Custom(|| {
                 let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-                let rest = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
+                let rest = inline_rest();
                 let tmp = TempDir::new("conformance-inline-total");
                 let kept = staged(
                     vec![
@@ -9302,18 +9529,38 @@ fn part_vectors() -> Vec<Vector> {
             Kind::Boundary,
             Case::Custom(|| {
                 let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
-                let rest = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap() - large;
+                let rest = inline_rest();
                 let tmp = TempDir::new("conformance-inline-total-fits");
-                let kept = staged(
-                    vec![
-                        inline_file("a.bin", vec![1; large]),
-                        inline_file("b.bin", vec![2; rest]),
-                    ],
-                    &PartLimits::default(),
-                    &tmp,
-                );
+                let parts = vec![
+                    inline_file("a.bin", vec![1; large]),
+                    inline_file("b.bin", vec![2; rest]),
+                ];
+                let kept = staged(parts.clone(), &PartLimits::default(), &tmp);
                 same("both kept at exactly the total", kept.parts.len(), 2)?;
-                same("dropped", kept.dropped_parts, 0)
+                same("dropped", kept.dropped_parts, 0)?;
+                ensure(
+                    send_parts(parts, &PartLimits::default()).is_ok(),
+                    "the sender refused inline files exactly at the total",
+                )
+            }),
+        ),
+        row(
+            "a-single-inline-file-of-98304-bytes-fits-the-total",
+            Kind::Boundary,
+            Case::Custom(|| {
+                let limits = PartLimits {
+                    inline_max_bytes: MAX_INLINE_FILE_TOTAL,
+                };
+                let whole = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap();
+                let tmp = TempDir::new("conformance-inline-total-single");
+                let parts = vec![inline_file("a.bin", vec![1; whole])];
+                let kept = staged(parts.clone(), &limits, &tmp);
+                same("kept under its bin32 header", kept.parts.len(), 1)?;
+                same("dropped", kept.dropped_parts, 0)?;
+                ensure(
+                    send_parts(parts, &limits).is_ok(),
+                    "the sender refused a single file exactly at the total",
+                )
             }),
         ),
         message(
@@ -9441,6 +9688,16 @@ fn part_vectors() -> Vec<Vector> {
             "file-part-without-bytes-or-ref-is-dropped-and-counted",
             Kind::Invalid,
             parts_value(vec![without(file_part_value("a.bin", b"hello"), "bytes")]),
+            accepted_body(body_with_parts(vec![], 1)),
+        ),
+        message(
+            "file-part-ref-path-as-binary-is-dropped-and-counted",
+            Kind::Invalid,
+            parts_value(vec![set(
+                reference_part_value("report.pdf", "shared/report.pdf"),
+                "ref",
+                map(vec![("path", Value::Binary(b"shared/report.pdf".to_vec()))]),
+            )]),
             accepted_body(body_with_parts(vec![], 1)),
         ),
         message(
@@ -9848,6 +10105,489 @@ fn part_vectors() -> Vec<Vector> {
 }
 
 // ---------------------------------------------------------------------------------------
+// Caps measured on the bytes as received
+// ---------------------------------------------------------------------------------------
+
+/// `text` behind a str8 header, which a minimal encoder spends only past 31 bytes.
+fn str8(text: &str) -> Vec<u8> {
+    let mut out = vec![0xd9, u8::try_from(text.len()).unwrap()];
+    out.extend_from_slice(text.as_bytes());
+    out
+}
+
+/// `n` as a uint32, which a minimal encoder spends only past 65 535.
+fn uint32(n: u32) -> Vec<u8> {
+    let mut out = vec![0xce];
+    out.extend_from_slice(&n.to_be_bytes());
+    out
+}
+
+/// `bytes` behind a bin32 header, which a minimal encoder spends only past 65 535 bytes.
+fn bin32(bytes: &[u8]) -> Vec<u8> {
+    let mut out = vec![0xc6];
+    out.extend_from_slice(&u32::try_from(bytes.len()).unwrap().to_be_bytes());
+    out.extend_from_slice(bytes);
+    out
+}
+
+fn key(name: &str) -> Vec<u8> {
+    packed(&Value::from(name))
+}
+
+/// A map of fewer than 16 entries whose keys and values are already encoded.
+fn raw_map(entries: Vec<(Vec<u8>, Vec<u8>)>) -> Vec<u8> {
+    let mut out = vec![0x80 | u8::try_from(entries.len()).unwrap()];
+    for (name, value) in entries {
+        out.extend(name);
+        out.extend(value);
+    }
+    out
+}
+
+/// A `fields` or `data` map exactly `len` bytes long: a `blob` string padded to fit,
+/// after `n: 5` written as a uint32 when `non_minimal`.
+fn map_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
+    let with_blob = |blob: &str| {
+        let mut entries = Vec::new();
+        if non_minimal {
+            entries.push((key("n"), uint32(5)));
+        }
+        entries.push((key("blob"), packed(&Value::from(blob))));
+        raw_map(entries)
+    };
+    let wide = with_blob(&text(1_000));
+    let pad = len - (wide.len() - 1_000);
+    let map = with_blob(&text(pad));
+    assert_eq!(map.len(), len, "a str16 header from 256 bytes up");
+    map
+}
+
+fn data_part_bytes(data: Vec<u8>) -> Vec<u8> {
+    raw_map(vec![
+        (key("type"), packed(&Value::from("data"))),
+        (key("data"), data),
+    ])
+}
+
+/// An inline file element carrying `len` bytes: behind a bin32 header when `non_minimal`,
+/// else the shortest header that fits.
+fn inline_file_bytes(name: &str, len: usize, non_minimal: bool) -> Vec<u8> {
+    let bytes = vec![0x5a; len];
+    let value = if non_minimal {
+        bin32(&bytes)
+    } else {
+        packed(&Value::Binary(bytes.clone()))
+    };
+    raw_map(vec![
+        (key("type"), packed(&Value::from("file"))),
+        (key("name"), packed(&Value::from(name))),
+        (key("size"), packed(&Value::from(bytes.len() as u64))),
+        (
+            key("sha256"),
+            packed(&Value::Binary(Sha256::digest(&bytes).to_vec())),
+        ),
+        (key("bytes"), value),
+    ])
+}
+
+/// Two inline file elements whose payloads total `total`: a full default-cap file, then
+/// the rest.
+fn inline_files_totalling(total: usize, non_minimal: bool) -> Vec<u8> {
+    let large = usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap();
+    let mut files = inline_file_bytes("a.bin", large, non_minimal);
+    files.extend(inline_file_bytes("b.bin", total - large, non_minimal));
+    files
+}
+
+fn text_part_bytes(text: &str, non_minimal: bool) -> Vec<u8> {
+    let type_key = if non_minimal {
+        str8("type")
+    } else {
+        key("type")
+    };
+    raw_map(vec![
+        (type_key, packed(&Value::from("text"))),
+        (key("text"), packed(&Value::from(text))),
+    ])
+}
+
+/// A text part element exactly `len` bytes long, in four-byte characters and as many
+/// ASCII ones as it takes to land on the byte.
+fn text_part_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
+    let pad = len - (text_part_bytes(&text(1_000), non_minimal).len() - 1_000);
+    let text = format!("{}{}", "\u{10000}".repeat(pad / 4), text(pad % 4));
+    assert!(text.chars().count() <= PEER_CONTENT_MAX_CHARS);
+    let element = text_part_bytes(&text, non_minimal);
+    assert_eq!(element.len(), len, "a str16 header from 256 bytes up");
+    element
+}
+
+/// Seven text parts whose `parts` array is `len` bytes as sent: six at the character cap
+/// in four-byte characters, the seventh padded to fit. When `non_minimal`, the array
+/// header is an array16 and every `type` key sits behind a str8 header.
+fn text_parts_of_len(len: usize, non_minimal: bool) -> Vec<u8> {
+    let mut array = if non_minimal {
+        vec![0xdc, 0, 7]
+    } else {
+        vec![0x97]
+    };
+    let full = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
+    for _ in 0..6 {
+        array.extend(text_part_bytes(&full, non_minimal));
+    }
+    array.extend(text_part_of_len(len - array.len(), non_minimal));
+    array
+}
+
+/// What the receiver kept under the caps: the fields or not, how many parts, and how many
+/// were dropped and counted.
+#[derive(Debug, PartialEq)]
+struct Admission {
+    fields: bool,
+    parts: usize,
+    dropped: u32,
+}
+
+fn fields_kept(kept: bool) -> Admission {
+    Admission {
+        fields: kept,
+        parts: 0,
+        dropped: 0,
+    }
+}
+
+fn parts_kept(parts: usize, dropped: u32) -> Admission {
+    Admission {
+        fields: false,
+        parts,
+        dropped,
+    }
+}
+
+/// The caps judged as both receive paths judge them, on the extents the decoder found.
+fn admitted_as_received(
+    fields: Option<serde_json::Value>,
+    parts: Vec<RawPart>,
+    dropped_on_read: u32,
+    sizes: &WireSizes,
+) -> Admission {
+    let (admitted, dropped) = admit_parts(parts, &sizes.parts, &PartLimits::default(), "peer");
+    Admission {
+        fields: kept_fields(fields, sizes.fields).is_some(),
+        parts: admitted.len(),
+        dropped: dropped_on_read + dropped,
+    }
+}
+
+/// A `/message` body as bytes: `body_value`'s entries, then `extra`.
+fn body_bytes(extra: (&str, Vec<u8>)) -> Vec<u8> {
+    let Value::Map(entries) = body_value() else {
+        unreachable!("fixtures are maps")
+    };
+    let mut entries: Vec<_> = entries
+        .iter()
+        .map(|(name, value)| (packed(name), packed(value)))
+        .collect();
+    entries.push((key(extra.0), extra.1));
+    raw_map(entries)
+}
+
+/// A fetched peer message whose LXMF fields arrive as bytes: `peer_data`'s entries, then
+/// `extra`, under the peer message type.
+fn peer_bytes(extra: (&str, Vec<u8>)) -> InboundMessage {
+    let Value::Map(entries) = peer_data() else {
+        unreachable!("fixtures are maps")
+    };
+    let mut data: Vec<_> = entries
+        .iter()
+        .map(|(name, value)| (packed(name), packed(value)))
+        .collect();
+    data.push((key(extra.0), extra.1));
+    let raw_fields = raw_map(vec![
+        (
+            packed(&Value::from(FIELD_CUSTOM_TYPE)),
+            packed(&Value::from(PEER_MESSAGE_TYPE)),
+        ),
+        (packed(&Value::from(FIELD_CUSTOM_DATA)), raw_map(data)),
+    ]);
+    InboundMessage {
+        fields: Some(unpacked(&raw_fields)),
+        raw_fields: Some(raw_fields),
+        ..peer_inbound(Value::Nil)
+    }
+}
+
+fn received_body(
+    name: &'static str,
+    kind: Kind,
+    extra: (&str, Vec<u8>),
+    expect: Admission,
+) -> Vector {
+    row(
+        name,
+        kind,
+        Case::ReceivedBody {
+            bytes: body_bytes(extra),
+            expect,
+        },
+    )
+}
+
+fn received_peer(
+    name: &'static str,
+    kind: Kind,
+    extra: (&str, Vec<u8>),
+    expect: Admission,
+) -> Vector {
+    row(
+        name,
+        kind,
+        Case::ReceivedLxmfPeer {
+            message: peer_bytes(extra),
+            expect,
+        },
+    )
+}
+
+fn fields_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    ("fields", map_of_len(len, non_minimal))
+}
+
+fn data_part_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    let mut array = vec![0x91];
+    array.extend(data_part_bytes(map_of_len(len, non_minimal)));
+    ("parts", array)
+}
+
+fn inline_total_of(total: usize) -> (&'static str, Vec<u8>) {
+    let mut array = vec![0x92];
+    array.extend(inline_files_totalling(total, false));
+    ("parts", array)
+}
+
+/// A `parts` array `len` bytes long as sent: two inline files behind bin32 headers whose
+/// payloads fill the inline total exactly, then a text part padded to fit. The bin16 a
+/// minimal encoder would give the second file costs two bytes more as a bin32, and those
+/// bytes count toward `MAX_PARTS_BYTES`, never toward the inline total, so the files
+/// stay and only the array cap can shed a part.
+fn bin32_inline_parts_of(len: usize) -> (&'static str, Vec<u8>) {
+    let mut array = vec![0x93];
+    array.extend(inline_files_totalling(
+        usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap(),
+        true,
+    ));
+    array.extend(text_part_of_len(len - array.len(), false));
+    ("parts", array)
+}
+
+fn parts_of(len: usize, non_minimal: bool) -> (&'static str, Vec<u8>) {
+    ("parts", text_parts_of_len(len, non_minimal))
+}
+
+/// Every byte cap of a message at its edge and one byte past it, as minimal and as
+/// non-minimal msgpack, on both routes. A non-minimal encoding counts at the size the
+/// sender spent on it.
+fn received_cap_vectors() -> Vec<Vector> {
+    let fields = PEER_FIELDS_MAX_BYTES;
+    let inline = usize::try_from(MAX_INLINE_FILE_TOTAL).unwrap();
+    let parts = MAX_PARTS_BYTES;
+    vec![
+        received_body(
+            "body-fields-at-4096-received-bytes-are-kept",
+            Kind::Boundary,
+            fields_of(fields, false),
+            fields_kept(true),
+        ),
+        received_body(
+            "body-fields-one-byte-over-4096-received-bytes-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, false),
+            fields_kept(false),
+        ),
+        received_body(
+            "body-fields-at-4096-received-bytes-with-non-minimal-ints-are-kept",
+            Kind::Boundary,
+            fields_of(fields, true),
+            fields_kept(true),
+        ),
+        received_body(
+            "body-fields-one-byte-over-4096-received-bytes-with-non-minimal-ints-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, true),
+            fields_kept(false),
+        ),
+        received_peer(
+            "lxmf-peer-fields-at-4096-received-bytes-are-kept",
+            Kind::Boundary,
+            fields_of(fields, false),
+            fields_kept(true),
+        ),
+        received_peer(
+            "lxmf-peer-fields-one-byte-over-4096-received-bytes-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, false),
+            fields_kept(false),
+        ),
+        received_peer(
+            "lxmf-peer-fields-at-4096-received-bytes-with-non-minimal-ints-are-kept",
+            Kind::Boundary,
+            fields_of(fields, true),
+            fields_kept(true),
+        ),
+        received_peer(
+            "lxmf-peer-fields-one-byte-over-4096-received-bytes-with-non-minimal-ints-are-dropped",
+            Kind::Invalid,
+            fields_of(fields + 1, true),
+            fields_kept(false),
+        ),
+        received_body(
+            "body-data-part-at-4096-received-bytes-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, false),
+            parts_kept(1, 0),
+        ),
+        received_body(
+            "body-data-part-one-byte-over-4096-received-bytes-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, false),
+            parts_kept(0, 1),
+        ),
+        received_body(
+            "body-data-part-at-4096-received-bytes-with-non-minimal-ints-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, true),
+            parts_kept(1, 0),
+        ),
+        received_body(
+            "body-data-part-one-byte-over-4096-received-bytes-with-non-minimal-ints-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, true),
+            parts_kept(0, 1),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-at-4096-received-bytes-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, false),
+            parts_kept(1, 0),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-one-byte-over-4096-received-bytes-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, false),
+            parts_kept(0, 1),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-at-4096-received-bytes-with-non-minimal-ints-is-kept",
+            Kind::Boundary,
+            data_part_of(fields, true),
+            parts_kept(1, 0),
+        ),
+        received_peer(
+            "lxmf-peer-data-part-one-byte-over-4096-received-bytes-with-non-minimal-ints-is-dropped",
+            Kind::Invalid,
+            data_part_of(fields + 1, true),
+            parts_kept(0, 1),
+        ),
+        received_body(
+            "body-inline-payloads-at-98304-are-kept",
+            Kind::Boundary,
+            inline_total_of(inline),
+            parts_kept(2, 0),
+        ),
+        received_body(
+            "body-inline-payloads-one-byte-over-98304-drop-the-overflowing-file",
+            Kind::Invalid,
+            inline_total_of(inline + 1),
+            parts_kept(1, 1),
+        ),
+        received_body(
+            "body-parts-array-with-bin32-inline-headers-at-106496-received-bytes-is-kept",
+            Kind::Boundary,
+            bin32_inline_parts_of(parts),
+            parts_kept(3, 0),
+        ),
+        received_body(
+            "body-parts-array-with-bin32-inline-headers-one-byte-over-106496-received-bytes-sheds-the-last-part",
+            Kind::Invalid,
+            bin32_inline_parts_of(parts + 1),
+            parts_kept(2, 1),
+        ),
+        received_peer(
+            "lxmf-peer-inline-payloads-at-98304-are-kept",
+            Kind::Boundary,
+            inline_total_of(inline),
+            parts_kept(2, 0),
+        ),
+        received_peer(
+            "lxmf-peer-inline-payloads-one-byte-over-98304-drop-the-overflowing-file",
+            Kind::Invalid,
+            inline_total_of(inline + 1),
+            parts_kept(1, 1),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-with-bin32-inline-headers-at-106496-received-bytes-is-kept",
+            Kind::Boundary,
+            bin32_inline_parts_of(parts),
+            parts_kept(3, 0),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-with-bin32-inline-headers-one-byte-over-106496-received-bytes-sheds-the-last-part",
+            Kind::Invalid,
+            bin32_inline_parts_of(parts + 1),
+            parts_kept(2, 1),
+        ),
+        received_body(
+            "body-parts-array-at-106496-received-bytes-is-kept",
+            Kind::Boundary,
+            parts_of(parts, false),
+            parts_kept(7, 0),
+        ),
+        received_body(
+            "body-parts-array-one-byte-over-106496-received-bytes-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, false),
+            parts_kept(6, 1),
+        ),
+        received_body(
+            "body-parts-array-at-106496-received-bytes-non-minimal-is-kept",
+            Kind::Boundary,
+            parts_of(parts, true),
+            parts_kept(7, 0),
+        ),
+        received_body(
+            "body-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, true),
+            parts_kept(6, 1),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-at-106496-received-bytes-is-kept",
+            Kind::Boundary,
+            parts_of(parts, false),
+            parts_kept(7, 0),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-one-byte-over-106496-received-bytes-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, false),
+            parts_kept(6, 1),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-at-106496-received-bytes-non-minimal-is-kept",
+            Kind::Boundary,
+            parts_of(parts, true),
+            parts_kept(7, 0),
+        ),
+        received_peer(
+            "lxmf-peer-parts-array-one-byte-over-106496-received-bytes-non-minimal-sheds-the-last-part",
+            Kind::Invalid,
+            parts_of(parts + 1, true),
+            parts_kept(6, 1),
+        ),
+    ]
+}
+
+// ---------------------------------------------------------------------------------------
 // Disposition and thread
 // ---------------------------------------------------------------------------------------
 
@@ -9865,6 +10605,18 @@ fn reply_body() -> PeerBody {
         in_reply_to: Some("q-1".to_string()),
         disposition: Some(Disposition::Answered),
         ..body()
+    }
+}
+
+/// A refused reply, the base for the `retry_after` rows.
+fn refused_reply_value() -> Value {
+    set(reply_value(), "disposition", Value::from("refused"))
+}
+
+fn refused_reply_body() -> PeerBody {
+    PeerBody {
+        disposition: Some(Disposition::Refused),
+        ..reply_body()
     }
 }
 
@@ -9899,12 +10651,23 @@ fn lxmf(peer: LxmfPeer) -> PeerLxmf {
     PeerLxmf::Peer(Box::new(peer))
 }
 
+fn lxmf_refused_reply() -> LxmfPeer {
+    LxmfPeer {
+        disposition: Some(Disposition::Refused),
+        ..lxmf_reply()
+    }
+}
+
 fn peer_reply_data() -> Value {
     set(
         set(peer_data(), "kind", Value::from("reply")),
         "in_reply_to",
         Value::from("q-1"),
     )
+}
+
+fn peer_refused_reply_data() -> Value {
+    set(peer_reply_data(), "disposition", Value::from("refused"))
 }
 
 /// A reply with every optional key set, for the key-order and sender-contract rows.
@@ -9965,8 +10728,8 @@ fn question(id: &str, thread: &str) -> PendingRecord {
         peer_identity: IDENTITY_A.to_string(),
         thread: thread.to_string(),
         question: "what time is it".to_string(),
-        sent_at: "2027-01-15T05:13:20Z".to_string(),
-        timeout_at: "2027-01-15T05:23:20Z".to_string(),
+        sent_at: "2027-01-15T05:13:20Z".into(),
+        timeout_at: "2027-01-15T05:23:20Z".into(),
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
@@ -10040,6 +10803,12 @@ fn disp_vectors() -> Vec<Vector> {
             "body-thread-as-integer-is-dropped",
             Kind::Invalid,
             set(body_value(), "thread", Value::from(7)),
+            accepted_body(body()),
+        ),
+        message(
+            "body-thread-as-binary-is-dropped",
+            Kind::Invalid,
+            set(body_value(), "thread", Value::Binary(b"t-1".to_vec())),
             accepted_body(body()),
         ),
         message(
@@ -10138,17 +10907,14 @@ fn disp_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "disposition-as-binary-escalated-is-read",
-            Kind::Valid,
+            "disposition-as-binary-is-read-as-answered",
+            Kind::Invalid,
             set(
                 reply_value(),
                 "disposition",
                 Value::Binary(b"escalated".to_vec()),
             ),
-            accepted_body(PeerBody {
-                disposition: Some(Disposition::Escalated),
-                ..reply_body()
-            }),
+            accepted_body(reply_body()),
         ),
         message(
             "disposition-on-a-message-is-dropped",
@@ -10183,65 +10949,151 @@ fn disp_vectors() -> Vec<Vector> {
             }),
         ),
         message(
-            "reply-retry-after-60-is-kept",
-            Kind::Valid,
+            "reply-retry-after-60-without-disposition-is-ignored",
+            Kind::Invalid,
             set(reply_value(), "retry_after", Value::from(60u32)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "reply-retry-after-at-u32-max-without-disposition-is-ignored",
+            Kind::Invalid,
+            set(reply_value(), "retry_after", Value::from(u32::MAX)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "reply-retry-after-0-without-disposition-is-ignored",
+            Kind::Invalid,
+            set(reply_value(), "retry_after", Value::from(0u32)),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "refused-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            set(refused_reply_value(), "retry_after", Value::from(60u32)),
             accepted_body(PeerBody {
+                retry_after: Some(60),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "refused-reply-retry-after-at-u32-max-is-kept",
+            Kind::Boundary,
+            set(refused_reply_value(), "retry_after", Value::from(u32::MAX)),
+            accepted_body(PeerBody {
+                retry_after: Some(u32::MAX),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "refused-reply-retry-after-0-is-kept",
+            Kind::Boundary,
+            set(refused_reply_value(), "retry_after", Value::from(0u32)),
+            accepted_body(PeerBody {
+                retry_after: Some(0),
+                ..refused_reply_body()
+            }),
+        ),
+        message(
+            "budget-exhausted-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            set(
+                set(
+                    reply_value(),
+                    "disposition",
+                    Value::from("budget_exhausted"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(PeerBody {
+                disposition: Some(Disposition::BudgetExhausted),
                 retry_after: Some(60),
                 ..reply_body()
             }),
         ),
         message(
-            "reply-retry-after-at-u32-max-is-kept",
-            Kind::Boundary,
-            set(reply_value(), "retry_after", Value::from(u32::MAX)),
+            "answered-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("answered")),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(reply_body()),
+        ),
+        message(
+            "escalated-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("escalated")),
+                "retry_after",
+                Value::from(60u32),
+            ),
             accepted_body(PeerBody {
-                retry_after: Some(u32::MAX),
+                disposition: Some(Disposition::Escalated),
                 ..reply_body()
             }),
         ),
         message(
-            "reply-retry-after-0-is-kept",
-            Kind::Boundary,
-            set(reply_value(), "retry_after", Value::from(0u32)),
-            accepted_body(PeerBody {
-                retry_after: Some(0),
-                ..reply_body()
-            }),
+            "unknown-disposition-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            set(
+                set(reply_value(), "disposition", Value::from("shrugged")),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(reply_body()),
         ),
         message(
             "reply-retry-after-one-over-u32-max-is-dropped",
             Kind::Invalid,
             set(
-                reply_value(),
+                refused_reply_value(),
                 "retry_after",
                 Value::from(u64::from(u32::MAX) + 1),
             ),
-            accepted_body(reply_body()),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-as-string-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::from("60")),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::from("60")),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-negative-1-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::from(-1)),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::from(-1)),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "reply-retry-after-as-float-is-dropped",
             Kind::Invalid,
-            set(reply_value(), "retry_after", Value::F64(60.0)),
-            accepted_body(reply_body()),
+            set(refused_reply_value(), "retry_after", Value::F64(60.0)),
+            accepted_body(refused_reply_body()),
         ),
         message(
             "retry-after-on-a-message-is-dropped",
             Kind::Invalid,
             set(body_value(), "retry_after", Value::from(60u32)),
             accepted_body(body()),
+        ),
+        message(
+            "retry-after-on-a-refused-ask-is-dropped",
+            Kind::Invalid,
+            set(
+                set(
+                    set(body_value(), "kind", Value::from("ask")),
+                    "disposition",
+                    Value::from("refused"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ),
+            accepted_body(PeerBody {
+                kind: PeerKind::Ask,
+                ..body()
+            }),
         ),
         lxmf_peer(
             "lxmf-peer-thread-with-a-space-is-dropped",
@@ -10257,6 +11109,16 @@ fn disp_vectors() -> Vec<Vector> {
             "lxmf-peer-thread-as-integer-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(peer_data(), "thread", Value::from(7)))),
+            lxmf(lxmf_body()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-thread-as-binary-is-dropped",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_data(),
+                "thread",
+                Value::Binary(b"t-1".to_vec()),
+            ))),
             lxmf(lxmf_body()),
         ),
         lxmf_peer(
@@ -10305,6 +11167,16 @@ fn disp_vectors() -> Vec<Vector> {
             lxmf(lxmf_reply()),
         ),
         lxmf_peer(
+            "lxmf-peer-disposition-as-binary-is-read-as-answered",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                peer_reply_data(),
+                "disposition",
+                Value::Binary(b"escalated".to_vec()),
+            ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
             "lxmf-peer-disposition-budget-exhausted-is-read",
             Kind::Valid,
             peer_inbound(peer_fields(set(
@@ -10328,15 +11200,66 @@ fn disp_vectors() -> Vec<Vector> {
             lxmf(lxmf_body()),
         ),
         lxmf_peer(
-            "lxmf-peer-reply-retry-after-60-is-kept",
-            Kind::Valid,
+            "lxmf-peer-reply-retry-after-60-without-disposition-is-ignored",
+            Kind::Invalid,
             peer_inbound(peer_fields(set(
                 peer_reply_data(),
                 "retry_after",
                 Value::from(60u32),
             ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-refused-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                peer_refused_reply_data(),
+                "retry_after",
+                Value::from(60u32),
+            ))),
             lxmf(LxmfPeer {
                 retry_after: Some(60),
+                ..lxmf_refused_reply()
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-budget-exhausted-reply-retry-after-60-is-kept",
+            Kind::Valid,
+            peer_inbound(peer_fields(set(
+                set(
+                    peer_reply_data(),
+                    "disposition",
+                    Value::from("budget_exhausted"),
+                ),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(LxmfPeer {
+                disposition: Some(Disposition::BudgetExhausted),
+                retry_after: Some(60),
+                ..lxmf_reply()
+            }),
+        ),
+        lxmf_peer(
+            "lxmf-peer-answered-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                set(peer_reply_data(), "disposition", Value::from("answered")),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(lxmf_reply()),
+        ),
+        lxmf_peer(
+            "lxmf-peer-escalated-reply-retry-after-60-is-ignored",
+            Kind::Invalid,
+            peer_inbound(peer_fields(set(
+                set(peer_reply_data(), "disposition", Value::from("escalated")),
+                "retry_after",
+                Value::from(60u32),
+            ))),
+            lxmf(LxmfPeer {
+                disposition: Some(Disposition::Escalated),
                 ..lxmf_reply()
             }),
         ),
@@ -10344,21 +11267,21 @@ fn disp_vectors() -> Vec<Vector> {
             "lxmf-peer-reply-retry-after-as-string-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
-                peer_reply_data(),
+                peer_refused_reply_data(),
                 "retry_after",
                 Value::from("60"),
             ))),
-            lxmf(lxmf_reply()),
+            lxmf(lxmf_refused_reply()),
         ),
         lxmf_peer(
             "lxmf-peer-retry-after-one-over-u32-max-is-dropped",
             Kind::Invalid,
             peer_inbound(peer_fields(set(
-                peer_reply_data(),
+                peer_refused_reply_data(),
                 "retry_after",
                 Value::from(u64::from(u32::MAX) + 1),
             ))),
-            lxmf(lxmf_reply()),
+            lxmf(lxmf_refused_reply()),
         ),
         lxmf_peer(
             "lxmf-peer-retry-after-on-a-message-is-dropped",
@@ -10760,33 +11683,36 @@ fn disp_vectors() -> Vec<Vector> {
                     OutboundPeer::new(PeerKind::Reply, "a", None, Some(id), None)
                         .map_err(|err| err.to_string())
                 };
-                let inherited =
-                    inherit_reply_thread(&slot, reply_to("q-1")?).map_err(|err| err.to_string())?;
+                let inherited = slot
+                    .inherit_reply_thread(reply_to("q-1")?)
+                    .map_err(|err| err.to_string())?;
                 same(
                     "a reply to a question of ours takes its thread",
                     inherited.thread.as_deref(),
                     Some("t-1"),
                 )?;
-                let unknown =
-                    inherit_reply_thread(&slot, reply_to("q-9")?).map_err(|err| err.to_string())?;
+                let unknown = slot
+                    .inherit_reply_thread(reply_to("q-9")?)
+                    .map_err(|err| err.to_string())?;
                 same(
                     "to a message we do not know it omits thread",
                     unknown.thread,
                     None,
                 )?;
-                let named = inherit_reply_thread(
-                    &slot,
-                    reply_to("q-1")?
-                        .with_thread(Some("t-own".to_string()))
-                        .map_err(|err| err.to_string())?,
-                )
-                .map_err(|err| err.to_string())?;
+                let named = slot
+                    .inherit_reply_thread(
+                        reply_to("q-1")?
+                            .with_thread(Some("t-own".to_string()))
+                            .map_err(|err| err.to_string())?,
+                    )
+                    .map_err(|err| err.to_string())?;
                 same(
                     "a thread already named is kept",
                     named.thread.as_deref(),
                     Some("t-own"),
                 )?;
-                let root = inherit_reply_thread(&slot, outbound(PeerKind::Message, "hi"))
+                let root = slot
+                    .inherit_reply_thread(outbound(PeerKind::Message, "hi"))
                     .map_err(|err| err.to_string())?;
                 same(
                     "a message that answers nothing keeps none",
@@ -11366,6 +12292,7 @@ fn vectors() -> Vec<Vector> {
         status_vectors(),
         message_vectors(),
         part_vectors(),
+        received_cap_vectors(),
         disp_vectors(),
         prop_vectors(),
     ]
@@ -11482,6 +12409,16 @@ mod tests {
     }
 
     #[test]
+    fn received_body_vectors_judge_every_cap_on_the_bytes_as_received() {
+        run_family("ReceivedBody");
+    }
+
+    #[test]
+    fn received_lxmf_peer_vectors_judge_every_cap_on_the_bytes_as_received() {
+        run_family("ReceivedLxmfPeer");
+    }
+
+    #[test]
     fn text_vectors_clean_as_the_canonical_text_rules_mandate() {
         run_family("Text");
     }
@@ -11532,6 +12469,8 @@ mod tests {
             "KnockIntro",
             "LxmfKnock",
             "LxmfPeer",
+            "ReceivedBody",
+            "ReceivedLxmfPeer",
             "Text",
             "HashText",
             "Trust",

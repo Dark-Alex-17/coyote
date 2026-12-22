@@ -156,6 +156,28 @@ pub(super) fn listed() -> Vec<Listed> {
         .collect()
 }
 
+/// The packed `Value` each row hands its decoder or dispatcher, keyed by row name; an
+/// encode row records the value it expects instead. Custom rows have none.
+pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
+    vectors()
+        .into_iter()
+        .filter_map(|vector| {
+            let value = match vector.case {
+                Case::EnvelopeDecode { value, .. }
+                | Case::VersionRefusalDecode { value, .. }
+                | Case::DispatchErrorDecode { value, .. }
+                | Case::RefusalCodeDecode { value, .. } => value,
+                Case::EnvelopeEncode { expect, .. } | Case::VersionRefusalEncode { expect, .. } => {
+                    expect
+                }
+                Case::Dispatch { data, .. } => data,
+                Case::Custom(_) => return None,
+            };
+            Some((vector.name, packed(&value)))
+        })
+        .collect()
+}
+
 // ---------------------------------------------------------------------------------------
 // Executor
 // ---------------------------------------------------------------------------------------
@@ -289,6 +311,7 @@ async fn run_dispatch(
         identity,
         request_id: RequestId::from([1u8; 16]),
         path_hash: PathHash::of(path),
+        data_bytes: packed(&data),
         data,
     };
     let observed = match RequestHandler::handle(&dispatcher, request).await {
@@ -1145,12 +1168,12 @@ fn dispatch_vectors() -> Vec<Vector> {
             Knock::None,
         ),
         dispatch(
-            "wrong-version-on-an-unknown-path-is-version-refused",
+            "wrong-version-on-an-unknown-path-from-a-trusted-identity-is-silent",
             Kind::Invalid,
             UNKNOWN_PATH,
             trusted,
             bad_version(),
-            version_refused(Some(2)),
+            Answer::Silent,
             Knock::None,
         ),
         dispatch(
@@ -1423,13 +1446,13 @@ fn dispatch_vectors() -> Vec<Vector> {
             knocked(),
         ),
         dispatch(
-            "unknown-path-from-an-untrusted-identity-is-refused-and-knocks",
+            "unknown-path-from-an-untrusted-identity-is-silent-and-files-no-knock",
             Kind::Invalid,
             UNKNOWN_PATH,
             known_not_trusted,
             envelope_value(),
-            no_access_answer(),
-            knocked(),
+            Answer::Silent,
+            Knock::None,
         ),
         dispatch(
             "knock-denied-the-destination-is-refused-no-access",
@@ -1450,12 +1473,12 @@ fn dispatch_vectors() -> Vec<Vector> {
             Knock::None,
         ),
         dispatch(
-            "unknown-path-denied-the-destination-is-refused-no-access",
+            "unknown-path-denied-the-destination-is-silent",
             Kind::Invalid,
             UNKNOWN_PATH,
             trusted_but_denied,
             envelope_value(),
-            no_access_answer(),
+            Answer::Silent,
             Knock::None,
         ),
         dispatch(
@@ -1486,12 +1509,12 @@ fn dispatch_vectors() -> Vec<Vector> {
             Knock::None,
         ),
         dispatch(
-            "unknown-path-while-another-key-holds-the-instance-is-refused-no-access",
+            "unknown-path-while-another-key-holds-the-instance-is-silent",
             Kind::Invalid,
             UNKNOWN_PATH,
             known_while_another_key_holds_the_instance,
             envelope_value(),
-            no_access_answer(),
+            Answer::Silent,
             Knock::None,
         ),
         dispatch(
@@ -1699,12 +1722,12 @@ fn dispatch_vectors() -> Vec<Vector> {
             Knock::None,
         ),
         dispatch(
-            "garbage-on-an-unknown-path-is-version-refused",
+            "garbage-on-an-unknown-path-is-silent",
             Kind::Invalid,
             UNKNOWN_PATH,
             trusted,
             garbage,
-            version_refused(Some(2)),
+            Answer::Silent,
             Knock::None,
         ),
         dispatch(
@@ -1838,7 +1861,6 @@ fn judge_presence_origin(
             public_key: None,
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 1,
         },
         heard,
     );

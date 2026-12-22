@@ -70,7 +70,7 @@ pub(crate) use self::command_prefix::live_prefix_override;
 pub use self::command_prefix::{CommandPrefix, LivePrefix, install_live_prefix, live_prefix};
 use self::conflict::{ConflictAction, ConflictRun, InstallMode, NonInteractive, RunKind};
 use self::conflict_choices::ConflictChoiceStore;
-pub use self::envoy::{cleanup_envoy_dir, register_envoy_source};
+pub use self::envoy::register_envoy_source;
 pub use self::input::{ChatText, Input, PROMPT_CACHE_TTLS, vision_unsupported_message};
 pub(crate) use self::install_remote::{CLI_CONFLICT_REMEDY, InstallIo, REPL_CONFLICT_REMEDY};
 pub use self::install_remote::{
@@ -99,6 +99,8 @@ pub use self::request_context::{
     effective_max_concurrent_jobs, jobs_enabled, mesh_tools_available,
     should_inject_skill_instructions,
 };
+#[cfg(test)]
+pub(crate) use self::request_context::{HelperConfigDirGuard, create_test_ctx};
 pub(crate) use self::request_context::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
 pub(crate) use self::request_context::{ToolRow, ToolSource};
 pub use self::reserved_agents::{
@@ -1605,7 +1607,7 @@ pub(super) fn complete_option_bool(value: Option<bool>) -> Vec<String> {
     }
 }
 
-pub(super) fn map_completion_values<T: ToString>(value: Vec<T>) -> Vec<(String, Option<String>)> {
+pub(crate) fn map_completion_values<T: ToString>(value: Vec<T>) -> Vec<(String, Option<String>)> {
     value.into_iter().map(|v| (v.to_string(), None)).collect()
 }
 
@@ -2577,13 +2579,7 @@ clients:
     fn config_example_loads_with_the_config_loader() {
         let example = Config::load_from_str(CONFIG_EXAMPLE).unwrap();
         assert!(!example.mesh.enabled);
-        assert_eq!(
-            example.mesh.interfaces,
-            vec![mesh_config::MeshInterface::Local {
-                port: None,
-                instance: None
-            }]
-        );
+        assert_eq!(example.mesh.rnsd, mesh_config::MeshRnsd::default());
     }
 
     #[test]

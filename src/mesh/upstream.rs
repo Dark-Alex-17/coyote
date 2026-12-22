@@ -21,9 +21,7 @@ use tokio::time::{Interval, MissedTickBehavior, interval_at};
 pub(crate) const UPSTREAM_POLL: Duration = Duration::from_secs(10);
 
 /// The quiet a transition needs before it is greeted: a reconnect or address change seen
-/// within this of the last one belongs to the same transition. Return home reads it too
-/// (`begin_return_home_transition`): a sighting within this of a transition's start asks
-/// nothing it already asked.
+/// within this of the last one belongs to the same transition.
 pub(crate) const GREETING_DEBOUNCE_SECS: u64 = 30;
 
 /// `GREETING_DEBOUNCE_SECS` as a duration.
@@ -178,40 +176,6 @@ pub(crate) struct SettleStep {
     pub settled: Option<(tokio::time::Instant, UpstreamChange)>,
 }
 
-/// Whether each LAN interface reaches anyone, by the interface: an rnsd AutoInterface or
-/// an in-process `lan` channel. A LAN that goes from nobody to somebody has come back,
-/// and the routes the long way round may have a shorter one over it.
-#[derive(Debug, Default)]
-pub(crate) struct LanPresence {
-    seen: BTreeMap<String, u64>,
-    lost: Vec<String>,
-}
-
-impl LanPresence {
-    /// Folds one reading of `counts` (interface, hosts it reaches; `None` unread) in and
-    /// returns the interfaces that reach someone now and reached nobody at the last
-    /// reading; one that went the other way is kept for `take_lost`. An interface's first
-    /// reading is no transition, and an unread one keeps the last count.
-    pub(crate) fn observe(&mut self, counts: &[(String, Option<u64>)]) -> Vec<String> {
-        let mut gained = Vec::new();
-        for (name, count) in counts {
-            let Some(count) = count else { continue };
-            match self.seen.insert(name.clone(), *count) {
-                Some(0) if *count > 0 => gained.push(name.clone()),
-                Some(before) if before > 0 && *count == 0 => self.lost.push(name.clone()),
-                _ => {}
-            }
-        }
-        gained
-    }
-
-    /// The interfaces that went from reaching someone to reaching nobody since this was
-    /// last taken.
-    pub(crate) fn take_lost(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.lost)
-    }
-}
-
 /// What the watch saw last: each rnsd TCP interface's online state, and the host's
 /// addresses. Neither is set before its first reading, which only sets it.
 #[derive(Debug, Default)]
@@ -222,8 +186,6 @@ pub(crate) struct UpstreamWatch {
     /// been down then, or have dropped and come back inside one poll, so the next
     /// reading that finds it online counts as a reconnect once more.
     after_move: bool,
-    /// The interfaces seen going down since `take_went_down` last ran.
-    went_down: Vec<String>,
 }
 
 impl UpstreamWatch {
@@ -234,7 +196,6 @@ impl UpstreamWatch {
             rnsd: None,
             addresses,
             after_move: false,
-            went_down: Vec::new(),
         }
     }
 
@@ -278,7 +239,6 @@ impl UpstreamWatch {
                 }
                 (Some(true), false) => {
                     transitions.record(name, TransitionKind::Down, now);
-                    self.went_down.push(name.clone());
                 }
                 _ => {}
             }
@@ -295,12 +255,6 @@ impl UpstreamWatch {
             back.extend(online);
         }
         back
-    }
-
-    /// The interfaces that went down, online at one reading and offline at the next, since
-    /// this was last taken. One that was never seen online never went down.
-    pub(crate) fn take_went_down(&mut self) -> Vec<String> {
-        std::mem::take(&mut self.went_down)
     }
 
     /// Folds one reading of the host's addresses in and returns the interfaces whose
@@ -373,11 +327,6 @@ impl UpstreamPoll {
         }
     }
 
-    /// The rnsd interfaces the readings saw go down since this was last taken.
-    pub(crate) fn take_went_down(&mut self) -> Vec<String> {
-        self.watch.take_went_down()
-    }
-
     /// One poll: one read of rnsd when there is one (serialised with every other read
     /// through `rnsd`, and no call at all once rnsd refused the key), then `addresses`.
     /// The first poll takes what an earlier read, the one at join, saw as its starting
@@ -419,39 +368,26 @@ impl UpstreamPoll {
     }
 }
 
-/// Holds a network change back one poll on a node whose relays will greet by
-/// themselves, so one move greets once: a TCP client that reconnects after the move
-/// greets its relay with its own announce, and an rnsd upstream that comes back shows up
-/// in the next poll. A node with neither greets a change at once.
+/// Holds a network change back one poll on a node attached to the local rnsd, so one
+/// move greets once: an rnsd upstream that comes back after the move shows up in the
+/// next poll and is greeted with it. A node without one greets a change at once.
 #[derive(Debug, Default)]
 pub(crate) struct MoveGreeting {
-    pending: Option<(tokio::time::Instant, Vec<String>)>,
+    pending: Option<Vec<String>>,
 }
 
 impl MoveGreeting {
-    /// What of `change`, read at `now`, is greeted now. `defers` says the node has a TCP
-    /// client or an rnsd to wait for; `client_greeted_at` is when a TCP client's own
-    /// reconnect greeting last went out. A change held back is greeted at the next poll,
-    /// with whatever that poll found, unless a client greeted since, which covered it.
-    pub(crate) fn decide(
-        &mut self,
-        mut change: UpstreamChange,
-        defers: bool,
-        client_greeted_at: Option<tokio::time::Instant>,
-        now: tokio::time::Instant,
-    ) -> UpstreamChange {
-        if let Some((since, moved)) = self.pending.take() {
-            if client_greeted_at.is_some_and(|at| at >= since) {
-                debug!("Mesh left the network change to the relay greeting that followed it");
-                return UpstreamChange::default();
-            }
+    /// What of `change` is greeted now. `defers` says the node has an rnsd to wait for. A
+    /// change held back is greeted at the next poll, with whatever that poll found.
+    pub(crate) fn decide(&mut self, mut change: UpstreamChange, defers: bool) -> UpstreamChange {
+        if let Some(moved) = self.pending.take() {
             let mut network_changed = moved;
             network_changed.extend(change.network_changed);
             change.network_changed = network_changed;
             return change;
         }
         if defers && !change.network_changed.is_empty() && change.reconnected.is_empty() {
-            self.pending = Some((now, std::mem::take(&mut change.network_changed)));
+            self.pending = Some(std::mem::take(&mut change.network_changed));
         }
         change
     }
@@ -673,70 +609,35 @@ mod tests {
         );
     }
 
-    /// One move, one greeting: on a node with relays that greet by themselves the move
-    /// waits a poll; a TCP client that reconnected and greeted meanwhile covers it, and
-    /// otherwise the next poll greets it once, together with an rnsd upstream that came
-    /// back. A node with no such relay greets the move at once.
+    /// One move, one greeting: on a node attached to an rnsd the move waits a poll, and
+    /// the next poll greets it once, together with an rnsd upstream that came back. A
+    /// node with no rnsd greets the move at once.
     #[test]
     fn one_move_is_greeted_once() {
-        let at = tokio::time::Instant::now();
-        let poll = |seconds| at + Duration::from_secs(seconds);
         let moved = || UpstreamChange {
             reconnected: Vec::new(),
             network_changed: vec!["en0".to_string()],
         };
 
-        let mut covered = MoveGreeting::default();
-        assert!(
-            covered.decide(moved(), true, None, poll(0)).is_empty(),
-            "held back"
-        );
-        assert!(
-            covered
-                .decide(UpstreamChange::default(), true, Some(poll(12)), poll(30))
-                .is_empty(),
-            "the relay reconnect's own greeting covered the move"
-        );
-
         let mut held = MoveGreeting::default();
-        assert!(
-            held.decide(
-                moved(),
-                true,
-                Some(poll(0) - Duration::from_secs(5)),
-                poll(0)
-            )
-            .is_empty()
-        );
+        assert!(held.decide(moved(), true).is_empty(), "held back");
         let upstream_back = UpstreamChange {
             reconnected: vec!["TCPInterface[Team Relay]".to_string()],
             network_changed: Vec::new(),
         };
         assert_eq!(
-            held.decide(
-                upstream_back,
-                true,
-                Some(poll(0) - Duration::from_secs(5)),
-                poll(30)
-            ),
+            held.decide(upstream_back, true),
             UpstreamChange {
                 reconnected: vec!["TCPInterface[Team Relay]".to_string()],
                 network_changed: vec!["en0".to_string()],
             },
             "one greeting for the move and the upstream that came back"
         );
-        assert!(
-            held.decide(UpstreamChange::default(), true, None, poll(60))
-                .is_empty()
-        );
+        assert!(held.decide(UpstreamChange::default(), true).is_empty());
 
         let mut lan_only = MoveGreeting::default();
-        assert_eq!(lan_only.decide(moved(), false, None, poll(0)), moved());
-        assert!(
-            lan_only
-                .decide(UpstreamChange::default(), false, None, poll(30))
-                .is_empty()
-        );
+        assert_eq!(lan_only.decide(moved(), false), moved());
+        assert!(lan_only.decide(UpstreamChange::default(), false).is_empty());
     }
 
     /// An IPv6 address counts by its /64 prefix: a temporary address rotating inside one
@@ -1057,11 +958,10 @@ mod tests {
     }
 
     /// The reads run every `UPSTREAM_POLL`, and every `SETTLE_READ` while a transition
-    /// settles: a return home asked at the first sighting goes out within about 15 s of
-    /// the transition, and the debounce is read finely enough to merge what one switch
-    /// does.
+    /// settles: the debounce is read finely enough to merge what one switch does, and a
+    /// flapping upstream is settled within `SETTLE_CAP`.
     #[test]
-    fn the_watch_reads_often_enough_for_the_debounce_and_return_home() {
+    fn the_watch_reads_often_enough_for_the_debounce() {
         assert_eq!(GREETING_DEBOUNCE_SECS, 30);
         assert!(UPSTREAM_POLL <= Duration::from_secs(10));
         assert!(SETTLE_READ < GREETING_DEBOUNCE);
@@ -1082,57 +982,44 @@ mod tests {
         assert_eq!(started.elapsed(), SETTLE_READ, "the first wait's deadline");
     }
 
-    /// An upstream goes down only from online: one offline at the join read that comes
-    /// up later is a first connect, which leaves nothing for return home to remember, and
-    /// one that drops after it was up is taken once.
-    #[test]
-    fn only_an_upstream_seen_online_goes_down() {
+    /// A host that moves from Ethernet to Wi-Fi to a cafe network: each move is read as a
+    /// change of the interface's addresses, settles once the debounce passes, and is
+    /// greeted naming the interface at the poll after the one it was held back for.
+    #[tokio::test]
+    async fn a_host_network_change_settles_into_a_greeting() {
         let transitions = InterfaceTransitions::default();
-        let now = SystemTime::now();
-        let mut watch = UpstreamWatch::default();
-        watch.seed_rnsd(&[tcp(RELAY, false)]);
-        assert_eq!(
-            watch.observe_rnsd(&[tcp(RELAY, true)], &transitions, now),
-            [RELAY]
-        );
+        let mut poll = UpstreamPoll::new(None);
+        let mut settle = TransitionSettle::default();
+        let mut move_greeting = MoveGreeting::default();
+        let start = tokio::time::Instant::now();
+        let ethernet = addresses(&[("en0", [192, 168, 0, 10])]);
+        let wifi = addresses(&[("en0", [172, 20, 10, 4])]);
+        let cafe = addresses(&[("en0", [10, 42, 0, 17])]);
         assert!(
-            watch.take_went_down().is_empty(),
-            "the session-start connect"
+            poll.read(None, || ethernet, &transitions).await.is_empty(),
+            "the first reading only sets the watch"
         );
-        watch.observe_rnsd(&[tcp(RELAY, false)], &transitions, now);
-        assert_eq!(watch.take_went_down(), [RELAY]);
-        assert!(watch.take_went_down().is_empty());
-    }
-
-    /// A LAN interface that goes from nobody to somebody has come back; its first reading,
-    /// an unread count, and a LAN that keeps its hosts or loses them are no such change.
-    #[test]
-    fn a_lan_that_reaches_hosts_again_is_seen_once() {
-        let mut presence = LanPresence::default();
-        let read = |count: Option<u64>| vec![("AutoInterface".to_string(), count)];
-        assert!(
-            presence.observe(&read(Some(0))).is_empty(),
-            "the first reading"
-        );
-        assert!(presence.observe(&read(None)).is_empty(), "unread");
-        assert_eq!(presence.observe(&read(Some(2))), ["AutoInterface"]);
-        assert!(
-            presence.observe(&read(Some(3))).is_empty(),
-            "still reaching hosts"
-        );
-        assert!(presence.take_lost().is_empty(), "nothing lost yet");
-        assert!(presence.observe(&read(Some(0))).is_empty(), "lost them");
-        assert_eq!(presence.take_lost(), ["AutoInterface"], "the loss is kept");
-        assert!(presence.take_lost().is_empty(), "and taken once");
-        assert_eq!(
-            presence.observe(&read(Some(1))),
-            ["AutoInterface"],
-            "back again"
-        );
-        let mut fresh = LanPresence::default();
-        assert!(
-            fresh.observe(&read(Some(4))).is_empty(),
-            "a LAN first read with hosts is no transition"
-        );
+        for (minutes, network) in [(10, wifi), (20, cafe)] {
+            let seen = start + Duration::from_secs(60 * minutes);
+            let change = poll.read(None, || network, &transitions).await;
+            assert_eq!(change.network_changed, ["en0"], "move at {minutes} min");
+            let step = settle.observe(&change, seen);
+            assert!(
+                step.opens && step.settled.is_none(),
+                "move at {minutes} min"
+            );
+            let quiet_until = seen + GREETING_DEBOUNCE + SETTLE_READ;
+            let (_, settled) = settle
+                .observe(&UpstreamChange::default(), quiet_until)
+                .settled
+                .expect("the move settles once the debounce passes");
+            assert!(
+                move_greeting.decide(settled, true).is_empty(),
+                "the move at {minutes} min is held back a poll"
+            );
+            let greeted = move_greeting.decide(UpstreamChange::default(), true);
+            assert!(!greeted.is_empty(), "move at {minutes} min");
+            assert_eq!(greeted.network_changed, ["en0"], "move at {minutes} min");
+        }
     }
 }

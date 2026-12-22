@@ -1,13 +1,16 @@
-//! One human-facing line for the terminal. This is the channel peers reach the
-//! person at the keyboard through; it is separate from
-//! `crate::supervisor::notification`, whose `SystemNotification` queue is
-//! merged into tool results for the model to read. Nothing here goes to the model.
+//! The mesh's two outputs. Most of this module builds the human-facing lines for the
+//! terminal, the channel peers reach the person at the keyboard through; none of those
+//! lines is ever sent to the model. The constructors at the end build the mesh entries
+//! of the model-bound `system_notifications` channel; the queue that holds them until a
+//! tool result carries them is `crate::supervisor::notification`.
 
-use crate::config::CommandPrefix;
+use crate::config::{CommandPrefix, LivePrefix};
 use crate::mesh::display_chars;
+use crate::supervisor::notification::{Channel, SystemNotification};
 
 use std::borrow::Cow;
 use std::fmt;
+use std::io::Write;
 
 /// Peer-supplied text reaches the terminal through this path, so both dimensions of a
 /// notification are bounded: characters per line and lines per notification.
@@ -61,7 +64,8 @@ impl Source {
 /// One run of a notification line. A sink spells the command hints of `Frame` text, the
 /// words this node writes, in the live prefix, and prints `Peer` text as it is: what a
 /// peer wrote, a path it named, or words quoted back to the person. A peer's `.vault` or
-/// `.mesh trust x` therefore reads as it was written even on a line that carries a hint.
+/// `.mesh access trust x` therefore reads as it was written even on a line that carries a
+/// hint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeSpan {
     Frame(String),
@@ -460,6 +464,14 @@ fn spelled(lines: &[Vec<NoticeSpan>], prefix: CommandPrefix) -> Vec<String> {
         .collect()
 }
 
+/// Each line ended by `\n`. A write error loses the line rather than failing the caller:
+/// the writer is a stderr whose reader may have gone away.
+pub(crate) fn write_lines(lines: &[String], out: &mut impl Write) {
+    for line in lines {
+        let _ = writeln!(out, "{line}");
+    }
+}
+
 /// Where rendered lines go. Implementations must not block: `notify` is called from the
 /// node's async tasks and from request handlers. Peer text is untrusted, so
 /// `MeshSlot::notify` renders it before a sink is involved; a sink never sees the raw
@@ -468,9 +480,140 @@ pub(crate) trait NotificationSink: Send + Sync {
     fn notify(&self, rendered: RenderedNotification);
 }
 
+/// The sink a slot holds while no front end has installed one, so headless modes still
+/// see the lines. It reads the prefix at every write, so a clone of the session's
+/// `LivePrefix` keeps its hints in step with a prefix changed later.
+pub(crate) struct StderrNotifier {
+    prefix: LivePrefix,
+}
+
+impl StderrNotifier {
+    pub(crate) fn new(prefix: LivePrefix) -> Self {
+        Self { prefix }
+    }
+
+    pub(crate) fn prefix(&self) -> &LivePrefix {
+        &self.prefix
+    }
+}
+
+impl NotificationSink for StderrNotifier {
+    fn notify(&self, rendered: RenderedNotification) {
+        let lines = rendered.render_notification_lines(self.prefix.load());
+        write_lines(&lines, &mut std::io::stderr().lock());
+    }
+}
+
+pub(crate) fn mesh_notification(
+    event: &'static str,
+    id: &str,
+    tool_or_agent: &str,
+    success: bool,
+    next_action: String,
+) -> SystemNotification {
+    SystemNotification::task(
+        event,
+        id,
+        tool_or_agent,
+        success,
+        next_action,
+        Channel::Mesh,
+    )
+}
+
+/// Mesh events a queue holds before the oldest are dropped. Supervisor events are not
+/// capped here: each one is backed by a registered handle, which bounds them already.
+pub(crate) const MESH_NOTIFICATION_QUEUE_CAPACITY: usize = 64;
+/// Event name of the one-line summary that stands in for mesh events dropped on the
+/// way to the model, whichever bound dropped them.
+pub(crate) const MESH_EVENTS_DROPPED_EVENT: &str = "mesh_events_dropped";
+
+/// The summary that stands in for `dropped` mesh events. It reports a loss the model
+/// cannot act on, so its status is informational rather than a failure. `reporter` names
+/// the bound that dropped them; `where_lost` completes "N older mesh events were dropped".
+pub(crate) fn mesh_events_dropped(
+    dropped: usize,
+    reporter: &str,
+    where_lost: &str,
+) -> SystemNotification {
+    let text = if dropped == 1 {
+        format!("1 older mesh event was dropped {where_lost}")
+    } else {
+        format!("{dropped} older mesh events were dropped {where_lost}")
+    };
+    mesh_notification(MESH_EVENTS_DROPPED_EVENT, "mesh", reporter, true, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn written(note: Notification, prefix: CommandPrefix) -> Vec<u8> {
+        let mut out = Vec::new();
+        write_lines(&note.render().render_notification_lines(prefix), &mut out);
+        out
+    }
+
+    #[test]
+    fn write_lines_writes_a_single_line_notification_as_one_line() {
+        assert_eq!(
+            written(
+                Notification::new(Source::Mesh, "mesh is on"),
+                CommandPrefix::Dot
+            ),
+            b"[mesh] mesh is on\n"
+        );
+    }
+
+    #[test]
+    fn write_lines_writes_each_line_of_a_multi_line_notification() {
+        assert_eq!(
+            written(
+                Notification::new(Source::Message, "first\nsecond"),
+                CommandPrefix::Dot
+            ),
+            b"[mesh:message] first\n[mesh:message] second\n"
+        );
+    }
+
+    #[test]
+    fn write_lines_writes_the_bare_prefix_for_an_empty_notification() {
+        assert_eq!(
+            written(Notification::new(Source::Mesh, ""), CommandPrefix::Dot),
+            b"[mesh]\n"
+        );
+    }
+
+    #[test]
+    fn write_lines_spells_command_hints_in_the_given_prefix() {
+        assert_eq!(
+            written(
+                Notification::new(
+                    Source::Knock,
+                    "abcd1234 asks; run .mesh access trust abcd1234"
+                ),
+                CommandPrefix::Slash
+            ),
+            b"[mesh:request] abcd1234 asks; run /mesh access trust abcd1234\n"
+        );
+    }
+
+    #[test]
+    fn stderr_notifier_spells_hints_in_a_prefix_stored_after_it_was_built() {
+        let live = LivePrefix::default();
+        let notifier = StderrNotifier::new(live.clone());
+        live.store(CommandPrefix::Slash);
+        assert_eq!(
+            written(
+                Notification::new(
+                    Source::Knock,
+                    "abcd1234 asks; run .mesh access trust abcd1234"
+                ),
+                notifier.prefix().load()
+            ),
+            b"[mesh:request] abcd1234 asks; run /mesh access trust abcd1234\n"
+        );
+    }
 
     #[test]
     fn every_source_prefix_starts_with_mesh() {

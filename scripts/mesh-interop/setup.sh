@@ -23,9 +23,9 @@ mkdir -p "$DIR"
 DIR="$(cd "$DIR" && pwd)"
 
 RETICULUM_URL="https://github.com/markqvist/Reticulum"
-RETICULUM_PIN="ea98db4f53dcf0defc0e71a16e60d28b1229c4e6"
+RETICULUM_PIN="88bbf939a8e2a3b61f2504d011cfd685c9de290c"
 LXMF_URL="https://github.com/markqvist/LXMF"
-LXMF_PIN="727830cefda83d9c6e3982b48675425f3f988f9c"
+LXMF_PIN="15ca16fc37e7992cbc6c18cc936479befebad91c"
 
 log() {
   echo "[mesh-interop] $*" >&2

@@ -1,5 +1,5 @@
 use super::{
-    ApiStatusError, ChatCompletionsOutput, ThinkingBlock, TokenUsage, ToolCall,
+    ApiStatusError, ChatCompletionsOutput, ProviderRefusal, ThinkingBlock, TokenUsage, ToolCall,
     catch_error_with_headers, retry_after_from,
 };
 use crate::events::{Event, Origin, bus};
@@ -28,6 +28,7 @@ pub struct SseHandler {
     thinking_open: bool,
     display_thinking: String,
     display_thinking_tokens: u64,
+    refused_after_output: bool,
 }
 
 impl SseHandler {
@@ -48,6 +49,7 @@ impl SseHandler {
             thinking_open: false,
             display_thinking: String::new(),
             display_thinking_tokens: 0,
+            refused_after_output: false,
         }
     }
 
@@ -301,6 +303,24 @@ impl SseHandler {
     /// response to the caller.
     pub fn has_received_visible_output(&self) -> bool {
         !self.buffer.is_empty() || !self.tool_calls.is_empty()
+    }
+
+    /// A refusal the stream ended on is the call's error while nothing visible has
+    /// streamed; after visible output the partial reply stands and the refusal is
+    /// only noted, for [`Self::refused_after_output`].
+    pub fn refusal(&mut self, refusal: ProviderRefusal) -> Result<()> {
+        if !self.has_received_visible_output() {
+            return Err(refusal.into());
+        }
+        debug!("stream ended with a provider refusal after partial output");
+        self.refused_after_output = true;
+        Ok(())
+    }
+
+    /// Whether the stream ended on a provider refusal after visible output. The
+    /// streaming callers record it with `RunUsage::record_refusal`.
+    pub fn refused_after_output(&self) -> bool {
+        self.refused_after_output
     }
 
     /// What the reply streamed so far would cost in output tokens, for a

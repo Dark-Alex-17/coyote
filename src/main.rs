@@ -2,6 +2,8 @@ mod acp;
 mod cli;
 mod client;
 mod config;
+#[cfg(test)]
+mod doc_drift;
 mod events;
 mod function;
 mod graph;
@@ -19,6 +21,8 @@ mod mesh;
 mod parsers;
 mod prompt;
 mod sandbox;
+#[cfg(test)]
+mod source_scan;
 mod supervisor;
 #[cfg(test)]
 mod testing;
@@ -40,9 +44,8 @@ use crate::config::instructions::WORKSPACE_INSTRUCTIONS_FILE_NAME;
 use crate::config::{
     Agent, AgentListing, AppConfig, AppState, CODE_ROLE, Config, EXPLAIN_SHELL_ROLE, Input,
     MemoryScope, RenderMode, RequestContext, SHELL_ROLE, TEMP_SESSION_NAME, WorkingMode,
-    cleanup_envoy_dir, ensure_parent_exists, install_builtins, list_agents_for_humans,
-    load_env_file, macro_execute, maybe_spawn_models_refresh, publish_mesh_snapshot,
-    register_envoy_source, sync_models,
+    ensure_parent_exists, install_builtins, list_agents_for_humans, load_env_file, macro_execute,
+    maybe_spawn_models_refresh, publish_mesh_snapshot, register_envoy_source, sync_models,
 };
 use crate::config::{memory, memory_migrate, paths};
 use crate::events::Origin;
@@ -139,7 +142,7 @@ async fn async_main() -> Result<()> {
         process::exit(code);
     }
     CompleteEnv::with_factory(Cli::command).complete();
-    register_envoy_source();
+    let _envoy_dir = register_envoy_source();
 
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(invocation) = sandbox::split_sandbox_args(&raw_args)? {
@@ -198,7 +201,7 @@ async fn async_main() -> Result<()> {
         if code != 0 {
             let _ = io::stdout().flush();
             let _ = io::stderr().flush();
-            process::exit(code);
+            config::envoy::exit_process(code);
         }
         return Ok(());
     }
@@ -330,10 +333,8 @@ async fn async_main() -> Result<()> {
 
     if let Err(err) = run(ctx, cli, text, abort_signal).await {
         render_error(err);
-        cleanup_envoy_dir();
-        process::exit(1);
+        config::envoy::exit_process(1);
     }
-    cleanup_envoy_dir();
     Ok(())
 }
 
@@ -970,11 +971,7 @@ async fn shell_execute(
                     }
                     ctx.top_level_agent_finished(None, None);
                     hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
-                    // A process::exit reachable after bootstrap (the TUI's give-up
-                    // exit is the other); kept here so a reorder of run() cannot
-                    // leak the dir.
-                    cleanup_envoy_dir();
-                    process::exit(code);
+                    config::envoy::exit_process(code);
                 }
                 'r' => {
                     let revision = Text::new("Enter your revision:").prompt()?;

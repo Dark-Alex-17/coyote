@@ -41,6 +41,17 @@ impl AppState {
         }
     }
 
+    /// `test_default` with its config built from `AppConfig::default()` after `tweak`.
+    #[cfg(test)]
+    pub fn test_with(tweak: impl FnOnce(&mut AppConfig)) -> Arc<Self> {
+        let mut config = AppConfig::default();
+        tweak(&mut config);
+        Arc::new(Self {
+            config: Arc::new(config),
+            ..Self::test_default()
+        })
+    }
+
     pub async fn init(
         config: Arc<AppConfig>,
         log_path: Option<PathBuf>,

@@ -13,6 +13,7 @@
 
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, canonicalize, hex_lower, mesh_cache_dir};
+use crate::utils::fs::create_private_dir_all;
 
 use sha2::{Digest, Sha256};
 use std::io::Write;
@@ -102,7 +103,7 @@ impl InboxStaging {
         bytes: &[u8],
     ) -> Result<PathBuf, StageError> {
         let peer_dir = peer_dir(peer_destination);
-        create_dirs_owner_only(&self.root.join(&peer_dir))?;
+        create_private_dir_all(&self.root.join(&peer_dir))?;
         let canonical_root = canonicalize(&self.root)?;
         Self::stage_under(&canonical_root, &peer_dir, rel, sha256, bytes)
     }
@@ -128,7 +129,7 @@ impl InboxStaging {
             return Err(StageError::Io(io::Error::from(io::ErrorKind::NotFound)));
         };
         ensure_inside(canonical_root, existing)?;
-        create_dirs_owner_only(&parent)?;
+        create_private_dir_all(&parent)?;
         ensure_inside(canonical_root, &parent)?;
 
         let target = match existing_matches(&target, sha256)? {
@@ -180,19 +181,6 @@ pub(crate) fn inbox_relative(staged: &Path, peer_destination: &str) -> Option<St
         .map(|part| part.as_os_str().to_string_lossy().into_owned())
         .collect();
     (!rest.is_empty()).then(|| format!("{dir}/{}", rest.join("/")))
-}
-
-/// `create_dir_all` with every directory it creates owner-only, in the mkdir itself rather
-/// than by a chmod afterwards; a directory that already existed is not touched.
-fn create_dirs_owner_only(path: &Path) -> io::Result<()> {
-    let mut builder = fs::DirBuilder::new();
-    builder.recursive(true);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
-    }
-    builder.create(path)
 }
 
 fn ensure_inside(canonical_root: &Path, path: &Path) -> Result<(), StageError> {

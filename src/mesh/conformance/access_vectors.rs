@@ -3,7 +3,7 @@
 //! reply table as the requester's `decode_access_response` reads it, the LXMF carriage read
 //! by `decode_access_message` and routed by `AccessRouting`, the human's decision as
 //! `decision_reply` shapes it and the requester correlates it, and the outcome wording of
-//! `classify_answer`, `escalated_notice` and `envoy_reply`. Every row runs in-process; a
+//! `classify_run`, `escalated_notice` and `envoy_reply`. Every row runs in-process; a
 //! case that needs a share set, a grant store or a live envoy run has no row here.
 //!
 //! Every row carries a descriptive name and the receiver action expected of it. A
@@ -14,7 +14,7 @@
 use super::{Kind, Listed};
 use crate::config::UnavailableReason;
 use crate::config::mesh_envoy::{
-    DECLINED_FALLBACK_TEXT, EnvoyOutcome, classify_answer, envoy_reply, escalated_notice,
+    DECLINED_FALLBACK_TEXT, EnvoyOutcome, RunClass, classify_run, envoy_reply, escalated_notice,
 };
 use crate::hooks::HookEvent;
 use crate::mesh::access::{
@@ -40,7 +40,7 @@ use crate::mesh::test_support::{
     AdmittedRequest, Delivery, Handler, InboundMessage, InboundSink, NAME_HASH_LEN, OriginName,
     PathHash, RefusalCode, Reply, RequestId, TempDir, TrustList, snapshot_fixture,
 };
-use crate::mesh::{destination_address, hex_lower, rfc3339_utc};
+use crate::mesh::{Rfc3339, destination_address, hex_lower};
 
 use lxmf_core::constants::{FIELD_CUSTOM_DATA, FIELD_CUSTOM_TYPE};
 use rmpv::Value;
@@ -82,7 +82,7 @@ enum Case {
     AccessLxmf(LxmfProbe),
     /// `decision_reply` and the requester's correlation of it.
     Decision(Check),
-    /// The envoy's outcome wording: `classify_answer`, `escalated_notice` and
+    /// The envoy's outcome wording: `classify_run`, `escalated_notice` and
     /// `envoy_reply`.
     Disposition(Check),
 }
@@ -132,6 +132,42 @@ pub(super) fn listed() -> Vec<Listed> {
             family: vector.case.family(),
         })
         .collect()
+}
+
+/// The packed body or reply each data row hands its surface, keyed by row name; a fetched
+/// message is recorded as its title, content and fields. Check rows have none.
+pub(super) fn golden_inputs() -> Vec<(&'static str, Vec<u8>)> {
+    vectors()
+        .into_iter()
+        .filter_map(|vector| {
+            let bytes = match vector.case {
+                Case::AccessRequest(RequestProbe::Refused(value))
+                | Case::AccessReply(ReplyProbe::Decode { value, .. }) => packed(&value),
+                Case::AccessLxmf(LxmfProbe::Decode { message, .. }) => packed_message(*message),
+                Case::AccessRequest(RequestProbe::Check(_))
+                | Case::AccessReply(ReplyProbe::Check(_))
+                | Case::AccessLxmf(LxmfProbe::Check(_))
+                | Case::Decision(_)
+                | Case::Disposition(_) => return None,
+            };
+            Some((vector.name, bytes))
+        })
+        .collect()
+}
+
+fn packed(value: &Value) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    rmpv::encode::write_value(&mut bytes, value).unwrap();
+    bytes
+}
+
+fn packed_message(message: InboundMessage) -> Vec<u8> {
+    let bytes = |part: Option<Vec<u8>>| part.map_or(Value::Nil, Value::Binary);
+    packed(&Value::Array(vec![
+        bytes(message.title),
+        bytes(message.content),
+        message.fields.unwrap_or(Value::Nil),
+    ]))
 }
 
 // ---------------------------------------------------------------------------------------
@@ -348,6 +384,7 @@ impl BareSlot {
             destination_hash: AddressHash::new_from_hex_string(destination).unwrap(),
             request_id: RequestId::from([1u8; 16]),
             path_hash: PathHash::of(ACCESS_PATH),
+            body_bytes: packed(&body),
             body,
         }
     }
@@ -430,7 +467,7 @@ impl BareSlot {
                     thread: id.to_string(),
                     question: "may I?".to_string(),
                     envoy_question: String::new(),
-                    received_at: rfc3339_utc(SystemTime::now()),
+                    received_at: Rfc3339::at(SystemTime::now()),
                     kind: InboundKind::Question,
                     paths: Vec::new(),
                     reason: String::new(),
@@ -466,6 +503,7 @@ fn fetched(
         title,
         content,
         fields,
+        raw_fields: None,
         stamp_value: None,
     }
 }
@@ -666,41 +704,31 @@ fn delivered(reply: &OutboundPeer) -> PeerMessage {
 
 /// A peer's question as the envoy holds it, with or without a thread of its own.
 fn question(id: &str, thread: Option<&str>) -> PeerMessage {
-    PeerMessage {
-        source_identity: identity(),
-        source_destination: destination(),
-        destination: hex_lower(&[0x11; 16]),
-        title: None,
-        content: "may I merge?".to_string(),
-        fields: None,
-        timestamp: 1_700_000_000.0,
-        message_id: id.to_string(),
-        in_reply_to: None,
-        kind: PeerKind::Ask,
-        via: PeerVia::Direct,
-        thread: thread.map(str::to_string),
-        disposition: None,
-        retry_after: None,
-        parts: Vec::new(),
-        dropped_parts: 0,
+    PeerMessage::fixture()
+        .with_source_identity(identity())
+        .with_source_destination(destination())
+        .with_destination(hex_lower(&[0x11; 16]))
+        .with_content("may I merge?")
+        .with_message_id(id)
+        .with_kind(PeerKind::Ask)
+        .with_thread(thread.map(str::to_string))
+}
+
+/// A run that recorded the refusal `reason` and ended with `text`, read as a decline.
+fn declined(reason: &str, text: &str) -> Result<String, String> {
+    match classify_run(Some(reason), text) {
+        RunClass::Declined(words) => Ok(words),
+        RunClass::Answered(words) => Err(format!("{reason:?} read as the answer {words:?}")),
+        RunClass::Unclassified => Err(format!("{reason:?} read as unclassified")),
     }
 }
 
-fn declined(text: &str) -> Result<String, String> {
-    match classify_answer(text) {
-        EnvoyOutcome::Declined(words) => Ok(words),
-        EnvoyOutcome::Answered(words) => Err(format!("{text:?} read as the answer {words:?}")),
-        EnvoyOutcome::Failed(why) => Err(format!("{text:?} read as a failure: {why}")),
-        _ => Err(format!("{text:?} read as neither an answer nor a decline")),
-    }
-}
-
+/// A run that recorded no refusal and ended with `text`, read as an answer.
 fn answered(text: &str) -> Result<String, String> {
-    match classify_answer(text) {
-        EnvoyOutcome::Answered(words) => Ok(words),
-        EnvoyOutcome::Declined(words) => Err(format!("{text:?} read as the decline {words:?}")),
-        EnvoyOutcome::Failed(why) => Err(format!("{text:?} read as a failure: {why}")),
-        _ => Err(format!("{text:?} read as neither an answer nor a decline")),
+    match classify_run(None, text) {
+        RunClass::Answered(words) => Ok(words),
+        RunClass::Declined(words) => Err(format!("{text:?} read as the decline {words:?}")),
+        RunClass::Unclassified => Err(format!("{text:?} read as unclassified")),
     }
 }
 
@@ -1390,8 +1418,8 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
             peer_identity: identity(),
             thread: SENT_ID.to_string(),
             question: "access to src/x.rs".to_string(),
-            sent_at: rfc3339_utc(now),
-            timeout_at: rfc3339_utc(now + Duration::from_secs(60)),
+            sent_at: Rfc3339::at(now),
+            timeout_at: Rfc3339::at(now + Duration::from_secs(60)),
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
@@ -1430,7 +1458,7 @@ fn the_requester_collects_the_decision_under_the_access_id() -> Result<(), Strin
 // Checks: the envoy's outcome wording
 // ---------------------------------------------------------------------------------------
 
-fn an_answer_is_answered_and_a_mid_sentence_marker_stays_one() -> Result<(), String> {
+fn an_answer_is_answered_whatever_marker_it_carries() -> Result<(), String> {
     same(
         "plain words",
         answered("yes, merge it")?,
@@ -1480,49 +1508,96 @@ fn the_escalated_notice_names_the_question_in_its_thread() -> Result<(), String>
     )
 }
 
-fn a_leading_marker_is_a_decline_with_the_words_after_it() -> Result<(), String> {
+fn a_leading_marker_is_an_answer_sent_verbatim() -> Result<(), String> {
     same(
-        "words after the marker",
-        declined("REFUSED: ask via /access")?,
-        "ask via /access".to_string(),
+        "the marker and its words",
+        answered("REFUSED: ask via /access")?,
+        "REFUSED: ask via /access".to_string(),
     )?;
     same(
         "no space after the marker",
-        declined("REFUSED:ask via /access")?,
-        "ask via /access".to_string(),
+        answered("REFUSED:ask via /access")?,
+        "REFUSED:ask via /access".to_string(),
     )?;
     same(
         "an invisible character ahead of the marker is cleaned first",
-        declined("\u{200B}REFUSED: x")?,
-        "x".to_string(),
+        answered("\u{200B}REFUSED: x")?,
+        "REFUSED: x".to_string(),
     )?;
     same(
         "leading whitespace is cleaned first",
-        declined("  REFUSED: x")?,
-        "x".to_string(),
+        answered("  REFUSED: x")?,
+        "REFUSED: x".to_string(),
     )
 }
 
-fn a_bare_marker_declines_with_the_fallback_text() -> Result<(), String> {
+fn a_blank_refuse_reason_declines_with_the_fallback_text() -> Result<(), String> {
     same(
         "the fallback",
         DECLINED_FALLBACK_TEXT,
         "this session will not handle that request",
     )?;
     same(
-        "the bare marker",
-        declined("REFUSED:")?,
+        "an empty reason",
+        declined("", "")?,
         DECLINED_FALLBACK_TEXT.to_string(),
     )?;
     same(
-        "the marker and spaces",
-        declined("REFUSED:   ")?,
+        "a reason of spaces, whatever the final text",
+        declined("   ", "an answer")?,
         DECLINED_FALLBACK_TEXT.to_string(),
     )?;
     ensure(
-        matches!(classify_answer(""), EnvoyOutcome::Failed(_)),
-        "blank text is a failure, not a decline",
+        matches!(classify_run(None, ""), RunClass::Unclassified),
+        "blank text with no refusal is unclassified, not a decline",
     )
+}
+
+fn a_refuse_tool_reason_is_the_decline() -> Result<(), String> {
+    same(
+        "the reason",
+        declined("ask via /access", "")?,
+        "ask via /access".to_string(),
+    )?;
+    same(
+        "cleaned like reply content",
+        declined("\u{200B}  ask via /access\n", "")?,
+        "ask via /access".to_string(),
+    )?;
+    same(
+        "the final text is ignored",
+        declined("ask via /access", "an answer")?,
+        "ask via /access".to_string(),
+    )
+}
+
+fn a_blank_run_is_escalated_unclassified() -> Result<(), String> {
+    for blank in ["", "   ", "\u{200B}\n\t"] {
+        ensure(
+            matches!(classify_run(None, blank), RunClass::Unclassified),
+            format!("{blank:?} with no refusal is unclassified"),
+        )?;
+    }
+    let message = question("q-1", Some("t-1"));
+    let notice = escalated_notice(&message).map_err(|err| err.to_string())?;
+    same(
+        "the peer first hears escalated",
+        notice.disposition,
+        Some(Disposition::Escalated),
+    )?;
+    let escalation = envoy_reply(
+        &EnvoyOutcome::Escalated { cut_short: false },
+        None,
+        "escalated to the human; no answer yet (ref q-1)".to_string(),
+        &message,
+    )
+    .map_err(|err| err.to_string())?;
+    same(
+        "then the escalation message",
+        escalation.kind,
+        PeerKind::Message,
+    )?;
+    same("which carries no disposition", escalation.disposition, None)
 }
 
 fn a_decline_and_every_answerless_run_go_out_refused_with_no_retry_hint() -> Result<(), String> {
@@ -2077,6 +2152,19 @@ fn access_lxmf_rows() -> Vec<Vector> {
             good_access(),
         ),
         lxmf(
+            "lxmf-access-reason-slot-is-lxmf-bytes-read-as-text",
+            Valid,
+            fetched(
+                None,
+                Some(vec![0xff, b'h', b'i']),
+                Some(lxmf_fields(Value::from(ACCESS_TYPE), good_data())),
+            ),
+            AccessMessage::Access {
+                name_hash: origin().0,
+                request: validate_access(SENT_ID, strings(&["src/x.rs"]), "\u{FFFD}hi").unwrap(),
+            },
+        ),
+        lxmf(
             "lxmf-message-without-fields-is-not-an-access",
             Invalid,
             fetched(None, Some(b"hi".to_vec()), None),
@@ -2353,12 +2441,12 @@ fn decision_rows() -> Vec<Vector> {
 }
 
 fn disposition_rows() -> Vec<Vector> {
-    use Kind::{Boundary, Invalid, Valid};
+    use Kind::{Boundary, Valid};
     vec![
         row(
-            "answer-is-answered-and-a-mid-sentence-marker-stays-one",
+            "answer-is-answered-whatever-marker-it-carries",
             Valid,
-            Case::Disposition(an_answer_is_answered_and_a_mid_sentence_marker_stays_one),
+            Case::Disposition(an_answer_is_answered_whatever_marker_it_carries),
         ),
         row(
             "escalated-notice-names-the-question-in-its-thread",
@@ -2366,14 +2454,24 @@ fn disposition_rows() -> Vec<Vector> {
             Case::Disposition(the_escalated_notice_names_the_question_in_its_thread),
         ),
         row(
-            "leading-marker-is-a-decline-with-the-words-after-it",
-            Invalid,
-            Case::Disposition(a_leading_marker_is_a_decline_with_the_words_after_it),
+            "leading-marker-is-an-answer-sent-verbatim",
+            Valid,
+            Case::Disposition(a_leading_marker_is_an_answer_sent_verbatim),
         ),
         row(
-            "bare-marker-declines-with-the-fallback-text",
+            "blank-refuse-reason-declines-with-the-fallback-text",
             Boundary,
-            Case::Disposition(a_bare_marker_declines_with_the_fallback_text),
+            Case::Disposition(a_blank_refuse_reason_declines_with_the_fallback_text),
+        ),
+        row(
+            "refuse-tool-reason-is-the-decline",
+            Valid,
+            Case::Disposition(a_refuse_tool_reason_is_the_decline),
+        ),
+        row(
+            "blank-run-is-escalated-unclassified",
+            Valid,
+            Case::Disposition(a_blank_run_is_escalated_unclassified),
         ),
         row(
             "decline-and-every-answerless-run-go-out-refused-with-no-retry-hint",

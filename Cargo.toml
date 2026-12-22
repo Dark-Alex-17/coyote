@@ -214,9 +214,9 @@ if-addrs = "0.15"
 # LAN interface lives in rnsd), `AnnounceEvent::emitted` and `AnnounceEvent::random_blob`
 # (the emitter's own clock for one announce, and the blob that identifies it, so a
 # replayed announce is told apart from a fresh one), and
-# `Transport::latest_announce_emitted`. Coyote reads all but the last: it keeps its own
-# record of the emission times and blobs each session heard, since the path table's
-# newest blob does not say which of them this session already heard. The RPC client's
+# `Transport::latest_announce_emitted`. Coyote reads all but `random_blob` and the last: it
+# keeps the newest emission each peer row was heard with itself, to order announces and
+# farewells, since the path table's newest emission says nothing of this session. The RPC client's
 # handshake brings `md-5` and `sha3` (with `keccak`) into the lock, for the HMAC digests
 # Python's `multiprocessing.connection` offers. The 0.18.4 release adds `RpcError::Io` (an
 # io failure after the dial succeeded; `Protocol` now means only wrong bytes) and
@@ -232,6 +232,12 @@ if-addrs = "0.15"
 # and the unsettled `drop_path` to drop it, ask the network once and try again. The release also sizes the link establishment timeout's
 # first hop by Reticulum's MTU, so a link over a dead path times out in about 12 s, not
 # about 45 s.
+#
+# The 0.19.1 release adds `InboundRequest::into_parts_with_bytes`, the request data as
+# received next to its decoded value, which the link route reads so a `/message` body's
+# caps are measured on the bytes the peer sent. Coyote runs every transport with
+# `StampPolicy::disabled()`: the 0.19.0 default stamps announces and link requests and
+# enforces stamps on what it receives, which the 0.18 wire did not.
 #
 # The fork re-exports `rand_core` and `rmpv`, so Coyote names the RNG its constructors
 # take as `rns_transport::rand_core::OsRng` and needs no `rand_core` entry of its own.
@@ -253,7 +259,7 @@ if-addrs = "0.15"
 # re-exports surface this crate does not use, and it covers only the `rns-*` crates and
 # not `lxmf-wire`, so it cannot replace both entries anyway. Depending on the two
 # directly keeps one mechanism instead of two.
-coyote-rns-transport = "0.18.5"
+coyote-rns-transport = "0.19.1"
 lxmf-wire = "0.14.0"
 # Its `Value` appears in `rns_transport`'s `Link::request_payload` and
 # `unpack_response_envelope` signatures, so it must stay semver-unified with the
@@ -401,6 +407,15 @@ opt-level = 3
 opt-level = 3
 
 [profile.dev.package.fancy-regex]
+opt-level = 3
+
+# A node grinds a proof-of-work stamp for its first announce, and the interop
+# tests run nodes that do; unoptimized, that grind averages about 14 s, and a
+# quarter of a second with these two crates optimized.
+[profile.dev.package.sha2]
+opt-level = 3
+
+[profile.dev.package.coyote-rns-transport]
 opt-level = 3
 
 # A dev build without debug assertions, for the unit test proving the

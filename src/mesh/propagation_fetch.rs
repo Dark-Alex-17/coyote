@@ -1,6 +1,6 @@
 //! Inbound LXMF store-and-forward: fetching the messages a propagation node holds for this
 //! node's `lxmf.delivery` destination. This is the client side of
-//! `LXMRouter.request_messages_from_propagation_node` (`LXMRouter.py:495-501, 1507-1589`):
+//! `LXMRouter.request_messages_from_propagation_node` (`LXMRouter.py:592-598, 1784-1866`):
 //! identify on the link, ask for the list, ask for the bodies, acknowledge them so the
 //! node deletes them. Every fetched body is bounded, deduplicated, decrypted, verified
 //! against the key its claimed source announced and checked against the trust list, in
@@ -10,34 +10,43 @@
 //! it; if the key is still unknown, the body is neither recorded nor acknowledged, so the
 //! node keeps it for a later fetch, a bounded number of times.
 
+use crate::mesh::lock::{LockFileFailure, LockWaitKind, open_and_lock};
 use crate::mesh::peers::PeerTable;
 use crate::mesh::propagation::{PropagationNode, lxmf_delivery_hash, lxmf_delivery_hash_of};
+use crate::mesh::propagation_nodes::NodeSelectionError;
 use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, Deadline, MAX_REQUEST_PAYLOAD_BYTES, RefusalCode, RequestError, link_to,
     redact_hashes, request_on_link, short,
 };
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{IdentityStanding, TrustStore};
+use crate::mesh::wire_extent::{array_items, is_nil};
 use crate::mesh::{
-    PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, parse_rfc3339, rfc3339_utc, write_atomically,
+    PATH_REQUEST_TIMEOUT, canonical_hash, hex_lower, mesh_cache_dir, parse_rfc3339, rfc3339_utc,
+    write_atomically,
 };
-use crate::utils::fs::{read_holder_pid, write_holder_pid};
+use crate::utils::fs::{create_private_dir_all, read_holder_pid, write_holder_pid};
 
 use async_trait::async_trait;
+use lxmf_core::LxmfError;
+use lxmf_core::constants::{DESTINATION_LENGTH, SIGNATURE_LENGTH};
 use lxmf_core::identity::PrivateIdentity as CorePrivateIdentity;
 use lxmf_core::message::WireMessage;
 use lxmf_core::stamp::invalid_stamp_value;
 use parking_lot::Mutex;
 use rmpv::Value;
 use rns_transport::hash::AddressHash;
-use rns_transport::identity::{Identity, PrivateIdentity as TransportIdentity};
-use rns_transport::identity_bridge::{to_core_identity, to_core_private_identity};
+use rns_transport::identity::{Identity, PUBLIC_KEY_LENGTH, PrivateIdentity as TransportIdentity};
+use rns_transport::identity_bridge::{
+    to_core_identity, to_core_private_identity, to_transport_private_identity,
+};
+use rns_transport::ratchets::decrypt_with_identity;
 use rns_transport::transport::Transport;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fmt;
-use std::fs::{self, File, OpenOptions, TryLockError};
+use std::fs::{self, File};
 use std::future::Future;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
@@ -53,20 +62,20 @@ pub(crate) const GET_PATH: &str = "/get";
 pub(crate) const FETCH_REQUEST_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// How many transient ids of the node's list are considered at all. The reference client
-/// walks the whole list (`LXMRouter.py:1526-1531`); a node can list any number, so the
+/// walks the whole list (`LXMRouter.py:1803-1808`); a node can list any number, so the
 /// rest of a longer list is left for the next fetch, once the acknowledged ones are gone.
 pub(crate) const MAX_LISTED_IDS: usize = 1024;
 
 /// How many bodies one round 2 asks for, walking the list in the node's order (smallest
-/// stored size first, `LXMRouter.py:1447`). The reference caps this with
-/// `propagation_transfer_max_messages` (`LXMRouter.py:1530`); the cap here also bounds
+/// stored size first, `LXMRouter.py:1722`). The reference caps this with
+/// `propagation_transfer_max_messages` (`LXMRouter.py:1807`); the cap here also bounds
 /// the id arrays in the request and the bodies accepted in the reply.
 pub(crate) const MAX_WANTS_PER_FETCH: usize = 64;
 
 /// The transfer limit sent in round 2, in the reference's kilobytes of 1000 bytes
-/// (`LXMRouter.py:1471`, default `DELIVERY_LIMIT = 1000`, `:57`). The node skips any body
+/// (`LXMRouter.py:1748`, default `DELIVERY_LIMIT = 1000`, `:73`). The node skips any body
 /// that would take the cumulative size over `limit * 1000`, counting 24 bytes of structure
-/// and 16 per body (`:1476-1489`), so the reply it builds is at most
+/// and 16 per body (`:1753-1766`), so the reply it builds is at most
 /// `FETCH_TRANSFER_LIMIT_KB * 1000 + 24 + 16 * MAX_WANTS_PER_FETCH` bytes, which must stay
 /// under `MAX_REQUEST_PAYLOAD_BYTES`: a node honouring our limit then never trips the response
 /// cap that drops the whole reply. 240 * 1000 + 24 + 16 * 64 = 241048 <= 262144.
@@ -85,9 +94,9 @@ const _: () = assert!(
 /// The reference has no per-body maximum; its per-transfer limit is the only one.
 pub(crate) const MAX_FETCHED_MESSAGE_BYTES: usize = 128 * 1024;
 
-/// Smallest body that can be a message: `LXMessage.LXMF_OVERHEAD` (`LXMessage.py:55-62`,
+/// Smallest body that can be a message: `LXMessage.LXMF_OVERHEAD` (`LXMessage.py:56-63`,
 /// two 16-byte hashes, a 64-byte signature, an 8-byte timestamp and 8 bytes of msgpack
-/// structure), the same floor `LXMRouter.lxmf_propagation` applies (`LXMRouter.py:2316`).
+/// structure), the same floor `LXMRouter.lxmf_propagation` applies (`LXMRouter.py:2836`).
 pub(crate) const MIN_FETCHED_MESSAGE_BYTES: usize = 112;
 
 /// How many transient ids the dedup store keeps, and separately how many delivered message
@@ -97,7 +106,7 @@ pub(crate) const MIN_FETCHED_MESSAGE_BYTES: usize = 112;
 pub(crate) const DEDUP_CAPACITY: usize = 4096;
 
 /// How long a transient or message id is remembered: `MESSAGE_EXPIRY * 6`, 180 days
-/// (`LXMRouter.py:38, 962`). Entries older than this are dropped on load and on insert.
+/// (`LXMRouter.py:48, 1131`). Entries older than this are dropped on load and on insert.
 pub(crate) const DEDUP_HORIZON: Duration = Duration::from_secs(180 * 24 * 60 * 60);
 
 /// How many sightings of a body whose claimed source has no known key are left on the
@@ -126,10 +135,17 @@ const SOURCE_ASK_HEADROOM: Duration = Duration::from_secs(1);
 
 pub(crate) const PROPAGATION_STORE_VERSION: u64 = 1;
 
+const PROPAGATION_STORE: Store = Store {
+    store: "propagation fetch state",
+    record: "propagation fetch state",
+    version: PROPAGATION_STORE_VERSION,
+    remedy: Remedy::Cache,
+};
+
 /// The delivery stamp cost this node demands of a fetched message. It announces no
 /// delivery stamp cost, so nothing is demanded and the supplied value is only logged. The
 /// propagation stamp cannot be observed here at all: the node strips it before serving
-/// (`LXMRouter.py:1494`).
+/// (`LXMRouter.py:1771`).
 pub(crate) const REQUIRED_DELIVERY_STAMP_COST: u32 = 0;
 
 type TransientId = [u8; 32];
@@ -157,8 +173,8 @@ impl Default for FetchOptions {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum FetchError {
-    NoPropagationNode,
+pub(crate) enum SyncError {
+    NoPropagationNode(NodeSelectionError),
     /// Another fetch is in progress on this runtime; calls are refused rather than queued.
     AlreadyRunning,
     /// Another Coyote process sharing the store holds the fetch lock at `path`; `pid` is
@@ -197,7 +213,7 @@ pub(crate) enum FetchError {
         node: String,
     },
     /// `ERROR_NO_ACCESS` (`LXMPeer.py:25`): the node has `auth_required` set and our
-    /// identity is not on its `allowed_list` (`LXMRouter.py:1417-1429`).
+    /// identity is not on its `allowed_list` (`LXMRouter.py:1698-1706`).
     NodeRefusedAccess {
         node: String,
         identity_hash: String,
@@ -216,13 +232,10 @@ pub(crate) enum FetchError {
     Store(String),
 }
 
-impl fmt::Display for FetchError {
+impl fmt::Display for SyncError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NoPropagationNode => write!(
-                f,
-                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the mesh interfaces reach one"
-            ),
+            Self::NoPropagationNode(err) => fmt::Display::fmt(err, f),
             Self::AlreadyRunning => {
                 write!(
                     f,
@@ -319,14 +332,9 @@ impl fmt::Display for FetchError {
                 f,
                 "The propagation node answered the get request with something other than a list of message bodies: {reason}"
             ),
-            Self::StoreVersion { path, found } => f.write_str(&version_refusal(
-                "propagation fetch state",
-                path,
-                None,
-                *found,
-                PROPAGATION_STORE_VERSION,
-                Remedy::Cache,
-            )),
+            Self::StoreVersion { path, found } => {
+                f.write_str(&PROPAGATION_STORE.version_refusal(path, None, *found))
+            }
             Self::Store(reason) => {
                 write!(
                     f,
@@ -337,9 +345,15 @@ impl fmt::Display for FetchError {
     }
 }
 
-impl std::error::Error for FetchError {}
+impl std::error::Error for SyncError {}
 
-impl FetchError {
+impl From<NodeSelectionError> for SyncError {
+    fn from(err: NodeSelectionError) -> Self {
+        Self::NoPropagationNode(err)
+    }
+}
+
+impl SyncError {
     /// This error with the node's destination hash `hex`, where a link error's own text
     /// spells it, replaced by `label`, as `PropagationError::naming_node` does for a post.
     pub(crate) fn naming_node(self, hex: &str, label: &str) -> Self {
@@ -361,76 +375,90 @@ fn seconds(after: Duration) -> String {
     }
 }
 
+/// The store's file name under the mesh cache directory.
+const PROPAGATION_STORE_FILE: &str = "propagation.json";
+
 /// Held for one fetch across every Coyote process of this identity; a sibling of the store
 /// file, taken with the same advisory lock the instance lock uses. Two sessions of one
 /// identity share `<cache_dir>/mesh/propagation.json`, and the store is read at the start
 /// of a fetch and written back at the end, so without this a concurrent fetch would
 /// overwrite the other's remembered ids. Released when the `File` drops; the file itself
 /// is never removed, for the reason `InstanceLock` gives. The holder's pid is written into
-/// the file to word a refusal; `try_lock` alone decides who holds it.
+/// the file to word a refusal; `try_lock` alone decides who holds it. The store is loaded
+/// through the lock (`FetchStore::open_locked`), which it then keeps.
 pub(crate) struct FetchLock {
     _file: File,
+    store_path: PathBuf,
 }
 
 impl FetchLock {
-    /// Locks `<store_path>.lock`, refusing while any process, including this one, holds it.
-    pub(crate) fn acquire(store_path: &Path) -> Result<Self, FetchError> {
+    /// Locks the store under `cache_dir` through its `.lock` sibling, refusing while any
+    /// process, including this one, holds it.
+    pub(crate) fn acquire(cache_dir: &Path) -> Result<Self, SyncError> {
+        let store_path = mesh_cache_dir(cache_dir).join(PROPAGATION_STORE_FILE);
         if let Some(parent) = store_path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                FetchError::Store(format!("create directory '{}': {err}", parent.display()))
+            create_private_dir_all(parent).map_err(|err| {
+                SyncError::Store(format!("create directory '{}': {err}", parent.display()))
             })?;
         }
         let path = store_path.with_added_extension("lock");
-        let mut file = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .open(&path)
-            .map_err(|err| FetchError::Store(format!("open '{}': {err}", path.display())))?;
-        match file.try_lock() {
-            Ok(()) => {
-                write_holder_pid(&mut file).map_err(|err| {
-                    FetchError::Store(format!("write '{}': {err}", path.display()))
-                })?;
-                Ok(Self { _file: file })
+        let mut file = match open_and_lock(&path, LockWaitKind::Try) {
+            Ok(file) => file,
+            Err(LockFileFailure::Open(err)) => {
+                return Err(SyncError::Store(format!(
+                    "open '{}': {err}",
+                    path.display()
+                )));
             }
-            Err(TryLockError::WouldBlock) => Err(FetchError::HeldByOtherProcess {
-                path,
-                pid: read_holder_pid(&mut file),
-            }),
-            Err(TryLockError::Error(err)) => Err(FetchError::Store(format!(
-                "lock '{}': {err}",
-                path.display()
-            ))),
-        }
+            Err(LockFileFailure::Refused(err)) => {
+                return Err(SyncError::Store(format!("{err:#}")));
+            }
+            Err(LockFileFailure::Held(mut file)) => {
+                return Err(SyncError::HeldByOtherProcess {
+                    path,
+                    pid: read_holder_pid(&mut file),
+                });
+            }
+            Err(LockFileFailure::Lock(err)) => {
+                return Err(SyncError::Store(format!(
+                    "lock '{}': {err}",
+                    path.display()
+                )));
+            }
+        };
+        write_holder_pid(&mut file)
+            .map_err(|err| SyncError::Store(format!("write '{}': {err}", path.display())))?;
+        Ok(Self {
+            _file: file,
+            store_path,
+        })
     }
 }
 
 /// A link request failure as the fetch reports it: the two refusals the reference
-/// distinguishes (`LXMRouter.py:1508-1518`) become their own errors with their remedies,
+/// distinguishes (`LXMRouter.py:1785-1795`) become their own errors with their remedies,
 /// as does a link that never came up, which names the node and when the sync retries.
 fn link_error(
     err: RequestError,
     node: &str,
     identity_hash: &str,
     retry_every: Option<Duration>,
-) -> FetchError {
+) -> SyncError {
     match err {
-        RequestError::LinkActivationTimeout { after, .. } => FetchError::ListLinkTimeout {
+        RequestError::LinkActivationTimeout { after, .. } => SyncError::ListLinkTimeout {
             node: node.to_string(),
             after,
             retry_every,
         },
-        RequestError::Refused(RefusalCode::NoIdentity) => FetchError::NodeSawNoIdentity {
+        RequestError::Refused(RefusalCode::NoIdentity) => SyncError::NodeSawNoIdentity {
             node: node.to_string(),
         },
-        RequestError::Refused(RefusalCode::NoAccess) => FetchError::NodeRefusedAccess {
+        RequestError::Refused(RefusalCode::NoAccess) => SyncError::NodeRefusedAccess {
             node: node.to_string(),
             identity_hash: identity_hash.to_string(),
         },
-        RequestError::Refused(code) => FetchError::NodeRefused(code),
-        other => FetchError::Link(other),
+        RequestError::Refused(code) => SyncError::NodeRefused(code),
+        other => SyncError::Link(other),
     }
 }
 
@@ -443,13 +471,13 @@ fn round_one_error(
     node: &str,
     identity_hash: &str,
     retry_every: Option<Duration>,
-) -> FetchError {
+) -> SyncError {
     let err = match err {
-        RequestError::Timeout { after, .. } => FetchError::ListUnanswered {
+        RequestError::Timeout { after, .. } => SyncError::ListUnanswered {
             node: node.to_string(),
             after,
         },
-        RequestError::LinkClosed => FetchError::ListLinkClosed {
+        RequestError::LinkClosed => SyncError::ListLinkClosed {
             node: node.to_string(),
         },
         other => link_error(other, node, identity_hash, retry_every),
@@ -469,7 +497,7 @@ fn fetch_error(
     node: &str,
     identity_hash: &str,
     retry_every: Option<Duration>,
-) -> FetchError {
+) -> SyncError {
     let err = link_error(err, node, identity_hash, retry_every);
     debug!(
         "Propagation fetch from {node}: ended on an error: {}",
@@ -494,6 +522,9 @@ pub(crate) struct InboundMessage {
     pub title: Option<Vec<u8>>,
     pub content: Option<Vec<u8>>,
     pub fields: Option<Value>,
+    /// `fields` as the sender encoded it, so a cap is judged on the bytes that arrived;
+    /// `None` when the message was not read off the wire.
+    pub raw_fields: Option<Vec<u8>>,
     /// The work value of the delivery stamp the sender attached, when it attached one.
     pub stamp_value: Option<u32>,
 }
@@ -633,13 +664,13 @@ impl FetchReport {
     }
 }
 
-/// Round 1: `[None, None]` asks for the list (`LXMRouter.py:497-498`).
+/// Round 1: `[None, None]` asks for the list (`LXMRouter.py:594-595`).
 pub(crate) fn list_request() -> Value {
     Value::Array(vec![Value::Nil, Value::Nil])
 }
 
-/// Round 2: `[wants, haves, limit]` (`LXMRouter.py:1535-1537`). `haves` are purged on the
-/// node (`:1453-1459`), `wants` are served up to `limit` kilobytes (`:1471-1495`).
+/// Round 2: `[wants, haves, limit]` (`LXMRouter.py:1812-1814`). `haves` are purged on the
+/// node (`:1730-1736`), `wants` are served up to `limit` kilobytes (`:1748-1772`).
 pub(crate) fn get_request(wants: &[TransientId], haves: &[TransientId]) -> Value {
     Value::Array(vec![
         ids_value(wants),
@@ -648,7 +679,7 @@ pub(crate) fn get_request(wants: &[TransientId], haves: &[TransientId]) -> Value
     ])
 }
 
-/// Round 3: `[None, haves]` (`LXMRouter.py:1577-1579`), which deletes `haves` on the node.
+/// Round 3: `[None, haves]` (`LXMRouter.py:1854-1856`), which deletes `haves` on the node.
 pub(crate) fn ack_request(haves: &[TransientId]) -> Value {
     Value::Array(vec![Value::Nil, ids_value(haves)])
 }
@@ -657,14 +688,14 @@ fn ids_value(ids: &[TransientId]) -> Value {
     Value::Array(ids.iter().map(|id| Value::Binary(id.to_vec())).collect())
 }
 
-/// The round 1 reply: a flat array of 32-byte binaries (`LXMRouter.py:1447-1449`), of
+/// The round 1 reply: a flat array of 32-byte binaries (`LXMRouter.py:1724-1726`), of
 /// which at most `MAX_LISTED_IDS` are considered. Anything else is malformed, as the
-/// reference treats a non-list (`:1547-1550`).
-pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, FetchError> {
+/// reference treats a non-list (`:1824-1827`).
+pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, SyncError> {
     let items = match value {
         Value::Array(items) => items,
         other => {
-            return Err(FetchError::MalformedList(format!(
+            return Err(SyncError::MalformedList(format!(
                 "not an array ({})",
                 value_kind(&other)
             )));
@@ -682,12 +713,12 @@ pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, FetchEr
         .enumerate()
         .map(|(index, item)| match item {
             Value::Binary(bytes) => TransientId::try_from(bytes.as_slice()).map_err(|_| {
-                FetchError::MalformedList(format!(
+                SyncError::MalformedList(format!(
                     "transient id {index} is {} bytes, expected 32",
                     bytes.len()
                 ))
             }),
-            other => Err(FetchError::MalformedList(format!(
+            other => Err(SyncError::MalformedList(format!(
                 "transient id {index} is {}, expected binary",
                 value_kind(other)
             ))),
@@ -695,14 +726,14 @@ pub(crate) fn parse_listed_ids(value: Value) -> Result<Vec<TransientId>, FetchEr
         .collect()
 }
 
-/// The round 2 reply: a flat array of binary bodies (`LXMRouter.py:1494, 1499`), each
+/// The round 2 reply: a flat array of binary bodies (`LXMRouter.py:1771, 1778`), each
 /// `destination hash || encrypted message` with the propagation stamp already stripped.
 /// At most `MAX_WANTS_PER_FETCH` are considered, since that is all that was asked for.
-pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, FetchError> {
+pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, SyncError> {
     let items = match value {
         Value::Array(items) => items,
         other => {
-            return Err(FetchError::MalformedBodies(format!(
+            return Err(SyncError::MalformedBodies(format!(
                 "not an array ({})",
                 value_kind(&other)
             )));
@@ -720,7 +751,7 @@ pub(crate) fn parse_bodies(value: Value) -> Result<Vec<Vec<u8>>, FetchError> {
         .enumerate()
         .map(|(index, item)| match item {
             Value::Binary(bytes) => Ok(bytes),
-            other => Err(FetchError::MalformedBodies(format!(
+            other => Err(SyncError::MalformedBodies(format!(
                 "body {index} is {}, expected binary",
                 value_kind(&other)
             ))),
@@ -919,6 +950,8 @@ pub(crate) enum Deferral {
 /// `<cache_dir>/mesh/propagation.json`.
 pub(crate) struct FetchStore {
     path: PathBuf,
+    /// `Some` on every production path; only a test loads a store without it.
+    _lock: Option<FetchLock>,
     seen: BoundedSet,
     delivered: BoundedSet,
     deferred: BTreeMap<TransientId, Deferred>,
@@ -927,18 +960,34 @@ pub(crate) struct FetchStore {
 }
 
 impl FetchStore {
-    /// Loads the store at `path`, dropping entries past the horizon at `now` and, should
-    /// the file hold more than the capacity, the oldest beyond it. A missing file is an
-    /// empty store. A file from a different layout version is refused, since the remedy
-    /// depends on which Coyote wrote it; one that cannot be read or parsed is moved aside
-    /// to `<path>.corrupt` with a warning and the store starts empty, since it is cache and
-    /// must never keep a fetch from running.
-    pub(crate) fn load(path: PathBuf, now: SystemTime) -> Result<Self, FetchError> {
+    /// Loads the store `lock` guards and holds the lock until the store drops, so no
+    /// other fetch reads or writes the file meanwhile. Entries past the horizon at `now`
+    /// are dropped and, should the file hold more than the capacity, the oldest beyond
+    /// it. A missing file is an empty store. A file from a different layout version is
+    /// refused, since the remedy depends on which Coyote wrote it; one that cannot be read
+    /// or parsed is moved aside to `<path>.corrupt` with a warning and the store starts
+    /// empty, since it is cache and must never keep a fetch from running.
+    pub(crate) fn open_locked(lock: FetchLock, now: SystemTime) -> Result<Self, SyncError> {
+        let path = lock.store_path.clone();
+        Self::read_store(path, Some(lock), now)
+    }
+
+    /// `open_locked` on the file at `path`, without the lock.
+    #[cfg(test)]
+    pub(crate) fn load(path: PathBuf, now: SystemTime) -> Result<Self, SyncError> {
+        Self::read_store(path, None, now)
+    }
+
+    fn read_store(
+        path: PathBuf,
+        lock: Option<FetchLock>,
+        now: SystemTime,
+    ) -> Result<Self, SyncError> {
         let loaded = match fs::read(&path) {
             Ok(bytes) => match parse_store_file(&bytes) {
                 Ok(loaded) => loaded,
                 Err(StoreParse::Version(found)) => {
-                    return Err(FetchError::StoreVersion { path, found });
+                    return Err(SyncError::StoreVersion { path, found });
                 }
                 Err(StoreParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
@@ -947,6 +996,7 @@ impl FetchStore {
         };
         let mut store = Self {
             path,
+            _lock: lock,
             seen: BoundedSet::new("propagated transient"),
             delivered: BoundedSet::new("delivered message"),
             deferred: BTreeMap::new(),
@@ -970,7 +1020,7 @@ impl FetchStore {
 
     /// Records `id` as processed at `now`, ending any deferral of it; `false` when it was
     /// already there, in which case its original `seen_at` stands, as the reference's cache
-    /// keeps first sight (`LXMRouter.py:2323`).
+    /// keeps first sight (`LXMRouter.py:2849-2853`).
     pub(crate) fn insert(&mut self, id: TransientId, now: SystemTime) -> bool {
         self.deferred.remove(&id);
         self.seen.insert_at(id, now, now)
@@ -987,7 +1037,7 @@ impl FetchStore {
 
     /// Writes the store if it records a delivery not yet on disk, so a fetch dropped
     /// while it waits on the network does not deliver those bodies again next sync.
-    fn persist_deliveries(&mut self) -> Result<(), FetchError> {
+    fn persist_deliveries(&mut self) -> Result<(), SyncError> {
         if self.unsaved_deliveries {
             self.persist()?;
             self.unsaved_deliveries = false;
@@ -1065,7 +1115,7 @@ impl FetchStore {
         self.seen.len()
     }
 
-    pub(crate) fn persist(&self) -> Result<(), FetchError> {
+    pub(crate) fn persist(&self) -> Result<(), SyncError> {
         let file = StoreFile {
             version: PROPAGATION_STORE_VERSION,
             seen: self
@@ -1101,8 +1151,8 @@ impl FetchStore {
             }),
         };
         let json = serde_json::to_vec_pretty(&file)
-            .map_err(|err| FetchError::Store(format!("serialize: {err}")))?;
-        write_atomically(&self.path, &json).map_err(|err| FetchError::Store(format!("{err:#}")))
+            .map_err(|err| SyncError::Store(format!("serialize: {err}")))?;
+        write_atomically(&self.path, &json).map_err(|err| SyncError::Store(format!("{err:#}")))
     }
 }
 
@@ -1111,23 +1161,19 @@ fn is_past_horizon(recorded_at: SystemTime, now: SystemTime) -> bool {
     now.duration_since(recorded_at).unwrap_or_default() >= DEDUP_HORIZON
 }
 
-/// Reads the version alone first so a file from a newer Coyote gets a precise refusal
-/// rather than an unknown-field error from whatever the newer layout added.
+/// `Version` for a store the caller refuses; `Corrupt` for one it sets aside, which one bad record is enough to make.
 fn parse_store_file(bytes: &[u8]) -> Result<Loaded, StoreParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        StoreParse::Corrupt(format!(
-            "{}: {err}",
-            unversioned_cause(PROPAGATION_STORE_VERSION)
-        ))
-    })?;
-    if probe.version != PROPAGATION_STORE_VERSION {
-        return Err(StoreParse::Version(probe.version));
-    }
-    let file: StoreFile = serde_json::from_slice(bytes).map_err(|err| {
-        StoreParse::Corrupt(format!(
-            "is not a version-{PROPAGATION_STORE_VERSION} propagation fetch state: {err}"
-        ))
-    })?;
+    let file: StoreFile = PROPAGATION_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                StoreParse::Corrupt(PROPAGATION_STORE.unversioned_cause_with(&err))
+            }
+            Undecoded::Version(found) => StoreParse::Version(found),
+            Undecoded::Malformed(err) => {
+                StoreParse::Corrupt(PROPAGATION_STORE.not_this_version(&err))
+            }
+        })?;
     let seen = file
         .seen
         .iter()
@@ -1508,9 +1554,9 @@ pub(crate) fn check_bounds(body: &[u8]) -> Result<(), Discard> {
 impl BodyPipeline<'_> {
     /// Bounds, dedups, decrypts, resolves and verifies the signer, consults the trust list,
     /// asks the hold policy, then delivers. Dedup runs before decryption as in the
-    /// reference (`LXMRouter.py:2319`) on the transient id, and again on the message id
-    /// once decrypted (`:1799-1803`). The verdict decides what the store remembers: a
-    /// delivered or discarded body's transient id is recorded (`:2323`) so it is not
+    /// reference (`LXMRouter.py:2849-2853`) on the transient id, and again on the message
+    /// id once decrypted (`:2239-2250`). The verdict decides what the store remembers: a
+    /// delivered or discarded body's transient id is recorded (`:2851-2853`) so it is not
     /// tried again, except one refused on length, which was never read; a body whose
     /// source has no known key is deferred instead and left unrecorded, so the node keeps
     /// serving it until a key turns up or the deferral budget is spent. A body the hold
@@ -1706,8 +1752,8 @@ impl BodyPipeline<'_> {
                 "destination is not ours".to_string(),
             )));
         }
-        let wire = match WireMessage::unpack_paper(body, self.recipient) {
-            Ok(wire) => wire,
+        let (wire, plain) = match unpack_paper_keeping_bytes(body, self.recipient) {
+            Ok(unpacked) => unpacked,
             Err(err) => return Ok(Err(Discard::Undecryptable(err.to_string()))),
         };
         let message_id = match wire.try_message_id() {
@@ -1753,9 +1799,42 @@ impl BodyPipeline<'_> {
             title: wire.payload.title.map(|bytes| bytes.into_vec()),
             content: wire.payload.content.map(|bytes| bytes.into_vec()),
             fields: wire.payload.fields,
+            raw_fields: payload_fields(&plain),
             stamp_value,
         }))
     }
+}
+
+/// `WireMessage::unpack_paper`, which keeps none of what it decrypts, written out so the
+/// decrypted message comes back beside what it decoded to: `destination || source ||
+/// signature || payload`. It fails as the library does, error texts included.
+fn unpack_paper_keeping_bytes(
+    paper: &[u8],
+    recipient: &CorePrivateIdentity,
+) -> Result<(WireMessage, Vec<u8>), LxmfError> {
+    if paper.len() <= DESTINATION_LENGTH + PUBLIC_KEY_LENGTH {
+        return Err(LxmfError::Decode("paper message too short".into()));
+    }
+    let decrypted = decrypt_with_identity(
+        &to_transport_private_identity(recipient),
+        recipient.address_hash().as_slice(),
+        &paper[DESTINATION_LENGTH..],
+    )
+    .map_err(|err| LxmfError::Decode(format!("paper message decrypt failed: {err:?}")))?;
+    let mut wire = Vec::with_capacity(DESTINATION_LENGTH + decrypted.len());
+    wire.extend_from_slice(&paper[..DESTINATION_LENGTH]);
+    wire.extend_from_slice(&decrypted);
+    let message = WireMessage::unpack(&wire)?;
+    Ok((message, wire))
+}
+
+/// The payload's `fields` element as sent, `None` when it is nil or absent as
+/// `Payload::from_msgpack` reads it.
+fn payload_fields(wire: &[u8]) -> Option<Vec<u8>> {
+    let payload = wire.get(2 * DESTINATION_LENGTH + SIGNATURE_LENGTH..)?;
+    let items = array_items(payload, 4)?;
+    let fields = items.get(3).filter(|fields| !is_nil(fields))?;
+    Some(fields.to_vec())
 }
 
 /// `wait` on the node, unless `cancel` fires first. Only the waits on the node are
@@ -1766,11 +1845,11 @@ impl BodyPipeline<'_> {
 async fn unless_cancelled<T>(
     cancel: &CancellationToken,
     wait: impl Future<Output = Result<T, RequestError>>,
-    failed: impl Fn(RequestError) -> FetchError,
-) -> Result<T, FetchError> {
+    failed: impl Fn(RequestError) -> SyncError,
+) -> Result<T, SyncError> {
     tokio::select! {
         biased;
-        () = cancel.cancelled() => Err(FetchError::Cancelled),
+        () = cancel.cancelled() => Err(SyncError::Cancelled),
         outcome = wait => outcome.map_err(failed),
     }
 }
@@ -1799,7 +1878,7 @@ pub(crate) async fn fetch(
     left: &Mutex<LeftIds>,
     options: &FetchOptions,
     cancel: CancellationToken,
-) -> Result<FetchReport, FetchError> {
+) -> Result<FetchReport, SyncError> {
     let node_hex = node.destination.address_hash.to_hex_string();
     let node_short = short(&node_hex);
     let identity_hex = identity.as_identity().address_hash.to_hex_string();
@@ -1986,8 +2065,8 @@ async fn process_and_persist(
     left: &Mutex<LeftIds>,
     report: &mut FetchReport,
     node_hex: &str,
-    failed: impl Fn(RequestError) -> FetchError,
-) -> Result<Vec<TransientId>, FetchError> {
+    failed: impl Fn(RequestError) -> SyncError,
+) -> Result<Vec<TransientId>, SyncError> {
     let processed = process_bodies(pipeline, bodies, store, left, report).await;
     if processed.is_ok() {
         store.record_sync(node_hex, SystemTime::now(), bodies.len());
@@ -2043,16 +2122,18 @@ mod tests {
     };
     use crate::mesh::knocks::KnockCache;
     use crate::mesh::message::{
-        OutboundPeer, PeerKind, PeerRouting, PeerSurface, farewell_message, left_mesh_hint_when,
-        peer_lxmf_message, unix_now,
+        OutboundPeer, PeerKind, PeerRouting, PeerSurface, farewell_message, peer_lxmf_message,
+        unix_now,
     };
-    use crate::mesh::node::MeshSlot;
+    use crate::mesh::node::{MeshSlot, transport_config};
     use crate::mesh::peers::PeerSighting;
     use crate::mesh::pending::{InboundKind, InboundStore};
     use crate::mesh::propagation::{OutboundMessage, build_signed_message};
-    use crate::mesh::request::{OriginName, request_frame};
+    use crate::mesh::request::{OriginName, left_mesh_hint_when, request_frame};
     use crate::mesh::session_destination_name;
-    use crate::mesh::test_support::{TempDir, TrustList, read_source, rust_sources, siblings_of};
+    use crate::mesh::test_support::{
+        TempDir, TrustList, read_source, rust_sources, siblings_of, t_epoch, warning_naming,
+    };
     use crate::supervisor::mailbox::EnvelopePayload;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
 
@@ -2061,7 +2142,6 @@ mod tests {
     use parking_lot::Mutex;
     use rns_transport::identity_bridge::to_transport_identity;
     use rns_transport::rand_core::OsRng;
-    use rns_transport::transport::TransportConfig;
     use std::sync::{Arc, Weak};
 
     fn packed(value: &Value) -> Vec<u8> {
@@ -2103,10 +2183,6 @@ mod tests {
 
     fn id(byte: u8) -> TransientId {
         [byte; 32]
-    }
-
-    fn t(secs: u64) -> SystemTime {
-        SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
     }
 
     /// `bin 32` of `id`, as msgpack writes a 32-byte binary.
@@ -2182,7 +2258,7 @@ mod tests {
     fn list_error(value: Value) -> String {
         match parse_listed_ids(value) {
             Ok(ids) => panic!("expected a malformed list, parsed {} ids", ids.len()),
-            Err(FetchError::MalformedList(reason)) => reason,
+            Err(SyncError::MalformedList(reason)) => reason,
             Err(other) => panic!("expected MalformedList, got {other:?}"),
         }
     }
@@ -2251,11 +2327,11 @@ mod tests {
     fn bodies_refuse_anything_but_binaries_and_cap_at_the_wants() {
         assert!(matches!(
             parse_bodies(Value::Nil),
-            Err(FetchError::MalformedBodies(reason)) if reason == "not an array (nil)"
+            Err(SyncError::MalformedBodies(reason)) if reason == "not an array (nil)"
         ));
         assert!(matches!(
             parse_bodies(Value::Array(vec![Value::Binary(vec![1]), Value::Nil])),
-            Err(FetchError::MalformedBodies(reason)) if reason == "body 1 is nil, expected binary"
+            Err(SyncError::MalformedBodies(reason)) if reason == "body 1 is nil, expected binary"
         ));
         let bodies = parse_bodies(Value::Array(
             (0..MAX_WANTS_PER_FETCH + 3)
@@ -2549,6 +2625,64 @@ mod tests {
         }
     }
 
+    /// Opening a body while keeping its decrypted bytes reads every body as
+    /// `WireMessage::unpack_paper` reads it, its error texts included, and hands back the
+    /// payload's `fields` exactly as the sender encoded them.
+    #[test]
+    fn unpacking_while_keeping_the_bytes_reads_as_the_library_does() {
+        let sender = CorePrivateIdentity::new_from_rand(OsRng);
+        let recipient = CorePrivateIdentity::new_from_rand(OsRng);
+        let me = transport_identity_of(&recipient);
+        let origin = OriginName([7; crate::mesh::request::NAME_HASH_LEN]);
+        let honest = honest_body(&sender, &me, b"hello");
+        let (stamped, _, _) = stamped_body(&sender, &me, b"stamped", 4);
+        let knock = knock_body(&sender, &me, "hi", &origin);
+        for body in [&honest, &stamped, &knock] {
+            let (ours, wire) = unpack_paper_keeping_bytes(body, &recipient).unwrap();
+            let library = WireMessage::unpack_paper(body, &recipient).unwrap();
+            assert_eq!(ours.destination, library.destination);
+            assert_eq!(ours.source, library.source);
+            assert_eq!(ours.signature, library.signature);
+            assert_eq!(
+                ours.payload.to_msgpack().unwrap(),
+                library.payload.to_msgpack().unwrap()
+            );
+            let mut packed = Vec::new();
+            if let Some(fields) = &library.payload.fields {
+                rmpv::encode::write_value(&mut packed, fields).unwrap();
+            }
+            assert_eq!(
+                payload_fields(&wire),
+                library.payload.fields.is_some().then_some(packed),
+                "a minimal encoder's fields read back as it wrote them"
+            );
+        }
+
+        let mut flipped = honest.clone();
+        let middle = flipped.len() / 2;
+        flipped[middle] ^= 0x01;
+        let stranger = CorePrivateIdentity::new_from_rand(OsRng);
+        for (body, who) in [
+            (&honest[..48], &recipient),
+            (&honest[..80], &recipient),
+            (&flipped[..], &recipient),
+            (&honest[..], &stranger),
+        ] {
+            assert_eq!(
+                unpack_paper_keeping_bytes(body, who)
+                    .map(|(wire, _)| wire.source)
+                    .unwrap_err()
+                    .to_string(),
+                WireMessage::unpack_paper(body, who)
+                    .map(|wire| wire.source)
+                    .unwrap_err()
+                    .to_string(),
+                "{} bytes",
+                body.len()
+            );
+        }
+    }
+
     #[tokio::test]
     async fn garbage_bodies_are_discarded_in_bound_order_and_never_reach_the_sink() {
         let sender = CorePrivateIdentity::new_from_rand(OsRng);
@@ -2675,6 +2809,11 @@ mod tests {
         assert_eq!(delivered.content.as_deref(), Some(&b"b speaks"[..]));
         assert_eq!(delivered.title.as_deref(), Some(&b"hello"[..]));
         assert_eq!(delivered.fields, Some(Value::Map(vec![])));
+        assert_eq!(
+            delivered.raw_fields,
+            Some(vec![0x80]),
+            "the fields as the sender encoded them"
+        );
         assert_eq!(delivered.timestamp, 1_700_000_000.5);
         assert_eq!(delivered.stamp_value, None);
     }
@@ -2827,29 +2966,29 @@ mod tests {
     fn deferrals_evict_the_longest_deferred_past_capacity_and_log_it() {
         install_log_collector();
         let tmp = TempDir::new("fetch-deferred-cap");
-        let mut store = store_at(&tmp, t(1));
+        let mut store = store_at(&tmp, t_epoch(1));
         let mut ids = Vec::new();
         for i in 0..MAX_DEFERRED_IDS {
             let mut id = [0u8; 32];
             id[..8].copy_from_slice(&(i as u64).to_be_bytes());
             assert_eq!(
-                store.defer(id, t(1_000 + i as u64), false),
+                store.defer(id, t_epoch(1_000 + i as u64), false),
                 Deferral::Retry { attempts: 1 }
             );
             ids.push(id);
         }
         // A repeat keeps its first sighting, so it is still the oldest.
         assert_eq!(
-            store.defer(ids[0], t(9_000), false),
+            store.defer(ids[0], t_epoch(9_000), false),
             Deferral::Retry { attempts: 2 }
         );
         assert_eq!(
             store.deferral_of(&ids[0]).map(|d| d.first_seen_at),
-            Some(t(1_000))
+            Some(t_epoch(1_000))
         );
 
         assert_eq!(
-            store.defer(id(0xff), t(9_001), false),
+            store.defer(id(0xff), t_epoch(9_001), false),
             Deferral::Retry { attempts: 1 }
         );
 
@@ -3332,21 +3471,21 @@ mod tests {
         let tmp = TempDir::new("fetch-lock");
         let store_path = tmp.path.join("mesh").join("propagation.json");
         let lock_path = store_path.with_added_extension("lock");
-        let first = FetchLock::acquire(&store_path).unwrap();
+        let first = FetchLock::acquire(&tmp.path).unwrap();
         assert!(lock_path.is_file());
 
-        let contended = FetchLock::acquire(&store_path).err().unwrap();
-        let FetchError::HeldByOtherProcess { path, .. } = &contended else {
+        let contended = FetchLock::acquire(&tmp.path).err().unwrap();
+        let SyncError::HeldByOtherProcess { path, .. } = &contended else {
             panic!("{contended:?}");
         };
         assert_eq!(path, &lock_path);
         let text = contended.to_string();
         assert!(text.contains("another Coyote process"), "{text}");
         assert!(text.contains(&lock_path.display().to_string()), "{text}");
-        assert_ne!(text, FetchError::AlreadyRunning.to_string());
+        assert_ne!(text, SyncError::AlreadyRunning.to_string());
 
         drop(first);
-        FetchLock::acquire(&store_path).unwrap();
+        FetchLock::acquire(&tmp.path).unwrap();
     }
 
     // LockFileEx is mandatory: on Windows a second handle cannot read the locked region, so
@@ -3356,12 +3495,12 @@ mod tests {
     fn fetch_lock_refusal_names_the_holder_pid() {
         let tmp = TempDir::new("fetch-lock-pid");
         let store_path = tmp.path.join("mesh").join("propagation.json");
-        let _first = FetchLock::acquire(&store_path).unwrap();
+        let _first = FetchLock::acquire(&tmp.path).unwrap();
 
-        let contended = FetchLock::acquire(&store_path).err().unwrap();
+        let contended = FetchLock::acquire(&tmp.path).err().unwrap();
         assert_eq!(
             contended,
-            FetchError::HeldByOtherProcess {
+            SyncError::HeldByOtherProcess {
                 path: store_path.with_added_extension("lock"),
                 pid: Some(std::process::id()),
             }
@@ -3373,23 +3512,169 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn fetch_lock_file_and_a_directory_it_creates_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let tmp = TempDir::new("fetch-lock-mode");
+        let store_path = tmp.path.join("mesh").join("propagation.json");
+        let mode_of = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o777;
+
+        let _lock = FetchLock::acquire(&tmp.path).unwrap();
+
+        assert_eq!(mode_of(&store_path.with_added_extension("lock")), 0o600);
+        assert_eq!(mode_of(store_path.parent().unwrap()), 0o700);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fetch_lock_refuses_a_symlinked_lock_file() {
+        let tmp = TempDir::new("fetch-lock-symlink");
+        let store_path = tmp.path.join("mesh").join("propagation.json");
+        let lock_path = store_path.with_added_extension("lock");
+        let target = tmp.path.join("elsewhere.lock");
+        fs::write(&target, "").unwrap();
+        fs::create_dir_all(store_path.parent().unwrap()).unwrap();
+        std::os::unix::fs::symlink(&target, &lock_path).unwrap();
+
+        let err = FetchLock::acquire(&tmp.path).err().unwrap();
+
+        assert_eq!(
+            err,
+            SyncError::Store(format!(
+                "{} is a symlink; expected a regular file",
+                lock_path.display()
+            ))
+        );
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "The propagation fetch state could not be written: {} is a symlink; expected a regular file",
+                lock_path.display()
+            )
+        );
+        assert_eq!(fs::read_to_string(&target).unwrap(), "");
+    }
+
+    #[test]
+    fn fetch_lock_refuses_without_waiting_for_the_holder() {
+        let tmp = TempDir::new("fetch-lock-no-wait");
+        let held = FetchLock::acquire(&tmp.path).unwrap();
+
+        let (sent, refusals) = std::sync::mpsc::channel();
+        let contender = std::thread::spawn({
+            let cache_dir = tmp.path.clone();
+            move || sent.send(FetchLock::acquire(&cache_dir).err()).unwrap()
+        });
+        let refused = refusals.recv_timeout(Duration::from_secs(10));
+        drop(held);
+        contender.join().unwrap();
+
+        let refused = refused.expect("a held fetch lock is refused while it is still held");
+        assert!(
+            matches!(refused, Some(SyncError::HeldByOtherProcess { .. })),
+            "{refused:?}"
+        );
+    }
+
+    #[test]
+    fn fetch_lock_failures_name_the_step_that_failed() {
+        let tmp = TempDir::new("fetch-lock-failures");
+        let mesh = tmp.path.join("mesh");
+        fs::write(&mesh, "").unwrap();
+        let err = FetchLock::acquire(&tmp.path).err().unwrap();
+        let SyncError::Store(reason) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            reason.starts_with(&format!("create directory '{}': ", mesh.display())),
+            "{reason}"
+        );
+
+        fs::remove_file(&mesh).unwrap();
+        let store_path = mesh.join("propagation.json");
+        let lock_path = store_path.with_added_extension("lock");
+        fs::create_dir_all(&lock_path).unwrap();
+        let err = FetchLock::acquire(&tmp.path).err().unwrap();
+        let SyncError::Store(reason) = &err else {
+            panic!("{err:?}");
+        };
+        assert!(
+            reason.starts_with(&format!("open '{}': ", lock_path.display())),
+            "{reason}"
+        );
+    }
+
+    #[test]
+    fn a_store_opened_through_the_fetch_lock_holds_it_until_the_store_drops() {
+        let tmp = TempDir::new("fetch-store-open-locked");
+        let lock = FetchLock::acquire(&tmp.path).unwrap();
+
+        let store = FetchStore::open_locked(lock, SystemTime::now()).unwrap();
+
+        assert_eq!(store.path, tmp.path.join("mesh").join("propagation.json"));
+        assert!(matches!(
+            FetchLock::acquire(&tmp.path),
+            Err(SyncError::HeldByOtherProcess { .. })
+        ));
+        drop(store);
+        FetchLock::acquire(&tmp.path).unwrap();
+    }
+
+    #[test]
+    fn production_mesh_code_loads_the_propagation_store_only_under_the_fetch_lock() {
+        use crate::source_scan::{crate_relative, production_code, rust_files};
+        let mesh = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("mesh");
+        let mut unlocked_loads = Vec::new();
+        for path in rust_files(&[&mesh]) {
+            for (index, line) in production_code(&path).iter().enumerate() {
+                if line.contains("FetchStore::load(") {
+                    unlocked_loads.push(format!("{}:{}", crate_relative(&path), index + 1));
+                }
+            }
+        }
+        assert!(
+            unlocked_loads.is_empty(),
+            "production code loads the propagation store without the fetch lock: {unlocked_loads:?}"
+        );
+
+        let code = production_code(&mesh.join("propagation_fetch.rs"));
+        let load = code
+            .iter()
+            .position(|line| line.contains("pub(crate) fn load(path: PathBuf, now: SystemTime)"))
+            .expect("the scan reaches the unlocked loader");
+        let gate = code[..load]
+            .iter()
+            .rev()
+            .find(|line| !line.trim().is_empty());
+        assert_eq!(
+            gate.map(|line| line.trim()),
+            Some("#[cfg(test)]"),
+            "the unlocked loader is test-only, so no production build can call it"
+        );
+    }
+
     #[test]
     fn dedup_evicts_the_oldest_past_capacity_and_logs_it() {
         install_log_collector();
         let tmp = TempDir::new("fetch-dedup-cap");
-        let mut store = store_at(&tmp, t(1));
+        let mut store = store_at(&tmp, t_epoch(1));
         let mut ids = Vec::new();
         for i in 0..DEDUP_CAPACITY {
             let mut id = [0u8; 32];
             id[..8].copy_from_slice(&(i as u64).to_be_bytes());
-            assert!(store.insert(id, t(1_000 + i as u64)));
+            assert!(store.insert(id, t_epoch(1_000 + i as u64)));
             ids.push(id);
         }
         // A repeat keeps its first `seen_at`, so it is still the oldest.
-        assert!(!store.insert(ids[0], t(9_000)));
+        assert!(!store.insert(ids[0], t_epoch(9_000)));
         assert_eq!(store.len(), DEDUP_CAPACITY);
 
-        assert!(store.insert(id(0xff), t(9_001)));
+        assert!(store.insert(id(0xff), t_epoch(9_001)));
 
         assert_eq!(store.len(), DEDUP_CAPACITY);
         assert!(!store.contains(&ids[0]));
@@ -3408,20 +3693,23 @@ mod tests {
     #[test]
     fn dedup_forgets_past_the_horizon_on_insert_and_on_load() {
         let tmp = TempDir::new("fetch-dedup-horizon");
-        let mut store = store_at(&tmp, t(1_000));
-        assert!(store.insert(id(1), t(1_000)));
-        assert!(store.insert(id(2), t(1_000) + DEDUP_HORIZON - Duration::from_secs(1)));
+        let mut store = store_at(&tmp, t_epoch(1_000));
+        assert!(store.insert(id(1), t_epoch(1_000)));
+        assert!(store.insert(
+            id(2),
+            t_epoch(1_000) + DEDUP_HORIZON - Duration::from_secs(1)
+        ));
         assert!(store.contains(&id(1)));
 
-        assert!(store.insert(id(3), t(1_000) + DEDUP_HORIZON));
+        assert!(store.insert(id(3), t_epoch(1_000) + DEDUP_HORIZON));
         assert!(!store.contains(&id(1)), "exactly at the horizon is expired");
         assert!(store.contains(&id(2)));
         store.persist().unwrap();
 
-        let reloaded = store_at(&tmp, t(1_000) + DEDUP_HORIZON);
+        let reloaded = store_at(&tmp, t_epoch(1_000) + DEDUP_HORIZON);
         assert!(reloaded.contains(&id(2)));
         assert!(reloaded.contains(&id(3)));
-        let later = store_at(&tmp, t(1_000) + DEDUP_HORIZON * 2);
+        let later = store_at(&tmp, t_epoch(1_000) + DEDUP_HORIZON * 2);
         assert!(!later.contains(&id(2)));
         assert!(!later.contains(&id(3)));
         assert_eq!(later.len(), 0);
@@ -3431,18 +3719,18 @@ mod tests {
     fn store_survives_a_reopen_in_the_documented_layout() {
         let tmp = TempDir::new("fetch-store-reopen");
         let path = tmp.path.join("mesh").join("propagation.json");
-        let mut store = store_at(&tmp, t(5_000));
-        assert!(store.insert(id(0xab), t(5_000)));
-        assert!(store.record_delivered(id(0xcd), t(5_000)));
+        let mut store = store_at(&tmp, t_epoch(5_000));
+        assert!(store.insert(id(0xab), t_epoch(5_000)));
+        assert!(store.record_delivered(id(0xcd), t_epoch(5_000)));
         assert_eq!(
-            store.defer(id(0xef), t(4_999), true),
+            store.defer(id(0xef), t_epoch(4_999), true),
             Deferral::Retry { attempts: 1 }
         );
         assert_eq!(
-            store.defer(id(0xef), t(5_000), false),
+            store.defer(id(0xef), t_epoch(5_000), false),
             Deferral::Retry { attempts: 2 }
         );
-        store.record_sync("cafe", t(5_001), 3);
+        store.record_sync("cafe", t_epoch(5_001), 3);
         store.persist().unwrap();
         assert_eq!(
             siblings_of(&path),
@@ -3469,7 +3757,7 @@ mod tests {
         assert_eq!(json["cursor"]["last_synced_at"], "1970-01-01T01:23:21Z");
         assert_eq!(json["cursor"]["last_received"], 3);
 
-        let reloaded = store_at(&tmp, t(5_002));
+        let reloaded = store_at(&tmp, t_epoch(5_002));
         assert!(reloaded.contains(&id(0xab)));
         assert!(!reloaded.contains(&id(0xac)));
         assert!(reloaded.was_delivered(&id(0xcd)));
@@ -3479,7 +3767,7 @@ mod tests {
             reloaded.deferral_of(&id(0xef)),
             Some(Deferred {
                 attempts: 2,
-                first_seen_at: t(4_999),
+                first_seen_at: t_epoch(4_999),
                 asked: true,
             })
         );
@@ -3488,71 +3776,10 @@ mod tests {
             reloaded.cursor(),
             Some(&SyncCursor {
                 node: "cafe".to_string(),
-                last_synced_at: t(5_001),
+                last_synced_at: t_epoch(5_001),
                 last_received: 3,
             })
         );
-    }
-
-    #[test]
-    fn store_from_a_newer_coyote_is_refused_by_name() {
-        let tmp = TempDir::new("fetch-store-version");
-        let path = tmp.path.join("propagation.json");
-        fs::write(
-            &path,
-            r#"{"version": 2, "seen": [], "cursor": null, "extra": 1}"#,
-        )
-        .unwrap();
-
-        let err = match FetchStore::load(path.clone(), t(1)) {
-            Ok(_) => panic!("a version 2 file must be refused"),
-            Err(err) => err,
-        };
-
-        assert_eq!(
-            err,
-            FetchError::StoreVersion {
-                path: path.clone(),
-                found: 2
-            }
-        );
-        let text = err.to_string();
-        assert!(text.contains(&path.display().to_string()), "{text}");
-        assert!(text.contains("version 2"), "{text}");
-        assert!(text.contains("version 1"), "{text}");
-        assert!(text.contains("upgrade Coyote"), "{text}");
-        assert!(text.contains("move the file aside"), "{text}");
-        assert!(path.exists(), "a refused file is left where it is");
-    }
-
-    #[test]
-    fn store_from_before_the_baseline_is_refused_as_having_no_migration() {
-        let tmp = TempDir::new("fetch-store-older");
-        let path = tmp.path.join("propagation.json");
-        fs::write(
-            &path,
-            r#"{"version": 0, "seen": [], "delivered": [], "deferred": [], "cursor": null}"#,
-        )
-        .unwrap();
-
-        let err = match FetchStore::load(path.clone(), t(1)) {
-            Ok(_) => panic!("a version 0 file must be refused"),
-            Err(err) => err,
-        };
-
-        assert_eq!(
-            err,
-            FetchError::StoreVersion {
-                path: path.clone(),
-                found: 0
-            }
-        );
-        let text = err.to_string();
-        assert!(text.contains("version 0"), "{text}");
-        assert!(text.contains("no migration"), "{text}");
-        assert!(text.contains("move the file aside"), "{text}");
-        assert!(!text.contains("upgrade Coyote"), "{text}");
-        assert!(path.exists(), "a refused file is left where it is");
     }
 
     fn assert_set_aside(tag: &str, bytes: &[u8], what: &str) {
@@ -3562,7 +3789,7 @@ mod tests {
         let aside = tmp.path.join("propagation.json.corrupt");
         fs::write(&path, bytes).unwrap();
 
-        let store = FetchStore::load(path.clone(), t(1)).expect("cache never blocks a fetch");
+        let store = FetchStore::load(path.clone(), t_epoch(1)).expect("cache never blocks a fetch");
 
         assert_eq!(store.len(), 0);
         assert_eq!(store.cursor(), None);
@@ -3579,21 +3806,6 @@ mod tests {
 
     #[test]
     fn garbage_and_malformed_stores_are_set_aside() {
-        assert_set_aside(
-            "fetch-store-garbage",
-            b"{not json",
-            &unversioned_cause(PROPAGATION_STORE_VERSION),
-        );
-        assert_set_aside(
-            "fetch-store-unversioned",
-            br#"{"seen": [], "delivered": [], "deferred": [], "cursor": null}"#,
-            &unversioned_cause(PROPAGATION_STORE_VERSION),
-        );
-        assert_set_aside(
-            "fetch-store-bad-id",
-            br#"{"version": 1, "seen": [{"transient_id": "zz", "seen_at": "1970-01-01T00:00:01Z"}], "delivered": [], "deferred": [], "cursor": null}"#,
-            "holds a transient id that is not 64 hex digits: 'zz'",
-        );
         assert_set_aside(
             "fetch-store-bad-message-id",
             br#"{"version": 1, "seen": [], "delivered": [{"message_id": "zz", "delivered_at": "1970-01-01T00:00:01Z"}], "deferred": [], "cursor": null}"#,
@@ -3614,11 +3826,175 @@ mod tests {
             long.as_bytes(),
             &format!("'{}...'", "f".repeat(80)),
         );
-        assert_set_aside(
-            "fetch-store-unknown-field",
-            br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": null, "later": true}"#,
-            "is not a version-1 propagation fetch state",
+    }
+
+    fn set_aside_text(what: &str) -> String {
+        format!(
+            "Propagation fetch state '{{path}}' {what}. Starting with an empty store; already fetched messages may be delivered again. The file is kept at '{{aside}}'."
+        )
+    }
+
+    #[test]
+    fn each_set_aside_warning_reads_in_full() {
+        install_log_collector();
+        let unversioned = "has no readable `version` field, so its shape is unknown; this Coyote writes version 1";
+        for (tag, bytes, what) in [
+            (
+                "fetch-store-full-empty",
+                b"".as_slice(),
+                format!("{unversioned}: EOF while parsing a value at line 1 column 0"),
+            ),
+            (
+                "fetch-store-full-garbage",
+                b"{not json",
+                format!("{unversioned}: key must be a string at line 1 column 2"),
+            ),
+            (
+                "fetch-store-full-unversioned",
+                br#"{"seen": []}"#,
+                format!("{unversioned}: missing field `version` at line 1 column 12"),
+            ),
+            (
+                "fetch-store-full-unknown-field",
+                br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": null, "later": true}"#,
+                "is not a version-1 propagation fetch state: unknown field `later`, expected one of `version`, `seen`, `delivered`, `deferred`, `cursor` at line 1 column 83".to_string(),
+            ),
+            (
+                "fetch-store-full-bad-id",
+                br#"{"version": 1, "seen": [{"transient_id": "zz", "seen_at": "1970-01-01T00:00:01Z"}], "delivered": [], "deferred": [], "cursor": null}"#,
+                "holds a transient id that is not 64 hex digits: 'zz'".to_string(),
+            ),
+            (
+                "fetch-store-full-bad-cursor-time",
+                br#"{"version": 1, "seen": [], "delivered": [], "deferred": [], "cursor": {"node": "n", "last_synced_at": "later", "last_received": 0}}"#,
+                "holds a last_synced_at that is not RFC 3339: 'later'".to_string(),
+            ),
+        ] {
+            let tmp = TempDir::new(tag);
+            let path = tmp.path.join("propagation.json");
+            fs::write(&path, bytes).unwrap();
+
+            let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+            assert_eq!(store.len(), 0);
+            assert_eq!(store.cursor(), None);
+            assert!(!path.exists(), "the unusable file is moved aside");
+            assert_eq!(fs::read(path.with_extension("json.corrupt")).unwrap(), bytes);
+            assert_eq!(
+                warning_naming("Propagation fetch state", &path),
+                set_aside_text(&what)
+            );
+        }
+    }
+
+    /// One bad record makes the whole file unusable: the good records beside it are not
+    /// kept.
+    #[test]
+    fn a_bad_record_sets_the_whole_store_aside() {
+        install_log_collector();
+        let tmp = TempDir::new("fetch-store-one-bad-record");
+        let path = tmp.path.join("propagation.json");
+        let good = "1".repeat(64);
+        fs::write(
+            &path,
+            format!(
+                r#"{{"version": 1, "seen": [{{"transient_id": "{good}", "seen_at": "1970-01-01T00:00:01Z"}}, {{"transient_id": "zz", "seen_at": "1970-01-01T00:00:01Z"}}], "delivered": [], "deferred": [], "cursor": null}}"#
+            ),
+        )
+        .unwrap();
+
+        let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert!(!store.contains(&[0x11; 32]));
+        assert!(!path.exists());
+    }
+
+    #[test]
+    fn a_store_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("fetch-store-full-unreadable");
+        let path = tmp.path.join("propagation.json");
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert!(path.with_extension("json.corrupt").is_dir());
+        assert_eq!(
+            warning_naming("Propagation fetch state", &path),
+            set_aside_text(&format!("could not be read: {cause}"))
         );
+    }
+
+    /// A rename that fails leaves the file where it was, warned about, and the fetch
+    /// still starts with an empty store.
+    #[test]
+    fn a_failed_move_aside_warning_reads_in_full() {
+        install_log_collector();
+        let tmp = TempDir::new("fetch-store-full-stuck");
+        let path = tmp.path.join("propagation.json");
+        let aside = path.with_extension("json.corrupt");
+        fs::create_dir_all(aside.join("occupied")).unwrap();
+        let probe = tmp.path.join("probe");
+        fs::write(&probe, b"").unwrap();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
+        fs::write(&path, b"{not json").unwrap();
+
+        let store = FetchStore::load(path.clone(), t_epoch(1)).unwrap();
+
+        assert_eq!(store.len(), 0);
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        assert_eq!(
+            warning_naming("Propagation fetch state", &path),
+            set_aside_text(
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2"
+            )
+        );
+        assert_eq!(
+            warning_naming("Failed to move the unusable propagation fetch state", &path),
+            format!(
+                "Failed to move the unusable propagation fetch state '{{path}}' to '{{aside}}': {cause}"
+            )
+        );
+    }
+
+    #[test]
+    fn each_version_refusal_reads_in_full() {
+        for (found, cause) in [
+            (2, "A newer Coyote wrote it: upgrade Coyote to read it."),
+            (
+                0,
+                "It predates this layout and no migration exists for versions before 1.",
+            ),
+        ] {
+            let tmp = TempDir::new("fetch-store-full-version");
+            let path = tmp.path.join("propagation.json");
+            fs::write(&path, format!(r#"{{"version": {found}}}"#)).unwrap();
+
+            let err = match FetchStore::load(path.clone(), t_epoch(1)) {
+                Ok(_) => panic!("a version {found} store must be refused"),
+                Err(err) => err,
+            };
+
+            assert_eq!(
+                err,
+                SyncError::StoreVersion {
+                    path: path.clone(),
+                    found
+                }
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "Mesh propagation fetch state '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
+                    path.display()
+                )
+            );
+            assert!(path.exists(), "a refused file is left where it is");
+        }
     }
 
     #[test]
@@ -3643,7 +4019,7 @@ mod tests {
         );
         fs::write(&path, bytes.as_bytes()).unwrap();
 
-        let store = FetchStore::load(path.clone(), t(10))
+        let store = FetchStore::load(path.clone(), t_epoch(10))
             .expect("a version-1 propagation store still loads");
 
         assert_eq!(store.len(), 1, "the seen id survives the load");
@@ -3676,13 +4052,13 @@ mod tests {
         );
         assert_eq!(
             no_identity,
-            FetchError::NodeSawNoIdentity {
+            SyncError::NodeSawNoIdentity {
                 node: "node1".to_string()
             }
         );
         assert_eq!(
             no_access,
-            FetchError::NodeRefusedAccess {
+            SyncError::NodeRefusedAccess {
                 node: "node1".to_string(),
                 identity_hash: "id1".to_string()
             }
@@ -3698,11 +4074,11 @@ mod tests {
                 "i",
                 None
             ),
-            FetchError::NodeRefused(RefusalCode::Throttled)
+            SyncError::NodeRefused(RefusalCode::Throttled)
         );
         assert_eq!(
             link_error(RequestError::LinkClosed, "n", "i", None),
-            FetchError::Link(RequestError::LinkClosed)
+            SyncError::Link(RequestError::LinkClosed)
         );
     }
 
@@ -3719,7 +4095,7 @@ mod tests {
         );
         assert_eq!(
             silent,
-            FetchError::ListUnanswered {
+            SyncError::ListUnanswered {
                 node: "9af2fd91".to_string(),
                 after: FETCH_REQUEST_TIMEOUT,
             }
@@ -3730,7 +4106,7 @@ mod tests {
         );
         assert_eq!(
             round_one_error(RequestError::Refused(RefusalCode::NoAccess), "n", "i", None),
-            FetchError::NodeRefusedAccess {
+            SyncError::NodeRefusedAccess {
                 node: "n".to_string(),
                 identity_hash: "i".to_string(),
             },
@@ -3739,7 +4115,7 @@ mod tests {
         let closed = round_one_error(RequestError::LinkClosed, "9af2fd91", "id1", None);
         assert_eq!(
             closed,
-            FetchError::ListLinkClosed {
+            SyncError::ListLinkClosed {
                 node: "9af2fd91".to_string(),
             }
         );
@@ -3764,14 +4140,14 @@ mod tests {
         ] {
             assert_eq!(
                 round_one_error(not_silence.clone(), "n", "i", None),
-                FetchError::Link(not_silence)
+                SyncError::Link(not_silence)
             );
         }
     }
 
     #[test]
     fn a_local_timeout_in_a_fetch_says_it_was_this_node_not_the_propagation_node() {
-        let text = FetchError::Link(RequestError::LocalTimeout {
+        let text = SyncError::Link(RequestError::LocalTimeout {
             path: GET_PATH.to_string(),
             after: FETCH_REQUEST_TIMEOUT,
         })
@@ -3796,7 +4172,7 @@ mod tests {
         let err = fetch_error(never_linked.clone(), "9af2fd91", "id1", every);
         assert_eq!(
             err,
-            FetchError::ListLinkTimeout {
+            SyncError::ListLinkTimeout {
                 node: "9af2fd91".to_string(),
                 after: Duration::from_secs(10),
                 retry_every: every,
@@ -3969,17 +4345,14 @@ mod tests {
         let tmp = TempDir::new("fetch-keys-guard");
         let peers = PeerTable::load(tmp.path.join("peers.json"), SystemTime::now()).unwrap();
         let identity = TransportIdentity::new_from_rand(OsRng);
-        let transport = Transport::new(TransportConfig::new("t", &identity, false));
+        let transport = Transport::new(transport_config("t", &identity, false));
         // 32 bytes whose first two are one character: upstream's parser slices the string
         // by byte and panics on it, as it does on 32 ASCII non-hex bytes.
         let non_ascii = format!("\u{e9}{}", "0".repeat(30));
         assert_eq!(non_ascii.len(), 32);
         assert_eq!(canonical_hash(&non_ascii), None);
         let unknown_but_valid = identity.as_identity().address_hash.to_hex_string();
-        for (i, destination_hash) in [non_ascii, "zz".repeat(16), unknown_but_valid.clone()]
-            .into_iter()
-            .enumerate()
-        {
+        for destination_hash in [non_ascii, "zz".repeat(16), unknown_but_valid.clone()] {
             peers.observe(
                 PeerSighting {
                     destination_hash,
@@ -3988,7 +4361,6 @@ mod tests {
                     public_key: None,
                     display_name: None,
                     protocol_version: 1,
-                    hops: i as u8,
                 },
                 SystemTime::now(),
             );
@@ -4571,16 +4943,16 @@ mod tests {
         use crate::mesh::announce::AnnounceAppData;
         use crate::mesh::identity::load_or_mint_identity;
         use crate::mesh::mesh_cache_dir;
-        use crate::mesh::node::{MeshRuntime, MeshSlot, NodeOptions};
+        use crate::mesh::node::{MeshRuntime, MeshSlot};
         use crate::mesh::propagation_nodes::{PROPAGATION_NODE_TABLE_FILE, PropagationNodeTable};
-        use crate::mesh::request::network::{request_sent_as, request_went_as};
         use crate::mesh::request::{NAME_HASH_LEN, SizeBranch};
+        use crate::mesh::test_support::network::{request_sent_as, request_went_as};
         use crate::mesh::test_support::{
-            Connector, FakeNode, INTEROP_TIMEOUT, LEGACY_LINK_MTU, POLL, StartedRuntime,
-            mesh_paths, private_config, started_runtime, started_runtime_on, wait_until,
+            Connector, FakeNode, INTEROP_TIMEOUT, LEGACY_LINK_MTU, POLL, StartedRuntime, TestNode,
+            TestNodeAttempt, mesh_paths, started_runtime, started_runtime_on, wait_until,
         };
 
-        use rns_transport::destination::DestinationName;
+        use rns_transport::destination::{DestinationDesc, DestinationName};
         use rns_transport::identity::PrivateIdentity as TransportIdentity;
         use rns_transport::identity_bridge::to_transport_private_identity;
         use rns_transport::iface::InterfaceSharedConfig;
@@ -4592,6 +4964,27 @@ mod tests {
         /// Ceiling on one whole fetch against the fake node: a link, an identify and up to
         /// three rounds over loopback.
         const FETCH_DEADLINE: Duration = Duration::from_secs(30);
+
+        /// Files `destination` in the propagation node table under `cache_dir`, as an
+        /// earlier run that heard it announce would have left it.
+        fn persist_propagation_node(cache_dir: &Path, destination: DestinationDesc) {
+            let persisted = PropagationNodeTable::load(
+                mesh_cache_dir(cache_dir).join(PROPAGATION_NODE_TABLE_FILE),
+                SystemTime::now(),
+            )
+            .unwrap();
+            persisted.observe(
+                PropagationNode {
+                    destination,
+                    stamp_cost: 0,
+                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
+                    propagation_enabled: true,
+                },
+                1,
+                SystemTime::now(),
+            );
+            persisted.persist_if_dirty().unwrap();
+        }
 
         /// Our side: a `Connector` joined to the fake, the fake as the `PropagationNode` its
         /// announce described, and a peer table, trust list, store path and sink of its own.
@@ -4699,7 +5092,7 @@ mod tests {
             }
 
             /// One fetch on a store reopened from disk, as `fetch_propagated` does each time.
-            async fn fetch(&self) -> Result<FetchReport, FetchError> {
+            async fn fetch(&self) -> Result<FetchReport, SyncError> {
                 self.fetch_within(INTEROP_TIMEOUT).await
             }
 
@@ -4707,7 +5100,7 @@ mod tests {
             async fn fetch_within(
                 &self,
                 request_timeout: Duration,
-            ) -> Result<FetchReport, FetchError> {
+            ) -> Result<FetchReport, SyncError> {
                 let mut store = self.store();
                 let options = FetchOptions {
                     link_timeout: DEFAULT_LINK_TIMEOUT,
@@ -4937,14 +5330,14 @@ mod tests {
             let no_identity = fetcher.fetch().await.unwrap_err();
             assert_eq!(
                 no_identity,
-                FetchError::NodeSawNoIdentity { node: node.clone() }
+                SyncError::NodeSawNoIdentity { node: node.clone() }
             );
 
             fake.script.reply_with([Value::from(0xf1u8)]);
             let no_access = fetcher.fetch().await.unwrap_err();
             assert_eq!(
                 no_access,
-                FetchError::NodeRefusedAccess {
+                SyncError::NodeRefusedAccess {
                     node,
                     identity_hash: ours.clone(),
                 }
@@ -4981,7 +5374,7 @@ mod tests {
 
             assert_eq!(
                 err,
-                FetchError::ListUnanswered {
+                SyncError::ListUnanswered {
                     node: node.clone(),
                     after,
                 }
@@ -5041,7 +5434,7 @@ mod tests {
             fake.script.reply_with([Value::from(0xf1u8)]);
             assert_eq!(
                 fetcher.fetch().await.unwrap_err(),
-                FetchError::NodeRefusedAccess {
+                SyncError::NodeRefusedAccess {
                     node,
                     identity_hash: identity_hex(&fetcher.identity()),
                 }
@@ -5078,7 +5471,7 @@ mod tests {
                 .unwrap_err();
 
             assert!(
-                matches!(err, FetchError::Link(RequestError::Timeout { .. })),
+                matches!(err, SyncError::Link(RequestError::Timeout { .. })),
                 "{err:?}"
             );
             assert_eq!(fake.script.seen().len(), 2, "the list and the get went out");
@@ -5365,7 +5758,6 @@ mod tests {
                     public_key: None,
                     display_name: Some("Sender".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -5423,7 +5815,6 @@ mod tests {
                     public_key: None,
                     display_name: Some("Sender".to_string()),
                     protocol_version: 1,
-                    hops: 1,
                 },
                 SystemTime::now(),
             );
@@ -5603,12 +5994,12 @@ mod tests {
                 &Mutex::default(),
                 &mut report,
                 &fake.hex(),
-                FetchError::Link,
+                SyncError::Link,
             )
             .await
             .unwrap_err();
             assert!(
-                matches!(err, FetchError::Link(RequestError::LocalTimeout { .. })),
+                matches!(err, SyncError::Link(RequestError::LocalTimeout { .. })),
                 "{err:?}"
             );
             assert_eq!((report.delivered, report.deferred), (1, 0));
@@ -5695,7 +6086,7 @@ mod tests {
                 matches!(&err, RequestError::LocalTimeout { path, .. } if path == GET_PATH),
                 "{err:?}"
             );
-            let text = FetchError::Link(err).to_string();
+            let text = SyncError::Link(err).to_string();
             assert!(!text.contains("did not answer"), "{text}");
 
             let keys =
@@ -5776,11 +6167,18 @@ mod tests {
                 .await
                 .expect("a fetch with no node must return at once")
                 .unwrap_err();
-            assert_eq!(err, FetchError::NoPropagationNode);
+            assert_eq!(
+                err,
+                SyncError::NoPropagationNode(NodeSelectionError::NoPropagationNode)
+            );
             assert!(
                 err.to_string()
                     .starts_with("No LXMF propagation node has announced itself on the mesh yet"),
                 "{err}"
+            );
+            assert_eq!(
+                err.to_string(),
+                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the local rnsd reaches one"
             );
             assert_eq!(sink.count(), 0);
 
@@ -5794,17 +6192,15 @@ mod tests {
         async fn the_runtime_fetches_from_the_node_it_heard_and_stopping_it_cancels_a_fetch() {
             // A `MeshRuntime` joins with `TcpClient`'s default MTU, so the fake matches it.
             let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
-            let tmp = TempDir::new("fetch-net-runtime");
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &private_config(fake.listener.port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
+            let TestNodeAttempt {
+                tmp,
+                session: _session,
+                result,
+            } = TestNode::new("fetch-net-runtime")
+                .rnsd_port(fake.listener.port)
+                .try_start()
+                .await;
+            let runtime = result.unwrap();
             fake.announce().await;
             wait_until("the runtime to file the propagation node", || {
                 runtime.propagation_nodes().select().is_ok()
@@ -5856,7 +6252,7 @@ mod tests {
             .await;
             assert_eq!(
                 runtime.fetch_propagated(&*sink).await.unwrap_err(),
-                FetchError::AlreadyRunning
+                SyncError::AlreadyRunning
             );
             let slot = Arc::new(MeshSlot::default());
             slot.install(runtime.clone()).unwrap();
@@ -5865,7 +6261,7 @@ mod tests {
                 .await
                 .expect("stopping the node must end the fetch")
                 .unwrap();
-            assert_eq!(outcome, Err(FetchError::Cancelled));
+            assert_eq!(outcome, Err(SyncError::Cancelled));
             assert_eq!(sink.count(), 0);
 
             fake.stop().await;
@@ -5874,32 +6270,17 @@ mod tests {
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_fresh_runtime_fetches_from_the_persisted_node_without_hearing_it_announce() {
             let fake = FakeNode::listen_with_mtu(TcpServer::DEFAULT_CLIENT_MTU).await;
-            let tmp = TempDir::new("fetch-net-persisted-node");
-            let table_path =
-                mesh_cache_dir(&tmp.path.join("cache")).join(PROPAGATION_NODE_TABLE_FILE);
-            let persisted = PropagationNodeTable::load(table_path, SystemTime::now()).unwrap();
-            persisted.observe(
-                PropagationNode {
-                    destination: fake.listener.desc,
-                    stamp_cost: 0,
-                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
-                    propagation_enabled: true,
-                },
-                1,
-                SystemTime::now(),
-            );
-            persisted.persist_if_dirty().unwrap();
-
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &private_config(fake.listener.port),
-                true,
-                &mut session,
-                mesh_paths(&tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
+            let destination = fake.listener.desc;
+            let TestNodeAttempt {
+                tmp: _tmp,
+                session: _session,
+                result,
+            } = TestNode::new("fetch-net-persisted-node")
+                .rnsd_port(fake.listener.port)
+                .prepare(move |paths| persist_propagation_node(&paths.cache_dir, destination))
+                .try_start()
+                .await;
+            let runtime = result.unwrap();
             let selected = runtime.propagation_nodes().select().unwrap();
             assert_eq!(
                 selected.destination.address_hash.to_hex_string(),
@@ -5933,41 +6314,25 @@ mod tests {
             let a_identity = transport_identity_of(&a_core);
             let a_destination = a.runtime.destination_hash().await;
 
-            let b_tmp = TempDir::new("fetch-net-restart-b");
-            TrustList::default()
-                .identity(&identity_hex(&a_identity), true)
-                .write(&b_tmp.path.join("config"));
-            let persisted = PropagationNodeTable::load(
-                mesh_cache_dir(&b_tmp.path.join("cache")).join(PROPAGATION_NODE_TABLE_FILE),
-                SystemTime::now(),
-            )
-            .unwrap();
-            persisted.observe(
-                PropagationNode {
-                    destination: fake.listener.desc,
-                    stamp_cost: 0,
-                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
-                    propagation_enabled: true,
-                },
-                1,
-                SystemTime::now(),
-            );
-            persisted.persist_if_dirty().unwrap();
-            let mut session = Session::default();
-            let runtime = MeshRuntime::start(
-                &private_config(fake.listener.port),
-                true,
-                &mut session,
-                mesh_paths(&b_tmp),
-                NodeOptions::default(),
-            )
-            .await
-            .unwrap();
+            let trusted = TrustList::default().identity(&identity_hex(&a_identity), true);
+            let destination = fake.listener.desc;
+            let TestNodeAttempt {
+                tmp,
+                session,
+                result,
+            } = TestNode::new("fetch-net-restart-b")
+                .rnsd_port(fake.listener.port)
+                .prepare(move |paths| {
+                    trusted.write(&paths.config_dir);
+                    persist_propagation_node(&paths.cache_dir, destination);
+                })
+                .try_start()
+                .await;
             let mut b = StartedRuntime {
-                runtime,
+                runtime: result.unwrap(),
                 session,
                 relay_handle: tokio::spawn(std::future::ready(())),
-                tmp: b_tmp,
+                tmp,
             };
             let b_core = load_or_mint_identity(&mesh_paths(&b.tmp).identity_path).unwrap();
 
@@ -6059,6 +6424,7 @@ mod tests {
         /// again. A's sync then takes them, the first answering A's open question.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_held_reply_is_left_for_the_session_that_asked_and_answers_it_there() {
+            use crate::mesh::Rfc3339;
             use crate::mesh::pending::{
                 CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState,
             };
@@ -6069,33 +6435,14 @@ mod tests {
             let b_id = transport_identity_of(&b);
             TrustList::default()
                 .identity(&identity_hex(&b_id), true)
-                .write(&tmp.path.join("config"));
-            let persisted = PropagationNodeTable::load(
-                mesh_cache_dir(&tmp.path.join("cache")).join(PROPAGATION_NODE_TABLE_FILE),
-                SystemTime::now(),
-            )
-            .unwrap();
-            persisted.observe(
-                PropagationNode {
-                    destination: fake.listener.desc,
-                    stamp_cost: 0,
-                    per_transfer_limit_kb: FETCH_TRANSFER_LIMIT_KB,
-                    propagation_enabled: true,
-                },
-                1,
-                SystemTime::now(),
-            );
-            persisted.persist_if_dirty().unwrap();
+                .write(&mesh_paths(&tmp).config_dir);
+            persist_propagation_node(&mesh_paths(&tmp).cache_dir, fake.listener.desc);
             let start = || async {
-                let runtime = MeshRuntime::start(
-                    &private_config(fake.listener.port),
-                    true,
-                    &mut Session::default(),
-                    mesh_paths(&tmp),
-                    NodeOptions::default(),
-                )
-                .await
-                .unwrap();
+                let runtime = TestNode::untagged()
+                    .rnsd_port(fake.listener.port)
+                    .start_in(&tmp, &mut Session::default())
+                    .await
+                    .unwrap();
                 let slot = Arc::new(MeshSlot::default());
                 slot.install(runtime.clone()).unwrap();
                 (runtime, slot)
@@ -6150,8 +6497,8 @@ mod tests {
                     peer_identity: identity_hex(&b_id),
                     thread: "t-a".to_string(),
                     question: "what time is it".to_string(),
-                    sent_at: rfc3339_utc(now),
-                    timeout_at: rfc3339_utc(now + Duration::from_secs(600)),
+                    sent_at: Rfc3339::at(now),
+                    timeout_at: Rfc3339::at(now + Duration::from_secs(600)),
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,

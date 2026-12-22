@@ -18,9 +18,7 @@ pub(crate) use dispatch::{
     KNOCK_PATH, KNOWN_PATHS, KnockEvent, KnockSink, LIST_PATH, MAX_FETCH_RESPONSE_BYTES,
     MAX_REQUEST_PAYLOAD_BYTES, MESSAGE_PATH, STATUS_PATH, describe_path,
 };
-pub(crate) use error::{
-    NoAnswer, RefusalCode, RemoteRefusal, RequestError, refusal_remedy, request_remedy,
-};
+pub(crate) use error::{RefusalCode, RequestError, refusal_remedy, request_remedy};
 pub(crate) use frame::{Envelope, NAME_HASH_LEN, OriginName, PathHash};
 #[cfg(test)]
 pub(crate) use frame::{EnvelopeError, RequestId};
@@ -31,14 +29,14 @@ pub(crate) use handler::{
 pub(crate) use handler::{LibraryHandler, Reply, Settlement};
 #[cfg(test)]
 pub(crate) use link::DEFAULT_REQUEST_TIMEOUT;
+#[cfg(all(test, unix))]
+pub(crate) use link::identify;
 pub(crate) use link::{
     DEFAULT_LINK_TIMEOUT, Deadline, RequestOptions, SizeBranch, link_to, open_link, request,
     request_on_link,
 };
 #[cfg(test)]
 pub(crate) use rns_transport::destination::request::ResponseFrame;
-#[cfg(all(test, unix))]
-pub(crate) use tests::network;
 #[cfg(test)]
 pub(crate) use tests::request_frame;
 
@@ -46,6 +44,17 @@ pub(crate) const LOGGED_HASH_CHARS: usize = 8;
 
 pub(crate) fn short(hash: &str) -> &str {
     hash.get(..LOGGED_HASH_CHARS).unwrap_or(hash)
+}
+
+/// `crate::mesh::message::left_mesh_hint` for an error that kept only whether the peer
+/// was recently seen; a link that never came up (`RequestError::LinkActivationTimeout`)
+/// carries it too.
+pub(crate) fn left_mesh_hint_when(recently_seen: bool) -> &'static str {
+    if recently_seen {
+        " It may have left the mesh; a session that crashes or loses its network says nothing."
+    } else {
+        ""
+    }
 }
 
 /// `text` with every maximal run of exactly 32 ASCII hex digits cut to `LOGGED_HASH_CHARS`,

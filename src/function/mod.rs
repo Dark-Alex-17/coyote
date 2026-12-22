@@ -1,4 +1,5 @@
 pub(crate) mod agents;
+pub(crate) mod envoy_refuse;
 pub(crate) mod jobs;
 pub(crate) mod memory;
 pub(crate) mod mesh;
@@ -44,12 +45,13 @@ use crate::utils::fs::TempFileGuard;
 use crate::utils::spill::spill;
 use agents::AGENT_FUNCTION_PREFIX;
 use anyhow::{Context, Result, anyhow, bail};
+use envoy_refuse::ENVOY_REFUSE_FUNCTION;
 use futures_util::future;
 use indexmap::IndexMap;
 use indoc::formatdoc;
 use jobs::JOB_FUNCTION_PREFIX;
 use memory::MEMORY_FUNCTION_PREFIX;
-use mesh::MESH_FUNCTION_PREFIX;
+use mesh::{MeshTool, is_mesh_tool};
 use rag_query::RAG_FUNCTION_PREFIX;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -661,10 +663,12 @@ pub async fn eval_tool_calls(
         } else {
             vec![]
         };
-        mesh::merge_slot_notes(ctx);
+        let mut notifications = Vec::new();
+        mesh::mesh_notification_pass(ctx, &mut notifications);
         let live = drain_live_notifications(ctx);
         let room = MAX_ATTACHMENTS_PER_TOOL_RESULT.saturating_sub(last.attachments.len());
-        let (notifications, user_images) = load_user_images(ctx, &live, room).await;
+        let (others, user_images) = load_user_images(ctx, &live, room).await;
+        notifications.extend(others);
         let accepts_user_after_tool = ctx.current_model().accepts_user_after_tool();
         merge_system_channel(last, escalations, notifications, accepts_user_after_tool);
         last.user_images
@@ -1579,14 +1583,11 @@ impl Functions {
     }
 
     pub fn remove_mesh_functions(&mut self) {
-        self.declarations
-            .retain(|f| !f.name.starts_with(MESH_FUNCTION_PREFIX));
+        self.declarations.retain(|f| !is_mesh_tool(&f.name));
     }
 
     pub fn has_mesh_functions(&self) -> bool {
-        self.declarations
-            .iter()
-            .any(|f| f.name.starts_with(MESH_FUNCTION_PREFIX))
+        self.declarations.iter().any(|f| is_mesh_tool(&f.name))
     }
 
     #[cfg(test)]
@@ -1602,6 +1603,11 @@ impl Functions {
     pub fn append_user_interaction_functions(&mut self) {
         self.declarations
             .extend(user_interaction::user_interaction_function_declarations());
+    }
+
+    pub fn append_envoy_refuse_function(&mut self) {
+        self.declarations
+            .push(envoy_refuse::envoy_refuse_function_declaration());
     }
 
     pub fn append_rag_query_functions(&mut self) {
@@ -2786,6 +2792,9 @@ impl ToolCall {
                         json!({"tool_call_error": error_msg})
                     })
             }
+            _ if cmd_name == ENVOY_REFUSE_FUNCTION => {
+                envoy_refuse::handle_envoy_refuse(ctx, &json_data)?
+            }
             _ if cmd_name.starts_with(RAG_FUNCTION_PREFIX) => {
                 rag_query::handle_rag_tool(ctx, &cmd_name, &json_data)
                     .await
@@ -2814,7 +2823,7 @@ impl ToolCall {
                         json!({"tool_call_error": error_msg})
                     })
             }
-            _ if cmd_name.starts_with(MESH_FUNCTION_PREFIX) => {
+            _ if is_mesh_tool(&cmd_name) => {
                 // Boxed so the mesh handlers' futures do not deepen this async body's
                 // layout past rustc's query depth limit.
                 Box::pin(mesh::handle_mesh_tool(ctx, &cmd_name, &json_data))
@@ -4252,17 +4261,10 @@ fn polyfill_cmd_name<T: AsRef<Path>>(cmd_name: &str, bin_dir: &[T]) -> String {
 // by design; recording them would also break up detection of a real loop in the
 // calls they interleave with. The mesh polling tools (inbox checks, collect,
 // peer and session list views) repeat the same way.
-const MESH_LOOP_TRACKER_EXEMPT_TOOLS: [&str; 4] = [
-    "mesh__check_inbox",
-    "mesh__collect",
-    "mesh__peers",
-    "mesh__list",
-];
-
 fn is_loop_tracker_exempt(name: &str) -> bool {
     name.starts_with(AGENT_FUNCTION_PREFIX)
         || name.starts_with(JOB_FUNCTION_PREFIX)
-        || MESH_LOOP_TRACKER_EXEMPT_TOOLS.contains(&name)
+        || MeshTool::from_name(name).is_some_and(MeshTool::loop_exempt)
 }
 
 /// Whether the active agent lists `name` in `loop_guard_exempt_tools`, for
@@ -4434,10 +4436,11 @@ mod tests {
         FIXTURE_LOG_TEXT, FIXTURE_LOG_URI, FixtureServer, fixture_runtime,
     };
     use crate::config::{Agent, AgentConfig, AppConfig, AppState, Session, WorkingMode};
+    use crate::mesh::notify::mesh_notification;
     use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
     use crate::supervisor::mailbox::Inbox;
     use crate::supervisor::notification::{
-        SystemNotification, agent_notification, job_notification, mesh_notification,
+        SystemNotification, agent_notification, job_notification,
     };
     use crate::supervisor::{
         AgentExitStatus, AgentHandle, AgentResult, JobHandle, JobResult, JobState, JobStatus,
@@ -5069,6 +5072,75 @@ mod tests {
         );
     }
 
+    /// Every kind of entry in one batch: a slot note, queued mesh events past the cap, a
+    /// supervisor event and a user message. The mesh entries and the drop summary come
+    /// first, then the rest in queue order.
+    #[test]
+    fn eval_tool_calls_pins_the_system_notifications_the_model_reads() {
+        let mut ctx = ctx_with_registered_job("job_p1");
+        ctx.declared_function_names
+            .insert("mesh__check_inbox".into());
+        ctx.app
+            .mesh
+            .deliver_peer(crate::mesh::test_support::peer_message(
+                crate::mesh::message::PeerKind::Message,
+                "m1",
+                None,
+            ));
+        ctx.notification_queue
+            .push(job_notification("job_p1", "execute_command", true));
+        ctx.notification_queue
+            .push(SystemNotification::user_message("keep going"));
+        for i in 0..65 {
+            ctx.notification_queue.push_mesh(mesh_notification(
+                "mesh_message",
+                &format!("q{i}"),
+                "peer",
+                true,
+                "read it".into(),
+            ));
+        }
+
+        let calls = vec![call("unknown_tool", Some("id-1"))];
+        let results = run_async(eval_tool_calls(&mut ctx, calls)).unwrap();
+
+        let last = &results[0];
+        let mut expected: Vec<String> = (2..65)
+            .map(|i| {
+                format!(
+                    r#"{{"event":"mesh_message","id":"q{i}","tool_or_agent":"peer","status":"success","next_action":"read it","channel":"mesh"}}"#
+                )
+            })
+            .collect();
+        expected.extend([
+            r#"{"event":"peer_message","id":"peer:abababab","tool_or_agent":"mesh","status":"success","next_action":"mesh__check_inbox","channel":"mesh"}"#.to_string(),
+            r#"{"event":"mesh_events_dropped","id":"mesh","tool_or_agent":"notification-queue","status":"success","next_action":"2 older mesh events were dropped before this drain","channel":"mesh"}"#.to_string(),
+            r#"{"event":"job_completed","id":"job_p1","tool_or_agent":"execute_command","status":"success","next_action":"job__collect --id job_p1 for output","channel":"supervisor"}"#.to_string(),
+            r#"{"event":"user_message","text":"keep going"}"#.to_string(),
+        ]);
+        assert_eq!(
+            serde_json::to_string(&last.output["system_notifications"]).unwrap(),
+            format!("[{}]", expected.join(","))
+        );
+        assert_eq!(
+            last.output["notification_instruction"],
+            "Background tasks have finished; collect each result with its next_action command. \
+             Mesh entries: mesh__collect --id <id> for a peer's reply to your question, \
+             mesh__check_inbox for new peer messages, asks or bulletins. An entry with `count` \
+             stands for that many identical notifications (same event, id, reporting tool and \
+             next_action). The user sent you a message while you were working (its text is in \
+             system_notifications). Reply to it in text now, before any other tool call. Write \
+             the reply as its own text block before the next tool call; your thinking is not \
+             shown to the user, so a reply written in thinking never reaches them. Replying does \
+             not end your turn: after the reply, carry on with the work. If your next response \
+             cannot call tools, use it for the reply only; the work resumes after it."
+        );
+        assert_eq!(last.user_messages, ["keep going"]);
+        assert_eq!(last.user_message_images, [Vec::<String>::new()]);
+        assert!(ctx.app.mesh.take_model_notes().is_empty());
+        assert!(ctx.notification_queue.drain().is_empty());
+    }
+
     fn vision_ctx(supports_vision: bool) -> RequestContext {
         use crate::client::{Model, ModelData};
 
@@ -5646,6 +5718,21 @@ mod tests {
                 polling.contains(name),
                 "{name} exemption"
             );
+        }
+    }
+
+    #[test]
+    fn loop_tracker_exempts_no_bare_or_undeclared_mesh_name() {
+        for name in [
+            "peers",
+            "check_inbox",
+            "collect",
+            "list",
+            "mesh__other",
+            "Mesh__peers",
+            "meshy__peers",
+        ] {
+            assert!(!is_loop_tracker_exempt(name), "{name} must not be exempt");
         }
     }
 
@@ -10426,6 +10513,52 @@ mod tests {
         let err = out["tool_call_error"].as_str().unwrap();
         assert!(err.starts_with("Todo tool failed"), "{err}");
         assert!(err.contains("Auto-continue is not enabled"), "{err}");
+    }
+
+    fn undescribed_declaration(name: &str) -> FunctionDeclaration {
+        FunctionDeclaration {
+            name: name.to_string(),
+            description: String::new(),
+            parameters: JsonSchema::default(),
+            agent: false,
+        }
+    }
+
+    /// A user-declared `mesh__` name is swept with the built-in mesh tools; names that
+    /// only look like one are not.
+    #[test]
+    fn mesh_function_sweeps_take_any_mesh_prefixed_declaration() {
+        let mut f = Functions::default();
+        f.append_declaration(undescribed_declaration("meshy__x"));
+        f.append_declaration(undescribed_declaration("Mesh__x"));
+        assert!(!f.has_mesh_functions());
+
+        f.append_declaration(undescribed_declaration("mesh__other"));
+        assert!(f.has_mesh_functions());
+
+        f.remove_mesh_functions();
+        assert!(!f.contains("mesh__other"));
+        assert!(f.contains("meshy__x"));
+        assert!(f.contains("Mesh__x"));
+        assert!(!f.has_mesh_functions());
+    }
+
+    #[test]
+    fn eval_routes_a_user_declared_mesh_prefixed_tool_to_the_mesh_handler() {
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.tool_scope
+            .functions
+            .append_declaration(undescribed_declaration("mesh__other"));
+
+        let out = run_async(call_with_args("mesh__other", json!({})).eval(&mut ctx)).unwrap();
+
+        assert_eq!(
+            out,
+            json!({
+                "status": "error",
+                "message": "The mesh is not on in this session. Run `.mesh on` in the REPL (it is session-scoped; config.yaml is not changed).",
+            })
+        );
     }
 
     #[test]

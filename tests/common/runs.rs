@@ -14,9 +14,20 @@ use std::time::{Duration, Instant};
 
 use sysinfo::{Pid, ProcessRefreshKind, ProcessStatus, ProcessesToUpdate, Signal, System};
 
+// Pulled in by path because the runs suites declare `mod common;` but not
+// `mod support;`.
+#[path = "../support/bin.rs"]
+mod bin;
+
+use bin::{Dirs, isolate};
+
 pub const START_TIMEOUT: Duration = Duration::from_secs(30);
-pub const BINARY: &str = env!("CARGO_BIN_EXE_coyote");
 pub const STOP_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// The built binary's path, for a test that copies or links it.
+pub fn binary() -> &'static str {
+    bin::path()
+}
 /// Longer than the client's own minute-long wait for the autostart lock, so
 /// a client that gives up reports why before the harness kills it.
 pub const CLIENT_TIMEOUT: Duration = Duration::from_secs(90);
@@ -64,24 +75,23 @@ impl RunsSandbox {
     /// The built binary with every inherited `COYOTE_*` variable dropped
     /// and the config, cache and home dirs pointed into this sandbox.
     pub fn command(&self) -> Command {
-        self.command_running(Path::new(BINARY))
+        self.command_running(Path::new(binary()))
     }
 
     /// `command`, but running `program`, such as a copy of the binary.
     pub fn command_running(&self, program: &Path) -> Command {
-        let home = self.root.join("home");
         let mut command = Command::new(program);
-        for (key, _) in env::vars_os() {
-            if key.to_string_lossy().starts_with("COYOTE_") {
-                command.env_remove(key);
-            }
-        }
+        isolate(
+            &mut command,
+            &Dirs {
+                config: self.config_dir(),
+                cache: self.cache_dir.clone(),
+                home: self.root.join("home"),
+                temp: env::temp_dir(),
+            },
+        );
         command
             .current_dir(&self.root)
-            .env("COYOTE_CONFIG_DIR", self.config_dir())
-            .env("COYOTE_CACHE_DIR", &self.cache_dir)
-            .env("HOME", &home)
-            .env("USERPROFILE", &home)
             .env("NO_COLOR", "1")
             .env_remove("IS_SANDBOX");
         command

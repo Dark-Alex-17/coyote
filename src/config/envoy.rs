@@ -3,8 +3,11 @@ use super::reserved_agents::{ENVOY_AGENT_NAME, UnavailableReason};
 use super::{BuiltinAgentSource, CONFIG_FILE_NAME, ensure_parent_exists, register_builtin_source};
 use crate::config::paths;
 use crate::function::{builtin_agent_child_env, inherited_process_env, write_file_atomic};
+#[cfg(unix)]
+use crate::utils::process::pid_maybe_alive;
 use crate::utils::temp_file;
 use anyhow::{Context, Result, anyhow};
+use parking_lot::Mutex;
 use rust_embed::Embed;
 use std::collections::HashSet;
 use std::fs;
@@ -382,7 +385,7 @@ impl EnvoySource {
             (std::env::temp_dir(), STALE_ENVOY_DIR_AGE),
             (paths::cache_dir(), STALE_FALLBACK_DIR_AGE),
         ] {
-            sweep_stale_envoy_dirs_in(&root, SystemTime::now(), min_age, pid_alive);
+            sweep_stale_envoy_dirs_in(&root, SystemTime::now(), min_age, pid_maybe_alive);
         }
         Ok(Materialized { dir, runtime })
     }
@@ -477,15 +480,59 @@ fn embedded_config() -> Option<&'static AgentConfig> {
         .as_ref()
 }
 
-pub fn register_envoy_source() {
-    let source = Arc::clone(ENVOY_SOURCE.get_or_init(|| Arc::new(EnvoySource::new())));
-    register_builtin_source(source);
+static EXIT_CLEANUPS: Mutex<Vec<fn()>> = Mutex::new(Vec::new());
+
+const ENVOY_EXIT_CLEANUPS: [fn(); 1] = [cleanup_envoy_dir];
+
+/// Runs the registered exit cleanups, which remove the materialized envoy
+/// dir, when dropped. Hold it for the life of the process's entry point.
+/// `std::process::exit` skips its drop, so an exit taken once the envoy may
+/// have been materialized (the first `builtin_agent_dir` lookup, in
+/// `Agent::init`) must go through [`exit_process`]; exits taken before that
+/// point have nothing to remove.
+#[must_use = "dropping the guard removes the envoy dir at once"]
+pub struct EnvoyDirGuard(());
+
+impl Drop for EnvoyDirGuard {
+    fn drop(&mut self) {
+        run_exit_cleanups();
+    }
 }
 
-pub fn cleanup_envoy_dir() {
+pub fn register_envoy_source() -> EnvoyDirGuard {
+    let source = Arc::clone(ENVOY_SOURCE.get_or_init(|| Arc::new(EnvoySource::new())));
+    register_builtin_source(source);
+    for cleanup in ENVOY_EXIT_CLEANUPS {
+        register_exit_cleanup(cleanup);
+    }
+    EnvoyDirGuard(())
+}
+
+fn cleanup_envoy_dir() {
     if let Some(source) = ENVOY_SOURCE.get() {
         source.remove_dir();
     }
+}
+
+fn register_exit_cleanup(cleanup: fn()) {
+    EXIT_CLEANUPS.lock().push(cleanup);
+}
+
+/// Runs and forgets every registered exit cleanup, so a later call or a
+/// guard drop after an explicit run does no work twice.
+fn run_exit_cleanups() {
+    let cleanups = std::mem::take(&mut *EXIT_CLEANUPS.lock());
+    for cleanup in cleanups {
+        cleanup();
+    }
+}
+
+/// `std::process::exit` skips destructors, so every exit taken once the envoy
+/// may have been materialized goes through here rather than relying on the
+/// [`EnvoyDirGuard`] drop. Output is not flushed.
+pub fn exit_process(code: i32) -> ! {
+    run_exit_cleanups();
+    std::process::exit(code)
 }
 
 fn is_python_cache(file: &str) -> bool {
@@ -515,34 +562,6 @@ fn should_sweep(
     match envoy_dir_owner_pid(file_name) {
         Some(pid) => pid != std::process::id() && age >= min_age && !pid_alive(pid),
         None => false,
-    }
-}
-
-/// Any failure to probe counts as alive: the dir is never deleted on doubt.
-#[cfg(unix)]
-fn pid_alive(pid: u32) -> bool {
-    if let Some(alive) = pid_alive_via_proc(Path::new("/proc"), pid) {
-        return alive;
-    }
-    match std::process::Command::new("ps")
-        .args(["-p", &pid.to_string(), "-o", "pid="])
-        .output()
-    {
-        Ok(output) => output.status.success() && !output.stdout.is_empty(),
-        Err(_) => true,
-    }
-}
-
-/// `None` unless procfs is mounted at `proc_root` (its `self` entry exists):
-/// in a sandbox without /proc every pid would otherwise look dead.
-#[cfg(unix)]
-fn pid_alive_via_proc(proc_root: &Path, pid: u32) -> Option<bool> {
-    if !cfg!(target_os = "linux") || !proc_root.join("self").exists() {
-        return None;
-    }
-    match fs::metadata(proc_root.join(pid.to_string())) {
-        Ok(_) => Some(true),
-        Err(err) => Some(err.kind() != io::ErrorKind::NotFound),
     }
 }
 
@@ -692,18 +711,38 @@ mod tests {
             .expect("embedded config parses")
             .instructions;
         for expected in [
-            crate::config::mesh_envoy::REFUSAL_MARKER,
+            "call envoy__refuse with a one-line reason for the peer, then end your turn",
             "/access",
             "mesh__request_access",
             "never attempted and never escalated",
         ] {
             assert!(instructions.contains(expected), "{instructions}");
         }
-        let marker_lines = instructions
+        assert!(!instructions.contains("REFUSED:"), "{instructions}");
+        let refuse_lines = instructions
             .lines()
-            .filter(|line| line.contains(crate::config::mesh_envoy::REFUSAL_MARKER))
+            .filter(|line| line.contains("envoy__refuse"))
             .count();
-        assert_eq!(marker_lines, 1, "{instructions}");
+        assert_eq!(refuse_lines, 1, "{instructions}");
+    }
+
+    /// An envoy unsure what kind of request it holds escalates; the line follows the
+    /// escalation rule it qualifies.
+    #[test]
+    fn embedded_instructions_escalate_when_the_envoy_is_unsure() {
+        let instructions = &embedded_config()
+            .expect("embedded config parses")
+            .instructions;
+        let lines: Vec<&str> = instructions.lines().collect();
+        let escalate = lines
+            .iter()
+            .position(|line| line.contains("escalate to the user"))
+            .unwrap_or_else(|| panic!("no escalation line in {instructions}"));
+        assert_eq!(
+            lines.get(escalate + 1).copied(),
+            Some("If you are unsure which kind of request it is, escalate."),
+            "{instructions}"
+        );
     }
 
     /// The shipped instructions keep the escalation rule but do not ask the envoy to tell
@@ -733,7 +772,7 @@ mod tests {
         );
         let tell_the_peer: Vec<&str> = instructions
             .lines()
-            .filter(|line| line.contains("tell the peer"))
+            .filter(|line| line.contains("tell the peer") || line.contains("tells the peer"))
             .collect();
         assert_eq!(tell_the_peer.len(), 1, "{tell_the_peer:?}");
         assert!(
@@ -1287,6 +1326,112 @@ mod tests {
         assert!(!source.dir.exists());
     }
 
+    /// Materializes `source` and registers its removal as an exit cleanup,
+    /// the way `register_envoy_source` registers the process-wide one.
+    fn materialize_with_exit_cleanup(
+        source: &'static OnceLock<EnvoySource>,
+        cleanup: fn(),
+    ) -> PathBuf {
+        let dir = source
+            .get_or_init(EnvoySource::with_stub_probes)
+            .agent_dir(ENVOY_AGENT_NAME)
+            .unwrap();
+        assert!(dir.join(CONFIG_FILE_NAME).exists());
+        register_exit_cleanup(cleanup);
+        dir
+    }
+
+    #[test]
+    #[serial]
+    fn dropping_the_guard_removes_the_materialized_dir() {
+        static SOURCE: OnceLock<EnvoySource> = OnceLock::new();
+        fn cleanup() {
+            SOURCE.get().unwrap().remove_dir();
+        }
+        let dir = materialize_with_exit_cleanup(&SOURCE, cleanup);
+        let guard = EnvoyDirGuard(());
+        assert!(dir.exists());
+        drop(guard);
+        assert!(!dir.exists());
+    }
+
+    #[test]
+    #[serial]
+    fn the_exit_cleanups_remove_the_materialized_dir_once() {
+        static SOURCE: OnceLock<EnvoySource> = OnceLock::new();
+        static RUNS: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        fn cleanup() {
+            RUNS.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            SOURCE.get().unwrap().remove_dir();
+        }
+        let dir = materialize_with_exit_cleanup(&SOURCE, cleanup);
+        run_exit_cleanups();
+        assert!(!dir.exists());
+        drop(EnvoyDirGuard(()));
+        run_exit_cleanups();
+        assert_eq!(
+            RUNS.load(std::sync::atomic::Ordering::SeqCst),
+            1,
+            "a registered cleanup runs at most once"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn register_envoy_source_registers_the_cleanup_that_removes_the_process_envoy_dir() {
+        assert!(
+            ENVOY_EXIT_CLEANUPS
+                .iter()
+                .any(|&cleanup| std::ptr::fn_addr_eq(cleanup, cleanup_envoy_dir as fn())),
+            "register_envoy_source must register cleanup_envoy_dir"
+        );
+        let dir = ENVOY_SOURCE
+            .get_or_init(|| Arc::new(EnvoySource::with_stub_probes()))
+            .agent_dir(ENVOY_AGENT_NAME)
+            .unwrap();
+        assert!(dir.join(CONFIG_FILE_NAME).exists());
+        for cleanup in ENVOY_EXIT_CLEANUPS {
+            cleanup();
+        }
+        assert!(!dir.exists(), "{}", dir.display());
+    }
+
+    /// The guard only cleans up on a normal return; `std::process::exit`
+    /// skips its drop. So main must hold it in a named binding, and every
+    /// exit main can take once the envoy may be materialized must go
+    /// through `exit_process`.
+    #[test]
+    fn main_holds_the_envoy_guard_and_exits_after_materialization_through_exit_process() {
+        let main = include_str!("../main.rs").replace("\r\n", "\n");
+        let main = &main[..main.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        assert_eq!(
+            main.matches("let _envoy_dir = register_envoy_source();")
+                .count(),
+            1,
+            "the guard must live for all of async_main"
+        );
+        assert!(
+            !main.contains("let _ = register_envoy_source("),
+            "binding the guard to `_` drops it, and removes the dir, at once"
+        );
+        assert!(
+            !main.contains("cleanup_envoy_dir"),
+            "main must leave envoy dir removal to the guard and exit_process"
+        );
+        assert_eq!(
+            main.matches("exit_process(").count(),
+            3,
+            "the run() error exit, the shell-execute exit and the runs command exit must go \
+             through exit_process"
+        );
+        assert_eq!(
+            main.matches("process::exit(").count(),
+            2,
+            "the only bare process::exit calls allowed in main are the runs-exec and sandbox \
+             exits, which run before the envoy can be materialized"
+        );
+    }
+
     #[cfg(unix)]
     fn own_dir_name() -> String {
         let source = EnvoySource::new();
@@ -1352,21 +1497,6 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
-    fn proc_probe_is_trusted_only_when_procfs_is_mounted() {
-        let root = temp_file("-envoy-proc-", "");
-        fs::create_dir_all(root.join("123")).unwrap();
-        assert_eq!(pid_alive_via_proc(&root, 123), None);
-        assert_eq!(pid_alive_via_proc(&root, 456), None);
-        if cfg!(target_os = "linux") {
-            fs::create_dir_all(root.join("self")).unwrap();
-            assert_eq!(pid_alive_via_proc(&root, 123), Some(true));
-            assert_eq!(pid_alive_via_proc(&root, 456), Some(false));
-        }
-        fs::remove_dir_all(&root).unwrap();
-    }
-
-    #[cfg(unix)]
-    #[test]
     fn sweep_removes_only_dead_foreign_envoy_dirs() {
         let root = temp_file("-envoy-sweep-root-", "");
         let stale = root.join(foreign_dir_name("-envoy-"));
@@ -1399,6 +1529,23 @@ mod tests {
             false
         });
         fs::remove_dir_all(&root).unwrap();
+    }
+
+    /// The sweep deletes on a dead verdict, so the live probe it gets must be
+    /// the one that answers alive on doubt.
+    #[cfg(unix)]
+    #[test]
+    fn the_materialize_sweep_probes_with_pid_maybe_alive() {
+        let source = include_str!("envoy.rs").replace("\r\n", "\n");
+        let production = &source[..source.find("\n#[cfg(test)]\nmod tests").unwrap()];
+        let calls: Vec<&str> = production
+            .match_indices("sweep_stale_envoy_dirs_in(&")
+            .map(|(at, _)| &production[at..at + production[at..].find(';').unwrap()])
+            .collect();
+        assert_eq!(
+            calls,
+            vec!["sweep_stale_envoy_dirs_in(&root, SystemTime::now(), min_age, pid_maybe_alive)"]
+        );
     }
 
     #[test]

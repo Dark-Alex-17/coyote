@@ -13,7 +13,7 @@ use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant};
 
 use common::runs::{
-    AutostartSandbox, BINARY, CLIENT_TIMEOUT, RunsSandbox, TestRunsDaemon, daemon_info_pid,
+    AutostartSandbox, CLIENT_TIMEOUT, RunsSandbox, TestRunsDaemon, binary, daemon_info_pid,
     output_within, pid_alive,
 };
 
@@ -423,7 +423,7 @@ fn the_linux_unit_quotes_and_escapes_the_exe_and_omits_the_env_without_a_cache_d
     } else {
         "coyote"
     });
-    fs::copy(BINARY, &exe).unwrap();
+    fs::copy(binary(), &exe).unwrap();
 
     let output = without_cache_dir(login.with_seams(sandbox.command_running(&exe), "linux"))
         .env("PATH", "")
@@ -490,7 +490,7 @@ fn the_item_runs_the_first_coyote_on_path_that_is_this_binary() {
         use std::os::unix::fs::PermissionsExt;
         fs::set_permissions(other.join("coyote"), fs::Permissions::from_mode(0o755)).unwrap();
     }
-    std::os::unix::fs::symlink(BINARY, linked.join("coyote")).unwrap();
+    std::os::unix::fs::symlink(binary(), linked.join("coyote")).unwrap();
     login.answer("id", 0, "501\n");
     login.answer("launchctl-print", 113, "");
 

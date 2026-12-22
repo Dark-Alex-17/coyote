@@ -2,7 +2,7 @@
 //! decision and fetch cycle, the admission of an access request, the requester's reading
 //! of a fetch reply, the share set's handling of symlinks and the grant a reference
 //! attachment lends. The table is declared on every platform so its rows are listed on
-//! each; the executor runs over the loopback node pair of `request::tests::network`, which
+//! each; the executor runs over the loopback node pair of `test_support::network`, which
 //! is `#[cfg(unix)]`, and the symlink rows share that gate because their fixtures create
 //! symlinks.
 
@@ -457,7 +457,7 @@ mod loopback {
     use crate::mesh::access::{AccessDecisionReport, GrantKind};
     use crate::mesh::envoy::EnvoySink;
     use crate::mesh::events::{RecordedFire, RecordingHookSink, env_value};
-    use crate::mesh::fetch::{FetchError, Fetched};
+    use crate::mesh::file_share::{Fetched, FileShareError};
     use crate::mesh::grants::GrantRecord;
     use crate::mesh::hex_lower;
     use crate::mesh::message::{
@@ -465,9 +465,9 @@ mod loopback {
         SendError, from_request_body,
     };
     use crate::mesh::node::MeshSlot;
-    use crate::mesh::request::network::timed_out;
     use crate::mesh::request::{ACCESS_PATH, FETCH_PATH, LIST_PATH, Reply, request};
     use crate::mesh::shares::{Mutation, PeerRef, Served, ShareLocations, ShareSet, WriteScope};
+    use crate::mesh::test_support::network::timed_out;
     use crate::mesh::test_support::{
         NodePair, RecordingEnvoy, ResponderScript, TempDir, access_body, fetch_body, hook_sink_for,
         installed_slot, share_docs_from_a, short_options, siblings_of, trusting_b, wait_until,
@@ -992,11 +992,11 @@ mod loopback {
             .await;
 
         match (expect, fetched) {
-            (Expect::Malformed(key), Err(FetchError::Malformed(read))) => {
+            (Expect::Malformed(key), Err(FileShareError::Malformed(read))) => {
                 assert_eq!(read, key, "{reply:?}");
             }
-            (Expect::Corrupt, Err(FetchError::Corrupt))
-            | (Expect::UnknownStatus, Err(FetchError::UnknownStatus)) => {}
+            (Expect::Corrupt, Err(FileShareError::Corrupt))
+            | (Expect::UnknownStatus, Err(FileShareError::UnknownStatus)) => {}
             (Expect::NotShared, Ok(Fetched::NotShared)) => {}
             (Expect::TooLarge, Ok(Fetched::TooLarge { limit })) => {
                 assert_eq!(limit, PEER_LIMIT);

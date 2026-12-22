@@ -2,7 +2,7 @@ use crate::mesh::announce::{HEARTBEAT_PERIOD_SECS, PEER_MISSED_HEARTBEATS_BEFORE
 use crate::mesh::lock::acquire_mesh_lock;
 use crate::mesh::protocol::Compatibility;
 use crate::mesh::request::NAME_HASH_LEN;
-use crate::mesh::schema::{Remedy, VersionProbe, unversioned_cause, version_refusal};
+use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::{InstancePresence, PresenceRow};
 use crate::mesh::{decode_hex, destination_address, redact_hashes, short, write_atomically};
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
@@ -13,7 +13,7 @@ use parking_lot::Mutex;
 use rns_transport::destination::{DestinationDesc, DestinationName};
 use rns_transport::identity::Identity;
 use serde::{Deserialize, Serialize};
-use std::collections::{BTreeMap, BTreeSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -34,12 +34,12 @@ pub(crate) const PEER_STALE_AFTER: Duration = Duration::from_secs(2 * HEARTBEAT_
 
 pub(crate) const PEER_TABLE_VERSION: u64 = 2;
 
-/// How many of a row's latest announce blobs are remembered to know a replay by.
-const SEEN_ANNOUNCE_BLOBS: usize = 32;
-/// How far behind this node's clock, once moved onto it by the learnt offset, a path
-/// response's emission may be and still be taken as the instance answering for itself
-/// now rather than a relay answering from a copy it stored.
-const CURRENT_EMISSION_MS: i64 = 10_000;
+const PEER_TABLE_STORE: Store = Store {
+    store: "table of heard sessions",
+    record: "table of heard sessions",
+    version: PEER_TABLE_VERSION,
+    remedy: Remedy::Cache,
+};
 
 /// `peers.json` whole: the version first, then the peers. Rejects unknown fields, as does
 /// each `PeerRecord`.
@@ -77,7 +77,10 @@ pub(crate) struct PeerRecord {
     /// reconciles it against `protocol_version`.
     #[serde(default)]
     pub compatibility: Compatibility,
-    pub hops: u8,
+    /// An older table's per-row hop count, accepted so that table still loads and dropped:
+    /// never read, never written.
+    #[serde(default, rename = "hops", skip_serializing)]
+    pub retired_hops: Option<u8>,
     pub first_seen: SystemTime,
     pub last_seen: SystemTime,
     /// When this node received the instance's farewell (`fields.presence: leaving`), by
@@ -197,7 +200,6 @@ impl PeerRecord {
         self.display_name = sighting.display_name;
         self.protocol_version = sighting.protocol_version;
         self.compatibility = Compatibility::of(sighting.protocol_version);
-        self.hops = sighting.hops;
     }
 }
 
@@ -210,54 +212,22 @@ pub(crate) struct PeerSighting {
     pub public_key: Option<String>,
     pub display_name: Option<String>,
     pub protocol_version: u16,
-    pub hops: u8,
 }
 
-/// When an announce was made, by the emitter's clock: its Unix seconds and the random
-/// blob that carries them. A relay answering a path request from its stored copy sends
-/// both unchanged; the instance answering for itself, or announcing, makes new ones.
+/// When an announce was made, by the emitter's clock, in Unix seconds. A relay answering
+/// a path request from its stored copy sends it unchanged; the instance answering for
+/// itself, or announcing, makes a new one.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct AnnounceStamp {
     pub emitted: u64,
-    pub blob: [u8; 10],
 }
 
-/// What this run learnt of one row's instance from its fresh announces.
-struct AnnounceClock {
-    /// The newest `emitted` of a fresh announce or path response.
-    latest_emitted: u64,
-    /// The blobs of the latest fresh ones, oldest first, each with whether a plain
-    /// announce carried it rather than only path responses. A blob not yet heard plain
-    /// is still a replay while the row is marked left.
-    blobs: VecDeque<([u8; 10], bool)>,
-    /// The least (receipt here minus `emitted` there) over plain announces, in ms: this
-    /// node's clock less the instance's, plus the quickest transit. A path response is
-    /// left out, since a relay may answer it from a copy it held.
-    offset_ms: Option<i64>,
-}
-
-impl AnnounceClock {
-    /// `offset_ms` as the offset to apply. `emitted` drops the part second, so the
-    /// offset is known only to within the second below it; the value in that window
-    /// nearest zero is taken, so clocks that agree are not read as apart.
-    fn offset(&self) -> Option<i64> {
-        self.offset_ms
-            .map(|measured| 0.clamp(measured.saturating_sub(1000), measured))
-    }
-
-    /// Whether the instance was heard at or after `sent`, its own clock: by an announce
-    /// it made then or later, or by a presence here that, moved onto its clock, is no
-    /// earlier. Until a plain announce has taught the offset, the presence is taken as
-    /// it stands, as it is with no announce time at all.
-    fn heard_since(&self, sent: SystemTime, presence: Option<SystemTime>) -> bool {
-        let sent = unix_millis(sent);
-        if sent <= emitted_millis(self.latest_emitted) {
-            return true;
-        }
-        presence.is_some_and(|heard| {
-            sent <= unix_millis(heard).saturating_sub(self.offset().unwrap_or(0))
-        })
-    }
+/// The newest emission this run noted for a row, and whether any announce carrying it
+/// was filed as a sighting.
+#[derive(Debug, Clone, Copy)]
+struct HeldEmission {
+    emitted: u64,
+    counted: bool,
 }
 
 fn unix_millis(at: SystemTime) -> i64 {
@@ -301,8 +271,8 @@ pub(crate) enum FarewellTime {
     /// When the sender stamped it, never later than this node received it: a farewell
     /// held at a propagation node arrives long after it was sent, so its arrival says
     /// nothing about what came first. Once this run holds an announce's `emitted` for
-    /// the row it is ordered on the sender's clock, since this node's would misorder it
-    /// by however far the two clocks differ.
+    /// the row it is ordered against that emission alone, both on the sender's clock,
+    /// since this node's would misorder it by however far the two clocks differ.
     Stamped(SystemTime),
 }
 
@@ -321,23 +291,15 @@ pub(crate) struct PeerTable {
     inner: Mutex<BTreeMap<String, PeerRecord>>,
     /// Set by every change since the last write, so a burst of announces costs one write.
     dirty: AtomicBool,
-    /// The rows whose last link attempt failed, until a link to them comes up or they
-    /// announce again. Held in memory only: a restart starts with none marked.
-    link_failed: Mutex<BTreeSet<String>>,
-    /// When each row was last heard by a path response or a request over a live link,
-    /// which do not move `last_seen`. Held in memory only, so the shared file keeps the
-    /// shape older sessions read; after a restart a row's latest presence is its
-    /// `last_seen` until it is heard again.
+    /// When each row was last heard by a request over a live link, which does not move
+    /// `last_seen`. Held in memory only, so the shared file keeps the shape older
+    /// sessions read; after a restart a row's latest presence is its `last_seen` until
+    /// it is heard again.
     presence: Mutex<BTreeMap<String, SystemTime>>,
-    /// Each row's announce times and blobs from this run, held in memory only like
-    /// `presence`, so a replay is known and a fetched farewell is ordered on its
-    /// sender's clock.
-    announce_clocks: Mutex<BTreeMap<String, AnnounceClock>>,
-    /// When each row was last heard by a path response that may be a relay's stored
-    /// copy, which is neither presence nor a sighting: it only keeps the row from aging
-    /// out while the route stays known. Never read for farewell ordering and never lifts
-    /// a `left` mark. Held in memory only.
-    route_alive: Mutex<BTreeMap<String, SystemTime>>,
+    /// The newest `emitted` this run filed or followed for each row, held in memory only
+    /// like `presence`, so an announce older than it is known for a stored copy and a
+    /// fetched farewell is ordered on its sender's clock.
+    latest_emitted: Mutex<BTreeMap<String, HeldEmission>>,
     /// The node this table marks `served_instances` for, set by `claim_served`; until
     /// then nothing is marked.
     own_instance: Mutex<Option<String>>,
@@ -366,14 +328,9 @@ impl PeerTable {
         let records = match fs::read(&path) {
             Ok(bytes) => match parse_peer_file(&bytes) {
                 Ok(records) => records,
-                Err(PeerFileParse::Version(found)) => bail!(version_refusal(
-                    "table of heard sessions",
-                    &path,
-                    None,
-                    found,
-                    PEER_TABLE_VERSION,
-                    Remedy::Cache
-                )),
+                Err(PeerFileParse::Version(found)) => {
+                    bail!(PEER_TABLE_STORE.version_refusal(&path, None, found))
+                }
                 Err(PeerFileParse::Corrupt(what)) => set_aside_corrupt(&path, what),
             },
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => Vec::new(),
@@ -398,10 +355,8 @@ impl PeerTable {
             path,
             inner: Mutex::new(inner),
             dirty: AtomicBool::new(false),
-            link_failed: Mutex::new(BTreeSet::new()),
             presence: Mutex::new(BTreeMap::new()),
-            announce_clocks: Mutex::new(BTreeMap::new()),
-            route_alive: Mutex::new(BTreeMap::new()),
+            latest_emitted: Mutex::new(BTreeMap::new()),
             own_instance: Mutex::new(None),
             served_previous_run: Mutex::new(BTreeSet::new()),
             removed: Mutex::new(BTreeMap::new()),
@@ -413,6 +368,39 @@ impl PeerTable {
     #[cfg(test)]
     pub(crate) fn set_persist_hook(&self, hook: impl Fn() + Send + Sync + 'static) {
         *self.persist_hook.lock() = Some(Box::new(hook));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn presence_keys(&self) -> Vec<String> {
+        self.presence.lock().keys().cloned().collect()
+    }
+
+    /// The newest `emitted` this run filed or followed for `destination_hash`; `None` for
+    /// a row first heard this run before any, and for every row after a restart.
+    pub(crate) fn latest_emitted(&self, destination_hash: &str) -> Option<u64> {
+        self.latest_emitted
+            .lock()
+            .get(destination_hash)
+            .map(|held| held.emitted)
+    }
+
+    /// `latest_emitted` when an announce carrying it was a sighting, and `None` when every
+    /// announce carrying it only followed the route, as a path response after a restart
+    /// does: such an emission cannot say the instance was heard, so the first sighting
+    /// of it still counts.
+    pub(crate) fn counted_emission(&self, destination_hash: &str) -> Option<u64> {
+        self.latest_emitted
+            .lock()
+            .get(destination_hash)
+            .filter(|held| held.counted)
+            .map(|held| held.emitted)
+    }
+
+    /// The latest presence held for `destination_hash`, from a request over a live link,
+    /// if any.
+    #[cfg(all(test, unix))]
+    pub(crate) fn presence_at(&self, destination_hash: &str) -> Option<SystemTime> {
+        self.presence.lock().get(destination_hash).copied()
     }
 
     /// Makes `instance_id` the node `mark_served` marks for, and takes its marks off the
@@ -429,10 +417,8 @@ impl PeerTable {
         *self.own_instance.lock() = Some(instance_id.to_string());
     }
 
-    /// The announce clears any failed-link mark the row had, and any farewell: an instance
-    /// that announces is back.
+    /// The announce clears any farewell the row had: an instance that announces is back.
     pub(crate) fn observe(&self, sighting: PeerSighting, now: SystemTime) -> PeerChange {
-        self.link_failed.lock().remove(&sighting.destination_hash);
         let mut peers = self.inner.lock();
         self.removed.lock().remove(&sighting.destination_hash);
         let change = match peers.get_mut(&sighting.destination_hash) {
@@ -453,7 +439,7 @@ impl PeerTable {
                         display_name: sighting.display_name,
                         protocol_version: sighting.protocol_version,
                         compatibility: Compatibility::of(sighting.protocol_version),
-                        hops: sighting.hops,
+                        retired_hops: None,
                         first_seen: now,
                         last_seen: now,
                         left_at: None,
@@ -470,34 +456,18 @@ impl PeerTable {
                 .map(|record| record.destination_hash.clone())
                 .expect("a table over its cap is not empty");
             peers.remove(&oldest);
-            self.link_failed.lock().remove(&oldest);
             self.presence.lock().remove(&oldest);
-            self.announce_clocks.lock().remove(&oldest);
-            self.route_alive.lock().remove(&oldest);
+            self.latest_emitted.lock().remove(&oldest);
             self.removed.lock().insert(oldest, now);
         }
         self.dirty.store(true, Ordering::Release);
         change
     }
 
-    /// Route facts from an announce the peer sent as a path response: everything `observe`
-    /// would set except `last_seen`, which only a plain announce may move. A destination
-    /// without a row is not refreshed; its first announce files normally. The response
-    /// counts as presence at `now`.
-    pub(crate) fn refresh_route(&self, sighting: PeerSighting, now: SystemTime) -> bool {
-        let mut peers = self.inner.lock();
-        let Some(record) = peers.get_mut(&sighting.destination_hash) else {
-            return false;
-        };
-        self.hear(&sighting.destination_hash, now);
-        record.follow(sighting);
-        self.dirty.store(true, Ordering::Release);
-        true
-    }
-
-    /// Route facts from a replayed announce: what `refresh_route` sets, with nothing
-    /// that says the instance is there, since a relay may replay it long after the
-    /// instance left. A destination without a row is not followed.
+    /// Route facts from an announce that is no sighting: everything `observe` would set
+    /// except `last_seen` and the left mark, and nothing that says the instance is there,
+    /// since a relay may send a stored copy long after the instance left. A destination
+    /// without a row is not followed.
     pub(crate) fn follow_route(&self, sighting: PeerSighting) -> bool {
         let mut peers = self.inner.lock();
         let Some(record) = peers.get_mut(&sighting.destination_hash) else {
@@ -508,121 +478,45 @@ impl PeerTable {
         true
     }
 
-    /// Whether `stamp` repeats what the row's instance already said this run: a blob
-    /// heard before, or an emission older than the newest held, as a stored copy is. A
-    /// `plain` copy of a blob heard only in path responses is not, since a path response
-    /// may never count as presence and the plain announce is the instance's own sighting.
-    /// That exception does not hold while the row is marked left: the blob was said
-    /// before the farewell, and a genuine return carries a new one. A destination with
-    /// nothing held, such as one heard for the first time, never is.
-    pub(crate) fn is_replay(
+    /// Whether `stamp` was emitted no later than the row's farewell, both times taken as
+    /// they stand. Such an announce was made before the instance left, however late a
+    /// relay forwards it, so it says only where the instance was. A row not marked left
+    /// never is. An emission is cut to whole seconds, so a return within the farewell's
+    /// second reads as made before it and stays left until the next announce.
+    pub(crate) fn emitted_before_left(
         &self,
         destination_hash: &str,
         stamp: &AnnounceStamp,
-        plain: bool,
     ) -> bool {
-        let left = self
+        let Some(left_at) = self
             .inner
             .lock()
             .get(destination_hash)
-            .is_some_and(|record| record.left_at.is_some());
-        self.announce_clocks
-            .lock()
-            .get(destination_hash)
-            .is_some_and(|clock| {
-                stamp.emitted < clock.latest_emitted
-                    || clock.blobs.iter().any(|(blob, seen_plain)| {
-                        *blob == stamp.blob && (*seen_plain || !plain || left)
-                    })
-            })
+            .and_then(|record| record.left_at)
+        else {
+            return false;
+        };
+        emitted_millis(stamp.emitted) <= unix_millis(left_at)
     }
 
-    /// Whether a fresh path response stamped `stamp` was made by the instance about now:
-    /// its emission, moved onto this node's clock by the offset plain announces taught,
-    /// is within `CURRENT_EMISSION_MS` of `now` on either side. Only such a response says
-    /// the instance is there; one a relay answers from a copy it stored, perhaps from
-    /// before the instance left, says only where it was. Without a learnt offset, as
-    /// after a restart, nothing can tell the two apart, so none is. An emission is cut to
-    /// whole seconds, which only makes it read older, so the bound ahead needs no
-    /// allowance for it. A false "not current" costs only presence: the route is still
-    /// followed and the row kept alive.
-    pub(crate) fn emission_is_current(
-        &self,
-        destination_hash: &str,
-        stamp: &AnnounceStamp,
-        now: SystemTime,
-    ) -> bool {
-        self.announce_clocks
-            .lock()
-            .get(destination_hash)
-            .and_then(AnnounceClock::offset)
-            .is_some_and(|offset| {
-                let age = unix_millis(now)
-                    .saturating_sub(emitted_millis(stamp.emitted))
-                    .saturating_sub(offset);
-                (-CURRENT_EMISSION_MS..=CURRENT_EMISSION_MS).contains(&age)
-            })
-    }
-
-    /// Notes that a route to `destination_hash` was heard at `at` from a path response
-    /// that may be a stored copy: the row does not age out for `PEER_TTL` after it.
-    pub(crate) fn note_route_alive(&self, destination_hash: &str, at: SystemTime) {
-        if self.inner.lock().contains_key(destination_hash) {
-            self.route_alive
-                .lock()
-                .insert(destination_hash.to_string(), at);
-        }
-    }
-
-    /// The latest presence held for `destination_hash`, from a path response or a live
-    /// link, if any.
-    #[cfg(all(test, unix))]
-    pub(crate) fn presence_at(&self, destination_hash: &str) -> Option<SystemTime> {
-        self.presence.lock().get(destination_hash).copied()
-    }
-
-    /// When a route to `destination_hash` was last heard from a path response, if ever.
-    #[cfg(all(test, unix))]
-    pub(crate) fn route_alive_at(&self, destination_hash: &str) -> Option<SystemTime> {
-        self.route_alive.lock().get(destination_hash).copied()
-    }
-
-    /// Notes a fresh announce (`plain`) or path response for `destination_hash` received
-    /// at `now`. A plain copy of a blob held from a path response marks it plain, so a
-    /// further plain copy is a replay, as every copy already is while the row is marked
-    /// left. A destination the table does not know is left unknown.
-    pub(crate) fn note_stamp(
-        &self,
-        destination_hash: &str,
-        stamp: AnnounceStamp,
-        plain: bool,
-        now: SystemTime,
-    ) {
+    /// Notes that an announce stamped `stamp` was filed as a sighting (`counted`) or only
+    /// followed for `destination_hash`; the newest emission is kept, counted once any
+    /// announce carrying it was. A destination the table does not know is left unknown.
+    pub(crate) fn note_emitted(&self, destination_hash: &str, stamp: AnnounceStamp, counted: bool) {
         let peers = self.inner.lock();
         if !peers.contains_key(destination_hash) {
             return;
         }
-        let mut clocks = self.announce_clocks.lock();
-        let clock = clocks
-            .entry(destination_hash.to_string())
-            .or_insert_with(|| AnnounceClock {
-                latest_emitted: stamp.emitted,
-                blobs: VecDeque::new(),
-                offset_ms: None,
-            });
-        clock.latest_emitted = clock.latest_emitted.max(stamp.emitted);
-        if let Some((_, seen_plain)) = clock.blobs.iter_mut().find(|(blob, _)| *blob == stamp.blob)
-        {
-            *seen_plain |= plain;
-        } else {
-            clock.blobs.push_back((stamp.blob, plain));
-            if clock.blobs.len() > SEEN_ANNOUNCE_BLOBS {
-                clock.blobs.pop_front();
-            }
-        }
-        if plain {
-            let offset = unix_millis(now).saturating_sub(emitted_millis(stamp.emitted));
-            clock.offset_ms = Some(clock.offset_ms.map_or(offset, |held| held.min(offset)));
+        let mut latest = self.latest_emitted.lock();
+        let noted = HeldEmission {
+            emitted: stamp.emitted,
+            counted,
+        };
+        let held = latest.entry(destination_hash.to_string()).or_insert(noted);
+        if stamp.emitted > held.emitted {
+            *held = noted;
+        } else if stamp.emitted == held.emitted {
+            held.counted |= counted;
         }
     }
 
@@ -652,28 +546,6 @@ impl PeerTable {
         };
         record.compatibility = Compatibility::Incompatible { found };
         self.dirty.store(true, Ordering::Release);
-    }
-
-    /// Marks the row of `destination_hash` as one no link could be opened to, so listings
-    /// read it `no route` and a request to it waits on no path request; a destination the
-    /// table does not know is left unmarked.
-    pub(crate) fn mark_link_failed(&self, destination_hash: &str) {
-        // Nested as `sweep` nests them, so a row swept meanwhile is never left marked.
-        let peers = self.inner.lock();
-        if peers.contains_key(destination_hash) {
-            self.link_failed.lock().insert(destination_hash.to_string());
-        }
-    }
-
-    /// Lifts the mark `mark_link_failed` set, once a link to the peer came up.
-    pub(crate) fn clear_link_failed(&self, destination_hash: &str) {
-        self.link_failed.lock().remove(destination_hash);
-    }
-
-    /// Whether the last link attempt to `destination_hash` failed and the peer has
-    /// neither linked nor announced since.
-    pub(crate) fn link_failed(&self, destination_hash: &str) -> bool {
-        self.link_failed.lock().contains(destination_hash)
     }
 
     /// Notes that `destination_hash` served this node a status card or a message in this
@@ -709,12 +581,12 @@ impl PeerTable {
     /// Marks the row of `destination_hash` as having said it is leaving the mesh, at the
     /// farewell's time: its arrival for one over a live link, its stamp for one held at a
     /// propagation node. A farewell whose time is no later than the row's latest presence
-    /// (its last announce, path response or request over a live link) is refused, since
-    /// the instance has been heard since, and so is one for a destination the table does
-    /// not know, and a repeat for a row already marked, which keeps the time of the first.
-    /// A stamped farewell for a row with an announce time held this run is weighed on the
-    /// sender's clock: against that announce's `emitted`, and against the latest presence
-    /// here less the learnt clock offset; `last_seen`, this node's clock, plays no part.
+    /// (its last announce or request over a live link) is refused, since the instance has
+    /// been heard since, and so is one for a destination the table does not know, and a
+    /// repeat for a row already marked, which keeps the time of the first. A stamped
+    /// farewell for a row with an emission held this run is weighed against that
+    /// emission alone, both on the sender's clock; neither `last_seen` nor a
+    /// request over a live link, both on this node's clock, plays a part.
     pub(crate) fn mark_left(&self, destination_hash: &str, time: FarewellTime) -> LeftMark {
         let mut peers = self.inner.lock();
         let Some(record) = peers.get_mut(destination_hash) else {
@@ -725,8 +597,15 @@ impl PeerTable {
         }
         let presence = self.presence.lock().get(destination_hash).copied();
         let at = time.at();
-        let heard_since = match (time, self.announce_clocks.lock().get(destination_hash)) {
-            (FarewellTime::Stamped(sent), Some(clock)) => clock.heard_since(sent, presence),
+        let latest = self
+            .latest_emitted
+            .lock()
+            .get(destination_hash)
+            .map(|held| held.emitted);
+        let heard_since = match (time, latest) {
+            (FarewellTime::Stamped(sent), Some(latest)) => {
+                unix_millis(sent) <= emitted_millis(latest)
+            }
             _ => at <= presence.map_or(record.last_seen, |heard| heard.max(record.last_seen)),
         };
         if heard_since {
@@ -754,27 +633,18 @@ impl PeerTable {
 
     pub(crate) fn sweep(&self, now: SystemTime) -> Vec<String> {
         let mut peers = self.inner.lock();
-        let mut route_alive = self.route_alive.lock();
         let expired: Vec<String> = peers
             .values()
-            .filter(|record| {
-                is_expired(record, now)
-                    && route_alive
-                        .get(&record.destination_hash)
-                        .is_none_or(|at| now.duration_since(*at).unwrap_or_default() >= PEER_TTL)
-            })
+            .filter(|record| is_expired(record, now))
             .map(|record| record.destination_hash.clone())
             .collect();
-        let mut link_failed = self.link_failed.lock();
         let mut presence = self.presence.lock();
-        let mut announce_clocks = self.announce_clocks.lock();
+        let mut latest_emitted = self.latest_emitted.lock();
         let mut removed = self.removed.lock();
         for hash in &expired {
             peers.remove(hash);
-            link_failed.remove(hash);
             presence.remove(hash);
-            announce_clocks.remove(hash);
-            route_alive.remove(hash);
+            latest_emitted.remove(hash);
             removed.insert(hash.clone(), now);
         }
         removed.retain(|_, at| now.duration_since(*at).unwrap_or_default() < PEER_TTL);
@@ -831,14 +701,9 @@ impl PeerTable {
         )?;
         let on_disk = match fs::read(&self.path).map(|bytes| parse_peer_file(&bytes)) {
             Ok(Ok(records)) => records,
-            Ok(Err(PeerFileParse::Version(found))) => bail!(version_refusal(
-                "table of heard sessions",
-                &self.path,
-                None,
-                found,
-                PEER_TABLE_VERSION,
-                Remedy::Cache
-            )),
+            Ok(Err(PeerFileParse::Version(found))) => {
+                bail!(PEER_TABLE_STORE.version_refusal(&self.path, None, found))
+            }
             Ok(Err(PeerFileParse::Corrupt(_))) | Err(_) => Vec::new(),
         };
         let now = SystemTime::now();
@@ -912,20 +777,19 @@ enum PeerFileParse {
     Corrupt(String),
 }
 
-/// Reads the version alone first so a file from another layout is refused by its version
-/// rather than set aside as corrupt for whatever field that layout added or dropped.
+/// `Version` for a table the caller refuses; `Corrupt` for one it sets aside or replaces.
 fn parse_peer_file(bytes: &[u8]) -> Result<Vec<PeerRecord>, PeerFileParse> {
-    let probe: VersionProbe = serde_json::from_slice(bytes).map_err(|err| {
-        PeerFileParse::Corrupt(format!("{}: {err}", unversioned_cause(PEER_TABLE_VERSION)))
-    })?;
-    if probe.version != PEER_TABLE_VERSION {
-        return Err(PeerFileParse::Version(probe.version));
-    }
-    let file: PeerTableFile = serde_json::from_slice(bytes).map_err(|err| {
-        PeerFileParse::Corrupt(format!(
-            "is not a version-{PEER_TABLE_VERSION} table of heard sessions: {err}"
-        ))
-    })?;
+    let file: PeerTableFile = PEER_TABLE_STORE
+        .decode_versioned(bytes, Format::Json)
+        .map_err(|undecoded| match undecoded {
+            Undecoded::Unversioned(err) => {
+                PeerFileParse::Corrupt(PEER_TABLE_STORE.unversioned_cause_with(&err))
+            }
+            Undecoded::Version(found) => PeerFileParse::Version(found),
+            Undecoded::Malformed(err) => {
+                PeerFileParse::Corrupt(PEER_TABLE_STORE.not_this_version(&err))
+            }
+        })?;
     Ok(file.peers)
 }
 
@@ -979,31 +843,29 @@ impl InstancePresence for PeerTable {
 
 #[cfg(test)]
 mod public_key_tests {
-    use super::super::test_support::TempDir;
+    use super::super::test_support::{TempDir, announced_as, t_epoch};
     use super::*;
     use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
-    use crate::mesh::{hex_lower, session_destination_name};
     use crate::testing::{debug_snapshot, install_log_collector};
     use rns_transport::identity::PrivateIdentity;
     use rns_transport::rand_core::OsRng;
 
     /// A sighting whose hashes and key derive from a real identity, as an announce's do,
-    /// and that key.
-    fn announced() -> (PeerSighting, String) {
-        let identity = *PrivateIdentity::new_from_rand(OsRng).as_identity();
-        let name = session_destination_name("instance");
-        let name_hash = <[u8; NAME_HASH_LEN]>::try_from(name.as_name_hash_slice()).unwrap();
+    /// and that key. The hashes come from the transport derivation, not from the helper
+    /// under test.
+    fn keyed_sighting() -> (PeerSighting, String) {
+        let identity = PrivateIdentity::new_from_rand(OsRng);
+        let key = identity.as_identity().to_hex_string();
+        let peer = announced_as(identity, "instance");
         let sighting = PeerSighting {
-            destination_hash: destination_address(&name_hash, &identity.address_hash)
-                .to_hex_string(),
-            identity_hash: identity.address_hash.to_hex_string(),
-            name_hash: hex_lower(&name_hash),
-            public_key: Some(identity.to_hex_string()),
+            destination_hash: peer.destination_hash,
+            identity_hash: peer.identity_hash,
+            name_hash: peer.name_hash,
+            public_key: Some(key.clone()),
             display_name: Some("Ada".to_string()),
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 1,
         };
-        (sighting, identity.to_hex_string())
+        (sighting, key)
     }
 
     fn path_in(tmp: &TempDir) -> PathBuf {
@@ -1013,9 +875,9 @@ mod public_key_tests {
     #[test]
     fn a_stored_key_round_trips_and_rebuilds_the_announced_destination() {
         let tmp = TempDir::new("peers-key-round-trip");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = t_epoch(1_000);
         let table = PeerTable::load(path_in(&tmp), t0).unwrap();
-        let (sighting, key) = announced();
+        let (sighting, key) = keyed_sighting();
         let destination = sighting.destination_hash.clone();
         table.observe(sighting, t0);
         table.persist_if_dirty().unwrap();
@@ -1038,8 +900,8 @@ mod public_key_tests {
     #[test]
     fn a_tampered_key_is_not_used() {
         install_log_collector();
-        let (sighting, key) = announced();
-        let (_, other_key) = announced();
+        let (sighting, key) = keyed_sighting();
+        let (_, other_key) = keyed_sighting();
         let row = PeerRecord {
             destination_hash: sighting.destination_hash.clone(),
             identity_hash: sighting.identity_hash.clone(),
@@ -1048,7 +910,7 @@ mod public_key_tests {
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
             compatibility: Compatibility::Compatible,
-            hops: 1,
+            retired_hops: None,
             first_seen: SystemTime::UNIX_EPOCH,
             last_seen: SystemTime::UNIX_EPOCH,
             left_at: None,
@@ -1085,13 +947,13 @@ mod public_key_tests {
     #[test]
     fn a_row_that_follows_a_new_identity_drops_the_old_key() {
         let tmp = TempDir::new("peers-key-rebound");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = t_epoch(1_000);
         let table = PeerTable::load(path_in(&tmp), t0).unwrap();
-        let (sighting, _) = announced();
+        let (sighting, _) = keyed_sighting();
         let destination = sighting.destination_hash.clone();
         table.observe(sighting, t0);
 
-        let (mut rebound, _) = announced();
+        let (mut rebound, _) = keyed_sighting();
         rebound.destination_hash = destination.clone();
         rebound.public_key = None;
         table.observe(rebound, t0 + Duration::from_secs(1));
@@ -1102,9 +964,9 @@ mod public_key_tests {
     #[test]
     fn a_sighting_without_a_key_keeps_the_key_of_an_unchanged_identity() {
         let tmp = TempDir::new("peers-key-kept");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let t0 = t_epoch(1_000);
         let table = PeerTable::load(path_in(&tmp), t0).unwrap();
-        let (sighting, key) = announced();
+        let (sighting, key) = keyed_sighting();
         let destination = sighting.destination_hash.clone();
         let keyless = PeerSighting {
             destination_hash: sighting.destination_hash.clone(),
@@ -1113,11 +975,10 @@ mod public_key_tests {
             public_key: None,
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 2,
         };
         table.observe(sighting, t0);
 
-        assert!(table.refresh_route(keyless, t0));
+        assert!(table.follow_route(keyless));
 
         assert_eq!(
             table.get(&destination).unwrap().public_key.as_deref(),
@@ -1128,7 +989,7 @@ mod public_key_tests {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{TempDir, siblings_of};
+    use super::super::test_support::{TempDir, siblings_of, t_epoch, warning_naming};
     use super::*;
     use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
     use crate::testing::{install_log_collector, warn_snapshot};
@@ -1141,7 +1002,6 @@ mod tests {
             public_key: None,
             display_name: name.map(str::to_string),
             protocol_version: 1,
-            hops: 2,
         }
     }
 
@@ -1169,7 +1029,7 @@ mod tests {
             display_name: None,
             protocol_version,
             compatibility: Compatibility::Compatible,
-            hops: 1,
+            retired_hops: None,
             first_seen: at,
             last_seen: at,
             left_at: None,
@@ -1194,20 +1054,19 @@ mod tests {
     /// else was heard: two live instances under one identity are both current.
     #[test]
     fn a_rows_successor_is_the_newest_later_sighting_of_its_identity_elsewhere() {
-        let t = |secs: u64| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
         let named = |destination: &str, identity: &str, name: Option<&str>, at| PeerRecord {
             identity_hash: identity.to_string(),
             display_name: name.map(str::to_string),
             ..record(destination, MESH_PROTOCOL_VERSION, at)
         };
-        let old = named("a", "x", Some("bob"), t(1_000));
-        let newer = named("b", "x", Some("bob"), t(1_005));
-        let newest = named("c", "x", Some("bob"), t(1_010));
-        let renamed = named("d", "x", Some("carol"), t(1_020));
-        let nameless = named("e", "x", None, t(1_030));
-        let stranger = named("f", "y", Some("bob"), t(1_040));
-        let earlier = named("g", "x", Some("bob"), t(900));
-        let now = t(1_000) + PEER_STALE_AFTER;
+        let old = named("a", "x", Some("bob"), t_epoch(1_000));
+        let newer = named("b", "x", Some("bob"), t_epoch(1_005));
+        let newest = named("c", "x", Some("bob"), t_epoch(1_010));
+        let renamed = named("d", "x", Some("carol"), t_epoch(1_020));
+        let nameless = named("e", "x", None, t_epoch(1_030));
+        let stranger = named("f", "y", Some("bob"), t_epoch(1_040));
+        let earlier = named("g", "x", Some("bob"), t_epoch(900));
+        let now = t_epoch(1_000) + PEER_STALE_AFTER;
 
         assert!(
             old.successor_in([&old], now).is_none(),
@@ -1233,11 +1092,11 @@ mod tests {
             "renamed was heard earlier"
         );
         assert_eq!(
-            named("h", "x", None, t(1_000)).successor_in([&renamed], now),
+            named("h", "x", None, t_epoch(1_000)).successor_in([&renamed], now),
             Some(&renamed)
         );
         assert_eq!(
-            named("i", "x", None, t(1_000)).successor_in([&renamed, &nameless], now),
+            named("i", "x", None, t_epoch(1_000)).successor_in([&renamed, &nameless], now),
             Some(&nameless)
         );
 
@@ -1256,46 +1115,6 @@ mod tests {
     fn ttl_is_three_heartbeats() {
         assert_eq!(PEER_TTL, Duration::from_secs(10980));
         assert_eq!(PEER_TABLE_MAX_ENTRIES, 1024);
-    }
-
-    /// A failed link marks a known row until a link comes up, its next announce or its
-    /// age-out; a destination the table does not know is never marked, and nothing of the
-    /// mark reaches the file.
-    #[test]
-    fn a_failed_link_marks_the_row_until_a_link_or_an_announce() {
-        let (table, tmp) = table("peers-link-failed");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
-        table.observe(sighting("aa", None), t0);
-
-        table.mark_link_failed("unknown");
-        assert!(!table.link_failed("unknown"));
-
-        table.mark_link_failed("aa");
-        assert!(table.link_failed("aa"));
-        table.persist_if_dirty().unwrap();
-        let reloaded = PeerTable::load(tmp.path.join("mesh").join("peers.json"), t0).unwrap();
-        assert!(reloaded.get("aa").is_some());
-        assert!(
-            !reloaded.link_failed("aa"),
-            "the mark is held in memory only"
-        );
-        table.clear_link_failed("aa");
-        assert!(!table.link_failed("aa"));
-
-        table.mark_link_failed("aa");
-        table.observe(sighting("aa", None), t0 + Duration::from_secs(60));
-        assert!(
-            !table.link_failed("aa"),
-            "the next announce clears the mark"
-        );
-
-        table.mark_link_failed("aa");
-        assert_eq!(table.sweep(t0 + Duration::from_secs(60) + PEER_TTL), ["aa"]);
-        table.observe(sighting("aa", None), t0 + PEER_TTL * 2);
-        assert!(
-            !table.link_failed("aa"),
-            "an aged-out row takes its mark with it"
-        );
     }
 
     /// A farewell marks a known row at its receive time and the mark is written to the
@@ -1388,8 +1207,9 @@ mod tests {
     }
 
     /// A farewell sent after the row's latest presence marks it at the time it was sent;
-    /// one sent at or before a later announce, path response or request over a live link
-    /// is refused and leaves the row live. A repeat keeps the first time.
+    /// one sent at or before a later announce or request over a live link is refused and
+    /// leaves the row live, while a followed route is no presence. A repeat keeps the
+    /// first time.
     #[test]
     fn a_farewell_counts_only_when_sent_after_the_latest_presence() {
         let (table, _tmp) = table("peers-left-presence");
@@ -1423,12 +1243,12 @@ mod tests {
             LeftMark::HeardSince
         );
 
-        assert!(table.refresh_route(sighting("aa", None), at(20)));
+        assert!(table.follow_route(sighting("aa", None)));
         assert_eq!(table.get("aa").unwrap().last_seen, at(10));
         assert_eq!(
-            table.mark_left("aa", FarewellTime::Stamped(at(15))),
-            LeftMark::HeardSince,
-            "a farewell sent before a later path response is refused"
+            table.presence_keys(),
+            Vec::<String>::new(),
+            "a followed route is no presence"
         );
 
         table.note_presence("aa", at(30));
@@ -1474,60 +1294,30 @@ mod tests {
         assert_eq!(table.get("aa").unwrap().left_at, Some(at(12)));
     }
 
-    fn stamp(emitted: SystemTime, tag: u8) -> AnnounceStamp {
+    fn stamp(emitted: SystemTime) -> AnnounceStamp {
         let emitted = emitted
             .duration_since(SystemTime::UNIX_EPOCH)
             .unwrap()
             .as_secs();
-        AnnounceStamp {
-            emitted,
-            blob: [tag; 10],
-        }
+        AnnounceStamp { emitted }
     }
 
     /// An announce from an instance whose clock runs an hour behind, heard here at `heard`:
-    /// filed, then its stamp noted, as the announce receiver does.
-    fn hear_behind(table: &PeerTable, heard: SystemTime, tag: u8) -> AnnounceStamp {
-        let stamp = stamp(heard - Duration::from_secs(3600), tag);
-        assert!(!table.is_replay("aa", &stamp, true));
+    /// filed, then its emission noted, as the announce receiver does.
+    fn hear_behind(table: &PeerTable, heard: SystemTime) -> AnnounceStamp {
+        let stamp = stamp(heard - Duration::from_secs(3600));
         table.observe(sighting("aa", None), heard);
-        table.note_stamp("aa", stamp, true, heard);
+        table.note_emitted("aa", stamp, true);
         stamp
     }
 
-    /// With an offset of about an hour learnt, a path response emitted ten seconds
-    /// before now on this node's clock is current, eleven seconds before is not, and one
-    /// eleven seconds ahead is not either: the bound holds on both sides.
-    #[test]
-    fn a_current_emission_is_bounded_on_both_sides() {
-        let (table, _tmp) = table("peers-current-bounds");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        hear_behind(&table, t0, 1);
-        let now = t0 + Duration::from_secs(100);
-        // The learnt offset is the hour less the second an emission may have lost.
-        let on_their_clock = |at: SystemTime| at - Duration::from_secs(3599);
-        let current = |ahead: i64, tag| {
-            let at = if ahead >= 0 {
-                now + Duration::from_secs(ahead.unsigned_abs())
-            } else {
-                now - Duration::from_secs(ahead.unsigned_abs())
-            };
-            table.emission_is_current("aa", &stamp(on_their_clock(at), tag), now)
-        };
-        assert!(current(0, 2));
-        assert!(current(-10, 3), "10 s behind");
-        assert!(!current(-11, 4), "11 s behind");
-        assert!(current(10, 5), "10 s ahead");
-        assert!(!current(11, 6), "11 s ahead");
-    }
-
-    /// A path response that is not current only follows the route: a row already marked
-    /// left keeps its mark and its `last_seen`.
+    /// An announce that is no sighting only follows the route: a row already marked left
+    /// keeps its mark and its `last_seen`.
     #[test]
     fn following_a_route_keeps_the_left_mark_and_last_seen() {
         let (table, _tmp) = table("peers-follow-left");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        hear_behind(&table, t0, 1);
+        hear_behind(&table, t0);
         let left = t0 + Duration::from_secs(60);
         assert_eq!(
             table.mark_left("aa", FarewellTime::Arrived(left)),
@@ -1535,23 +1325,21 @@ mod tests {
         );
         let before = table.get("aa").unwrap();
         assert!(table.follow_route(sighting("aa", Some("Renamed"))));
-        table.note_route_alive("aa", t0 + Duration::from_secs(120));
         let after = table.get("aa").unwrap();
         assert_eq!(after.left_at, Some(left));
         assert_eq!(after.last_seen, before.last_seen);
     }
 
-    /// After a restart no offset is learnt, so a path response is not current; its
-    /// emission still counts against a fetched farewell sent before it.
+    /// A noted emission counts against a fetched farewell sent before it, whether its
+    /// announce was a sighting or only followed the route, as a path response after a
+    /// restart does.
     #[test]
-    fn a_farewell_stamped_before_a_not_current_path_response_was_heard_since() {
-        let (table, _tmp) = table("peers-restart-path-response");
+    fn a_farewell_stamped_before_a_noted_emission_was_heard_since() {
+        let (table, _tmp) = table("peers-noted-emission");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
         let emitted = t0 + Duration::from_secs(30);
-        let response = stamp(emitted, 7);
-        assert!(!table.emission_is_current("aa", &response, emitted));
-        table.note_stamp("aa", response, false, emitted);
+        table.note_emitted("aa", stamp(emitted), false);
         assert_eq!(
             table.mark_left(
                 "aa",
@@ -1561,17 +1349,15 @@ mod tests {
         );
     }
 
-    /// A row heard only through path responses that may be stored copies is not aged
-    /// out while they keep coming, and is once they stop; a fetched farewell after such
-    /// a response is still applied, as the response is no presence.
+    /// A row heard since its last sighting only through path responses that may be
+    /// stored copies ages out `PEER_TTL` after that sighting; until then a fetched
+    /// farewell after such a response is still applied, as the response is no presence.
     #[test]
-    fn a_row_kept_alive_by_path_responses_is_not_swept_and_still_takes_a_farewell() {
-        let (table, _tmp) = table("peers-route-alive");
+    fn a_row_followed_by_path_responses_ages_out_by_last_seen_and_still_takes_a_farewell() {
+        let (table, _tmp) = table("peers-route-followed");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let emitted = hear_behind(&table, t0, 1).emitted;
-        let late = t0 + PEER_TTL - Duration::from_secs(60);
-        table.note_route_alive("aa", late);
-        assert!(table.sweep(t0 + PEER_TTL).is_empty(), "kept by the route");
+        let emitted = hear_behind(&table, t0).emitted;
+        assert!(table.follow_route(sighting("aa", Some("Renamed"))));
         assert_eq!(
             table.mark_left(
                 "aa",
@@ -1580,10 +1366,12 @@ mod tests {
             LeftMark::Marked,
             "the stored-copy response is no presence"
         );
-        assert!(table.clear_left("aa"));
-        assert_eq!(table.sweep(late + PEER_TTL), ["aa"]);
-        table.note_route_alive("unknown", t0);
-        assert!(table.get("unknown").is_none());
+        assert!(
+            table
+                .sweep(t0 + PEER_TTL - Duration::from_secs(1))
+                .is_empty()
+        );
+        assert_eq!(table.sweep(t0 + PEER_TTL), ["aa"]);
     }
 
     /// A direct farewell keeps its arrival time once an announce time is held, even from
@@ -1594,7 +1382,7 @@ mod tests {
         let (table, _tmp) = table("peers-left-arrived-clock");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         let at = |secs| t0 + Duration::from_secs(secs);
-        hear_behind(&table, t0, 1);
+        hear_behind(&table, t0);
         table.note_presence("aa", at(10));
 
         assert_eq!(
@@ -1622,7 +1410,7 @@ mod tests {
     fn a_fetched_farewell_is_ordered_against_the_senders_own_announce_time() {
         let (table, _tmp) = table("peers-left-emitted");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let emitted = hear_behind(&table, t0, 1).emitted;
+        let emitted = hear_behind(&table, t0).emitted;
         let sender = |secs: i64| {
             SystemTime::UNIX_EPOCH + Duration::from_secs(emitted.checked_add_signed(secs).unwrap())
         };
@@ -1644,14 +1432,15 @@ mod tests {
         assert_eq!(table.get("aa").unwrap().left_at, Some(sender(10)));
     }
 
-    /// A request over a live link is moved onto the sender's clock by the offset its
-    /// announces taught, so a fetched farewell sent before that request is refused.
+    /// A fetched farewell with an announce time held is weighed against that emission
+    /// alone: a request over a live link heard later on this node's clock does not
+    /// refuse it.
     #[test]
-    fn a_fetched_farewell_sent_before_a_link_request_is_refused_by_the_learnt_offset() {
-        let (table, _tmp) = table("peers-left-offset");
+    fn a_fetched_farewell_after_the_latest_emission_is_marked_whatever_a_link_request_says() {
+        let (table, _tmp) = table("peers-left-past-request");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         let behind = |at: SystemTime| at - Duration::from_secs(3600);
-        hear_behind(&table, t0, 1);
+        hear_behind(&table, t0);
         table.note_presence("aa", t0 + Duration::from_secs(100));
 
         assert_eq!(
@@ -1659,41 +1448,30 @@ mod tests {
                 "aa",
                 FarewellTime::Stamped(behind(t0 + Duration::from_secs(50)))
             ),
-            LeftMark::HeardSince,
-            "the request came after this farewell on the sender's clock"
+            LeftMark::Marked
         );
         assert_eq!(
-            table.mark_left(
-                "aa",
-                FarewellTime::Stamped(behind(t0 + Duration::from_secs(110)))
-            ),
-            LeftMark::Marked
+            table.get("aa").unwrap().left_at,
+            Some(behind(t0 + Duration::from_secs(50)))
         );
     }
 
-    /// An announce's time drops its part second, so an offset that small reads as clocks
-    /// that agree: a farewell sent just before a request over a live link is refused.
+    /// The farewell's stamp is weighed to the millisecond against the emission's whole
+    /// second: one sent in that very instant was heard since, one a millisecond later
+    /// was not.
     #[test]
-    fn a_sub_second_offset_reads_as_clocks_that_agree() {
-        let (table, _tmp) = table("peers-left-agreeing");
+    fn a_fetched_farewell_is_ordered_to_the_millisecond_against_the_latest_emission() {
+        let (table, _tmp) = table("peers-left-millisecond");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let heard = t0 + Duration::from_millis(300);
-        table.observe(sighting("aa", None), heard);
-        table.note_stamp("aa", stamp(t0, 1), true, heard);
-        table.note_presence("aa", t0 + Duration::from_secs(10));
+        table.observe(sighting("aa", None), t0 + Duration::from_secs(60));
+        table.note_emitted("aa", stamp(t0), true);
 
         assert_eq!(
-            table.mark_left(
-                "aa",
-                FarewellTime::Stamped(t0 + Duration::from_millis(9_950))
-            ),
+            table.mark_left("aa", FarewellTime::Stamped(t0)),
             LeftMark::HeardSince
         );
         assert_eq!(
-            table.mark_left(
-                "aa",
-                FarewellTime::Stamped(t0 + Duration::from_millis(10_050))
-            ),
+            table.mark_left("aa", FarewellTime::Stamped(t0 + Duration::from_millis(1))),
             LeftMark::Marked
         );
     }
@@ -1705,7 +1483,7 @@ mod tests {
         let (table, _tmp) = table("peers-left-no-emitted");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
-        table.note_stamp("unknown", stamp(t0, 1), true, t0);
+        table.note_emitted("unknown", stamp(t0), true);
         assert_eq!(
             table.mark_left("aa", FarewellTime::Stamped(t0 - Duration::from_secs(3590))),
             LeftMark::HeardSince
@@ -1716,112 +1494,42 @@ mod tests {
         );
     }
 
-    /// A replay, the same blob again or an older emission under a new one, is not
-    /// presence: it leaves the mark, `last_seen` and the latest presence alone. A fresh
-    /// stamp lifts the mark. A destination first heard is never a replay.
+    /// The newest emission goes with the row: a swept row's next sighting starts with
+    /// none held, and an older one keeps only the newest. A destination the table does
+    /// not know holds none.
     #[test]
-    fn a_replayed_announce_neither_lifts_the_mark_nor_counts_as_presence() {
-        let (table, _tmp) = table("peers-left-replay");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let first = stamp(t0, 1);
-        assert!(
-            !table.is_replay("aa", &first, true),
-            "a first sighting is fresh"
-        );
-        table.observe(sighting("aa", None), t0);
-        table.note_stamp("aa", first, true, t0);
-        let newer = stamp(t0 + Duration::from_secs(20), 2);
-        table.observe(sighting("aa", None), t0 + Duration::from_secs(20));
-        table.note_stamp("aa", newer, true, t0 + Duration::from_secs(20));
-        let left = t0 + Duration::from_secs(30);
-        assert_eq!(
-            table.mark_left("aa", FarewellTime::Stamped(left)),
-            LeftMark::Marked
-        );
-
-        assert!(
-            table.is_replay("aa", &newer, true),
-            "the same blob is a replay"
-        );
-        let older_copy = stamp(t0 + Duration::from_secs(10), 3);
-        assert!(
-            table.is_replay("aa", &older_copy, true),
-            "an emission older than the newest held is a replay"
-        );
-        let mut moved = sighting("aa", None);
-        moved.hops = 5;
-        assert!(table.follow_route(moved));
-        let row = table.get("aa").unwrap();
-        assert_eq!(row.left_at, Some(left), "a replay does not lift the mark");
-        assert_eq!(row.last_seen, t0 + Duration::from_secs(20));
-        assert_eq!(row.hops, 5, "a replay still says where the instance was");
-        assert!(table.clear_left("aa"));
-        assert_eq!(
-            table.mark_left("aa", FarewellTime::Stamped(t0 + Duration::from_secs(25))),
-            LeftMark::Marked,
-            "a replay records no presence"
-        );
-
-        let fresh = stamp(t0 + Duration::from_secs(40), 4);
-        assert!(!table.is_replay("aa", &fresh, true));
-        table.observe(sighting("aa", None), t0 + Duration::from_secs(40));
-        table.note_stamp("aa", fresh, true, t0 + Duration::from_secs(40));
-        assert_eq!(table.get("aa").unwrap().left_at, None, "a fresh one does");
-    }
-
-    /// The announce times go with the row: a swept or evicted row's next sighting is
-    /// a first one, never a replay.
-    #[test]
-    fn announce_times_are_swept_with_their_rows() {
+    fn newest_emission_is_swept_with_its_row() {
         let (table, _tmp) = table("peers-emitted-swept");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        let heard = stamp(t0, 1);
+        table.note_emitted("aa", stamp(t0), true);
+        assert_eq!(table.latest_emitted("aa"), None);
         table.observe(sighting("aa", None), t0);
-        table.note_stamp("aa", heard, true, t0);
-        assert!(table.is_replay("aa", &heard, true));
+        table.note_emitted("aa", stamp(t0), true);
+        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)), true);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(t0).emitted));
         table.sweep(t0 + PEER_TTL);
-        assert!(!table.is_replay("aa", &heard, true));
+        assert_eq!(table.latest_emitted("aa"), None);
     }
 
-    /// A blob noted from a path response stays a replay for another path response, but
-    /// its first plain copy is not; once that copy is noted, every copy is.
+    /// The newest emission is counted once a sighting carried it: one only followed
+    /// stays uncounted until a sighting of the same emission, and a newer one only
+    /// followed replaces it uncounted. An older one changes nothing.
     #[test]
-    fn a_blob_heard_only_in_a_path_response_passes_once_as_a_plain_announce() {
-        let (table, _tmp) = table("peers-plain-after-path-response");
+    fn the_newest_emission_is_counted_once_a_sighting_carried_it() {
+        let (table, _tmp) = table("peers-emitted-counted");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
         table.observe(sighting("aa", None), t0);
-        let heard = stamp(t0, 1);
-        table.note_stamp("aa", heard, false, t0);
-
-        assert!(table.is_replay("aa", &heard, false));
-        assert!(!table.is_replay("aa", &heard, true));
-
-        table.note_stamp("aa", heard, true, t0 + Duration::from_secs(1));
-        assert!(table.is_replay("aa", &heard, true));
-        assert!(table.is_replay("aa", &heard, false));
-        assert!(
-            table.is_replay("aa", &stamp(t0 - Duration::from_secs(10), 2), true),
-            "an older emission stays a replay"
-        );
-    }
-
-    /// A farewell after a path response keeps that blob a replay for its plain copy,
-    /// so the copy cannot lift the mark; a new blob still can.
-    #[test]
-    fn a_blob_heard_only_in_a_path_response_stays_a_replay_once_the_row_is_left() {
-        let (table, _tmp) = table("peers-plain-after-path-response-left");
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
-        table.observe(sighting("aa", None), t0);
-        let heard = stamp(t0, 1);
-        table.note_stamp("aa", heard, false, t0);
-        assert_eq!(
-            table.mark_left("aa", FarewellTime::Arrived(t0 + Duration::from_secs(5))),
-            LeftMark::Marked
-        );
-
-        assert!(table.is_replay("aa", &heard, true));
-        assert!(table.is_replay("aa", &heard, false));
-        assert!(!table.is_replay("aa", &stamp(t0 + Duration::from_secs(10), 2), true));
+        table.note_emitted("aa", stamp(t0), false);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(t0).emitted));
+        assert_eq!(table.counted_emission("aa"), None);
+        table.note_emitted("aa", stamp(t0), true);
+        assert_eq!(table.counted_emission("aa"), Some(stamp(t0).emitted));
+        table.note_emitted("aa", stamp(t0 - Duration::from_secs(10)), false);
+        assert_eq!(table.counted_emission("aa"), Some(stamp(t0).emitted));
+        let later = t0 + Duration::from_secs(10);
+        table.note_emitted("aa", stamp(later), false);
+        assert_eq!(table.latest_emitted("aa"), Some(stamp(later).emitted));
+        assert_eq!(table.counted_emission("aa"), None);
     }
 
     /// Presence is kept for rows only, and a swept row takes its presence with it, so a
@@ -1888,7 +1596,6 @@ mod tests {
         assert_eq!(peers[0].last_seen, t1);
         assert_eq!(peers[0].identity_hash, "id-aa");
         assert_eq!(peers[0].name_hash, "name-aa");
-        assert_eq!(peers[0].hops, 2);
     }
 
     #[test]
@@ -1971,6 +1678,47 @@ mod tests {
     }
 
     #[test]
+    fn cap_evicts_the_first_key_among_rows_seen_at_the_same_time() {
+        let (table, _tmp) = table("peers-cap-tie");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        // Filed in descending key order, so the victim follows key order, not insertion.
+        for i in (0..PEER_TABLE_MAX_ENTRIES).rev() {
+            table.observe(sighting(&format!("{i:04}"), None), t0);
+        }
+
+        table.observe(sighting("newcomer", None), t0 + Duration::from_secs(1));
+
+        let hashes = hashes(&table);
+        assert_eq!(hashes.len(), PEER_TABLE_MAX_ENTRIES);
+        assert!(!hashes.contains(&"0000".to_string()));
+        assert!(hashes.contains(&"0001".to_string()));
+        assert!(hashes.contains(&format!("{:04}", PEER_TABLE_MAX_ENTRIES - 1)));
+        assert!(hashes.contains(&"newcomer".to_string()));
+    }
+
+    #[test]
+    fn cap_eviction_drops_the_victims_presence_and_announce_times() {
+        let (table, _tmp) = table("peers-cap-runtime");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(100_000);
+        for i in 0..PEER_TABLE_MAX_ENTRIES {
+            table.observe(
+                sighting(&format!("{i:04}"), None),
+                t0 + Duration::from_secs(i as u64),
+            );
+        }
+        table.note_presence("0000", t0 + Duration::from_secs(5));
+        table.note_emitted("0000", stamp(t0), true);
+        assert!(table.presence_keys().contains(&"0000".to_string()));
+        assert!(table.latest_emitted("0000").is_some());
+
+        table.observe(sighting("newcomer", None), t0 + Duration::from_secs(10_000));
+
+        assert!(table.get("0000").is_none(), "the oldest row is evicted");
+        assert!(!table.presence_keys().contains(&"0000".to_string()));
+        assert_eq!(table.latest_emitted("0000"), None);
+    }
+
+    #[test]
     fn persist_and_reload_drops_expired_entries() {
         let tmp = TempDir::new("peers-reload");
         let path = tmp.path.join("mesh").join("peers.json");
@@ -1998,6 +1746,109 @@ mod tests {
         assert_eq!(peers[0].last_seen, t0 + Duration::from_secs(1_000));
     }
 
+    /// The exact bytes `peers.json` is written as: a keyed, named row this instance
+    /// served, a row that said farewell, and an incompatible one.
+    #[test]
+    fn persist_writes_the_table_file_byte_for_byte() {
+        let tmp = TempDir::new("peers-golden");
+        let path = tmp.path.join("mesh").join("peers.json");
+        let at = |secs| SystemTime::UNIX_EPOCH + Duration::from_secs(secs);
+        let table = PeerTable::load(path.clone(), at(1_000)).unwrap();
+        table.observe(
+            PeerSighting {
+                public_key: Some("key-aa".to_string()),
+                ..sighting("aa", Some("Ada"))
+            },
+            at(1_000),
+        );
+        table.observe(sighting("bb", None), at(1_010));
+        table.observe(
+            PeerSighting {
+                protocol_version: MESH_PROTOCOL_VERSION + 1,
+                ..sighting("cc", None)
+            },
+            at(1_020),
+        );
+        table.observe(sighting("aa", Some("Ada")), at(1_030));
+        table.claim_served("instance-1");
+        table.mark_served("aa");
+        assert_eq!(
+            table.mark_left("bb", FarewellTime::Stamped(at(1_040))),
+            LeftMark::Marked
+        );
+
+        table.persist().unwrap();
+
+        let expected = r#"{
+  "version": 2,
+  "peers": [
+    {
+      "destination_hash": "aa",
+      "identity_hash": "id-aa",
+      "name_hash": "name-aa",
+      "public_key": "key-aa",
+      "display_name": "Ada",
+      "protocol_version": 1,
+      "compatibility": "compatible",
+      "first_seen": {
+        "secs_since_epoch": 1000,
+        "nanos_since_epoch": 0
+      },
+      "last_seen": {
+        "secs_since_epoch": 1030,
+        "nanos_since_epoch": 0
+      },
+      "served_instances": [
+        "instance-1"
+      ]
+    },
+    {
+      "destination_hash": "bb",
+      "identity_hash": "id-bb",
+      "name_hash": "name-bb",
+      "public_key": null,
+      "display_name": null,
+      "protocol_version": 1,
+      "compatibility": "compatible",
+      "first_seen": {
+        "secs_since_epoch": 1010,
+        "nanos_since_epoch": 0
+      },
+      "last_seen": {
+        "secs_since_epoch": 1010,
+        "nanos_since_epoch": 0
+      },
+      "left_at": {
+        "secs_since_epoch": 1040,
+        "nanos_since_epoch": 0
+      }
+    },
+    {
+      "destination_hash": "cc",
+      "identity_hash": "id-cc",
+      "name_hash": "name-cc",
+      "public_key": null,
+      "display_name": null,
+      "protocol_version": 2,
+      "compatibility": {
+        "incompatible": {
+          "found": 2
+        }
+      },
+      "first_seen": {
+        "secs_since_epoch": 1020,
+        "nanos_since_epoch": 0
+      },
+      "last_seen": {
+        "secs_since_epoch": 1020,
+        "nanos_since_epoch": 0
+      }
+    }
+  ]
+}"#;
+        assert_eq!(fs::read_to_string(&path).unwrap(), expected);
+    }
+
     #[test]
     fn load_accepts_a_table_written_before_name_hash_was_kept() {
         let tmp = TempDir::new("peers-no-name-hash");
@@ -2012,6 +1863,29 @@ mod tests {
         let peers = table.snapshot();
         assert_eq!(peers.len(), 1);
         assert_eq!(peers[0].name_hash, "");
+    }
+
+    /// A table an older build wrote still carries each row's hop count: it loads, and the
+    /// next write leaves the count out.
+    #[test]
+    fn a_table_written_with_hop_counts_loads_and_is_written_back_without_them() {
+        let tmp = TempDir::new("peers-retired-hops");
+        let path = tmp.path.join("peers.json");
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let mut old = file_of(vec![record("aa", 1, t0)]);
+        old["peers"][0]["hops"] = serde_json::json!(3);
+        fs::write(&path, serde_json::to_vec(&old).unwrap()).unwrap();
+
+        let table = PeerTable::load(path.clone(), t0).unwrap();
+        assert_eq!(hashes(&table), ["aa"]);
+        assert!(!tmp.path.join("peers.json.corrupt").exists());
+        table.persist().unwrap();
+
+        let written: serde_json::Value = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
+        assert!(
+            written["peers"][0].get("hops").is_none(),
+            "the hop count is not written back: {written}"
+        );
     }
 
     #[test]
@@ -2077,12 +1951,13 @@ mod tests {
         );
     }
 
-    /// A path response refreshes the route facts of a row that exists and leaves both
-    /// sighting times alone; a destination without a row is reported back as not
-    /// refreshed and nothing is filed for it, so the caller files it as a first sighting.
+    /// An announce that is no sighting follows the route facts of a row that exists and
+    /// leaves both sighting times alone; a destination without a row is reported back as
+    /// not followed and nothing is filed for it, so the caller files it as a first
+    /// sighting.
     #[test]
-    fn refresh_route_follows_an_existing_row_and_files_nothing_for_a_missing_one() {
-        let tmp = TempDir::new("peers-refresh-route");
+    fn follow_route_follows_an_existing_row_and_files_nothing_for_a_missing_one() {
+        let tmp = TempDir::new("peers-follow-route");
         let path = tmp.path.join("mesh").join("peers.json");
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
         let table = PeerTable::load(path.clone(), t0).unwrap();
@@ -2090,35 +1965,34 @@ mod tests {
         table.persist_if_dirty().unwrap();
         fs::remove_file(&path).unwrap();
 
-        let mut swept = sighting("gone", Some("Gus"));
-        swept.hops = 7;
         assert!(
-            !table.refresh_route(swept, t0),
-            "a destination without a row is not refreshed"
+            !table.follow_route(sighting("gone", Some("Gus"))),
+            "a destination without a row is not followed"
         );
         assert!(table.get("gone").is_none(), "nothing is filed for it");
         table.persist_if_dirty().unwrap();
         assert!(
             !path.exists(),
-            "a refresh that touched no row must not dirty the table"
+            "a follow that touched no row must not dirty the table"
         );
         assert_eq!(hashes(&table), vec!["aa".to_string()]);
 
         let mut answer = sighting("aa", Some("Ada again"));
         answer.identity_hash = "id-aa-rotated".to_string();
-        answer.hops = 5;
-        assert!(table.refresh_route(answer, t0));
+        assert!(table.follow_route(answer));
         let row = table.get("aa").unwrap();
-        assert_eq!(row.hops, 5, "the hop count follows the path response");
         assert_eq!(row.identity_hash, "id-aa-rotated");
         assert_eq!(row.display_name.as_deref(), Some("Ada again"));
         assert_eq!(row.first_seen, t0);
-        assert_eq!(row.last_seen, t0, "a path response is not a sighting");
+        assert_eq!(row.last_seen, t0, "a followed route is not a sighting");
         table.persist_if_dirty().unwrap();
-        assert!(path.exists(), "a refreshed row is written");
+        assert!(path.exists(), "a followed row is written");
         let reloaded = PeerTable::load(path, t0).unwrap();
         let row = reloaded.get("aa").unwrap();
-        assert_eq!((row.hops, row.last_seen), (5, t0));
+        assert_eq!(
+            (row.identity_hash.as_str(), row.last_seen),
+            ("id-aa-rotated", t0)
+        );
     }
 
     #[test]
@@ -2479,24 +2353,6 @@ mod tests {
         }
     }
 
-    /// A table of another version that appeared on disk after this node loaded its own
-    /// is refused on write and left as it is.
-    #[test]
-    fn persist_refuses_to_overwrite_a_table_of_another_version() {
-        let (table, _tmp) = table("peers-persist-version");
-        let t0 = SystemTime::now();
-        table.observe(sighting("aa", None), t0);
-        let mut newer = file_of(Vec::new());
-        newer["version"] = serde_json::json!(PEER_TABLE_VERSION + 1);
-        let bytes = serde_json::to_vec(&newer).unwrap();
-        fs::create_dir_all(table.path.parent().unwrap()).unwrap();
-        fs::write(&table.path, &bytes).unwrap();
-
-        let err = table.persist_if_dirty().unwrap_err().to_string();
-        assert!(err.contains("upgrade Coyote"), "{err}");
-        assert_eq!(fs::read(&table.path).unwrap(), bytes);
-    }
-
     #[test]
     fn load_of_missing_file_is_empty_and_creates_nothing() {
         let tmp = TempDir::new("peers-missing");
@@ -2511,95 +2367,6 @@ mod tests {
         let written: PeerTableFile = serde_json::from_slice(&fs::read(&path).unwrap()).unwrap();
         assert_eq!(written.version, PEER_TABLE_VERSION);
         assert_eq!(written.peers, Vec::new());
-    }
-
-    /// `bytes` is what a previous unclean run left behind; the load must warn naming the
-    /// path with `what`, keep the bytes at `peers.json.corrupt` and start empty.
-    fn assert_corrupt_file_is_set_aside(tag: &str, bytes: &[u8], what: &str) {
-        install_log_collector();
-        let tmp = TempDir::new(tag);
-        let path = tmp.path.join("peers.json");
-        let aside = tmp.path.join("peers.json.corrupt");
-        fs::write(&path, bytes).unwrap();
-        fs::write(&aside, "older corrupt copy").unwrap();
-
-        let table = PeerTable::load(path.clone(), SystemTime::now())
-            .expect("a corrupt table must not block the load");
-
-        assert!(table.snapshot().is_empty());
-        assert!(!path.exists(), "the corrupt file must be moved aside");
-        assert_eq!(
-            fs::read(&aside).unwrap(),
-            bytes,
-            "the corrupt bytes must survive at peers.json.corrupt"
-        );
-        let path_text = path.display().to_string();
-        let warns = warn_snapshot();
-        assert!(
-            warns.iter().any(|message| message.contains(&path_text)
-                && message.contains(what)
-                && message.contains(&aside.display().to_string())),
-            "no warning names {path_text}; captured: {warns:#?}"
-        );
-    }
-
-    #[test]
-    fn load_sets_aside_garbage_file_and_starts_empty() {
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-garbage",
-            b"{not json",
-            &unversioned_cause(PEER_TABLE_VERSION),
-        );
-    }
-
-    #[test]
-    fn load_sets_aside_empty_file_and_starts_empty() {
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-empty",
-            b"",
-            &unversioned_cause(PEER_TABLE_VERSION),
-        );
-    }
-
-    /// A table written before the file carried a version is a bare array: its shape is
-    /// unknown to this build, so it is set aside like any other unreadable file.
-    #[test]
-    fn load_sets_aside_an_unversioned_table_and_starts_empty() {
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let bare = serde_json::to_vec(&vec![record("aa", 1, t0)]).unwrap();
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unversioned",
-            &bare,
-            &unversioned_cause(PEER_TABLE_VERSION),
-        );
-    }
-
-    #[test]
-    fn load_sets_aside_a_current_table_with_an_unknown_field() {
-        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
-        let cause = format!("is not a version-{PEER_TABLE_VERSION} table of heard sessions");
-        let mut file = file_of(vec![record("aa", 1, t0)]);
-        file["peers"][0]["later"] = serde_json::json!(true);
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unknown-field",
-            &serde_json::to_vec(&file).unwrap(),
-            &cause,
-        );
-        let mut file = file_of(vec![record("aa", 1, t0)]);
-        file["later"] = serde_json::json!(true);
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unknown-envelope-field",
-            &serde_json::to_vec(&file).unwrap(),
-            &cause,
-        );
-        let mut file = file_of(vec![record("aa", 1, t0)]);
-        file["peers"][0]["compatibility"] =
-            serde_json::json!({"incompatible": {"found": 2, "later": 1}});
-        assert_corrupt_file_is_set_aside(
-            "peers-corrupt-unknown-compatibility-field",
-            &serde_json::to_vec(&file).unwrap(),
-            &cause,
-        );
     }
 
     #[test]
@@ -2647,16 +2414,6 @@ mod tests {
         assert!(!tmp.path.join("peers.json.corrupt").exists());
     }
 
-    #[test]
-    fn load_refuses_a_newer_table_version_naming_the_path() {
-        assert_version_is_refused("peers-newer", PEER_TABLE_VERSION + 1, "upgrade Coyote");
-    }
-
-    #[test]
-    fn load_refuses_a_pre_baseline_table_version_as_having_no_migration() {
-        assert_version_is_refused("peers-older", 0, "no migration");
-    }
-
     /// A well-formed version-1 `peers.json` (its destination hashes derived from the
     /// pre-SCOPE application name) is refused with a clear message, not loaded as an
     /// empty table.
@@ -2667,6 +2424,290 @@ mod tests {
             "the SCOPE wire rename bumps the peer table 1 -> 2"
         );
         assert_version_is_refused("peers-pre-scope-v1", 1, "no migration");
+    }
+
+    /// The whole warning a load of `bytes` sets the file aside with, `{path}` standing for
+    /// the table's path and `{aside}` for where it was moved, over any earlier copy there.
+    fn set_aside_warning(tag: &str, bytes: &[u8]) -> String {
+        install_log_collector();
+        let tmp = TempDir::new(tag);
+        let path = tmp.path.join("peers.json");
+        let aside = tmp.path.join("peers.json.corrupt");
+        fs::write(&path, bytes).unwrap();
+        fs::write(&aside, "older corrupt copy").unwrap();
+        let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
+        assert!(table.snapshot().is_empty());
+        assert!(!path.exists(), "the unusable file is moved aside");
+        assert_eq!(fs::read(&aside).unwrap(), bytes);
+        warning_naming("Mesh peer table", &path)
+    }
+
+    fn set_aside_text(what: &str) -> String {
+        format!(
+            "Mesh peer table '{{path}}' {what}. Starting with an empty peer table; peers re-appear as they announce. The file is kept at '{{aside}}'."
+        )
+    }
+
+    #[test]
+    fn each_set_aside_warning_reads_in_full() {
+        let unversioned = "has no readable `version` field, so its shape is unknown; this Coyote writes version 2";
+        assert_eq!(
+            set_aside_warning("peers-full-empty", b""),
+            set_aside_text(&format!(
+                "{unversioned}: EOF while parsing a value at line 1 column 0"
+            ))
+        );
+        assert_eq!(
+            set_aside_warning("peers-full-garbage", b"{not json"),
+            set_aside_text(&format!(
+                "{unversioned}: key must be a string at line 1 column 2"
+            ))
+        );
+        assert_eq!(
+            set_aside_warning("peers-full-bare-array", b"[]"),
+            set_aside_text(&format!(
+                "{unversioned}: invalid length 0, expected struct VersionProbe with 1 element at line 1 column 2"
+            ))
+        );
+        assert_eq!(
+            set_aside_warning(
+                "peers-full-unknown-field",
+                b"{\"version\": 2, \"peers\": [], \"later\": true}"
+            ),
+            set_aside_text(
+                "is not a version-2 table of heard sessions: unknown field `later`, expected `version` or `peers` at line 1 column 35"
+            )
+        );
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
+        let bare = serde_json::to_vec(&vec![record("aa", 1, t0)]).unwrap();
+        let mut row_field = file_of(vec![record("aa", 1, t0)]);
+        row_field["peers"][0]["later"] = serde_json::json!(true);
+        let mut compatibility_field = file_of(vec![record("aa", 1, t0)]);
+        compatibility_field["peers"][0]["compatibility"] =
+            serde_json::json!({"incompatible": {"found": 2, "later": 1}});
+        let said: Vec<String> = [
+            ("peers-full-bare-rows", bare),
+            (
+                "peers-full-unknown-row-field",
+                serde_json::to_vec(&row_field).unwrap(),
+            ),
+            (
+                "peers-full-unknown-compatibility-field",
+                serde_json::to_vec(&compatibility_field).unwrap(),
+            ),
+        ]
+        .iter()
+        .map(|(tag, bytes)| set_aside_warning(tag, bytes))
+        .collect();
+        assert_eq!(
+            said,
+            [
+                set_aside_text(&format!(
+                    "{unversioned}: invalid type: map, expected u64 at line 1 column 1"
+                )),
+                set_aside_text(
+                    "is not a version-2 table of heard sessions: unknown field `later`, expected one of `destination_hash`, `identity_hash`, `name_hash`, `public_key`, `display_name`, `protocol_version`, `compatibility`, `hops`, `first_seen`, `last_seen`, `left_at`, `served_instances` at line 1 column 309"
+                ),
+                set_aside_text(
+                    "is not a version-2 table of heard sessions: unknown field `later`, expected `found` at line 1 column 202"
+                ),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_table_that_cannot_be_read_is_set_aside_naming_the_error() {
+        install_log_collector();
+        let tmp = TempDir::new("peers-full-unreadable");
+        let path = tmp.path.join("peers.json");
+        fs::create_dir_all(&path).unwrap();
+        let cause = fs::read(&path).unwrap_err();
+
+        let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert!(tmp.path.join("peers.json.corrupt").is_dir());
+        assert_eq!(
+            warning_naming("Mesh peer table", &path),
+            set_aside_text(&format!("could not be read: {cause}"))
+        );
+    }
+
+    /// A rename that fails leaves the file where it was, warned about, and the table
+    /// still starts empty.
+    #[test]
+    fn a_failed_move_aside_warning_reads_in_full() {
+        install_log_collector();
+        let tmp = TempDir::new("peers-full-stuck");
+        let path = tmp.path.join("peers.json");
+        let aside = tmp.path.join("peers.json.corrupt");
+        fs::create_dir_all(aside.join("occupied")).unwrap();
+        let probe = tmp.path.join("probe");
+        fs::write(&probe, b"").unwrap();
+        let cause = fs::rename(&probe, &aside)
+            .expect_err("renaming a file onto a non-empty directory must fail");
+        fs::write(&path, b"{not json").unwrap();
+
+        let table = PeerTable::load(path.clone(), SystemTime::now()).unwrap();
+
+        assert!(table.snapshot().is_empty());
+        assert_eq!(fs::read(&path).unwrap(), b"{not json");
+        assert_eq!(
+            warning_naming("Mesh peer table", &path),
+            set_aside_text(
+                "has no readable `version` field, so its shape is unknown; this Coyote writes version 2: key must be a string at line 1 column 2"
+            )
+        );
+        assert_eq!(
+            warning_naming("Failed to move the unusable mesh peer table", &path),
+            format!(
+                "Failed to move the unusable mesh peer table '{{path}}' to '{{aside}}': {cause}"
+            )
+        );
+    }
+
+    #[test]
+    fn each_version_refusal_reads_in_full() {
+        for (found, cause) in [
+            (3, "A newer Coyote wrote it: upgrade Coyote to read it."),
+            (
+                1,
+                "It predates this layout and no migration exists for versions before 2.",
+            ),
+            (
+                0,
+                "It predates this layout and no migration exists for versions before 2.",
+            ),
+        ] {
+            let tmp = TempDir::new("peers-full-version");
+            let path = tmp.path.join("peers.json");
+            let bytes = format!("{{\"version\": {found}, \"peers\": []}}");
+            fs::write(&path, &bytes).unwrap();
+
+            let err = match PeerTable::load(path.clone(), SystemTime::now()) {
+                Ok(_) => panic!("a version {found} table must be refused"),
+                Err(err) => err.to_string(),
+            };
+
+            assert_eq!(
+                err,
+                format!(
+                    "Mesh table of heard sessions '{}' is version {found} but this Coyote writes version 2. {cause} It is cache: move the file aside to start fresh.",
+                    path.display()
+                )
+            );
+            assert_eq!(
+                fs::read_to_string(&path).unwrap(),
+                bytes,
+                "a refused file is left as it was"
+            );
+            assert!(!tmp.path.join("peers.json.corrupt").exists());
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial(umask)]
+    fn the_peer_table_is_written_owner_only_under_any_umask() {
+        use std::os::unix::fs::PermissionsExt;
+        let _umask = crate::testing::UmaskGuard::zero();
+        let (table, _tmp) = table("peers-mode");
+        table.observe(sighting("aa", None), SystemTime::now());
+
+        table.persist_if_dirty().unwrap();
+
+        let mode = fs::metadata(&table.path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+    }
+
+    /// On write, a file this build cannot read holds nothing to merge: it is replaced
+    /// with this table, not set aside and not refused.
+    #[test]
+    fn persist_replaces_a_table_it_cannot_read() {
+        for bytes in [
+            b"{not json".as_slice(),
+            b"",
+            b"{\"version\": 2, \"peers\": [], \"later\": true}",
+        ] {
+            let (table, _tmp) = table("peers-persist-corrupt");
+            table.observe(sighting("aa", None), SystemTime::now());
+            fs::create_dir_all(table.path.parent().unwrap()).unwrap();
+            fs::write(&table.path, bytes).unwrap();
+
+            table.persist_if_dirty().unwrap();
+
+            let written: PeerTableFile =
+                serde_json::from_slice(&fs::read(&table.path).unwrap()).unwrap();
+            let destinations: Vec<String> = written
+                .peers
+                .into_iter()
+                .map(|record| record.destination_hash)
+                .collect();
+            assert_eq!(destinations, ["aa"]);
+            assert!(!table.path.with_extension("json.corrupt").exists());
+        }
+    }
+
+    #[test]
+    fn persist_refusal_of_another_version_reads_in_full() {
+        let (table, _tmp) = table("peers-persist-version-full");
+        table.observe(sighting("aa", None), SystemTime::now());
+        fs::create_dir_all(table.path.parent().unwrap()).unwrap();
+        let bytes = b"{\"version\": 3, \"peers\": []}";
+        fs::write(&table.path, bytes).unwrap();
+
+        let err = table.persist_if_dirty().unwrap_err().to_string();
+
+        assert_eq!(
+            err,
+            format!(
+                "Mesh table of heard sessions '{}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                table.path.display()
+            )
+        );
+        assert_eq!(fs::read(&table.path).unwrap(), bytes);
+    }
+
+    /// The write reads the disk only once it holds the table's lock, so a file another
+    /// writer finished while this one waited is what it merges with or refuses.
+    #[test]
+    fn persist_reads_the_disk_only_once_it_holds_the_lock() {
+        // The writer gives no sign once it waits on the lock, so it is given this long to
+        // get there; a read taken before the lock lands well inside it.
+        const REACH_THE_LOCK: Duration = Duration::from_millis(200);
+        let (table, _tmp) = table("peers-persist-lock-order");
+        table.observe(sighting("aa", None), SystemTime::now());
+        let held = acquire_mesh_lock(
+            &table.path.with_added_extension("lock"),
+            "test",
+            EXCLUSIVE_LOCK_WAIT,
+        )
+        .unwrap();
+        let (started, starting) = std::sync::mpsc::channel();
+        let started = Mutex::new(started);
+        table.set_persist_hook(move || started.lock().send(()).unwrap());
+        let newer = b"{\"version\": 3, \"peers\": []}";
+
+        let written = std::thread::scope(|scope| {
+            let writer = scope.spawn(|| table.persist_if_dirty());
+            starting.recv().unwrap();
+            std::thread::sleep(REACH_THE_LOCK);
+            assert!(
+                !writer.is_finished(),
+                "the writer returned within {REACH_THE_LOCK:?} while the lock was held"
+            );
+            fs::write(&table.path, newer).unwrap();
+            drop(held);
+            writer.join().unwrap()
+        });
+
+        let Err(err) = written else {
+            panic!(
+                "the version 3 file written {REACH_THE_LOCK:?} into the writer's wait, under the held lock, was not read and refused"
+            );
+        };
+        assert!(err.to_string().contains("upgrade Coyote"), "{err}");
+        assert_eq!(fs::read(&table.path).unwrap(), newer);
     }
 
     /// The presence query the trust store asks for identity-tier rotation returns only
@@ -2687,7 +2728,6 @@ mod tests {
             public_key: None,
             display_name: None,
             protocol_version: MESH_PROTOCOL_VERSION,
-            hops: 1,
         };
         let row = |destination: &str, identity: &str, first_seen: SystemTime| PresenceRow {
             destination_hash: destination.to_string(),
