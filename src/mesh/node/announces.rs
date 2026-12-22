@@ -70,7 +70,6 @@ static DELAY_NEXT_ANNOUNCE_OF: std::sync::LazyLock<
     parking_lot::Mutex<HashMap<AddressHash, Duration>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Makes the next announce of destination `hash` wait `delay` before it is built.
 #[cfg(all(test, unix))]
 pub(crate) fn delay_next_announce_of(hash: AddressHash, delay: Duration) {
     DELAY_NEXT_ANNOUNCE_OF.lock().insert(hash, delay);
