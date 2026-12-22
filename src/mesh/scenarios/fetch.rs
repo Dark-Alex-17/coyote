@@ -138,7 +138,7 @@ async fn a_fetch_response_above_one_segment_arrives_whole_over_a_live_link() {
 }
 
 /// Under the default configuration `mesh.fetch.max_bytes` is the 4 MiB cap itself, and
-/// that number is now the one a requester can rely on: a file of exactly `max_bytes`
+/// that number is the one a requester can rely on: a file of exactly `max_bytes`
 /// comes back whole over a live link (four Resource segments, a frame the requester's
 /// `/fetch` response bound still admits), and one byte more is refused `too_large` with
 /// `limit` equal to the setting, not to any lower number.
