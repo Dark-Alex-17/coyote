@@ -76,7 +76,7 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
 /// below is lost. The prefix is kept whenever dunce would keep it for another reason:
 /// a reserved device name or a name the legacy form would trim. One edge stays closed:
 /// a single name of 254 or 255 characters is too long for the probe below on its own,
-/// so a path holding one keeps the prefix and fails the root check as before.
+/// so a path holding one keeps the prefix and fails the root check.
 pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     let resolved = dunce::canonicalize(path)?;
     #[cfg(windows)]
