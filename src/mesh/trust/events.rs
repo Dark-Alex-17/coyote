@@ -138,6 +138,11 @@ pub(super) enum TrustMutation {
     Names {
         identity: String,
     },
+    /// The identity's steering grant or exclusions changed. They are not trust grants,
+    /// so nobody is notified.
+    Steering {
+        identity: String,
+    },
 }
 
 /// Every hash is truncated with `short`, as a log line requires.
@@ -191,6 +196,9 @@ impl fmt::Display for TrustMutation {
                 short(seen_identity)
             ),
             Self::Names { identity } => write!(f, "names of identity {}", short(identity)),
+            Self::Steering { identity } => {
+                write!(f, "steering of identity {}", short(identity))
+            }
         }
     }
 }
@@ -308,7 +316,8 @@ impl TrustMutation {
             | Self::Undeny { .. }
             | Self::UnblockIdentity { .. }
             | Self::KeyChanged { .. }
-            | Self::Names { .. } => {}
+            | Self::Names { .. }
+            | Self::Steering { .. } => {}
         }
     }
 }
@@ -403,6 +412,9 @@ mod tests {
             TrustMutation::KeyChanged {
                 destinations: vec![destination.clone()],
                 seen_identity: identity.clone(),
+            },
+            TrustMutation::Steering {
+                identity: identity.clone(),
             },
         ];
         for mutation in &mutations {

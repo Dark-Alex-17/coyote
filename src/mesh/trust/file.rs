@@ -5,7 +5,7 @@ use crate::mesh::{canonical_hash, parse_rfc3339, rfc3339_utc};
 
 use anyhow::{Result, anyhow, bail};
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,9 @@ pub(super) const TRUST_FILE_HEADER: &str = "\
 #   grant back.\n\
 # people: display names by identity, never read for trust: alias is the name you gave,\n\
 #   advertised the one their status card gave, and sessions holds both per destination.\n\
+# delegations: what you let each identity do beyond being served, by kind: steering\n\
+#   has granted_at and max_per_hour.\n\
+# steering_exclusions: by identity, your own destinations its steering may not reach.\n\
 # Every entry has added_at and note; identities and destinations also have last_seen_at,\n\
 #   a destination names its identity, key_changed on a destination records the other\n\
 #   identity its name was heard under, and label marks the grant your own identity holds.\n";
@@ -85,6 +88,15 @@ pub(super) struct TrustFile {
     /// Display names only: no access decision, knock or dispatch reads this section.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) people: BTreeMap<String, PersonEntry>,
+    /// Owner-only, like `people`: written by the owner's own verbs and never learned from
+    /// a peer. Forget, block and revoke of an identity drop its entry here and in
+    /// `steering_exclusions` in the same write.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) delegations: BTreeMap<String, Vec<DelegationGrant>>,
+    /// Destination hashes by identity hash. Kept apart from `delegations` so revoking a
+    /// steering grant leaves them for a later grant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub(super) steering_exclusions: BTreeMap<String, BTreeSet<String>>,
     /// Set once this node's own identity was given its `this node` grant, or passed over
     /// because it is blocked, so an untrust or unblock of it is never undone at a restart.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -100,6 +112,8 @@ impl Default for TrustFile {
             denied_destinations: BTreeMap::new(),
             blocked_identities: BTreeMap::new(),
             people: BTreeMap::new(),
+            delegations: BTreeMap::new(),
+            steering_exclusions: BTreeMap::new(),
             self_trust_seeded: false,
         }
     }
@@ -149,6 +163,23 @@ pub(super) struct KeyChanged {
 pub(super) struct OverlayEntry {
     pub(super) added_at: Stamp,
     pub(super) note: Option<String>,
+}
+
+/// Transparent, so a grant on disk is its tagged kind alone and a new kind adds a tag
+/// without reshaping existing records; `DelegationKind` is what refuses an unknown field.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(transparent, deny_unknown_fields)]
+pub(super) struct DelegationGrant {
+    pub(super) kind: DelegationKind,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+pub(super) enum DelegationKind {
+    Steering {
+        granted_at: Stamp,
+        max_per_hour: Option<u32>,
+    },
 }
 
 /// Refuses in place, setting nothing aside, a list it cannot read at this version or with an entry to fix.
@@ -214,6 +245,17 @@ fn refuse_non_canonical_keys(path: &Path, file: &TrustFile) -> Result<()> {
                 .sessions
                 .keys()
                 .map(|hash| ("people (sessions field)", hash))
+        }))
+        .chain(file.delegations.keys().map(|hash| ("delegations", hash)))
+        .chain(
+            file.steering_exclusions
+                .keys()
+                .map(|hash| ("steering_exclusions", hash)),
+        )
+        .chain(file.steering_exclusions.values().flat_map(|destinations| {
+            destinations
+                .iter()
+                .map(|hash| ("steering_exclusions (destination)", hash))
         }));
     for (section, hash) in hashes {
         if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
@@ -294,6 +336,7 @@ pub(super) fn migrate_labels(file: &mut TrustFile) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::test_support::{fake_hash, t_epoch};
 
     #[test]
     fn the_trust_file_header_is_ascii_comment_lines() {
@@ -310,6 +353,8 @@ mod tests {
             "denied_destinations:",
             "blocked_identities:",
             "people:",
+            "delegations:",
+            "steering_exclusions:",
         ] {
             assert!(
                 TRUST_FILE_HEADER.contains(&format!("# {section}")),
@@ -326,8 +371,80 @@ mod tests {
             "alias",
             "advertised",
             "sessions",
+            "granted_at",
+            "max_per_hour",
         ] {
             assert!(TRUST_FILE_HEADER.contains(key), "the header names {key}");
+        }
+    }
+
+    fn with_delegations(grant: &str) -> String {
+        format!(
+            "version: {TRUST_FILE_VERSION}\nidentities: {{}}\ndestinations: {{}}\ndenied_destinations: {{}}\nblocked_identities: {{}}\ndelegations:\n  {}:\n  - {grant}\n",
+            fake_hash(0x11)
+        )
+    }
+
+    #[test]
+    fn a_steering_grant_round_trips_through_the_file() {
+        let mut file = TrustFile::default();
+        file.delegations.insert(
+            fake_hash(0x11),
+            vec![DelegationGrant {
+                kind: DelegationKind::Steering {
+                    granted_at: Stamp::new(t_epoch(3_000)),
+                    max_per_hour: Some(12),
+                },
+            }],
+        );
+        file.steering_exclusions
+            .insert(fake_hash(0x11), BTreeSet::from([fake_hash(0x22)]));
+        let yaml = serde_yaml::to_string(&file).unwrap();
+
+        assert!(yaml.contains("kind: steering"), "{yaml}");
+        assert_eq!(
+            parse_trust_file(Path::new("trust.yaml"), &yaml).unwrap(),
+            file
+        );
+    }
+
+    #[test]
+    fn an_unknown_field_inside_a_delegation_grant_is_refused() {
+        let path = Path::new("trust.yaml");
+        let known = with_delegations(
+            "{kind: steering, granted_at: '1970-01-01T00:50:00Z', max_per_hour: null}",
+        );
+        parse_trust_file(path, &known).unwrap();
+
+        let unknown = with_delegations(
+            "{kind: steering, granted_at: '1970-01-01T00:50:00Z', max_per_hour: null, scope: all}",
+        );
+        let err = format!("{:#}", parse_trust_file(path, &unknown).unwrap_err());
+        assert!(err.contains("scope"), "{err}");
+
+        let kind = with_delegations("{kind: work, granted_at: '1970-01-01T00:50:00Z'}");
+        assert!(parse_trust_file(path, &kind).is_err());
+    }
+
+    #[test]
+    fn a_non_canonical_hash_in_the_steering_sections_is_refused() {
+        let path = Path::new("trust.yaml");
+        let upper = fake_hash(0xab).to_ascii_uppercase();
+        let bad_key = format!(
+            "version: {TRUST_FILE_VERSION}\nsteering_exclusions:\n  {upper}: [{}]\n",
+            fake_hash(0x22)
+        );
+        let bad_destination = format!(
+            "version: {TRUST_FILE_VERSION}\nsteering_exclusions:\n  {}: [{upper}]\n",
+            fake_hash(0x22)
+        );
+        let bad_grant = with_delegations(
+            "{kind: steering, granted_at: '1970-01-01T00:50:00Z', max_per_hour: 1}",
+        )
+        .replace(&fake_hash(0x11), &upper);
+        for text in [bad_key, bad_destination, bad_grant] {
+            let err = parse_trust_file(path, &text).unwrap_err().to_string();
+            assert!(err.contains("non-canonical hash"), "{err}");
         }
     }
 }
