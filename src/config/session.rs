@@ -23,7 +23,7 @@ use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cmp::Reverse;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt;
 use std::fs::{OpenOptions, read_to_string, remove_file, rename};
 use std::io::{self, Write as _};
@@ -452,6 +452,28 @@ impl Default for SessionInstance {
     }
 }
 
+/// A session's own steering settings; each unset one leaves the node's `mesh.steering`
+/// config in charge.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize, Serialize)]
+pub struct SessionSteering {
+    /// `Some(false)` turns steering off for this session; it never turns on steering the
+    /// node has not opted into.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switch: Option<bool>,
+    /// Whether a steer may start a turn on its own; beats `mesh.steering.autonomous_turns`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub autonomous: Option<bool>,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub excluded: BTreeSet<String>,
+}
+
+/// Where an effective steering value came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SteeringSource {
+    Session,
+    Config,
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
     #[serde(skip)]
@@ -535,6 +557,8 @@ pub struct Session {
     agent_instructions: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     mesh_instance_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    steering: Option<SessionSteering>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compressed_messages: Vec<Message>,
@@ -918,6 +942,10 @@ impl Session {
 
     pub fn mesh_instance_id(&self) -> Option<&str> {
         self.mesh_instance_id.as_deref()
+    }
+
+    pub fn steering(&self) -> Option<&SessionSteering> {
+        self.steering.as_ref()
     }
 
     /// The id this session's mesh destination is derived from, minted lazily. Sessions that
@@ -2695,6 +2723,51 @@ mod tests {
             )),
             "tool calls made before the crash must survive save/reload"
         );
+    }
+
+    #[test]
+    fn session_without_steering_loads_and_saves_without_a_steering_key() {
+        let session: Session = serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
+        assert_eq!(session.steering(), None);
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+
+        assert!(!yaml.contains("steering"), "{yaml}");
+    }
+
+    #[test]
+    fn session_steering_survives_yaml_round_trip() {
+        let session: Session = serde_yaml::from_str(
+            "model: provider:test\nmessages: []\nsteering:\n  switch: false\n  autonomous: true\n  excluded:\n  - abc\n",
+        )
+        .unwrap();
+        let expected = SessionSteering {
+            switch: Some(false),
+            autonomous: Some(true),
+            excluded: BTreeSet::from(["abc".to_string()]),
+        };
+        assert_eq!(session.steering(), Some(&expected));
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.steering(), Some(&expected));
+    }
+
+    #[test]
+    fn session_steering_writes_only_the_values_it_has() {
+        let session: Session = serde_yaml::from_str(
+            "model: provider:test\nmessages: []\nsteering:\n  autonomous: false\n",
+        )
+        .unwrap();
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+
+        assert!(yaml.contains("steering:\n  autonomous: false\n"), "{yaml}");
+        assert!(!yaml.contains("excluded"), "{yaml}");
+        assert!(!yaml.contains("switch"), "{yaml}");
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.steering(), session.steering());
     }
 
     #[test]

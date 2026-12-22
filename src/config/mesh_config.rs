@@ -32,6 +32,7 @@ pub const DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY: u64 = 16;
 pub const DEFAULT_ENVOY_MEMORY_MAX_TURNS: u64 = 40;
 pub const DEFAULT_ENVOY_MEMORY_MAX_BYTES: u64 = 65536;
 pub const DEFAULT_ENVOY_MEMORY_TTL_HOURS: u64 = 168;
+pub const DEFAULT_STEERING_MAX_PER_HOUR: u32 = 6;
 /// The loopback TCP port rnsd's shared instance listens on where there are no abstract
 /// sockets and `mesh.rnsd.port` is unset.
 pub const DEFAULT_LOCAL_RNSD_PORT: u16 = 37428;
@@ -149,6 +150,8 @@ pub struct MeshConfig {
     pub propagation_nodes: Vec<String>,
     pub fetch: MeshFetch,
     pub envoy_memory: EnvoyMemoryConfig,
+    /// Whether and how often trusted peers may steer this node's sessions.
+    pub steering: SteeringConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +245,29 @@ impl Default for EnvoyMemoryConfig {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct SteeringConfig {
+    /// The node opt-in for peers steering this node's sessions; only the config file
+    /// changes it, no command or tool flips it.
+    pub enabled: bool,
+    /// Steers accepted from one sending identity per hour; 0 = unlimited.
+    pub max_per_hour: u32,
+    /// Whether a steer may start a turn on its own in a session that has no setting
+    /// of its own; a session's own setting always wins.
+    pub autonomous_turns: bool,
+}
+
+impl Default for SteeringConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_per_hour: DEFAULT_STEERING_MAX_PER_HOUR,
+            autonomous_turns: false,
+        }
+    }
+}
+
 impl MeshFetch {
     /// `inbox_dir` as configured, or its sandboxed-home translation when the configured
     /// directory does not exist and the translation does. Repeatable, and logs at debug
@@ -314,6 +340,7 @@ impl Default for MeshConfig {
             propagation_nodes: Vec::new(),
             fetch: MeshFetch::default(),
             envoy_memory: EnvoyMemoryConfig::default(),
+            steering: SteeringConfig::default(),
         }
     }
 }
@@ -604,6 +631,15 @@ pub fn mesh_settings_rows(mesh: &MeshConfig) -> Vec<(String, String)> {
     );
     row("rnsd.instance", mesh.rnsd.instance().to_string());
     row("rnsd.port", super::format_option_value(&mesh.rnsd.port));
+    row("steering.enabled", mesh.steering.enabled.to_string());
+    row(
+        "steering.max_per_hour",
+        budget(u64::from(mesh.steering.max_per_hour)),
+    );
+    row(
+        "steering.autonomous_turns",
+        mesh.steering.autonomous_turns.to_string(),
+    );
     let memory = &mesh.envoy_memory;
     row("envoy_memory.enabled", memory.enabled.to_string());
     row("envoy_memory.max_sessions", memory.max_sessions.to_string());
@@ -670,6 +706,10 @@ mod tests {
         assert_eq!(mesh.envoy_memory.max_turns, 40);
         assert_eq!(mesh.envoy_memory.max_bytes, 65_536);
         assert_eq!(mesh.envoy_memory.ttl_hours, 168);
+        assert!(!mesh.steering.enabled);
+        assert_eq!(mesh.steering.max_per_hour, 6);
+        assert!(!mesh.steering.autonomous_turns);
+        assert_eq!(DEFAULT_STEERING_MAX_PER_HOUR, 6);
         assert_eq!(DEFAULT_INLINE_MAX_BYTES, 65_536);
         assert_eq!(MAX_INLINE_FILE_TOTAL, 98_304);
         assert_eq!(DEFAULT_FETCH_MAX_BYTES, 4_194_304);
@@ -679,6 +719,25 @@ mod tests {
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_TURNS, 40);
         assert_eq!(DEFAULT_ENVOY_MEMORY_MAX_BYTES, 65_536);
         assert_eq!(DEFAULT_ENVOY_MEMORY_TTL_HOURS, 168);
+    }
+
+    #[test]
+    fn mesh_block_without_steering_uses_steering_defaults() {
+        let cfg: Config =
+            serde_yaml::from_str("model: provider:test\nmesh:\n  enabled: true\n").unwrap();
+        assert!(cfg.mesh.enabled);
+        assert_eq!(cfg.mesh.steering, SteeringConfig::default());
+    }
+
+    #[test]
+    fn steering_block_overrides_only_the_keys_it_sets() {
+        let cfg: Config = serde_yaml::from_str(
+            "model: provider:test\nmesh:\n  steering:\n    autonomous_turns: true\n",
+        )
+        .unwrap();
+        assert!(!cfg.mesh.steering.enabled);
+        assert_eq!(cfg.mesh.steering.max_per_hour, 6);
+        assert!(cfg.mesh.steering.autonomous_turns);
     }
 
     #[test]
@@ -1718,6 +1777,10 @@ mod tests {
             peer_max_concurrent: 0,
             peer_max_messages_per_hour: 0,
             peer_max_tokens_per_hour: 0,
+            steering: SteeringConfig {
+                max_per_hour: 0,
+                ..Default::default()
+            },
             ..Default::default()
         };
         let info = render_mesh_info(&unlimited);
@@ -1725,6 +1788,7 @@ mod tests {
             "peer_max_concurrent",
             "peer_max_messages_per_hour",
             "peer_max_tokens_per_hour",
+            "steering.max_per_hour",
         ] {
             let row = format!("  {key:<MESH_INFO_LABEL_WIDTH$}0 (unlimited)\n");
             assert!(info.contains(&row), "{key}: {info}");
@@ -1844,6 +1908,9 @@ mod tests {
                 "  fetch.inbox_dir                       null\n",
                 "  rnsd.instance                         default\n",
                 "  rnsd.port                             null\n",
+                "  steering.enabled                      false\n",
+                "  steering.max_per_hour                 6\n",
+                "  steering.autonomous_turns             false\n",
                 "  envoy_memory.enabled                  true\n",
                 "  envoy_memory.max_sessions             256\n",
                 "  envoy_memory.max_per_identity         16\n",
