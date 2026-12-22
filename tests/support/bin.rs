@@ -31,9 +31,8 @@ pub struct Dirs {
 }
 
 /// The variables [`isolate`] sets from [`Dirs`]. Caller env applied after
-/// [`coyote_command`] overrides them. Helpers whose caller env used to be
-/// applied before the dir pins, so the pins won, check that no caller key is
-/// on this list. Helpers whose caller env already came after the pins do not.
+/// [`coyote_command`] overrides them, so a helper whose pins must win checks
+/// that no caller key is on this list.
 pub const PINNED_VARS: [&str; 7] = [
     "COYOTE_CONFIG_DIR",
     "COYOTE_CACHE_DIR",

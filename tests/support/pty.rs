@@ -200,7 +200,6 @@ pub fn wait_for_match(session: &mut Target, pattern: &str) -> (Vec<u8>, Vec<u8>)
         let captures = session
             .expect(Any([Regex(pattern), Regex(CURSOR_POSITION_QUERY)]))
             .unwrap_or_else(|err| {
-                // At most 3 s of further reads, the last 2000 characters of them.
                 session.set_expect_timeout(Some(Duration::from_secs(1)));
                 let deadline = Instant::now() + Duration::from_secs(3);
                 let mut pending = String::new();
