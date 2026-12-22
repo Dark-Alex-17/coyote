@@ -88,7 +88,6 @@ const PENDING: &[(&str, &str, &str)] = &[
     ("src/mesh/announce.rs", "announce", PENDING_REASON),                      // W05a
     ("src/mesh/envoy_sessions.rs", "destination", PENDING_REASON),             // W03
     ("src/mesh/envoy_sessions.rs", "identity hash", PENDING_REASON),           // W03
-    ("src/mesh/fsio.rs", "link", PENDING_REASON),                              // W02
     ("src/mesh/grants.rs", "destination", PENDING_REASON),                     // W04
     ("src/mesh/idle.rs", "announce", PENDING_REASON),                          // W03
     ("src/mesh/idle.rs", "propagation node", PENDING_REASON),                  // W03

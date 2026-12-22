@@ -58,7 +58,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => bail!(
-            "'{}' is a symlink; mesh state is written only to regular files. Replace the link with the file it points to and try again.",
+            "'{}' is a symlink; mesh state is written only to regular files. Replace the symlink with the file it points to and try again.",
             path.display()
         ),
         Ok(_) => Ok(()),
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "'{}' is a symlink; mesh state is written only to regular files. Replace the link with the file it points to and try again.",
+                "'{}' is a symlink; mesh state is written only to regular files. Replace the symlink with the file it points to and try again.",
                 linked.display()
             )
         );
