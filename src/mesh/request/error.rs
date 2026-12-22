@@ -84,9 +84,7 @@ pub(crate) enum RequestError {
 impl RequestError {
     /// `true` when the peer answered `NoAccess`, the one refusal byte every refused rule
     /// shares, so the request was heard and turned away rather than lost. The wire does not
-    /// say which rule: the peer's owner lifts a default-closed refusal with `.mesh access trust`
-    /// and a block of this instance with `.mesh access unblock`; a refusal after this identity's
-    /// key change is lifted the same way as the first, by trusting the new destination.
+    /// say which rule.
     pub(crate) fn is_access_refusal(&self) -> bool {
         matches!(self, Self::Refused(RefusalCode::NoAccess))
     }
@@ -272,13 +270,9 @@ impl RefusalCode {
 }
 
 /// The next step after a request failed over the link, for the `Direct` arms of the
-/// send, knock and access errors. A link that failed, timed out or closed is the peer
-/// being out of reach for the moment, so a retry is the step; a frame over the limit
-/// wants a smaller message; a reply this Coyote could not read, or a version neither
-/// side speaks, names the other Coyote; a transport fault is this build's to report.
-/// The callers route most of these elsewhere before wrapping (the link failures to a
-/// propagation fallback, `NotRunning` and `Shutdown` to their own arm), so those rows
-/// serve only a caller that wraps without the remap.
+/// send, knock and access errors. The callers route the link failures, `NotRunning` and
+/// `Shutdown` elsewhere before wrapping, so those rows serve only a caller that wraps
+/// without the remap.
 pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
     match err {
         RequestError::LinkActivationTimeout {
@@ -318,13 +312,8 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
     }
 }
 
-/// The next step after a peer refused a request with `code`. A throttled or timed-out
-/// peer takes the same request later; a peer that could not read what was sent meets a
-/// retry with the same answer; a name it does not know wants checking. The two codes
-/// that decline the requester are lifted only on the peer's side; no caller wraps
-/// `NoAccess` (the send, access, fetch and status paths turn it into a refused
-/// `PeerDecline`, the knock counts it as heard), so that row serves only a code that
-/// slipped past.
+/// The next step after a peer refused a request with `code`. No caller wraps `NoAccess`,
+/// so that row serves only a code that slipped past.
 pub(crate) fn refusal_remedy(code: RefusalCode) -> &'static str {
     match code {
         RefusalCode::Throttled => "Wait a minute and try again",
@@ -378,8 +367,6 @@ mod request_error_tests {
         );
     }
 
-    /// A peer heard within the stale window that no link reaches has likely left: the
-    /// message says so between the timeout and the caller's remedy.
     #[test]
     fn a_link_that_never_came_up_to_a_recent_peer_says_it_may_have_left() {
         let err = RequestError::LinkActivationTimeout {
@@ -395,8 +382,6 @@ mod request_error_tests {
         );
     }
 
-    /// A wait that ran out on this side, or with an answer still arriving, names neither
-    /// the request path nor the peer's trust, and shares the retry.
     #[test]
     fn waits_short_of_silence_read_plainly_and_share_the_retry() {
         let after = Duration::from_secs(15);
@@ -439,8 +424,6 @@ mod request_error_tests {
         assert!(!RequestError::Timeout { path, after }.is_retryable_wait());
     }
 
-    /// A link that failed, before or after the peer answered, reaches the propagation
-    /// node; an answer still arriving when the wait ran out does not.
     #[test]
     fn a_failed_link_falls_back_to_store_and_an_answer_still_arriving_does_not() {
         let (path, after) = ("/message".to_string(), Duration::from_secs(15));
