@@ -284,9 +284,9 @@ pub(crate) struct OtherSessionAsk {
 }
 
 /// The questions and messages every session on `cache_dir` other than `own_instance_id`
-/// sent and still has something to do with (awaiting a reply, or answered with the reply waiting
-/// to be collected), newest first. Each `pending-<instance_id>.jsonl` is read as it
-/// stands and never written: only the session that asked collects or prunes its own.
+/// sent and still has something to do with (awaiting a reply, or answered with the reply
+/// waiting to be collected), newest first. Each `pending-<instance_id>.jsonl` is read as
+/// it stands and never written: only the session that asked collects or prunes its own.
 /// A store that cannot be read contributes nothing; its own session reports it.
 pub(crate) fn other_sessions_asked(
     cache_dir: &Path,
@@ -911,13 +911,14 @@ struct CorrelationState {
 #[cfg(test)]
 type WaitHook = Box<dyn FnOnce(&Correlations) + Send>;
 
-/// The questions and messages in flight, matched to replies by `in_reply_to`. Writes go through to the
-/// attached store on the caller's thread; the request path hands its delivery to a
-/// blocking thread first, so the file write never sits on the server's request loop. The
-/// file is a few lines and the write is the only way the question survives the process. A
-/// store write that fails is logged and the in-memory state still moves on, so a full
-/// disk never loses a reply that has already arrived. The write may wait on a file lock
-/// another process holds, so it runs with `state` let go and readers never wait on it.
+/// The questions and messages in flight, matched to replies by `in_reply_to`. Writes go
+/// through to the attached store on the caller's thread; the request path hands its
+/// delivery to a blocking thread first, so the file write never sits on the server's
+/// request loop. The file is a few lines and the write is the only way the question
+/// survives the process. A store write that fails is logged and the in-memory state
+/// still moves on, so a full disk never loses a reply that has already arrived. The
+/// write may wait on a file lock another process holds, so it runs with `state` let go
+/// and readers never wait on it.
 #[derive(Default)]
 pub(crate) struct Correlations {
     state: Mutex<CorrelationState>,

@@ -384,10 +384,9 @@ impl RnsdLanReader {
     /// The summed count of rnsd's AutoInterfaces, `None` when rnsd runs none, so it has
     /// no LAN to count, and whether a TCP client interface is online. A dial rnsd refuses
     /// because its listener is not bound yet, a timeout or a dropped connection is tried
-    /// again `RPC_ATTEMPTS` times in all before
-    /// this read is `Unknown` with no relay online; a key rnsd refuses, or a config that
-    /// names none, makes every read of the run read so without a call, and is told once
-    /// at debug.
+    /// again `RPC_ATTEMPTS` times in all before this read is `Unknown` with no relay
+    /// online; a key rnsd refuses, or a config that names none, makes every read of the
+    /// run read so without a call, and is told once at debug.
     pub(crate) async fn read(&self) -> RnsdReading {
         self.read_with(ReadEffort::Patient).await
     }
