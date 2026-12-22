@@ -56,6 +56,7 @@ mod sent_threads;
 mod session_directory;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
+pub(crate) mod steering;
 #[cfg(all(test, unix))]
 mod tcp_client_state;
 mod text;
