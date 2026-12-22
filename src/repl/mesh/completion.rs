@@ -4566,8 +4566,8 @@ mod tests {
         use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
         use crate::mesh::pending::{
-            CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-            PENDING_RECORD_VERSION, PendingRecord, PendingState,
+            CorrelationKind, InboundKind, InboundRecord, PENDING_RECORD_VERSION, PendingRecord,
+            PendingState,
         };
         use crate::mesh::test_support::{PeerSighting, derived_sighting};
         use crate::mesh::trust::TrustOptions;
@@ -4680,18 +4680,13 @@ mod tests {
             .expect("install attaches an inbound store")
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "p1".to_string(),
                     peer_destination: hex_lower(&[0x12; 16]),
                     peer_identity: hex_lower(&[0xef; 16]),
                     thread: "p1".to_string(),
                     question: "may I read the plan?".to_string(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
-                    kind: InboundKind::Question,
-                    paths: Vec::new(),
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -4749,18 +4744,13 @@ mod tests {
             .unwrap()
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "p3".to_string(),
                     peer_destination: hex_lower(&[0x15; 16]),
                     peer_identity: hex_lower(&[0xec; 16]),
                     thread: "p3".to_string(),
                     question: long.to_string(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
-                    kind: InboundKind::Question,
-                    paths: Vec::new(),
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -4786,18 +4776,13 @@ mod tests {
             .unwrap()
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "p2".to_string(),
                     peer_destination: hex_lower(&[0x13; 16]),
                     peer_identity: hex_lower(&[0xee; 16]),
                     thread: "p2".to_string(),
                     question: "line one\nline two\x1b[31m\x07 tail".to_string(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
-                    kind: InboundKind::Question,
-                    paths: Vec::new(),
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -4826,18 +4811,15 @@ mod tests {
             .unwrap()
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: "acc-1".to_string(),
                     peer_destination: hex_lower(&[0x14; 16]),
                     peer_identity: hex_lower(&[0xed; 16]),
                     thread: "acc-1".to_string(),
                     question: String::new(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
                     kind: InboundKind::Access,
                     paths: vec!["src/x.rs".to_string()],
-                    reason: String::new(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
@@ -4914,9 +4896,7 @@ mod tests {
     fn mesh_completion_judges_expiry_and_age_by_the_callers_clock() {
         use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
-        use crate::mesh::pending::{
-            INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PENDING_TTL,
-        };
+        use crate::mesh::pending::{InboundKind, InboundRecord, InboundStore, PENDING_TTL};
         use std::time::Duration;
 
         let _guard = HelperConfigDirGuard::new();
@@ -4930,7 +4910,6 @@ mod tests {
             store
                 .upsert(
                     InboundRecord {
-                        version: INBOUND_RECORD_VERSION,
                         id: id.to_string(),
                         peer_destination: hex_lower(&[0x12; 16]),
                         peer_identity: hex_lower(&[0xef; 16]),
@@ -4940,7 +4919,6 @@ mod tests {
                         } else {
                             String::new()
                         },
-                        envoy_question: String::new(),
                         received_at: Rfc3339::at(received_at),
                         kind,
                         paths: if kind == InboundKind::Access {
@@ -4948,8 +4926,7 @@ mod tests {
                         } else {
                             Vec::new()
                         },
-                        reason: String::new(),
-                        session_thread: String::new(),
+                        ..InboundRecord::fixture()
                     },
                     received_at,
                 )
@@ -6000,7 +5977,6 @@ mod tests {
     ) {
         use crate::mesh::Rfc3339;
         use crate::mesh::hex_lower;
-        use crate::mesh::pending::INBOUND_RECORD_VERSION;
 
         ctx.app
             .mesh
@@ -6008,18 +5984,16 @@ mod tests {
             .expect("install attaches an inbound store")
             .upsert(
                 InboundRecord {
-                    version: INBOUND_RECORD_VERSION,
                     id: id.to_string(),
                     peer_destination: hex_lower(&[0x12; 16]),
                     peer_identity: hex_lower(&[0xef; 16]),
                     thread: id.to_string(),
                     question: String::new(),
-                    envoy_question: String::new(),
                     received_at: Rfc3339::at(now),
                     kind,
                     paths: paths.iter().map(|path| (*path).to_string()).collect(),
                     reason: reason.to_string(),
-                    session_thread: String::new(),
+                    ..InboundRecord::fixture()
                 },
                 now,
             )
