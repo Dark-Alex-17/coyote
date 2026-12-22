@@ -92,10 +92,18 @@ dump_leaks() {
   done < <(secret_values)
   # No -q on the second grep: it would exit at the first hit and the first
   # grep would die of SIGPIPE, which pipefail turns into a miss.
-  if grep -oE '[A-Za-z0-9_-]{32,}' "$dump" | grep -vE '^[-_]+$' > /dev/null; then
+  if message_ids_dropped "$dump" | grep -oE '[A-Za-z0-9_-]{32,}' | grep -vE '^[-_]+$' > /dev/null; then
     hits+=("a long key-like string")
   fi
   [[ ${#hits[@]} -eq 0 ]] || printf '%s\n' "${hits[@]}"
+}
+
+# Prints the text in $1 without the escalated question ids the mesh tapes
+# show, which are random message ids and not keys: 32 lower-case hex digits
+# right after `.mesh envoy answer `, `.mesh envoy dismiss ` or the ` . id `
+# of a `.mesh envoy questions` entry, and not followed by more of a key.
+message_ids_dropped() {
+  sed -E 's/(\.mesh envoy (answer|dismiss) | \. id )[0-9a-f]{32}([^A-Za-z0-9_-]|$)/\1\3/g' "$1"
 }
 
 # True when dump $1 shows $3 as is or squashed dump $2 shows it with all
