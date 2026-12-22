@@ -8388,21 +8388,42 @@ async fn a_bulletin_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() 
 
 /// A restarted node leaving the mesh tells a trusted peer whose path only this host's
 /// rnsd holds over a link, not through a propagation node. None is filed, so a leg
-/// handed to one would be skipped as having none. The link itself can run past the
-/// farewell's budget on a loaded host, which leaves the peer skipped with no reason;
-/// that the link reaches the peer is the bulletin test's above.
+/// handed to one would be skipped as having none. On a loaded host the link can miss
+/// its half of the budget, and the leg then falls back to the propagation node it
+/// lacks, or runs past the whole budget and is skipped with no reason. Either way the
+/// leg was sent by its path and never held, which the debug log tells apart from a
+/// pathless leg; that the link reaches the peer is the bulletin test's above.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_farewell_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
     use crate::mesh::message::FarewellSkips;
     use crate::mesh::test_support::RestartedBesideRnsd;
 
+    install_log_collector();
     let restarted = RestartedBesideRnsd::start("node-farewell-rnsd-only").await;
     let outcome = restarted.a.runtime.send_farewell().await;
+    let leg = format!("Mesh farewell for {} ", short(&restarted.to_b));
+    let told: Vec<String> = debug_snapshot()
+        .into_iter()
+        .filter(|line| line.starts_with(&leg))
+        .collect();
+    assert!(
+        !told.iter().any(|line| line.contains(" not held")),
+        "{told:?}"
+    );
+    let link_failed = told.iter().any(|line| line.contains(" not delivered: "));
+    let skips = if link_failed {
+        FarewellSkips {
+            no_propagation_node: 1,
+            ..FarewellSkips::default()
+        }
+    } else {
+        FarewellSkips::default()
+    };
     assert_eq!(
         (outcome.audience, outcome.held, outcome.skip_reasons),
-        (1, 0, FarewellSkips::default()),
-        "{outcome:?}"
+        (1, 0, skips),
+        "{outcome:?} {told:?}"
     );
     restarted.stop().await;
 }
