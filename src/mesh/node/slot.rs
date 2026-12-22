@@ -1408,7 +1408,7 @@ impl MeshSlot {
             .with_thread(Some(record.thread.clone()))?
             .with_disposition(reply_kind.disposition(), None);
         take_question(store, record)?;
-        // The question came from this peer, so it was heard and is not asked for.
+        // The question came from this peer, so the reply is never a first contact.
         let first_contact = false;
         let outcome = match runtime
             .send_peer_lending_reference(

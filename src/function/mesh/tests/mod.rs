@@ -10887,7 +10887,13 @@ mod with_a_node {
                 );
                 let message = result["message"].as_str().unwrap_or_default();
                 assert!(!message.is_empty(), "{tool} {to}: {result}");
-                if expected == "not_trusted" {
+                if to == never_seen && tool != "request_access" {
+                    assert!(
+                        !message.contains(".mesh access trust")
+                            && message.contains(".mesh people list"),
+                        "an unheard session is not offered the trust verb: {tool} {to}: {result}"
+                    );
+                } else if expected == "not_trusted" {
                     assert!(
                         message.contains(".mesh access trust"),
                         "the refusal teaches the operator verb: {tool} {to}: {result}"

@@ -1341,12 +1341,8 @@ impl MeshRuntime {
             }
             None => return Err(not_trusted(false)),
         };
-        let proven_elsewhere = proven_identity.is_some_and(|proven| {
-            !same_hash(
-                &peer.identity_hash.to_ascii_lowercase(),
-                &proven.to_ascii_lowercase(),
-            )
-        });
+        let proven_elsewhere =
+            proven_identity.is_some_and(|proven| !same_hash(&peer.identity_hash, proven));
         if proven_elsewhere
             || self
                 .trust()
