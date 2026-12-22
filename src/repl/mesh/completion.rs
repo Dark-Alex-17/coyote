@@ -113,7 +113,7 @@ fn access_reach_values(verb: &str) -> Vec<(String, Option<String>)> {
             session,
             (
                 "--stale".to_string(),
-                Some("trusted sessions not heard from lately".to_string()),
+                Some("trusted sessions not seen lately".to_string()),
             ),
         ],
         _ => vec![user, session],

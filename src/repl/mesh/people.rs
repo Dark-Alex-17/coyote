@@ -896,7 +896,7 @@ mod peers_route_tests {
         assert_eq!(cells[1][5], "", "{text}");
         assert!(
             people_meaning("no route").contains(
-                "You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."
+                "It is not reachable right now: a relay that restarted cannot reach it until the session is seen again, and a failed connection stays failed until a new one is made; or the session has ended. Wait until it is seen online again and run .mesh people list again."
             ),
             "{text}"
         );
@@ -1003,7 +1003,7 @@ mod peers_route_tests {
         );
         assert!(
             people_meaning("left").contains(
-                "The session said it was leaving the mesh, until it announces again or is heard over a link"
+                "The session said it was leaving the mesh; this clears once it is seen online again."
             ),
             "{text}"
         );
@@ -1166,7 +1166,7 @@ mod peers_you_tests {
         );
         let no_route = people_meaning("no route");
         assert!(
-            no_route.contains("You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again."),
+            no_route.contains("It is not reachable right now: a relay that restarted cannot reach it until the session is seen again, and a failed connection stays failed until a new one is made; or the session has ended. Wait until it is seen online again and run .mesh people list again."),
             "{no_route}"
         );
     }

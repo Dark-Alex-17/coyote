@@ -62,6 +62,8 @@ mod text;
 mod token_bucket;
 pub(crate) mod trust;
 mod upstream;
+#[cfg(test)]
+pub(crate) mod vocabulary;
 mod wire;
 mod wire_extent;
 #[cfg(test)]
