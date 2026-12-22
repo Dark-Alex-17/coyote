@@ -1,4 +1,10 @@
-#![cfg_attr(not(test), expect(dead_code))] // TASK-1708: removed once the .mesh steering verbs call this API
+#![cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the .mesh steering verbs use this API"
+    )
+)]
 
 use super::events::TrustMutation;
 use super::file::{DelegationGrant, DelegationKind, Stamp, TrustFile};
