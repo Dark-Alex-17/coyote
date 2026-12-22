@@ -427,7 +427,10 @@ pub(crate) fn build_card(
 }
 
 /// A peer asking for the card, as the dispatcher proved it on the link.
-#[cfg_attr(not(test), expect(dead_code, reason = "read by the steer view"))] // TASK-1712
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the per-requester card view")
+)]
 pub(crate) struct Requester {
     pub identity: Identity,
     pub destination: AddressHash,
