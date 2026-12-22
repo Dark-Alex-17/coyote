@@ -1,8 +1,8 @@
 //! The mesh glossary held to every string a user can read: no production string literal
 //! under `src/mesh`, `src/repl/mesh` and `src/function/mesh` spells a retired term, except
-//! the files `ALLOW` justifies and the ones `PENDING` lists until a later wording pass
-//! rewrites them. Log and assert macros are skipped (a developer reads those), and so is a
-//! literal that is one bare token, which is a key, a file name or a wire value.
+//! the files `ALLOW` justifies and the ones `PENDING` lists until the wording pass each
+//! entry names rewrites them. Log and assert macros are skipped (a developer reads those),
+//! and so is a literal that is one bare token, which is a key, a file name or a wire value.
 //!
 //! The terms are plain literals here: this file is test-gated, so no production scan,
 //! this one included, reads it back.
@@ -56,7 +56,24 @@ const SKIPPED: &[&str] = &[
     "unreachable",
 ];
 
-const PENDING_REASON: &str = "reworded by a later wording pass";
+const PEOPLE_PASS: &str = "people and access wording pass";
+const MESSAGING_PASS: &str = "messaging, envoy and notifier wording pass";
+const FILES_PASS: &str = "files wording pass";
+const ON_OFF_PASS: &str = "on/off/setup wording pass";
+const CONFIG_SHOW_PASS: &str = "config show wording pass";
+const TOOL_RESULT_PASS: &str = "tool result wording pass";
+const TOOL_DECLARATION_PASS: &str = "tool declaration wording pass";
+
+/// The wording passes a `PENDING` entry may name as the one that rewrites its file.
+const PENDING_PASSES: &[&str] = &[
+    PEOPLE_PASS,
+    MESSAGING_PASS,
+    FILES_PASS,
+    ON_OFF_PASS,
+    CONFIG_SHOW_PASS,
+    TOOL_RESULT_PASS,
+    TOOL_DECLARATION_PASS,
+];
 
 /// `(file, term, why)` for a term a file may spell for good: a wire or JSON key, a config
 /// key, a verb or flag name, a log target, a model-facing machine value, or text the
@@ -67,106 +84,184 @@ const ALLOW: &[(&str, &str, &str)] = &[(
     "the overview names what the mesh runs on, once",
 )];
 
-/// `(file, term, PENDING_REASON)` for a term a file still spells until the wording pass
-/// named beside it rewrites the file. The list only shrinks: an entry no literal needs
-/// fails the scan.
-// Unformatted so each entry stays on one line beside the pass that owns it.
-#[rustfmt::skip]
+/// `(file, term, pass)` for a term a file still spells until the wording pass it names,
+/// one of `PENDING_PASSES`, rewrites the file. The list only shrinks: an entry no literal
+/// needs fails the scan.
 const PENDING: &[(&str, &str, &str)] = &[
-    ("src/function/mesh/declarations.rs", "announce", PENDING_REASON),         // W06b
-    ("src/function/mesh/declarations.rs", "destination", PENDING_REASON),      // W06b
-    ("src/function/mesh/declarations.rs", "link", PENDING_REASON),             // W06b
-    ("src/function/mesh/declarations.rs", "propagation node", PENDING_REASON), // W06b
-    ("src/function/mesh/declarations.rs", "rnsd", PENDING_REASON),             // W06b
-    ("src/function/mesh/declarations.rs", "session hash", PENDING_REASON),     // W06b
-    ("src/function/mesh/declarations.rs", "user hash", PENDING_REASON),        // W06b
-    ("src/function/mesh/handlers.rs", "session hash", PENDING_REASON),         // W06a
-    ("src/function/mesh/results.rs", "session hash", PENDING_REASON),          // W06a
-    ("src/mesh/access.rs", "announce", PENDING_REASON),                        // W02
-    ("src/mesh/access.rs", "link", PENDING_REASON),                            // W02
-    ("src/mesh/access.rs", "propagation node", PENDING_REASON),                // W02
-    ("src/mesh/announce.rs", "announce", PENDING_REASON),                      // W05a
-    ("src/mesh/envoy_sessions.rs", "destination", PENDING_REASON),             // W03
-    ("src/mesh/envoy_sessions.rs", "identity hash", PENDING_REASON),           // W03
-    ("src/mesh/grants.rs", "destination", PENDING_REASON),                     // W04
-    ("src/mesh/idle.rs", "announce", PENDING_REASON),                          // W03
-    ("src/mesh/idle.rs", "propagation node", PENDING_REASON),                  // W03
-    ("src/mesh/knock.rs", "link", PENDING_REASON),                             // W02
-    ("src/mesh/knock.rs", "propagation node", PENDING_REASON),                 // W02
-    ("src/mesh/knock.rs", "session hash", PENDING_REASON),                     // W02
-    ("src/mesh/knocks.rs", "knock", PENDING_REASON),                           // W02
-    ("src/mesh/lan_count.rs", "rnsd", PENDING_REASON),                         // W05b
-    ("src/mesh/lock.rs", "destination", PENDING_REASON),                       // W05a
-    ("src/mesh/message/send.rs", "announce", PENDING_REASON),                  // W03
-    ("src/mesh/message/send.rs", "link", PENDING_REASON),                      // W03
-    ("src/mesh/message/send.rs", "propagation node", PENDING_REASON),          // W03
-    ("src/mesh/node/announces.rs", "announce", PENDING_REASON),                // W05a
-    ("src/mesh/node/announces.rs", "destination", PENDING_REASON),             // W05a
-    ("src/mesh/node/delivery.rs", "announce", PENDING_REASON),                 // W05a
-    ("src/mesh/node/delivery.rs", "destination", PENDING_REASON),              // W05a
-    ("src/mesh/node/delivery.rs", "link", PENDING_REASON),                     // W05a
-    ("src/mesh/node/delivery.rs", "store-and-forward", PENDING_REASON),        // W05a
-    ("src/mesh/node/interfaces.rs", "rnsd", PENDING_REASON),                   // W05a
-    ("src/mesh/node/interfaces.rs", "shared instance", PENDING_REASON),        // W05a
-    ("src/mesh/node/runtime.rs", "announce", PENDING_REASON),                  // W05a
-    ("src/mesh/node/runtime.rs", "destination", PENDING_REASON),               // W05a
-    ("src/mesh/node/runtime.rs", "propagation node", PENDING_REASON),          // W05a
-    ("src/mesh/node/watcher.rs", "announce", PENDING_REASON),                  // W05a
-    ("src/mesh/node/watcher.rs", "rnsd", PENDING_REASON),                      // W05a
-    ("src/mesh/peers.rs", "destination", PENDING_REASON),                      // W02
-    ("src/mesh/peers.rs", "identity hash", PENDING_REASON),                    // W02
-    ("src/mesh/peers.rs", "name hash", PENDING_REASON),                        // W02
-    ("src/mesh/propagation_fetch.rs", "announce", PENDING_REASON),             // W03
-    ("src/mesh/propagation_fetch.rs", "destination", PENDING_REASON),          // W03
-    ("src/mesh/propagation_fetch.rs", "link", PENDING_REASON),                 // W03
-    ("src/mesh/propagation_fetch.rs", "lxmf", PENDING_REASON),                 // W03
-    ("src/mesh/propagation_fetch.rs", "propagation node", PENDING_REASON),     // W03
-    ("src/mesh/propagation_nodes.rs", "announce", PENDING_REASON),             // W03
-    ("src/mesh/propagation_nodes.rs", "lxmf", PENDING_REASON),                 // W03
-    ("src/mesh/propagation_nodes.rs", "propagation node", PENDING_REASON),     // W03
-    ("src/mesh/propagation_nodes.rs", "rnsd", PENDING_REASON),                 // W03
-    ("src/mesh/propagation.rs", "announce", PENDING_REASON),                   // W03
-    ("src/mesh/propagation.rs", "destination", PENDING_REASON),                // W03
-    ("src/mesh/propagation.rs", "link", PENDING_REASON),                       // W03
-    ("src/mesh/propagation.rs", "lxmf", PENDING_REASON),                       // W03
-    ("src/mesh/propagation.rs", "msgpack", PENDING_REASON),                    // W03
-    ("src/mesh/propagation.rs", "name hash", PENDING_REASON),                  // W03
-    ("src/mesh/propagation.rs", "propagation node", PENDING_REASON),           // W03
-    ("src/mesh/request/dispatch.rs", "knock", PENDING_REASON),                 // W02
-    ("src/mesh/request/error.rs", "link", PENDING_REASON),                     // W02
-    ("src/mesh/request/link.rs", "destination", PENDING_REASON),               // W02
-    ("src/mesh/request/link.rs", "link", PENDING_REASON),                      // W02
-    ("src/mesh/shares.rs", "session hash", PENDING_REASON),                    // W04
-    ("src/mesh/trust/events.rs", "destination", PENDING_REASON),               // W02
-    ("src/mesh/trust/file.rs", "destination", PENDING_REASON),                 // W02
-    ("src/mesh/trust/file.rs", "knock", PENDING_REASON),                       // W02
-    ("src/mesh/trust/mod.rs", "announce", PENDING_REASON),                     // W02
-    ("src/mesh/trust/mod.rs", "knock", PENDING_REASON),                        // W02
-    ("src/mesh/trust/mod.rs", "name hash", PENDING_REASON),                    // W02
-    ("src/mesh/trust/mod.rs", "session hash", PENDING_REASON),                 // W02
-    ("src/mesh/trust/mod.rs", "user hash", PENDING_REASON),                    // W02
-    ("src/repl/mesh.rs", "announce", PENDING_REASON),                          // W02
-    ("src/repl/mesh.rs", "link", PENDING_REASON),                              // W03
-    ("src/repl/mesh.rs", "session hash", PENDING_REASON),                      // W02
-    ("src/repl/mesh/access.rs", "announce", PENDING_REASON),                   // W02
-    ("src/repl/mesh/access.rs", "link", PENDING_REASON),                       // W02
-    ("src/repl/mesh/access.rs", "propagation node", PENDING_REASON),           // W02
-    ("src/repl/mesh/access.rs", "store-and-forward", PENDING_REASON),          // W02
-    ("src/repl/mesh/config.rs", "announce", PENDING_REASON),                   // W05b
-    ("src/repl/mesh/config.rs", "propagation node", PENDING_REASON),           // W05b
-    ("src/repl/mesh/config.rs", "rnsd", PENDING_REASON),                       // W05b
-    ("src/repl/mesh/config.rs", "session hash", PENDING_REASON),               // W05b
-    ("src/repl/mesh/config.rs", "user hash", PENDING_REASON),                  // W05b
-    ("src/repl/mesh/files.rs", "link", PENDING_REASON),                        // W04
-    ("src/repl/mesh/files.rs", "propagation node", PENDING_REASON),            // W04
-    ("src/repl/mesh/files.rs", "session hash", PENDING_REASON),                // W04
-    ("src/repl/mesh/messaging.rs", "announce", PENDING_REASON),                // W03
-    ("src/repl/mesh/messaging.rs", "link", PENDING_REASON),                    // W03
-    ("src/repl/mesh/messaging.rs", "propagation node", PENDING_REASON),        // W03
-    ("src/repl/mesh/messaging.rs", "store-and-forward", PENDING_REASON),       // W03
-    ("src/repl/mesh/people.rs", "announce", PENDING_REASON),                   // W02
-    ("src/repl/mesh/people.rs", "session hash", PENDING_REASON),               // W02
-    ("src/repl/mesh/people.rs", "user hash", PENDING_REASON),                  // W02
+    (
+        "src/function/mesh/declarations.rs",
+        "announce",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/declarations.rs",
+        "destination",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/declarations.rs",
+        "link",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/declarations.rs",
+        "propagation node",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/declarations.rs",
+        "rnsd",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/declarations.rs",
+        "session hash",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/declarations.rs",
+        "user hash",
+        TOOL_DECLARATION_PASS,
+    ),
+    (
+        "src/function/mesh/handlers.rs",
+        "session hash",
+        TOOL_RESULT_PASS,
+    ),
+    (
+        "src/function/mesh/results.rs",
+        "session hash",
+        TOOL_RESULT_PASS,
+    ),
+    ("src/mesh/access.rs", "announce", PEOPLE_PASS),
+    ("src/mesh/access.rs", "link", PEOPLE_PASS),
+    ("src/mesh/access.rs", "propagation node", PEOPLE_PASS),
+    ("src/mesh/announce.rs", "announce", ON_OFF_PASS),
+    ("src/mesh/envoy_sessions.rs", "destination", MESSAGING_PASS),
+    (
+        "src/mesh/envoy_sessions.rs",
+        "identity hash",
+        MESSAGING_PASS,
+    ),
+    ("src/mesh/grants.rs", "destination", FILES_PASS),
+    ("src/mesh/idle.rs", "announce", MESSAGING_PASS),
+    ("src/mesh/idle.rs", "propagation node", MESSAGING_PASS),
+    ("src/mesh/knock.rs", "link", PEOPLE_PASS),
+    ("src/mesh/knock.rs", "propagation node", PEOPLE_PASS),
+    ("src/mesh/knock.rs", "session hash", PEOPLE_PASS),
+    ("src/mesh/knocks.rs", "knock", PEOPLE_PASS),
+    ("src/mesh/lan_count.rs", "rnsd", CONFIG_SHOW_PASS),
+    ("src/mesh/lock.rs", "destination", ON_OFF_PASS),
+    ("src/mesh/message/send.rs", "announce", MESSAGING_PASS),
+    ("src/mesh/message/send.rs", "link", MESSAGING_PASS),
+    (
+        "src/mesh/message/send.rs",
+        "propagation node",
+        MESSAGING_PASS,
+    ),
+    ("src/mesh/node/announces.rs", "announce", ON_OFF_PASS),
+    ("src/mesh/node/announces.rs", "destination", ON_OFF_PASS),
+    ("src/mesh/node/delivery.rs", "announce", ON_OFF_PASS),
+    ("src/mesh/node/delivery.rs", "destination", ON_OFF_PASS),
+    ("src/mesh/node/delivery.rs", "link", ON_OFF_PASS),
+    (
+        "src/mesh/node/delivery.rs",
+        "store-and-forward",
+        ON_OFF_PASS,
+    ),
+    ("src/mesh/node/interfaces.rs", "rnsd", ON_OFF_PASS),
+    (
+        "src/mesh/node/interfaces.rs",
+        "shared instance",
+        ON_OFF_PASS,
+    ),
+    ("src/mesh/node/runtime.rs", "announce", ON_OFF_PASS),
+    ("src/mesh/node/runtime.rs", "destination", ON_OFF_PASS),
+    ("src/mesh/node/runtime.rs", "propagation node", ON_OFF_PASS),
+    ("src/mesh/node/watcher.rs", "announce", ON_OFF_PASS),
+    ("src/mesh/node/watcher.rs", "rnsd", ON_OFF_PASS),
+    ("src/mesh/peers.rs", "destination", PEOPLE_PASS),
+    ("src/mesh/peers.rs", "identity hash", PEOPLE_PASS),
+    ("src/mesh/peers.rs", "name hash", PEOPLE_PASS),
+    ("src/mesh/propagation_fetch.rs", "announce", MESSAGING_PASS),
+    (
+        "src/mesh/propagation_fetch.rs",
+        "destination",
+        MESSAGING_PASS,
+    ),
+    ("src/mesh/propagation_fetch.rs", "link", MESSAGING_PASS),
+    ("src/mesh/propagation_fetch.rs", "lxmf", MESSAGING_PASS),
+    (
+        "src/mesh/propagation_fetch.rs",
+        "propagation node",
+        MESSAGING_PASS,
+    ),
+    ("src/mesh/propagation_nodes.rs", "announce", MESSAGING_PASS),
+    ("src/mesh/propagation_nodes.rs", "lxmf", MESSAGING_PASS),
+    (
+        "src/mesh/propagation_nodes.rs",
+        "propagation node",
+        MESSAGING_PASS,
+    ),
+    ("src/mesh/propagation_nodes.rs", "rnsd", MESSAGING_PASS),
+    ("src/mesh/propagation.rs", "announce", MESSAGING_PASS),
+    ("src/mesh/propagation.rs", "destination", MESSAGING_PASS),
+    ("src/mesh/propagation.rs", "link", MESSAGING_PASS),
+    ("src/mesh/propagation.rs", "lxmf", MESSAGING_PASS),
+    ("src/mesh/propagation.rs", "msgpack", MESSAGING_PASS),
+    ("src/mesh/propagation.rs", "name hash", MESSAGING_PASS),
+    (
+        "src/mesh/propagation.rs",
+        "propagation node",
+        MESSAGING_PASS,
+    ),
+    ("src/mesh/request/dispatch.rs", "knock", PEOPLE_PASS),
+    ("src/mesh/request/error.rs", "link", PEOPLE_PASS),
+    ("src/mesh/request/link.rs", "destination", PEOPLE_PASS),
+    ("src/mesh/request/link.rs", "link", PEOPLE_PASS),
+    ("src/mesh/shares.rs", "session hash", FILES_PASS),
+    ("src/mesh/trust/events.rs", "destination", PEOPLE_PASS),
+    ("src/mesh/trust/file.rs", "destination", PEOPLE_PASS),
+    ("src/mesh/trust/file.rs", "knock", PEOPLE_PASS),
+    ("src/mesh/trust/mod.rs", "announce", PEOPLE_PASS),
+    ("src/mesh/trust/mod.rs", "knock", PEOPLE_PASS),
+    ("src/mesh/trust/mod.rs", "name hash", PEOPLE_PASS),
+    ("src/mesh/trust/mod.rs", "session hash", PEOPLE_PASS),
+    ("src/mesh/trust/mod.rs", "user hash", PEOPLE_PASS),
+    ("src/repl/mesh.rs", "announce", PEOPLE_PASS),
+    ("src/repl/mesh.rs", "link", MESSAGING_PASS),
+    ("src/repl/mesh.rs", "session hash", PEOPLE_PASS),
+    ("src/repl/mesh/access.rs", "announce", PEOPLE_PASS),
+    ("src/repl/mesh/access.rs", "link", PEOPLE_PASS),
+    ("src/repl/mesh/access.rs", "propagation node", PEOPLE_PASS),
+    ("src/repl/mesh/access.rs", "store-and-forward", PEOPLE_PASS),
+    ("src/repl/mesh/config.rs", "announce", CONFIG_SHOW_PASS),
+    (
+        "src/repl/mesh/config.rs",
+        "propagation node",
+        CONFIG_SHOW_PASS,
+    ),
+    ("src/repl/mesh/config.rs", "rnsd", CONFIG_SHOW_PASS),
+    ("src/repl/mesh/config.rs", "session hash", CONFIG_SHOW_PASS),
+    ("src/repl/mesh/config.rs", "user hash", CONFIG_SHOW_PASS),
+    ("src/repl/mesh/files.rs", "link", FILES_PASS),
+    ("src/repl/mesh/files.rs", "propagation node", FILES_PASS),
+    ("src/repl/mesh/files.rs", "session hash", FILES_PASS),
+    ("src/repl/mesh/messaging.rs", "announce", MESSAGING_PASS),
+    ("src/repl/mesh/messaging.rs", "link", MESSAGING_PASS),
+    (
+        "src/repl/mesh/messaging.rs",
+        "propagation node",
+        MESSAGING_PASS,
+    ),
+    (
+        "src/repl/mesh/messaging.rs",
+        "store-and-forward",
+        MESSAGING_PASS,
+    ),
+    ("src/repl/mesh/people.rs", "announce", PEOPLE_PASS),
+    ("src/repl/mesh/people.rs", "session hash", PEOPLE_PASS),
+    ("src/repl/mesh/people.rs", "user hash", PEOPLE_PASS),
 ];
 
 /// The retired terms `text` spells, each once, as a help line or any rendered text reads
@@ -405,11 +500,14 @@ fn no_production_mesh_string_spells_a_retired_term() {
 #[test]
 fn every_entry_is_listed_once_with_the_reason_its_list_takes() {
     for (file, term, why) in PENDING {
-        assert_eq!(*why, PENDING_REASON, "{file} {term}");
+        assert!(
+            PENDING_PASSES.contains(why),
+            "{file} {term}: {why} is not a wording pass"
+        );
     }
     for (file, term, why) in ALLOW {
-        assert_ne!(
-            *why, PENDING_REASON,
+        assert!(
+            !PENDING_PASSES.contains(why),
             "{file} {term} is pending, not allowed"
         );
     }
