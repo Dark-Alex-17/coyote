@@ -9,9 +9,9 @@ use super::rag_cache::{RagCache, RagKey};
 use super::run_stats::{RunCallOutcome, RunStats, UsageEntry, record_by_key};
 use super::session::{
     AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession, ForkRekey,
-    INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SystemPromptSplit,
-    keep_token_budget, labeled_session_names, list_session_names, merged_session_names,
-    min_reclaim_tokens, session_scope_dirs, valve_limit,
+    INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SteeringSource,
+    SystemPromptSplit, keep_token_budget, labeled_session_names, list_session_names,
+    merged_session_names, min_reclaim_tokens, session_scope_dirs, valve_limit,
 };
 use super::skill::{SKILL_SCAFFOLD, Skill};
 use super::skill_policy::SkillPolicy;
@@ -1978,6 +1978,42 @@ impl RequestContext {
 
     pub fn envoy_model(&self) -> Option<String> {
         self.app.config.mesh.envoy_model.clone()
+    }
+
+    /// Whether this session lets peers steer it. Only a session's own `false` turns it
+    /// off; the node opt-in `mesh.steering.enabled` is checked separately.
+    #[cfg_attr(not(test), expect(dead_code))] // until the mesh snapshot publishes the session's steering state
+    pub fn steering_switch(&self) -> bool {
+        self.session
+            .as_ref()
+            .and_then(Session::steering)
+            .and_then(|steering| steering.switch)
+            .unwrap_or(true)
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))] // until the mesh snapshot publishes the session's steering state
+    pub fn autonomous_turns(&self) -> (bool, SteeringSource) {
+        match self
+            .session
+            .as_ref()
+            .and_then(Session::steering)
+            .and_then(|steering| steering.autonomous)
+        {
+            Some(autonomous) => (autonomous, SteeringSource::Session),
+            None => (
+                self.app.config.mesh.steering.autonomous_turns,
+                SteeringSource::Config,
+            ),
+        }
+    }
+
+    #[cfg_attr(not(test), expect(dead_code))] // until the mesh snapshot publishes the session's steering state
+    pub fn session_exclusions(&self) -> BTreeSet<String> {
+        self.session
+            .as_ref()
+            .and_then(Session::steering)
+            .map(|steering| steering.excluded.clone())
+            .unwrap_or_default()
     }
 
     pub fn compression_info(&self, app: &AppConfig) -> Result<CompressionInfo> {
@@ -11369,6 +11405,70 @@ mod tests {
         assert!(ctx.app.config.save);
         assert_eq!(ctx.app.config.compression_threshold, 1234);
         assert!(!Arc::ptr_eq(&ctx.app.config, &previous));
+    }
+
+    fn session_with_steering(steering_yaml: &str) -> Session {
+        serde_yaml::from_str(&format!(
+            "model: provider:test\nmessages: []\nsteering:\n{steering_yaml}"
+        ))
+        .unwrap()
+    }
+
+    #[test]
+    fn a_session_autonomous_setting_beats_the_config() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+        ctx.session = Some(session_with_steering("  autonomous: false\n"));
+
+        assert_eq!(ctx.autonomous_turns(), (false, SteeringSource::Session));
+    }
+
+    #[test]
+    fn autonomous_turns_follows_a_config_change_without_a_session() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        assert_eq!(ctx.autonomous_turns(), (false, SteeringSource::Config));
+
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+
+        assert_eq!(ctx.autonomous_turns(), (true, SteeringSource::Config));
+    }
+
+    #[test]
+    fn a_session_without_an_autonomous_setting_follows_a_config_change_live() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering("  switch: true\n"));
+        assert_eq!(ctx.autonomous_turns(), (false, SteeringSource::Config));
+
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+
+        assert_eq!(ctx.autonomous_turns(), (true, SteeringSource::Config));
+        ctx.session = Some(Session::default());
+        assert_eq!(ctx.autonomous_turns(), (true, SteeringSource::Config));
+    }
+
+    #[test]
+    fn steering_switch_is_on_unless_the_session_turns_it_off() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        assert!(ctx.steering_switch());
+        ctx.session = Some(Session::default());
+        assert!(ctx.steering_switch());
+        ctx.session = Some(session_with_steering("  autonomous: true\n"));
+        assert!(ctx.steering_switch());
+        ctx.session = Some(session_with_steering("  switch: false\n"));
+        assert!(!ctx.steering_switch());
+    }
+
+    #[test]
+    fn session_exclusions_are_the_session_excluded_set() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        assert!(ctx.session_exclusions().is_empty());
+        ctx.session = Some(Session::default());
+        assert!(ctx.session_exclusions().is_empty());
+        ctx.session = Some(session_with_steering("  excluded:\n  - a\n  - b\n"));
+        assert_eq!(
+            ctx.session_exclusions(),
+            BTreeSet::from(["a".to_string(), "b".to_string()])
+        );
     }
 
     #[test]

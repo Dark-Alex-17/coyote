@@ -451,6 +451,9 @@ destinations leaves it), and `.mesh envoy memory forget <identity|all> [thread]`
 | `mesh.envoy_memory.max_bytes`     | `65536`         | Most bytes of turn text kept per thread; the oldest exchange goes first, and kept turns that do not fit the envoy model's context are left out of the run, oldest first, and stay remembered; must be `1` or more |
 | `mesh.envoy_memory.ttl_hours`     | `168`           | Hours a thread is remembered after its last written exchange; must be `1` or more                                                                                            |
 | `mesh.envoy_memory.prune_unused_after_days` | `null` | Days an instance's whole store may go unused (its envoy neither loading nor saving a thread) before any session that joins the mesh deletes it, at join and once a day after, even with memory off; `null` keeps only each session's own pruning; must be `1` or more |
+| `mesh.steering.enabled`           | `false`         | The node opt-in for trusted peers steering this node's sessions; changed only in the config file, no command flips it                                                      |
+| `mesh.steering.max_per_hour`      | `6`             | Steers accepted from one sending identity per hour; `0` = unlimited                                                                                                          |
+| `mesh.steering.autonomous_turns`  | `false`         | Default for whether a steer may start a turn on its own; a session's own setting always wins, and a session without one follows this                                       |
 
 ---
 
