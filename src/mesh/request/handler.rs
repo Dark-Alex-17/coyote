@@ -40,9 +40,7 @@ pub(crate) struct InboundRequest {
 
 /// What the handler answers with. `Silent` sends nothing, the way a `None` response does
 /// in RNS `Link.handle_request`. `Settled` is a value whose producer must hear whether it
-/// went out: `settlement.sent()` is called once the library reports the reply dispatched
-/// (a packet) or proven (a resource), and the settlement is dropped unsent on every other
-/// outcome.
+/// went out (see `Settlement`).
 pub(crate) enum Reply {
     Value(Value),
     Code(RefusalCode),
@@ -85,11 +83,7 @@ pub(crate) trait RequestHandler: Send + Sync {
 }
 
 /// The handler the library's request layer calls for every registered path, in front of
-/// Coyote's `RequestHandler`. It bounds the handler (the slots and `HANDLER_TIMEOUT`),
-/// asks it whether to admit the request, and maps its reply onto the library's: a
-/// `Reply::Value` or `Reply::Code` is handed back for the library to send, and so is a
-/// `Reply::Settled`'s value, whose producer then hears what became of it through the
-/// request's response outcome.
+/// Coyote's `RequestHandler`, which it bounds with the slots and `HANDLER_TIMEOUT`.
 pub(crate) struct LibraryHandler {
     handler: RwLock<Arc<dyn RequestHandler>>,
     permits: Arc<Semaphore>,
@@ -158,14 +152,11 @@ impl LibraryHandler {
         self.drained.fetch_add(1, Ordering::SeqCst);
     }
 
-    /// Runs Coyote's handler under one permit and maps its reply onto the library's.
     /// `None` is a request the handler was never entered for or answers nothing to. Only
-    /// a settled reply arms the request's outcome tracker; it is confirmed by the response
-    /// outcome the library resolves once it has sent it, awaited on a detached task: the
+    /// a settled reply arms the request's outcome tracker, awaited on a detached task: the
     /// permit covers the handler, not the transfer, and neither it nor `HANDLER_TIMEOUT`
     /// bounds that transfer. A reply over the destination's response cap is refused by
-    /// the library, which warns once and sends nothing; for a settled reply the outcome
-    /// reads `TooLarge` and the settlement is dropped unsent.
+    /// the library, which warns once and sends nothing; a settled one is dropped unsent.
     async fn reply(
         &self,
         permit: OwnedSemaphorePermit,
@@ -244,8 +235,8 @@ fn drop_unsent(settlement: Box<dyn Settlement>) {
 }
 
 impl LibraryRequestHandler for LibraryHandler {
-    /// A request is dropped, never queued, when every slot is busy. The permit covers
-    /// admission and the handler; the library sends the reply after it is released.
+    /// The permit covers admission and the handler; the library sends the reply after it
+    /// is released.
     fn handle(
         &self,
         request: LibraryInboundRequest,

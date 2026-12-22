@@ -82,8 +82,6 @@ impl Deadline {
         }
     }
 
-    /// This deadline, marked as one whose caller already sent a path request for the
-    /// destination when `requested` holds.
     pub(crate) fn with_path_requested(self, requested: bool) -> Self {
         Self {
             path_requested: self.path_requested || requested,
@@ -189,8 +187,7 @@ pub(crate) async fn request(
 /// link. Coyote-to-Coyote requests wrap the envelope first. The LXMF `/get` conversation
 /// does not: a propagation node reads the body as the bare `[wants, haves, limit]` arrays
 /// of `LXMRouter.message_get_request` (`LXMRouter.py:1713-1752`), so wrapping it in the
-/// envelope would make every round unreadable to it. Tests use the same path to put a body
-/// of their own choosing, malformed ones included, in front of a responder.
+/// envelope would make every round unreadable to it.
 ///
 /// The request is capped before anything touches the wire; the response cap is the
 /// library's, armed per path. Sending counts against `request_timeout` as much as waiting

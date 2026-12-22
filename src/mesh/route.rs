@@ -42,7 +42,6 @@ impl Route {
         }
     }
 
-    /// This route, for a command the user typed.
     pub(crate) fn foreground(self) -> Self {
         Self {
             foreground: true,
@@ -59,7 +58,6 @@ impl Route {
         }
     }
 
-    /// `options` for a request over this route.
     pub(crate) fn options(self, options: RequestOptions) -> RequestOptions {
         RequestOptions {
             path_requested: options.path_requested || self.path_requested,
@@ -95,19 +93,17 @@ impl MeshRuntime {
             .map(|route| route.desc)
     }
 
-    /// The route a request to `destination_hex` links over, with `name` the announce's
-    /// truncated name hash. A key the peer table kept from an earlier announce comes first,
-    /// once it proves it derives the destination, so a restart does not wait on a fresh
-    /// announce. It is answered at once when the transport already holds a description or
-    /// a path for it; otherwise a single path request is sent and waited on for up to
+    /// The route a request to `destination_hex` links over. A key the peer table kept from
+    /// an earlier announce comes first, once it proves it derives the destination, so a
+    /// restart does not wait on a fresh announce. When the transport holds neither a
+    /// description nor a path for it, one path request is sent and waited on for up to
     /// `PATH_REQUEST_TIMEOUT`, and the route says so, so the request that follows fails at
-    /// its link without asking again. The kept description is returned whether or not a
-    /// path arrived: `send` then holds the message on a propagation node, which needs only
+    /// its link without asking again. The kept key is returned whether or not a path
+    /// arrived: `send` can then hold the message on a propagation node, which needs only
     /// the key. Without such a key the transport's description is used: one it holds is
-    /// answered at once with no request, even when its path has expired (the link then
-    /// asks for the path itself), and one it does not hold is asked for once over the
-    /// network and waited for up to `PATH_REQUEST_TIMEOUT`, coming back only with the path
-    /// that answered. `None` otherwise. A peer that said it left is resolved as any other.
+    /// answered at once even when its path has expired (the link then asks for the path),
+    /// and one it does not hold is asked for once and comes back only with the path that
+    /// answered. A peer that said it left is resolved as any other.
     pub(crate) async fn resolve_route(&self, destination_hex: &str) -> Option<Route> {
         let destination = canonical_hash(destination_hex)?;
         let address_hash = AddressHash::new_from_hex_string(&destination).ok()?;

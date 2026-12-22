@@ -67,8 +67,7 @@ fn path_name(path_hash: PathHash) -> Option<&'static str> {
 
 /// One request the dispatcher has let through. `identity` is proven on the link and
 /// `destination_hash` is the requester's own instance, derived from the origin it named and
-/// that identity. The test recorders also see the request id and the path, so a test can
-/// tell which request arrived.
+/// that identity.
 pub(crate) struct AdmittedRequest {
     pub link_id: LinkId,
     pub identity: Identity,
@@ -123,7 +122,6 @@ pub(crate) struct KnockEvent {
     pub data: Option<Value>,
 }
 
-/// Notes each knock in the debug log and nothing more.
 #[cfg(all(test, unix))]
 pub(crate) struct LoggingKnockSink;
 
@@ -297,16 +295,13 @@ impl Dispatcher {
         Ok(displaced)
     }
 
-    /// Answers a verdict the store refused, its rule and the records the origin re-derives
-    /// under another identity both read off `judgement`. A default-closed refusal knocks
-    /// first, since nobody has trusted the instance yet. A blocked identity hears nothing,
-    /// as it would have from `admit`: the block may have landed after `handle` read its
-    /// standing, and the refusal taxonomy promises blocked peers silence either way. An
-    /// identity naming an instance bound to another identity does not knock: the store's
-    /// key-change error to the human replaces the knock, told once the refusal is logged. A
-    /// denied requester over a colliding record is refused for the deny and still marks the
-    /// record: the human is told in every case. An identity-changed refusal over no record
-    /// is a presence collision, told the same way with nothing marked.
+    /// Answers a verdict the store refused. A blocked identity hears nothing, as it would
+    /// have from `admit`: the block may have landed after `handle` read its standing, and
+    /// blocked peers get silence either way. An identity naming an instance bound to another
+    /// identity does not knock: the store's key-change error to the human replaces the
+    /// knock. A denied requester over a colliding record still marks the record, so the
+    /// human is told in every case. An identity-changed refusal over no record is a presence
+    /// collision, told the same way with nothing marked.
     pub(super) fn refusal(
         &self,
         judgement: OriginJudgement<'_>,
@@ -433,10 +428,7 @@ impl Dispatcher {
             Decision::Allow => {
                 // Only an identity trusted for all destinations can be admitted over a
                 // colliding record; the human hears of it as a warning, the record is
-                // marked, and the request is served all the same. With no colliding record,
-                // an identity allow under collision protection has already paid the memo
-                // lookup and, on a miss, the peer-table scan; no other allow reads the
-                // table. A served request pays nothing more here.
+                // marked, and the request is served all the same.
                 judgement.mark(&identity_hex, &hex_lower(&envelope.origin.0));
                 if let Some(observer) = self.observer.get() {
                     observer.allowed(
@@ -681,9 +673,8 @@ mod tests {
         }
     }
 
-    /// `/list` and `/fetch` are paths this node knows by name alongside the first three:
-    /// each is named in the log, and a `no_provider` refusal naming any of them decodes
-    /// to the typed error the client maps to "that session does not share files", while a path
+    /// Each known path is named in the log, and a `no_provider` refusal naming one decodes
+    /// to the typed error the client maps to "that session does not share files"; a path
     /// outside the list is logged by hash and refused as a dispatch error.
     #[test]
     fn every_known_path_is_named_and_its_no_provider_refusal_round_trips() {
@@ -780,9 +771,6 @@ mod tests {
         assert_eq!(admitted.body_bytes, bin32_body);
     }
 
-    /// A served request reaches its handler as it arrived: the request id and the path
-    /// hash are the inbound request's own, the body is the envelope's and the identity is
-    /// the one proven on the link.
     #[tokio::test]
     async fn a_served_request_reaches_its_handler_as_it_arrived() {
         const ORIGIN: [u8; NAME_HASH_LEN] = [7; NAME_HASH_LEN];
@@ -915,8 +903,6 @@ mod tests {
         assert_eq!(*knocks.0.lock().unwrap(), 0, "silence files no knock");
     }
 
-    /// An unregistered path is silent whatever the requester's standing and whatever its
-    /// envelope holds: no refusal of any kind, no knock, no handler and no observer.
     #[tokio::test]
     async fn an_unregistered_path_is_silent_for_every_standing_and_envelope() {
         const ORIGIN: [u8; NAME_HASH_LEN] = [13; NAME_HASH_LEN];
@@ -1002,10 +988,6 @@ mod tests {
         }
     }
 
-    /// The observer sees each request the trust gate lets through, before its handler and
-    /// whether or not a provider serves the path, with the requester's own instance and the
-    /// envelope's body. A refused, unauthenticated or unknown requester is never shown to
-    /// it. Only one observer can be set.
     #[tokio::test]
     async fn the_observer_sees_only_the_requests_the_trust_gate_allowed() {
         const ORIGIN: [u8; NAME_HASH_LEN] = [11; NAME_HASH_LEN];
