@@ -927,7 +927,7 @@
     max_input_tokens: 262144
     input_price: 0.0
     output_price: 0.0
-    cache_read_price: 0.0319
+    cache_read_price: 0.0375
     max_output_tokens: 32768
     supports_vision: true
     supports_function_calling: true
@@ -6474,11 +6474,12 @@
   - name: '@cf/daily-co/phonellm-mini-alpha-2'
     type: chat
     max_input_tokens: 262140
-    input_price: 0.06
-    output_price: 0.24
+    input_price: 0.0011
+    output_price: 0.0011
     max_output_tokens: 262140
     require_max_tokens: true
     supports_function_calling: true
+    supports_structured_output: true
   - name: '@cf/qwen/qwen3.8-27b'
     type: chat
     max_input_tokens: 262144
@@ -6616,6 +6617,13 @@
     input_price: 0.484
     output_price: 0.03
     max_output_tokens: 131072
+    require_max_tokens: true
+  - name: '@cf/mistral/mistral-7b-instruct-v0.2-lora'
+    type: chat
+    max_input_tokens: 15000
+    input_price: 0.0
+    output_price: 0.0001
+    max_output_tokens: 15000
     require_max_tokens: true
   - name: '@cf/baai/bge-large-en-v1.5'
     type: embedding
@@ -8036,8 +8044,8 @@
   - name: amazon/ergo-1.0:batch
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.5
-    output_price: 1.5
+    input_price: 0.439
+    output_price: 1.334
     cache_read_price: 0.015
     max_output_tokens: 131072
     supports_function_calling: true
@@ -8771,9 +8779,9 @@
   - name: deepseek/deepseek-v4-pro
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.693
-    output_price: 1.5522
-    cache_read_price: 0.21
+    input_price: 0.8882
+    output_price: 1.5082
+    cache_read_price: 0.2
     max_output_tokens: 393216
     supports_function_calling: true
   - name: deepseek/deepseek-v4-pro-0813
@@ -8833,7 +8841,7 @@
     type: chat
     max_input_tokens: 1048576
     input_price: 0.045
-    output_price: 0.196
+    output_price: 0.194
     cache_read_price: 0.002
     max_output_tokens: 943718
     supports_vision: true
@@ -9345,17 +9353,18 @@
   - name: google/gemma-3-4b-it
     type: chat
     max_input_tokens: 131072
-    input_price: 0.05
-    output_price: 0.1
-    max_output_tokens: 16384
+    input_price: 0.04
+    output_price: 0.05
+    cache_read_price: 0.02
+    max_output_tokens: 117964
     supports_vision: true
     supports_structured_output: true
   - name: google/gemma-4-26b-a4b-it
     type: chat
     max_input_tokens: 262144
-    input_price: 0.0638
-    output_price: 0.1913
-    cache_read_price: 0.0319
+    input_price: 0.075
+    output_price: 0.225
+    cache_read_price: 0.0375
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -9740,9 +9749,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.075
-    output_price: 0.3
-    cache_read_price: 0.0075
+    input_price: 0.15
+    output_price: 0.6
+    cache_read_price: 0.015
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -11338,6 +11347,15 @@
     input_price: 0.07
     output_price: 0.5
     cache_read_price: 0.03
+    max_output_tokens: 943718
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: particle-ai/particle-1:free
+    type: chat
+    max_input_tokens: 1048576
+    input_price: 0.0
+    output_price: 0.0
     max_output_tokens: 943718
     supports_vision: true
     supports_function_calling: true
