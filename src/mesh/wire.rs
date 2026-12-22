@@ -10,7 +10,6 @@ use rmpv::Value;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Dupes {
     FirstWins,
-    /// The last occurrence of a repeated key is the value.
     LastWins,
 }
 
@@ -233,8 +232,6 @@ mod tests {
         );
     }
 
-    /// A map whose repeated key's last occurrence is the one meant reads as such under
-    /// `LastWins`, sub-maps included.
     #[test]
     fn last_wins_takes_the_last_occurrence_in_sub_maps_too() {
         let frame = Value::Map(pairs(vec![
