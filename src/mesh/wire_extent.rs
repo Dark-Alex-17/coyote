@@ -209,7 +209,6 @@ pub(crate) fn array_items(raw: &[u8], max: usize) -> Option<Vec<&[u8]>> {
     children(raw, max)
 }
 
-/// Whether `raw` is exactly a msgpack nil.
 pub(crate) fn is_nil(raw: &[u8]) -> bool {
     raw == [NIL]
 }
