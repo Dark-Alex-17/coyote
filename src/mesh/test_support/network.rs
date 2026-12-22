@@ -6,7 +6,7 @@ use crate::mesh::announce::AnnounceAppData;
 use crate::mesh::brief::Digest;
 use crate::mesh::card::{
     BRANCH_MAX_CHARS, CardSource, DISPLAY_NAME_MAX_CHARS, OBJECTIVE_MAX_CHARS, REPO_NAME_MAX_CHARS,
-    StatusCard, TODO_GOAL_MAX_CHARS, build_card,
+    RequesterCard, StatusCard, TODO_GOAL_MAX_CHARS, build_card,
 };
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
@@ -1380,8 +1380,11 @@ impl CardSource for FixtureSource {
         None
     }
 
-    fn caps(&self) -> Vec<String> {
-        Vec::new()
+    fn view(&self, _requester: Option<&crate::mesh::card::Requester>) -> RequesterCard {
+        RequesterCard {
+            caps: Vec::new(),
+            extra_fields: Vec::new(),
+        }
     }
 }
 
