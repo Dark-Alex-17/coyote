@@ -14,6 +14,8 @@ use crate::mesh::{destination_address, display_text, redact_hashes};
 use async_trait::async_trait;
 use rmpv::Value;
 use rns_transport::destination::DestinationDesc;
+use rns_transport::hash::AddressHash;
+use rns_transport::identity::Identity;
 use std::fmt;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -126,7 +128,14 @@ pub(crate) struct CardTodo {
 }
 
 impl StatusCard {
+    #[cfg(test)]
     pub(crate) fn to_value(&self) -> Value {
+        self.encode(&[])
+    }
+
+    /// The one card encoder. `extra_fields` go after `caps` and before
+    /// `snapshot_age_secs`, in order; with none the bytes are the base card's.
+    fn encode(&self, extra_fields: &[(String, Value)]) -> Value {
         let mut card = MapBuilder::default();
         card.push("v", STATUS_CARD_VERSION);
         card.push_opt("display_name", self.display_name.as_deref());
@@ -154,6 +163,9 @@ impl StatusCard {
         if !self.caps.is_empty() {
             let caps = self.caps.iter().map(|cap| Value::from(cap.as_str()));
             card.push("caps", Value::Array(caps.collect()));
+        }
+        for (key, value) in extra_fields {
+            card.push(key, value.clone());
         }
         card.push_opt("snapshot_age_secs", self.snapshot_age_secs);
         card.push("served_at_secs", self.served_at_secs);
@@ -399,6 +411,62 @@ pub(crate) fn build_card(
     caps: &[String],
     now: SystemTime,
 ) -> StatusCard {
+    build_requester_card(
+        snapshot,
+        objective_override,
+        digest_objective,
+        display_name,
+        about,
+        RequesterCard {
+            caps: caps.to_vec(),
+            extra_fields: Vec::new(),
+        },
+        now,
+    )
+    .card
+}
+
+/// A peer asking for the card, as the dispatcher proved it on the link.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read by the per-requester card view")
+)]
+pub(crate) struct Requester {
+    pub identity: Identity,
+    pub destination: AddressHash,
+}
+
+/// The part of the card a source tailors to one requester.
+pub(crate) struct RequesterCard {
+    pub caps: Vec<String>,
+    /// Written after `caps` and before `snapshot_age_secs`, in this order.
+    pub extra_fields: Vec<(String, Value)>,
+}
+
+/// A card as served to one requester. The extra fields live beside `StatusCard` rather
+/// than in it, since a decoded card never carries them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ServedCard {
+    pub card: StatusCard,
+    pub extra_fields: Vec<(String, Value)>,
+}
+
+impl ServedCard {
+    pub(crate) fn to_value(&self) -> Value {
+        self.card.encode(&self.extra_fields)
+    }
+}
+
+/// `build_card` with the caps and extra fields of one requester's view.
+pub(crate) fn build_requester_card(
+    snapshot: Option<&MeshSnapshot>,
+    objective_override: Option<&str>,
+    digest_objective: Option<&str>,
+    display_name: Option<&str>,
+    about: Option<&str>,
+    view: RequesterCard,
+    now: SystemTime,
+) -> ServedCard {
     let objective = snapshot.and_then(|snapshot| {
         [
             objective_override,
@@ -447,7 +515,7 @@ pub(crate) fn build_card(
             total: count(total),
         })
     });
-    StatusCard {
+    let card = StatusCard {
         display_name: display_name.and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS)),
         session: snapshot
             .and_then(|snapshot| snapshot.session.as_deref())
@@ -458,9 +526,13 @@ pub(crate) fn build_card(
         repo,
         todo,
         about: about.and_then(|about| display_text(about, ABOUT_MAX_CHARS)),
-        caps: caps.to_vec(),
+        caps: view.caps,
         snapshot_age_secs: snapshot.map(|snapshot| snapshot.age(now).as_secs()),
         served_at_secs: unix_secs(now),
+    };
+    ServedCard {
+        card,
+        extra_fields: view.extra_fields,
     }
 }
 
@@ -514,7 +586,12 @@ pub(crate) trait CardSource: Send + Sync {
     fn session_label(&self) -> Option<String> {
         None
     }
-    fn caps(&self) -> Vec<String>;
+    /// What `requester` is shown beyond the shared card. `None` is the owner's own view,
+    /// and a requester the source grants nothing extra must get exactly that.
+    fn view(&self, requester: Option<&Requester>) -> RequesterCard;
+    fn caps(&self) -> Vec<String> {
+        self.view(None).caps
+    }
 }
 
 impl CardSource for MeshSlot {
@@ -554,8 +631,11 @@ impl CardSource for MeshSlot {
             .and_then(|runtime| runtime.shared_session_label())
     }
 
-    fn caps(&self) -> Vec<String> {
-        vec!["fetch".to_string()]
+    fn view(&self, _requester: Option<&Requester>) -> RequesterCard {
+        RequesterCard {
+            caps: vec!["fetch".to_string()],
+            extra_fields: Vec::new(),
+        }
     }
 }
 
@@ -572,14 +652,26 @@ impl StatusHandler {
         Self { source }
     }
 
+    pub(crate) fn card(&self, now: SystemTime) -> StatusCard {
+        self.serve(None, now).card
+    }
+
+    /// The card as `requester` is served it over `/status`.
+    pub(crate) fn card_for(&self, requester: Requester, now: SystemTime) -> ServedCard {
+        self.serve(Some(&requester), now)
+    }
+
     /// The digest's objective is judged against the one snapshot this card is built from,
     /// so a mode change between two reads of the slot cannot mix them.
-    pub(crate) fn card(&self, now: SystemTime) -> StatusCard {
+    fn serve(&self, requester: Option<&Requester>, now: SystemTime) -> ServedCard {
         let Some(source) = self.source.upgrade() else {
             debug!(
                 "Mesh /status served the minimal card: the session slot behind the provider is gone"
             );
-            return build_card(None, None, None, None, None, &[], now);
+            return ServedCard {
+                card: build_card(None, None, None, None, None, &[], now),
+                extra_fields: Vec::new(),
+            };
         };
         let snapshot = source.snapshot();
         let objective_override = source.objective_override();
@@ -589,28 +681,38 @@ impl StatusHandler {
             .and_then(|snapshot| digest_objective_for(snapshot, digest.as_deref()));
         let display_name = source.display_name();
         let about = source.about();
-        build_card(
+        let view = source.view(requester);
+        let served = build_requester_card(
             snapshot.as_deref(),
             objective_override.as_deref().map(String::as_str),
             digest_objective.as_deref(),
             display_name.as_deref(),
             about.as_deref(),
-            &source.caps(),
+            view,
             now,
-        )
-        .with_configured_names(
-            source.person_name().as_deref(),
-            source.shared_session().as_deref(),
-            snapshot.is_some(),
-        )
-        .with_session_label(source.session_label().as_deref())
+        );
+        ServedCard {
+            card: served
+                .card
+                .with_configured_names(
+                    source.person_name().as_deref(),
+                    source.shared_session().as_deref(),
+                    snapshot.is_some(),
+                )
+                .with_session_label(source.session_label().as_deref()),
+            extra_fields: served.extra_fields,
+        }
     }
 }
 
 #[async_trait]
 impl Handler for StatusHandler {
-    async fn handle(&self, _request: AdmittedRequest) -> Reply {
-        Reply::Value(self.card(SystemTime::now()).to_value())
+    async fn handle(&self, request: AdmittedRequest) -> Reply {
+        let requester = Requester {
+            identity: request.identity,
+            destination: request.destination_hash,
+        };
+        Reply::Value(self.card_for(requester, SystemTime::now()).to_value())
     }
 }
 
@@ -890,8 +992,12 @@ mod tests {
     }
 
     fn encoded(card: &StatusCard) -> Vec<u8> {
+        packed(&card.to_value())
+    }
+
+    fn packed(value: &Value) -> Vec<u8> {
         let mut bytes = Vec::new();
-        rmpv::encode::write_value(&mut bytes, &card.to_value()).unwrap();
+        rmpv::encode::write_value(&mut bytes, value).unwrap();
         bytes
     }
 
@@ -1060,8 +1166,11 @@ mod tests {
             None
         }
 
-        fn caps(&self) -> Vec<String> {
-            Vec::new()
+        fn view(&self, _requester: Option<&Requester>) -> RequesterCard {
+            RequesterCard {
+                caps: Vec::new(),
+                extra_fields: Vec::new(),
+            }
         }
     }
 
@@ -1110,8 +1219,11 @@ mod tests {
             Some("configured-session".into())
         }
 
-        fn caps(&self) -> Vec<String> {
-            vec!["fetch".to_string()]
+        fn view(&self, _requester: Option<&Requester>) -> RequesterCard {
+            RequesterCard {
+                caps: vec!["fetch".to_string()],
+                extra_fields: Vec::new(),
+            }
         }
     }
 
@@ -1289,6 +1401,144 @@ mod tests {
 
         slot.publish(snapshot_fixture());
         assert_eq!(handler.card(now()).caps, ["fetch"]);
+    }
+
+    /// Shows `x` only to the one requester whose identity and destination it names.
+    struct GrantingSource {
+        favoured: Requester,
+    }
+
+    impl CardSource for GrantingSource {
+        fn snapshot(&self) -> Option<Arc<MeshSnapshot>> {
+            Some(Arc::new(snapshot_fixture()))
+        }
+
+        fn objective_override(&self) -> Option<Arc<String>> {
+            None
+        }
+
+        fn digest(&self) -> Option<Arc<Digest>> {
+            None
+        }
+
+        fn display_name(&self) -> Option<String> {
+            None
+        }
+
+        fn about(&self) -> Option<String> {
+            None
+        }
+
+        fn person_name(&self) -> Option<String> {
+            None
+        }
+
+        fn shared_session(&self) -> Option<String> {
+            None
+        }
+
+        fn view(&self, requester: Option<&Requester>) -> RequesterCard {
+            let favoured = requester.is_some_and(|requester| {
+                requester.identity.address_hash == self.favoured.identity.address_hash
+                    && requester.destination == self.favoured.destination
+            });
+            RequesterCard {
+                caps: vec!["fetch".to_string()],
+                extra_fields: if favoured {
+                    vec![("x".to_string(), Value::from(1))]
+                } else {
+                    Vec::new()
+                },
+            }
+        }
+    }
+
+    fn keys(value: &Value) -> Vec<&str> {
+        match value {
+            Value::Map(entries) => entries
+                .iter()
+                .map(|(key, _)| key.as_str().unwrap())
+                .collect(),
+            _ => unreachable!("a card encodes as a map"),
+        }
+    }
+
+    #[tokio::test]
+    async fn extra_fields_reach_only_the_requester_they_are_for_right_after_caps() {
+        use crate::mesh::request::{PathHash, RequestId};
+        use rns_transport::identity::PrivateIdentity;
+        use rns_transport::rand_core::OsRng;
+
+        let favoured = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let other = *PrivateIdentity::new_from_rand(OsRng).as_identity();
+        let destination = AddressHash::new([0x22; 16]);
+        let source = Arc::new(GrantingSource {
+            favoured: Requester {
+                identity: favoured,
+                destination,
+            },
+        });
+        let handler = StatusHandler::new(Arc::downgrade(&source) as Weak<dyn CardSource>);
+
+        let reply = handler
+            .handle(AdmittedRequest {
+                link_id: AddressHash::new([0x11; 16]),
+                identity: favoured,
+                destination_hash: destination,
+                request_id: RequestId::from([1u8; 16]),
+                path_hash: PathHash::of(STATUS_PATH),
+                body: Value::Nil,
+                body_bytes: Vec::new(),
+            })
+            .await;
+        let Reply::Value(value) = reply else {
+            panic!("/status answers with a card");
+        };
+        let order = keys(&value);
+        let caps = order.iter().position(|key| *key == "caps").unwrap();
+        assert_eq!(
+            order[caps..caps + 3],
+            ["caps", "x", "snapshot_age_secs"],
+            "{order:?}"
+        );
+
+        let base = encoded(&handler.card(now()));
+        let favoured_card = handler
+            .card_for(
+                Requester {
+                    identity: favoured,
+                    destination,
+                },
+                now(),
+            )
+            .to_value();
+        assert_ne!(packed(&favoured_card), base);
+        let Value::Map(entries) = &favoured_card else {
+            unreachable!("a card encodes as a map");
+        };
+        let without_x: Vec<_> = entries
+            .iter()
+            .filter(|(key, _)| key.as_str() != Some("x"))
+            .cloned()
+            .collect();
+        assert_eq!(
+            packed(&Value::Map(without_x)),
+            base,
+            "the extra field is the only difference"
+        );
+
+        for stranger in [
+            Requester {
+                identity: other,
+                destination,
+            },
+            Requester {
+                identity: favoured,
+                destination: AddressHash::new([0x33; 16]),
+            },
+        ] {
+            assert_eq!(packed(&handler.card_for(stranger, now()).to_value()), base);
+        }
     }
 
     #[test]
