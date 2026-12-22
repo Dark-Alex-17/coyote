@@ -171,7 +171,7 @@ async fn trusted_peer(
             ContactRefusal::NotTrusted => refusal(SendError::NotTrusted {
                 destination: peer.to_string(),
                 heard: canonical_hash(peer)
-                    .is_some_and(|destination| runtime.peers().get(&destination).is_some()),
+                    .is_some_and(|destination| runtime.peer_row(&destination).is_some()),
             }),
             ContactRefusal::Unheard { destination, miss } => {
                 refusal(SendError::Unheard { destination, miss })
