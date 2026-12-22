@@ -1153,6 +1153,7 @@ mod peer_side_refusal_tests {
         let untrusted = quoted_send_failure(
             SendError::NotTrusted {
                 destination: destination.clone(),
+                heard: true,
             }
             .into(),
             "Ann / laptop",
@@ -13449,7 +13450,7 @@ mod tests {
                         .to_string();
                     assert!(!err.contains("No open question"), "{err}");
                     assert!(
-                        err.contains(&asked_peer),
+                        err.contains(&asked_peer[..8]),
                         "outbound id routes to its peer: {err}"
                     );
                     assert!(ctx.app.mesh.correlations().get("q1").is_some());
@@ -13460,7 +13461,7 @@ mod tests {
                         .to_string();
                     assert!(!err.contains("No open question"), "{err}");
                     assert!(
-                        err.contains(&asker_peer),
+                        err.contains(&asker_peer[..8]),
                         "inbound id routes to its asker: {err}"
                     );
                     assert!(

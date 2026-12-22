@@ -1137,13 +1137,14 @@ impl MeshRuntime {
     /// attached: a file carried by reference is first lent to the peer as a one-off grant
     /// under the message's id, so the peer may fetch it once within the default TTL. A
     /// send that then fails takes the grant back: the peer never heard of the file. A
-    /// message with no reference part is sent as it is. `first_contact` is passed on to
-    /// `send_peer_foreground`.
+    /// message with no reference part is sent as it is. `first_contact` and
+    /// `proven_identity` are passed on to `send_peer_foreground`.
     pub(crate) async fn send_peer_lending_reference(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
         first_contact: bool,
+        proven_identity: Option<&str>,
     ) -> Result<SendOutcome> {
         let references: Vec<String> = message
             .parts
@@ -1167,7 +1168,7 @@ impl MeshRuntime {
             )?;
         }
         match self
-            .send_peer_foreground(destination_hex, message, first_contact)
+            .send_peer_foreground(destination_hex, message, first_contact, proven_identity)
             .await
         {
             Ok(outcome) => Ok(outcome),

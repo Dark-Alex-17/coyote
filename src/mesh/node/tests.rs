@@ -8054,6 +8054,7 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: destination.clone(),
+            heard: false,
         }
     );
     let envs = one_fire(&sink, HookEvent::MeshMessageFailed);
@@ -8086,6 +8087,7 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: "not-a-hash".to_string(),
+            heard: false,
         }
     );
     let envs = one_fire(&sink, HookEvent::MeshMessageFailed);
@@ -8119,6 +8121,7 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: destination.clone(),
+            heard: false,
         }
     );
     assert!(
@@ -8958,6 +8961,118 @@ mod first_contact_tests {
         pair.stop().await;
     }
 
+    /// An identity trusted for all destinations that A's is not, so the trust list's
+    /// general rule would ask the mesh for any unheard session.
+    const OTHER_IDENTITY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    async fn reply_to_a(pair: &LateJoiner, proven: &str) -> Result<SendOutcome, SendError> {
+        let message = OutboundPeer::new(PeerKind::Message, "reply", None, None, None).unwrap();
+        pair.b
+            .runtime
+            .send_peer_reply(&pair.to_a, proven, &message)
+            .await
+    }
+
+    fn b_trusts_other_identity(pair: &LateJoiner) {
+        pair.b
+            .runtime
+            .trust()
+            .trust_identity(
+                pair.slot_b.as_ref(),
+                OTHER_IDENTITY,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+    }
+
+    /// A reply to a sender B has no row for asks the mesh for it when the identity its
+    /// message proved is trusted there, and is delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_an_unheard_sender_asks_for_its_proven_identity_and_is_delivered() {
+        let pair = LateJoiner::start("first-contact-reply").await;
+        trust_both_ways(&pair);
+
+        let outcome = reply_to_a(&pair, &pair.identity_of_a()).await;
+
+        assert!(outcome.is_ok(), "the reply reached A: {outcome:?}");
+        assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+        assert_eq!(messages_sent_by_b(&pair).len(), 1);
+        pair.stop().await;
+    }
+
+    /// The proven identity, not the trust list's general rule, decides whether a reply
+    /// may ask for an unheard sender. The relay answers any path request with A's
+    /// announce, so B still lacking A shows none was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_an_unheard_sender_whose_identity_is_not_trusted_asks_for_nothing() {
+        let pair = LateJoiner::start("first-contact-reply-untrusted").await;
+        b_trusts_other_identity(&pair);
+        assert!(pair.b.runtime.trust().may_be_asked_for(&pair.to_a));
+
+        let outcome = reply_to_a(&pair, &pair.identity_of_a()).await;
+
+        assert_eq!(
+            outcome.err(),
+            Some(SendError::NotTrusted {
+                destination: pair.to_a.clone(),
+                heard: false,
+            })
+        );
+        pair.assert_b_lacks_a().await;
+        assert!(messages_sent_by_b(&pair).is_empty());
+        pair.stop().await;
+    }
+
+    /// A row whose identity is not the one the replied-to message proved is refused,
+    /// though that row's identity is trusted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_whose_row_belongs_to_another_identity_is_refused() {
+        let pair = LateJoiner::start("first-contact-reply-mismatch").await;
+        trust_both_ways(&pair);
+        b_trusts_other_identity(&pair);
+        pair.b
+            .runtime
+            .peer_asking_if_unheard(&pair.to_a)
+            .await
+            .unwrap();
+
+        let outcome = reply_to_a(&pair, OTHER_IDENTITY).await;
+
+        assert_eq!(
+            outcome.err(),
+            Some(SendError::NotTrusted {
+                destination: pair.to_a.clone(),
+                heard: true,
+            })
+        );
+        assert!(messages_sent_by_b(&pair).is_empty());
+        pair.stop().await;
+    }
+
+    /// Trust is judged when the reply goes, not when the message was admitted: a
+    /// sender untrusted in between gets no reply, and is not asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_a_sender_untrusted_since_its_message_was_admitted_is_not_sent() {
+        let pair = LateJoiner::start("first-contact-reply-revoked").await;
+        trust_both_ways(&pair);
+        pair.b
+            .runtime
+            .trust()
+            .untrust_identity(pair.slot_b.as_ref(), &pair.identity_of_a(), false)
+            .unwrap();
+
+        let outcome = reply_to_a(&pair, &pair.identity_of_a()).await;
+
+        assert!(
+            matches!(outcome, Err(SendError::NotTrusted { .. })),
+            "{outcome:?}"
+        );
+        pair.assert_b_lacks_a().await;
+        assert!(messages_sent_by_b(&pair).is_empty());
+        pair.stop().await;
+    }
+
     /// B trusts A's identity for all destinations and A trusts B, so a send from B
     /// is taken as soon as it links. B files A from an answered path request and A
     /// has served B nothing, which admits no background card fetch, so no fetch's
@@ -9016,7 +9131,7 @@ mod first_contact_tests {
         let outcome = pair
             .b
             .runtime
-            .send_peer_foreground(&pair.to_a, &message, first_contact)
+            .send_peer_foreground(&pair.to_a, &message, first_contact, None)
             .await;
         assert!(outcome.is_ok(), "the send reached A: {outcome:?}");
         let sent = messages_sent_by_b(&pair);
@@ -9050,7 +9165,7 @@ mod first_contact_tests {
         let outcome = pair
             .b
             .runtime
-            .send_peer_foreground(&pair.to_a, &message, first_contact)
+            .send_peer_foreground(&pair.to_a, &message, first_contact, None)
             .await
             .expect("the link asked for the expired path and reached A");
         assert_eq!(outcome.via, PeerVia::Direct);
@@ -9955,7 +10070,7 @@ async fn a_lend_whose_send_fails_takes_the_grant_back() {
     let first_contact = false;
 
     let err = runtime
-        .send_peer_lending_reference(&destination, &message, first_contact)
+        .send_peer_lending_reference(&destination, &message, first_contact, None)
         .await
         .unwrap_err()
         .to_string();
@@ -9963,7 +10078,8 @@ async fn a_lend_whose_send_fails_takes_the_grant_back() {
     assert_eq!(
         err,
         SendError::NotTrusted {
-            destination: destination.clone()
+            destination: destination.clone(),
+            heard: false,
         }
         .to_string()
     );

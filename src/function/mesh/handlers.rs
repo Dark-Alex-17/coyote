@@ -170,6 +170,7 @@ async fn trusted_peer(
         .map_err(|refused| match refused {
             ContactRefusal::NotTrusted => refusal(SendError::NotTrusted {
                 destination: peer.to_string(),
+                heard: true,
             }),
             ContactRefusal::Unheard { destination, miss } => {
                 refusal(SendError::Unheard { destination, miss })

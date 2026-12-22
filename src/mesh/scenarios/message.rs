@@ -1021,8 +1021,9 @@ async fn timers_at_the_cap_carry_a_live_request_to_its_reply() {
 }
 
 /// Trust is checked before anything touches the wire: a destination node A has heard
-/// but does not trust, or has never heard at all, gets the same refusal and node B
-/// sees no request.
+/// but does not trust, or has never heard at all, is refused as not trusted and node
+/// B sees no request. Only the heard one is told to run the trust command, which
+/// refuses an unheard session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_to_an_untrusted_destination_never_touches_the_wire() {
     let pair = NodePair::start_as_started("request-peer-untrusted-send").await;
@@ -1039,6 +1040,7 @@ async fn a_send_to_an_untrusted_destination_never_touches_the_wire() {
         err,
         SendError::NotTrusted {
             destination: b_instance.clone(),
+            heard: true,
         }
     );
     assert!(
@@ -1057,8 +1059,10 @@ async fn a_send_to_an_untrusted_destination_never_touches_the_wire() {
         err,
         SendError::NotTrusted {
             destination: stranger,
+            heard: false,
         }
     );
+    assert!(!err.to_string().contains(".mesh access trust"), "{err}");
     assert_eq!(pair.recorder_b.seen_count(), 0, "nothing reached node B");
     pair.stop_node_a().await;
 }

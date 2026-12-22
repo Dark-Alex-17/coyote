@@ -365,7 +365,7 @@ impl SendMode for ForegroundLending {
         out: &OutboundPeer,
     ) -> Result<SendOutcome> {
         runtime
-            .send_peer_lending_reference(to, out, self.first_contact)
+            .send_peer_lending_reference(to, out, self.first_contact, None)
             .await
     }
 }

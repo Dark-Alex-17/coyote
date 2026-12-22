@@ -1304,7 +1304,11 @@ impl EnvoyRunner {
         let unsent = match (app.mesh.get(), escalated_notice(message)) {
             (Some(runtime), Ok(out)) => {
                 let sent = bounded_send(
-                    runtime.send_peer(&message.source_destination, &out),
+                    runtime.send_peer_reply(
+                        &message.source_destination,
+                        &message.source_identity,
+                        &out,
+                    ),
                     bound.cancel,
                     bound.remaining,
                 )
@@ -1427,7 +1431,7 @@ impl EnvoyRunner {
                 envoy_reply(&outcome, human_answer.as_deref(), reply_text, &message),
             ) {
                 (Some(runtime), Ok(out)) => runtime
-                    .send_peer(&message.source_destination, &out)
+                    .send_peer_reply(&message.source_destination, &message.source_identity, &out)
                     .await
                     .err()
                     .map(|err| (err.to_string(), err.log_text())),
@@ -9911,7 +9915,7 @@ mod tests {
             wait_for_peer(&b.runtime, &to_a).await;
             assert_eq!(
                 b.runtime.peers().sweep(SystemTime::now() + PEER_TTL),
-                [to_a.clone()]
+                std::slice::from_ref(&to_a)
             );
             assert!(b.runtime.peers().get(&to_a).is_none());
             Self {

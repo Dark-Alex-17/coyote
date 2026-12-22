@@ -2647,6 +2647,7 @@ fn a_send_that_may_have_arrived_tells_the_model_not_to_send_it_again_yet() {
 fn send_errors_carry_a_snake_case_kind_and_the_core_text() {
     let err = SendError::NotTrusted {
         destination: hex_lower(&[0xab; 16]),
+        heard: true,
     };
     let value = send_error(&err);
     assert_eq!(value["status"], "error");
