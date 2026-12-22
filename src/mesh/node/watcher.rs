@@ -43,7 +43,6 @@ impl Default for GreetingBudget {
 }
 
 impl GreetingBudget {
-    /// The budget for moves of this host's network.
     pub(super) fn moves() -> Self {
         Self {
             greeted_at: VecDeque::new(),
@@ -51,7 +50,6 @@ impl GreetingBudget {
         }
     }
 
-    /// The window the budget counts greetings over.
     const WINDOW: Duration = Duration::from_secs(3600);
 
     /// Takes one greeting at `now` and returns `true`, or returns `false` and takes
@@ -368,20 +366,13 @@ pub(super) fn knows_peers(
         .any(|seen| now.duration_since(seen).map_or(true, |age| age <= PEER_TTL))
 }
 
-/// Folds one state event of the attached `local` rnsd's client into its row. `Connected`
-/// is the row's `connected`, logged at info when it moved the row (a client that
-/// connected during start had its `Connected` read there). A drop is `lost, retrying`
-/// with the sentence for the client's reason; a plain `Disconnected`, which the attach
-/// does not ask for, reads as an orderly close. `Connecting` leaves the row alone: the
-/// client sends it right after every drop, before a redial has landed, and the drop stays
-/// the row's until a stream is back. A `DialFailed` puts its sentence on a row that is
-/// still `connecting` and leaves a lost or connected row alone; it is logged at debug
-/// only when its sentence differs from the last one logged since the last `Connected`,
-/// as the client redials every `LOCAL_RECONNECT_WAIT`. Returns the idle line for a row
-/// that went from connected to lost or from lost back to connected, see
-/// `local_rnsd_line`; nothing is announced, as the client re-announces over a restored
-/// socket itself. `None` is the end of the stream, which the detach at stop brings, and
-/// the receiver is let go.
+/// Folds one state event of the attached `local` rnsd's client into its row and returns
+/// the idle line `local_rnsd_line` gives for the move. `Connecting` leaves the row alone:
+/// the client sends it right after every drop, before a redial has landed, and the drop
+/// stays the row's until a stream is back. A `DialFailed` is logged only when its sentence
+/// changes, as the client redials every `LOCAL_RECONNECT_WAIT`. Nothing is announced, as
+/// the client re-announces over a restored socket itself. `None` is the end of the stream,
+/// which the detach at stop brings.
 fn follow_local_event(
     runtime: &MeshRuntime,
     local: &mut Option<LocalWatch>,

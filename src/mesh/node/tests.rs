@@ -10169,7 +10169,7 @@ async fn a_propagation_node_is_labelled_by_its_short_hash_and_whether_it_is_conf
 }
 
 /// A lone session's table holds no row of its own, so what it lists and resolves is
-/// the whole table, as before.
+/// the whole table.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_lone_session_lists_its_whole_table() {
@@ -16663,9 +16663,8 @@ async fn the_pending_sweep_expires_a_question_and_an_access_request_with_one_idl
     sweep.await.unwrap();
 }
 
-/// A filing made after a row expired used to drop that row on the way, so the sweep
-/// never saw it; now the filing leaves it and the next heartbeat announces it once,
-/// with the fresh question still filed.
+/// A filing made after a row expired leaves that row for the sweep, so the next
+/// heartbeat announces it once, with the fresh question still filed.
 #[tokio::test(start_paused = true)]
 async fn the_pending_sweep_announces_an_expiry_that_a_later_filing_would_once_have_dropped() {
     let tmp = TempDir::new("node-pending-sweep-after-filing");
