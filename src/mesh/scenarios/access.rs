@@ -2169,8 +2169,6 @@ async fn a_granted_path_is_served_once_and_a_denied_one_never_over_a_live_pair()
     pair.stop_node_a().await;
 }
 
-// ---- /access over a live pair ----
-
 /// Re-sending a PENDING access id is `refused { duplicate }` on
 /// the wire (`reason` beside `status`), whatever path set the re-send
 /// carries, and the FIRST path set stands: the human saw one line, and a later
