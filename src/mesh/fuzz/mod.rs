@@ -941,8 +941,7 @@ fn fuzz_wire_path_oracle_names_the_grammar_rules_in_the_order_they_are_checked()
 /// The decoder and the fuzz oracle both read the version at a
 /// magic-length-relative offset. Every prefix of a valid announce, the exact one-short
 /// header (magic + 1 byte) and the exact header (magic + 2 bytes) must agree between the
-/// two, and the header-only announce must decode as its big-endian version with no name;
-/// an announce in the old four-byte-magic layout is another application for both.
+/// two, and the header-only announce must decode as its big-endian version with no name.
 #[test]
 fn announce_decoder_and_oracle_agree_at_the_magic_relative_header_boundary() {
     use super::announce::{ANNOUNCE_MAGIC, AnnounceAppData};
@@ -991,8 +990,7 @@ fn announce_decoder_and_oracle_agree_at_the_magic_relative_header_boundary() {
     for len in 0..=foreign_layout.len() {
         agree(&foreign_layout[..len]);
     }
-    // A SCOPE-prefixed announce padded to the old total header width still needs the full
-    // seven header bytes.
+    // A six-byte SCOPE-prefixed announce still needs the full seven header bytes.
     let mut padded = ANNOUNCE_MAGIC.to_vec();
     padded.push(0x00);
     assert_eq!(padded.len(), 6);
