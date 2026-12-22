@@ -2001,8 +2001,8 @@ fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() 
         "{cancelled:?}"
     );
 
-    // Typed text goes out after the Sending notice; the untrusted peer refuses it and
-    // the question is filed again.
+    // Typed text goes out after the Sending notice; the untrusted, unheard peer refuses
+    // it and the question is filed again.
     session.send(format!(".mesh envoy answer {id}\r")).unwrap();
     wait_for(&mut session, "Your answer:");
     session.send("no\r").unwrap();
@@ -2016,10 +2016,11 @@ fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() 
     sent.push_str(&strip_escapes(&wait_for(&mut session, SESSION_PROMPT)));
     assert!(
         sent.contains(&format!(
-            "Session {asker} is not trusted for messaging. Trust it first with `.mesh access trust session {asker}`"
+            "Session {asker} is not trusted for messaging, and it has not been heard yet, so it cannot be trusted by its hash; wait until it shows in `.mesh people list`."
         )),
         "{sent:?}"
     );
+    assert!(!sent.contains(".mesh access trust"), "{sent:?}");
     assert!(!sent.contains("Answered"), "{sent:?}");
     let again = command_prints(
         &mut session,
