@@ -4000,8 +4000,8 @@ mod tests {
     #[test]
     fn a_version_1_propagation_store_written_before_scope_still_loads() {
         // `PROPAGATION_STORE_VERSION` stays at 1 while trust/peers/knocks sit at 2: a
-        // fetch state spelled with a literal `"version": 1`, as a pre-SCOPE node wrote it,
-        // loads in place, is not set aside, and keeps its dedup memory.
+        // fetch state spelled with a literal `"version": 1` loads in place, is not set
+        // aside, and keeps its dedup memory.
         install_log_collector();
         let tmp = TempDir::new("fetch-store-v1-before-scope");
         let path = tmp.path.join("propagation.json");
