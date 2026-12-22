@@ -896,6 +896,9 @@ mod tests {
         for hit in [
             ["// see TASK", "-118 for why"].concat(),
             ["// see task", "-118 for why"].concat(),
+            ["#[allow(dead_code)] // TASK", "-12 adds the caller"].concat(),
+            ["#[ignore] // TASK", "-14 fixes the flake"].concat(),
+            ["todo!(); // TASK", "-15 fills it in"].concat(),
             ["/// Usage probe, criterion", " (b): the root"].concat(),
             ["/// Criterion", " (b): the root"].concat(),
             ["/// acceptance", " (c): the peer"].concat(),
@@ -1795,9 +1798,9 @@ mod tests {
             assert!(faults(quoted_slots, "dismissed_line", Kind::Text).is_empty());
         }
 
-        /// A peer's `.vault` or `.mesh trust x` reads as the peer wrote it under every
-        /// prefix, so each listed function keeps building its text as runs. Each is found
-        /// by name anywhere in its module, and a name its module defines twice fails.
+        /// A peer's `.vault` or `.mesh access trust x` reads as the peer wrote it under
+        /// every prefix, so each listed function keeps building its text as runs. Each is
+        /// found by name anywhere in its module, and a name its module defines twice fails.
         #[test]
         fn peer_text_never_reaches_a_respelling_call() {
             let root = Path::new(env!("CARGO_MANIFEST_DIR"));

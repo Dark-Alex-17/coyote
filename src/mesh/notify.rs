@@ -64,7 +64,8 @@ impl Source {
 /// One run of a notification line. A sink spells the command hints of `Frame` text, the
 /// words this node writes, in the live prefix, and prints `Peer` text as it is: what a
 /// peer wrote, a path it named, or words quoted back to the person. A peer's `.vault` or
-/// `.mesh trust x` therefore reads as it was written even on a line that carries a hint.
+/// `.mesh access trust x` therefore reads as it was written even on a line that carries a
+/// hint.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum NoticeSpan {
     Frame(String),

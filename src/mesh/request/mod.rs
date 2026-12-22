@@ -37,8 +37,6 @@ pub(crate) use link::{
 };
 #[cfg(test)]
 pub(crate) use rns_transport::destination::request::ResponseFrame;
-#[cfg(all(test, unix))]
-pub(crate) use tests::network;
 #[cfg(test)]
 pub(crate) use tests::request_frame;
 

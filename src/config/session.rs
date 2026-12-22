@@ -3,6 +3,7 @@ use super::memory::Truncated;
 use super::notices::NoticeStore;
 use super::run_stats::{merge_by_key, record_by_key};
 use super::todo::TodoList;
+use super::todo_state::TodoState;
 use super::*;
 
 use crate::client::{Message, MessageContent, MessageContentPart, MessageRole, TokenUsage};
@@ -723,8 +724,8 @@ impl Session {
         let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
-            todo_list: ctx.todo_list.clone(),
-            auto_continue_paused: ctx.auto_continue_paused.clone(),
+            todo_list: ctx.todo().list().clone(),
+            auto_continue_paused: ctx.todo().paused().map(str::to_string),
             notifications: ctx.notices.clone(),
             ..Default::default()
         };
@@ -733,7 +734,7 @@ impl Session {
         // todo/pause state: `Session::exit` only saves dirty sessions, and a
         // create-then-exit must not destroy the sole copy of that state.
         // Notices alone never make a session worth saving.
-        session.dirty = !ctx.todo_list.is_default() || ctx.auto_continue_paused.is_some();
+        session.dirty = ctx.todo().has_saved_state();
         Ok(session)
     }
 
@@ -851,14 +852,16 @@ impl Session {
         self.auto_continue_paused.as_deref()
     }
 
-    pub fn sync_todo_state(&mut self, todo_list: &TodoList, auto_continue_paused: Option<&str>) {
-        if self.todo_list == *todo_list
-            && self.auto_continue_paused.as_deref() == auto_continue_paused
-        {
+    pub fn saved_todo_state(&self) -> TodoState {
+        TodoState::from_saved(self.todo_list.clone(), self.auto_continue_paused.clone())
+    }
+
+    pub fn sync_todo_state(&mut self, todo: &TodoState) {
+        if self.todo_list() == todo.list() && self.auto_continue_paused() == todo.paused() {
             return;
         }
-        self.todo_list = todo_list.clone();
-        self.auto_continue_paused = auto_continue_paused.map(str::to_string);
+        self.todo_list = todo.list().clone();
+        self.auto_continue_paused = todo.paused().map(str::to_string);
         self.dirty = true;
     }
 
@@ -5576,10 +5579,13 @@ last_run:
     fn session_todo_state_survives_yaml_round_trip() {
         let mut session = Session::default();
         let mut todo_list = TodoList::new("Ship feature");
-        todo_list.add("Write code");
-        todo_list.add("Write tests");
-        todo_list.mark_done(1);
-        session.sync_todo_state(&todo_list, Some("Which database should tests target?"));
+        todo_list.add("Write code", None).unwrap();
+        todo_list.add("Write tests", None).unwrap();
+        todo_list.mark_done(1).unwrap();
+        session.sync_todo_state(&TodoState::from_saved(
+            todo_list.clone(),
+            Some("Which database should tests target?".into()),
+        ));
         assert!(session.dirty());
 
         let yaml = serde_yaml::to_string(&session).unwrap();
@@ -5590,6 +5596,56 @@ last_run:
             reloaded.auto_continue_paused.as_deref(),
             Some("Which database should tests target?")
         );
+        let list_yaml = serde_yaml::to_string(&reloaded.todo_list).unwrap();
+        assert!(!list_yaml.contains("parent"), "{list_yaml}");
+        assert!(!list_yaml.contains("removed"), "{list_yaml}");
+    }
+
+    #[test]
+    fn session_todo_list_without_parent_or_removed_keys_loads() {
+        let yaml = "model: provider:test\nmessages: []\ntodo_list:\n  goal: Ship feature\n  todos:\n  - id: 1\n    desc: Write code\n    done: true\n  - id: 2\n    desc: Write tests\n    done: false\n";
+
+        let session: Session = serde_yaml::from_str(yaml).unwrap();
+
+        let todos = &session.todo_list.todos;
+        assert_eq!(todos.len(), 2);
+        assert!(
+            todos
+                .iter()
+                .all(|t| t.parent.is_none() && t.removed.is_none())
+        );
+        assert!(todos[0].done);
+        assert_eq!(
+            session.todo_list.render_for_model().lines().nth(1),
+            Some("Progress: 1/2 completed")
+        );
+    }
+
+    #[test]
+    fn session_nested_todo_list_with_a_removed_subtree_survives_yaml_round_trip() {
+        let mut session = Session::default();
+        let mut todo_list = TodoList::new("Ship feature");
+        todo_list.add("Write code", None).unwrap();
+        todo_list.add("Parser", Some(1)).unwrap();
+        todo_list.add("Old approach", None).unwrap();
+        todo_list.add("Prototype", Some(3)).unwrap();
+        todo_list.remove(3, "switched designs").unwrap();
+        session.sync_todo_state(&TodoState::from_saved(todo_list.clone(), None));
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.todo_list, todo_list);
+        assert!(yaml.contains("parent: 1"), "{yaml}");
+        assert!(yaml.contains("removed_with: 3"), "{yaml}");
+        assert_eq!(
+            reloaded.todo_list.todos[3]
+                .removed
+                .as_ref()
+                .unwrap()
+                .removed_with,
+            Some(3)
+        );
     }
 
     #[test]
@@ -5597,7 +5653,7 @@ last_run:
         // `todo__init` sets a goal before any items exist; the serde skip
         // predicate must not treat that as an empty list.
         let mut session = Session::default();
-        session.sync_todo_state(&TodoList::new("Ship feature"), None);
+        session.sync_todo_state(&TodoState::from_saved(TodoList::new("Ship feature"), None));
         assert!(session.dirty());
 
         let yaml = serde_yaml::to_string(&session).unwrap();
@@ -5769,7 +5825,7 @@ last_run:
     fn session_new_from_ctx_with_in_flight_todo_state_is_dirty() {
         let app_config = Arc::new(AppConfig::default());
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        ctx.init_todo_list("Ship feature");
+        ctx.edit_todos(|t| t.init("Ship feature"));
 
         let session = Session::new_from_ctx(&ctx, &app_config, "mid-task").unwrap();
 

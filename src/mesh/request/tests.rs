@@ -465,8 +465,8 @@ fn envelope_without_a_supported_version_is_refused_before_its_origin_is_read() {
 // Two real nodes over loopback TCP. Unix-only like the node tests: the loopback fixtures
 // under `test_support` are only exercised on unix.
 #[cfg(unix)]
-pub(crate) mod network {
-    pub(crate) use crate::mesh::test_support::network::*;
+mod network {
+    use crate::mesh::test_support::network::*;
 
     use super::super::dispatch::{
         DispatchError, Dispatcher, FETCH_PATH, KNOCK_PATH, KNOWN_PATHS, KnockEvent,

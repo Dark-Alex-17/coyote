@@ -6,10 +6,11 @@
 
 use super::DIM;
 use super::bottom_pane::step_highlight;
-use super::help::MARGIN;
+use super::fold;
+use super::help::{MARGIN, fitting_hint};
 use super::render;
 use super::theme::Theme;
-use super::thread_tree::{ThreadNode, ThreadTree, popup_area, toggle_fold, window_start};
+use super::thread_tree::{ThreadNode, ThreadTree, popup_area, window_start};
 use chrono::{DateTime, FixedOffset, Utc};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
@@ -18,7 +19,6 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Block, Clear, Paragraph, Widget};
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
-use unicode_width::UnicodeWidthStr;
 
 const TITLE: &str = "Threads";
 const HINT: &str = "j/k move  h/l fold  Enter/o open  q/Esc back";
@@ -121,10 +121,7 @@ impl Threads {
     /// highlight to its first child.
     pub(super) fn unfold(&mut self, folds: &mut HashSet<String>) {
         let at = self.highlighted(folds);
-        let Some(child) = self.tree.first_child(at) else {
-            return;
-        };
-        if !folds.remove(self.tree.key(at)) {
+        if let Some(child) = fold::unfold(&self.tree, folds, at) {
             self.select(child);
         }
     }
@@ -133,19 +130,14 @@ impl Threads {
     /// children, hands the highlight to its parent.
     pub(super) fn fold(&mut self, folds: &mut HashSet<String>) {
         let at = self.highlighted(folds);
-        let key = self.tree.key(at).to_string();
-        if self.tree.has_children(at) && !folds.contains(&key) {
-            folds.insert(key);
-        } else if let Some(parent) = self.tree.parent(at) {
+        if let Some(parent) = fold::fold(&self.tree, folds, at) {
             self.select(parent);
         }
     }
 
     pub(super) fn toggle(&mut self, folds: &mut HashSet<String>) {
         let at = self.highlighted(folds);
-        if self.tree.has_children(at) {
-            toggle_fold(folds, self.tree.key(at));
-        }
+        fold::toggle(&self.tree, folds, at);
     }
 
     pub(super) fn picked(&self, folds: &HashSet<String>) -> &ThreadNode {
@@ -184,8 +176,8 @@ impl Threads {
         };
         self.select(clicked);
         let arrow = usize::from(column - rows.x).checked_sub(self.tree.arrow_column(clicked));
-        if self.tree.has_children(clicked) && arrow.is_some_and(|offset| offset < 2) {
-            toggle_fold(folds, self.tree.key(clicked));
+        if arrow.is_some_and(|offset| offset < 2) {
+            fold::toggle(&self.tree, folds, clicked);
         }
     }
 }
@@ -211,11 +203,7 @@ impl Widget for ThreadsPopup<'_> {
         if popup.height < 3 || popup.width < 3 {
             return;
         }
-        let hint = if HINT.width() + 2 <= usize::from(popup.width) {
-            HINT
-        } else {
-            SHORT_HINT
-        };
+        let hint = fitting_hint(popup.width, &[HINT, SHORT_HINT]);
         let block = Block::bordered()
             .title(Span::styled(TITLE, self.theme.heading))
             .title_bottom(Line::styled(hint, DIM));

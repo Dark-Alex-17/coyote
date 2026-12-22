@@ -1,5 +1,6 @@
 mod access;
 mod args;
+mod completion;
 mod config;
 mod envoy;
 mod files;

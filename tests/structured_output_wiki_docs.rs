@@ -287,14 +287,27 @@ fn json_section_every_documented_conflicting_flag_is_rejected_by_argument_parsin
         &read(&wiki.join("Unattended-Mode.md")),
         "## Prompt and flags",
     );
-    let list = &page[page
+    let after_lead = &page[page
         .find("Argument parsing rejects these")
         .expect("the conflict list")..];
-    let flags: Vec<String> = code_spans(list)
+    let list = after_lead
+        .lines()
+        .skip(1)
+        .skip_while(|line| line.trim().is_empty())
+        .take_while(|line| {
+            !line.trim().is_empty() && (line.starts_with("* ") || line.starts_with("  "))
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let flags: Vec<String> = code_spans(&list)
         .iter()
         .flat_map(|span| span.split('/').map(str::to_string).collect::<Vec<_>>())
-        .filter(|f| f.starts_with('-'))
+        .filter(|f| f.starts_with('-') && f != "--json")
         .collect();
+    assert!(
+        !flags.is_empty(),
+        "the conflict list names no flags: {list}"
+    );
     let pinned = [
         "--execute",
         "--code",

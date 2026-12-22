@@ -425,7 +425,7 @@ fn a_digest_racing_an_epoch_clear_never_outlives_the_clear() {
 fn a_publish_drops_a_deferred_progress_snapshot() {
     let slot = Arc::new(MeshSlot::default());
     let mut deferred = snapshot_fixture();
-    deferred.todo.add("deferred");
+    deferred.todo.add("deferred", None).unwrap();
     slot.defer_progress(deferred);
     let pending = slot.pending_progress_for_tests().unwrap();
     assert_eq!(pending.todo.todos.len(), 1);
@@ -445,7 +445,7 @@ fn a_deferral_made_without_an_async_runtime_leaves_the_next_one_free_to_arm_a_ti
     slot.defer_progress(snapshot_fixture());
 
     let mut later = snapshot_fixture();
-    later.todo.add("later");
+    later.todo.add("later", None).unwrap();
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .start_paused(true)
@@ -528,7 +528,7 @@ fn publish_reassembles_the_brief() {
     let mut manual = snapshot_fixture();
     manual.brief.mode = MeshBrief::Manual;
     manual.todo.goal = "ship it".into();
-    manual.todo.add("write the seam");
+    manual.todo.add("write the seam", None).unwrap();
     slot.publish_digest(Some(Digest {
         text: "- from the digest".into(),
         generated_at: SystemTime::now(),
@@ -8388,21 +8388,42 @@ async fn a_bulletin_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() 
 
 /// A restarted node leaving the mesh tells a trusted peer whose path only this host's
 /// rnsd holds over a link, not through a propagation node. None is filed, so a leg
-/// handed to one would be skipped as having none. The link itself can run past the
-/// farewell's budget on a loaded host, which leaves the peer skipped with no reason;
-/// that the link reaches the peer is the bulletin test's above.
+/// handed to one would be skipped as having none. On a loaded host the link can miss
+/// its half of the budget, and the leg then falls back to the propagation node it
+/// lacks, or runs past the whole budget and is skipped with no reason. Either way the
+/// leg was sent by its path and never held, which the debug log tells apart from a
+/// pathless leg; that the link reaches the peer is the bulletin test's above.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_farewell_reaches_a_peer_whose_path_only_rnsd_holds_after_a_restart() {
     use crate::mesh::message::FarewellSkips;
     use crate::mesh::test_support::RestartedBesideRnsd;
 
+    install_log_collector();
     let restarted = RestartedBesideRnsd::start("node-farewell-rnsd-only").await;
     let outcome = restarted.a.runtime.send_farewell().await;
+    let leg = format!("Mesh farewell for {} ", short(&restarted.to_b));
+    let told: Vec<String> = debug_snapshot()
+        .into_iter()
+        .filter(|line| line.starts_with(&leg))
+        .collect();
+    assert!(
+        !told.iter().any(|line| line.contains(" not held")),
+        "{told:?}"
+    );
+    let link_failed = told.iter().any(|line| line.contains(" not delivered: "));
+    let skips = if link_failed {
+        FarewellSkips {
+            no_propagation_node: 1,
+            ..FarewellSkips::default()
+        }
+    } else {
+        FarewellSkips::default()
+    };
     assert_eq!(
         (outcome.audience, outcome.held, outcome.skip_reasons),
-        (1, 0, FarewellSkips::default()),
-        "{outcome:?}"
+        (1, 0, skips),
+        "{outcome:?} {told:?}"
     );
     restarted.stop().await;
 }

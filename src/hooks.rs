@@ -1,10 +1,10 @@
-use crate::config::conflict::{self, InstallMode, StickyMode};
+use crate::config::conflict::{self, ConflictRun, InstallMode};
 use crate::config::{
     RequestContext, builtin_manifest, ensure_parent_exists, paths, set_executable_bit_if_script,
 };
 use crate::events::{AgentOutcome, Event, Origin};
+use crate::function::user_interaction::{USER_FUNCTION_PREFIX, UserInteractionRoute};
 use crate::function::write_file_atomic;
-use crate::prompt::Prompter;
 
 use anyhow::{Error, Result, anyhow};
 use chrono::{SecondsFormat, Utc};
@@ -26,11 +26,7 @@ use tokio::sync::Notify;
 #[folder = "assets/hooks/"]
 struct HookAssets;
 
-pub fn install_builtin_hooks(
-    mode: InstallMode,
-    sticky: &mut StickyMode,
-    prompter: &dyn Prompter,
-) -> Result<()> {
+pub(crate) fn install_builtin_hooks(mode: InstallMode, run: &mut ConflictRun<'_>) -> Result<()> {
     info!(
         "Installing built-in example hooks in {}",
         paths::hooks_dir().display()
@@ -48,9 +44,7 @@ pub fn install_builtin_hooks(
         let file_path = paths::hooks_dir().join(file.as_ref());
 
         if file_path.exists()
-            && !conflict::should_replace_existing(
-                &file_path, content, "hooks", mode, sticky, prompter,
-            )?
+            && !conflict::should_replace_existing(&file_path, content, "hooks", mode, run)?
         {
             debug!(
                 "Hook file already exists, skipping: {}",
@@ -401,6 +395,7 @@ impl RagSyncHooks {
             event,
             self.session_name.as_deref(),
             self.agent_name.as_deref(),
+            &self.origin,
         );
         let mut envs = vec![
             ("COYOTE_RAG_NAME", rag_name.to_string()),
@@ -466,6 +461,7 @@ impl McpServerHooks {
             event,
             self.session_name.as_deref(),
             self.agent_name.as_deref(),
+            &self.origin,
         );
         publish_hook_event(event, &base_envs, extras, None, self.origin.clone());
         if resolved.is_empty() {
@@ -506,6 +502,7 @@ impl SessionDeletedHooks {
             event,
             self.session_name.as_deref(),
             self.agent_name.as_deref(),
+            &self.origin,
         );
         let mut extras = self.role_extras.clone();
         extras.push(("COYOTE_SESSION_PATH", session_path.display().to_string()));
@@ -567,14 +564,9 @@ pub(crate) fn fire_run_hook(
     payload: String,
     on_failure: HookFailureSink,
 ) {
-    let base_envs = event_envs(event, None, None);
-    publish_hook_event(
-        event,
-        &base_envs,
-        extras,
-        Some(payload.clone()),
-        Origin::detached(),
-    );
+    let origin = Origin::detached();
+    let base_envs = event_envs(event, None, None, &origin);
+    publish_hook_event(event, &base_envs, extras, Some(payload.clone()), origin);
     let resolved = resolve_global_hooks(event, global_hooks);
     if resolved.is_empty() {
         return;
@@ -712,8 +704,9 @@ pub fn fire(
     payload: Option<String>,
 ) {
     let resolved = ctx.resolved_hooks(event);
-    let base = base_envs(event, ctx);
-    publish_hook_event(event, &base, extras, payload.clone(), Origin::from(ctx));
+    let origin = Origin::from(ctx);
+    let base = base_envs(event, ctx, &origin);
+    publish_hook_event(event, &base, extras, payload.clone(), origin);
     if resolved.is_empty() {
         return;
     }
@@ -742,7 +735,7 @@ fn hook_spec(event: &Event) -> Option<HookSpec> {
             args,
         } => (
             HookEvent::ToolStarted,
-            tool_extras(name, call_id),
+            tool_extras(name, call_id, origin),
             Some(args.clone()),
             origin,
         ),
@@ -754,7 +747,7 @@ fn hook_spec(event: &Event) -> Option<HookSpec> {
             duration_ms,
             error,
         } => {
-            let mut extras = tool_extras(name, call_id);
+            let mut extras = tool_extras(name, call_id, origin);
             if let Some(error) = error {
                 extras.push(("COYOTE_TOOL_ERROR", error.clone()));
             }
@@ -869,11 +862,20 @@ fn hook_spec(event: &Event) -> Option<HookSpec> {
     })
 }
 
-fn tool_extras(name: &str, call_id: &str) -> Vec<(&'static str, String)> {
-    vec![
+fn tool_extras(name: &str, call_id: &str, origin: &Origin) -> Vec<(&'static str, String)> {
+    let mut extras = vec![
         ("COYOTE_TOOL_NAME", name.to_string()),
         ("COYOTE_TOOL_CALL_ID", call_id.to_string()),
-    ]
+    ];
+    if name.starts_with(USER_FUNCTION_PREFIX) {
+        extras.push((
+            UserInteractionRoute::ENV,
+            UserInteractionRoute::at_depth(origin.depth)
+                .as_str()
+                .to_string(),
+        ));
+    }
+    extras
 }
 
 fn job_extras(job_id: &str, tool: &str) -> Vec<(&'static str, String)> {
@@ -915,7 +917,7 @@ pub fn emit(ctx: &RequestContext, event: Event) {
         return;
     };
     let resolved = ctx.resolved_hooks(spec.event);
-    let base = base_envs(spec.event, ctx);
+    let base = base_envs(spec.event, ctx, &spec.origin);
     dispatch(spec, event, resolved, base);
 }
 
@@ -933,7 +935,7 @@ pub(crate) fn emit_resolved(
         crate::events::bus().publish(event);
         return;
     };
-    let base = base_envs_parts(spec.event, session_name, agent_name);
+    let base = base_envs_parts(spec.event, session_name, agent_name, &spec.origin);
     dispatch(spec, event, resolved, base);
 }
 
@@ -1111,11 +1113,12 @@ pub async fn drain_pending(timeout: Duration) {
     }
 }
 
-fn base_envs(event: HookEvent, ctx: &RequestContext) -> Vec<(String, String)> {
+fn base_envs(event: HookEvent, ctx: &RequestContext, origin: &Origin) -> Vec<(String, String)> {
     base_envs_parts(
         event,
         ctx.session.as_ref().map(|session| session.name()),
         ctx.agent.as_ref().map(|agent| agent.name()),
+        origin,
     )
 }
 
@@ -1123,8 +1126,9 @@ pub(crate) fn base_envs_parts(
     event: HookEvent,
     session_name: Option<&str>,
     agent_name: Option<&str>,
+    origin: &Origin,
 ) -> Vec<(String, String)> {
-    let mut envs = event_envs(event, session_name, agent_name);
+    let mut envs = event_envs(event, session_name, agent_name, origin);
     envs.extend(RUN_ENV_NAMES.iter().filter_map(|name| {
         let value = std::env::var(name).ok()?;
         Some((name.to_string(), value))
@@ -1140,6 +1144,7 @@ fn event_envs(
     event: HookEvent,
     session_name: Option<&str>,
     agent_name: Option<&str>,
+    origin: &Origin,
 ) -> Vec<(String, String)> {
     let mut envs = vec![
         ("COYOTE_EVENT".to_string(), event.as_str().to_string()),
@@ -1150,6 +1155,11 @@ fn event_envs(
         (
             "COYOTE_EVENT_TIMESTAMP".to_string(),
             Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true),
+        ),
+        ("COYOTE_AGENT_DEPTH".to_string(), origin.depth.to_string()),
+        (
+            "COYOTE_IS_SUBAGENT".to_string(),
+            (origin.depth > 0).to_string(),
         ),
     ];
     if let Some(name) = session_name {
@@ -1549,7 +1559,7 @@ pub(crate) mod test_sink {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::conflict::prompt_script;
+    use crate::config::conflict::{NonInteractive, prompt_script};
     use crate::config::{AppConfig, AppState, Role, Session, WorkingMode};
     use crate::{testing, utils};
     use serial_test::serial;
@@ -1557,6 +1567,10 @@ mod tests {
     use std::env;
     use std::sync::Arc;
     use std::time::UNIX_EPOCH;
+
+    fn no_memory() -> ConflictRun<'static> {
+        ConflictRun::without_memory(NonInteractive::Keep, &prompt_script::Scripted)
+    }
 
     fn hooks_map(event: &str, defs: &[(&str, &str)]) -> HooksMap {
         let defs = defs
@@ -1744,11 +1758,7 @@ mod tests {
         // below still has to run before any assertion can bail out.
         let notify = root.join("notify.sh");
         let log_events = root.join("log-events.sh");
-        let fresh = install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        );
+        let fresh = install_builtin_hooks(InstallMode::Skip, &mut no_memory());
         let installed = (notify.is_file(), log_events.is_file());
         #[cfg(unix)]
         let modes: Vec<std::io::Result<u32>> = {
@@ -1759,17 +1769,9 @@ mod tests {
                 .collect()
         };
         let modified = std::fs::write(&notify, "modified");
-        let no_force = install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        );
+        let no_force = install_builtin_hooks(InstallMode::Skip, &mut no_memory());
         let after_no_force = std::fs::read_to_string(&notify);
-        let force = install_builtin_hooks(
-            InstallMode::Force,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        );
+        let force = install_builtin_hooks(InstallMode::Force, &mut no_memory());
         let after_force = std::fs::read_to_string(&notify);
 
         drop(env_guard);
@@ -1798,24 +1800,14 @@ mod tests {
     #[serial]
     fn install_builtin_hooks_skip_mode_never_prompts_even_on_a_terminal() {
         let guard = HooksDirGuard::new("hooks-skip-no-prompt");
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
         let notify = guard.root.join("notify.sh");
         std::fs::write(&notify, "modified").unwrap();
 
         // A forced terminal with no scripted answers: any prompt would panic
         // and the counter would move.
         let _script = prompt_script::install(&[]);
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
         assert_eq!(prompt_script::prompts_asked(), 0);
         assert_eq!(std::fs::read_to_string(&notify).unwrap(), "modified");
@@ -1825,34 +1817,19 @@ mod tests {
     #[serial]
     fn install_builtin_hooks_prompt_mode_asks_only_for_differing_files() {
         let guard = HooksDirGuard::new("hooks-prompt-conflict");
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
         let notify = guard.root.join("notify.sh");
         std::fs::write(&notify, "modified").unwrap();
 
         // log-events.sh is identical to the embed, so only notify.sh asks.
         let script = prompt_script::install(&["keep"]);
-        install_builtin_hooks(
-            InstallMode::Prompt,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Prompt, &mut no_memory()).unwrap();
         assert_eq!(prompt_script::prompts_asked(), 1);
         assert_eq!(std::fs::read_to_string(&notify).unwrap(), "modified");
         drop(script);
 
         let script = prompt_script::install(&["replace"]);
-        install_builtin_hooks(
-            InstallMode::Prompt,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Prompt, &mut no_memory()).unwrap();
         assert_eq!(prompt_script::prompts_asked(), 1);
         assert!(
             std::fs::read_to_string(&notify)
@@ -1868,12 +1845,7 @@ mod tests {
         let guard = HooksDirGuard::new("hooks-prompt-missing");
         let _script = prompt_script::install(&[]);
 
-        install_builtin_hooks(
-            InstallMode::Prompt,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Prompt, &mut no_memory()).unwrap();
 
         assert_eq!(prompt_script::prompts_asked(), 0);
         assert!(guard.root.join("notify.sh").is_file());
@@ -1884,22 +1856,12 @@ mod tests {
     #[serial]
     fn install_builtin_hooks_prompt_mode_keeps_local_files_without_a_terminal() {
         let guard = HooksDirGuard::new("hooks-prompt-non-tty");
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
         let notify = guard.root.join("notify.sh");
         std::fs::write(&notify, "modified").unwrap();
 
         let _script = prompt_script::install_non_interactive();
-        install_builtin_hooks(
-            InstallMode::Prompt,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Prompt, &mut no_memory()).unwrap();
 
         assert_eq!(prompt_script::prompts_asked(), 0);
         assert_eq!(std::fs::read_to_string(&notify).unwrap(), "modified");
@@ -1909,24 +1871,14 @@ mod tests {
     #[serial]
     fn install_builtin_hooks_keep_all_covers_every_remaining_conflict() {
         let guard = HooksDirGuard::new("hooks-prompt-keep-all");
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
         let notify = guard.root.join("notify.sh");
         let log_events = guard.root.join("log-events.sh");
         std::fs::write(&notify, "modified notify").unwrap();
         std::fs::write(&log_events, "modified log-events").unwrap();
 
         let _script = prompt_script::install(&["keep-all"]);
-        install_builtin_hooks(
-            InstallMode::Prompt,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Prompt, &mut no_memory()).unwrap();
 
         assert_eq!(prompt_script::prompts_asked(), 1);
         assert_eq!(std::fs::read_to_string(&notify).unwrap(), "modified notify");
@@ -1942,12 +1894,7 @@ mod tests {
         use crate::config::builtin_manifest::BUILTIN_MANIFEST_FILE;
 
         let guard = HooksDirGuard::new("hooks-manifest-stale");
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
         // Simulate an upgrade from a release that also shipped old-hook.sh:
         // the manifest records it, so reinstall removes it — while a user
@@ -1960,12 +1907,7 @@ mod tests {
         std::fs::write(guard.root.join("old-hook.sh"), "stale").unwrap();
         std::fs::write(guard.root.join("user-hook.sh"), "user-owned").unwrap();
 
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
         assert!(!guard.root.join("old-hook.sh").exists());
         assert_eq!(
@@ -1984,21 +1926,11 @@ mod tests {
         use crate::config::builtin_manifest::BUILTIN_MANIFEST_FILE;
 
         let guard = HooksDirGuard::new("hooks-manifest-malformed");
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
         std::fs::write(guard.root.join(BUILTIN_MANIFEST_FILE), [0xff, 0xfe, 0x00]).unwrap();
         std::fs::write(guard.root.join("old-hook.sh"), "keep").unwrap();
 
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
         assert!(
             guard.root.join("old-hook.sh").exists(),
@@ -2019,12 +1951,7 @@ mod tests {
         // must stay quiet even though the strings differ.
         let alias = guard.path.join("hooks").join("..").join("hooks");
         let env_guard = testing::EnvVarGuard::set(&env_name, &alias);
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
         drop(env_guard);
 
         let default_notify = guard.path.join("hooks").join("notify.sh");
@@ -2042,12 +1969,7 @@ mod tests {
             std::os::unix::fs::symlink(guard.path.join("hooks"), &link).unwrap();
             std::fs::remove_file(&default_notify).unwrap();
             let _env_guard = testing::EnvVarGuard::set(&env_name, &link);
-            install_builtin_hooks(
-                InstallMode::Skip,
-                &mut StickyMode::None,
-                &prompt_script::Scripted,
-            )
-            .unwrap();
+            install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
             assert!(
                 default_notify.is_file(),
                 "the removed script must be reinstalled, so wrote_any was true"
@@ -2074,12 +1996,7 @@ mod tests {
         let override_dir = guard.path.join("elsewhere-hooks");
         let _env_guard = testing::EnvVarGuard::set(utils::get_env_name("hooks_dir"), &override_dir);
 
-        install_builtin_hooks(
-            InstallMode::Skip,
-            &mut StickyMode::None,
-            &prompt_script::Scripted,
-        )
-        .unwrap();
+        install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
         // Fresh install: nothing ever created the default dir, so its
         // canonicalization fails and the compare falls back to the original
@@ -3570,7 +3487,12 @@ mod tests {
 
     #[test]
     fn base_envs_parts_reflects_session_and_agent() {
-        let envs = base_envs_parts(HookEvent::TurnStarted, Some("sess-1"), Some("helper"));
+        let envs = base_envs_parts(
+            HookEvent::TurnStarted,
+            Some("sess-1"),
+            Some("helper"),
+            &Origin::detached(),
+        );
         let find = |key: &str| {
             envs.iter()
                 .find(|(k, _)| k == key)
@@ -3582,7 +3504,7 @@ mod tests {
         let parsed = chrono::DateTime::parse_from_rfc3339(timestamp).unwrap();
         assert_eq!(parsed.offset().local_minus_utc(), 0);
 
-        let envs = base_envs_parts(HookEvent::TurnStarted, None, None);
+        let envs = base_envs_parts(HookEvent::TurnStarted, None, None, &Origin::detached());
         assert!(
             envs.iter()
                 .all(|(key, _)| key != "COYOTE_SESSION_ID" && key != "COYOTE_AGENT_NAME")
@@ -3603,7 +3525,12 @@ mod tests {
             let _label = testing::EnvVarGuard::set("COYOTE_RUN_LABEL", "nightly");
 
             assert_eq!(
-                run_envs(base_envs_parts(HookEvent::ToolStarted, None, None)),
+                run_envs(base_envs_parts(
+                    HookEvent::ToolStarted,
+                    None,
+                    None,
+                    &Origin::detached()
+                )),
                 [
                     ("COYOTE_RUN_ID".to_string(), "52".to_string()),
                     ("COYOTE_RUN_GROUP".to_string(), "reviews".to_string()),
@@ -3615,7 +3542,15 @@ mod tests {
         let _id = testing::EnvVarGuard::unset("COYOTE_RUN_ID");
         let _group = testing::EnvVarGuard::unset("COYOTE_RUN_GROUP");
         let _label = testing::EnvVarGuard::unset("COYOTE_RUN_LABEL");
-        assert!(run_envs(base_envs_parts(HookEvent::ToolStarted, None, None)).is_empty());
+        assert!(
+            run_envs(base_envs_parts(
+                HookEvent::ToolStarted,
+                None,
+                None,
+                &Origin::detached()
+            ))
+            .is_empty()
+        );
     }
 
     #[test]
@@ -3657,6 +3592,8 @@ mod tests {
         assert_eq!(capture.envs["COYOTE_EVENT"], "run.completed");
         assert_eq!(capture.envs["COYOTE_RUN_ID"], "52");
         assert_eq!(capture.envs["COYOTE_RUN_GROUP"], "");
+        assert_eq!(capture.envs["COYOTE_AGENT_DEPTH"], "0");
+        assert_eq!(capture.envs["COYOTE_IS_SUBAGENT"], "false");
         assert!(!capture.envs.contains_key("COYOTE_SESSION_ID"));
         assert!(!capture.envs.contains_key("COYOTE_AGENT_NAME"));
         assert_eq!(capture.payload.as_deref(), Some(r#"{"id":52}"#));
@@ -3682,6 +3619,128 @@ mod tests {
             })
             .collect();
         assert_eq!(run_ids, [vec!["52".to_string()]]);
+    }
+
+    #[test]
+    #[serial]
+    fn every_hook_carries_the_agent_depth_and_whether_it_is_a_subagent() {
+        let _sink = test_sink::install();
+        let mut hooks = hooks_map("tool.started", &[("depth-tool-v7k", "true")]);
+        hooks.extend(hooks_map("escalation.raised", &[("depth-esc-v7k", "true")]));
+        let mut ctx = ctx_with_global_hooks(hooks);
+
+        for (depth, expected_depth, expected_subagent) in [(0, "0", "false"), (2, "2", "true")] {
+            ctx.current_depth = depth;
+            test_sink::drain();
+            emit(
+                &ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(&ctx),
+                    name: "fs_cat".to_string(),
+                    call_id: "depth-call-v7k".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            fire(HookEvent::EscalationRaised, &ctx, &[], None);
+
+            let captures = test_sink::drain();
+            for name in ["depth-tool-v7k", "depth-esc-v7k"] {
+                let capture = captures
+                    .iter()
+                    .find(|capture| capture.hook_name == name)
+                    .unwrap_or_else(|| panic!("{name} did not fire: {captures:?}"));
+                assert_eq!(capture.envs["COYOTE_AGENT_DEPTH"], expected_depth, "{name}");
+                assert_eq!(
+                    capture.envs["COYOTE_IS_SUBAGENT"], expected_subagent,
+                    "{name}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn user_tool_hooks_carry_the_route_that_answers_the_call() {
+        let _sink = test_sink::install();
+        let mut hooks = hooks_map("tool.started", &[("route-v7k", "true")]);
+        hooks.extend(hooks_map("tool.completed", &[("route-v7k", "true")]));
+        hooks.extend(hooks_map("tool.failed", &[("route-v7k", "true")]));
+        let mut ctx = ctx_with_global_hooks(hooks);
+        let routes = |ctx: &RequestContext, name: &str| -> Vec<Option<String>> {
+            test_sink::drain();
+            let finished = |duration_ms, error: Option<&str>| Event::ToolFinished {
+                origin: Origin::from(ctx),
+                name: name.to_string(),
+                call_id: "route-call-v7k".to_string(),
+                args: None,
+                duration_ms,
+                error: error.map(str::to_string),
+            };
+            emit(
+                ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(ctx),
+                    name: name.to_string(),
+                    call_id: "route-call-v7k".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            emit(ctx, finished(Some(1), None));
+            emit(ctx, finished(None, Some("boom")));
+            let captures: Vec<_> = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "route-v7k")
+                .collect();
+            let events: Vec<_> = captures.iter().map(|capture| capture.event).collect();
+            assert_eq!(
+                events,
+                [
+                    HookEvent::ToolStarted,
+                    HookEvent::ToolCompleted,
+                    HookEvent::ToolFailed
+                ]
+            );
+            captures
+                .iter()
+                .map(|capture| capture.envs.get(UserInteractionRoute::ENV).cloned())
+                .collect()
+        };
+        let every = |route: &str| vec![Some(route.to_string()); 3];
+        let _acp_off = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, false);
+        let _headless_off = testing::AtomicFlagGuard::set(&utils::HEADLESS, false);
+
+        assert_eq!(routes(&ctx, "user__select"), every("human"));
+        assert_eq!(routes(&ctx, "fs_cat"), vec![None; 3]);
+
+        ctx.current_depth = 1;
+        assert_eq!(routes(&ctx, "user__select"), every("parent"));
+
+        let headless_on = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+        assert_eq!(routes(&ctx, "user__select"), every("headless"));
+
+        let _acp_on = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, true);
+        assert_eq!(routes(&ctx, "user__select"), every("acp"));
+        drop(headless_on);
+        assert_eq!(routes(&ctx, "user__select"), every("acp"));
+    }
+
+    #[test]
+    #[serial]
+    fn session_deleted_hooks_carry_the_depth_of_the_resolving_context() {
+        let _guard = test_sink::install();
+        let marker = "deleted-depth-q8r";
+        let mut ctx = ctx_with_global_hooks(hooks_map("session.deleted", &[(marker, "true")]));
+        ctx.current_depth = 2;
+
+        SessionDeletedHooks::resolve(&ctx).fire(Path::new("/tmp/sessions/depth-q8r.yaml"));
+
+        let captures: Vec<_> = test_sink::drain()
+            .into_iter()
+            .filter(|capture| capture.hook_name == marker)
+            .collect();
+        assert_eq!(captures.len(), 1, "{captures:?}");
+        assert_eq!(captures[0].envs["COYOTE_AGENT_DEPTH"], "2");
+        assert_eq!(captures[0].envs["COYOTE_IS_SUBAGENT"], "true");
     }
 
     #[tokio::test]
@@ -4590,11 +4649,7 @@ mod tests {
             ));
             let _env = testing::EnvVarGuard::set(utils::get_env_name("hooks_dir"), &hooks_dir);
 
-            let result = install_builtin_hooks(
-                InstallMode::Skip,
-                &mut StickyMode::None,
-                &prompt_script::Scripted,
-            );
+            let result = install_builtin_hooks(InstallMode::Skip, &mut no_memory());
 
             // Capture outcomes first and assert only after the temp dir is
             // removed, so a failed assertion cannot leak it.
@@ -4666,12 +4721,7 @@ mod tests {
         fn install_completes_without_the_unix_exec_bit() {
             let guard = HooksDirGuard::new("win-hooks-exec-noop");
 
-            install_builtin_hooks(
-                InstallMode::Skip,
-                &mut StickyMode::None,
-                &prompt_script::Scripted,
-            )
-            .unwrap();
+            install_builtin_hooks(InstallMode::Skip, &mut no_memory()).unwrap();
 
             let notify = guard.root.join("notify.sh");
             assert!(notify.is_file());

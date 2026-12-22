@@ -13,6 +13,8 @@ mod rewind;
 mod rich_blocks;
 mod run_loop;
 mod runs;
+mod todo_tree;
+mod todo_tree_usage;
 
 use super::*;
 use crate::client::{ClientConfig, Model};
@@ -421,7 +423,9 @@ fn the_footer_keeps_the_published_usage_on_every_redraw() {
     harness.app.end_turn(false, &TurnOutcome::default());
     harness.draw();
     shows_usage(&harness, "after the turn");
-    harness.app.handle_msg(UiMsg::TodoUpdated(todo_items()));
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("", todo_items())));
     harness.draw();
     shows_usage(&harness, "with the todo panel");
     harness.press(KeyCode::Char('?'));
@@ -2605,7 +2609,9 @@ fn every_widget_survives_a_tiny_screen() {
         harness
             .app
             .handle_msg(UiMsg::UsageUpdated("12 tokens".to_string()));
-        harness.app.handle_msg(UiMsg::TodoUpdated(todo_items()));
+        harness
+            .app
+            .handle_msg(UiMsg::TodoUpdated(todo_list("", todo_items())));
         harness.app.handle_key(ctrl(KeyCode::Char('x')));
         harness.render();
         harness.app.handle_key(ctrl(KeyCode::Char('x')));
@@ -3107,7 +3113,7 @@ fn style_at(harness: &Harness, needle: &str) -> (Color, Modifier) {
 fn chrome_styles(no_color: bool) -> Vec<(&'static str, (Color, Modifier))> {
     let mut harness = Harness::standalone(80, 24);
     harness.app.set_no_color(no_color);
-    harness.app.todo.set("ship it".to_string(), todo_items());
+    harness.app.todo.set(todo_list("ship it", todo_items()));
     harness.app.todo.toggle();
     let idle = harness.draw();
     let rule_row = screen_row(&harness, &fitted(IDLE_STATUS_WITH_HELP, 80)) - 1;
@@ -3450,13 +3456,21 @@ fn todo_items() -> Vec<crate::config::todo::TodoItem> {
             id: 1,
             desc: "wire the panel".to_string(),
             done: true,
+            ..Default::default()
         },
         TodoItem {
             id: 2,
             desc: "snapshot it narrow".to_string(),
-            done: false,
+            ..Default::default()
         },
     ]
+}
+
+fn todo_list(goal: &str, todos: Vec<crate::config::todo::TodoItem>) -> TodoList {
+    TodoList {
+        goal: goal.to_string(),
+        todos,
+    }
 }
 
 /// The first screen row of the last frame that starts with `prefix`.
@@ -4400,7 +4414,7 @@ fn every_custom_widget_clamps_its_area_to_the_buffer() {
     fill_the_view(&mut chip);
     chip.app.transcript.scroll_lines(-5);
     let mut todo = TodoPanel::default();
-    todo.set("ship it".to_string(), todo_items());
+    todo.set(todo_list("ship it", todo_items()));
     let (reply, _answers) = mpsc::channel();
     let confirm = PendingPrompt::new(0, confirm_request(Some("fs_write")), reply.clone());
     let input = PendingPrompt::new(
@@ -4751,6 +4765,50 @@ fn a_drafts_markdown_is_coloured_unless_the_setting_is_off() {
         "{}",
         plain.terminal.backend()
     );
+}
+
+/// A sent line's markdown is coloured in the transcript whatever
+/// `tui_composer_markdown` says, and left plain bold without colour.
+#[test]
+fn a_sent_lines_markdown_is_coloured_even_with_the_composer_setting_off() {
+    const LINE: &str = "say **hi** to `bob`";
+    let config = Arc::new(AppConfig {
+        tui_composer_markdown: false,
+        ..(*plain_config()).clone()
+    });
+    let footer = FooterInfo {
+        model: "openai:test-model".to_string(),
+        ..FooterInfo::default()
+    };
+    let mut harness = Harness::new(80, 24, config, footer);
+    for no_color in [false, true] {
+        harness.app.set_no_color(no_color);
+        harness.app.begin_turn(LINE, false);
+        harness.app.end_turn(false, &TurnOutcome::default());
+        let frame = harness.draw();
+        let bar = if no_color { "> " } else { "\u{258E} " };
+        let row = screen_row(&harness, &format!("{bar}{LINE}"));
+        let buffer = harness.terminal.backend().buffer();
+        let cell = |x: u16| &buffer[(x, row)];
+        let text = 2..2 + u16::try_from(LINE.len()).unwrap();
+        assert!(
+            text.clone()
+                .all(|x| cell(x).modifier.contains(Modifier::BOLD)),
+            "{frame}"
+        );
+        if no_color {
+            assert!(text.clone().all(|x| cell(x).fg == Color::Reset), "{frame}");
+            assert!(
+                text.clone()
+                    .all(|x| !cell(x).modifier.contains(Modifier::DIM)),
+                "{frame}"
+            );
+        } else {
+            let styles = harness.app.theme.composer_markdown.as_ref().unwrap();
+            assert!(cell(6).modifier.contains(Modifier::DIM), "{frame}");
+            assert_eq!(Some(cell(17).fg), styles.code.fg, "{frame}");
+        }
+    }
 }
 
 /// Checks the composer's two rules in the last drawn frame: `style` on
@@ -6354,8 +6412,11 @@ fn ctrl_x_shows_the_todo_panel_beside_the_transcript_and_hides_it_again() {
     harness
         .app
         .todo
-        .set("ship the panel".to_string(), Vec::new());
-    harness.app.handle_msg(UiMsg::TodoUpdated(todo_items()));
+        .set(todo_list("ship the panel", Vec::new()));
+    harness.app.handle_msg(UiMsg::TodoUpdated(todo_list(
+        "ship the panel",
+        todo_items(),
+    )));
     harness
         .app
         .handle_msg(UiMsg::AssistantText("Working through it.".to_string()));
@@ -6382,7 +6443,9 @@ fn ctrl_x_shows_the_todo_panel_beside_the_transcript_and_hides_it_again() {
 fn on_a_narrow_frame_the_todo_panel_takes_the_transcripts_place() {
     let mut harness = Harness::standalone(40, 20);
     harness.app.begin_turn("plan it", false);
-    harness.app.handle_msg(UiMsg::TodoUpdated(todo_items()));
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("", todo_items())));
     harness
         .app
         .handle_msg(UiMsg::AssistantText("Working through it.".to_string()));
@@ -6392,6 +6455,17 @@ fn on_a_narrow_frame_the_todo_panel_takes_the_transcripts_place() {
     insta::assert_snapshot!("todo_panel_40x20", &frame);
     assert!(frame.contains("[ ] snapshot it narrow"), "{frame}");
     assert!(!frame.contains("Working through it."), "{frame}");
+}
+
+#[test]
+fn a_todo_update_carries_the_goal_to_the_panel() {
+    let mut harness = Harness::standalone(80, 24);
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("G", Vec::new())));
+    harness.app.handle_key(ctrl(KeyCode::Char('x')));
+    let frame = harness.draw();
+    assert!(frame.contains("│G "), "{frame}");
 }
 
 /// A todo list longer than its panel scrolls: Alt+PgDn pages it with the
@@ -6419,10 +6493,12 @@ fn a_long_todo_list_scrolls_by_alt_page_keys_and_the_wheel_over_it() {
         .map(|id| TodoItem {
             id,
             desc: format!("step {id}"),
-            done: false,
+            ..Default::default()
         })
         .collect();
-    harness.app.handle_msg(UiMsg::TodoUpdated(items));
+    harness
+        .app
+        .handle_msg(UiMsg::TodoUpdated(todo_list("", items)));
     harness.app.handle_key(ctrl(KeyCode::Char('x')));
     let frame = harness.draw();
     assert!(frame.contains("[ ] step 1 "), "{frame}");
@@ -6481,7 +6557,7 @@ fn numbered_todos(count: usize) -> Vec<crate::config::todo::TodoItem> {
         .map(|id| crate::config::todo::TodoItem {
             id,
             desc: format!("step {id}"),
-            done: false,
+            ..Default::default()
         })
         .collect()
 }
@@ -6503,7 +6579,7 @@ fn the_wheel_over_the_todo_panel_scrolls_it_under_a_question_too() {
     let mut harness = Harness::standalone(80, 24);
     harness
         .app
-        .handle_msg(UiMsg::TodoUpdated(numbered_todos(30)));
+        .handle_msg(UiMsg::TodoUpdated(todo_list("", numbered_todos(30))));
     harness.app.handle_key(ctrl(KeyCode::Char('x')));
     harness.draw();
     harness
@@ -6544,7 +6620,7 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
     ];
     for close in close_keys {
         let mut harness = Harness::standalone(80, 24);
-        harness.app.todo.set("ship it".to_string(), todo_items());
+        harness.app.todo.set(todo_list("ship it", todo_items()));
         harness.type_text("half a prompt");
         harness.app.handle_key(alt(KeyCode::Char('x')));
         let frame = harness.draw();
@@ -6552,13 +6628,13 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
             matches!(harness.app.overlay, Some(Overlay::Todo(_))),
             "{close:?}"
         );
-        assert!(frame.contains("j/k scroll"), "{frame}");
+        assert!(frame.contains("j/k move  h/l fold"), "{frame}");
         assert!(frame.contains("[x] wire the panel"), "{frame}");
         assert!(!harness.app.todo.visible(), "the pop-up showed the panel");
 
         harness
             .app
-            .handle_msg(UiMsg::TodoUpdated(numbered_todos(2)));
+            .handle_msg(UiMsg::TodoUpdated(todo_list("ship it", numbered_todos(2))));
         let frame = harness.draw();
         assert!(frame.contains("[ ] step 2"), "{frame}");
 
@@ -6566,7 +6642,7 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
         let frame = harness.draw();
         assert!(harness.app.overlay.is_none(), "{close:?}");
         assert!(harness.app.overlay_stack.is_empty(), "{close:?}");
-        assert!(!frame.contains("j/k scroll"), "{close:?}: {frame}");
+        assert!(!frame.contains("j/k move  h/l fold"), "{close:?}: {frame}");
         assert_eq!(harness.app.composer_text(), "half a prompt", "{close:?}");
         assert!(!harness.app.todo.visible(), "{close:?}");
         harness.type_text("q");
@@ -6579,7 +6655,7 @@ fn alt_x_opens_the_todo_popup_and_its_close_keys_go_back() {
 #[test]
 fn a_click_on_the_todo_panels_title_opens_the_popup() {
     let mut harness = Harness::standalone(80, 24);
-    harness.app.todo.set("ship it".to_string(), todo_items());
+    harness.app.todo.set(todo_list("ship it", todo_items()));
     harness.app.handle_key(ctrl(KeyCode::Char('x')));
     harness.draw();
     let click = |row| mouse_at(MouseEventKind::Down(MouseButton::Left), 60, row);
@@ -6587,7 +6663,7 @@ fn a_click_on_the_todo_panels_title_opens_the_popup() {
     assert!(harness.app.overlay.is_none(), "a click under the title");
     harness.app.handle_input(click(0));
     assert!(matches!(harness.app.overlay, Some(Overlay::Todo(_))));
-    assert!(harness.draw().contains("j/k scroll"));
+    assert!(harness.draw().contains("j/k move  h/l fold"));
     harness.press(KeyCode::Esc);
     assert!(harness.app.overlay.is_none());
     assert!(harness.app.todo.visible());
@@ -6600,11 +6676,14 @@ fn a_long_todo_item_wraps_whole_in_the_popup() {
     use crate::config::todo::TodoItem;
     let words: Vec<String> = (1..=40).map(|n| format!("word{n:02}")).collect();
     let mut harness = Harness::standalone(80, 24);
-    harness.app.handle_msg(UiMsg::TodoUpdated(vec![TodoItem {
-        id: 1,
-        desc: words.join(" "),
-        done: false,
-    }]));
+    harness.app.handle_msg(UiMsg::TodoUpdated(todo_list(
+        "",
+        vec![TodoItem {
+            id: 1,
+            desc: words.join(" "),
+            ..Default::default()
+        }],
+    )));
     harness.app.handle_key(alt(KeyCode::Char('x')));
     let frame = harness.draw();
     for word in &words {
@@ -6613,13 +6692,14 @@ fn a_long_todo_item_wraps_whole_in_the_popup() {
     assert!(frame.contains("[ ] word01"), "{frame}");
 }
 
-/// j and k, PgDn, Home and End and the wheel scroll the pop-up's list.
+/// j and k move the highlight, scrolling only to keep it in view; PgDn,
+/// Home and End and the wheel scroll the pop-up's list.
 #[test]
 fn the_todo_popup_scrolls_by_keys_and_the_wheel() {
     let mut harness = Harness::standalone(80, 24);
     harness
         .app
-        .handle_msg(UiMsg::TodoUpdated(numbered_todos(40)));
+        .handle_msg(UiMsg::TodoUpdated(todo_list("", numbered_todos(40))));
     harness.app.handle_key(alt(KeyCode::Char('x')));
     let first = "[ ] step 1 ";
     let last = "[ ] step 40";
@@ -6627,8 +6707,14 @@ fn the_todo_popup_scrolls_by_keys_and_the_wheel() {
     assert!(frame.contains(first) && !frame.contains(last), "{frame}");
     assert!(frame.contains("/40"), "{frame}");
     harness.press(KeyCode::Char('j'));
+    assert!(harness.draw().contains(first), "j scrolled the list");
+    for _ in 0..30 {
+        harness.press(KeyCode::Char('j'));
+    }
     assert!(!harness.draw().contains(first));
-    harness.press(KeyCode::Char('k'));
+    for _ in 0..31 {
+        harness.press(KeyCode::Char('k'));
+    }
     assert!(harness.draw().contains(first));
     harness.press(KeyCode::PageDown);
     assert!(!harness.draw().contains(first));
@@ -6659,28 +6745,29 @@ fn the_todo_popup_snapshots() {
     for (width, height, name) in [(80, 24, "todo_popup_80x24"), (40, 20, "todo_popup_40x20")] {
         let mut harness = Harness::standalone(width, height);
         exchange(&mut harness);
-        harness.app.todo.set(
-            "ship the todo pop-up".to_string(),
+        harness.app.todo.set(todo_list(
+            "ship the todo pop-up",
             vec![
                 TodoItem {
                     id: 1,
                     desc: "wire the panel".to_string(),
                     done: true,
+                    ..Default::default()
                 },
                 TodoItem {
                     id: 2,
                     desc: "snapshot the pop-up at two sizes, so the long item shows how \
                            it wraps under its own text"
                         .to_string(),
-                    done: false,
+                    ..Default::default()
                 },
                 TodoItem {
                     id: 3,
                     desc: "ship it".to_string(),
-                    done: false,
+                    ..Default::default()
                 },
             ],
-        );
+        ));
         harness.type_text("half a prompt");
         harness.app.handle_key(alt(KeyCode::Char('x')));
         let frame = harness.draw();

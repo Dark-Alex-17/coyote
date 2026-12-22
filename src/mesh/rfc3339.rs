@@ -160,12 +160,18 @@ mod tests {
     #[test]
     fn at_caches_the_time_its_text_parses_to() {
         let epoch = SystemTime::UNIX_EPOCH;
-        let far = Duration::from_secs(u64::MAX / 4);
-        for time in [
+        let clamp = Duration::from_secs(u64::MAX / 4);
+        // Windows holds SystemTime as FILETIME (years 1601 to 30828), so the fixed far legs
+        // stay inside that range and the clamp legs only run where they are representable.
+        let times = [
             epoch + Duration::new(1_790_000_000, 123_456_789),
-            epoch + far,
-            epoch - far,
-        ] {
+            epoch + Duration::from_secs(900_000_000_000),
+            epoch - Duration::from_secs(11_000_000_000),
+        ]
+        .into_iter()
+        .chain(epoch.checked_add(clamp))
+        .chain(epoch.checked_sub(clamp));
+        for time in times {
             let stamp = Rfc3339::at(time);
             assert_eq!(stamp.raw(), rfc3339_utc(time));
             assert_eq!(stamp.time(), parse_rfc3339(&rfc3339_utc(time)));

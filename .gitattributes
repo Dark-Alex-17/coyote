@@ -32,8 +32,6 @@ src/tui/tests/snapshots/*.snap text eol=lf
 # ASCII and keeps free of planning vocabulary. Every pattern has a leading or
 # inner "/", so git anchors it at this directory (the repository root) instead
 # of matching a basename at any depth.
-# Some patterns name paths that may not exist yet; TRANSITIONAL in
-# src/hygiene_pins.rs lists them.
 src/mesh/** comment-hygiene
 scripts/mesh-*/** comment-hygiene
 .github/workflows/ci.yaml comment-hygiene
@@ -53,9 +51,9 @@ src/config/mesh_envoy.rs comment-hygiene
 src/config/mesh_hooks.rs comment-hygiene
 src/config/mesh_snapshot.rs comment-hygiene
 src/config/reserved_agents.rs comment-hygiene
-src/function/mesh.rs comment-hygiene
 src/hygiene_pins.rs comment-hygiene
 src/repl/idle.rs comment-hygiene
+src/repl/idle/context_target.rs comment-hygiene
 src/repl/mesh.rs comment-hygiene
 src/repl/mesh_share_vectors.rs comment-hygiene
 src/repl/printer.rs comment-hygiene
@@ -78,8 +76,6 @@ tests/ci_workflow_invariants.rs comment-hygiene
 tests/mesh_relay_ps1_script.rs comment-hygiene
 src/source_scan.rs comment-hygiene
 src/doc_drift.rs comment-hygiene
-src/repl/mesh_host.rs comment-hygiene
-src/repl/mesh_completion.rs comment-hygiene
 src/repl/mesh/** comment-hygiene
 src/function/mesh/** comment-hygiene
 src/config/notices.rs comment-hygiene

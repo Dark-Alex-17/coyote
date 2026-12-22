@@ -8,7 +8,7 @@
 use super::composer_markdown::{Mark, is_fence, line_marks};
 use super::context::context_title;
 use super::keys::ViMotion;
-use super::theme::{ComposerMarkdown, ComposerState, DIM, Theme};
+use super::theme::{ComposerState, DIM, Theme};
 use crate::config::CommandPrefix;
 use crate::repl::{
     CommandSpan, classify_command, placeholder_ending_at, placeholder_starting_at,
@@ -699,7 +699,7 @@ impl ComposerView<'_> {
                     continue;
                 }
                 if let Some(mark) = marks[line - first].get(at).copied().flatten() {
-                    buf[(inner.x + x, inner.y + y)].set_style(mark_style(styles, mark));
+                    buf[(inner.x + x, inner.y + y)].set_style(styles.style(mark));
                 }
             }
         }
@@ -745,18 +745,6 @@ fn placeholder_window(text: &str, from: usize, to: usize) -> Range<usize> {
         end += 1;
     }
     start..end
-}
-
-fn mark_style(styles: &ComposerMarkdown, mark: Mark) -> Style {
-    match mark {
-        Mark::Code => styles.code,
-        Mark::Bold => styles.bold,
-        Mark::Italic => styles.italic,
-        Mark::Heading => styles.heading,
-        Mark::Marker => styles.marker,
-        Mark::Link => styles.link,
-        Mark::List => styles.list,
-    }
 }
 
 /// The field's rules, above and below its text.

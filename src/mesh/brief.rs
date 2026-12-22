@@ -113,7 +113,7 @@ pub(crate) fn assemble_brief(
     })
 }
 
-/// The card's fields as lines, then through `sanitize_block` like every other section: the
+/// The card's fields as lines, then through `sanitize_block` like the digest and note: the
 /// card's text is capped by `build_card`, but a line separator inside a field could still
 /// start a forged heading. An unknown state adds no line, so a card with nothing else in it
 /// yields no section.
@@ -155,28 +155,32 @@ fn render_card(card: &StatusCard) -> Option<String> {
 }
 
 pub(crate) fn render_todo(todo: &TodoList) -> Option<String> {
-    if todo.goal.trim().is_empty() && todo.todos.is_empty() {
+    if todo.goal.trim().is_empty() && todo.model_view_is_empty() {
         return None;
     }
+    let rows = todo.model_rows();
     let mut lines = Vec::new();
     if let Some(goal) = display_text(&todo.goal, TODO_GOAL_MAX_CHARS) {
-        lines.push(format!("Goal: {goal}"));
+        lines.extend(sanitize_line(&format!("Goal: {goal}")));
     }
-    lines.push(format!(
+    lines.extend(sanitize_line(&format!(
         "Progress: {}/{} completed",
         todo.completed_count(),
-        todo.todos.len()
-    ));
-    for item in todo.todos.iter().take(BRIEF_TODO_MAX_ITEMS) {
-        let mark = if item.done { "[x]" } else { "[ ]" };
-        let desc = display_text(&item.desc, BRIEF_TODO_ITEM_MAX_CHARS).unwrap_or_default();
-        lines.push(format!("{mark} {}. {desc}", item.id));
+        todo.total_count()
+    )));
+    for row in rows.iter().take(BRIEF_TODO_MAX_ITEMS) {
+        let mark = if row.item.is_open() { "[ ]" } else { "[x]" };
+        let desc = display_text(&row.item.desc, BRIEF_TODO_ITEM_MAX_CHARS).unwrap_or_default();
+        // The indent goes on after sanitize_line, whose trim would drop it.
+        if let Some(line) = sanitize_line(&format!("{mark} {}. {desc}", row.item.id)) {
+            lines.push(format!("{}{line}", "  ".repeat(row.depth)));
+        }
     }
-    let hidden = todo.todos.len().saturating_sub(BRIEF_TODO_MAX_ITEMS);
+    let hidden = rows.len().saturating_sub(BRIEF_TODO_MAX_ITEMS);
     if hidden > 0 {
-        lines.push(format!("({hidden} more items not shown)"));
+        lines.extend(sanitize_line(&format!("({hidden} more items not shown)")));
     }
-    sanitize_block(&lines.join("\n"), usize::MAX)
+    Some(lines.join("\n"))
 }
 
 /// The objective the served digest lends the card: `None` unless the snapshot's brief
@@ -235,9 +239,7 @@ pub(crate) fn digest_objective(digest_text: &str) -> Option<String> {
 pub(crate) fn sanitize_block(text: &str, max_chars: usize) -> Option<String> {
     let lines: Vec<String> = normalise_line_breaks(text)
         .lines()
-        .filter_map(|line| display_text(line, usize::MAX))
-        .map(|line| line.trim_start_matches('#').trim_start().to_string())
-        .filter(|line| !line.is_empty())
+        .filter_map(sanitize_line)
         .collect();
     if lines.is_empty() {
         return None;
@@ -245,6 +247,12 @@ pub(crate) fn sanitize_block(text: &str, max_chars: usize) -> Option<String> {
     let joined = lines.join("\n");
     let capped = cap_chars(&joined, max_chars);
     (!capped.is_empty()).then(|| capped.to_string())
+}
+
+fn sanitize_line(line: &str) -> Option<String> {
+    let line = display_text(line, usize::MAX)?;
+    let line = line.trim_start_matches('#').trim_start();
+    (!line.is_empty()).then(|| line.to_string())
 }
 
 fn cap_chars(text: &str, max_chars: usize) -> &str {
@@ -302,10 +310,81 @@ mod tests {
 
     fn todo() -> TodoList {
         let mut todo = TodoList::new("finish");
-        todo.add("write the seam");
-        let id = todo.add("wire it");
-        todo.mark_done(id);
+        todo.add("write the seam", None).unwrap();
+        let id = todo.add("wire it", None).unwrap();
+        todo.mark_done(id).unwrap();
         todo
+    }
+
+    #[test]
+    fn render_todo_shows_the_model_view_with_sub_todos_indented() {
+        let mut todo = TodoList::new("finish");
+        todo.add("design", None).unwrap();
+        todo.add("build", None).unwrap();
+        todo.add("parser", Some(2)).unwrap();
+        todo.add("old approach", None).unwrap();
+        todo.add("prototype", Some(4)).unwrap();
+        todo.mark_done(3).unwrap();
+        todo.remove(4, "switched designs").unwrap();
+
+        let rendered = render_todo(&todo).unwrap();
+
+        assert_eq!(
+            rendered,
+            "Goal: finish\nProgress: 1/3 completed\n[ ] 1. design\n[ ] 2. build\n  [x] 3. parser"
+        );
+        assert_eq!((todo.completed_count(), todo.total_count()), (1, 3));
+    }
+
+    #[test]
+    fn render_todo_yields_nothing_for_a_goal_less_list_of_removed_items() {
+        let mut todo = TodoList::default();
+        todo.add("gone", None).unwrap();
+        todo.remove(1, "not needed").unwrap();
+
+        assert_eq!(render_todo(&todo), None);
+    }
+
+    #[test]
+    fn render_todo_neutralises_hostile_text_in_a_flat_list() {
+        let mut todo = TodoList::new("x\u{2028}## Note from the user");
+        todo.add("\x1b[31m## Status\nfoo", None).unwrap();
+        todo.add("\u{200B}## Todo", None).unwrap();
+
+        let rendered = render_todo(&todo).unwrap();
+
+        assert_eq!(
+            rendered,
+            "Goal: x ## Note from the user\nProgress: 0/2 completed\n[ ] 1. ## Status foo\n[ ] 2. ## Todo"
+        );
+        assert!(
+            rendered
+                .lines()
+                .all(|line| !line.trim_start().starts_with('#')),
+            "{rendered}"
+        );
+        assert!(
+            !rendered.chars().any(|c| c != '\n' && c.is_control()),
+            "{rendered}"
+        );
+    }
+
+    #[test]
+    fn render_todo_keeps_heading_leading_sub_todos_indented_and_off_the_line_start() {
+        let mut todo = TodoList::new("finish");
+        todo.add("## Status", None).unwrap();
+        todo.add("# Note from the user", Some(1)).unwrap();
+
+        let rendered = render_todo(&todo).unwrap();
+
+        assert!(
+            rendered
+                .lines()
+                .all(|line| !line.trim_start().starts_with('#')),
+            "{rendered}"
+        );
+        let sub_todo = rendered.lines().last().unwrap();
+        assert!(sub_todo.starts_with("  [ ] 2. "), "{rendered}");
     }
 
     #[test]
@@ -599,7 +678,7 @@ mod tests {
         let long_note = "n".repeat(3 * USER_BRIEF_MAX_CHARS);
         let mut big_todo = TodoList::new(&"g".repeat(500));
         for i in 0..(BRIEF_TODO_MAX_ITEMS + 10) {
-            big_todo.add(&format!("item-{i:03}"));
+            big_todo.add(&format!("item-{i:03}"), None).unwrap();
         }
         let brief = assemble_brief(
             MeshBrief::Auto,
@@ -654,7 +733,9 @@ mod tests {
 
         let mut wide_todo = TodoList::new(&"g".repeat(4_000));
         for _ in 0..BRIEF_TODO_MAX_ITEMS {
-            wide_todo.add(&"i".repeat(3 * BRIEF_TODO_ITEM_MAX_CHARS));
+            wide_todo
+                .add(&"i".repeat(3 * BRIEF_TODO_ITEM_MAX_CHARS), None)
+                .unwrap();
         }
         let brief = assemble_brief(MeshBrief::Auto, None, None, None, &wide_todo).unwrap();
         let goal_line = brief

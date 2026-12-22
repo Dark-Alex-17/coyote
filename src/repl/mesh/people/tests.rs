@@ -1,10 +1,35 @@
 use super::*;
+use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
 use crate::mesh::test_support::Compatibility;
 use crate::repl::mesh::tests::{
     PEERS_SNAPSHOT, deny_record, fixed_now, key_change_line_of, key_change_lines, knock, peer,
     render_peers, row_separator, snapshot_namer, table_footer, table_header, table_rows,
 };
+use serial_test::serial;
 use std::time::Duration;
+
+#[test]
+#[serial]
+fn status_progress_line_keeps_a_hint_shaped_peer_name_under_every_prefix() {
+    let destination = "ab".repeat(16);
+    let expected = "Asking ann / .info (abababab) for its status card; Ctrl-C cancels...";
+    for prefix in [
+        CommandPrefix::Dot,
+        CommandPrefix::Slash,
+        CommandPrefix::Both,
+    ] {
+        let live = LivePrefix::default();
+        live.store(prefix);
+        let _prefix = live_prefix_override::install(live);
+        let _capture = capture::install();
+        say_status_progress("ann / .info", &destination);
+        assert_eq!(
+            capture::lines(),
+            [(capture::Stream::Out, expected.to_string())],
+            "{prefix}"
+        );
+    }
+}
 
 #[test]
 fn peers_marks_a_stale_row_and_explains_the_state() {

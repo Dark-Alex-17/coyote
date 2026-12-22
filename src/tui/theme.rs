@@ -4,6 +4,7 @@
 //! is loaded. Under `NO_COLOR` every style keeps its attributes and loses
 //! its colours.
 
+use super::composer_markdown::Mark;
 use crate::events::NoticeKind;
 use crate::render::MarkdownRender;
 use crate::utils::{tool_dim_color, tool_fn_color, tool_key_color};
@@ -281,6 +282,7 @@ pub(super) fn heading_color(markdown: &MarkdownRender) -> Color {
 /// How the composer paints the markdown in a draft, in the colours the
 /// transcript shows the same markdown in, or the UI's own where the theme
 /// gives none.
+#[derive(Clone, Copy)]
 pub(super) struct ComposerMarkdown {
     /// Inline code and the text inside a fenced block.
     pub(super) code: Style,
@@ -316,6 +318,19 @@ impl ComposerMarkdown {
             list: DIM.patch(themed(markdown.list_bullet_color(), list_fallback)),
         }
     }
+
+    /// The style text marked `mark` is painted in.
+    pub(super) fn style(&self, mark: Mark) -> Style {
+        match mark {
+            Mark::Code => self.code,
+            Mark::Bold => self.bold,
+            Mark::Italic => self.italic,
+            Mark::Heading => self.heading,
+            Mark::Marker => self.marker,
+            Mark::Link => self.link,
+            Mark::List => self.list,
+        }
+    }
 }
 
 /// Every style the chrome draws with, built with the renderer so a theme
@@ -343,6 +358,8 @@ pub(super) struct Theme {
     pub(super) queued_text: Style,
     pub(super) todo_done: Style,
     pub(super) todo_open: Style,
+    /// Struck through, so a removed item reads as dropped, not done.
+    pub(super) todo_removed: Style,
     /// The key help's title and section headings, and the todo goal.
     pub(super) heading: Style,
     /// A question's text where its markdown sets no colour of its own,
@@ -450,6 +467,7 @@ impl Theme {
             queued_text: faded,
             todo_done: paint(DIM, TODO_DONE),
             todo_open: paint(Style::new(), TODO_OPEN),
+            todo_removed: paint(DIM.add_modifier(Modifier::CROSSED_OUT), TODO_DONE),
             heading: paint(BOLD, heading),
             question: paint(Style::new(), heading),
             option_highlight: paint(BOLD, HIGHLIGHT),
@@ -686,6 +704,7 @@ mod tests {
             (coloured.queued_header, plain.queued_header),
             (coloured.todo_done, plain.todo_done),
             (coloured.todo_open, plain.todo_open),
+            (coloured.todo_removed, plain.todo_removed),
             (coloured.heading, plain.heading),
             (coloured.question, plain.question),
             (coloured.option_highlight, plain.option_highlight),
@@ -748,6 +767,17 @@ mod tests {
         assert_eq!(plain.notice_needs_you, BOLD);
         assert_eq!(coloured.notice_failed, coloured.thread_failed);
         assert_eq!(plain.notice_failed, plain.thread_failed);
+    }
+
+    #[test]
+    fn a_removed_todo_is_struck_through_with_or_without_colour() {
+        for no_color in [false, true] {
+            let removed = Theme::fallback(no_color).todo_removed;
+            assert!(
+                removed.add_modifier.contains(Modifier::CROSSED_OUT),
+                "{removed:?}"
+            );
+        }
     }
 
     /// The box waits on the user whenever no turn runs or a question is

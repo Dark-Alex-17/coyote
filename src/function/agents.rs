@@ -1,4 +1,3 @@
-use super::todo::TODO_FUNCTION_PREFIX;
 use super::{FunctionDeclaration, JsonSchema};
 use crate::client::{Model, ModelType, call_chat_completions};
 use crate::config::child_sessions::{
@@ -29,7 +28,6 @@ use crate::utils::{
 };
 
 use crate::graph;
-use crate::repl::DEFAULT_CONTINUATION_PROMPT;
 use anyhow::{Context, Result, anyhow, bail};
 use chrono::Utc;
 use hooks::McpServerHooks;
@@ -1118,30 +1116,13 @@ async fn compress_child_session(child_ctx: &mut RequestContext) -> Result<()> {
 }
 
 fn todo_continuation_prompt(ctx: &mut RequestContext) -> Option<String> {
-    let config = ctx.auto_continue_config();
-    if !ctx.app.config.function_calling_support
-        || !config.enabled
-        || ctx.auto_continue_count >= config.max_continues
-        || !ctx.todo_list.has_incomplete()
-        || ctx.auto_continue_paused.is_some()
-    {
-        return None;
-    }
-
-    ctx.increment_auto_continue_count();
+    let policy = ctx.continue_policy();
+    let next = ctx.edit_todos(|t| t.next_continuation(&policy))?;
     debug!(
         "Auto-continuing child agent ({}/{}): {} incomplete todo(s) remain",
-        ctx.auto_continue_count,
-        config.max_continues,
-        ctx.todo_list.incomplete_count()
+        next.count, policy.max, next.remaining
     );
-
-    let prompt = config
-        .continuation_prompt
-        .as_deref()
-        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
-    Some(format!("{prompt}\n\n{}", ctx.todo_list.render_for_model()))
+    Some(next.text)
 }
 
 fn render_teammate_roster(self_id: &str, registry: &PeerRegistry) -> String {
@@ -1419,13 +1400,6 @@ fn sync_agent_functions_to_ctx(ctx: &mut RequestContext) -> Result<()> {
     };
 
     ctx.tool_scope.functions = functions;
-    // Agent::init builds one function set regardless of how the agent runs;
-    // this sync is only ever called for spawned children.
-    if ctx.self_agent_id.is_some() {
-        ctx.tool_scope
-            .functions
-            .remove_function(&format!("{TODO_FUNCTION_PREFIX}pause"));
-    }
 
     Ok(())
 }
@@ -4864,7 +4838,8 @@ mod tests {
 
     #[test]
     fn agent_event_base_envs_carry_optional_names_only_when_present() {
-        let envs = hooks::base_envs_parts(HookEvent::AgentCompleted, None, None);
+        let envs =
+            hooks::base_envs_parts(HookEvent::AgentCompleted, None, None, &Origin::detached());
         let keys: Vec<&str> = envs.iter().map(|(key, _)| key.as_str()).collect();
         assert!(keys.contains(&"COYOTE_EVENT"));
         assert!(keys.contains(&"COYOTE_CONFIG_DIR"));
@@ -4876,7 +4851,12 @@ mod tests {
                 .any(|(key, value)| key == "COYOTE_EVENT" && value == "agent.completed")
         );
 
-        let envs = hooks::base_envs_parts(HookEvent::AgentFailed, Some("sess"), Some("bot"));
+        let envs = hooks::base_envs_parts(
+            HookEvent::AgentFailed,
+            Some("sess"),
+            Some("bot"),
+            &Origin::detached(),
+        );
         assert!(
             envs.iter()
                 .any(|(key, value)| key == "COYOTE_SESSION_ID" && value == "sess")
@@ -14918,41 +14898,42 @@ mod tests {
     #[test]
     fn todo_continuation_fires_for_child_with_incomplete_todos() {
         let mut ctx = auto_continue_ctx();
-        ctx.init_todo_list("ship feature");
-        ctx.add_todo("build the thing");
+        ctx.edit_todos(|t| t.init("ship feature"));
+        ctx.edit_todos(|t| t.add("build the thing", None)).unwrap();
 
         let prompt = todo_continuation_prompt(&mut ctx).expect("child should auto-continue");
 
         assert!(prompt.contains("TODO CONTINUATION"), "{prompt}");
         assert!(prompt.contains("build the thing"), "{prompt}");
-        assert_eq!(ctx.auto_continue_count, 1);
+        assert_eq!(ctx.todo().continues(), 1);
     }
 
     #[test]
     fn todo_continuation_stops_when_done_paused_capped_or_disabled() {
         // All todos complete → run may end.
         let mut ctx = auto_continue_ctx();
-        ctx.init_todo_list("ship feature");
-        let id = ctx.add_todo("build the thing");
-        ctx.mark_todo_done(id);
+        ctx.edit_todos(|t| t.init("ship feature"));
+        let id = ctx.edit_todos(|t| t.add("build the thing", None)).unwrap();
+        ctx.edit_todos(|t| t.mark_done(id)).unwrap();
         assert!(todo_continuation_prompt(&mut ctx).is_none());
 
         // Defense-in-depth: children cannot call todo__pause, but a set flag
         // must still stop the continuation loop.
-        ctx.add_todo("deploy the thing");
-        ctx.pause_auto_continue("blocked on credentials");
+        ctx.edit_todos(|t| t.add("deploy the thing", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("blocked on credentials"));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
-        ctx.resume_auto_continue();
+        ctx.edit_todos(|t| t.resume());
         assert!(todo_continuation_prompt(&mut ctx).is_some());
 
         // Continuation cap reached → run may end.
-        ctx.auto_continue_count = ctx.auto_continue_config().max_continues;
+        let max = ctx.auto_continue_config().max_continues;
+        ctx.edit_todos(|t| t.set_continues(max));
         assert!(todo_continuation_prompt(&mut ctx).is_none());
 
         // Auto-continue disabled → run may end even with incomplete todos.
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
-        ctx.init_todo_list("ship feature");
-        ctx.add_todo("build the thing");
+        ctx.edit_todos(|t| t.init("ship feature"));
+        ctx.edit_todos(|t| t.add("build the thing", None)).unwrap();
         assert!(todo_continuation_prompt(&mut ctx).is_none());
     }
 
@@ -15145,29 +15126,59 @@ mod tests {
         assert!(!functions.contains("mcp_invoke_fixture"));
     }
 
-    /// `Agent::init` registers the full todo tool set (incl. `todo__pause`)
-    /// whenever the agent config enables auto_continue, because the same
-    /// function set serves top-level `--agent` sessions. Spawned children
-    /// must never advertise `todo__pause` (they are driven to completion
-    /// autonomously), so the child-only sync strips that one declaration
-    /// while leaving the rest of the todo tools intact.
-    #[tokio::test]
-    async fn sync_strips_todo_pause_declaration_for_child_contexts() {
+    fn child_ctx_with_todo_tools() -> RequestContext {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
-        let mut agent = Agent::test_new(AgentConfig::default());
+        let mut agent = Agent::test_new(AgentConfig {
+            auto_continue: true,
+            ..AgentConfig::default()
+        });
         agent.functions_mut().append_todo_functions();
         ctx.agent = Some(agent);
         ctx.self_agent_id = Some("agent_sisyphus_abc123".to_string());
+        ctx
+    }
+
+    fn selected_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.select_functions(&crate::config::Role::new("r", "p"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    /// `Agent::init` registers the full todo tool set (incl. `todo__pause`)
+    /// whenever the agent config enables auto_continue, because the same
+    /// function set serves top-level `--agent` sessions. Spawned children
+    /// must never be offered `todo__pause` (they are driven to completion
+    /// autonomously), while the rest of the todo tools stay offered.
+    #[tokio::test]
+    async fn child_context_is_offered_todo_tools_but_not_pause() {
+        let mut ctx = child_ctx_with_todo_tools();
 
         sync_agent_functions_to_ctx(&mut ctx).unwrap();
 
-        let functions = &ctx.tool_scope.functions;
-        assert!(!functions.contains("todo__pause"));
-        assert!(functions.contains("todo__init"));
-        assert!(functions.contains("todo__add"));
-        assert!(functions.contains("todo__done"));
-        assert!(functions.contains("todo__list"));
-        assert!(functions.contains("todo__clear"));
+        let names = selected_names(&ctx);
+        assert!(!names.iter().any(|n| n == "todo__pause"), "{names:?}");
+        for name in [
+            "todo__init",
+            "todo__add",
+            "todo__done",
+            "todo__remove",
+            "todo__list",
+            "todo__clear",
+        ] {
+            assert!(names.iter().any(|n| n == name), "{name} in {names:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn select_functions_withholds_todo_pause_from_a_child_with_a_session() {
+        let mut ctx = child_ctx_with_todo_tools();
+        ctx.session = Some(Session::default());
+
+        let names = selected_names(&ctx);
+        assert!(!names.iter().any(|n| n == "todo__pause"), "{names:?}");
+        assert!(names.iter().any(|n| n == "todo__init"), "{names:?}");
     }
 
     fn app_state_with_fixture_mcp_config() -> Arc<AppState> {
@@ -17729,7 +17740,7 @@ mod tests {
         crate::function::mesh::MESH_FUNCTION_PREFIX,
         crate::function::rag_query::RAG_FUNCTION_PREFIX,
         crate::function::skill::SKILL_FUNCTION_PREFIX,
-        TODO_FUNCTION_PREFIX,
+        crate::function::todo::TODO_FUNCTION_PREFIX,
     ];
     #[cfg(unix)]
     const ENVOY_BUNDLED_TOOLS: [&str; 3] = ["fs_read", "fs_grep", "fs_glob"];

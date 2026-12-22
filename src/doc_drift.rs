@@ -59,14 +59,15 @@ use crate::mesh::message::{
     Departure, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END, HELD_REPLY_FOR_DEPARTED,
     INBOX_FULL_TEXT_POINTER, KNOCKS_FULL_TEXT_POINTER, KNOCKS_NOT_KEPT_NOTE, PEER_LINE_MAX_CHARS,
     PEER_REQUEST_TIMEOUT, PENDING_FULL_TEXT_POINTER, SendError, answered_not_as_coyote,
-    held_sentence, left_mesh_hint_when, own_session_refusal, unanswered_path_request,
-    unreachable_cause, unreachable_head,
+    held_sentence, own_session_refusal, unanswered_path_request, unreachable_cause,
+    unreachable_head,
 };
 use crate::mesh::notify::mesh_notification;
 use crate::mesh::pending::{INBOUND_MAX_ENTRIES, PENDING_TTL, access_not_a_question};
 use crate::mesh::people::{Namer, People, YOU};
 use crate::mesh::request::{
-    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, request_remedy, short,
+    DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, left_mesh_hint_when,
+    request_remedy, short,
 };
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
@@ -11252,13 +11253,13 @@ mod mesh_docs {
                 && prompt_at < notice_at,
             "fn answer refuses an unknown id, judges the attachment, prints the block, prompts, then sends:\n{answer}"
         );
-        let completion = method_body("src/repl/mesh_completion.rs", "describe_question");
+        let completion = method_body("src/repl/mesh/completion.rs", "describe_question");
         assert!(
             completion.contains("\"{} . {name} ({}) . {age} . \\\"{question}\\\"\""),
             "describe_question's row literal moved:\n{completion}"
         );
         let cut = const_u64(
-            "src/repl/mesh_completion.rs",
+            "src/repl/mesh/completion.rs",
             "ANSWER_COMPLETION_QUESTION_CHARS",
         );
         assert!(
@@ -11695,7 +11696,7 @@ mod mesh_docs {
         );
         assert!(
             method_body(
-                "src/repl/mesh_completion.rs",
+                "src/repl/mesh/completion.rs",
                 "mesh_completion_escalated_questions"
             )
             .contains("describe_question("),
@@ -11703,7 +11704,7 @@ mod mesh_docs {
         );
         assert!(
             method_body(
-                "src/repl/mesh_completion.rs",
+                "src/repl/mesh/completion.rs",
                 "mesh_completion_asked_questions"
             )
             .contains("describe_question("),
@@ -12406,7 +12407,7 @@ mod mesh_docs {
     /// the row.
     #[test]
     fn the_commands_page_quotes_the_destination_completion_row_as_the_completer_renders_it() {
-        let literals = string_literals(&fn_body("src/repl/mesh_completion.rs", "destination_row"));
+        let literals = string_literals(&fn_body("src/repl/mesh/completion.rs", "destination_row"));
         for needle in [" . ", "heard {age}", "heard never"] {
             assert!(
                 literals.iter().any(|literal| literal.contains(needle)),
@@ -12414,7 +12415,7 @@ mod mesh_docs {
             );
         }
         let fetch_literals = string_literals(&method_body(
-            "src/repl/mesh_completion.rs",
+            "src/repl/mesh/completion.rs",
             "mesh_completion_fetch",
         ));
         assert!(

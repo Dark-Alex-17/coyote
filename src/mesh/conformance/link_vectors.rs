@@ -2,7 +2,7 @@
 //! slots and timeouts, response correlation, version marks and the sender's outcome for a
 //! refused knock or an unacknowledged message. The table is declared on every platform so its
 //! rows are listed on each; the executor runs over the loopback fixtures of
-//! `request::tests::network`, which are `#[cfg(unix)]`.
+//! `test_support::network`, which are `#[cfg(unix)]`.
 
 use super::{Kind, Listed};
 use crate::mesh::request::SizeBranch;
@@ -451,19 +451,19 @@ mod loopback {
     use crate::mesh::protocol::{
         Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION, VersionRefusal,
     };
-    use crate::mesh::request::network::{
-        REQUEST_FRAME_OVERHEAD, Recorder, Requester, Responder, SHORT_REQUEST_TIMEOUT, Script,
-        Stall, awaited_response_payloads, hanging_request, library_refused_oversize_request,
-        link_deadline, pair, request_body_of_encoded_len, request_on, request_sent_as,
-        request_went_as, response_body_of_encoded_len, response_payloads, short_options, timed_out,
-        timed_out_slow_request,
-    };
     use crate::mesh::request::{
         DEFAULT_REQUEST_TIMEOUT, MAX_CONCURRENT_INBOUND_REQUESTS, MAX_REQUEST_PAYLOAD_BYTES,
         RefusalCode, Reply, RequestError, RequestId, RequestOptions, ResponseFrame, STATUS_PATH,
         SizeBranch, open_link, request, request_frame, request_on_link, short,
     };
     use crate::mesh::session_destination_name;
+    use crate::mesh::test_support::network::{
+        REQUEST_FRAME_OVERHEAD, Recorder, Requester, Responder, SHORT_REQUEST_TIMEOUT, Script,
+        Stall, awaited_response_payloads, hanging_request, library_refused_oversize_request,
+        link_deadline, pair, request_body_of_encoded_len, request_on, request_sent_as,
+        request_went_as, response_body_of_encoded_len, response_payloads, short_options, timed_out,
+        timed_out_slow_request,
+    };
     use crate::mesh::test_support::{
         INTEROP_TIMEOUT, LEGACY_LINK_MTU, StartedRuntime, started_runtime_on, wait_until,
     };
