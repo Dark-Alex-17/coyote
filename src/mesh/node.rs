@@ -9,7 +9,7 @@ mod runtime;
 mod slot;
 mod tasks;
 // Tests that start a runtime are unix-only: they run on the loopback fixtures under
-// `test_support`, which have only been run on unix so far. Lifting that gate is future work.
+// `test_support`, which have only been run on unix so far.
 #[cfg(test)]
 mod tests;
 mod watcher;
@@ -238,8 +238,7 @@ use tokio_util::sync::CancellationToken;
 /// except that the joins and the drain always keep `POST_STOP_GRACE` after the stop
 /// returns (the library's stop has its own budget of the same length, so it can use the
 /// whole window); `start` gives registering the destination one, and `abandon_start`
-/// bounds its unwinding with it. The request-layer tests bound their own teardown with it
-/// too.
+/// bounds its unwinding with it.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What the TCP client joins and the request handler drain keep after the transport's stop
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.

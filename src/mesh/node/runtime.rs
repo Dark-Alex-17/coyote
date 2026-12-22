@@ -1192,9 +1192,7 @@ impl MeshRuntime {
     }
 
     /// Human labels of the connected interfaces, in config order. A pending interface
-    /// joins the list when the interface watcher sees it come up; `mesh.started` fired once
-    /// at install with the kinds connected then and nothing refires on a later connect,
-    /// so a hook consumer learns of it only through `.mesh config show`.
+    /// joins the list when the interface watcher sees it come up.
     #[cfg(all(test, unix))]
     pub(crate) fn interfaces(&self) -> Vec<String> {
         self.connected_interfaces()
@@ -2322,7 +2320,6 @@ impl MeshRuntime {
         *self.identity_lock.lock() = None;
         let instance_id = state.instance_id.clone();
         let destination_hex = state.hash.to_hex_string();
-        // Nothing past this point needs the destination.
         drop(state);
         persist_tables(&self.peers, &self.propagation_nodes, PersistTrigger::Stop).await;
         debug!(

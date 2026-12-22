@@ -124,7 +124,6 @@ impl fmt::Display for InterfaceState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceStatus {
     pub label: String,
-    /// The rnsd endpoint the node dials.
     pub endpoint: String,
     pub state: InterfaceState,
 }
