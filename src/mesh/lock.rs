@@ -162,7 +162,6 @@ pub(super) fn acquire_mesh_lock(
 /// What `open_and_lock` does while another handle holds the lock.
 #[derive(Clone, Copy)]
 pub(crate) enum LockWaitKind {
-    /// Waits for as long as it is held.
     Blocking,
     /// Gives up at once with `LockFileFailure::Held`.
     Try,

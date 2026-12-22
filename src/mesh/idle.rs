@@ -180,10 +180,9 @@ impl OtherNames {
 /// to one the prompt already shows is counted as a repeat rather than printed again.
 /// Repeats are counted per remembered line: one summary per repeated line, each with its
 /// own count; the line's words are not repeated. The memory holds at most
-/// `IDLE_COALESCE_MAX_DELIVERED_LINES` lines and is
-/// cleared by the flush, which the driver runs within one tick of anything being
-/// remembered; a repeat is therefore only ever folded against a line shown in the last
-/// tick.
+/// `IDLE_COALESCE_MAX_DELIVERED_LINES` lines and is cleared by the flush, which the
+/// driver runs within one tick of anything being remembered; a repeat is therefore only
+/// ever folded against a line shown in the last tick.
 #[derive(Default)]
 pub(crate) struct Coalescer {
     folded: BTreeMap<String, usize>,

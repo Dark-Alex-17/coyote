@@ -53,7 +53,6 @@ pub(crate) trait KeyedRecord: StoreRecord {
 /// How a mutation waits on `<path>.lock` while another process holds it.
 #[derive(Clone, Copy)]
 pub(crate) enum LockWait {
-    /// For as long as it takes.
     Blocking,
 }
 
