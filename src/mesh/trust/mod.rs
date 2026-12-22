@@ -423,8 +423,8 @@ impl OriginJudgement<'_> {
     }
 
     /// Asks `note_key_change` for the owner line when the judgement's `Mark` says it is
-    /// due. The caller names the identity and instance as it always has; the instant is
-    /// the one the verdict was judged at, so the line sees the peer table the verdict saw.
+    /// due, at the instant the verdict was judged at, so the line sees the peer table the
+    /// verdict saw.
     pub(crate) fn mark(&self, identity_hash: &str, name_hash: &str) {
         let OriginVerdict {
             verdict,
@@ -2857,9 +2857,9 @@ mod tests {
 
     /// Every production compare of a typed address hash, of a destination against the one
     /// an identity derives, or of a presence holder or a `*_identity` hex string against
-    /// another identity, in the `trust` and `message` modules (the latter holds none
-    /// today), goes through `same_hash` or `ct_eq`, never through `==` or `!=`. Each
-    /// module is read whole, its child files included. The holder of an instance is an
+    /// another identity, in the `trust` and `message` modules, goes through `same_hash`
+    /// or `ct_eq`, never through `==` or `!=`. Each module is read whole, its child
+    /// files included. The holder of an instance is an
     /// identity hash wherever it is compared, on the verdict rung that refuses a presenter
     /// and in the sweep a block runs over the memos, so `holder` is a subject on its own.
     /// Keyed lookups of a hash the peer already knows (the knock cache, the peer table)
@@ -4457,7 +4457,7 @@ mod tests {
         assert!(!err.contains("upgrade Coyote"), "{err}");
     }
 
-    /// A `trust.yaml` the pre-SCOPE build wrote (a well-formed version-1 file whose
+    /// A `trust.yaml` an older build wrote (a well-formed version-1 file whose
     /// destination hashes derive from the old application name) is refused with a clear
     /// message, never opened as an empty trust list.
     #[test]
@@ -7311,8 +7311,6 @@ mod tests {
         assert!(!tmp.path.join("mesh").exists());
     }
 
-    /// The observer tests drive the store's mutation API directly; no REPL command is
-    /// involved.
     #[test]
     fn trust_identity_fires_granted_once_and_an_update_fires_nothing() {
         let fx = Fixture::new("trust-hook-identity");
