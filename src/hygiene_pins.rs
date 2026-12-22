@@ -1366,11 +1366,17 @@ fn scope_drift_compares_added_files_with_the_attributed_set() {
     fixture_commit(root, "attributed and ignored additions");
     assert_eq!(scope_drift(root), (vec![], vec![]));
 
-    fixture_add(root, &[("src/repl/b.rs", "// b\n")]);
-    fixture_commit(root, "an unattributed addition");
+    fixture_add(
+        root,
+        &[("tests/mesh_b.rs", "// b\n"), ("src/repl/c.rs", "// c\n")],
+    );
+    fixture_commit(
+        root,
+        "unattributed additions inside and outside the owned roots",
+    );
     assert_eq!(
         scope_drift(root),
-        (vec!["src/repl/b.rs".to_string()], vec![])
+        (vec!["tests/mesh_b.rs".to_string()], vec![])
     );
 
     let with_readme = format!("{attributes}/README.md {ATTRIBUTE}\n");
@@ -1379,7 +1385,7 @@ fn scope_drift_compares_added_files_with_the_attributed_set() {
     assert_eq!(
         scope_drift(root),
         (
-            vec!["src/repl/b.rs".to_string()],
+            vec!["tests/mesh_b.rs".to_string()],
             vec!["README.md".to_string()]
         )
     );
@@ -1422,11 +1428,12 @@ fn every_attribute_pattern_matches_a_tracked_file() {
     );
 }
 
-/// The attributed set is exactly the files added since `origin/main` outside `docs/` and
-/// `examples/`, plus the CI workflow. `--no-renames` keeps a branch-added file classed as
+/// Every file added since `origin/main` under `OWNED_ROOTS` outside `docs/` and
+/// `examples/`, and the CI workflow, carries the attribute, and no other attributed file
+/// exists unless the branch added it. `--no-renames` keeps a branch-added file classed as
 /// an addition whatever the user's `diff.renames` setting would otherwise pair it with.
 #[test]
-fn the_attributed_set_is_the_three_dot_diff_minus_docs_and_examples() {
+fn the_attributed_set_covers_the_owned_roots_added_since_main() {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
     if let Err(reason) = origin_main_predates_the_pins(root) {
         println!("{reason}; skipping the diff check");
@@ -1439,9 +1446,140 @@ fn the_attributed_set_is_the_three_dot_diff_minus_docs_and_examples() {
     );
 }
 
-/// The files added since `origin/main` outside `docs/` and `examples/`, plus the CI
-/// workflow, compared with the attributed set: (required but not attributed, attributed
-/// but not required).
+/// The roots whose branch-added files must carry the attribute. The branch also carries
+/// work outside the mesh that the hygiene pins do not cover, so an added file joins the
+/// required set only under one of these. An entry is an exact path, a `dir/**` tree or a
+/// prefix ending in `*`.
+const OWNED_ROOTS: &[&str] = &[
+    "/LICENSE-BSD-3-Clause",
+    "/LICENSE-GPL-2.0",
+    "assets/envoy/config.yaml",
+    "assets/envoy/tools.py",
+    "scripts/image-smoke.sh",
+    "scripts/mesh*",
+    "scripts/reticulum.config.tmpl",
+    "src/config/envoy.rs",
+    "src/config/envoy_tools_tests.rs",
+    "src/config/mesh_*",
+    "src/config/notices.rs",
+    "src/config/reserved_agents.rs",
+    "src/doc_drift.rs",
+    "src/function/mesh/**",
+    "src/hygiene_pins.rs",
+    "src/mesh/**",
+    "src/repl/idle.rs",
+    "src/repl/idle/context_target.rs",
+    "src/repl/mesh*",
+    "src/repl/printer.rs",
+    "src/source_scan.rs",
+    "src/tui/mesh_*",
+    "src/tui/notice_center.rs",
+    "src/tui/notices.rs",
+    "src/tui/tests/mesh_host.rs",
+    "src/tui/tests/notices.rs",
+    "src/tui/tests/snapshots/coyote__tui__tests__fading_*",
+    "src/tui/tests/snapshots/coyote__tui__tests__muted_footer_*",
+    "src/tui/tests/snapshots/coyote__tui__tests__narrow_footer_*",
+    "src/tui/tests/snapshots/coyote__tui__tests__needs_you_*",
+    "src/tui/tests/snapshots/coyote__tui__tests__notice*",
+    "src/tui/tests/snapshots/coyote__tui__tests__toast_more_*",
+    "src/tui/tests/snapshots/coyote__tui__tests__under_60_*",
+    "src/utils/untrusted_content.rs",
+    "src/utils/windows_acl.rs",
+    "tests/ci_workflow_invariants.rs",
+    "tests/docker_entrypoint_script.rs",
+    "tests/envoy_repl.rs",
+    "tests/fixtures/mesh-*",
+    "tests/installer_script.rs",
+    "tests/mesh_*",
+    "tests/scripts_pins.rs",
+    "tests/support/**",
+];
+
+/// Whether `path` falls under one of `roots`; a leading `/` anchors an entry as in
+/// `.gitattributes` and changes nothing here, since every path is root-relative.
+fn is_owned(path: &str, roots: &[&str]) -> bool {
+    roots.iter().any(|root| {
+        let root = root.strip_prefix('/').unwrap_or(root);
+        match root.strip_suffix("**").or_else(|| root.strip_suffix('*')) {
+            Some(prefix) => path.starts_with(prefix),
+            None => path == root,
+        }
+    })
+}
+
+/// The added files under `owned` outside `docs/` and `examples/`, plus the CI workflow,
+/// compared with the attributed set: (required but not attributed, attributed but not
+/// added outside `docs/` and `examples/`).
+fn drift(
+    added: impl IntoIterator<Item = String>,
+    attributed: &BTreeSet<String>,
+    owned: &[&str],
+) -> (Vec<String>, Vec<String>) {
+    let mut added: BTreeSet<String> = added
+        .into_iter()
+        .filter(|path| !path.starts_with("docs/") && !path.starts_with("examples/"))
+        .collect();
+    added.insert(CI_WORKFLOW.to_string());
+    let missing = added
+        .iter()
+        .filter(|path| path.as_str() == CI_WORKFLOW || is_owned(path, owned))
+        .filter(|path| !attributed.contains(*path))
+        .cloned()
+        .collect();
+    let extra = attributed.difference(&added).cloned().collect();
+    (missing, extra)
+}
+
+#[test]
+fn drift_ignores_an_added_file_outside_the_owned_roots() {
+    let added = ["src/tui/popup.rs", "scripts/record-demos/x.json"].map(String::from);
+    let attributed = BTreeSet::from([CI_WORKFLOW.to_string()]);
+    assert_eq!(
+        drift(added, &attributed, &["src/mesh/**"]),
+        (vec![], vec![])
+    );
+}
+
+#[test]
+fn drift_reports_an_owned_added_file_without_the_attribute_as_missing() {
+    let attributed = BTreeSet::from([CI_WORKFLOW.to_string()]);
+    assert_eq!(
+        drift(
+            ["src/mesh/new.rs".to_string()],
+            &attributed,
+            &["src/mesh/**"]
+        ),
+        (vec!["src/mesh/new.rs".to_string()], vec![])
+    );
+}
+
+#[test]
+fn drift_reports_an_attributed_file_the_branch_did_not_add_as_extra() {
+    let attributed = BTreeSet::from([CI_WORKFLOW.to_string(), "README.md".to_string()]);
+    assert_eq!(
+        drift(Vec::new(), &attributed, &["src/mesh/**"]),
+        (vec![], vec!["README.md".to_string()])
+    );
+}
+
+#[test]
+fn is_owned_matches_exact_paths_trees_and_prefixes() {
+    let roots = ["/LICENSE-GPL-2.0", "src/mesh/**", "tests/mesh_*"];
+    for path in [
+        "LICENSE-GPL-2.0",
+        "src/mesh/node/tests.rs",
+        "tests/mesh_relay.rs",
+    ] {
+        assert!(is_owned(path, &roots), "{path}");
+    }
+    for path in ["LICENSE-GPL-2.0.bak", "src/meshy.rs", "tests/mesh.rs"] {
+        assert!(!is_owned(path, &roots), "{path}");
+    }
+}
+
+/// The files added since `origin/main` compared with the attributed set through `drift`
+/// over `OWNED_ROOTS`.
 fn scope_drift(root: &Path) -> (Vec<String>, Vec<String>) {
     let added = git(
         root,
@@ -1455,15 +1593,7 @@ fn scope_drift(root: &Path) -> (Vec<String>, Vec<String>) {
         ],
     )
     .expect("git diff");
-    let mut required: BTreeSet<String> = nul_separated(&added)
-        .into_iter()
-        .filter(|path| !path.starts_with("docs/") && !path.starts_with("examples/"))
-        .collect();
-    required.insert(CI_WORKFLOW.to_string());
-    let attributed = attributed_paths(root);
-    let missing = required.difference(&attributed).cloned().collect();
-    let extra = attributed.difference(&required).cloned().collect();
-    (missing, extra)
+    drift(nul_separated(&added), &attributed_paths(root), OWNED_ROOTS)
 }
 
 /// Every file any declared pattern matches carries the attribute, whether the pattern is
