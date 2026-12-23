@@ -882,10 +882,6 @@ impl InboundStore {
     /// Marks the turn for the steer filed under `id` begun, under the store's lock;
     /// `true` only for the call that did, so one steer gets at most one turn. `false`
     /// when a turn was already claimed, the record carries no steer, or it is gone.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "claimed when a steer turn begins")
-    )]
     pub(crate) fn claim_turn(&self, id: &str) -> Result<bool> {
         let claimed = self.file.with_locked_if_exists(|mut records| {
             let mark = records
