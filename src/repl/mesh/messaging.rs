@@ -1779,7 +1779,7 @@ fn asked_elsewhere(ctx: &RequestContext, id: &str, now: SystemTime) -> Option<an
         .into_iter()
         .find(|(ask, _)| ask.record.id == id)?;
     let (noun, verb, only) = match ask.record.kind {
-        CorrelationKind::Ask => (
+        CorrelationKind::Ask | CorrelationKind::Task => (
             "Question ",
             "asked",
             ", and only the session that asked it can collect the reply or follow up",

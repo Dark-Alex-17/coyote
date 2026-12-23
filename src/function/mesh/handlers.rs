@@ -659,19 +659,23 @@ async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Va
                 });
             }
         };
-        if outcome != WaitOutcome::Pending {
+        if !matches!(outcome, WaitOutcome::Pending | WaitOutcome::Accepted) {
             break outcome;
         }
         if let Some(queue) = ctx.root_escalation_queue()
             && queue.has_pending()
         {
-            return json!({
+            let mut pending = json!({
                 "status": "pending",
                 "id": id,
                 "next_action": collect_next_action(id),
                 "pending_escalations": queue.pending_summary(),
                 "message": "The question is still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again.",
             });
+            if outcome == WaitOutcome::Accepted {
+                pending["disposition"] = json!("accepted");
+            }
+            return pending;
         }
         if tokio::time::Instant::now() >= deadline {
             break outcome;
@@ -717,6 +721,13 @@ async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Va
             "id": id,
             "next_action": collect_next_action(id),
             "message": "That session's user has been asked; the question stays open. Collect again later.",
+        }),
+        WaitOutcome::Accepted => json!({
+            "status": "pending",
+            "id": id,
+            "disposition": "accepted",
+            "next_action": collect_next_action(id),
+            "message": "The task was accepted and is still running; you will get a system_notifications entry when its result lands. Continue with other work or collect again.",
         }),
         WaitOutcome::Unknown => asked_by_another_session(ctx, id).unwrap_or_else(|| {
             json!({

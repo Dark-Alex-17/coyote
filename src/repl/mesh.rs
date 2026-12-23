@@ -3693,7 +3693,7 @@ impl QuestionRow {
     ) -> Self {
         let mut row = Self::outbound(record, name);
         let line = match record.kind {
-            CorrelationKind::Ask => {
+            CorrelationKind::Ask | CorrelationKind::Task => {
                 format!(
                     "{} . {COLLECT_FROM_THAT_SESSION}",
                     asked_by(ASKED_LABEL, asker)
@@ -3722,6 +3722,7 @@ impl QuestionRow {
             PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,
             PendingState::Open => OUTBOUND_OPEN,
             PendingState::Escalated => OUTBOUND_ESCALATED,
+            PendingState::Accepted => OUTBOUND_ACCEPTED,
             PendingState::Answered => AWAITING_THE_MODEL,
         };
         Self {
@@ -3783,6 +3784,7 @@ pub(crate) const FOLLOW_UP_FROM_THAT_SESSION: &str = "follow up from that sessio
 pub(crate) const OUTBOUND_NO_REPLY_YET: &str = "no reply yet";
 pub(crate) const OUTBOUND_OPEN: &str = "open";
 pub(crate) const OUTBOUND_ESCALATED: &str = "escalated: that session's user has been asked";
+pub(crate) const OUTBOUND_ACCEPTED: &str = "accepted, awaiting the result";
 pub(crate) const INBOUND_AWAITING: &str = "awaiting your answer";
 pub(crate) const ACCESS_REQUEST_STATE: &str = "access request";
 pub(crate) const ASKED_LABEL: &str = "asked";

@@ -2465,6 +2465,84 @@ async fn collect_returns_early_with_the_pending_escalations_and_keeps_the_questi
     assert!(ctx.app.mesh.correlations().is_open("q1"));
 }
 
+#[tokio::test]
+async fn collect_reports_an_accepted_task_as_pending_then_returns_its_result() {
+    let ctx = plain_ctx();
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_correlation(&slot, "t1", CorrelationKind::Task);
+    slot.deliver_peer(PeerMessage::new(RawPeerMessage {
+        disposition: Some(Disposition::Accepted),
+        ..raw_message(PeerKind::Reply, "r-accepted", Some("t1"))
+    }));
+
+    let pending = handle_collect(&ctx, &json!({"id": "t1", "timeout_secs": 1}))
+        .await
+        .unwrap();
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert_eq!(pending["id"], "t1");
+    assert_eq!(pending["disposition"], "accepted");
+    assert_eq!(pending["next_action"], "mesh__collect --id t1");
+    assert_eq!(
+        pending["message"],
+        "The task was accepted and is still running; you will get a system_notifications entry when its result lands. Continue with other work or collect again.",
+        "{pending}"
+    );
+    assert_eq!(
+        slot.correlations().get("t1").unwrap().record.state,
+        PendingState::Accepted
+    );
+
+    let deliver_to = Arc::clone(&slot);
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        deliver_to.deliver_peer(PeerMessage::new(RawPeerMessage {
+            disposition: Some(Disposition::Failed),
+            ..raw_message(PeerKind::Reply, "r-failed", Some("t1"))
+        }));
+    });
+    let replied = handle_collect(&ctx, &json!({"id": "t1", "timeout_secs": 10}))
+        .await
+        .unwrap();
+    assert_eq!(
+        replied["status"], "replied",
+        "an accepted task keeps waiting for its result: {replied}"
+    );
+    assert_eq!(replied["id"], "t1");
+    assert_eq!(replied["disposition"], "failed");
+    assert_eq!(replied["thread"], "t1");
+    assert_eq!(replied["reply"]["message_id"], "r-failed");
+    assert!(slot.correlations().get("t1").is_none(), "collected");
+}
+
+#[tokio::test]
+async fn collect_returns_early_for_pending_escalations_naming_an_accepted_task() {
+    let mut ctx = plain_ctx();
+    open_correlation(&ctx.app.mesh, "t1", CorrelationKind::Task);
+    ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
+        disposition: Some(Disposition::Accepted),
+        ..raw_message(PeerKind::Reply, "r-accepted", Some("t1"))
+    }));
+    let queue = ctx.ensure_root_escalation_queue();
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    queue.submit(EscalationRequest {
+        id: "esc_1".into(),
+        from_agent_id: "a1".into(),
+        from_agent_name: "explore".into(),
+        question: "What do?".into(),
+        options: None,
+        reply_tx,
+    });
+
+    let pending = handle_collect(&ctx, &json!({"id": "t1", "timeout_secs": 10}))
+        .await
+        .unwrap();
+
+    assert_eq!(pending["status"], "pending", "{pending}");
+    assert_eq!(pending["disposition"], "accepted", "{pending}");
+    assert_eq!(pending["pending_escalations"][0]["escalation_id"], "esc_1");
+    assert!(ctx.app.mesh.correlations().is_open("t1"));
+}
+
 #[test]
 fn collect_requires_an_id_and_caps_the_timeout() {
     let ctx = plain_ctx();
