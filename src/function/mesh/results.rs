@@ -48,11 +48,12 @@ fn peer_side_fields(result: &mut Value, decline: &PeerDecline) {
     result[PEER_SIDE_REMEDY] = json!(decline.to_string());
 }
 
-/// What a result calls a session beside its hashes, read once per result. `user` and
-/// `session` are bare and only ever local words: `you`, an alias the owner set, one of
-/// your own session names, or a short hash. A name the peer advertised for itself on its
-/// card is the peer's free text, so when the person at the keyboard sees it in place of a
-/// local word it comes only inside the peer's fence, as `advertised_names`.
+/// What a result calls a session beside its user ID and session address, read once per
+/// result. `user` and `session` are bare and only ever local words: `you`, an alias the
+/// owner set, one of your own session names, or a short user ID or short address. A name
+/// the peer advertised for itself on its card is the peer's free text, so when the person
+/// at the keyboard sees it in place of a local word it comes only inside the peer's fence,
+/// as `advertised_names`.
 pub(super) struct Naming {
     pub(super) owner: Namer,
     pub(super) shown: Namer,
@@ -116,8 +117,8 @@ impl Naming {
 }
 
 /// `text` with its opening `lead`, the words that stand for the session, replaced by the
-/// session's local `<user> / <session>` name and its full session hash; `text` as it is
-/// when it does not open on `lead`.
+/// session's local `<user> / <session>` name and its full session address; `text` as it
+/// is when it does not open on `lead`.
 pub(super) fn session_led(text: &str, lead: &str, who: &Who, destination: &str) -> String {
     match session_tail(text, lead) {
         Some(tail) => format!("{who} (session address {destination}){tail}"),
@@ -127,8 +128,8 @@ pub(super) fn session_led(text: &str, lead: &str, who: &Who, destination: &str) 
 
 /// `send_error` for a failure that names the session it was sent to: a session that is
 /// not trusted, cannot be reached, is busy or left with no propagation node to hold the
-/// message is named by `<user> / <session>` and its session hash rather than by the hash
-/// or its own names alone, and the result carries the names.
+/// message is named by `<user> / <session>` and its session address rather than by the
+/// address or its own names alone, and the result carries the names.
 pub(super) fn named_send_error(err: &SendError, naming: &Naming, identity: Option<&str>) -> Value {
     let mut result = send_error(err);
     let Some((destination, lead)) = err.session_lead() else {
@@ -206,8 +207,8 @@ pub(super) fn card_value(card: &StatusCard, destination: &str, now_unix: u64) ->
 }
 
 /// One recipient's row of a broadcast result: a reason that opens on the session is
-/// opened on its local `<user> / <session>` name and session hash instead, and the row
-/// carries the names.
+/// opened on its local `<user> / <session>` name and session address instead, and the
+/// row carries the names.
 pub(super) fn recipient_row(
     report: &RecipientReport,
     naming: &Naming,

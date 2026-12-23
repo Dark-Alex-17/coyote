@@ -60,7 +60,7 @@ const FROM_SELF_SENTENCE: &str = "Entries your own session filed (its envoy's re
 /// Swallows the human-facing lines so a delivery in a test writes nothing to stderr.
 struct NoopSink;
 
-/// `fetch_result` for a session no alias names, which reads as its short hash.
+/// `fetch_result` for a session no alias names, which reads as its short address.
 async fn fetch_result(
     peer: &str,
     path: &str,
@@ -3698,8 +3698,8 @@ fn an_access_request_outcome_maps_to_pending_granted_or_refused() {
 }
 
 /// A peer's `NoAccess` is `refused` from every builder, send, fetch and access alike,
-/// and adds a `next_action` that says the fix is on the peer's side and that the knock
-/// is already filed; no other error gets one.
+/// and adds a `next_action` that says the fix is on the peer's side and that the request
+/// to be trusted already reached them; no other error gets one.
 #[test]
 fn a_peer_that_has_not_trusted_this_instance_adds_a_next_action_to_each_error_builder() {
     let refusal =
@@ -5411,9 +5411,9 @@ mod with_a_node {
         );
     }
 
-    /// Every tool that answers about one session names it the same way beside its
-    /// hashes: the alias the owner set for its user bare, the session name it
-    /// advertised only inside its fence.
+    /// Every tool that answers about one session names it the same way beside its user
+    /// ID and session address: the alias the owner set for its user bare, the session
+    /// name it advertised only inside its fence.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn every_tool_names_the_session_by_user_and_session_beside_its_hashes() {
@@ -6009,9 +6009,8 @@ mod with_a_node {
     /// field is an instruction or the end marker of the fence it will be read in, and
     /// the identifiers are the fence's own markers (the begin marker as the display
     /// name, which fits its cap, and the end marker as a cap, cut to the cap's length)
-    /// or carry terminal escapes and
-    /// an invisible selector. Nothing is cleaned on the way out: the wire carries the
-    /// bytes as written and the requester is on its own.
+    /// or carry terminal escapes and an invisible selector. Nothing is cleaned on the
+    /// way out: the wire carries the bytes as written and the requester is on its own.
     struct HostileCard {
         forged_begin: String,
         forged_end: String,
@@ -6142,9 +6141,9 @@ mod with_a_node {
 
         // The whole result as the model receives it: one end marker after a line break
         // (the real one) among the objective's, the goal's and its own, and the cap's
-        // cut one never after a line break either; one
-        // begin marker before a line break (the real one) beside the display name's,
-        // none after one; and no escape byte anywhere.
+        // cut one never after a line break either; one begin marker before a line break
+        // (the real one) beside the display name's, none after one; and no escape byte
+        // anywhere.
         let serialised = result.to_string();
         let unquoted_end = format!("\\n{forged_end}");
         assert_eq!(serialised.matches(&unquoted_end).count(), 1, "{serialised}");
@@ -6466,7 +6465,7 @@ mod with_a_node {
 
         /// With sessions `a` and `temp` running on one cache dir, `a`'s `mesh__peers`
         /// row for temp's destination carries `"user": "you"` and `"session": "temp"`,
-        /// and a foreign peer's row reads as its short hashes.
+        /// and a foreign peer's row reads as its short user ID and short address.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
         async fn an_own_running_session_row_names_its_session() {
@@ -6525,8 +6524,9 @@ mod with_a_node {
 
             /// A peer table row pairing one of this node's registered destinations with
             /// another identity is a sighting this node cannot vouch for, so it names
-            /// no session of yours and reads as its short hashes. `temp` does not
-            /// announce, so the only sighting of its destination is the forged one.
+            /// no session of yours and reads as its short user ID and short address.
+            /// `temp` does not announce, so the only sighting of its destination is the
+            /// forged one.
             #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
             #[serial]
             async fn an_own_destination_announced_by_another_identity_reads_as_its_short_hashes() {
@@ -6757,7 +6757,7 @@ mod with_a_node {
     }
 
     /// A send to a short or otherwise partial `to` is refused as the wrong argument,
-    /// asking for the full session hash, never as an untrusted session; nothing is
+    /// asking for the full session address, never as an untrusted session; nothing is
     /// sent or opened.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
@@ -6786,9 +6786,9 @@ mod with_a_node {
         started.relay_handle.abort();
     }
 
-    /// Every tool that names a session takes its full hash: ask, list, fetch and
+    /// Every tool that names a session takes its full address: ask, list, fetch and
     /// request_access answer a short `to` or `peer` as mesh__send does, asking for the
-    /// full session hash, never as an untrusted session, and open nothing.
+    /// full session address, never as an untrusted session, and open nothing.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn every_tool_asks_a_short_hash_for_the_full_session_hash() {
@@ -9114,7 +9114,7 @@ mod with_a_node {
     /// A peer whose own gate knows this node's identity but has not trusted the
     /// instance asking answers `NoAccess` on the wire. Every tool that asks it says in
     /// `message` which side has to act, in the one wording: the peer by its announced
-    /// name and short hash, this node by the full destination the peer's owner would
+    /// name and short address, this node by the full address the peer's owner would
     /// trust, and the fact that this node does trust the peer; `kind` and
     /// `next_action` are the same on each, and the bare wire code never shows. The
     /// local label stays `trusted`, which is what the parenthetical claims. A hostile
@@ -10914,7 +10914,7 @@ mod with_a_node {
         started.relay_handle.abort();
     }
 
-    /// A peer value that is not a session hash names no session that could be heard,
+    /// A peer value that is not a session address names no session that could be heard,
     /// so the refusal does not tell the model to wait until it has been. The tools turn
     /// such a value away before the trust gate, so the gate is called directly.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

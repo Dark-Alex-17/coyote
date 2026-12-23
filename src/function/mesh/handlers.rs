@@ -152,8 +152,8 @@ pub(super) fn collect_timeout(args: &Value) -> Result<Duration> {
 /// destination. Every miss it rules out unasked is the same immediate `not_trusted`
 /// envelope, the same kind and fields, so a caller learns nothing about which. The
 /// naming fields are in your own words, as `mesh__peers` already shows them, and the
-/// hint text says whether a well-formed session hash has been heard. This session's
-/// own hash is an immediate `own_session` envelope, with or without a row for it. The
+/// hint text says whether a well-formed session address has been heard. This session's
+/// own address is an immediate `own_session` envelope, with or without a row for it. The
 /// flag returned with the row says this call sent the path request that filed it, so
 /// the link that follows is a first contact.
 pub(super) async fn trusted_peer(
@@ -487,7 +487,7 @@ pub(super) async fn handle_send(
     }
 }
 
-/// A `to` or `peer` that is not a full session hash names no session the call could
+/// A `to` or `peer` that is not a full session address names no session the call could
 /// check trust for, so it is refused as the wrong argument rather than as an untrusted
 /// session; `nothing` says what did not happen.
 fn not_a_session_hash(field: &str, value: &str, nothing: &str) -> Value {
@@ -810,10 +810,10 @@ pub(super) fn collected_by_another_call(id: &str) -> Value {
 /// inbox for the person at the keyboard, grouped by sender and thread in first-seen
 /// order, since a thread id is the peer's own text and one peer must not file into
 /// another's conversation, and the questions of ours whose answer waits to be collected
-/// or whose peer has asked its human. A peer's `title`,
-/// `content`, `fields` and text and data parts are gathered into one fenced `text` block
-/// per message before the model reads them. Entries this node filed itself, its envoy's
-/// reply or one typed with `.mesh envoy answer`, carry `from_self: true`.
+/// or whose peer has asked its human. A peer's `title`, `content`, `fields` and text and
+/// data parts are gathered into one fenced `text` block per message before the model
+/// reads them. Entries this node filed itself, its envoy's reply or one typed with
+/// `.mesh envoy answer`, carry `from_self: true`.
 pub(super) fn handle_check_inbox(slot: &MeshSlot) -> Value {
     let (envelopes, dropped) = slot.peer_inbox().read_for_model();
     let naming = Naming::of(slot);
