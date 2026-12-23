@@ -244,6 +244,7 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 pub(super) fn show_config(ctx: &RequestContext) {
     let node = ctx.app.mesh.get();
     let mut rows = mesh_settings_rows(&ctx.app.config.mesh);
+    rows.push((SESSION_STEERING_ROW.to_string(), session_steering_text(ctx)));
     match node {
         Some(runtime) => {
             rows.push((

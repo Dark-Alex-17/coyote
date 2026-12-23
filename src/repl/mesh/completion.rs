@@ -49,6 +49,7 @@ mod mesh_path {
     pub(super) const STEERING_REVOKE: (&str, &str) = ("steering", "revoke");
     pub(super) const STEERING_EXCLUDE: (&str, &str) = ("steering", "exclude");
     pub(super) const STEERING_INCLUDE: (&str, &str) = ("steering", "include");
+    pub(super) const STEERING_AUTONOMOUS: (&str, &str) = ("steering", "autonomous");
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
@@ -86,6 +87,7 @@ mod mesh_path {
         STEERING_REVOKE,
         STEERING_EXCLUDE,
         STEERING_INCLUDE,
+        STEERING_AUTONOMOUS,
         MESSAGING_SEND,
         MESSAGING_BROADCAST,
         MESSAGING_INBOX,
@@ -1078,6 +1080,7 @@ impl RequestContext {
                 map_completion_values(vec!["--this-session"])
             }
             (mesh_path::STEERING_INCLUDE, ["session", _]) => self.mesh_completion_exclusions(),
+            (mesh_path::STEERING_AUTONOMOUS, [_]) => map_completion_values(vec!["on", "off"]),
             (mesh_path::ENVOY_ANSWER, [_]) => {
                 self.mesh_completion_escalated_questions("envoy answer", SystemTime::now())
             }
@@ -4025,12 +4028,24 @@ mod tests {
         };
         assert_eq!(
             values(&["steering", ""]),
-            ["grant ", "revoke ", "exclude ", "include ", "list "]
+            [
+                "grant ",
+                "revoke ",
+                "exclude ",
+                "include ",
+                "list ",
+                "on ",
+                "off ",
+                "autonomous "
+            ]
         );
         assert_eq!(values(&["steering", "grant", ""]), ["user "]);
         assert_eq!(values(&["steering", "revoke", ""]), ["user "]);
         assert_eq!(values(&["steering", "exclude", ""]), ["session "]);
         assert_eq!(values(&["steering", "include", ""]), ["session "]);
+        assert_eq!(values(&["steering", "autonomous", ""]), ["on", "off"]);
+        assert!(values(&["steering", "on", ""]).is_empty());
+        assert!(values(&["steering", "off", ""]).is_empty());
         assert_eq!(
             values(&["steering", "grant", "user", "x", ""]),
             ["--max-per-hour "]

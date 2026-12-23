@@ -961,7 +961,7 @@ impl Session {
         self.steering.as_ref()
     }
 
-    pub fn set_steering(&mut self, value: Option<SessionSteering>) {
+    pub(super) fn set_steering(&mut self, value: Option<SessionSteering>) {
         if self.steering != value {
             self.steering = value;
             self.dirty = true;

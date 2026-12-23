@@ -142,19 +142,10 @@ fn no_model_callable_tool_reaches_steering() {
     }
 }
 
-/// The steering writers of the trust store have no production caller outside the store
-/// and these verbs, so only the owner's own commands change a grant or an exclusion.
-#[test]
-fn only_the_steering_verbs_call_the_steering_writers() {
-    let writers = [
-        "grant_steering",
-        "revoke_steering",
-        "exclude_destination",
-        "include_destination",
-    ];
+/// Every production call of a method in `writers` from a file `allowed` refuses, as
+/// `path:line: method`; the steering verbs must call each of them.
+fn writer_calls_outside(writers: &[&str], allowed: impl Fn(&str) -> bool) -> Vec<String> {
     let root = Path::new(env!("CARGO_MANIFEST_DIR"));
-    let allowed =
-        |path: &str| path.starts_with("src/mesh/trust/") || path == "src/repl/mesh/steering.rs";
     let mut callers = Vec::new();
     let mut read = 0;
     for path in source_scan::rust_files(&[&root.join("src")]) {
@@ -180,5 +171,31 @@ fn only_the_steering_verbs_call_the_steering_writers() {
             "the verbs call {writer}"
         );
     }
+    callers
+}
+
+/// The steering writers of the trust store have no production caller outside the store
+/// and these verbs, so only the owner's own commands change a grant or an exclusion.
+#[test]
+fn only_the_steering_verbs_call_the_steering_writers() {
+    let callers = writer_calls_outside(
+        &[
+            "grant_steering",
+            "revoke_steering",
+            "exclude_destination",
+            "include_destination",
+        ],
+        |path| path.starts_with("src/mesh/trust/") || path == "src/repl/mesh/steering.rs",
+    );
+    assert!(callers.is_empty(), "{}", callers.join("\n"));
+}
+
+/// A session's steering settings change only through these verbs, so no tool or other
+/// command turns its switch, its autonomous turns or its exclusions.
+#[test]
+fn only_the_steering_verbs_write_a_sessions_steering() {
+    let callers = writer_calls_outside(&["update_session_steering"], |path| {
+        path.starts_with("src/config/") || path == "src/repl/mesh/steering.rs"
+    });
     assert!(callers.is_empty(), "{}", callers.join("\n"));
 }
