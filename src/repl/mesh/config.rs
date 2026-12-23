@@ -3,6 +3,21 @@ use super::*;
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; the key is replaced only while no session on this config dir is on the mesh, then `.mesh on` announces the new one.";
 
+/// Prints what a core reports: its text on stdout, then each warning on stderr.
+pub(super) fn print_core_outcome(outcome: CoreOutcome) {
+    MeshOutput.say(outcome.text);
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// The words a confirmation shows: the question to answer, or a dry run naming its token.
+pub(super) fn confirm_text(confirm: Confirm) -> NoticeText {
+    match confirm {
+        Confirm::YesNo(text) | Confirm::Preview(text) | Confirm::Typed { text, .. } => text,
+    }
+}
+
 pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
     join(
@@ -108,7 +123,7 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
     let shown = shown.join("\n");
     if !confirm_or_flag_showing(
         ctx.prompter.as_ref(),
-        &on_question(&config),
+        &confirm_text(on_confirm(&config)).plain(),
         (!shown.is_empty()).then_some(shown.as_str()),
         "--yes",
         yes,
@@ -116,6 +131,20 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         out_text("Mesh stays off.");
         return Ok(());
     }
+    print_core_outcome(turn_on_core(ctx, &session_name, fresh, Consent::Yes).await?);
+    Ok(())
+}
+
+/// Starts the node for the session and puts the mesh__* tools in the catalogs. It writes
+/// the session's instance id and the in-memory `mesh.enabled`, so it needs the context.
+async fn turn_on_core(
+    ctx: &mut RequestContext,
+    session_name: &str,
+    fresh: bool,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let config = ctx.app.config.mesh.clone();
+    let function_calling_support = ctx.app.config.function_calling_support;
     let agent = running_agent(ctx);
     let Some(session) = ctx.session.as_mut() else {
         bail!("The session went away before the mesh could start. Run `.mesh on` again.");
@@ -146,18 +175,18 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
     ctx.set_mesh_enabled_for_session(true);
     let app = Arc::clone(&ctx.app.config);
     ctx.refresh_mesh_tools(&app);
-    out_text(&joined_line(
-        &session_name,
-        &runtime.current_destination_hash(),
-        fresh,
-    ));
+    let mut text = joined_line(session_name, &runtime.current_destination_hash(), fresh);
     if runtime.self_trust_seeded_on_upgrade() {
-        out_text(&self_trust_notice(runtime.fingerprint()));
+        out_text(&text);
+        text = self_trust_notice(runtime.fingerprint());
     }
-    for warning in interface_warnings(&runtime.interface_states()) {
-        err_text(&warning);
-    }
-    Ok(())
+    Ok(CoreOutcome {
+        text: text.into(),
+        warnings: interface_warnings(&runtime.interface_states())
+            .into_iter()
+            .map(NoticeText::from)
+            .collect(),
+    })
 }
 
 pub(super) fn running_agent(ctx: &RequestContext) -> Option<String> {
@@ -166,24 +195,44 @@ pub(super) fn running_agent(ctx: &RequestContext) -> Option<String> {
 
 pub(super) async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes"], "", "off")?;
-    if ctx.app.mesh.get().is_none() {
-        ctx.set_mesh_enabled_for_session(false);
-        let app = Arc::clone(&ctx.app.config);
-        ctx.refresh_mesh_tools(&app);
-        out_text(&turn_off_line(true, ctx.mesh_enabled_in_config));
-        return Ok(());
-    }
-    let question =
-        "Turn mesh off? Other sessions lose this one and the mesh__* tools leave the tool catalog.";
-    if !confirm_or_flag(ctx.prompter.as_ref(), question, "--yes", args.has("--yes"))? {
+    if ctx.app.mesh.get().is_some()
+        && !confirm_or_flag(
+            ctx.prompter.as_ref(),
+            &confirm_text(off_confirm()).plain(),
+            "--yes",
+            args.has("--yes"),
+        )?
+    {
         out_text("Mesh stays on.");
         return Ok(());
     }
-    let stopped = stop_node(ctx).await;
-    ctx.set_mesh_enabled_for_session(false);
-    stopped?;
-    out_text(&turn_off_line(false, ctx.mesh_enabled_in_config));
+    print_core_outcome(turn_off_core(ctx, Consent::Yes).await?);
     Ok(())
+}
+
+fn off_confirm() -> Confirm {
+    Confirm::YesNo(NoticeText::from(
+        "Turn mesh off? Other sessions lose this one and the mesh__* tools leave the tool catalog.",
+    ))
+}
+
+/// Stops the node if one runs and turns the mesh off for the rest of the session. It
+/// writes the in-memory `mesh.enabled` and the tool catalogs, so it needs the context.
+async fn turn_off_core(ctx: &mut RequestContext, _consent: Consent) -> Result<CoreOutcome> {
+    let already_off = ctx.app.mesh.get().is_none();
+    if already_off {
+        ctx.set_mesh_enabled_for_session(false);
+        let app = Arc::clone(&ctx.app.config);
+        ctx.refresh_mesh_tools(&app);
+    } else {
+        let stopped = stop_node(ctx).await;
+        ctx.set_mesh_enabled_for_session(false);
+        stopped?;
+    }
+    Ok(CoreOutcome {
+        text: turn_off_line(already_off, ctx.mesh_enabled_in_config).into(),
+        warnings: Vec::new(),
+    })
 }
 
 /// What `.mesh off` prints, naming `.mesh on` once. Typed `.mesh off` is the run's
@@ -242,8 +291,21 @@ async fn stop_node(ctx: &mut RequestContext) -> Result<()> {
 const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 
 pub(super) fn show_config(ctx: &RequestContext) {
-    let node = ctx.app.mesh.get();
-    let mut rows = mesh_settings_rows(&ctx.app.config.mesh);
+    let abort = crate::utils::create_abort_signal();
+    print_core_outcome(show_config_core(
+        &CoreCx {
+            app: &ctx.app,
+            abort: &abort,
+        },
+        Consent::Yes,
+    ));
+}
+
+/// Reading the settings cannot fail, so unlike the other cores this one returns its
+/// outcome bare.
+fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> CoreOutcome {
+    let node = cx.app.mesh.get();
+    let mut rows = mesh_settings_rows(&cx.app.config.mesh);
     match node {
         Some(runtime) => {
             rows.push((
@@ -261,44 +323,86 @@ pub(super) fn show_config(ctx: &RequestContext) {
             MeshOutput.say(NODE_OFF_LINE);
             rows.push((
                 "reach".to_string(),
-                reach_line(&reach_facts_of_config(&ctx.app.config.mesh)),
+                reach_line(&reach_facts_of_config(&cx.app.config.mesh)),
             ));
         }
     }
-    MeshOutput.say(render_info_table(rows));
+    CoreOutcome {
+        text: render_info_table(rows).into(),
+        warnings: Vec::new(),
+    }
 }
 
 pub(super) async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    match classify_status(rest) {
-        StatusArg::Own => {
-            let runtime = live(ctx)?;
-            let source: Arc<dyn CardSource> = ctx.app.mesh.clone();
-            let card = StatusHandler::new(Arc::downgrade(&source)).card(SystemTime::now());
-            out_text(&render_for_human(&card, SystemTime::now()));
-            out_text(&format!("envoy memory: {}", envoy_memory_text(&runtime)));
-            if let Some(status) = runtime.interface_states().first() {
-                out_text(&render_rnsd_line(status));
-            }
-            let lan = runtime.lan_reading(ReadEffort::Quick).await;
-            if let Some(line) = render_lan_line(lan.hosts()) {
-                out_text(&line);
-            }
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    let outcome = match classify_status(rest) {
+        StatusArg::Own => status_core(&cx, Consent::Yes).await?,
+        StatusArg::Set(objective) => status_objective_core(&cx, Some(objective), Consent::Yes)?,
+        StatusArg::Clear => status_objective_core(&cx, None, Consent::Yes)?,
+        StatusArg::Fetch(_) | StatusArg::Help => {
+            MeshOutput.usage("", "status");
+            return Ok(());
         }
-        StatusArg::Set(objective) => {
-            ctx.app
-                .mesh
-                .set_objective_override(Some(objective.to_string()));
-            out_text(&ctx.render_hints(&format!(
-                "{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}"
-            )));
-        }
-        StatusArg::Clear => {
-            ctx.app.mesh.set_objective_override(None);
-            out_text("Objective override cleared; the card shows the session's own objective.");
-        }
-        StatusArg::Fetch(_) | StatusArg::Help => MeshOutput.usage("", "status"),
-    }
+    };
+    print_core_outcome(outcome);
     Ok(())
+}
+
+/// The own card, then the envoy memory, rnsd and LAN lines. Every line but the last is
+/// printed as it is known, so the slow LAN reading does not hold back the card.
+async fn status_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+    let Some(runtime) = cx.app.mesh.get() else {
+        bail!(MESH_OFF);
+    };
+    let source: Arc<dyn CardSource> = cx.app.mesh.clone();
+    let card = StatusHandler::new(Arc::downgrade(&source)).card(SystemTime::now());
+    out_text(&render_for_human(&card, SystemTime::now()));
+    let mut last = format!("envoy memory: {}", envoy_memory_text(&runtime));
+    if let Some(status) = runtime.interface_states().first() {
+        out_text(&last);
+        last = render_rnsd_line(status);
+    }
+    let lan = runtime.lan_reading(ReadEffort::Quick).await;
+    if let Some(line) = render_lan_line(lan.hosts()) {
+        out_text(&last);
+        last = line;
+    }
+    Ok(CoreOutcome {
+        text: last.into(),
+        warnings: Vec::new(),
+    })
+}
+
+/// Sets the card's objective override, or clears it with `None`.
+fn status_objective_core(
+    cx: &CoreCx<'_>,
+    objective: Option<&str>,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    cx.app
+        .mesh
+        .set_objective_override(objective.map(str::to_string));
+    let text = match objective {
+        Some(objective) => cx
+            .app
+            .config
+            .command_prefix
+            .render_hints(&format!(
+                "{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}"
+            ))
+            .into_owned(),
+        None => {
+            "Objective override cleared; the card shows the session's own objective.".to_string()
+        }
+    };
+    Ok(CoreOutcome {
+        text: text.into(),
+        warnings: Vec::new(),
+    })
 }
 
 pub(crate) const OBJECTIVE_SET_LEAD: &str = "Objective set to \"";
@@ -312,9 +416,7 @@ pub(crate) const OBJECTIVE_SET_TAIL: &str = "\" for this session; sessions that 
 pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_mutation_args(rest.unwrap_or(""), "config", "rotate-identity")?;
     if args.yes {
-        bail!(
-            "`.mesh config rotate-identity` takes `--confirm rotate-<key-short>` from a dry run, not `--yes`."
-        );
+        bail!(ROTATE_NEEDS_TOKEN);
     }
     if let Some(token) = args.positional.first() {
         return Err(unexpected(token, "config", "rotate-identity"));
@@ -322,7 +424,64 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     if args.dry_run && args.confirm.is_some() {
         return Err(unexpected("--dry-run", "config", "rotate-identity"));
     }
-    if ctx.app.mesh.get().is_some() {
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    match args.confirm {
+        None => MeshOutput.say(confirm_text(rotate_identity_confirm(&cx)?)),
+        Some(token) => print_core_outcome(rotate_identity_core(&cx, Consent::Token(token))?),
+    }
+    Ok(())
+}
+
+const ROTATE_NEEDS_TOKEN: &str = "`.mesh config rotate-identity` takes `--confirm rotate-<key-short>` from a dry run, not `--yes`.";
+
+/// The dry run: what rotating replaces, and the token that names the current key.
+fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
+    if cx.app.mesh.get().is_some() {
+        bail!(ROTATE_NEEDS_OFF);
+    }
+    let path = MeshPaths::from_env().identity_path;
+    let old = fingerprint(&identity::current_identity(&path)?);
+    let _lock = identity::IdentityLock::exclusive(&path)?;
+    let expected = format!("rotate-{}", short(&old));
+    let config_dir = MeshPaths::from_env().config_dir;
+    let recorded = identity::predecessors(&path)?.len();
+    let own_trust = match TrustStore::open(&config_dir) {
+        Ok(store) => NoticeText::default()
+            .frame(rotation_self_trust_preview(store.self_trust_rotation(&old))),
+        Err(err) => unread_trust_preview(&config_dir, &err),
+    };
+    let lines = [
+        format!("Rotating your mesh key replaces {old}:"),
+        "  a new key is minted and written over mesh/identity.key; the old private key is not kept".to_string(),
+        format!(
+            "  the old user hash is appended to mesh/{} ({recorded} recorded so far)",
+            identity::PREDECESSORS_FILE
+        ),
+        "  your session id is unchanged, so the session announces a new address under the new key".to_string(),
+        "  rotation is refused while any session on this config dir is on the mesh: each one holds mesh/identity.key.lock".to_string(),
+        "  every user who trusted you or your sessions now sees a stranger and must run .mesh access trust again after verifying the new hash out of band".to_string(),
+    ];
+    let text = NoticeText::default()
+        .frame(format!("{}\n  ", lines.join("\n")))
+        .then(own_trust)
+        .frame(format!(
+            "\n{DRY_RUN_NOTHING_CHANGED} To rotate, run: .mesh config rotate-identity --confirm {expected}"
+        ));
+    Ok(Confirm::Typed {
+        token: expected,
+        text,
+    })
+}
+
+/// Rotates only on the token for the key it reads itself, so a token from a dry run of an
+/// earlier key, or a plain yes, is refused and the key is left as it is. A trust list the
+/// rotation could not update is an error raised after the rotation's own text is printed.
+fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+    if cx.app.mesh.get().is_some() {
         bail!(ROTATE_NEEDS_OFF);
     }
     let path = MeshPaths::from_env().identity_path;
@@ -330,72 +489,49 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let lock = identity::IdentityLock::exclusive(&path)?;
     let expected = format!("rotate-{}", short(&old));
     let config_dir = MeshPaths::from_env().config_dir;
-    match args.confirm {
-        None => {
-            let recorded = identity::predecessors(&path)?.len();
-            let own_trust = match TrustStore::open(&config_dir) {
-                Ok(store) => NoticeText::default()
-                    .frame(rotation_self_trust_preview(store.self_trust_rotation(&old))),
-                Err(err) => unread_trust_preview(&config_dir, &err),
-            };
-            let lines = [
-                format!("Rotating your mesh key replaces {old}:"),
-                "  a new key is minted and written over mesh/identity.key; the old private key is not kept".to_string(),
-                format!(
-                    "  the old user hash is appended to mesh/{} ({recorded} recorded so far)",
-                    identity::PREDECESSORS_FILE
-                ),
-                "  your session id is unchanged, so the session announces a new address under the new key".to_string(),
-                "  rotation is refused while any session on this config dir is on the mesh: each one holds mesh/identity.key.lock".to_string(),
-                "  every user who trusted you or your sessions now sees a stranger and must run .mesh access trust again after verifying the new hash out of band".to_string(),
-            ];
-            let text = NoticeText::default()
-                .frame(format!("{}\n  ", lines.join("\n")))
-                .then(own_trust)
-                .frame(format!(
-                    "\n{DRY_RUN_NOTHING_CHANGED} To rotate, run: .mesh config rotate-identity --confirm {expected}"
-                ));
-            MeshOutput.say(text);
-        }
-        Some(token) if token != expected => bail!(
+    match consent {
+        Consent::Yes => bail!(ROTATE_NEEDS_TOKEN),
+        Consent::Token(token) if token != expected => bail!(
             "'{token}' is not the token for key {}; run .mesh config rotate-identity --confirm {expected}",
             short(&old)
         ),
-        Some(_) => {
-            drop(lock);
-            let rotation = identity::rotate_identity(&path, &old, SystemTime::now())?;
-            let new = &rotation.new_fingerprint;
-            let moved = TrustStore::open(&config_dir).and_then(|trust| {
-                trust.set_observer(Arc::new(TrustHookObserver(ctx.app.mesh.hooks())));
-                trust.rotate_self_trust(&old, new, SystemTime::now())
-            });
-            let mut text = format!(
-                "Rotated your mesh key: {} -> {new}.\nPredecessors recorded: {}. Run .mesh on to announce the new key; other users must trust it again.",
-                rotation.old_fingerprint, rotation.predecessors
-            );
-            if let Ok(own_trust) = &moved {
-                text.push('\n');
-                text.push_str(&rotated_self_trust_text(new, *own_trust));
-            }
-            out_text(&text);
-            if let Err(err) = moved {
-                let trust_path = trust_file_path(&config_dir);
-                return Err(QuotingError::wrap(
-                    NoticeText::default()
-                        .frame("Your trust list at ")
-                        .peer(trust_path.clone())
-                        .frame(" was not updated for the new key (")
-                        .peer(format!("{err:#}"))
-                        .frame("), so it is not trusted and your sessions on this config dir cannot message each other yet. Make the file readable and writable again (fix or move ")
-                        .peer(trust_path)
-                        .frame(format!(
-                            "), then run .mesh on, then .mesh access trust user {new}; .mesh access revoke user {old} withdraws the old key's \"{SELF_TRUST_LABEL}\" grant if the list still holds it."
-                        )),
-                ));
-            }
-        }
+        Consent::Token(_) => {}
     }
-    Ok(())
+    drop(lock);
+    let rotation = identity::rotate_identity(&path, &old, SystemTime::now())?;
+    let new = &rotation.new_fingerprint;
+    let moved = TrustStore::open(&config_dir).and_then(|trust| {
+        trust.set_observer(Arc::new(TrustHookObserver(cx.app.mesh.hooks())));
+        trust.rotate_self_trust(&old, new, SystemTime::now())
+    });
+    let mut text = format!(
+        "Rotated your mesh key: {} -> {new}.\nPredecessors recorded: {}. Run .mesh on to announce the new key; other users must trust it again.",
+        rotation.old_fingerprint, rotation.predecessors
+    );
+    if let Ok(own_trust) = &moved {
+        text.push('\n');
+        text.push_str(&rotated_self_trust_text(new, *own_trust));
+    }
+    if let Err(err) = moved {
+        out_text(&text);
+        let trust_path = trust_file_path(&config_dir);
+        return Err(QuotingError::wrap(
+            NoticeText::default()
+                .frame("Your trust list at ")
+                .peer(trust_path.clone())
+                .frame(" was not updated for the new key (")
+                .peer(format!("{err:#}"))
+                .frame("), so it is not trusted and your sessions on this config dir cannot message each other yet. Make the file readable and writable again (fix or move ")
+                .peer(trust_path)
+                .frame(format!(
+                    "), then run .mesh on, then .mesh access trust user {new}; .mesh access revoke user {old} withdraws the old key's \"{SELF_TRUST_LABEL}\" grant if the list still holds it."
+                )),
+        ));
+    }
+    Ok(CoreOutcome {
+        text: text.into(),
+        warnings: Vec::new(),
+    })
 }
 
 fn trust_file_path(config_dir: &Path) -> String {
@@ -643,6 +779,10 @@ pub(crate) const STATUS_CARD_PREVIEW_ROW: &str = "  status card: this session's 
 pub(crate) const BRIEF_AUTO_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, the session digest in auto mode, your note and the todo list); it is never sent as such";
 pub(crate) const BRIEF_MANUAL_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such";
 pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
+
+fn on_confirm(config: &MeshConfig) -> Confirm {
+    Confirm::YesNo(NoticeText::from(on_question(config)))
+}
 
 fn on_question(config: &MeshConfig) -> String {
     format!(
@@ -932,3 +1072,6 @@ fn propagation_node_rows(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod rotate_core_tests;

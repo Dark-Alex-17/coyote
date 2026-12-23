@@ -1,50 +1,87 @@
 use super::*;
 
+use crate::config::AppState;
+
 pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
-    match classify_brief(rest) {
-        BriefArg::Show => {
-            let mode = ctx.app.config.mesh.brief;
-            let text = match ctx.app.mesh.brief() {
-                Some(brief) => format!(
-                    "brief mode: {mode}\nsections: {}\n{}",
-                    brief_sections(&brief, mode),
-                    brief.render_for_human()
-                ),
-                None if mode == MeshBrief::Off => format!(
-                    "brief mode: {mode}\n{BRIEF_OFF_BARE}"
-                ),
-                None => format!("brief mode: {mode}\n{BRIEF_NOT_YET}"),
-            };
-            out_text(&ctx.render_hints(&text));
-        }
-        BriefArg::Note(text) => {
-            ctx.app.mesh.set_user_brief(Some(text.to_string()));
-            // Under off the bare verb shows no sections, so the next command is the mode
-            // that will carry the note, not `.mesh envoy brief`.
-            let line = if ctx.app.config.mesh.brief != MeshBrief::Off {
-                NOTE_SET_LINE
-            } else {
-                NOTE_HELD_LINE
-            };
-            out_text(&ctx.render_hints(line));
-        }
-        BriefArg::NoteClear => {
-            ctx.app.mesh.set_user_brief(None);
-            out_text(&ctx.render_hints(NOTE_CLEARED_LINE));
-        }
-        BriefArg::Mode(mode) => {
-            ctx.set_mesh_brief_for_session(mode);
-            out_text(&ctx.render_hints(brief_mode_line(mode)));
-        }
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    let outcome = match classify_brief(rest) {
+        BriefArg::Show => brief_core(&cx, Consent::Yes)?,
+        BriefArg::Note(text) => brief_note_core(&cx, Some(text), Consent::Yes)?,
+        BriefArg::NoteClear => brief_note_core(&cx, None, Consent::Yes)?,
+        BriefArg::Mode(mode) => brief_mode_core(ctx, mode, Consent::Yes)?,
         BriefArg::Retired(word) => bail!(
             "{}",
             ctx.render_hints(&format!(
                 ".mesh envoy brief has no '{word}' argument. Set the note with `.mesh envoy brief note \"text\"` and remove it with `.mesh envoy brief note clear`."
             ))
         ),
-        BriefArg::Help => MeshOutput.usage("envoy", "brief"),
-    }
+        BriefArg::Help => {
+            MeshOutput.usage("envoy", "brief");
+            return Ok(());
+        }
+    };
+    print_core_outcome(outcome);
     Ok(())
+}
+
+/// What the envoy answers other sessions from: the brief mode, its sections and the brief.
+fn brief_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+    let mode = cx.app.config.mesh.brief;
+    let text = match cx.app.mesh.brief() {
+        Some(brief) => format!(
+            "brief mode: {mode}\nsections: {}\n{}",
+            brief_sections(&brief, mode),
+            brief.render_for_human()
+        ),
+        None if mode == MeshBrief::Off => format!("brief mode: {mode}\n{BRIEF_OFF_BARE}"),
+        None => format!("brief mode: {mode}\n{BRIEF_NOT_YET}"),
+    };
+    Ok(hinted_outcome(cx, &text))
+}
+
+/// Sets the note the envoy adds to the brief, or clears it with `None`.
+fn brief_note_core(cx: &CoreCx<'_>, note: Option<&str>, _consent: Consent) -> Result<CoreOutcome> {
+    cx.app.mesh.set_user_brief(note.map(str::to_string));
+    let line = match note {
+        None => NOTE_CLEARED_LINE,
+        // Under off the bare verb shows no sections, so the next command is the mode
+        // that will carry the note, not `.mesh envoy brief`.
+        Some(_) if cx.app.config.mesh.brief != MeshBrief::Off => NOTE_SET_LINE,
+        Some(_) => NOTE_HELD_LINE,
+    };
+    Ok(hinted_outcome(cx, line))
+}
+
+/// The brief mode lives in the session's in-memory config, which only the context can
+/// rewrite.
+fn brief_mode_core(
+    ctx: &mut RequestContext,
+    mode: MeshBrief,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    ctx.set_mesh_brief_for_session(mode);
+    Ok(CoreOutcome {
+        text: ctx.render_hints(brief_mode_line(mode)).into_owned().into(),
+        warnings: Vec::new(),
+    })
+}
+
+/// `text` with its hints spelled in the session's configured prefix.
+fn hinted_outcome(cx: &CoreCx<'_>, text: &str) -> CoreOutcome {
+    CoreOutcome {
+        text: cx
+            .app
+            .config
+            .command_prefix
+            .render_hints(text)
+            .into_owned()
+            .into(),
+        warnings: Vec::new(),
+    }
 }
 
 pub(crate) const BRIEF_OFF_BARE: &str = "No brief is assembled in off mode: your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card. .mesh envoy brief auto or .mesh envoy brief manual turns it back on.";
@@ -138,12 +175,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             render_verb_help("envoy", "memory")
         );
     }
-    let cache_dir = ctx
-        .app
-        .mesh
-        .get()
-        .map(|runtime| runtime.cache_dir().to_path_buf())
-        .unwrap_or_else(|| MeshPaths::from_env().cache_dir);
+    let cache_dir = memory_cache_dir(&ctx.app);
     let config = &ctx.app.config.mesh.envoy_memory;
     // The stores are read again below with their errors kept; a prefix only needs the
     // identities, and an unreadable store then simply offers none.
@@ -156,28 +188,125 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         MeshOutput.usage("envoy", "memory");
         return Ok(());
     };
-    let remembered = EnvoySessions::remembered_everywhere(&cache_dir, config)?;
-    let preview = forget_preview(&args.scope, &remembered.by_identity);
-    let all = matches!(args.scope, ForgetScope::All);
-    let unreadable = remembered.unreadable_stores;
-    let orphans = if all { remembered.orphans } else { 0 };
-    let note = if all {
-        None
-    } else {
-        unreadable_note(unreadable)
+    let abort = crate::utils::create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
     };
-    let nothing_in_reach = if all {
-        remembered.is_empty()
-    } else {
-        preview.count == 0
-    };
-    if nothing_in_reach {
-        let reach = if unreadable > 0 {
+    let reach = ForgetReach::read(&cx, &args.scope)?;
+    if let Some(text) = reach.nothing_text(&args.scope) {
+        out_text(&text);
+        return Ok(());
+    }
+    if args.dry_run {
+        out_text(&reach.dry_run_text());
+        return Ok(());
+    }
+    let shown = reach.shown_text().map(|text| out_text_shown(&text));
+    if !confirm_or_flag_showing(
+        ctx.prompter.as_ref(),
+        &confirm_text(memory_forget_confirm(&reach)).plain(),
+        shown.as_deref(),
+        "--yes",
+        args.yes,
+    )? {
+        out_text(NOTHING_CHANGED);
+        return Ok(());
+    }
+    print_core_outcome(memory_forget_core(&cx, &args.scope, &reach, Consent::Yes)?);
+    Ok(())
+}
+
+fn memory_cache_dir(app: &AppState) -> PathBuf {
+    app.mesh
+        .get()
+        .map(|runtime| runtime.cache_dir().to_path_buf())
+        .unwrap_or_else(|| MeshPaths::from_env().cache_dir)
+}
+
+/// What a forget of a scope reaches, read from every instance's store before anything
+/// is asked. The forget reports against it, so what the human agreed to is what the
+/// result counts.
+struct ForgetReach {
+    preview: ForgetPreview,
+    subject: String,
+    note: Option<String>,
+    unreadable: usize,
+    in_reach: bool,
+}
+
+impl ForgetReach {
+    fn read(cx: &CoreCx<'_>, scope: &ForgetScope) -> Result<Self> {
+        let remembered = EnvoySessions::remembered_everywhere(
+            &memory_cache_dir(cx.app),
+            &cx.app.config.mesh.envoy_memory,
+        )?;
+        let preview = forget_preview(scope, &remembered.by_identity);
+        let all = matches!(scope, ForgetScope::All);
+        let unreadable = remembered.unreadable_stores;
+        let orphans = if all { remembered.orphans } else { 0 };
+        let note = if all {
+            None
+        } else {
+            unreadable_note(unreadable)
+        };
+        let in_reach = if all {
+            !remembered.is_empty()
+        } else {
+            preview.count > 0
+        };
+        let subject = match scope {
+            ForgetScope::All => {
+                let mut parts = Vec::new();
+                if preview.count > 0 {
+                    parts.push(format!(
+                        "{} of {}",
+                        conversations(preview.count),
+                        plural(remembered.by_identity.len(), "user", "users")
+                    ));
+                }
+                if orphans > 0 {
+                    parts.push(orphan_files(orphans));
+                }
+                if unreadable > 0 {
+                    parts.push(unreadable_stores(unreadable));
+                }
+                join_and(&parts)
+            }
+            ForgetScope::Identity(identity) => {
+                format!(
+                    "{} of user {}",
+                    conversations(preview.count),
+                    short(identity)
+                )
+            }
+            ForgetScope::Thread { identity, thread } => {
+                format!(
+                    "the remembered thread '{thread}' of user {}",
+                    short(identity)
+                )
+            }
+        };
+        Ok(Self {
+            preview,
+            subject,
+            note,
+            unreadable,
+            in_reach,
+        })
+    }
+
+    /// What is said when `scope` names nothing remembered; nothing is asked or written then.
+    fn nothing_text(&self, scope: &ForgetScope) -> Option<String> {
+        if self.in_reach {
+            return None;
+        }
+        let reach = if self.unreadable > 0 {
             " in the stores that can be read"
         } else {
             ""
         };
-        let mut lines = vec![match &args.scope {
+        let mut lines = vec![match scope {
             ForgetScope::All => "The envoy remembers nothing.".to_string(),
             ForgetScope::Identity(identity) => format!(
                 "The envoy remembers nothing of user {}{reach}.",
@@ -188,87 +317,52 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 short(identity)
             ),
         }];
-        lines.extend(note);
-        out_text(&lines.join("\n"));
-        return Ok(());
+        lines.extend(self.note.clone());
+        Some(lines.join("\n"))
     }
-    let conversations =
-        |count| plural(count, "remembered conversation", "remembered conversations");
-    let orphan_files = |count| {
-        plural(
-            count,
-            "record file that no index names",
-            "record files that no index names",
-        )
-    };
-    let unreadable_stores = |count| {
-        plural(
-            count,
-            "store whose index cannot be read",
-            "stores whose index cannot be read",
-        )
-    };
-    let subject = match &args.scope {
-        ForgetScope::All => {
-            let mut parts = Vec::new();
-            if preview.count > 0 {
-                parts.push(format!(
-                    "{} of {}",
-                    conversations(preview.count),
-                    plural(remembered.by_identity.len(), "user", "users")
-                ));
-            }
-            if orphans > 0 {
-                parts.push(orphan_files(orphans));
-            }
-            if unreadable > 0 {
-                parts.push(unreadable_stores(unreadable));
-            }
-            join_and(&parts)
-        }
-        ForgetScope::Identity(identity) => {
-            format!(
-                "{} of user {}",
-                conversations(preview.count),
-                short(identity)
-            )
-        }
-        ForgetScope::Thread { identity, thread } => {
-            format!(
-                "the remembered thread '{thread}' of user {}",
-                short(identity)
-            )
-        }
-    };
-    if args.dry_run {
-        let mut lines = vec![if preview.rows.is_empty() {
+
+    fn dry_run_text(&self) -> String {
+        let subject = &self.subject;
+        let mut lines = vec![if self.preview.rows.is_empty() {
             format!("Would forget {subject}.")
         } else {
             format!("Would forget {subject}:")
         }];
-        lines.extend(preview.rows);
-        lines.extend(note);
+        lines.extend(self.preview.rows.iter().cloned());
+        lines.extend(self.note.clone());
         lines.push(DRY_RUN_NOTHING_CHANGED.to_string());
-        out_text(&lines.join("\n"));
-        return Ok(());
+        lines.join("\n")
     }
-    let shown = (!preview.rows.is_empty()).then(|| {
-        let mut lines = vec![format!("Forgetting {subject}:")];
-        lines.extend(preview.rows);
-        out_text_shown(&lines.join("\n"))
-    });
-    let question = format!("Forget {subject}? This cannot be undone.");
-    if !confirm_or_flag_showing(
-        ctx.prompter.as_ref(),
-        &question,
-        shown.as_deref(),
-        "--yes",
-        args.yes,
-    )? {
-        out_text(NOTHING_CHANGED);
-        return Ok(());
+
+    /// The listing shown above the question; `None` for a single thread, which has no rows.
+    fn shown_text(&self) -> Option<String> {
+        (!self.preview.rows.is_empty()).then(|| {
+            let mut lines = vec![format!("Forgetting {}:", self.subject)];
+            lines.extend(self.preview.rows.iter().cloned());
+            lines.join("\n")
+        })
     }
-    let forgotten = match &args.scope {
+}
+
+fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
+    Confirm::YesNo(NoticeText::from(format!(
+        "Forget {}? This cannot be undone.",
+        reach.subject
+    )))
+}
+
+/// Forgets what `scope` names in every instance's store, then reads the stores back to
+/// report what went against `reach`, naming anything a store refused to let go.
+fn memory_forget_core(
+    cx: &CoreCx<'_>,
+    scope: &ForgetScope,
+    reach: &ForgetReach,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let cache_dir = memory_cache_dir(cx.app);
+    let config = &cx.app.config.mesh.envoy_memory;
+    let all = matches!(scope, ForgetScope::All);
+    let forgotten = match scope {
         ForgetScope::All => EnvoySessions::delete_all_everywhere(&cache_dir, config)?,
         ForgetScope::Identity(identity) => {
             EnvoySessions::delete_identity_everywhere(&cache_dir, config, identity)?
@@ -278,7 +372,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
     };
     let after = EnvoySessions::remembered_everywhere(&cache_dir, config)?;
-    let left = forget_preview(&args.scope, &after.by_identity).count;
+    let left = forget_preview(scope, &after.by_identity).count;
     let (left_orphans, left_unreadable) = if all {
         (after.orphans, after.unreadable_stores)
     } else {
@@ -295,7 +389,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         residue.push(unreadable_stores(left_unreadable));
     }
     if !residue.is_empty() {
-        let remedy = match &args.scope {
+        let remedy = match scope {
             ForgetScope::All => ".mesh envoy memory forget all".to_string(),
             ForgetScope::Identity(identity) => format!(".mesh envoy memory forget {identity}"),
             ForgetScope::Thread { identity, thread } => {
@@ -314,11 +408,13 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             "{forgot}{} could not be forgotten; see the log for the store that refused, then run {remedy} again.",
             join_and(&residue)
         )];
-        lines.extend(note);
-        out_text(&lines.join("\n"));
-        return Ok(());
+        lines.extend(reach.note.clone());
+        return Ok(CoreOutcome {
+            text: lines.join("\n").into(),
+            warnings: Vec::new(),
+        });
     }
-    let records = if forgotten.removed > preview.count {
+    let records = if forgotten.removed > reach.preview.count {
         format!(
             " ({} across your sessions' stores)",
             plural(forgotten.removed, "record", "records")
@@ -326,10 +422,32 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     } else {
         String::new()
     };
-    let mut lines = vec![format!("Forgot {subject}{records}.")];
-    lines.extend(note);
-    out_text(&lines.join("\n"));
-    Ok(())
+    let mut lines = vec![format!("Forgot {}{records}.", reach.subject)];
+    lines.extend(reach.note.clone());
+    Ok(CoreOutcome {
+        text: lines.join("\n").into(),
+        warnings: Vec::new(),
+    })
+}
+
+fn conversations(count: usize) -> String {
+    plural(count, "remembered conversation", "remembered conversations")
+}
+
+fn orphan_files(count: usize) -> String {
+    plural(
+        count,
+        "record file that no index names",
+        "record files that no index names",
+    )
+}
+
+fn unreadable_stores(count: usize) -> String {
+    plural(
+        count,
+        "store whose index cannot be read",
+        "stores whose index cannot be read",
+    )
 }
 
 /// What `scope` names of `remembered`: how many conversations go and the listing rows

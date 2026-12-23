@@ -350,7 +350,6 @@ pub(crate) struct CoreCx<'a> {
 
 /// How the human agreed to a core's change: a plain yes, or the token a typed
 /// confirmation asked for, which the core checks itself.
-#[expect(dead_code, reason = "TASK-1804: no core takes it yet")]
 pub(crate) enum Consent {
     Yes,
     Token(String),
