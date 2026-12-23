@@ -148,8 +148,8 @@ pub(crate) fn compose_envoy_input(
 /// resumed thread is told its remembered turns are earlier answers and the brief is
 /// current as of `snapshot_at`, the capture it was reassembled from, which a progress
 /// point inside a turn keeps newer than the digest. A fresh run with a fresh digest or
-/// none gets nothing, so its prompt is the one it had before thread memory existed. The
-/// resumed notes contain the fresh ones.
+/// none gets nothing, so its prompt is the same as with the memory off. The resumed
+/// notes contain the fresh ones.
 fn handoff_age_notes(
     resumed: bool,
     brief: Option<&Brief>,
@@ -11286,8 +11286,8 @@ mod tests {
         source.remove_dir();
     }
 
-    /// No form of the old marker makes a decline: bare, behind markdown or with only
-    /// blanks after it, the text is the answer; only the refuse tool declines.
+    /// No form of a `REFUSED:` marker makes a decline: bare, behind markdown or with
+    /// only blanks after it, the text is the answer; only the refuse tool declines.
     #[test]
     fn the_marker_in_any_form_is_an_answer() {
         for text in [
