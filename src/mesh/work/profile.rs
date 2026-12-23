@@ -110,14 +110,18 @@ fn wire_type(kind: mesh_config::ParamType) -> ParamType {
 }
 
 /// `^[A-Za-z0-9_][A-Za-z0-9_.:/@+=-]*$` up to `COMMAND_TOKEN_MAX_CHARS`: never a second
-/// argument, and never a leading `.` or `/` that would read as a command.
+/// argument, never a leading `.` or `/` that would read as a command, and never a `/`
+/// segment that is empty, `.` or `..`, which a name joined into a path would escape through.
 fn is_command_token(text: &str) -> bool {
     let mut chars = text.chars();
-    text.len() <= COMMAND_TOKEN_MAX_CHARS
+    text.chars().count() <= COMMAND_TOKEN_MAX_CHARS
         && chars
             .next()
             .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
         && chars.all(|c| c.is_ascii_alphanumeric() || "_.:/@+=-".contains(c))
+        && text
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
 }
 
 /// A relative path that stays below where it starts. Only the spelling is checked here;
@@ -411,6 +415,20 @@ impl Line<'_> {
             .split_whitespace()
             .map(|token| self.slot(token))
             .collect::<Result<Vec<_>, _>>()?;
+        // The REPL reads a first option without `=` as a session name and `model=` as a
+        // raw model pick, so a task never fills an option.
+        if verb == "agent"
+            && let Some(Slot::Param(param)) = args
+                .iter()
+                .skip(1)
+                .find(|slot| matches!(slot, Slot::Param(_)))
+        {
+            return Err(ProfileError::PlaceholderInAgentOption {
+                profile: self.profile_name(),
+                line: self.index,
+                param: param.clone(),
+            });
+        }
         let fits = match (verb, args.as_slice()) {
             ("role" | "model", [_]) => true,
             ("skill", [Slot::Literal(load), _]) => load == "load",
@@ -522,7 +540,7 @@ impl Line<'_> {
 
 fn is_agent_option(slot: &Slot) -> bool {
     match slot {
-        Slot::Param(_) => true,
+        Slot::Param(_) => false,
         Slot::Literal(token) => token
             .split_once('=')
             .is_some_and(|(key, _)| !key.is_empty()),
@@ -648,6 +666,11 @@ pub(crate) enum ProfileError {
         profile: String,
         line: usize,
     },
+    PlaceholderInAgentOption {
+        profile: String,
+        line: usize,
+        param: String,
+    },
     /// A model or agent a task would pick through a param with no `values` list.
     ChoiceWithoutValues {
         profile: String,
@@ -752,6 +775,14 @@ impl fmt::Display for ProfileError {
                 f,
                 "mesh.worker.profiles[{profile}].macro[{line}] runs .agent after another command; use at most one .agent, as the first command"
             ),
+            Self::PlaceholderInAgentOption {
+                profile,
+                line,
+                param,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] passes {{{{{param}}}}} as an .agent option, which a task may not set; write each option out as key=value"
+            ),
             Self::ChoiceWithoutValues {
                 profile,
                 line,
@@ -840,6 +871,102 @@ mod tests {
         value.as_object().unwrap().clone()
     }
 
+    /// The parts of a refusal's message that point the owner at the offending key.
+    fn named_in_message(error: &ProfileError) -> Vec<String> {
+        use ProfileError as E;
+        use WorkerConfigError as C;
+        let at =
+            |profile: &str, line: &usize| format!("mesh.worker.profiles[{profile}].macro[{line}]");
+        match error {
+            E::Config(C::TooManyProfiles { count }) => {
+                vec![format!("mesh.worker.profiles is {count} entries")]
+            }
+            E::Config(C::DuplicateProfileName { name } | C::ProfileNameLength { name, .. })
+            | E::ProfileNameChanged { profile: name } => {
+                vec![format!("mesh.worker.profiles[{name}].name")]
+            }
+            E::Config(C::EmptyMacro { profile }) => {
+                vec![format!("mesh.worker.profiles[{profile}].macro")]
+            }
+            E::Config(C::TooManyParams { profile, .. }) => {
+                vec![format!("mesh.worker.profiles[{profile}].params is")]
+            }
+            E::Config(
+                C::ParamNameLength { profile, param, .. } | C::ReservedParamName { profile, param },
+            )
+            | E::ParamNameChanged { profile, param } => {
+                vec![format!("mesh.worker.profiles[{profile}].params[{param}] ")]
+            }
+            E::Config(
+                C::EmptyValues { profile, param }
+                | C::TooManyValues { profile, param, .. }
+                | C::ValueLength { profile, param, .. },
+            ) => vec![format!(
+                "mesh.worker.profiles[{profile}].params[{param}].values"
+            )],
+            E::Config(C::StrOnlyKey {
+                profile,
+                param,
+                key,
+                ..
+            }) => vec![format!(
+                "mesh.worker.profiles[{profile}].params[{param}].{key}"
+            )],
+            E::UnknownDefaultProfile { name } => {
+                vec![format!("mesh.worker.default_profile is '{name}'")]
+            }
+            E::PatternTooLong { profile, param, .. } | E::PatternInvalid { profile, param, .. } => {
+                vec![format!(
+                    "mesh.worker.profiles[{profile}].params[{param}].pattern"
+                )]
+            }
+            E::ShellStep { profile, line }
+            | E::PlaceholderInVerb { profile, line }
+            | E::MalformedPlaceholder { profile, line }
+            | E::MisplacedPrompt { profile, line }
+            | E::AgentNotFirst { profile, line } => vec![at(profile, line)],
+            E::CommandShape {
+                profile,
+                line,
+                usage,
+            } => vec![at(profile, line), usage.to_string()],
+            E::VerbNotAllowed {
+                profile,
+                line,
+                verb,
+            } => vec![at(profile, line), format!("runs .{verb},")],
+            E::PlaceholderNotWholeToken {
+                profile,
+                line,
+                token,
+            } => vec![at(profile, line), format!("'{token}'")],
+            E::UndeclaredPlaceholder {
+                profile,
+                line,
+                name: param,
+            }
+            | E::PlaceholderInAgentOption {
+                profile,
+                line,
+                param,
+            } => vec![at(profile, line), format!("{{{{{param}}}}}")],
+            E::ChoiceWithoutValues {
+                profile,
+                line,
+                verb,
+                param,
+            } => vec![at(profile, line), format!(".{verb} through '{param}'")],
+        }
+    }
+
+    fn assert_names_its_key(error: &ProfileError) {
+        let text = error.to_string();
+        for needle in named_in_message(error) {
+            assert!(text.contains(&needle), "{text:?} lacks {needle:?}");
+        }
+        assert!(text.contains("; "), "{text}");
+    }
+
     #[test]
     fn each_load_refusal_is_a_typed_error_naming_the_profile_and_key() {
         let p = || "p".to_string();
@@ -851,7 +978,7 @@ mod tests {
             .into_iter()
             .map(|name| (name, param(ConfigType::Bool)))
             .collect();
-        let config_rows: Vec<(WorkerConfig, WorkerConfigError)> = vec![
+        let mut config_rows: Vec<(WorkerConfig, WorkerConfigError)> = vec![
             (
                 worker(seventeen),
                 WorkerConfigError::TooManyProfiles { count: 17 },
@@ -948,8 +1075,47 @@ mod tests {
                 },
             ),
         ];
+        let str_only: [(&'static str, ConfigType, ParamConfig); 3] = [
+            (
+                "max_chars",
+                ConfigType::Uint,
+                ParamConfig {
+                    max_chars: Some(4),
+                    ..param(ConfigType::Uint)
+                },
+            ),
+            (
+                "values",
+                ConfigType::Bool,
+                ParamConfig {
+                    values: Some(vec!["a".to_string()]),
+                    ..param(ConfigType::Bool)
+                },
+            ),
+            (
+                "path",
+                ConfigType::Uint,
+                ParamConfig {
+                    path: true,
+                    ..param(ConfigType::Uint)
+                },
+            ),
+        ];
+        for (key, kind, config) in str_only {
+            config_rows.push((
+                worker(vec![profile_with("p", &["hi"], vec![("u", config)])]),
+                WorkerConfigError::StrOnlyKey {
+                    profile: p(),
+                    param: "u".to_string(),
+                    key,
+                    kind,
+                },
+            ));
+        }
         for (config, expected) in config_rows {
-            assert_eq!(errors(&config), [ProfileError::Config(expected.clone())]);
+            let expected = ProfileError::Config(expected);
+            assert_eq!(errors(&config), std::slice::from_ref(&expected));
+            assert_names_its_key(&expected);
         }
 
         let unknown_default = WorkerConfig {
@@ -1115,6 +1281,24 @@ mod tests {
                 },
             ));
         }
+        for param in ["r", "n", "m", "work_dir"] {
+            rows.push((
+                worker(vec![profile(&[&format!(".agent a {{{{{param}}}}}")])]),
+                ProfileError::PlaceholderInAgentOption {
+                    profile: p(),
+                    line: 0,
+                    param: param.to_string(),
+                },
+            ));
+        }
+        rows.push((
+            worker(vec![profile(&[".agent a x=1 {{m}} y=2"])]),
+            ProfileError::PlaceholderInAgentOption {
+                profile: p(),
+                line: 0,
+                param: "m".to_string(),
+            },
+        ));
         for (line, verb, param) in [
             (".model {{r}}", "model", "r"),
             (".model {{n}}", "model", "n"),
@@ -1140,9 +1324,7 @@ mod tests {
                 "{:?}",
                 config.profiles
             );
-            let text = expected.to_string();
-            assert!(text.starts_with("mesh.worker."), "{text}");
-            assert!(text.contains("; "), "{text}");
+            assert_names_its_key(&expected);
         }
 
         let invalid = errors(&with_pattern("(".to_string()));
@@ -1155,6 +1337,7 @@ mod tests {
                 .to_string()
                 .starts_with("mesh.worker.profiles[p].params[s].pattern does not compile")
         );
+        assert_names_its_key(&invalid[0]);
     }
 
     #[test]
@@ -1200,7 +1383,7 @@ mod tests {
     #[test]
     fn steps_are_parsed_before_substitution() {
         let compiled = compile_one(profile(&[
-            ".agent coder temperature=0 {{r}}",
+            ".agent coder temperature=0",
             ".model {{m}}",
             "/role {{r}}",
             ".skill load {{work_dir}}",
@@ -1216,7 +1399,7 @@ mod tests {
             [
                 Step::Command {
                     verb: "agent",
-                    args: vec![lit("coder"), lit("temperature=0"), var("r")],
+                    args: vec![lit("coder"), lit("temperature=0")],
                 },
                 Step::Command {
                     verb: "model",
@@ -1470,7 +1653,20 @@ mod tests {
             assert_eq!(fault_of(&compiled, json!(good)), None, "{good:?}");
         }
         let over = format!("{longest}b");
-        for bad in [".x", "/x", "-x", "a b", "a\u{e9}", "", over.as_str()] {
+        for bad in [
+            ".x",
+            "/x",
+            "-x",
+            "a b",
+            "a\u{e9}",
+            "",
+            "a/../../x",
+            "a/./b",
+            "a/..",
+            "a//b",
+            "a/",
+            over.as_str(),
+        ] {
             assert_eq!(
                 fault_of(&compiled, json!(bad)),
                 Some(ParamFault::NotAToken),
