@@ -9760,17 +9760,17 @@ mod mesh_docs {
                 "NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[(\"named\", &named)])",
             ),
             (
-                "status_objective_core",
+                "status_objective_apply",
                 "the_commands_page_quotes_the_brief_and_objective_lines",
                 "\"{OBJECTIVE_SET_LEAD}{objective}{OBJECTIVE_SET_TAIL}\"",
             ),
             (
-                "brief_core",
+                "brief_apply",
                 "the_commands_page_quotes_the_brief_and_objective_lines",
                 "\"brief mode: {mode}\\n{BRIEF_OFF_BARE}\"",
             ),
             (
-                "brief_core",
+                "brief_apply",
                 "the_commands_page_quotes_the_brief_and_objective_lines",
                 "\"brief mode: {mode}\\n{BRIEF_NOT_YET}\"",
             ),

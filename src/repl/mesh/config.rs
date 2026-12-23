@@ -292,18 +292,18 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 
 pub(super) fn show_config(ctx: &RequestContext) {
     let abort = crate::utils::create_abort_signal();
-    print_core_outcome(show_config_core(
-        &CoreCx {
-            app: &ctx.app,
-            abort: &abort,
-        },
-        Consent::Yes,
-    ));
+    print_core_outcome(show_config_apply(&CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    }));
 }
 
-/// Reading the settings cannot fail, so unlike the other cores this one returns its
-/// outcome bare.
-fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> CoreOutcome {
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+    Ok(show_config_apply(cx))
+}
+
+fn show_config_apply(cx: &CoreCx<'_>) -> CoreOutcome {
     let node = cx.app.mesh.get();
     let mut rows = mesh_settings_rows(&cx.app.config.mesh);
     match node {
@@ -341,8 +341,8 @@ pub(super) async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     };
     let outcome = match classify_status(rest) {
         StatusArg::Own => status_core(&cx, Consent::Yes).await?,
-        StatusArg::Set(objective) => status_objective_core(&cx, Some(objective), Consent::Yes)?,
-        StatusArg::Clear => status_objective_core(&cx, None, Consent::Yes)?,
+        StatusArg::Set(objective) => status_objective_apply(&cx, Some(objective))?,
+        StatusArg::Clear => status_objective_apply(&cx, None)?,
         StatusArg::Fetch(_) | StatusArg::Help => {
             MeshOutput.usage("", "status");
             return Ok(());
@@ -378,11 +378,16 @@ async fn status_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> 
 }
 
 /// Sets the card's objective override, or clears it with `None`.
-fn status_objective_core(
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn status_objective_core(
     cx: &CoreCx<'_>,
     objective: Option<&str>,
     _consent: Consent,
 ) -> Result<CoreOutcome> {
+    status_objective_apply(cx, objective)
+}
+
+fn status_objective_apply(cx: &CoreCx<'_>, objective: Option<&str>) -> Result<CoreOutcome> {
     cx.app
         .mesh
         .set_objective_override(objective.map(str::to_string));
@@ -431,7 +436,7 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     };
     match args.confirm {
         None => MeshOutput.say(confirm_text(rotate_identity_confirm(&cx)?)),
-        Some(token) => print_core_outcome(rotate_identity_core(&cx, Consent::Token(token))?),
+        Some(token) => print_core_outcome(rotate_identity_apply(&cx, Consent::Token(token))?),
     }
     Ok(())
 }
@@ -480,7 +485,12 @@ fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
 /// Rotates only on the token for the key it reads itself, so a token from a dry run of an
 /// earlier key, or a plain yes, is refused and the key is left as it is. A trust list the
 /// rotation could not update is an error raised after the rotation's own text is printed.
-fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+    rotate_identity_apply(cx, consent)
+}
+
+fn rotate_identity_apply(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
     if cx.app.mesh.get().is_some() {
         bail!(ROTATE_NEEDS_OFF);
     }
@@ -1075,3 +1085,6 @@ mod tests;
 
 #[cfg(test)]
 mod rotate_core_tests;
+
+#[cfg(test)]
+pub(super) mod core_fit_tests;

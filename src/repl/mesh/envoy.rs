@@ -9,9 +9,9 @@ pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> 
         abort: &abort,
     };
     let outcome = match classify_brief(rest) {
-        BriefArg::Show => brief_core(&cx, Consent::Yes)?,
-        BriefArg::Note(text) => brief_note_core(&cx, Some(text), Consent::Yes)?,
-        BriefArg::NoteClear => brief_note_core(&cx, None, Consent::Yes)?,
+        BriefArg::Show => brief_apply(&cx),
+        BriefArg::Note(text) => brief_note_apply(&cx, Some(text)),
+        BriefArg::NoteClear => brief_note_apply(&cx, None),
         BriefArg::Mode(mode) => brief_mode_core(ctx, mode, Consent::Yes)?,
         BriefArg::Retired(word) => bail!(
             "{}",
@@ -29,7 +29,12 @@ pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> 
 }
 
 /// What the envoy answers other sessions from: the brief mode, its sections and the brief.
-fn brief_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn brief_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+    Ok(brief_apply(cx))
+}
+
+fn brief_apply(cx: &CoreCx<'_>) -> CoreOutcome {
     let mode = cx.app.config.mesh.brief;
     let text = match cx.app.mesh.brief() {
         Some(brief) => format!(
@@ -40,11 +45,20 @@ fn brief_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
         None if mode == MeshBrief::Off => format!("brief mode: {mode}\n{BRIEF_OFF_BARE}"),
         None => format!("brief mode: {mode}\n{BRIEF_NOT_YET}"),
     };
-    Ok(hinted_outcome(cx, &text))
+    hinted_outcome(cx, &text)
 }
 
 /// Sets the note the envoy adds to the brief, or clears it with `None`.
-fn brief_note_core(cx: &CoreCx<'_>, note: Option<&str>, _consent: Consent) -> Result<CoreOutcome> {
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn brief_note_core(
+    cx: &CoreCx<'_>,
+    note: Option<&str>,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    Ok(brief_note_apply(cx, note))
+}
+
+fn brief_note_apply(cx: &CoreCx<'_>, note: Option<&str>) -> CoreOutcome {
     cx.app.mesh.set_user_brief(note.map(str::to_string));
     let line = match note {
         None => NOTE_CLEARED_LINE,
@@ -53,7 +67,7 @@ fn brief_note_core(cx: &CoreCx<'_>, note: Option<&str>, _consent: Consent) -> Re
         Some(_) if cx.app.config.mesh.brief != MeshBrief::Off => NOTE_SET_LINE,
         Some(_) => NOTE_HELD_LINE,
     };
-    Ok(hinted_outcome(cx, line))
+    hinted_outcome(cx, line)
 }
 
 /// The brief mode lives in the session's in-memory config, which only the context can
@@ -213,7 +227,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    print_core_outcome(memory_forget_core(&cx, &args.scope, &reach, Consent::Yes)?);
+    print_core_outcome(memory_forget_apply(&cx, &args.scope, &reach)?);
     Ok(())
 }
 
@@ -353,11 +367,20 @@ fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
 
 /// Forgets what `scope` names in every instance's store, then reads the stores back to
 /// report what went against `reach`, naming anything a store refused to let go.
-fn memory_forget_core(
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn memory_forget_core(
     cx: &CoreCx<'_>,
     scope: &ForgetScope,
     reach: &ForgetReach,
     _consent: Consent,
+) -> Result<CoreOutcome> {
+    memory_forget_apply(cx, scope, reach)
+}
+
+fn memory_forget_apply(
+    cx: &CoreCx<'_>,
+    scope: &ForgetScope,
+    reach: &ForgetReach,
 ) -> Result<CoreOutcome> {
     let cache_dir = memory_cache_dir(cx.app);
     let config = &cx.app.config.mesh.envoy_memory;
@@ -524,5 +547,29 @@ pub(crate) fn envoy_memory_text(runtime: &MeshRuntime) -> String {
             plural(identities, "user", "users")
         ),
         Err(err) => format!("unreadable: {}", redact_hashes(&err.to_string())),
+    }
+}
+
+#[cfg(test)]
+mod core_fit_tests {
+    use super::*;
+    use crate::repl::mesh::config::core_fit_tests::fits_a_screen_job;
+
+    #[test]
+    fn the_envoy_cores_fit_a_screen_job() {
+        fits_a_screen_job(|cx| Box::pin(async move { brief_core(&cx, Consent::Yes).await }));
+        fits_a_screen_job(|cx| {
+            Box::pin(async move { brief_note_core(&cx, Some("back at 3"), Consent::Yes).await })
+        });
+        fits_a_screen_job(|cx| {
+            Box::pin(async move { brief_note_core(&cx, None, Consent::Yes).await })
+        });
+        fits_a_screen_job(|cx| {
+            Box::pin(async move {
+                let scope = ForgetScope::All;
+                let reach = ForgetReach::read(&cx, &scope)?;
+                memory_forget_core(&cx, &scope, &reach, Consent::Yes).await
+            })
+        });
     }
 }
