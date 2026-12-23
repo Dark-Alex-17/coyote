@@ -9,13 +9,6 @@ pub(super) fn name() -> String {
     format!("{MESH_FUNCTION_PREFIX}answer_steer")
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "declared when the model is offered the steer answer tool"
-    )
-)]
 pub(crate) fn declaration() -> FunctionDeclaration {
     let string = |description: &str| JsonSchema {
         type_value: Some("string".to_string()),

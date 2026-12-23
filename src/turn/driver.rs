@@ -172,6 +172,9 @@ impl TurnDriver<'_> {
                 }
             }
 
+            // Every request of the turn passes here: its first, each tool round's, and
+            // the inputs a checkpoint, the guardrail or an auto-continue make afresh.
+            ctx.apply_steering(&mut input);
             let (output, mut tool_results) = {
                 let result = (self.runner)(&input, ctx, abort_signal.clone()).await;
                 match result {

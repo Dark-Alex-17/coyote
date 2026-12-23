@@ -43,10 +43,6 @@ pub(crate) struct HandOff {
     header: String,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called when a steer is handed to the model")
-)]
 impl HandOff {
     /// `render` with the retained turns of the record's thread and the sender's label;
     /// a memory that cannot be read hands the steer over without its earlier turns.
@@ -61,6 +57,10 @@ impl HandOff {
     }
 
     /// `Steer from <peer label>: <title or first line>`, for the user's transcript.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read when a steer turn shows its header")
+    )]
     pub(crate) fn header(&self) -> &str {
         &self.header
     }
@@ -71,6 +71,10 @@ impl HandOff {
     }
 
     /// The first message of an autonomous steer turn.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "sent when an autonomous steer turn begins")
+    )]
     pub(crate) fn as_opening(&self) -> String {
         format!(
             "{STEER_OPENING_PREAMBLE}\n\n{}\n{}",

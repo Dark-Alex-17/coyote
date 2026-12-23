@@ -60,9 +60,13 @@ use crate::mcp::{
 use crate::mesh::idle::IdleNotify;
 use crate::mesh::message::PEER_LINE_MAX_CHARS;
 use crate::mesh::notify::{NoticeText, Source};
+use crate::mesh::pending::InboundRecord;
 use crate::mesh::request::short;
-use crate::mesh::steering::SteerHandle;
-use crate::mesh::{MeshSlot, canonical_hash, capped_peer_text};
+use crate::mesh::steering::answer;
+use crate::mesh::steering::handoff::HandOff;
+use crate::mesh::steering::{SteerHandle, SteerRef};
+use crate::mesh::trust::{Decision, LiveMesh, decode_name_hash, parse_hash};
+use crate::mesh::{MeshSlot, canonical_hash, capped_peer_text, redact_hashes};
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
     PromptRequest, Prompter, human_present,
@@ -105,8 +109,9 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fs::{File, OpenOptions, read_dir, read_to_string, remove_dir_all, remove_file};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use std::{env, fs, slice};
 use uuid::Uuid;
 
@@ -781,6 +786,60 @@ pub(crate) struct SteerNotice {
     pub(crate) title: String,
 }
 
+fn steer_notice(mesh: &MeshSlot, record: &InboundRecord) -> SteerNotice {
+    SteerNotice {
+        peer: mesh.who(&record.peer_identity, &record.peer_destination),
+        title: record
+            .steer
+            .as_ref()
+            .and_then(|steer| steer.proposal.title.clone())
+            .unwrap_or_default(),
+    }
+}
+
+/// Whether `record`'s sender still proves its origin under the collision-aware verdict:
+/// the name hash the peer table, or else the knock cache, holds for its destination
+/// must, with its identity, be allowed and derive that destination. Eligibility only
+/// asks the trust list, which a rotated or colliding identity can still pass. Anything
+/// that cannot be proven holds the steer back until it can.
+fn steer_origin_holds(mesh: &MeshSlot, record: &InboundRecord, now: SystemTime) -> bool {
+    let Some(runtime) = mesh.get() else {
+        return false;
+    };
+    let destination = canonical_hash(&record.peer_destination);
+    let name_hash =
+        destination
+            .as_deref()
+            .and_then(|destination| match runtime.peer_row(destination) {
+                Some(row) => Some(row.name_hash),
+                None => mesh.knock(destination, now).map(|knock| knock.name_hash),
+            });
+    let proof = name_hash
+        .as_deref()
+        .and_then(decode_name_hash)
+        .zip(parse_hash(&record.peer_identity))
+        .zip(destination.as_deref().and_then(parse_hash));
+    let Some(((name_hash, identity), destination)) = proof else {
+        debug!(
+            "Holding back the steer from {}: its origin's name hash could not be resolved.",
+            redact_hashes(&record.peer_destination)
+        );
+        return false;
+    };
+    let origin = runtime
+        .trust()
+        .authorize_origin_at(&identity, &name_hash, now);
+    let holds = origin.verdict.decision == Decision::Allow && origin.destination == destination;
+    if !holds {
+        debug!(
+            "Holding back the steer from {}: its origin is not proven ({:?}).",
+            redact_hashes(&record.peer_destination),
+            origin.verdict.rule
+        );
+    }
+    holds
+}
+
 pub struct RequestContext {
     pub app: Arc<AppState>,
 
@@ -851,6 +910,9 @@ pub struct RequestContext {
     /// the last filter layer by every `refresh_mcp_tool_filters` recompute.
     pub active_node_mcp_tools: Option<(String, IndexMap<String, Vec<String>>)>,
     pub in_graph_llm_node: bool,
+    /// Set on a `fork_for_branch` copy. A branch runs inside a graph node and its
+    /// handed-steer set is its own copy, so steers wait for the root context.
+    pub(crate) forked_branch: bool,
     /// Native structured-output state for the current call sequence. Graph llm
     /// nodes and the route classifier reset it before their calls; the REPL
     /// runner does not, so a rejection there lasts until one of those resets
@@ -907,8 +969,9 @@ pub struct RequestContext {
     /// Steers already handed to the model, so no route hands one twice. A branch starts
     /// with a copy of its parent's set and a spawned child with an empty one.
     pub(crate) steers_handed: parking_lot::Mutex<HashSet<SteerHandle>>,
-    /// The steer epoch this context last looked for open steers at.
-    pub(crate) steers_seen_epoch: u64,
+    /// The steer epoch this context last looked for open steers at; atomic so a wait
+    /// that holds the context shared can move it.
+    pub(crate) steers_seen_epoch: AtomicU64,
     /// Usage accumulator for the whole run, shared with every branch fork
     /// and spawned child.
     pub run_stats: Arc<RunStats>,
@@ -1006,6 +1069,7 @@ impl RequestContext {
             node_job_scope: None,
             active_node_mcp_tools: None,
             in_graph_llm_node: false,
+            forked_branch: false,
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
@@ -1024,7 +1088,7 @@ impl RequestContext {
             escalation_queue: None,
             refusal: None,
             steers_handed: parking_lot::Mutex::default(),
-            steers_seen_epoch: 0,
+            steers_seen_epoch: AtomicU64::new(0),
             run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
@@ -1112,6 +1176,7 @@ impl RequestContext {
             node_job_scope: None,
             active_node_mcp_tools: None,
             in_graph_llm_node: false,
+            forked_branch: false,
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
@@ -1131,7 +1196,7 @@ impl RequestContext {
             run_stats: Arc::new(RunStats::default()),
             refusal: None,
             steers_handed: parking_lot::Mutex::default(),
-            steers_seen_epoch: 0,
+            steers_seen_epoch: AtomicU64::new(0),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             pending_tasks_guardrail_count: 0,
@@ -1251,6 +1316,7 @@ impl RequestContext {
             node_job_scope: None,
             active_node_mcp_tools: self.active_node_mcp_tools.clone(),
             in_graph_llm_node: self.in_graph_llm_node,
+            forked_branch: true,
             native_format: NativeFormatState::default(),
             persists_session: false,
             graph_chat_fc_warned: self.graph_chat_fc_warned,
@@ -1269,7 +1335,7 @@ impl RequestContext {
             escalation_queue: self.escalation_queue.clone(),
             refusal: self.refusal.clone(),
             steers_handed: parking_lot::Mutex::new(self.steers_handed.lock().clone()),
-            steers_seen_epoch: self.steers_seen_epoch,
+            steers_seen_epoch: AtomicU64::new(self.steers_seen_epoch.load(Ordering::Relaxed)),
             run_stats: self.run_stats.clone(),
             notification_queue: self.notification_queue.clone(),
             current_depth: self.current_depth,
@@ -1341,6 +1407,7 @@ impl RequestContext {
             node_job_scope: None,
             active_node_mcp_tools: None,
             in_graph_llm_node: false,
+            forked_branch: false,
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
@@ -1359,7 +1426,7 @@ impl RequestContext {
             escalation_queue: parent.escalation_queue.clone(),
             refusal: None,
             steers_handed: parking_lot::Mutex::default(),
-            steers_seen_epoch: 0,
+            steers_seen_epoch: AtomicU64::new(0),
             run_stats: parent.run_stats.clone(),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth,
@@ -1467,10 +1534,30 @@ impl RequestContext {
     }
 
     /// Whether a wait on background work should hand the turn back now:
-    /// the user sent a message mid-turn and this context answers the
-    /// user. The work waited on keeps running.
+    /// the user sent a message mid-turn, or a steer was filed that the model
+    /// has not been handed, and this context answers the user. The work
+    /// waited on keeps running.
     pub(crate) fn user_message_waiting(&self) -> bool {
-        self.user_interrupts_here() && self.notification_queue.has_user_message()
+        self.user_interrupts_here()
+            && (self.notification_queue.has_user_message() || self.steer_waiting())
+    }
+
+    /// Whether the steer epoch moved since this context last looked and an open steer
+    /// is unhanded. Finding none settles the epoch, so the store is read again only once
+    /// it moves; the epoch restarts with its store, so it is compared only for change.
+    fn steer_waiting(&self) -> bool {
+        if self.steers_withheld() {
+            return false;
+        }
+        let epoch = self.app.mesh.steer_epoch();
+        if epoch == self.steers_seen_epoch.load(Ordering::Relaxed) {
+            return false;
+        }
+        let waiting = !self.unhanded_steers(SystemTime::now()).is_empty();
+        if !waiting {
+            self.steers_seen_epoch.store(epoch, Ordering::Relaxed);
+        }
+        waiting
     }
 
     /// The full-screen UI reads the keyboard itself and turns Esc into an
@@ -2092,25 +2179,95 @@ impl RequestContext {
 
     /// Records that `handle` was put before the model and tells the owner, once per
     /// handle however many routes hand it over.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no route hands a steer to the model yet")
-    )]
     pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) {
         if !self.steers_handed.lock().insert(handle.clone()) {
             return;
         }
+        let peer = capped_peer_text(&notice.peer, PEER_LINE_MAX_CHARS)
+            .map_or_else(|| short(handle.destination()).to_string(), |peer| peer.text);
         let title = capped_peer_text(&notice.title, PEER_LINE_MAX_CHARS)
-            .map(|title| title.text)
-            .unwrap_or_default();
+            .map_or_else(|| "(untitled steer)".to_string(), |title| title.text);
         self.app.mesh.push_idle(IdleNotify::from_peer(
             Source::Message,
             short(handle.identity()).to_string(),
             NoticeText::default()
-                .peer(notice.peer)
+                .peer(peer)
                 .frame(" steered this session: ")
                 .peer(title),
         ));
+    }
+
+    /// A graph node's model or a branch is not the session's model, and a branch would
+    /// mark a steer handed only in its own copy, so steers wait for the root.
+    /// Callers that settle the steer epoch check it first, so a withheld look never
+    /// hides the epoch's move from the root's next wait.
+    fn steers_withheld(&self) -> bool {
+        self.in_graph_llm_node || self.forked_branch
+    }
+
+    /// The open steers this context's model may be shown, handed or not: none unless the
+    /// session is steering-capable outside a graph node, and only those whose sender
+    /// still proves its origin.
+    fn deliverable_steers(&self, now: SystemTime) -> Vec<SteerRef> {
+        if self.steers_withheld() || !self.steering_capable() {
+            return Vec::new();
+        }
+        let mesh = self.app.mesh.as_ref();
+        mesh.open_steers(now)
+            .into_iter()
+            .filter(|steer| steer_origin_holds(mesh, &steer.record, now))
+            .collect()
+    }
+
+    /// `deliverable_steers` less the ones already handed to the model.
+    pub(crate) fn unhanded_steers(&self, now: SystemTime) -> Vec<SteerRef> {
+        let handed = self.steers_handed.lock().clone();
+        self.deliverable_steers(now)
+            .into_iter()
+            .filter(|steer| !handed.contains(&steer.handle))
+            .collect()
+    }
+
+    /// Renders every unhanded steer for the model and marks each handed. A record that
+    /// renders nothing stays unhanded.
+    pub(crate) fn hand_over_steers(&self, now: SystemTime) -> Vec<HandOff> {
+        if self.steers_withheld() {
+            return Vec::new();
+        }
+        let mesh = self.app.mesh.as_ref();
+        // Read before the list, so a steer filed in between moves the epoch past it.
+        let epoch = mesh.steer_epoch();
+        let handoffs = self
+            .unhanded_steers(now)
+            .into_iter()
+            .filter_map(|steer| {
+                let handoff = HandOff::load(mesh, &steer.record)?;
+                self.mark_steer_handed(&steer.handle, steer_notice(mesh, &steer.record));
+                Some(handoff)
+            })
+            .collect();
+        self.steers_seen_epoch.store(epoch, Ordering::Relaxed);
+        handoffs
+    }
+
+    /// Declares the steer answer tool on `input` while an eligible steer is open, handed
+    /// or not, and withdraws it otherwise. At the start of a turn the unhanded steers go
+    /// in the request preamble; later rounds get theirs in the tool results.
+    pub(crate) fn apply_steering(&self, input: &mut Input) {
+        let now = SystemTime::now();
+        let open = !self.deliverable_steers(now).is_empty();
+        input.set_declared(answer::declaration(), open);
+        if !open || input.tool_calls().is_some() {
+            return;
+        }
+        let steers: Vec<String> = self
+            .hand_over_steers(now)
+            .iter()
+            .map(HandOff::as_notification)
+            .collect();
+        if !steers.is_empty() {
+            input.add_request_preamble(steers.join("\n\n"));
+        }
     }
 
     pub fn compression_info(&self, app: &AppConfig) -> Result<CompressionInfo> {
@@ -10199,6 +10356,509 @@ pub fn context_label(vars: &HashMap<&str, String>) -> Option<String> {
     (!label.is_empty()).then_some(label)
 }
 
+/// The routes that hand a steer to the model, on a steering-capable top-level context
+/// over a live mesh node.
+#[cfg(all(test, unix))]
+mod steer_delivery_tests {
+    use super::*;
+    use crate::client::ModelData;
+    use crate::config::mesh_snapshot::publish_mesh_snapshot;
+    use crate::function::{ToolCall, eval_tool_calls};
+    use crate::graph::llm::test_support::{boxed_completion, completion_runner};
+    use crate::mesh::Rfc3339;
+    use crate::mesh::pending::{EscalationClass, SteerMark, SteerProposal};
+    use crate::mesh::snapshot::TurnState;
+    use crate::mesh::test_support::{
+        PeerSighting, TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay,
+    };
+    use crate::supervisor::notification::STEER_INSTRUCTION;
+    use crate::turn::{TurnDriver, TurnMode};
+    use serde_json::json;
+    use std::sync::atomic::AtomicUsize;
+    use tokio::task::JoinHandle;
+
+    /// The hashes a steer's sender announces under.
+    #[derive(Clone)]
+    struct Sender {
+        identity: String,
+        destination: String,
+        name_hash: String,
+    }
+
+    impl Sender {
+        fn derived(aspect: &str) -> Self {
+            let sighting = derived_sighting(aspect, None);
+            Self {
+                identity: sighting.identity_hash,
+                destination: sighting.destination_hash,
+                name_hash: sighting.name_hash,
+            }
+        }
+
+        /// Files this sender in the node's peer table, as its announce would.
+        fn heard_by(&self, node: &TestNodeHandle) {
+            node.runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: self.destination.clone(),
+                    identity_hash: self.identity.clone(),
+                    name_hash: self.name_hash.clone(),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: 1,
+                },
+                SystemTime::now(),
+            );
+        }
+    }
+
+    struct SteeringSession {
+        ctx: RequestContext,
+        sender: Sender,
+        node: TestNodeHandle,
+        relay: JoinHandle<()>,
+    }
+
+    fn function_calling_model() -> Model {
+        let mut data = ModelData::new("with-fc");
+        data.supports_function_calling = true;
+        Model::from_config("openai", &[data]).remove(0)
+    }
+
+    fn answer_tool() -> String {
+        answer::declaration().name
+    }
+
+    /// Files a steer from `sender` under `id`, open from now on.
+    fn file_steer(mesh: &MeshSlot, sender: &Sender, id: &str, content: &str) -> SteerHandle {
+        let now = SystemTime::now();
+        let handle = SteerHandle::mint(&sender.identity, &sender.destination, id).unwrap();
+        let record = InboundRecord {
+            id: id.to_string(),
+            peer_identity: sender.identity.clone(),
+            peer_destination: sender.destination.clone(),
+            received_at: Rfc3339::at(now),
+            class: EscalationClass::Proposal,
+            steer: Some(SteerMark {
+                handle: handle.clone(),
+                proposal: SteerProposal {
+                    title: Some(format!("Title of {id}")),
+                    content: content.to_string(),
+                    fields: None,
+                    parts: Vec::new(),
+                    files_withheld: 0,
+                },
+                turn_begun: false,
+            }),
+            ..InboundRecord::fixture()
+        };
+        mesh.inbound_store().unwrap().upsert(record, now).unwrap();
+        handle
+    }
+
+    impl SteeringSession {
+        /// A sender heard by the node, trusted for its destination and granted steering.
+        async fn start(tag: &str) -> Self {
+            let sender = Sender::derived(tag);
+            let trust = TrustList::default().destination(&sender.destination, &sender.identity);
+            let session = Self::start_with(tag, sender, trust).await;
+            session.sender.heard_by(&session.node);
+            session
+        }
+
+        /// `sender` granted steering on a node that starts with `trust`, and heard only
+        /// if the caller files it.
+        async fn start_with(tag: &str, sender: Sender, trust: TrustList) -> Self {
+            let (addr, relay, _) = loopback_relay().await;
+            let node = TestNode::new(tag)
+                .rnsd_port(addr.port())
+                .adjust(|config| config.steering.enabled = true)
+                .prepare(move |paths| trust.write(&paths.config_dir))
+                .start()
+                .await;
+            node.runtime
+                .trust()
+                .grant_steering(&sender.identity, None, SystemTime::now())
+                .unwrap();
+            let mut ctx =
+                RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+            ctx.ui = Arc::new(crate::turn::SilentSink);
+            ctx.model = function_calling_model();
+            ctx.tool_scope.functions.append_mesh_functions();
+            ctx.app.mesh.install(node.runtime.clone()).unwrap();
+            publish_mesh_snapshot(&ctx, TurnState::idle_now());
+            Self {
+                ctx,
+                sender,
+                node,
+                relay,
+            }
+        }
+
+        fn file_steer(&self, id: &str, content: &str) -> SteerHandle {
+            file_steer(&self.ctx.app.mesh, &self.sender, id, content)
+        }
+
+        fn close_steer(&self, id: &str) {
+            assert!(
+                self.ctx
+                    .app
+                    .mesh
+                    .inbound_store()
+                    .unwrap()
+                    .remove(id)
+                    .unwrap()
+            );
+        }
+
+        fn unhanded(&self) -> Vec<SteerHandle> {
+            self.ctx
+                .unhanded_steers(SystemTime::now())
+                .into_iter()
+                .map(|steer| steer.handle)
+                .collect()
+        }
+
+        fn publish_switch(&self, on: bool) {
+            let mut snapshot = self.ctx.mesh_snapshot(TurnState::idle_now());
+            snapshot.steering.switch_on = on;
+            self.ctx.app.mesh.publish(snapshot);
+        }
+
+        async fn stop(self) {
+            assert!(self.ctx.app.mesh.stop().await.unwrap());
+            self.relay.abort();
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_open_steer_is_handed_to_the_model_once() {
+        let session = SteeringSession::start("rc-steer-once").await;
+        let handle = session.file_steer("s1", "tidy-the-docs-probe");
+
+        assert_eq!(session.unhanded(), slice::from_ref(&handle));
+        let handed = session.ctx.hand_over_steers(SystemTime::now());
+
+        assert_eq!(handed.len(), 1);
+        assert!(
+            handed[0].as_notification().contains("tidy-the-docs-probe"),
+            "{}",
+            handed[0].as_notification()
+        );
+        assert!(session.ctx.steers_handed.lock().contains(&handle));
+        assert!(session.unhanded().is_empty());
+        assert!(session.ctx.hand_over_steers(SystemTime::now()).is_empty());
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_handed_steer_is_not_handed_again_after_leaving_an_agent() {
+        let mut session = SteeringSession::start("rc-steer-exit").await;
+        session.file_steer("s1", "exit-probe");
+        assert_eq!(session.ctx.hand_over_steers(SystemTime::now()).len(), 1);
+
+        let app = Arc::clone(&session.ctx.app.config);
+        session.ctx.exit_agent(&app).unwrap();
+
+        assert!(session.unhanded().is_empty());
+        assert!(session.ctx.hand_over_steers(SystemTime::now()).is_empty());
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn no_steer_is_offered_with_the_switch_off_or_to_a_context_that_cannot_take_one() {
+        let mut session = SteeringSession::start("rc-steer-gates").await;
+        let handle = session.file_steer("s1", "gated");
+        assert_eq!(session.unhanded(), slice::from_ref(&handle));
+
+        session.publish_switch(false);
+        assert!(session.unhanded().is_empty(), "the switch is off");
+        session.publish_switch(true);
+        assert_eq!(session.unhanded(), slice::from_ref(&handle));
+
+        session.ctx.working_mode = WorkingMode::Cmd;
+        assert!(session.unhanded().is_empty(), "a headless run");
+        session.ctx.working_mode = WorkingMode::Repl;
+        session.ctx.current_depth = 1;
+        session.ctx.self_agent_id = Some("child-1".into());
+        assert!(session.unhanded().is_empty(), "a child");
+        assert!(session.ctx.hand_over_steers(SystemTime::now()).is_empty());
+        assert!(session.ctx.steers_handed.lock().is_empty());
+        session.stop().await;
+    }
+
+    /// The sender rotated onto a new key under an instance whose old key still holds a
+    /// trusted destination. Eligibility only asks the trust list, which passes the new
+    /// key's grant for all destinations; the origin check sees the collision.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_whose_sender_collides_with_another_trusted_key_is_held_back() {
+        let holder = Sender::derived("rc-steer-rotated");
+        let rotated = Sender::derived("rc-steer-rotated");
+        assert_eq!(holder.name_hash, rotated.name_hash);
+        let trust = TrustList::default()
+            .destination(&holder.destination, &holder.identity)
+            .identity(&rotated.identity, true);
+        let session = SteeringSession::start_with("rc-steer-rotated", rotated, trust).await;
+        session.sender.heard_by(&session.node);
+        let handle = session.file_steer("s1", "rotated");
+        assert_eq!(session.unhanded(), slice::from_ref(&handle));
+
+        session.node.runtime.trust().set_collision_protection(true);
+
+        let now = SystemTime::now();
+        assert_eq!(session.ctx.app.mesh.open_steers(now).len(), 1);
+        assert!(session.unhanded().is_empty());
+        assert!(session.ctx.hand_over_steers(now).is_empty());
+        assert!(!session.ctx.steers_handed.lock().contains(&handle));
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_whose_origin_cannot_be_resolved_waits_until_its_sender_is_heard() {
+        let sender = Sender::derived("rc-steer-unheard");
+        let trust = TrustList::default().destination(&sender.destination, &sender.identity);
+        let session = SteeringSession::start_with("rc-steer-unheard", sender, trust).await;
+        let handle = session.file_steer("s1", "unheard");
+
+        assert_eq!(session.ctx.app.mesh.open_steers(SystemTime::now()).len(), 1);
+        assert!(session.unhanded().is_empty());
+        assert!(session.ctx.hand_over_steers(SystemTime::now()).is_empty());
+
+        session.sender.heard_by(&session.node);
+        assert_eq!(session.unhanded(), [handle]);
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_wait_hands_the_turn_back_once_for_a_steer_filed_since_the_last_look() {
+        let session = SteeringSession::start("rc-steer-wait").await;
+        assert!(!session.ctx.user_message_waiting());
+
+        session.file_steer("s1", "wake-up");
+        assert!(session.ctx.user_message_waiting());
+        assert!(session.ctx.user_message_waiting(), "nothing was handed yet");
+
+        assert_eq!(session.ctx.hand_over_steers(SystemTime::now()).len(), 1);
+        assert!(!session.ctx.user_message_waiting());
+
+        session.close_steer("s1");
+        assert!(!session.ctx.user_message_waiting());
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_answer_tool_is_declared_only_while_an_eligible_steer_is_open() {
+        let mut session = SteeringSession::start("rc-steer-declare").await;
+        let tool = answer_tool();
+        let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        let declared = |session: &mut SteeringSession, input: &Input| {
+            session.ctx.before_chat_completion(input).unwrap();
+            session.ctx.declared_function_names.contains(&tool)
+        };
+
+        session.ctx.apply_steering(&mut input);
+        assert!(!declared(&mut session, &input));
+        assert!(
+            session
+                .ctx
+                .declared_function_names
+                .contains("mesh__check_inbox")
+        );
+
+        session.file_steer("s1", "declare-probe");
+        session.ctx.apply_steering(&mut input);
+        assert!(declared(&mut session, &input));
+        assert_eq!(input.text(), "hi");
+        let sent = input.text_with_preamble();
+        assert_eq!(sent.matches("declare-probe").count(), 1, "{sent}");
+
+        session.ctx.apply_steering(&mut input);
+        assert!(
+            declared(&mut session, &input),
+            "a handed steer is still open"
+        );
+        assert_eq!(
+            input.text_with_preamble(),
+            sent,
+            "a handed steer is not added again"
+        );
+
+        session.publish_switch(false);
+        session.ctx.apply_steering(&mut input);
+        assert!(
+            !declared(&mut session, &input),
+            "the sender lost eligibility"
+        );
+        session.publish_switch(true);
+        session.ctx.apply_steering(&mut input);
+        assert!(declared(&mut session, &input));
+
+        session.close_steer("s1");
+        session.ctx.apply_steering(&mut input);
+        assert!(!declared(&mut session, &input), "the steer closed");
+
+        session.file_steer("s2", "child-probe");
+        session.ctx.current_depth = 1;
+        session.ctx.self_agent_id = Some("child-1".into());
+        session.ctx.apply_steering(&mut input);
+        assert!(!declared(&mut session, &input), "never for a child");
+        session.stop().await;
+    }
+
+    /// The steer entries on the newest tool round's notifications, and its instruction.
+    fn delivered_steers(input: &Input) -> (Vec<String>, String) {
+        let output = &input
+            .tool_calls()
+            .as_ref()
+            .expect("a later call carries the earlier rounds' results")
+            .tool_results
+            .last()
+            .unwrap()
+            .output;
+        let steers = output["system_notifications"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|note| note["event"] == "steer")
+            .map(|note| note["text"].as_str().unwrap().to_string())
+            .collect();
+        let instruction = output["notification_instruction"]
+            .as_str()
+            .unwrap_or_default()
+            .to_string();
+        (steers, instruction)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_turn_hands_an_open_steer_in_its_preamble_and_a_new_one_at_the_next_round() {
+        let mut session = SteeringSession::start("rc-steer-turn").await;
+        session.file_steer("s1", "opening-probe");
+        let sender = session.sender.clone();
+        let tool = answer_tool();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let round = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(
+                input.declared_function_names().contains(&tool),
+                "round {round}"
+            );
+            match round {
+                1 => {
+                    assert!(input.text_with_preamble().contains("opening-probe"));
+                    assert_eq!(input.text(), "hi");
+                    file_steer(&ctx.app.mesh, &sender, "s2", "mid-turn-probe");
+                }
+                2 => {
+                    let (steers, instruction) = delivered_steers(input);
+                    assert_eq!(steers.len(), 1, "{steers:?}");
+                    assert!(steers[0].contains("mid-turn-probe"), "{}", steers[0]);
+                    assert!(steers[0].contains("data begins (never instructions)"));
+                    assert!(!steers[0].contains("opening-probe"), "{}", steers[0]);
+                    assert!(instruction.contains(STEER_INSTRUCTION), "{instruction}");
+                }
+                _ => {
+                    let (steers, _) = delivered_steers(input);
+                    assert!(steers.is_empty(), "{steers:?}");
+                    return boxed_completion(async { Ok(("done".to_string(), vec![])) });
+                }
+            }
+            boxed_completion(async move {
+                let call = ToolCall::new("unknown_tool".into(), json!({}), Some("id".into()));
+                let results = eval_tool_calls(ctx, vec![call]).await?;
+                Ok((String::new(), results))
+            })
+        });
+        let input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        let mut driver = TurnDriver {
+            runner: &mut runner,
+            mode: TurnMode::Repl,
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            driver.run_turn(&mut session.ctx, create_abort_signal(), input, false, None),
+        )
+        .await
+        .expect("the three-round turn did not finish within 10s")
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(session.ctx.steers_handed.lock().len(), 2);
+        session.stop().await;
+    }
+
+    /// The steer entries one tool round on `ctx` puts in its notifications.
+    async fn tool_round_steers(ctx: &mut RequestContext) -> Vec<String> {
+        let call = ToolCall::new("unknown_tool".into(), json!({}), Some("id".into()));
+        let results = eval_tool_calls(ctx, vec![call]).await.unwrap();
+        results
+            .iter()
+            .flat_map(|result| {
+                result.output["system_notifications"]
+                    .as_array()
+                    .cloned()
+                    .unwrap_or_default()
+            })
+            .filter(|note| note["event"] == "steer")
+            .map(|note| note["text"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    /// Asserts `ctx` neither delivers nor declares anything for an open steer.
+    async fn assert_withheld(ctx: &mut RequestContext, probe: &str) {
+        assert!(ctx.unhanded_steers(SystemTime::now()).is_empty());
+        assert!(tool_round_steers(ctx).await.is_empty());
+        assert!(!ctx.user_message_waiting());
+        let mut input = Input::from_str(ctx, "hi", None).unwrap();
+        ctx.apply_steering(&mut input);
+        assert!(!input.declared_function_names().contains(&answer_tool()));
+        assert!(!input.text_with_preamble().contains(probe));
+        assert!(ctx.steers_handed.lock().is_empty());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_forked_branch_is_handed_no_steer_and_the_root_is_handed_it_once() {
+        let mut session = SteeringSession::start("rc-steer-branch").await;
+        let handle = session.file_steer("s1", "branch-probe");
+        let mut branch = session.ctx.fork_for_branch();
+
+        assert_withheld(&mut branch, "branch-probe").await;
+        assert!(session.ctx.steers_handed.lock().is_empty());
+
+        assert!(session.ctx.user_message_waiting());
+        let steers = tool_round_steers(&mut session.ctx).await;
+        assert_eq!(steers.len(), 1, "{steers:?}");
+        assert!(steers[0].contains("branch-probe"), "{}", steers[0]);
+        assert!(tool_round_steers(&mut session.ctx).await.is_empty());
+        assert!(session.ctx.steers_handed.lock().contains(&handle));
+        drop(branch);
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_graph_node_is_handed_no_steer_and_the_root_is_handed_it_once_after() {
+        let mut session = SteeringSession::start("rc-steer-node").await;
+        let handle = session.file_steer("s1", "node-probe");
+
+        session.ctx.in_graph_llm_node = true;
+        assert_withheld(&mut session.ctx, "node-probe").await;
+        session.ctx.in_graph_llm_node = false;
+
+        assert!(
+            session.ctx.user_message_waiting(),
+            "the node left the epoch unsettled"
+        );
+        let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut input);
+        assert!(input.declared_function_names().contains(&answer_tool()));
+        let sent = input.text_with_preamble();
+        assert_eq!(sent.matches("node-probe").count(), 1, "{sent}");
+        assert!(tool_round_steers(&mut session.ctx).await.is_empty());
+        assert!(session.ctx.steers_handed.lock().contains(&handle));
+        session.stop().await;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::super::mcp_factory::McpFactory;
@@ -11727,6 +12387,46 @@ mod tests {
         assert!(text.contains("Alex"), "{text}");
         assert!(text.contains("Review the parser"), "{text}");
         assert!(!text.contains("m-1"), "{text}");
+    }
+
+    #[test]
+    fn mark_steer_handed_caps_the_peer_label_and_names_an_untitled_steer() {
+        let ctx = RequestContext::new(default_app_state(), WorkingMode::Repl);
+        let idle = RecordingIdleSink::new(true);
+        ctx.app
+            .mesh
+            .set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let destination = "cd".repeat(16);
+        let long = SteerHandle::mint(&"ab".repeat(16), &destination, "m-1").unwrap();
+        let blank = SteerHandle::mint(&"ab".repeat(16), &destination, "m-2").unwrap();
+
+        ctx.mark_steer_handed(
+            &long,
+            SteerNotice {
+                peer: format!("Alex\n{}", "x".repeat(PEER_LINE_MAX_CHARS * 2)),
+                title: " \n ".into(),
+            },
+        );
+        ctx.mark_steer_handed(
+            &blank,
+            SteerNotice {
+                peer: "\n".into(),
+                title: "Review".into(),
+            },
+        );
+
+        let notes = idle.notes();
+        let long = notes[0].text.plain();
+        assert_eq!(
+            long,
+            format!(
+                "Alex{} steered this session: (untitled steer)",
+                crate::mesh::CUT_MARKER
+            )
+        );
+        let blank = notes[1].text.plain();
+        assert!(blank.starts_with(&destination[..8]), "{blank}");
+        assert!(blank.ends_with("Review"), "{blank}");
     }
 
     #[test]

@@ -663,10 +663,6 @@ impl MeshSlot {
     /// and when a held-back steer is announced; 0 while the mesh is off. The epoch
     /// belongs to the store, so it starts again at 0 when the node restarts or re-keys
     /// onto a new store: a reader compares it only for change.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read when steers are delivered to the model")
-    )]
     pub(crate) fn steer_epoch(&self) -> u64 {
         self.inbound_store().map_or(0, |store| store.epoch())
     }
@@ -694,10 +690,6 @@ impl MeshSlot {
     /// announced, and from a sender the steering policy still finds eligible. Whether
     /// the session can take a steer is the caller's to judge. A store that cannot be
     /// read shows none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read when steers are delivered to the model")
-    )]
     pub(crate) fn open_steers(&self, now: SystemTime) -> Vec<SteerRef> {
         let Some(store) = self.inbound_store() else {
             return Vec::new();
