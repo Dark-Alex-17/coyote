@@ -44,6 +44,7 @@ mod tests {
     use crate::config::{AppState, WorkingMode};
     use crate::mesh::idle::{IdleNotify, NoticeOrigin};
     use crate::mesh::notify::{Source, mesh_notification};
+    use crate::mesh::test_support::RecordingSink;
     use crate::tui::mesh_host::MeshHost;
 
     use serial_test::serial;
@@ -84,6 +85,18 @@ mod tests {
         false
     }
 
+    /// Pushes a note and reports whether the slot handed its line straight to the
+    /// notifier, which it does only while no idle sink is installed; an installed sink
+    /// would take the note onto the driver's task instead.
+    fn bypasses_the_driver(ctx: &RequestContext, id: &str) -> bool {
+        let notifier = Arc::new(RecordingSink::default());
+        ctx.app.mesh.set_notifier(Arc::clone(&notifier) as _);
+        let pushed = ctx.app.mesh.push_idle(peer_note(id));
+        let notified = notifier.received().len() == 1;
+        ctx.app.mesh.clear_notifier();
+        pushed && notified
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn a_peer_note_after_a_session_switch_lands_in_the_new_queue() {
@@ -111,8 +124,8 @@ mod tests {
         assert!(lands_in(&ctx.notification_queue, "running").await);
 
         mesh.shutdown(&ctx).await;
-        assert!(ctx.app.mesh.push_idle(peer_note("stopped")));
 
+        assert!(bypasses_the_driver(&ctx, "stopped"));
         assert!(ctx.notification_queue.drain().is_empty());
     }
 
@@ -125,8 +138,8 @@ mod tests {
         assert!(lands_in(&ctx.notification_queue, "running").await);
 
         mesh.leave_behind();
-        assert!(ctx.app.mesh.push_idle(peer_note("left")));
 
+        assert!(bypasses_the_driver(&ctx, "left"));
         assert!(ctx.notification_queue.drain().is_empty());
     }
 }
