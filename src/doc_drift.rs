@@ -4551,7 +4551,7 @@ fn the_on_preview_names_the_local_rnsd_audience() {
     );
     // `phrase_hits` flattens the page, which would drop the indent this line is held to.
     let line = format!(
-        "{AUDIENCE_ROW_INDENT}local rnsd at 127.0.0.1:37428{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}"
+        "{AUDIENCE_ROW_INDENT}the mesh service on this machine at 127.0.0.1:37428{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}"
     );
 
     let Some(wiki) = wiki_dir() else { return };
@@ -7011,15 +7011,15 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             JOINED_TAIL,
         ],
         [
-            "user hash",
-            "session hash",
+            "user ID",
+            "session address",
             "session id",
             "rnsd",
             "joined",
-            "last announce",
+            "last seen",
             "envoy memory",
             "propagation_nodes",
-            "earlier user hashes",
+            "earlier user IDs",
             "key changes",
             "  ",
             "hourly",
@@ -7083,10 +7083,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             DID_YOU_MEAN_TAIL,
         ],
         [
-            "via rnsd at ",
+            "via the mesh service at ",
             " - rnstatus shows what it reaches",
-            "everyone reachable through this host's rnsd",
-            "never (announce is off)",
+            "everyone reachable through it",
+            "never (`announce` is off)",
             "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.",
             "Silent for ",
             " heartbeats; dropped after ",
@@ -7121,7 +7121,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             DISCONNECTED_WARNING_TAIL,
         ],
         [
-            "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects",
+            "; start the mesh service (`rnsd`), and `.mesh config show` shows when it connects",
             "; the transport keeps redialing it, and `.mesh config show` shows when it connects",
             " has not finished connecting; mesh traffic through it waits until it does",
             "; the transport is redialing it, and `.mesh config show` shows when it reconnects",
@@ -9682,7 +9682,7 @@ mod mesh_docs {
             (
                 "render_on_preview",
                 "the_on_preview_names_the_local_rnsd_audience",
-                "\"{AUDIENCE_ROW_INDENT}local rnsd at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}\", config.rnsd.endpoint()",
+                "\"{AUDIENCE_ROW_INDENT}the mesh service on this machine at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}\", config.rnsd.endpoint()",
             ),
             (
                 "render_on_preview",
@@ -13420,8 +13420,8 @@ mod mesh_docs {
         let repl = production_source("src/repl/mesh.rs");
         let lan_count = production_source("src/mesh/lan_count.rs");
         for literal in [
-            "\"LAN: 1 host reachable\"",
-            "\"LAN: {hosts} hosts reachable\"",
+            "\"sessions on this network: 1\"",
+            "\"sessions on this network: {hosts}\"",
         ] {
             assert!(
                 repl.contains(literal),

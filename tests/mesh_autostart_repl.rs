@@ -2594,7 +2594,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         .unwrap_or_else(|| panic!("{info}"));
     let identity = keys
         .iter()
-        .position(|key| *key == "user hash")
+        .position(|key| *key == "user ID")
         .unwrap_or_else(|| panic!("{info}"));
     assert!(
         reach < identity,
@@ -2603,7 +2603,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     assert_eq!(
         table.value("reach"),
         format!(
-            "via rnsd at 127.0.0.1:{} - rnstatus shows what it reaches",
+            "via the mesh service at 127.0.0.1:{} - rnstatus shows what it reaches",
             relay.port
         ),
         "{info}"
@@ -2619,8 +2619,8 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     );
     assert!(table.value("joined").ends_with(" ago"), "{info}");
     assert_eq!(
-        table.value("last announce"),
-        "never (announce is off)",
+        table.value("last seen"),
+        "never (`announce` is off)",
         "the probe's config has announce: false: {info}"
     );
     assert_eq!(table.value("propagation_nodes"), "none heard yet", "{info}");
@@ -3586,11 +3586,11 @@ fn seconds_of(text: &str) -> Option<u64> {
 }
 
 /// Cold start with `announce: true` and the node on, through the real binary and a pty:
-/// the bare `.mesh config show` table reads `joined` as an age and `last announce` as the start
+/// the bare `.mesh config show` table reads `joined` as an age and `last seen` as the start
 /// announce's age with the heartbeat's first tick one period (61 minutes) away, so a fresh
 /// node reads `<n>s ago (next in 1h)`; a fresh identity with nothing marked shows no
-/// `earlier user hashes` and no `key changes` row, and no `node` or `selection` row either,
-/// the node facts running in the fixed order from `user hash` to `propagation_nodes`. After a
+/// `earlier user IDs` and no `key changes` row, and no `node` or `selection` row either,
+/// the node facts running in the fixed order from `user ID` to `propagation_nodes`. After a
 /// typed `.mesh off --yes` the same command prints the `mesh: off - .mesh on joins` line
 /// before a table that keeps the configured `rnsd.port` row, ends on `reach` keyed on the
 /// config (the loopback relay reads as the local rnsd), and holds no node fact.
@@ -3617,17 +3617,17 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     let keys = table.keys();
     let identity = keys
         .iter()
-        .position(|key| *key == "user hash")
+        .position(|key| *key == "user ID")
         .unwrap_or_else(|| panic!("{info}"));
     assert_eq!(
         &keys[identity..],
         [
-            "user hash",
-            "session hash",
+            "user ID",
+            "session address",
             "session id",
             "rnsd",
             "joined",
-            "last announce",
+            "last seen",
             "envoy memory",
             "propagation_nodes",
         ],
@@ -3641,7 +3641,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     let joined =
         seconds_of(table.value("joined")).unwrap_or_else(|| panic!("`joined` is an age: {info}"));
     assert!(joined < 3600, "a node that just joined: {info}");
-    let last_announce = table.value("last announce");
+    let last_announce = table.value("last seen");
     let (age, next) = last_announce
         .split_once(" (next in ")
         .and_then(|(age, rest)| Some((age, rest.strip_suffix(')')?)))
@@ -3688,7 +3688,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     assert_eq!(
         table_off.value("reach"),
         format!(
-            "via rnsd at 127.0.0.1:{} - rnstatus shows what it reaches",
+            "via the mesh service at 127.0.0.1:{} - rnstatus shows what it reaches",
             relay.port
         ),
         "{info_off}"
@@ -3701,11 +3701,11 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     assert!(!keys_off.contains(&"rnsd"), "{info_off}");
     for fact in [
         "node",
-        "user hash",
-        "session hash",
+        "user ID",
+        "session address",
         "session id",
         "joined",
-        "last announce",
+        "last seen",
         "envoy memory",
         "propagation_nodes",
         "selection",
@@ -4413,7 +4413,7 @@ impl LocalRnsd {
 fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     let mut rnsd = LocalRnsd::absent();
     let endpoint = rnsd.endpoint();
-    let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
+    let reach = format!("via the mesh service at {endpoint} - rnstatus shows what it reaches");
     let probe = Probe::new("local-only", false, rnsd.port());
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -4701,9 +4701,9 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     let mut rnsd = LocalDaemon::new();
     rnsd.start();
     let endpoint = rnsd.endpoint();
-    let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
+    let reach = format!("via the mesh service at {endpoint} - rnstatus shows what it reaches");
     const NOTHING_REACHABLE: &str =
-        "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)";
+        "nothing reachable yet (the mesh service is not connected; the `rnsd` row below says why)";
     let probe = Probe::new("local-lifecycle", false, rnsd.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -5293,7 +5293,7 @@ fn the_binary_reads_its_rnsd_config_from_the_harness_dir() {
     );
     probe.wait_for_marker("MESH_STARTED");
     let expected = format!(
-        "no rnsd config directory at {}",
+        "no mesh service config directory at {}",
         probe.rnsd_config_dir().display()
     );
     let deadline = Instant::now() + Duration::from_secs(20);
