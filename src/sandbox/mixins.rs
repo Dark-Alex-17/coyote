@@ -570,10 +570,15 @@ capabilities:
     #[test]
     #[serial]
     fn write_generated_kit_lands_a_loadable_mixin_in_the_cache_and_overwrites() {
-        use crate::sandbox::mcp_credentials::render_mixin_yaml;
+        use crate::sandbox::mcp_credentials::{MixinExtras, render_mixin_yaml};
 
         let cache = CacheDirGuard::new("generated-kit");
-        let first = render_mixin_yaml(&[], &["api.example.com".to_string()]).unwrap();
+        let first = render_mixin_yaml(
+            &[],
+            &["api.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
 
         let kit = write_generated_kit("coyote-mcp", &first).unwrap();
         let dir = kit.dir.clone();
@@ -585,7 +590,12 @@ capabilities:
         assert_eq!(fs::read_to_string(&file).unwrap(), first);
         kit.check_mixin().unwrap();
 
-        let second = render_mixin_yaml(&[], &["other.example.com".to_string()]).unwrap();
+        let second = render_mixin_yaml(
+            &[],
+            &["other.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
         assert_ne!(first, second);
         assert_eq!(write_generated_kit("coyote-mcp", &second).unwrap().dir, dir);
         assert_eq!(fs::read_to_string(&file).unwrap(), second);
@@ -751,13 +761,23 @@ capabilities:
     #[test]
     #[serial]
     fn usage_probe_write_generated_kit_leaves_only_the_yaml_behind() {
-        use crate::sandbox::mcp_credentials::render_mixin_yaml;
+        use crate::sandbox::mcp_credentials::{MixinExtras, render_mixin_yaml};
 
         let cache = CacheDirGuard::new("generated-kit-residue");
         // Cold cache: the sbx-kits root does not exist yet.
         assert!(!cache.root.join("sbx-kits").exists());
-        let first = render_mixin_yaml(&[], &["api.example.com".to_string()]).unwrap();
-        let second = render_mixin_yaml(&[], &["other.example.com".to_string()]).unwrap();
+        let first = render_mixin_yaml(
+            &[],
+            &["api.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
+        let second = render_mixin_yaml(
+            &[],
+            &["other.example.com".to_string()],
+            &MixinExtras::default(),
+        )
+        .unwrap();
 
         let dir = write_generated_kit("coyote-mcp", &first).unwrap().dir;
         write_generated_kit("coyote-mcp", &second).unwrap();
