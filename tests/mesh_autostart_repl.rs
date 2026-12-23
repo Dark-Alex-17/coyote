@@ -712,8 +712,8 @@ fn repl_with_mesh_enabled_but_no_session_prints_the_mesh_on_refusal_and_stays_of
     assert_eq!(started, 0, "no node was started");
 }
 
-/// Unchanged: `mesh.enabled: false` with a session held never mentions
-/// joining and the mesh is off at the first prompt.
+/// `mesh.enabled: false` with a session held never mentions joining and the mesh is
+/// off at the first prompt.
 #[test]
 fn repl_with_mesh_disabled_never_mentions_joining() {
     let relay = SilentRelay::start();
@@ -2186,10 +2186,9 @@ fn question_blocks_are_bare_under_no_color_and_enter_or_ctrl_c_sends_nothing() {
 /// the text ON THE LINE prints its question block, opens no `Your answer:` prompt, then
 /// `Sending your answer to <user> / <session> (<dest8>) over the mesh...`, one empty
 /// line, and the result (refused: the peer is untrusted). After a typed `.mesh off --yes`
-/// the bare
-/// `.mesh envoy answer <id>` and the one-line form are both refused by the `.mesh on` teaching
-/// line before any block or prompt, nothing is sent, and the store file is
-/// byte-identical afterwards.
+/// the bare `.mesh envoy answer <id>` and the one-line form are both refused by the
+/// `.mesh on` teaching line before any block or prompt, nothing is sent, and the store
+/// file is byte-identical afterwards.
 #[test]
 fn answer_with_text_on_the_line_shows_the_block_then_sends_and_the_mesh_off_gate_precedes_the_prompt()
  {
@@ -4288,8 +4287,8 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
 
     // `.mesh on` previews the two surfaces on two rows of their own: the card is served
     // to trusted peers, and the brief row follows the mode just set (off here, so it
-    // says no brief is assembled and names the commands that turn it on); the old
-    // single `status card and brief` row is gone.
+    // says no brief is assembled and names the commands that turn it on); no row folds
+    // the two into `status card and brief`.
     const CARD_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
     const BRIEF_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
     let prompt = session_prompt("work");
@@ -4320,8 +4319,8 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
     );
 }
 
-/// Under `command_prefix: slash` every brief confirmation this release reworded names its
-/// next command under the configured sigil: the note confirmation, the mode lines, the
+/// Under `command_prefix: slash` every brief confirmation names its next command under
+/// the configured sigil: the note confirmation, the mode lines, the
 /// off-mode bare brief and the retired-spelling refusal all read `/mesh envoy brief ...` and none
 /// of them keeps a `.mesh` the user cannot type.
 #[test]
@@ -6711,8 +6710,8 @@ fn verb_help_is_usage_and_two_or_three_sentences_and_the_brief_help_says_what_it
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// A typed `.mesh on` keeps the privacy preview and its warnings but ends
-/// with the one joined line in place of the old summary block.
+/// A typed `.mesh on` keeps the privacy preview and its warnings, and after them prints
+/// only the one joined line.
 #[test]
 fn a_typed_mesh_on_ends_its_preview_with_the_one_joined_line_and_no_summary_block() {
     let relay = SilentRelay::start();

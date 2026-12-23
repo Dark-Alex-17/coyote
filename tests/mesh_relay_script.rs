@@ -773,8 +773,8 @@ fn a_config_rnsd_reads_as_the_same_listener_and_transport_serves_coyote() {
     relay_rows("a_config_rnsd_reads_as_the_same_listener_and_transport_serves_coyote");
 }
 
-/// A config that serves Coyote proceeds as before, and still counts the public hosts it
-/// dials, in the singular for one; with none, the note is not printed.
+/// A config that serves Coyote proceeds, and still counts the public hosts it dials, in
+/// the singular for one; with none, the note is not printed.
 #[test]
 fn a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials() {
     relay_rows("a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials");
