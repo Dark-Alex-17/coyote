@@ -2047,9 +2047,9 @@ impl RequestContext {
         }
     }
 
-    /// Canonical identity hashes only, so they compare the way the trust store's
-    /// exclusions do; a hand-edited entry that is not a hash is left out and logged
-    /// once per session.
+    /// The destination hashes of the sending sessions excluded from steering this one,
+    /// canonical only, so they compare the way the trust store's exclusions do; a
+    /// hand-edited entry that is not a hash is left out and logged once per session.
     pub fn session_exclusions(&self) -> BTreeSet<String> {
         let Some(session) = self.session.as_ref() else {
             return BTreeSet::new();
@@ -2060,7 +2060,7 @@ impl RequestContext {
         let (hashes, rejected) = canonical_exclusions(&steering.excluded);
         if !rejected.is_empty() && session.first_exclusion_warning() {
             warn!(
-                "Ignoring the steering exclusions {rejected:?}: they are not 32-hex identity hashes."
+                "Ignoring the steering exclusions {rejected:?}: they are not 32-hex destination hashes."
             );
         }
         hashes
