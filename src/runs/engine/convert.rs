@@ -455,6 +455,7 @@ mod tests {
                     deferred: vec!["GH_TOKEN=cmd:gh auth token --user <account>".to_string()],
                 },
                 submitter_pid: 4242,
+                worker: None,
             },
         )
         .unwrap();

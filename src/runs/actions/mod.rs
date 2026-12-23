@@ -2,7 +2,7 @@
 //! `.runs` verbs and the TUI's keys all perform them here.
 
 mod control;
-mod groups;
+pub(crate) mod groups;
 mod list;
 mod log;
 mod login;
@@ -11,14 +11,14 @@ use super::engine::{AddSpec, Engine};
 use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
 use super::paths::RunsPaths;
 use super::records::{self, RunMeta};
-use super::submit::{SubmitRequest, capture_env};
+use super::submit::{CapturedEnv, EnvBase, SubmitRequest, capture_env};
 use crate::cli::Cli;
 use crate::config::Config;
 use anyhow::{Context, Result};
 use chrono::Local;
 use nu_ansi_term::{Color, Style};
 use serde::Serialize;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use unicode_width::UnicodeWidthStr;
 
 const GROUP_HEADER: [&str; 6] = [
@@ -311,8 +311,7 @@ async fn queue_run(
     request: SubmitRequest,
     rerun_of: Option<RunId>,
 ) -> Result<Result<(RunRecord, RunsSnapshot), Vec<Outcome>>> {
-    let config = Config::load_with_interpolation(true, true).await?;
-    let captured = capture_env(&config);
+    let captured = captured_for(request.env_base).await?;
     let (mut engine, _autostart) = Engine::connect_or_start_locked(paths).await?;
     let snapshot = engine.snapshot().await?;
     if !snapshot
@@ -348,11 +347,9 @@ async fn queue_run(
         ..request.meta(&captured)
     };
     let stdin = request.stdin;
-    let mut envs: HashMap<String, String> = captured.stored.into_iter().collect();
-    envs.extend(request.literal_env);
     let spec = AddSpec {
         run_id: id,
-        envs,
+        envs: engine_envs(captured.stored, request.literal_env),
         group: request.group,
         label: request.label,
         priority: Some(request.priority),
@@ -380,6 +377,23 @@ async fn queue_run(
         .cloned()
         .with_context(|| format!("Run {id} was queued but the runs daemon does not list it"))?;
     Ok(Ok((record, snapshot)))
+}
+
+/// The config is only loaded for the submitter's environment, which its
+/// `runs.env.exclude` filters.
+async fn captured_for(env_base: EnvBase) -> Result<CapturedEnv> {
+    Ok(match env_base {
+        EnvBase::Submitter => capture_env(&Config::load_with_interpolation(true, true).await?),
+        EnvBase::Empty => CapturedEnv::default(),
+    })
+}
+
+/// A literal value wins over a captured one of the same name.
+fn engine_envs(
+    captured: BTreeMap<String, String>,
+    literal_env: BTreeMap<String, String>,
+) -> HashMap<String, String> {
+    captured.into_iter().chain(literal_env).collect()
 }
 
 /// Removes the record of a run the daemon did not queue. An add whose answer
@@ -617,6 +631,53 @@ mod tests {
             priority,
             ..record(id, "reviews", status)
         }
+    }
+
+    /// A test daemon writes no `daemon.json`, and `connect_or_start` shuts
+    /// down a daemon of unknown version that has no active runs, which
+    /// would end the test process. This records it as the current version.
+    pub(super) fn record_test_daemon_version(paths: &RunsPaths) {
+        let info = json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
+        std::fs::write(paths.daemon_info(), info.to_string()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn an_empty_env_base_captures_nothing_and_skips_the_config() {
+        let captured = captured_for(EnvBase::Empty).await.unwrap();
+
+        assert!(captured.stored.is_empty(), "{:?}", captured.stored);
+        assert!(captured.excluded_names.is_empty());
+    }
+
+    #[test]
+    fn the_engine_envs_of_an_empty_base_are_the_literal_ones() {
+        let literal = BTreeMap::from([("MODE".to_string(), "fast".to_string())]);
+
+        let envs = engine_envs(CapturedEnv::default().stored, literal);
+
+        assert_eq!(
+            envs,
+            HashMap::from([("MODE".to_string(), "fast".to_string())])
+        );
+    }
+
+    #[test]
+    fn a_literal_env_value_wins_over_the_captured_one() {
+        let captured = BTreeMap::from([
+            ("MODE".to_string(), "slow".to_string()),
+            ("PATH".to_string(), "/bin".to_string()),
+        ]);
+        let literal = BTreeMap::from([("MODE".to_string(), "fast".to_string())]);
+
+        let envs = engine_envs(captured, literal);
+
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("MODE".to_string(), "fast".to_string()),
+                ("PATH".to_string(), "/bin".to_string()),
+            ])
+        );
     }
 
     #[test]

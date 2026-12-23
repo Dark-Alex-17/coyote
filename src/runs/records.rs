@@ -38,6 +38,15 @@ pub(crate) struct RunMeta {
     /// The process that submitted the run, so it can tell its own runs'
     /// notifications from others'.
     pub(crate) submitter_pid: u32,
+    /// Set when a worker submitted the run on a requester's behalf.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(crate) worker: Option<WorkerRunTag>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub(crate) struct WorkerRunTag {
+    pub(crate) task: String,
+    pub(crate) requester_label: String,
 }
 
 fn records_dir(paths: &RunsPaths) -> PathBuf {
@@ -215,6 +224,7 @@ mod tests {
                 deferred: vec!["GH_TOKEN=cmd:gh auth token".to_string()],
             },
             submitter_pid: 4242,
+            worker: None,
         }
     }
 
@@ -304,6 +314,30 @@ mod tests {
         assert_eq!(read_meta(&paths, RunId(1)).unwrap(), Some(sample_meta()));
     }
 
+    #[test]
+    fn a_worker_tag_round_trips_through_the_meta_file() {
+        let dir = TempDir::new("runs-meta-worker");
+        let paths = RunsPaths::under(&dir.path);
+        let meta = RunMeta {
+            worker: Some(WorkerRunTag {
+                task: "task-7".to_string(),
+                requester_label: "alice".to_string(),
+            }),
+            ..sample_meta()
+        };
+
+        write_meta(&paths, RunId(1), &meta).unwrap();
+
+        assert_eq!(read_meta(&paths, RunId(1)).unwrap(), Some(meta));
+    }
+
+    #[test]
+    fn an_untagged_meta_writes_no_worker_key() {
+        let json = serde_json::to_string(&sample_meta()).unwrap();
+
+        assert!(!json.contains("worker"), "{json}");
+    }
+
     /// tests/common/runs.rs writes this shape for the binary tests.
     #[test]
     fn meta_reads_the_fixture_shape() {
@@ -321,6 +355,7 @@ mod tests {
 
         assert_eq!(meta.argv, vec!["hi".to_string()]);
         assert_eq!(meta.submitter_pid, 1);
+        assert_eq!(meta.worker, None);
     }
 
     #[test]

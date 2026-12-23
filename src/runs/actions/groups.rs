@@ -4,8 +4,9 @@
 use super::{ActionReport, Outcome, OutcomeKind, ReportData, no_group_message};
 use crate::runs::engine::Engine;
 use crate::runs::model::RunsSnapshot;
+use crate::runs::paths::RunsPaths;
 use crate::runs::submit::DEFAULT_GROUP;
-use anyhow::Result;
+use anyhow::{Error, Result};
 
 pub(super) async fn add(
     engine: &mut Engine,
@@ -59,6 +60,62 @@ pub(super) async fn set_parallel(
     ))
 }
 
+/// Creates the group with `initial_parallel` when it is missing. An existing
+/// group keeps its limit, so a limit changed since creation is not undone.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by the worker's runs bridge")
+)]
+pub(crate) async fn ensure_group(
+    paths: &RunsPaths,
+    name: &str,
+    initial_parallel: usize,
+) -> Result<()> {
+    valid_parallel(initial_parallel).map_err(Error::msg)?;
+    let mut engine = Engine::connect_or_start(paths).await?;
+    if has_group(&engine.snapshot().await?, name) {
+        return Ok(());
+    }
+    engine.group_add(name, initial_parallel).await
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by the worker's runs bridge")
+)]
+pub(crate) async fn set_group_parallel(
+    paths: &RunsPaths,
+    name: &str,
+    parallel: usize,
+) -> Result<()> {
+    valid_parallel(parallel).map_err(Error::msg)?;
+    Engine::connect_or_start(paths)
+        .await?
+        .set_parallel(name, parallel)
+        .await
+}
+
+/// True when the group was removed. A group that is missing, the default
+/// one, or holds runs is kept and gives false, including when a run lands
+/// in it between the check and the removal.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "called by the worker's runs bridge")
+)]
+pub(crate) async fn remove_group_if_empty(paths: &RunsPaths, name: &str) -> Result<bool> {
+    let mut engine = Engine::connect_or_start(paths).await?;
+    if removable(&engine.snapshot().await?, name).is_err() {
+        return Ok(false);
+    }
+    match engine.group_remove(name).await {
+        Ok(()) => Ok(true),
+        Err(error) => match removable(&engine.snapshot().await?, name) {
+            Ok(()) => Err(error),
+            Err(_) => Ok(false),
+        },
+    }
+}
+
 /// The engine reads a limit of 0 as no limit at all, which no flag offers.
 fn valid_parallel(parallel: usize) -> Result<(), String> {
     if parallel == 0 {
@@ -104,8 +161,13 @@ fn whole(kind: OutcomeKind, message: String) -> ActionReport {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::runs::actions::tests::record_test_daemon_version;
+    use crate::runs::engine::AddSpec;
+    use crate::runs::engine::test_daemon::TestDaemon;
+    use crate::runs::model::RunId;
     use crate::runs::model::test_support::record;
     use crate::runs::model::{GroupStatus, RunGroup, RunStatus};
+    use std::collections::HashMap;
 
     fn group(name: &str) -> RunGroup {
         RunGroup {
@@ -113,6 +175,99 @@ mod tests {
             status: GroupStatus::Running,
             parallel: 1,
         }
+    }
+
+    async fn test_daemon() -> TestDaemon {
+        let daemon = TestDaemon::start().await;
+        record_test_daemon_version(daemon.paths());
+        daemon
+    }
+
+    async fn parallel_of(paths: &RunsPaths, name: &str) -> Option<usize> {
+        let mut engine = Engine::connect(paths).await.unwrap();
+        engine
+            .snapshot()
+            .await
+            .unwrap()
+            .groups
+            .into_iter()
+            .find(|group| group.name == name)
+            .map(|group| group.parallel)
+    }
+
+    #[tokio::test]
+    async fn ensure_group_creates_a_missing_group_with_the_initial_limit() {
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+
+        ensure_group(paths, "alice", 3).await.unwrap();
+
+        assert_eq!(parallel_of(paths, "alice").await, Some(3));
+    }
+
+    #[tokio::test]
+    async fn ensure_group_leaves_an_existing_groups_limit_alone() {
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+        ensure_group(paths, "alice", 3).await.unwrap();
+
+        ensure_group(paths, "alice", 5).await.unwrap();
+
+        assert_eq!(parallel_of(paths, "alice").await, Some(3));
+    }
+
+    #[tokio::test]
+    async fn a_zero_limit_is_refused_and_creates_nothing() {
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+
+        assert!(ensure_group(paths, "alice", 0).await.is_err());
+        assert_eq!(parallel_of(paths, "alice").await, None);
+        ensure_group(paths, "alice", 2).await.unwrap();
+        assert!(set_group_parallel(paths, "alice", 0).await.is_err());
+        assert_eq!(parallel_of(paths, "alice").await, Some(2));
+    }
+
+    #[tokio::test]
+    async fn set_group_parallel_changes_the_limit_and_fails_for_a_missing_group() {
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+        ensure_group(paths, "alice", 1).await.unwrap();
+
+        set_group_parallel(paths, "alice", 4).await.unwrap();
+
+        assert_eq!(parallel_of(paths, "alice").await, Some(4));
+        assert!(set_group_parallel(paths, "nosuch", 2).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn remove_group_if_empty_removes_only_an_empty_group() {
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+        ensure_group(paths, "alice", 1).await.unwrap();
+        ensure_group(paths, "bob", 1).await.unwrap();
+        let stashed = AddSpec {
+            run_id: RunId(1),
+            envs: HashMap::new(),
+            group: "bob".to_string(),
+            label: None,
+            priority: None,
+            enqueue_at: None,
+            stashed: true,
+            start_immediately: false,
+            dependencies: Vec::new(),
+            cwd: paths.dir().to_path_buf(),
+        };
+        let mut engine = Engine::connect(paths).await.unwrap();
+        engine.add_with_command(stashed, "true").await.unwrap();
+
+        assert!(remove_group_if_empty(paths, "alice").await.unwrap());
+        assert_eq!(parallel_of(paths, "alice").await, None);
+        assert!(!remove_group_if_empty(paths, "alice").await.unwrap());
+        assert!(!remove_group_if_empty(paths, "bob").await.unwrap());
+        assert_eq!(parallel_of(paths, "bob").await, Some(1));
+        assert!(!remove_group_if_empty(paths, DEFAULT_GROUP).await.unwrap());
+        assert!(parallel_of(paths, DEFAULT_GROUP).await.is_some());
     }
 
     #[test]
