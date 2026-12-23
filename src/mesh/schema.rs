@@ -258,6 +258,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
             "EnvoySessionEntry",
         ],
     ),
+    ("work/grant.rs", &["WorkGrant", "BudgetOverrides"]),
 ];
 
 #[cfg(test)]
