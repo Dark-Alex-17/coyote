@@ -37,11 +37,12 @@ use crate::mesh::knock::{
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockRecord};
 use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerRefusal, RefusalReason};
 use crate::mesh::message::{
-    Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_CONTENT_MAX_CHARS,
-    PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
-    PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody, PeerKind, PeerLxmf,
-    PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError, WireSizes, admit_parts,
-    decode_peer_lxmf, decode_received_peer_lxmf, encode_parts, from_received_body,
+    DecodeOptions, Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer,
+    PEER_CONTENT_MAX_CHARS, PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS,
+    PEER_MESSAGE_TYPE, PEER_TITLE_MAX_CHARS, PEER_WIRE_VERSION, Part, PartLimits, PeerBody,
+    PeerKind, PeerLxmf, PeerMessage, PeerVia, RawPart, RawPeerMessage, ReceivedBody, SendError,
+    WireSizes, admit_parts, decode_peer_lxmf, decode_received_peer_lxmf,
+    decode_received_peer_lxmf_with, encode_parts, from_received_body, from_received_body_with,
     from_request_body, is_received_reply, is_wire_id, kept_fields, packed_len, peer_lxmf_message,
     received_reply, to_request_body,
 };
@@ -10620,6 +10621,99 @@ fn refused_reply_body() -> PeerBody {
     }
 }
 
+/// A `task` decodes on both routes only under `accept_tasks`, with its `in_reply_to`
+/// dropped; without it the body is refused as an unknown kind, as in v1.
+fn task_round_trips() -> Result<(), String> {
+    let accepting = DecodeOptions { accept_tasks: true };
+    let value = set(
+        set(body_value(), "kind", Value::from("task")),
+        "in_reply_to",
+        Value::from("q-1"),
+    );
+    let bytes = packed(&value);
+    let (decoded, _) = from_received_body_with(&ReceivedBody::received(&value, &bytes), accepting)?;
+    same(
+        "task where accepted",
+        decoded,
+        PeerBody {
+            kind: PeerKind::Task,
+            ..body()
+        },
+    )?;
+    same(
+        "task elsewhere",
+        from_request_body(&value).map(|_| ()),
+        Err("kind is missing or unknown"),
+    )?;
+    let out = outbound(PeerKind::Task, "build it");
+    let emitted = to_request_body(&out, 1.5);
+    same(
+        "emitted kind",
+        emitted.as_map().and_then(|entries| entries[1].1.as_str()),
+        Some("task"),
+    )?;
+    let (read_back, _) = from_received_body_with(&ReceivedBody::from_value(&emitted), accepting)?;
+    same(
+        "emitted task read back",
+        (read_back.kind, read_back.id, read_back.content),
+        (PeerKind::Task, out.id, out.content),
+    )?;
+    let stored = peer_inbound(peer_fields(set(
+        set(peer_data(), "kind", Value::from("task")),
+        "in_reply_to",
+        Value::from("q-1"),
+    )));
+    same(
+        "stored task where accepted",
+        decode_received_peer_lxmf_with(&stored, accepting).0,
+        peer(PeerKind::Task, "m-1", None),
+    )?;
+    same(
+        "stored task elsewhere",
+        decode_peer_lxmf(&stored),
+        peer_malformed("kind is missing or unknown"),
+    )
+}
+
+/// A reply's worker-lifecycle disposition reads back as itself on both routes, and
+/// carries no `retry_after`.
+fn disposition_round_trips(name: &str, disposition: Disposition) -> Result<(), String> {
+    same("wire name", disposition.wire_name(), name)?;
+    same(
+        "decoded",
+        from_request_body(&set(
+            set(reply_value(), "disposition", Value::from(name)),
+            "retry_after",
+            Value::from(60u32),
+        )),
+        Ok(PeerBody {
+            disposition: Some(disposition),
+            ..reply_body()
+        }),
+    )?;
+    let mut out = OutboundPeer::new(PeerKind::Reply, "done", None, Some("q-1"), None)
+        .map_err(|err| err.to_string())?;
+    out.disposition = Some(disposition);
+    same(
+        "emitted and read back",
+        from_request_body(&to_request_body(&out, 1.5)).map(|body| body.disposition),
+        Ok(Some(disposition)),
+    )?;
+    let stored = peer_inbound(peer_fields(set(
+        set(
+            set(peer_data(), "kind", Value::from("reply")),
+            "in_reply_to",
+            Value::from("q-1"),
+        ),
+        "disposition",
+        Value::from(name),
+    )));
+    let PeerLxmf::Peer(peer) = decode_peer_lxmf(&stored) else {
+        return Err(format!("stored {name} reply is not a peer message"));
+    };
+    same("stored", peer.disposition, Some(disposition))
+}
+
 /// What `peer(PeerKind::Message, "m-1", None)` wraps, for struct-update rows.
 fn lxmf_body() -> LxmfPeer {
     LxmfPeer {
@@ -10905,6 +10999,21 @@ fn disp_vectors() -> Vec<Vector> {
                 disposition: Some(Disposition::BudgetExhausted),
                 ..reply_body()
             }),
+        ),
+        row(
+            "kind-task-round-trips-where-tasks-are-accepted-and-is-unknown-elsewhere",
+            Kind::Valid,
+            Case::Custom(task_round_trips),
+        ),
+        row(
+            "disposition-accepted-round-trips",
+            Kind::Valid,
+            Case::Custom(|| disposition_round_trips("accepted", Disposition::Accepted)),
+        ),
+        row(
+            "disposition-failed-round-trips",
+            Kind::Valid,
+            Case::Custom(|| disposition_round_trips("failed", Disposition::Failed)),
         ),
         message(
             "disposition-as-binary-is-read-as-answered",

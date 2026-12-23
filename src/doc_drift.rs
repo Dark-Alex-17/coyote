@@ -2679,6 +2679,8 @@ fn dispositions() -> [Disposition; 4] {
             | Disposition::Escalated
             | Disposition::Refused
             | Disposition::BudgetExhausted => {}
+            // Worker lifecycle words, not listed in the inbox section yet.
+            Disposition::Accepted | Disposition::Failed => {}
         }
     }
     all

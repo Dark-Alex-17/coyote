@@ -2080,6 +2080,8 @@ fn disposition_clause(
         (_, Disposition::BudgetExhausted, _) => {
             "the session's envoy is out of budget for you; wait before asking again"
         }
+        (_, Disposition::Accepted, _) => "the worker accepted the task; its result comes later",
+        (_, Disposition::Failed, _) => "the worker could not finish the task",
     }
 }
 
