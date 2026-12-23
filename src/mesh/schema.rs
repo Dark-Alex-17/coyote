@@ -258,6 +258,10 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
             "EnvoySessionEntry",
         ],
     ),
+    (
+        "work/task.rs",
+        &["TaskRecord", "TaskState", "TerminalOutcome"],
+    ),
 ];
 
 #[cfg(test)]
