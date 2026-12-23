@@ -29,6 +29,7 @@ mod testing;
 mod tui;
 mod turn;
 mod vault;
+mod worker_run;
 
 #[macro_use]
 extern crate log;

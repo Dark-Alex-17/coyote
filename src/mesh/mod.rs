@@ -75,7 +75,8 @@ pub(crate) use format::{
     age_text, decode_hex, hex_lower, human_size, parse_rfc3339, rfc3339_utc, span_text,
 };
 pub(crate) use fsio::{
-    canonicalize, mesh_cache_dir, mesh_config_dir, refuse_symlink, write_atomically,
+    CappedReadError, canonicalize, mesh_cache_dir, mesh_config_dir, read_capped_nofollow,
+    refuse_symlink, write_atomically,
 };
 pub(crate) use instances::InstanceSession;
 pub(crate) use lan_count::ReadEffort;
