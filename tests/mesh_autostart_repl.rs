@@ -2016,11 +2016,10 @@ fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() 
     sent.push_str(&strip_escapes(&wait_for(&mut session, SESSION_PROMPT)));
     assert!(
         sent.contains(&format!(
-            "Session {asker} is not trusted for messaging, and it has not been heard yet, so it cannot be trusted by its hash; wait until it shows in `.mesh people list`."
+            "Session {asker} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {asker}`."
         )),
         "{sent:?}"
     );
-    assert!(!sent.contains(".mesh access trust"), "{sent:?}");
     assert!(!sent.contains("Answered"), "{sent:?}");
     let again = command_prints(
         &mut session,

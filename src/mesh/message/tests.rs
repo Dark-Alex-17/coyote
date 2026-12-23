@@ -1800,10 +1800,10 @@ fn send_error_texts_name_the_remedies() {
     );
 }
 
-/// A session with no row in the peer table cannot be trusted by its hash, so the
-/// refusal names no trust command, only the wait until the session is heard.
+/// A session with no row in the peer table cannot be trusted by its hash yet, so the
+/// refusal offers the trust command only once the session has been heard.
 #[test]
-fn not_trusted_for_an_unheard_session_names_no_trust_command() {
+fn not_trusted_for_an_unheard_session_offers_trust_once_it_is_heard() {
     let destination = hash_of("d");
     let text = SendError::NotTrusted {
         destination: destination.clone(),
@@ -1813,10 +1813,9 @@ fn not_trusted_for_an_unheard_session_names_no_trust_command() {
     assert_eq!(
         text,
         format!(
-            "Session {destination} is not trusted for messaging, and it has not been heard yet, so it cannot be trusted by its hash; wait until it shows in `.mesh people list`."
+            "Session {destination} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {destination}`."
         )
     );
-    assert!(!text.contains(".mesh access trust"), "{text}");
 }
 
 /// A peer's `NoAccess` names which side has not trusted whom: the peer by its display

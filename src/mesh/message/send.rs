@@ -40,7 +40,7 @@ pub(crate) enum SendError {
     /// Unknown to the peer table, known but untrusted, denied or blocked: one text for
     /// all four, since telling them apart tells the model nothing it can act on.
     /// `heard` is false when the peer table holds no row for it, which the trust command
-    /// would refuse too, so the text names no command then.
+    /// would refuse too, so the text then offers the command only once it has been heard.
     NotTrusted {
         destination: String,
         heard: bool,
@@ -147,7 +147,7 @@ impl fmt::Display for SendError {
                 heard: false,
             } => write!(
                 f,
-                "Session {destination} is not trusted for messaging, and it has not been heard yet, so it cannot be trusted by its hash; wait until it shows in `.mesh people list`."
+                "Session {destination} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {destination}`."
             ),
             Self::UnknownDestination {
                 destination,
