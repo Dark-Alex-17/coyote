@@ -285,6 +285,74 @@ clients:
     }
 
     #[test]
+    fn a_flow_mapping_block_with_a_comment_is_refused() {
+        let err = rewrite("mesh: {enabled: true} # on\nsave: true\n", &new_block()).unwrap_err();
+        assert!(err.to_string().contains("flow mapping"), "{err}");
+    }
+
+    #[test]
+    fn a_quoted_duplicate_mesh_key_is_refused() {
+        let src = "mesh:\n  enabled: true\n\"mesh\":\n  enabled: false\n";
+        let err = rewrite(src, &new_block()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "config.yaml has more than one top-level `mesh:` key; keep one and try again"
+        );
+    }
+
+    #[test]
+    fn more_than_one_document_is_refused() {
+        let src = "save: true\n---\nmesh:\n  enabled: false\n";
+        assert!(rewrite(src, &new_block()).is_err());
+    }
+
+    #[test]
+    fn a_leading_document_marker_is_kept() {
+        let src = "---\nmesh:\n  enabled: false\nsave: true\n";
+        let edited = rewrite(src, &new_block()).unwrap();
+        assert_eq!(edited, format!("---\nmesh:\n{NEW_BODY}save: true\n"));
+    }
+
+    #[test]
+    fn text_that_is_not_yaml_is_refused() {
+        assert!(rewrite("mesh:\n  enabled: [true\n", &new_block()).is_err());
+    }
+
+    #[test]
+    fn a_single_value_block_is_replaced_by_the_settings() {
+        let src = "mesh: false\nsave: true\n";
+        let block = new_block();
+        let edited = rewrite(src, &block).unwrap();
+        config_edit::verify_rewrite(src, &edited, MESH_FIELD, &block).unwrap();
+        assert!(edited.ends_with("save: true\n"), "{edited}");
+    }
+
+    #[test]
+    fn a_crlf_file_keeps_its_line_endings() {
+        let src = "save: true\r\nmesh:\r\n  enabled: false\r\nmodel: a\r\n";
+        let block = new_block();
+        let edited = rewrite(src, &block).unwrap();
+        config_edit::verify_rewrite(src, &edited, MESH_FIELD, &block).unwrap();
+        assert!(!edited.replace("\r\n", "").contains('\n'), "{edited:?}");
+    }
+
+    #[test]
+    fn refusals_use_the_mesh_glossary() {
+        let refused = [
+            rewrite("mesh: {enabled: true}\n", &new_block()),
+            rewrite("mesh:\n  enabled: true\nmesh: {}\n", &new_block()),
+            rewrite("save: true\n", &json!(["on"])),
+        ];
+        for err in refused {
+            let text = format!("{:#}", err.unwrap_err());
+            assert!(
+                crate::mesh::vocabulary::retired_terms(&text).is_empty(),
+                "{text}"
+            );
+        }
+    }
+
+    #[test]
     fn an_unquoted_placeholder_is_refused() {
         let src =
             "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\nmesh:\n  enabled: false\n";
