@@ -119,10 +119,6 @@ pub(crate) struct ReviewStore {
     file: JsonlStore<ReviewRecord>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "recorded when a steer is answered")
-)]
 impl ReviewStore {
     pub(crate) fn new(cache_dir: &Path, instance_id: &str) -> Self {
         Self {
@@ -135,6 +131,10 @@ impl ReviewStore {
 
     /// `new`, then a sweep of what aged out while nothing was running; a missing file
     /// creates nothing.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "opened when a steer is answered")
+    )]
     pub(crate) fn open(cache_dir: &Path, instance_id: &str, now: SystemTime) -> Result<Self> {
         let store = Self::new(cache_dir, instance_id);
         store.prune(now)?;
@@ -148,6 +148,10 @@ impl ReviewStore {
 
     /// Adds `entry`, replacing an earlier entry for the same handle so a steer settled
     /// twice is reviewed once, and sweeps what has aged out in the same write.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "recorded when a steer is answered")
+    )]
     pub(crate) fn record(&self, entry: ReviewRecord, now: SystemTime) -> Result<()> {
         entry.validate()?;
         self.file.with_locked(|mut records| {
@@ -165,6 +169,7 @@ impl ReviewStore {
         Ok(records)
     }
 
+    #[cfg_attr(not(test), expect(dead_code, reason = "read when a steer is answered"))]
     pub(crate) fn find(
         &self,
         handle: &SteerHandle,

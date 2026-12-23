@@ -155,6 +155,7 @@ enum Verb {
     SteeringExclude,
     SteeringInclude,
     SteeringList,
+    SteeringLog,
     SteeringOn,
     SteeringOff,
     SteeringAutonomous,
@@ -461,6 +462,18 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "List the steering grants and the session addresses kept out of steering",
         note: Some(
             "Each grant shows when it was made and its hourly bound; the exclusions show for every session of yours and for this one.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "log",
+        id: Verb::SteeringLog,
+        usage: ".mesh steering log",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the steers this session settled in the last seven days, who answered and what",
+        note: Some(
+            "Each shows when it was settled, the user ID and session address that sent it, its title or question, and the answer.",
         ),
     },
     VerbSpec {
@@ -882,6 +895,7 @@ async fn run_verb(
         Verb::SteeringExclude => steering_exclude(ctx, rest),
         Verb::SteeringInclude => steering_include(ctx, rest),
         Verb::SteeringList => steering_list(ctx, rest),
+        Verb::SteeringLog => steering_log(ctx, rest),
         Verb::SteeringOn => steering_set_switch(ctx, rest, true),
         Verb::SteeringOff => steering_set_switch(ctx, rest, false),
         Verb::SteeringAutonomous => steering_autonomous(ctx, rest),
@@ -3488,6 +3502,7 @@ mod name_addressing_tests {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
+            steer_turn_begun: None,
         };
         let now = SystemTime::now();
         let pending = render_pending_lists(&[], std::slice::from_ref(&row), &[], now, 80, false);
@@ -3794,6 +3809,8 @@ struct QuestionRow {
     /// Whether an outbound row is a question or a message, which `.mesh messaging sent`
     /// lists in sections of their own; a peer's question or access request is `Ask`.
     kind: CorrelationKind,
+    /// Set on a peer's question filed as a steer: whether its turn has begun.
+    steer_turn_begun: Option<bool>,
 }
 
 impl QuestionRow {
@@ -3852,6 +3869,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Outbound,
             kind: record.kind,
+            steer_turn_begun: None,
         }
     }
 
@@ -3870,6 +3888,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
+            steer_turn_begun: record.steer.as_ref().map(|mark| mark.turn_begun),
         }
     }
 
@@ -3888,6 +3907,7 @@ impl QuestionRow {
             peer_left: None,
             route: AnswerRoute::Inbound,
             kind: CorrelationKind::Ask,
+            steer_turn_begun: None,
         }
     }
 }
@@ -6283,7 +6303,7 @@ mod tests {
                 let err = err_of(&mut ctx, line.trim_end());
                 assert!(err.starts_with("Mesh is off"), "{line}: {err}");
             }
-            assert!(verbs >= 8, "the steering group has {verbs} verbs");
+            assert!(verbs >= 9, "the steering group has {verbs} verbs");
             assert_eq!(prompt_script::prompts_asked(), 0);
             assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
             assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
@@ -7519,19 +7539,19 @@ mod tests {
             ),
             (
                 "steering",
-                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
+                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
             ),
             (
                 "steering help",
-                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
+                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
             ),
             (
                 "steering --help",
-                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
+                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
             ),
             (
                 "help steering",
-                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
+                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
             ),
             (
                 "messaging",
@@ -7680,6 +7700,10 @@ mod tests {
             (
                 "steering list --help",
                 "e08af00ab481bddaa9e04042e4ccce94ad07edd90061a941d88a4367c15fb173",
+            ),
+            (
+                "steering log --help",
+                "d1e66f85a347e3ecf4c488e4f57b5fd976c265feed5bc89450938495e0100ace",
             ),
             (
                 "steering on --help",
@@ -45144,6 +45168,65 @@ mod tests {
                             out_of(&mut ctx, &line).await.unwrap();
                             assert_eq!(reopened(&trust).steering_grant(&tia), held, "{line}");
                         }
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// The log reads the review store this instance writes, under the cache
+                /// dir and instance id the running node uses, and says none before then.
+                #[test]
+                #[serial]
+                fn the_log_lists_what_this_instances_review_store_holds() {
+                    use crate::mesh::steering::SteerHandle;
+                    use crate::mesh::steering::review::{
+                        AnsweredBy, Disposition, ReviewRecord, ReviewStore,
+                        STEER_REVIEW_RECORD_VERSION,
+                    };
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-log");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-log").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let (dest, id) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+
+                        let empty = out_of(&mut ctx, ".mesh steering log").await.unwrap();
+                        assert_eq!(empty, "Steers settled in the last seven days:\n  none");
+
+                        let now = SystemTime::now();
+                        ReviewStore::new(
+                            started.runtime.cache_dir(),
+                            &started.runtime.current_instance_id(),
+                        )
+                        .record(
+                            ReviewRecord {
+                                version: STEER_REVIEW_RECORD_VERSION,
+                                handle: SteerHandle::mint(&id, &dest, "m-1").unwrap(),
+                                title: "Rename the flag".into(),
+                                question: "Should `--fast` become `--quick`?".into(),
+                                answered_by: AnsweredBy::Model,
+                                disposition: Disposition::Answered,
+                                answer: "Yes, it is renamed.".into(),
+                                answered_at: rfc3339_utc(now),
+                            },
+                            now,
+                        )
+                        .unwrap();
+
+                        let out = out_of(&mut ctx, ".mesh steering log").await.unwrap();
+                        assert!(
+                            out.contains(&format!(
+                                "  user ID {id}  session address {dest}  settled "
+                            )),
+                            "{out}"
+                        );
+                        assert!(out.contains("\n    \"Rename the flag\"\n"), "{out}");
+                        assert!(
+                            out.ends_with("\n    answered by your model: Yes, it is renamed."),
+                            "{out}"
+                        );
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
                         started.relay_handle.abort();

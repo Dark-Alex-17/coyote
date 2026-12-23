@@ -4034,6 +4034,7 @@ mod tests {
                 "exclude ",
                 "include ",
                 "list ",
+                "log ",
                 "on ",
                 "off ",
                 "autonomous "

@@ -515,6 +515,7 @@ mod help_output_tests {
                 ".mesh steering exclude | Refuse steering from one session of a user, in every session of yours or in this one only",
                 ".mesh steering include | Lift the exclusion of a session address, in every session of yours and in this one",
                 ".mesh steering list | List the steering grants and the session addresses kept out of steering",
+                ".mesh steering log | List the steers this session settled in the last seven days, who answered and what",
                 ".mesh steering on | Let the users you granted steer this session again",
                 ".mesh steering off | Refuse every steer in this session, whatever the grants",
                 ".mesh steering autonomous | Decide whether a steer may start a turn in this session on its own",
