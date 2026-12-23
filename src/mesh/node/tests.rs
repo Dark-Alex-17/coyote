@@ -20954,7 +20954,7 @@ async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
     let store = slot.inbound_store().unwrap();
 
     let before = slot.steer_epoch();
-    slot.steer_announcing("s1");
+    let announcing = slot.steer_announcing("s1");
     store
         .upsert(steer_record(&identity, &destination, "s1", now), now)
         .unwrap();
@@ -20964,7 +20964,7 @@ async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
         "held back until its sender is told"
     );
     let before = slot.steer_epoch();
-    slot.steer_announced("s1");
+    drop(announcing);
     assert!(slot.steer_epoch() > before);
     assert_eq!(open_steer_ids(&slot, now), ["s1"]);
     let before = slot.steer_epoch();
@@ -20988,6 +20988,41 @@ async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
         "the close and the re-filing on drop"
     );
     assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    relay_handle.abort();
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
+    let identity = hex_lower(&[0x18; 16]);
+    let destination = hex_lower(&[0x44; 16]);
+    let (_node, slot, relay_handle) =
+        steering_node("node-steer-guard", &identity, &destination).await;
+    let now = SystemTime::now();
+    let store = slot.inbound_store().unwrap();
+
+    let file_then_fail = |id: &str| -> anyhow::Result<()> {
+        let _announcing = slot.steer_announcing(id);
+        store.upsert(steer_record(&identity, &destination, id, now), now)?;
+        assert!(!open_steer_ids(&slot, now).contains(&id.to_string()));
+        Err(anyhow!("the reply could not be sent"))
+    };
+    assert!(file_then_fail("s1").is_err());
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let _announcing = slot.steer_announcing("s2");
+        store
+            .upsert(steer_record(&identity, &destination, "s2", now), now)
+            .unwrap();
+        panic!("the filing task panicked");
+    }));
+    assert!(panicked.is_err());
+    let mut open = open_steer_ids(&slot, now);
+    open.sort();
+    assert_eq!(open, ["s1", "s2"]);
 
     assert!(slot.stop().await.unwrap());
     relay_handle.abort();

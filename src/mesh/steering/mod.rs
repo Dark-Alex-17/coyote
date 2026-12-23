@@ -33,10 +33,6 @@ pub(crate) struct SteerHandle {
 impl SteerHandle {
     /// Refuses a hash that is not 32 hex characters and a message id that is empty or
     /// longer than `PEER_ID_MAX_CHARS`; hashes are stored lower-cased.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "minted when the envoy files a steer")
-    )]
     pub(crate) fn mint(identity: &str, destination: &str, correlation_id: &str) -> Result<Self> {
         let Some(identity) = canonical_hash(identity) else {
             bail!("A steer's sender identity is not 32 hex characters; refusing to file it.");
