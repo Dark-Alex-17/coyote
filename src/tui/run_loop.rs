@@ -1,8 +1,8 @@
 use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
 use super::control::{
-    TurnOutcome, spawn_control_request, spawn_detached_run, spawn_exit, spawn_popup_run,
-    spawn_run_now, spawn_turn,
+    TurnOutcome, spawn_control_request, spawn_core_run, spawn_detached_run, spawn_exit,
+    spawn_popup_run, spawn_run_now, spawn_turn,
 };
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
@@ -1549,6 +1549,22 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 id,
                                 job,
                                 tx.clone(),
+                            );
+                            detached = Some(DetachedRun { id, handle });
+                        }
+                    }
+                    Some(Command::RunPopup(PopupRun {
+                        id,
+                        job: PopupJob::Core(job),
+                    })) => {
+                        if !app.detached_run_refused(id, quit_requested) {
+                            if let Some(ctx) = &ctx {
+                                detached_deps = DetachedDeps::of(ctx);
+                            }
+                            let handle = spawn_core_run(
+                                Arc::clone(&detached_deps.app),
+                                job,
+                                app.config.command_prefix,
                             );
                             detached = Some(DetachedRun { id, handle });
                         }

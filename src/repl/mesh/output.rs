@@ -1,5 +1,8 @@
 use super::*;
 
+use crate::config::AppState;
+use std::cell::Cell;
+
 /// Runs `work` with the output sink the caller's task has, if any: a spawned task does
 /// not inherit it.
 pub(super) async fn with_output_of_caller<F: Future>(
@@ -269,7 +272,103 @@ impl MeshOutput {
 
     pub(crate) fn usage(self, group: &str, verb: &str) {
         self.say(render_verb_help(group, verb));
+        let _ = USAGE_PRINTED.try_with(|printed| printed.set(true));
     }
+}
+
+/// What a `.mesh` command came to, which decides whether the full-screen UI shows a
+/// tip under it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum VerbOutcome {
+    Ran,
+    /// It printed its usage instead of acting.
+    Usage,
+    Failed,
+}
+
+tokio::task_local! {
+    static USAGE_PRINTED: Cell<bool>;
+    /// What the last `.mesh` line came to, for a caller that sees only what the REPL
+    /// line returned.
+    static LAST_VERB_OUTCOME: Cell<Option<VerbOutcome>>;
+}
+
+/// Runs a command's handler and tells `Usage` from `Ran` by whether it printed its
+/// usage through `MeshOutput::usage`. An error passes through. The handler's future
+/// goes on the heap: inline it would grow every future that awaits a `.mesh` line
+/// past the stack the tests give it.
+pub(super) fn noting_usage(
+    verb: impl Future<Output = Result<()>>,
+) -> impl Future<Output = Result<VerbOutcome>> {
+    let verb = Box::pin(verb);
+    USAGE_PRINTED.scope(Cell::new(false), async move {
+        verb.await?;
+        Ok(if USAGE_PRINTED.try_with(Cell::get).unwrap_or(false) {
+            VerbOutcome::Usage
+        } else {
+            VerbOutcome::Ran
+        })
+    })
+}
+
+/// Runs `work` and returns, beside its output, what the last `.mesh` line it ran came
+/// to; `None` when it ran none.
+pub(crate) async fn with_verb_outcome<F: Future>(work: F) -> (F::Output, Option<VerbOutcome>) {
+    LAST_VERB_OUTCOME
+        .scope(Cell::new(None), async {
+            let output = work.await;
+            (output, LAST_VERB_OUTCOME.try_with(Cell::get).ok().flatten())
+        })
+        .await
+}
+
+/// Reports `outcome` to the `with_verb_outcome` around this task; the plain REPL has
+/// none, and nothing happens.
+pub(crate) fn record_verb_outcome(outcome: VerbOutcome) {
+    let _ = LAST_VERB_OUTCOME.try_with(|last| last.set(Some(outcome)));
+}
+
+/// Runs `work` with everything it prints through `.mesh` output, its progress lines
+/// among them, collected and returned instead of written to fds 1 and 2.
+pub(crate) async fn capture_core<F: Future>(work: F) -> (String, F::Output) {
+    let output = Arc::new(parking_lot::Mutex::new(String::new()));
+    let result = OUTPUT
+        .scope(
+            Arc::clone(&output),
+            crate::mesh::with_progress(Arc::new(out_path_text), work),
+        )
+        .await;
+    (std::mem::take(&mut *output.lock()), result)
+}
+
+/// What a mesh core works with: the app's state, and the abort that ends its waits.
+#[expect(dead_code, reason = "no core reads them yet")]
+pub(crate) struct CoreCx<'a> {
+    pub(crate) app: &'a AppState,
+    pub(crate) abort: &'a AbortSignal,
+}
+
+/// How the human agreed to a core's change: a plain yes, or the token a typed
+/// confirmation asked for, which the core checks itself.
+#[expect(dead_code, reason = "no core takes it yet")]
+pub(crate) enum Consent {
+    Yes,
+    Token(String),
+}
+
+/// What a core reports: its text, and warnings shown apart from it.
+pub(crate) struct CoreOutcome {
+    pub(crate) text: NoticeText,
+    pub(crate) warnings: Vec<NoticeText>,
+}
+
+/// What the human is asked before a core's change: a yes or no, a dry-run preview to
+/// accept, or a token to type.
+#[expect(dead_code, reason = "no core asks yet")]
+pub(crate) enum Confirm {
+    YesNo(NoticeText),
+    Preview(NoticeText),
+    Typed { token: String, text: NoticeText },
 }
 
 #[cfg(test)]

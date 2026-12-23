@@ -2,7 +2,7 @@ use super::cells::{Cell, LineCache, ToolStatus};
 use super::command_hints::command_hint;
 use super::mesh_host::MeshHost;
 use super::pager::Pager;
-use super::popups::run::{DetachedJob, EXITING, PopupJob, PopupRun, RunId};
+use super::popups::run::{CoreJob, DetachedJob, EXITING, PopupJob, PopupRun, RunId};
 use super::popups::{self, PopupData, PopupDetail, PopupId};
 use super::redirect::FdRedirect;
 use super::rewind::{is_undo, rewind_barrier, undo_opener};
@@ -20,6 +20,7 @@ use crate::config::{AppState, CommandPrefix, RequestContext, publish_mesh_snapsh
 use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
 use crate::prompt::Prompter;
+use crate::repl::mesh::{CoreCx, VerbOutcome, capture_core, with_verb_outcome};
 use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command_with_prefix};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
 use crate::utils::process::ProcessStamp;
@@ -54,6 +55,10 @@ pub(crate) struct TurnOutcome {
     pub(crate) error: Option<String>,
     /// Everything the turn printed to fds 1 and 2.
     pub(crate) captured: String,
+    /// What the `.mesh` line it ran came to; `None` for any other line.
+    pub(crate) verb_outcome: Option<VerbOutcome>,
+    /// A mesh core's warnings, rendered, shown apart from its output.
+    pub(crate) warnings: Vec<String>,
 }
 
 pub(super) fn late_output(tx: UnboundedSender<UiMsg>) -> impl Fn(String) + Send + 'static {
@@ -108,7 +113,10 @@ pub(crate) fn spawn_turn(
         };
         publish_mesh_snapshot(&ctx, TurnState::working_now());
         let prefix = prefix.unwrap_or_else(|| ctx.command_prefix());
-        let result = Box::pin(run_repl_command_with_prefix(&mut ctx, abort, &line, prefix)).await;
+        let (result, verb_outcome) = with_verb_outcome(Box::pin(run_repl_command_with_prefix(
+            &mut ctx, abort, &line, prefix,
+        )))
+        .await;
         publish_mesh_snapshot(&ctx, TurnState::idle_now());
         let captured = guard.map(FdRedirect::finish).unwrap_or_default();
         #[cfg(debug_assertions)]
@@ -120,12 +128,16 @@ pub(crate) fn spawn_turn(
                 exit,
                 error: None,
                 captured,
+                verb_outcome,
+                ..TurnOutcome::default()
             },
             Err(err) => TurnOutcome {
                 exit: false,
                 // The REPL's shape: message, then its causes.
                 error: Some(crate::utils::pretty_error(&err)),
                 captured,
+                verb_outcome,
+                ..TurnOutcome::default()
             },
         };
         (ctx, outcome)
@@ -134,7 +146,8 @@ pub(crate) fn spawn_turn(
 
 /// Runs a pop-up's action on its own task the way [`spawn_turn`] runs a
 /// line, with a [`PopupPrompter`] seated for its questions. A typed
-/// job's text is added to what it printed.
+/// job's text is added to what it printed. A core job runs here as it
+/// does beside a turn, on the seated context's state.
 pub(crate) fn spawn_popup_run(
     mut ctx: RequestContext,
     abort: AbortSignal,
@@ -155,37 +168,86 @@ pub(crate) fn spawn_popup_run(
         let PopupRun { id, job } = run;
         let mut seated = PopupPrompter::seat(&mut ctx, id, ui);
         publish_mesh_snapshot(&seated, TurnState::working_now());
-        let result = match job {
-            PopupJob::Detached(job) => {
-                job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text))
-            }
-            PopupJob::Line(line) => {
-                let run =
-                    run_repl_command_with_prefix(&mut seated, abort, &line, CommandPrefix::Dot);
-                Box::pin(run).await.map(|exit| (exit, String::new()))
-            }
-            PopupJob::Call(call) => call(&mut seated).await.map(|text| (false, text)),
-        };
-        publish_mesh_snapshot(&seated, TurnState::idle_now());
-        drop(seated);
-        let mut captured = guard.map(FdRedirect::finish).unwrap_or_default();
-        let outcome = match result {
-            Ok((exit, text)) => {
-                captured.push_str(&text);
-                TurnOutcome {
-                    exit,
-                    error: None,
-                    captured,
+        let (mut outcome, verb_outcome) = with_verb_outcome(async {
+            match job {
+                PopupJob::Detached(job) => typed_outcome(
+                    job(&seated.app, seated.prompter.as_ref()).map(|text| (false, text)),
+                ),
+                PopupJob::Call(call) => {
+                    typed_outcome(call(&mut seated).await.map(|text| (false, text)))
+                }
+                PopupJob::Core(job) => {
+                    let prefix = seated.command_prefix();
+                    run_core(&seated.app, &abort, job, prefix).await
+                }
+                PopupJob::Line(line) => {
+                    let run =
+                        run_repl_command_with_prefix(&mut seated, abort, &line, CommandPrefix::Dot);
+                    typed_outcome(Box::pin(run).await.map(|exit| (exit, String::new())))
                 }
             }
-            Err(err) => TurnOutcome {
-                exit: false,
-                error: Some(crate::utils::pretty_error(&err)),
-                captured,
-            },
-        };
+        })
+        .await;
+        publish_mesh_snapshot(&seated, TurnState::idle_now());
+        outcome.verb_outcome = verb_outcome;
+        drop(seated);
+        let printed = guard.map(FdRedirect::finish).unwrap_or_default();
+        outcome.captured.insert_str(0, &printed);
         (ctx, outcome)
     })
+}
+
+/// What a job that returns its exit request and text brought back; on an error
+/// it brought back no text.
+fn typed_outcome(result: Result<(bool, String)>) -> TurnOutcome {
+    match result {
+        Ok((exit, captured)) => TurnOutcome {
+            exit,
+            captured,
+            ..TurnOutcome::default()
+        },
+        Err(err) => TurnOutcome {
+            error: Some(crate::utils::pretty_error(&err)),
+            ..TurnOutcome::default()
+        },
+    }
+}
+
+/// Whether a command's tip may show: never under a `.mesh` line that printed its
+/// usage or failed, whose output already says what to type next.
+fn tip_allowed(verb_outcome: Option<VerbOutcome>) -> bool {
+    !matches!(verb_outcome, Some(VerbOutcome::Usage | VerbOutcome::Failed))
+}
+
+/// Runs mesh core `job` with what it prints collected, so nothing reaches fds 1 and
+/// 2. Its error, text and warnings are spelled in `prefix`; what it printed comes
+/// first in the output, even when it failed.
+async fn run_core(
+    app: &AppState,
+    abort: &AbortSignal,
+    job: CoreJob,
+    prefix: CommandPrefix,
+) -> TurnOutcome {
+    let (mut captured, result) = capture_core(job(CoreCx { app, abort })).await;
+    match result {
+        Ok(outcome) => {
+            captured.push_str(&outcome.text.render(prefix));
+            TurnOutcome {
+                captured,
+                warnings: outcome
+                    .warnings
+                    .iter()
+                    .map(|warning| warning.render(prefix))
+                    .collect(),
+                ..TurnOutcome::default()
+            }
+        }
+        Err(err) => TurnOutcome {
+            captured,
+            error: Some(crate::render::command_error_text(&err, prefix)),
+            ..TurnOutcome::default()
+        },
+    }
 }
 
 /// Runs a pop-up's action that needs no context on its own task, beside
@@ -211,6 +273,19 @@ pub(crate) fn spawn_detached_run(
                 ..TurnOutcome::default()
             },
         }
+    })
+}
+
+/// Runs mesh core `job` on its own task, beside a turn if one runs, under the
+/// same runtime rule as [`spawn_turn`], with an abort of its own.
+pub(crate) fn spawn_core_run(
+    app: Arc<AppState>,
+    job: CoreJob,
+    prefix: CommandPrefix,
+) -> JoinHandle<TurnOutcome> {
+    spawn_work(async move {
+        let abort = crate::utils::create_abort_signal();
+        run_core(&app, &abort, job, prefix).await
     })
 }
 
@@ -646,6 +721,12 @@ impl App {
                     self.transcript
                         .push(Cell::notice(NoticeKind::Routing, output));
                 }
+                for warning in &outcome.warnings {
+                    self.transcript.push(Cell::notice(
+                        NoticeKind::ToolWarning,
+                        render::plain_text(warning),
+                    ));
+                }
                 if let Some(text) = error {
                     self.transcript.push(Cell::Error {
                         text,
@@ -712,9 +793,10 @@ impl App {
             *barrier = (outcome.error.is_none() || turn.requested)
                 .then(|| rewind_barrier(name, prefix, &self.macros, turn.requested))
                 .flatten();
-            *hint = (outcome.error.is_none() && !turn.requested)
-                .then(|| command_hint(&self.config, name))
-                .flatten();
+            *hint =
+                (outcome.error.is_none() && !turn.requested && tip_allowed(outcome.verb_outcome))
+                    .then(|| command_hint(&self.config, name))
+                    .flatten();
             // `.undo` took the last exchange out of the context; the
             // transcript drops it too, back to the cell that opened it,
             // and the command cell with it.
@@ -760,6 +842,7 @@ impl App {
         let mut cell = Cell::command(line);
         let (text, tip, error) = match result {
             Ok(CommandOutput::Text(text)) => (text, command_hint(&self.config, line), None),
+            Ok(CommandOutput::Usage(text)) => (text, None, None),
             Ok(CommandOutput::Deferred) => {
                 (format!("{line} applies from the next turn\n"), None, None)
             }

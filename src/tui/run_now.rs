@@ -12,6 +12,8 @@ use anyhow::{Result, anyhow, bail};
 pub(crate) enum CommandOutput {
     /// What the REPL prints for it.
     Text(String),
+    /// The usage a `.mesh` command printed instead of acting.
+    Usage(String),
     /// A setting the snapshot took, which the live context takes when
     /// the turn ends.
     Deferred,
@@ -52,7 +54,8 @@ pub(super) async fn run_now(
             bail!("Cannot perform this operation because you are in a macro")
         }
         return match mesh::run_captured(ctx, abort, args).await {
-            (text, Ok(())) => Ok(CommandOutput::Text(text)),
+            (text, Ok(mesh::VerbOutcome::Usage)) => Ok(CommandOutput::Usage(text)),
+            (text, Ok(_)) => Ok(CommandOutput::Text(text)),
             (text, Err(err)) if text.is_empty() => Err(MeshVerbError::wrap(err)),
             (text, Err(err)) => Ok(CommandOutput::Failed {
                 text,

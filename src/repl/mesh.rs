@@ -131,7 +131,7 @@ pub(crate) struct VerbSpec {
 
 /// The handler `run_verb` sends a command to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Verb {
+pub(crate) enum Verb {
     On,
     Off,
     Status,
@@ -678,10 +678,14 @@ pub(crate) async fn run(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     args: Option<&str>,
-) -> Result<()> {
+) -> Result<VerbOutcome> {
     // `out_path_text`: the line carries a session's name, which hint rendering must not
     // rewrite as a command.
-    crate::mesh::with_progress(Arc::new(out_path_text), run_verb(ctx, abort_signal, args)).await
+    crate::mesh::with_progress(
+        Arc::new(out_path_text),
+        noting_usage(run_verb(ctx, abort_signal, args)),
+    )
+    .await
 }
 
 tokio::task_local! {
@@ -697,7 +701,7 @@ pub(crate) async fn run_captured(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     args: Option<&str>,
-) -> (String, Result<()>) {
+) -> (String, Result<VerbOutcome>) {
     let output = Arc::new(parking_lot::Mutex::new(String::new()));
     let result = OUTPUT
         .scope(Arc::clone(&output), run(ctx, abort_signal, args))

@@ -880,6 +880,7 @@ fn command_output_keeps_its_columns_and_clips() {
             exit: false,
             error: None,
             captured: output,
+            ..TurnOutcome::default()
         },
     );
     let rendered = harness.draw();

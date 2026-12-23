@@ -7,6 +7,7 @@ use super::kit::Banner;
 use super::{PopupCx, PopupKey, RunResult};
 use crate::config::{AppState, RequestContext};
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter, input_default_text};
+use crate::repl::mesh::{CoreCx, CoreOutcome};
 use crate::tui::keys::PopupPane;
 use crate::tui::plain_text;
 use crate::tui::sink::unattended_answer;
@@ -51,6 +52,16 @@ pub(crate) type TypedJob = Box<
 pub(crate) type DetachedJob =
     Box<dyn FnOnce(&AppState, &dyn Prompter) -> anyhow::Result<String> + Send>;
 
+/// A mesh core run beside a turn, if one runs. What it prints and its progress lines
+/// are collected into its result rather than the turn's output.
+pub(crate) type CoreJob = Box<
+    dyn for<'a> FnOnce(
+            CoreCx<'a>,
+        )
+            -> Pin<Box<dyn Future<Output = anyhow::Result<CoreOutcome>> + Send + 'a>>
+        + Send,
+>;
+
 pub(crate) enum PopupJob {
     /// A REPL command line, run as if it had been typed. It is put in `.`
     /// form before it runs and parsed under the dot prefix, so the
@@ -58,6 +69,7 @@ pub(crate) enum PopupJob {
     Line(String),
     Call(TypedJob),
     Detached(DetachedJob),
+    Core(CoreJob),
 }
 
 impl PopupJob {
@@ -65,9 +77,24 @@ impl PopupJob {
     pub(crate) fn blocked(&self, cx: &PopupCx) -> Option<&'static str> {
         match self {
             Self::Line(_) | Self::Call(_) => stay_blocked(cx),
-            Self::Detached(_) => detached_blocked(cx),
+            Self::Detached(_) | Self::Core(_) => detached_blocked(cx),
         }
     }
+}
+
+/// The job for mesh core `core`. Mesh pop-ups build theirs here rather than as
+/// `Detached`, whose prints would land in the turn's output.
+#[cfg_attr(not(test), expect(dead_code, reason = "no pop-up runs a core yet"))]
+pub(crate) fn core_job<F>(core: F) -> PopupJob
+where
+    F: for<'a> FnOnce(
+            CoreCx<'a>,
+        )
+            -> Pin<Box<dyn Future<Output = anyhow::Result<CoreOutcome>> + Send + 'a>>
+        + Send
+        + 'static,
+{
+    PopupJob::Core(Box::new(core))
 }
 
 /// Names a pop-up's action from the moment it is asked for, so its
@@ -89,6 +116,7 @@ impl fmt::Debug for PopupRun {
             PopupJob::Line(_) => "Line",
             PopupJob::Call(_) => "Call",
             PopupJob::Detached(_) => "Detached",
+            PopupJob::Core(_) => "Core",
         };
         f.debug_struct("PopupRun")
             .field("id", &self.id)
@@ -342,5 +370,341 @@ impl PopupQuestion {
             ));
         }
         Line::from(spans)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{AppConfig, CommandPrefix, WorkingMode};
+    use crate::events::NoticeKind;
+    use crate::mesh::notify::NoticeText;
+    use crate::prompt::PromptMemory;
+    use crate::render::MeshVerbError;
+    use crate::repl::mesh::{self, VerbOutcome, capture, out_text};
+    use crate::repl::run_repl_command_with_prefix;
+    use crate::testing::TestConfigDirGuard;
+    use crate::tui::cells::Cell;
+    use crate::tui::control::{TurnOutcome, spawn_core_run, spawn_turn, spawn_work};
+    use crate::tui::events::{Clock, ManualClock};
+    use crate::tui::run_now::{CommandOutput, run_now};
+    use crate::tui::{App, FooterInfo};
+    use crate::utils::create_abort_signal;
+    use anyhow::anyhow;
+    use serial_test::serial;
+    use std::sync::Arc;
+    use tokio::sync::mpsc::unbounded_channel;
+
+    const TIP_LINE: &str = ".info todo";
+
+    /// Builds and runs the future `make` returns on a thread and runtime with the
+    /// stack headroom `run_repl_command` needs in debug builds.
+    fn on_big_stack<F>(make: impl FnOnce() -> F + Send) -> F::Output
+    where
+        F: Future,
+        F::Output: Send,
+    {
+        const STACK: usize = 8 * 1024 * 1024;
+        std::thread::scope(|scope| {
+            std::thread::Builder::new()
+                .stack_size(STACK)
+                .spawn_scoped(scope, || {
+                    tokio::runtime::Builder::new_multi_thread()
+                        .worker_threads(2)
+                        .thread_stack_size(STACK)
+                        .enable_all()
+                        .build()
+                        .unwrap()
+                        .block_on(Box::pin(make()))
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    }
+
+    fn app() -> App {
+        let config = Arc::new(AppConfig {
+            highlight: false,
+            save_shell_history: false,
+            ..Default::default()
+        });
+        let clock = Arc::new(ManualClock::new()) as Arc<dyn Clock>;
+        let mut app = App::new(
+            clock,
+            config,
+            Arc::new(PromptMemory::default()),
+            FooterInfo::default(),
+        )
+        .unwrap();
+        app.set_no_color(true);
+        app
+    }
+
+    fn repl_ctx() -> RequestContext {
+        RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl)
+    }
+
+    fn run_core_job(job: PopupJob, prefix: CommandPrefix) -> TurnOutcome {
+        let PopupJob::Core(job) = job else {
+            panic!("core_job built another kind of job");
+        };
+        on_big_stack(move || async move {
+            spawn_core_run(Arc::new(AppState::test_default()), job, prefix)
+                .await
+                .expect("the core run finishes")
+        })
+    }
+
+    fn failing_core() -> PopupJob {
+        core_job(|_| {
+            Box::pin(async {
+                Err(MeshVerbError::wrap(anyhow!(
+                    "Mesh is off. Run `.mesh status` to see why."
+                )))
+            })
+        })
+    }
+
+    fn warning_core() -> PopupJob {
+        core_job(|_| {
+            Box::pin(async {
+                Ok(CoreOutcome {
+                    text: NoticeText::from("Done."),
+                    warnings: vec![NoticeText::from("Run `.mesh status` to check the link.")],
+                })
+            })
+        })
+    }
+
+    fn tip_after_turn(verb_outcome: Option<VerbOutcome>) -> Option<String> {
+        let mut app = app();
+        app.begin_turn(TIP_LINE, true);
+        app.end_turn(
+            true,
+            &TurnOutcome {
+                verb_outcome,
+                ..TurnOutcome::default()
+            },
+        );
+        let Some(Cell::Command { hint, .. }) = app.transcript.cells().last() else {
+            panic!("the command turn left no command cell");
+        };
+        hint.clone()
+    }
+
+    fn tip_beside_turn(output: CommandOutput) -> Option<String> {
+        let mut app = app();
+        app.push_command_result(TIP_LINE, Ok(output));
+        let Some(Cell::Command { hint, .. }) = app.transcript.cells().last() else {
+            panic!("the command left no command cell");
+        };
+        hint.clone()
+    }
+
+    #[test]
+    fn a_core_job_is_not_blocked_by_a_turn_and_finishes_beside_it() {
+        let job = core_job(|_| {
+            Box::pin(async {
+                Ok(CoreOutcome {
+                    text: NoticeText::from("Core done."),
+                    warnings: Vec::new(),
+                })
+            })
+        });
+        let turn_running = PopupCx {
+            width: 80,
+            turn_running: true,
+            run_in_flight: false,
+        };
+        assert_eq!(job.blocked(&turn_running), None);
+        let another_run = PopupCx {
+            run_in_flight: true,
+            ..turn_running
+        };
+        assert_eq!(job.blocked(&another_run), Some(ANOTHER_RUN));
+        let PopupJob::Core(job) = job else {
+            panic!("core_job built another kind of job");
+        };
+        let outcome = on_big_stack(move || async move {
+            let (release, released) = tokio::sync::oneshot::channel::<()>();
+            let turn = spawn_work(async move {
+                let _ = released.await;
+            });
+            let outcome =
+                spawn_core_run(Arc::new(AppState::test_default()), job, CommandPrefix::Dot)
+                    .await
+                    .expect("the core run finishes");
+            assert!(!turn.is_finished(), "the turn ended before the core did");
+            release.send(()).unwrap();
+            turn.await.unwrap();
+            outcome
+        });
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.captured, "Core done.");
+    }
+
+    #[test]
+    fn a_failed_core_reports_its_error_in_the_live_prefix() {
+        let dot = run_core_job(failing_core(), CommandPrefix::Dot);
+        let slash = run_core_job(failing_core(), CommandPrefix::Slash);
+        let dot = dot.error.expect("the dot run failed");
+        let slash = slash.error.expect("the slash run failed");
+        assert!(dot.contains("`.mesh status`"), "{dot}");
+        assert!(slash.contains("`/mesh status`"), "{slash}");
+        assert!(!slash.contains("`.mesh status`"), "{slash}");
+    }
+
+    #[test]
+    fn a_core_warning_reaches_the_outcome_and_the_transcript_as_a_warning() {
+        let outcome = run_core_job(warning_core(), CommandPrefix::Slash);
+        assert_eq!(outcome.error, None);
+        assert_eq!(outcome.warnings.len(), 1, "{:?}", outcome.warnings);
+        assert!(
+            outcome.warnings[0].contains("`/mesh status`"),
+            "{:?}",
+            outcome.warnings
+        );
+        assert!(
+            !outcome.captured.contains("/mesh status"),
+            "{}",
+            outcome.captured
+        );
+
+        let mut app = app();
+        app.finish_popup_run(RunId(1), &outcome);
+        let warnings: Vec<&str> = app
+            .transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Notice {
+                    kind: NoticeKind::ToolWarning,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`/mesh status`"), "{warnings:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn what_a_core_prints_is_collected_and_never_reaches_the_terminal() {
+        let _capture = capture::install();
+        let job = core_job(|_| {
+            Box::pin(async {
+                out_text("Waiting for a fresh route.");
+                mesh::err_text("The route is slow.");
+                Ok(CoreOutcome {
+                    text: NoticeText::from("Reached."),
+                    warnings: Vec::new(),
+                })
+            })
+        });
+        let outcome = run_core_job(job, CommandPrefix::Dot);
+        assert_eq!(outcome.error, None);
+        let lines: Vec<&str> = outcome.captured.lines().collect();
+        assert_eq!(
+            lines,
+            [
+                "Waiting for a fresh route.",
+                "The route is slow.",
+                "Reached."
+            ]
+        );
+        assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+    }
+
+    #[test]
+    #[serial]
+    fn a_mesh_verb_that_prints_its_usage_reports_usage_on_every_path() {
+        on_big_stack(|| async {
+            let _guard = TestConfigDirGuard::new("tui-core-verb-usage");
+            let _capture = capture::install();
+            let mut ctx = repl_ctx();
+
+            let outcome = mesh::run(&mut ctx, create_abort_signal(), Some("access trust"))
+                .await
+                .unwrap();
+            assert_eq!(outcome, VerbOutcome::Usage);
+            assert!(!capture::stdout_lines().is_empty());
+            let outcome = mesh::run(&mut ctx, create_abort_signal(), Some("help"))
+                .await
+                .unwrap();
+            assert_eq!(outcome, VerbOutcome::Ran);
+
+            let (tx, _rx) = unbounded_channel();
+            let (ctx, turn) = spawn_turn(
+                ctx,
+                create_abort_signal(),
+                ".mesh access trust".to_string(),
+                None,
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            assert_eq!(turn.error, None);
+            assert_eq!(turn.verb_outcome, Some(VerbOutcome::Usage));
+            let (mut ctx, turn) = spawn_turn(
+                ctx,
+                create_abort_signal(),
+                ".mesh help".to_string(),
+                None,
+                tx,
+            )
+            .await
+            .unwrap();
+            assert_eq!(turn.verb_outcome, Some(VerbOutcome::Ran));
+
+            let (result, verb_outcome) =
+                mesh::with_verb_outcome(Box::pin(run_repl_command_with_prefix(
+                    &mut ctx,
+                    create_abort_signal(),
+                    ".help",
+                    CommandPrefix::Dot,
+                )))
+                .await;
+            result.unwrap();
+            assert_eq!(verb_outcome, None);
+
+            let output = run_now(&mut ctx, ".mesh access trust", create_abort_signal())
+                .await
+                .unwrap();
+            let CommandOutput::Usage(text) = &output else {
+                panic!("the usage beside a turn came back as {output:?}");
+            };
+            assert!(!text.trim().is_empty());
+            let mut app = app();
+            app.push_command_result(".mesh access trust", Ok(output.clone()));
+            let Some(Cell::Command {
+                output: shown,
+                hint,
+                ..
+            }) = app.transcript.cells().last()
+            else {
+                panic!("the usage left no command cell");
+            };
+            assert_eq!(shown, text);
+            assert_eq!(hint, &None);
+            assert!(matches!(
+                run_now(&mut ctx, ".mesh help", create_abort_signal())
+                    .await
+                    .unwrap(),
+                CommandOutput::Text(_)
+            ));
+        });
+    }
+
+    #[test]
+    fn a_tip_never_follows_a_mesh_usage_or_failure() {
+        assert!(tip_after_turn(None).is_some());
+        assert!(tip_after_turn(Some(VerbOutcome::Ran)).is_some());
+        assert_eq!(tip_after_turn(Some(VerbOutcome::Usage)), None);
+        assert_eq!(tip_after_turn(Some(VerbOutcome::Failed)), None);
+        assert!(tip_beside_turn(CommandOutput::Text(String::new())).is_some());
+        assert_eq!(tip_beside_turn(CommandOutput::Usage(String::new())), None);
     }
 }
