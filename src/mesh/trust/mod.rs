@@ -890,7 +890,7 @@ impl TrustStore {
     /// Records this node's own identity without writing anything, so a node that is
     /// still starting never takes its own grant for a reason to ask for a destination.
     pub(crate) fn set_own_identity(&self, identity_hash: &str) -> Result<()> {
-        let identity = valid_hash("identity", identity_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
         self.inner.lock().own_identity = Some(identity);
         Ok(())
     }
@@ -1463,7 +1463,7 @@ impl TrustStore {
         now: SystemTime,
     ) -> Result<TrustChange> {
         let peers = live(mesh)?;
-        let identity = valid_hash("identity", identity_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
         check_options(&opts)?;
         let last_seen = peers
             .snapshot()
@@ -1521,7 +1521,7 @@ impl TrustStore {
         minted: bool,
         now: SystemTime,
     ) -> Result<bool> {
-        let identity = valid_hash("identity", identity_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
         let mut state = self.writing()?;
         state.own_identity = Some(identity.clone());
         if state.file.self_trust_seeded && !minted {
@@ -1566,8 +1566,8 @@ impl TrustStore {
         new_hash: &str,
         now: SystemTime,
     ) -> Result<SelfTrustRotation> {
-        let old = valid_hash("identity", old_hash)?;
-        let new = valid_hash("identity", new_hash)?;
+        let old = valid_hash("user ID", old_hash)?;
+        let new = valid_hash("user ID", new_hash)?;
         let mut state = self.writing()?;
         let planned = planned_self_trust_rotation(&state.file, &old);
         let mut file = state.file.clone();
@@ -1794,7 +1794,7 @@ impl TrustStore {
         now: SystemTime,
     ) -> Result<Vec<String>> {
         live(mesh)?;
-        let identity = valid_hash("identity", identity_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
         check_text("note", note.as_deref())?;
         let removed = {
             let mut state = self.writing()?;
@@ -1866,7 +1866,7 @@ impl TrustStore {
         dry_run: bool,
     ) -> Result<DenyOutcome> {
         let peers = live(mesh)?;
-        let destination = valid_hash("destination", destination_hash)?;
+        let destination = valid_hash("session address", destination_hash)?;
         check_text("note", note.as_deref())?;
         let mut state = self.writing()?;
         let mut file = state.file.clone();
@@ -1912,7 +1912,7 @@ impl TrustStore {
         now: SystemTime,
     ) -> Result<()> {
         live(mesh)?;
-        let destination = valid_hash("destination", destination_hash)?;
+        let destination = valid_hash("session address", destination_hash)?;
         let mut state = self.writing()?;
         let mut file = state.file.clone();
         upsert_overlay(
@@ -2003,7 +2003,7 @@ impl TrustStore {
         dry_run: bool,
     ) -> Result<Forgotten> {
         let peers = live(mesh)?;
-        let identity = valid_hash("identity", identity_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
         let forgotten = {
             let mut state = self.writing()?;
             let mut file = state.file.clone();
@@ -2352,7 +2352,7 @@ fn normalize_hash(input: &str) -> String {
 /// hash so a typo cannot become a key in the file.
 fn valid_hash(what: &str, input: &str) -> Result<String> {
     canonical_hash(&normalize_hash(input))
-        .ok_or_else(|| anyhow!("'{input}' is not a valid {what} hash: expected 32 hex characters."))
+        .ok_or_else(|| anyhow!("'{input}' is not a valid {what}: expected 32 hex characters."))
 }
 
 pub(crate) fn parse_hash(text: &str) -> Option<AddressHash> {
@@ -11811,7 +11811,7 @@ mod tests {
         );
         assert!(
             texts[1].contains(&format!(
-                "heard under the key of user {}",
+                "seen under the key of user {}",
                 holder.identity_hash
             )),
             "{}",
@@ -12391,7 +12391,7 @@ mod tests {
                     newcomer.identity_hash
                 ))
                 && texts[1].contains(&holder.identity_hash)
-                && texts[1].contains(&format!("{} was heard", short(&holder.destination_hash)))
+                && texts[1].contains(&format!("{} was seen", short(&holder.destination_hash)))
                 && texts[1].contains(&format!(
                     ".mesh access trust session {}",
                     destination_for(&newcomer, instance)
@@ -12501,7 +12501,7 @@ mod tests {
         assert!(
             texts[1].starts_with("error: ")
                 && texts[1].contains(&format!(
-                    "{} was heard under the key of user {}",
+                    "{} was seen under the key of user {}",
                     short(&holder.destination_hash),
                     holder.identity_hash
                 ))
@@ -13191,7 +13191,7 @@ mod tests {
                 .set_person_alias("not-a-hash", Some("Kim"), &[])
                 .unwrap_err()
                 .to_string();
-            assert!(err.contains("not a valid identity hash"), "{err}");
+            assert!(err.contains("not a valid user ID"), "{err}");
 
             fx.store
                 .set_person_alias(&a.to_ascii_uppercase(), Some(" Alex "), &[])

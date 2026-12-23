@@ -6868,7 +6868,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             PRESENCE_TRUST_HINT,
         ],
         [
-            "was heard under the key of user",
+            "was seen under the key of user",
             "is now presented under the key of user",
             "no record carries the session, so nothing is marked",
             "otherwise .mesh access block",
@@ -8527,7 +8527,7 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("the user-tier Note quotes no {lead:?} line:\n{note}"));
             assert!(
                 line.starts_with(&format!(
-                    "{lead}<user> / <session> (<dest8>) was heard under the key of user <old>"
+                    "{lead}<user> / <session> (<dest8>) was seen under the key of user <old>"
                 )),
                 "the quoted presence line does not name the session as <user> / <session>: {line}"
             );
