@@ -8822,7 +8822,7 @@ mod tests {
             use crate::mesh::MeshSlot;
             use crate::mesh::brief::Digest;
             use crate::mesh::card_cadence::CardTrigger;
-            use crate::mesh::envoy::{EnvoyJob, EnvoySink};
+            use crate::mesh::envoy::{ClosedQuestion, EnvoyJob, EnvoySink};
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
@@ -8937,8 +8937,12 @@ mod tests {
                     Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy))
                 }
 
-                fn answer(&self, _id: &str, _text: &str) -> bool {
-                    false
+                fn answer_closed(
+                    &self,
+                    closed: ClosedQuestion,
+                    _text: &str,
+                ) -> Result<(), ClosedQuestion> {
+                    Err(closed)
                 }
 
                 fn holds(&self, _id: &str) -> bool {
@@ -38050,6 +38054,7 @@ mod tests {
                 #[serial]
                 fn dismiss_all_speaks_in_the_singular_for_one_question_and_a_question_another_process_closes_meanwhile_is_reported()
                  {
+                    use crate::mesh::envoy::ClosedQuestion;
                     use crate::mesh::limits::PeerRefusal;
                     use crate::mesh::pending::InboundStore;
                     use std::sync::Mutex;
@@ -38070,8 +38075,12 @@ mod tests {
                             unreachable!("nothing is offered to this sink")
                         }
 
-                        fn answer(&self, _id: &str, _text: &str) -> bool {
-                            false
+                        fn answer_closed(
+                            &self,
+                            closed: ClosedQuestion,
+                            _text: &str,
+                        ) -> Result<(), ClosedQuestion> {
+                            Err(closed)
                         }
 
                         fn holds(&self, id: &str) -> bool {
@@ -38427,6 +38436,7 @@ mod tests {
                 #[serial]
                 fn a_question_closed_before_the_nodes_lookup_is_the_race_sentence_from_every_repl_arm()
                  {
+                    use crate::mesh::envoy::ClosedQuestion;
                     use crate::mesh::limits::PeerRefusal;
                     use crate::mesh::pending::InboundStore;
                     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -38446,8 +38456,12 @@ mod tests {
                             unreachable!("nothing is offered to this sink")
                         }
 
-                        fn answer(&self, _id: &str, _text: &str) -> bool {
-                            false
+                        fn answer_closed(
+                            &self,
+                            closed: ClosedQuestion,
+                            _text: &str,
+                        ) -> Result<(), ClosedQuestion> {
+                            Err(closed)
                         }
 
                         fn holds(&self, id: &str) -> bool {
@@ -40722,6 +40736,7 @@ mod tests {
                 #[serial]
                 fn answer_of_a_question_closed_under_the_verb_is_the_race_sentence_with_nothing_sent()
                  {
+                    use crate::mesh::envoy::ClosedQuestion;
                     use crate::mesh::limits::PeerRefusal;
                     use crate::mesh::pending::InboundStore;
                     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -40740,7 +40755,11 @@ mod tests {
                             unreachable!("nothing is offered to this sink")
                         }
 
-                        fn answer(&self, _id: &str, _text: &str) -> bool {
+                        fn answer_closed(
+                            &self,
+                            _closed: ClosedQuestion,
+                            _text: &str,
+                        ) -> Result<(), ClosedQuestion> {
                             unreachable!("a question that is gone is never offered")
                         }
 

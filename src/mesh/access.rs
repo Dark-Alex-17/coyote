@@ -2084,7 +2084,7 @@ mod tests {
     #[cfg(unix)]
     use crate::config::Session;
     #[cfg(unix)]
-    use crate::mesh::envoy::{EnvoyJob, EnvoySink};
+    use crate::mesh::envoy::{ClosedQuestion, EnvoyJob, EnvoySink};
     #[cfg(unix)]
     use crate::mesh::grants::{DEFAULT_GRANT_USES, GrantRecord};
     #[cfg(unix)]
@@ -4006,8 +4006,8 @@ mod tests {
             Ok(())
         }
 
-        fn answer(&self, _id: &str, _text: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _text: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _id: &str) -> bool {

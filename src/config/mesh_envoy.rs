@@ -22,7 +22,9 @@ use crate::client::{
 use crate::function::agents::{child_app_state, run_child_agent};
 use crate::hooks::{self, HookEvent, ResolvedHook};
 use crate::mesh::brief::{Brief, SESSION_LABEL, USER_LABEL};
-use crate::mesh::envoy::{EnvoyJob, EnvoySink, fence_peer_text};
+use crate::mesh::envoy::{
+    CloseError, ClosedQuestion, Closer, EnvoyJob, EnvoySink, fence_peer_text,
+};
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, EnvoySessions, EnvoyTurn};
 use crate::mesh::events::MeshEvent;
 use crate::mesh::idle::{IdleNotify, Origin};
@@ -38,8 +40,8 @@ use crate::mesh::pending::{
     PENDING_QUESTION_MAX_CHARS,
 };
 use crate::mesh::{
-    CappedText, Rfc3339, age_text, canonical_hash, capped_peer_text, display_text, redact_hashes,
-    refusal_reply, short,
+    CappedText, MeshSlot, Rfc3339, age_text, canonical_hash, capped_peer_text, display_text,
+    redact_hashes, refusal_reply, short,
 };
 use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
 use crate::utils::{AbortSignal, create_abort_signal};
@@ -84,6 +86,9 @@ pub(crate) const UNAVAILABLE_REPLY_TEXT: &str = "this session cannot answer righ
 /// The idle line's reason for a message the envoy never ran because the mesh went off
 /// first; the message itself is in the inbox.
 pub(crate) const LEFT_BEFORE_ENVOY_RAN: &str = "you left the mesh before the envoy could run";
+/// The idle line's reason for an escalated run's last words that were not sent because
+/// the question was closed first, by the owner or another process.
+const LOST_CLOSE_REASON: &str = "envoy reply not sent: the question was already closed";
 /// Ends the owner's line when the provider refused or failed, since another model may
 /// answer where this one would not.
 const SWITCH_MODEL_NEXT_STEP: &str =
@@ -479,6 +484,9 @@ struct CurrentRun {
     /// The human's answers the held run took, in order. The peer hears them word for
     /// word in place of whatever the run then comes to.
     answers: Option<String>,
+    /// The close the human's latest answer came with; the run's reply goes out under
+    /// it.
+    closed: Option<ClosedQuestion>,
     /// The run's usage handle, which its model calls also mark when a reply came with
     /// a provider refusal.
     usage: Arc<RunUsage>,
@@ -493,6 +501,7 @@ impl CurrentRun {
             abort: Some(abort),
             held: None,
             answers: None,
+            closed: None,
             usage: Arc::new(RunUsage::default()),
             refusal: Arc::new(Mutex::new(None)),
         }
@@ -1354,12 +1363,17 @@ impl EnvoyRunner {
     /// human why the peer did not hear it. A held run that took the human's answer sends
     /// that answer to the peer word for word as `answered`, whatever the run came to; the
     /// model's own final text is never sent, and `drive` reads a run that finished after
-    /// taking the answer as that answer without classifying the text. An escalated question
-    /// leaves the store only once the peer has heard its answer; an unsent one stays open
-    /// so `.mesh envoy answer` can send it again. A run-time refusal of a stored message is
+    /// taking the answer as that answer without classifying the text. A reply that settles
+    /// an escalated question goes out only under a close it holds: the one the human's
+    /// answer came with, or one the run takes for its own last words. Words that lose
+    /// that close to an answer sent meanwhile are not sent or remembered, and the original
+    /// is filed as a fallback. An unsent reply puts the question back, so `.mesh envoy
+    /// answer` can send it again. A run-time refusal of a stored message is
     /// replied to once per identity, per reason, per hour, on the claim the accept-time
     /// refusals spend; one withheld here is still filed and surfaced, but nothing is sent
-    /// and nothing is reported unsent.
+    /// and nothing is reported unsent. Only a refusal `run` makes before any drive can be
+    /// withheld, so it never comes with a held answer or a close; one that did would have
+    /// its close dropped, filing the question again.
     ///
     /// What the node itself said to the peer, sent or not, joins what the envoy remembers
     /// of the thread when `memory` is on: the answer, the decline, the escalation message, the
@@ -1380,8 +1394,12 @@ impl EnvoyRunner {
     ) {
         let id = message.message_id.clone();
         let app = self.app.load();
-        let (answers, refused_after_output) = run.map_or((None, false), |run| {
-            (run.answers, run.usage.snapshot().refused_after_output)
+        let (answers, refused_after_output, handed) = run.map_or((None, false, None), |run| {
+            (
+                run.answers,
+                run.usage.snapshot().refused_after_output,
+                run.closed,
+            )
         });
         let human_answer = answers.and_then(|text| display_text(&text, PEER_CONTENT_MAX_CHARS));
         // The filed question is settled only by the envoy's own last word on an
@@ -1396,7 +1414,16 @@ impl EnvoyRunner {
                 .claim_peer_reply(&message.source_identity, refusal.reason, Instant::now()),
             _ => true,
         };
-        let unsent = if !owed {
+        // A close handed over with an answer that is not sent is dropped here, which
+        // files the question again.
+        let (closed, unclosed) =
+            match (owed && settles_question).then(|| close_for_reply(&app.mesh, &id, handed)) {
+                Some(Ok(closed)) => (Some(closed), None),
+                Some(Err(err)) => (None, Some(err)),
+                None => (None, None),
+            };
+        let lost = matches!(unclosed, Some(CloseError::AlreadyClosed { .. }));
+        let mut unsent = if !owed || lost {
             None
         } else {
             let said_something = !refused_after_output
@@ -1423,18 +1450,32 @@ impl EnvoyRunner {
                 }
             }
             match (
+                unclosed,
                 app.mesh.get(),
                 envoy_reply(&outcome, human_answer.as_deref(), reply_text, &message),
             ) {
-                (Some(runtime), Ok(out)) => runtime
+                (Some(err), _, _) => Some(told_and_logged(format!(
+                    "{:#}",
+                    err.into_error(&id, Closer::Envoy)
+                ))),
+                (None, Some(runtime), Ok(out)) => runtime
                     .send_peer(&message.source_destination, &out)
                     .await
                     .err()
                     .map(|err| (err.to_string(), err.log_text())),
-                (None, _) => Some(told_and_logged("mesh is off".to_string())),
-                (_, Err(err)) => Some(told_and_logged(err.to_string())),
+                (None, None, _) => Some(told_and_logged("mesh is off".to_string())),
+                (None, _, Err(err)) => Some(told_and_logged(err.to_string())),
             }
         };
+        if let Some(closed) = closed {
+            match unsent.as_mut() {
+                None => closed.settle(),
+                Some((_, logged)) => {
+                    let kept = closed.put_back(&app.mesh, anyhow::Error::msg(logged.clone()));
+                    *logged = format!("{kept:#}");
+                }
+            }
+        }
         if let Some((why, logged)) = unsent {
             warn!(
                 "Mesh envoy reply to {id} could not be sent: {}",
@@ -1463,10 +1504,13 @@ impl EnvoyRunner {
             } else {
                 app.mesh.push_idle(line);
             }
-        } else if settles_question {
-            self.forget_question(&id);
         }
-        match outcome.owner_note(human_answer.as_deref()) {
+        let note = if lost {
+            OwnerRecord::Fallback(LOST_CLOSE_REASON.to_string())
+        } else {
+            outcome.owner_note(human_answer.as_deref())
+        };
+        match note {
             OwnerRecord::Exchange(text) => app.mesh.record_envoy_exchange(&message, text),
             OwnerRecord::Escalated => app.mesh.record_envoy_escalated(message, &id),
             OwnerRecord::Fallback(reason) => app.mesh.record_envoy_fallback(message, &reason),
@@ -1500,17 +1544,6 @@ impl EnvoyRunner {
             &extras,
             None,
         );
-    }
-
-    fn forget_question(&self, id: &str) {
-        if let Some(store) = self.app.load().mesh.inbound_store()
-            && let Err(err) = store.remove(id)
-        {
-            warn!(
-                "Mesh envoy could not forget the answered question {id}: {}",
-                redact_hashes(&format!("{err:#}"))
-            );
-        }
     }
 
     /// The reservation rides in the job from here on: a refused enqueue hands the job
@@ -1559,13 +1592,17 @@ impl EnvoySink for EnvoyRunner {
         !self.app.load().mesh.envoy_bound_full(self.waiting())
     }
 
-    fn answer(&self, id: &str, text: &str) -> bool {
+    /// The run's reply goes out under the newest close it was handed. A close it held
+    /// before covered the same question, which the run has since filed again and the
+    /// owner closed again, so it is retired without filing anything.
+    fn answer_closed(&self, closed: ClosedQuestion, text: &str) -> Result<(), ClosedQuestion> {
         let mut current = self.current.lock();
-        let Some(run) = current
-            .as_mut()
-            .filter(|run| run.held.as_ref().is_some_and(|held| held.id == id))
-        else {
-            return false;
+        let Some(run) = current.as_mut().filter(|run| {
+            run.held
+                .as_ref()
+                .is_some_and(|held| held.id == closed.record().id)
+        }) else {
+            return Err(closed);
         };
         // Set before the send so the run can never deliver without it on record. A run
         // that asks more than once owes the peer every answer it took.
@@ -1580,8 +1617,12 @@ impl EnvoySink for EnvoyRunner {
             .is_some_and(|held| held.reply_tx.send(text.to_string()).is_ok());
         if !taken {
             run.answers = earlier;
+            return Err(closed);
         }
-        taken
+        if let Some(earlier) = run.closed.replace(closed) {
+            earlier.settle();
+        }
+        Ok(())
     }
 
     fn holds(&self, id: &str) -> bool {
@@ -1910,6 +1951,35 @@ fn told_and_logged(why: String) -> (String, String) {
     (why.clone(), why)
 }
 
+/// The close a reply that settles `id` goes out under. With nothing `handed` the run
+/// closes the question for its own last words. A question filed again since the
+/// human's answer handed its close over (the run escalated once more) is closed afresh
+/// for the same closer and `handed` retired; when a later close took that filing first,
+/// the reply has lost. A close that fails puts `handed` back and the reply goes unsent.
+fn close_for_reply(
+    slot: &MeshSlot,
+    id: &str,
+    handed: Option<ClosedQuestion>,
+) -> Result<ClosedQuestion, CloseError> {
+    let Some(handed) = handed else {
+        return slot.close_inbound(id, Closer::Envoy);
+    };
+    match slot.close_inbound(id, handed.by()) {
+        Ok(refiled) => {
+            handed.settle();
+            Ok(refiled)
+        }
+        Err(err) if handed.superseded() => {
+            handed.settle();
+            Err(err)
+        }
+        Err(CloseError::Failed(err)) => Err(CloseError::Failed(handed.put_back(slot, err))),
+        // Gone with no later close here: another process closed it, or it was never filed
+        // again; that cross-process race cannot be arbitrated here.
+        Err(CloseError::AlreadyClosed { .. }) => Ok(handed),
+    }
+}
+
 /// Why a bounded send gave no result: the run ended the wait first (dropping the send
 /// mid-flight, before anything downstream saw it end) or the send itself failed.
 #[derive(Debug, PartialEq, Eq)]
@@ -2050,6 +2120,17 @@ mod tests {
 
     fn test_app() -> Arc<AppState> {
         app_with(HooksMap::default(), 0)
+    }
+
+    /// The owner's answer as `MeshSlot::answer_inbound` offers it to a live run: the
+    /// question is closed first, and a close the run does not take is dropped, which
+    /// files the question again. `false` when nothing could be closed or the run did not
+    /// take it.
+    fn hand_answer(runner: &EnvoyRunner, id: &str, text: &str) -> bool {
+        let Ok(closed) = runner.app.load().mesh.close_inbound(id, Closer::Owner) else {
+            return false;
+        };
+        runner.answer_closed(closed, text).is_ok()
     }
 
     /// An app whose envoy holds an escalated question open for `hold_secs`.
@@ -3213,6 +3294,12 @@ mod tests {
         let _cfg = TestConfigDirGuard::new("mesh-envoy-run-isolation");
         let (source, _source) = stub_envoy_source();
         let app = test_app();
+        let tmp = TempDir::new("mesh-envoy-run-isolation");
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        store
+            .upsert(other_peer_record("held-1"), SystemTime::now())
+            .unwrap();
         let first_started = Arc::new(AtomicBool::new(false));
         let first_release = Arc::new(AtomicBool::new(false));
         let second_started = Arc::new(AtomicBool::new(false));
@@ -3267,7 +3354,7 @@ mod tests {
                 reply_tx: answered_tx,
             });
         }
-        assert!(runner.answer("held-1", "the owner's word"));
+        assert!(hand_answer(&runner, "held-1", "the owner's word"));
         if let Some(run) = runner.current.lock().as_mut() {
             run.held = Some(HeldEscalation {
                 id: "held-2".into(),
@@ -3287,11 +3374,10 @@ mod tests {
         })
         .await;
         assert!(!runner.holds("held-2"));
-        let fresh = runner
-            .current
-            .lock()
-            .as_ref()
-            .is_some_and(|run| run.held.is_none() && run.answers.is_none());
+        let fresh =
+            runner.current.lock().as_ref().is_some_and(|run| {
+                run.held.is_none() && run.answers.is_none() && run.closed.is_none()
+            });
         assert!(fresh, "the second run inherited a hold or an answer");
         assert_eq!(*seen.lock(), Some((None, false)));
         second_release.store(true, Ordering::SeqCst);
@@ -3452,8 +3538,8 @@ mod tests {
         })
         .await;
 
-        assert!(!runner.answer("unknown", "x"));
-        assert!(runner.answer("msg-held", "yes, merge"));
+        assert!(!hand_answer(&runner, "unknown", "x"));
+        assert!(hand_answer(&runner, "msg-held", "yes, merge"));
         wait_until("the reply to land in the inbox", || {
             app.mesh.peer_inbox().len() >= 2
         })
@@ -3509,7 +3595,7 @@ mod tests {
             says("asks: Should we merge?")
         })
         .await;
-        assert!(runner.answer("msg-unsent-held", "yes, merge"));
+        assert!(hand_answer(&runner, "msg-unsent-held", "yes, merge"));
         wait_until("the unsent reply to be reported", || {
             says("could not be sent")
         })
@@ -3916,7 +4002,7 @@ mod tests {
                 .is_some()
         );
         // The lapsed run cannot take a late answer; it goes to the store path instead.
-        assert!(!runner.answer("msg-lapse", "too late"));
+        assert!(!hand_answer(&runner, "msg-lapse", "too late"));
         // Only the original was filed for the leader; no "never sent" reply exists.
         let (envelopes, _) = app.mesh.peer_inbox().drain();
         assert_eq!(envelopes.len(), 1, "{envelopes:?}");
@@ -4034,7 +4120,7 @@ mod tests {
         .await;
         assert!(store.get("msg-stuck").unwrap().is_some());
 
-        assert!(runner.answer("msg-stuck", "yes"));
+        assert!(hand_answer(&runner, "msg-stuck", "yes"));
         wait_until("the human's answer to land in the inbox", || {
             app.mesh.peer_inbox().len() >= 2
         })
@@ -4147,7 +4233,7 @@ mod tests {
         runner.stop().await;
 
         assert_escalation_shape(&app, &idle, &store);
-        assert!(!runner.answer("msg-held", "too late"));
+        assert!(!hand_answer(&runner, "msg-held", "too late"));
         assert_interrupted_fired("t083holdceiling");
         source.remove_dir();
     }
@@ -4627,7 +4713,7 @@ mod tests {
         assert_escalated_notice(&link.heard_for("live-held")[0], "live-held");
         assert!(store.get("live-held").unwrap().is_some());
 
-        assert!(runner.answer("live-held", "yes"));
+        assert!(hand_answer(&runner, "live-held", "yes"));
         wait_until("the peer to hear the answer", || {
             link.heard_for("live-held").len() >= 2
         })
@@ -4652,19 +4738,228 @@ mod tests {
         source.remove_dir();
     }
 
+    /// A drive that escalates, takes whatever its hold gives back, then waits for
+    /// `release` before ending with words of its own.
+    #[cfg(unix)]
+    fn own_words_after_hold_drive(release: Arc<AtomicBool>) -> EnvoyDrive {
+        drive_of(move |ctx, _, _| {
+            let release = Arc::clone(&release);
+            async move {
+                let mut ctx = ctx;
+                handle_user_tool(
+                    &mut ctx,
+                    "user__input",
+                    &json!({"question": "Should we merge?"}),
+                )
+                .await?;
+                while !release.load(Ordering::SeqCst) {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok("the envoy's own words".to_string())
+            }
+        })
+    }
+
+    /// A held run whose hold lapses races the owner's `.mesh envoy answer` for the
+    /// question it filed. The hold is let go by hand, as the run lets it go when it
+    /// lapses, and `owner_first` orders the two closes: the peer hears exactly one
+    /// `answered` reply, from whoever closed first, and the loser sends nothing.
+    #[cfg(unix)]
+    async fn a_lapsed_hold_races_the_owner(tag: &str, owner_first: bool) {
+        let _cfg = TestConfigDirGuard::new(tag);
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = LiveLink::open(tag, &app).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let release = Arc::new(AtomicBool::new(false));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            own_words_after_hold_drive(Arc::clone(&release)),
+        );
+        runner.attach();
+        let id = "race-1";
+        app.mesh.deliver_peer(link.ask(id, "merge the branch"));
+        wait_until("the peer to hear the escalation", || {
+            !link.heard_for(id).is_empty()
+        })
+        .await;
+        wait_until("the run to hold the question", || runner.holds(id)).await;
+        if let Some(run) = runner.current.lock().as_mut() {
+            run.held.take();
+        }
+
+        let (winner, owner_lost) = if owner_first {
+            app.mesh
+                .answer_inbound(id, "the owner's word")
+                .await
+                .unwrap();
+            release.store(true, Ordering::SeqCst);
+            wait_until("the run's unsent words to be recorded", || {
+                idle.has(LOST_CLOSE_REASON)
+            })
+            .await;
+            ("the owner's word", None)
+        } else {
+            release.store(true, Ordering::SeqCst);
+            wait_until("the peer to hear the run's words", || {
+                link.heard_for(id).len() >= 2
+            })
+            .await;
+            let err = app
+                .mesh
+                .answer_inbound(id, "the owner's word")
+                .await
+                .unwrap_err();
+            ("the envoy's own words", Some(err))
+        };
+        runner.stop().await;
+
+        let heard = link.heard_for(id);
+        assert_eq!(heard.len(), 2, "{heard:?}");
+        assert_escalated_notice(&heard[0], id);
+        assert_eq!(heard[1].kind, PeerKind::Reply);
+        assert_eq!(heard[1].disposition, Some(Disposition::Answered));
+        assert_eq!(heard[1].retry_after, None);
+        assert_eq!(heard[1].thread.as_deref(), Some(id));
+        assert_eq!(heard[1].content, winner);
+        assert!(store.get(id).unwrap().is_none());
+        if let Some(err) = owner_lost {
+            assert!(err.downcast_ref::<crate::mesh::AlreadyClosed>().is_some());
+            assert_eq!(
+                err.to_string(),
+                "`race-1` was already answered by the envoy, so nothing more was sent."
+            );
+        } else {
+            assert_eq!(idle.count("envoy replied"), 0, "{:?}", idle.texts());
+        }
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn an_owner_answer_closed_before_a_lapsed_run_s_words_is_the_only_reply() {
+        a_lapsed_hold_races_the_owner("mesh-envoy-race-owner", true).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_lapsed_run_s_words_closed_before_the_owner_s_answer_are_the_only_reply() {
+        a_lapsed_hold_races_the_owner("mesh-envoy-race-run", false).await;
+    }
+
+    /// The close a held run's reply goes out under. A close handed over with the
+    /// owner's answer is used while nothing closed the question since; a question filed
+    /// again since is closed afresh and the handed close retired; and a refiled question
+    /// someone else closed first means the reply has lost.
+    #[test]
+    fn a_held_run_replies_under_the_newest_close_of_its_question() {
+        let tmp = TempDir::new("mesh-envoy-close-for-reply");
+        let slot = MeshSlot::default();
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        slot.set_inbound_store_for_tests(Arc::clone(&store));
+        let file = || {
+            store
+                .upsert(other_peer_record("q-1"), SystemTime::now())
+                .unwrap();
+        };
+
+        file();
+        let handed = slot.close_inbound("q-1", Closer::Owner).unwrap();
+        let kept = close_for_reply(&slot, "q-1", Some(handed)).unwrap();
+        assert_eq!(kept.by(), Closer::Owner);
+        kept.settle();
+        assert!(store.get("q-1").unwrap().is_none());
+
+        file();
+        let handed = slot.close_inbound("q-1", Closer::Owner).unwrap();
+        file();
+        let refiled = close_for_reply(&slot, "q-1", Some(handed)).unwrap();
+        assert!(store.get("q-1").unwrap().is_none());
+        drop(refiled);
+        assert!(
+            store.get("q-1").unwrap().is_some(),
+            "the refiled question goes back, the retired close adds nothing"
+        );
+
+        let handed = slot.close_inbound("q-1", Closer::Owner).unwrap();
+        file();
+        slot.close_inbound("q-1", Closer::Owner).unwrap().settle();
+        let lost = close_for_reply(&slot, "q-1", Some(handed)).unwrap_err();
+        assert!(
+            matches!(
+                lost,
+                CloseError::AlreadyClosed {
+                    by: Some(Closer::Owner)
+                }
+            ),
+            "{lost:?}"
+        );
+        assert!(store.get("q-1").unwrap().is_none());
+
+        file();
+        let own = close_for_reply(&slot, "q-1", None).unwrap();
+        assert_eq!(own.by(), Closer::Envoy);
+        assert!(matches!(
+            close_for_reply(&slot, "q-1", None),
+            Err(CloseError::AlreadyClosed {
+                by: Some(Closer::Envoy)
+            })
+        ));
+        own.settle();
+    }
+
+    /// A close that cannot read the store is not won: the reply under it goes unsent,
+    /// whether the human's answer handed a close over or the run closes for itself.
+    #[test]
+    fn a_held_run_whose_close_fails_sends_nothing() {
+        let tmp = TempDir::new("mesh-envoy-close-for-reply-failed");
+        let slot = MeshSlot::default();
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        slot.set_inbound_store_for_tests(Arc::clone(&store));
+        store
+            .upsert(other_peer_record("q-1"), SystemTime::now())
+            .unwrap();
+        let handed = slot.close_inbound("q-1", Closer::Owner).unwrap();
+        store
+            .upsert(other_peer_record("q-1"), SystemTime::now())
+            .unwrap();
+        std::fs::write(store.path(), "not a record\n").unwrap();
+
+        let handed_close = close_for_reply(&slot, "q-1", Some(handed));
+        assert!(
+            matches!(handed_close, Err(CloseError::Failed(_))),
+            "{handed_close:?}"
+        );
+        let own_close = close_for_reply(&slot, "q-1", None);
+        assert!(
+            matches!(own_close, Err(CloseError::Failed(_))),
+            "{own_close:?}"
+        );
+    }
+
     mod answer_rollback_tests {
         use super::*;
 
         /// An answer the held run can no longer take leaves the answers it took earlier
-        /// as they were.
+        /// as they were, and its close goes back: the question is filed again.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         #[serial]
         async fn an_answer_the_run_cannot_take_keeps_the_earlier_answer() {
             let _cfg = TestConfigDirGuard::new("mesh-envoy-answer-rollback");
-            let runner = EnvoyRunner::start_with(
-                test_app(),
-                drive_of(|_, _, _| async { Ok(String::new()) }),
-            );
+            let tmp = TempDir::new("mesh-envoy-answer-rollback");
+            let app = test_app();
+            let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+            app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+            store
+                .upsert(other_peer_record("q-1"), SystemTime::now())
+                .unwrap();
+            let runner =
+                EnvoyRunner::start_with(app, drive_of(|_, _, _| async { Ok(String::new()) }));
             let (reply_tx, reply_rx) = oneshot::channel();
             drop(reply_rx);
             *runner.current.lock() = Some(CurrentRun {
@@ -4676,7 +4971,7 @@ mod tests {
                 ..CurrentRun::new(CancellationToken::new(), create_abort_signal())
             });
 
-            assert!(!runner.answer("q-1", "b"));
+            assert!(!hand_answer(&runner, "q-1", "b"));
 
             let answers = runner
                 .current
@@ -4684,6 +4979,7 @@ mod tests {
                 .as_ref()
                 .and_then(|run| run.answers.clone());
             assert_eq!(answers.as_deref(), Some("a"));
+            assert!(store.get("q-1").unwrap().is_some());
             runner.stop().await;
         }
     }
@@ -4730,7 +5026,7 @@ mod tests {
             .await;
             assert!(runner.holds("in-hold"));
 
-            assert!(runner.answer("in-hold", "Denied."));
+            assert!(hand_answer(&runner, "in-hold", "Denied."));
             wait_until("the peer to hear the answer", || {
                 link.heard_for("in-hold").len() >= 2
             })
@@ -4799,7 +5095,7 @@ mod tests {
         );
         assert!(!runner.holds("live-nowait"));
         assert!(store.get("live-nowait").unwrap().is_some());
-        assert!(!runner.answer("live-nowait", "too late"));
+        assert!(!hand_answer(&runner, "live-nowait", "too late"));
 
         link.close(&app).await;
         source.remove_dir();
@@ -5037,7 +5333,7 @@ mod tests {
             "{:?}",
             idle.pushed.lock()
         );
-        assert!(runner.answer("msg-window", "yes, right now"));
+        assert!(hand_answer(&runner, "msg-window", "yes, right now"));
         wait_until("the reply to land in the inbox", || {
             app.mesh.peer_inbox().len() >= 2
         })
@@ -5283,7 +5579,7 @@ mod tests {
             idle.has("asks: Should we merge?")
         })
         .await;
-        assert!(runner.answer("msg-unsent", "yes"));
+        assert!(hand_answer(&runner, "msg-unsent", "yes"));
         wait_until("the unsent reply to be reported", || {
             idle.has("could not be sent")
         })
@@ -8791,7 +9087,7 @@ mod tests {
             link.stub.seen()
         );
 
-        assert!(runner.answer("live-untold", "yes"));
+        assert!(hand_answer(&runner, "live-untold", "yes"));
         wait_until("the run to end with the human's answer", || {
             idle.has("envoy replied: yes")
         })
@@ -8906,14 +9202,14 @@ mod tests {
         })
         .await;
         assert!(runner.holds("live-twice"));
-        assert!(runner.answer("live-twice", "yes"));
+        assert!(hand_answer(&runner, "live-twice", "yes"));
         wait_until("the human to be asked the second question", || {
             idle.has("asks: Into which branch?")
         })
         .await;
         assert!(runner.holds("live-twice"));
         assert!(store.get("live-twice").unwrap().is_some());
-        assert!(runner.answer("live-twice", "main"));
+        assert!(hand_answer(&runner, "live-twice", "main"));
         wait_until("the peer to hear the answer", || {
             link.heard_for("live-twice").len() >= 2
         })
@@ -9128,7 +9424,7 @@ mod tests {
         );
 
         // The human answers while the notice is still in flight; then the peer comes round.
-        assert!(runner.answer("live-stall", "yes"));
+        assert!(hand_answer(&runner, "live-stall", "yes"));
         peer.release();
         wait_until("the peer to hear the answer", || {
             peer.arrived_for("live-stall").len() >= 2
@@ -9442,7 +9738,7 @@ mod tests {
         assert!(runner.holds("stall-lapse"));
 
         // Answered inside the hold, while the notice is still in flight
-        assert!(runner.answer("stall-lapse", "yes"));
+        assert!(hand_answer(&runner, "stall-lapse", "yes"));
         assert!(!runner.holds("stall-lapse"));
         // then the hold lapses with the peer still stalled.
         tokio::time::sleep(hold + Duration::from_secs(1)).await;
@@ -9648,7 +9944,7 @@ mod tests {
             .to_string();
         assert_ne!(notice_id, "failed-hook");
 
-        assert!(runner.answer("failed-hook", "yes"));
+        assert!(hand_answer(&runner, "failed-hook", "yes"));
         wait_until("the run to end with the human's answer", || {
             idle.has("envoy replied: yes")
         })
@@ -12484,7 +12780,7 @@ mod tests {
             idle.has("asks: Should we merge?")
         })
         .await;
-        assert!(runner.answer("q-held", "yes, merge"));
+        assert!(hand_answer(&runner, "q-held", "yes, merge"));
         wait_until("the human's answer to be relayed", || {
             idle.count("envoy replied: yes, merge") == 1
         })
@@ -12617,7 +12913,7 @@ mod tests {
                 idle.has("asks: Should we merge?")
             })
             .await;
-            assert!(runner.answer("q-held", "yes, merge"));
+            assert!(hand_answer(&runner, "q-held", "yes, merge"));
             wait_until("the human's answer to be relayed", || {
                 idle.count("envoy replied: yes, merge") == 1
             })

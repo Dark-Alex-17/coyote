@@ -1,7 +1,7 @@
 use crate::mesh::access::{AccessError, AccessMessage, AccessOutcome, AccessRequestOutcome};
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::decline::PeerDecline;
-use crate::mesh::envoy::{EnvoyJob, EnvoySink};
+use crate::mesh::envoy::{ClosedQuestion, EnvoyJob, EnvoySink};
 use crate::mesh::idle::Origin;
 use crate::mesh::knock::{
     KnockError, KnockFallback, KnockIntro, KnockMessage, KnockOutcome, KnockSurface, KnockVia,
@@ -367,8 +367,8 @@ impl EnvoySink for BusyEnvoy {
         Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy))
     }
 
-    fn answer(&self, _id: &str, _text: &str) -> bool {
-        false
+    fn answer_closed(&self, closed: ClosedQuestion, _text: &str) -> Result<(), ClosedQuestion> {
+        Err(closed)
     }
 
     fn holds(&self, _id: &str) -> bool {
