@@ -176,6 +176,22 @@ leave `/tmp/demo` or the lock (`coyote-record-demos.<uid>.lock` under `$TMPDIR`,
 whichever is in the way, and once no recording is running you can delete it. The tapes with `copy` in their name run
 `.copy`, which overwrites your clipboard; only on macOS is a text clipboard put back afterwards.
 
+A mesh tape films the mesh with a second, scripted Coyote session as the other side. Its scenario has a `peer` object
+with the peer's display `name` and `session` (both default to `ben`), optional `replies` for a mock model of the peer's
+own, in the same shape as the tape's, and its `steps`: `{"send": "<line>"}` waits for the prompt, then types the line
+and Enter; `{"expect": "<regex>", "timeout_s": N}` waits for the regex in what the peer printed, and its named groups
+fill `{name}` in later lines; `{"until": "<line>", "expect": "<regex>", "every_s": N, "timeout_s": N}` types the line
+again until its output matches; `{"sleep_s": N}` waits. A top-level `mesh_name` (default `ada`) is the filmed
+session's display name. `scripts/record-demos/mesh_peer.py` enters the peer's session and runs `.mesh on --yes` before
+the first step, runs the steps while vhs films, and keeps the peer on the mesh until the tape ends. The peer joins
+before the filmed session, so the filmed session hears it only once the peer announces again: when a tape needs the
+filmed session to see the peer, the peer's steps wait until `.mesh people list` shows the filmed session, then run
+`.mesh off --yes` and `.mesh on --yes`. Mesh tapes need `rnsd` on your `PATH`; `bash scripts/mesh-relay.sh
+--no-service` installs it. The script runs a private rnsd for each
+mesh tape, on free loopback ports and with no interfaces, so nothing from the real mesh or your network can show. Use
+demo names only, such as `ada`, `ben` or `chloe`. The tape fails if the peer did not finish its steps, and the peer's
+log is leak-scanned like the log of the filmed session.
+
 A tape's name picks where its images go. A tape named `<area>--<name>`, such as `agents--sql`, shows a feature of another
 wiki page, so its files land next to that page's REPL images as `images/<area>/tui-<file>`. `<area>` is the image
 folder, not the page name: `agents--todo-system` is shown on the TODO System page, and `sessions--sessions` on both the
