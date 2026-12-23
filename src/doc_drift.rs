@@ -9645,7 +9645,7 @@ mod mesh_docs {
                 "\"{ASKING_LEAD}{}{REQUEST_PROGRESS_FOR}{}{REQUEST_PROGRESS_TAIL}\", short(destination), valid.paths.len()",
             ),
             (
-                "knock",
+                "knock_core",
                 "the_commands_page_states_the_blank_line_convention_and_its_progress_samples_follow_it",
                 ".frame(ASKING_LEAD).peer(name.as_str()).frame(KNOCK_PROGRESS_TAIL)",
             ),
@@ -9715,7 +9715,7 @@ mod mesh_docs {
                 "\"{}{} {STATUS_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
-                "knock",
+                "knock_core",
                 "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
                 "\"{}{} {KNOCK_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
@@ -9945,9 +9945,9 @@ mod mesh_docs {
                 "\"{verb}{ASKED_BY_JOIN}{ANOTHER_SESSION_ASKER}\"",
             ),
             (
-                "untrust",
+                "untrust_session_confirm",
                 "the_revoke_and_forget_sections_quote_the_preview_and_the_memory_sweep",
-                "\"{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}\", who.user, untrusted_tail(&destination, preview.deny_stays)",
+                "\"{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}\", who.user, untrusted_tail(destination, preview.deny_stays)",
             ),
             (
                 "envoy_memory_sweep_line",
@@ -9955,17 +9955,17 @@ mod mesh_docs {
                 "\"{FORGOT_MEMORY_LEAD}{}{FORGOT_MEMORY_TAIL}\"",
             ),
             (
-                "forget",
+                "forget_survey",
                 "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
                 "\"{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}\"",
             ),
             (
-                "forget",
+                "forget_erased_lines",
                 "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
                 "\"  {}{FORGET_CLAIMS_TAIL}\", plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)",
             ),
             (
-                "forget",
+                "forget_core",
                 "the_mesh_forget_section_quotes_the_headline_the_refusal_and_the_claims_row_as_the_code_prints_them",
                 "\"{FORGOT_LEAD}{user}{FORGOT_TAIL}\"",
             ),
@@ -12081,21 +12081,42 @@ mod mesh_docs {
         let trust = "src/mesh/trust";
         let mut repl_source = production_source(repl);
         repl_source.push('\n');
-        let emitters: [(&str, &[&str]); 14] = [
+        let emitters: [(&str, &[&str]); 32] = [
             ("untrust", &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"]),
+            ("untrust_session_confirm", &[]),
+            ("untrust_session_core", &[]),
             ("untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
-            ("untrust_identity", &[]),
+            ("untrust_user_confirm", &[]),
+            ("untrust_user_core", &[]),
+            ("revoke_token", &[]),
+            ("revoke_known_tail", &[]),
             ("envoy_memory_sweep_line", &[]),
             ("unreadable_memory_stores", &[]),
-            ("forget", &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"]),
+            ("forget_survey", &[]),
+            (
+                "forget_erased_lines",
+                &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"],
+            ),
+            ("forget_confirm", &[]),
+            ("forget_core", &[]),
+            ("forget_token", &[]),
             ("block", &["NOTHING_CHANGED"]),
-            ("block_identity", &["NOTHING_CHANGED"]),
+            ("block_session_confirm", &["NOTHING_CHANGED"]),
+            ("block_session_core", &[]),
+            ("block_user_confirm", &["NOTHING_CHANGED"]),
+            ("block_user_core", &[]),
             ("unblock", &["NOTHING_CHANGED"]),
+            ("unblock_session_confirm", &[]),
+            ("unblock_session_core", &[]),
+            ("unblock_user_confirm", &[]),
+            ("unblock_user_core", &[]),
             ("unblocked_standing", &[]),
             ("classify_untrust", &[]),
+            ("stale_token_not_yes", &[]),
             ("refuse_yes_with_dry_run", &[]),
             ("classify_forget", &[]),
             ("confirmed_user_arg", &[]),
+            ("user_token_not_yes", &[]),
         ];
         assert!(
             fn_body(repl, "classify_untrust").contains("refuse_yes_with_dry_run("),
