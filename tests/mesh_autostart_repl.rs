@@ -1454,7 +1454,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     assert!(row.contains("blocked (session)"), "{row:?}");
     assert!(row.contains("never"), "{row:?}");
     assert!(
-        !peers.contains("No users or sessions heard yet"),
+        !peers.contains("No users or sessions seen yet"),
         "{peers:?}"
     );
 
@@ -1486,7 +1486,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     // row for the hash, nothing binds it to a user, so what trusts it is known only
     // once it is heard or asks to be trusted.
     let standing = format!(
-        "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
+        "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
     );
     let expected = format!("Unblocked unnamed / cdcdcdcd; {standing}");
     let out = trust_verb(
@@ -2961,7 +2961,7 @@ fn untrust_of_an_instance_under_an_identity_grant_refuses_at_a_cold_prompt_and_b
     // and with the record gone and the peer unheard nothing binds the hash to the user,
     // so the line says the grant covers it once it is heard or asks to be trusted.
     let expected = format!(
-        "Unblocked unnamed / abababab; its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
+        "Unblocked unnamed / abababab; its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
     );
     let out = trust_verb(
         &mut session,
@@ -3400,11 +3400,11 @@ fn the_trust_file_header_survives_a_cold_restart_and_the_block_is_read_back() {
     assert!(header.len() >= 5, "{written}");
     assert!(header.iter().all(|line| line.is_ascii()), "{written}");
     for section in [
-        "version:",
-        "identities:",
-        "destinations:",
-        "denied_destinations:",
-        "blocked_identities:",
+        "`version`:",
+        "`identities`:",
+        "`destinations`:",
+        "`denied_destinations`:",
+        "`blocked_identities`:",
     ] {
         assert!(
             header.iter().any(|line| line.contains(section)),
@@ -4908,7 +4908,7 @@ fn people_names_at_a_cold_prompt_show_everywhere_and_the_naming_rules_refuse_wha
     // No name: the user reads as their short hash, each session as `<user8> / <dest8>`.
     let info = people_command(&mut session, ".mesh people info a1b2c3d4");
     assert!(info.contains("user: a1b2c3d4 (no name; "), "{info:?}");
-    assert!(info.contains(&format!("user hash: {MAKI_ID}")), "{info:?}");
+    assert!(info.contains(&format!("user ID: {MAKI_ID}")), "{info:?}");
     assert!(
         info.contains(&format!("a1b2c3d4 / 1111aaaa . {MAKI_ONE} . trusted"))
             && info.contains(&format!("a1b2c3d4 / 2222bbbb . {MAKI_TWO} . trusted")),
@@ -5177,7 +5177,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
     ] {
         let out = people_command(&mut mine, line);
         check(
-            out.contains("Error: `Maki` is a user with 2 sessions you have heard:")
+            out.contains("Error: `Maki` is a user with 2 sessions you have seen:")
                 && out.contains(&format!("`Maki/{one}`"))
                 && out.contains(&format!("`Maki/{two}`")),
             "a named user with two heard sessions is refused listing both paths",
@@ -5207,7 +5207,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
     ] {
         let out = people_command(&mut mine, &line);
         check(
-            out.contains("who: Maki / laptop") && out.contains(&format!("session hash: {one}")),
+            out.contains("who: Maki / laptop") && out.contains(&format!("session address: {one}")),
             &format!("{line} reaches the named session"),
             &out,
         );
@@ -5376,14 +5376,14 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     let out = people_command(&mut session, ".mesh people info sam");
     check(
         out.contains("user: sam (the name you gave)")
-            && out.contains(&format!("user hash: {SAM_OWN_ID}")),
+            && out.contains(&format!("user ID: {SAM_OWN_ID}")),
         "the owner's name addresses the owner-named user",
         &out,
     );
     // The card user's colliding `sam` is not shown: it reads as its short hash.
     let out = people_command(&mut session, &format!(".mesh people info {card8}"));
     check(
-        out.contains(&format!("user hash: {SAM_CARD_ID}"))
+        out.contains(&format!("user ID: {SAM_CARD_ID}"))
             && !out.contains("user: sam")
             && out.contains(&format!("{card8} / den")),
         "a colliding advertised user name is dropped; its session reads <hash8> / den",
@@ -5393,7 +5393,7 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     // session's info asks the mesh for it, naming its short hash).
     let out = people_command(&mut session, ".mesh people info den");
     check(
-        out.contains("Asking the mesh for 5555eeee"),
+        out.contains("Looking for 5555eeee"),
         "an advertised session name of a user whose name is hidden still addresses it",
         &out,
     );
@@ -5409,7 +5409,7 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     );
     let out = people_command(&mut session, ".mesh people info 4444dddd0");
     check(
-        !out.contains("matches 2 known sessions") && out.contains("Asking the mesh for 4444dddd"),
+        !out.contains("matches 2 known sessions") && out.contains("Looking for 4444dddd"),
         "a unique 9-char prefix resolves to its session",
         &out,
     );
@@ -5839,7 +5839,7 @@ fn access_help_opens_with_the_guide_and_the_retired_access_spellings_are_refused
     );
     let out = people_command(&mut session, ".mesh access revoke --stale");
     check(
-        out.contains("No trusted session has gone unheard for 30d; nothing to drop."),
+        out.contains("No trusted session has gone unseen for 30d; nothing to drop."),
         "`revoke --stale` with nothing stale",
         &out,
     );

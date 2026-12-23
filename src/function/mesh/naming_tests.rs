@@ -289,14 +289,14 @@ fn an_access_failure_opens_on_the_session_it_names() {
         (
             AccessError::Untrusted,
             Some("The session"),
-            "cdcdcdcd / abababab (session address abababababababababababababababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have heard.",
+            "cdcdcdcd / abababab (session address abababababababababababababababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have seen.",
         ),
         (
             AccessError::UnknownDestination {
                 recently_seen: false,
             },
             Some("The session"),
-            "cdcdcdcd / abababab (session address abababababababababababababababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+            "cdcdcdcd / abababab (session address abababababababababababababababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
         ),
         (
             AccessError::Throttled {

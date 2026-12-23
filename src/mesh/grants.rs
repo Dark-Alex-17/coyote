@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Failed to open mesh grant store lock '{}'",
+                "Failed to open the lock of the mesh grant store '{}'",
                 lock_path.display()
             )
         );

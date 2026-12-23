@@ -336,9 +336,11 @@ pub(crate) async fn open_link(
 ) -> Result<Arc<tokio::sync::Mutex<Link>>, RequestError> {
     let destination_hex = destination.address_hash.to_hex_string();
     let no_path =
-        || RequestError::LinkNotOpened(format!("no known path to destination {destination_hex}"));
+        || RequestError::LinkNotOpened(format!("session {destination_hex} is not reachable"));
     let no_link = |err: RnsError| {
-        RequestError::LinkNotOpened(format!("no link to destination {destination_hex}: {err}"))
+        RequestError::LinkNotOpened(format!(
+            "could not connect to session {destination_hex}: {err}"
+        ))
     };
     // Boxed because the transport's link future is near 10 KB in a debug build; held
     // inline it makes this future about 30 KB, and every caller carries that on its stack.

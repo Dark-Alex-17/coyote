@@ -141,13 +141,13 @@ impl fmt::Display for RequestError {
                     // Every caller ends this message with its own full stop.
                     return write!(
                         f,
-                        "No mesh link to {who} came up within {} s. Far sessions (several hops, a public gateway) can take longer; try once more",
+                        "No mesh connection to {who} came up within {} s. Far sessions (several hops, a public gateway) can take longer; try once more",
                         after.as_secs_f64().round()
                     );
                 }
                 write!(
                     f,
-                    "No mesh link to that session came up within {:.1}s",
+                    "No mesh connection to that session came up within {:.1}s",
                     after.as_secs_f64()
                 )?;
                 let hint = left_mesh_hint_when(*recently_seen).trim_end_matches('.');
@@ -158,12 +158,12 @@ impl fmt::Display for RequestError {
             }
             Self::LateLinkUnanswered { after, .. } => write!(
                 f,
-                "The request went out on a mesh link that came up late, and no answer came within {} s; it may have arrived",
+                "The request went out on a mesh connection that came up late, and no answer came within {} s; it may have arrived",
                 after.as_secs_f64().round()
             ),
             Self::LocalTimeout { after, .. } => write!(
                 f,
-                "Your session could not hand the request to its own mesh link within {:.1}s",
+                "Your session could not hand the request to its own mesh connection within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::IdentifyTimeout { after, .. } => write!(
@@ -182,13 +182,15 @@ impl fmt::Display for RequestError {
                 after.as_secs_f64()
             ),
             Self::LinkFailed(reason) | Self::LinkNotOpened(reason) => {
-                write!(f, "The mesh link failed: {reason}")
+                write!(f, "The mesh connection failed: {reason}")
             }
             Self::LinkDropped => write!(
                 f,
-                "The mesh link dropped before the answer finished arriving, so nothing of it was kept"
+                "The mesh connection dropped before the answer finished arriving, so nothing of it was kept"
             ),
-            Self::LinkClosed => write!(f, "The mesh link closed before the request completed"),
+            Self::LinkClosed => {
+                write!(f, "The mesh connection closed before the request completed")
+            }
             Self::Oversize { len, max } => write!(
                 f,
                 "The mesh request payload is {len} bytes, above the {max}-byte limit"
@@ -278,7 +280,7 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
         RequestError::LinkActivationTimeout {
             retried_to: Some(_),
             ..
-        } => "`.mesh people list` shows when it was last heard",
+        } => "`.mesh people list` shows when it was last seen",
         RequestError::LateLinkUnanswered { .. } => {
             "Check for a reply (`.mesh messaging inbox`) before you send it again"
         }
@@ -292,7 +294,7 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
         | RequestError::LinkDropped
         | RequestError::LinkNotOpened(_)
         | RequestError::LinkClosed => {
-            "Try again in a minute; `.mesh people list` shows when that session was last heard"
+            "Try again in a minute; `.mesh people list` shows when that session was last seen"
         }
         RequestError::Oversize { .. } => {
             "Shorten the message or send fewer parts so the frame fits the limit, then send it again"
@@ -359,7 +361,7 @@ mod request_error_tests {
 
         assert_eq!(
             err.to_string(),
-            "No mesh link to that session came up within 10.0s"
+            "No mesh connection to that session came up within 10.0s"
         );
         assert_eq!(
             request_remedy(&err),
@@ -378,7 +380,7 @@ mod request_error_tests {
 
         assert_eq!(
             format!("{err}. {}.", request_remedy(&err)),
-            "No mesh link to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last heard."
+            "No mesh connection to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last seen."
         );
     }
 
@@ -418,7 +420,7 @@ mod request_error_tests {
             assert!(!text.contains("trust"), "{text}");
             assert_eq!(
                 request_remedy(&err),
-                "Try again in a minute; `.mesh people list` shows when that session was last heard"
+                "Try again in a minute; `.mesh people list` shows when that session was last seen"
             );
         }
         assert!(!RequestError::Timeout { path, after }.is_retryable_wait());

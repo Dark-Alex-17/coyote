@@ -3820,7 +3820,7 @@ fn a_refused_and_a_silent_peer_build_the_same_fields_word_for_word_from_each_err
         expected(
             "no_answer",
             format!(
-                "{silent_text} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                "{silent_text} Nothing was queued, because no mailbox server is known yet to hold the access request for it; `.mesh people list` lists the sessions you have seen."
             ),
             &silent_action,
             &silent_text
@@ -5514,7 +5514,7 @@ mod with_a_node {
         assert_eq!(
             refused["message"],
             format!(
-                "unnamed / 5a5a5a5a (session address {unheard}) is not trusted for an access request. Trust it first with `.mesh access trust session {unheard}`; `.mesh people list` lists the sessions you have heard."
+                "unnamed / 5a5a5a5a (session address {unheard}) is not trusted for an access request. Trust it first with `.mesh access trust session {unheard}`; `.mesh people list` lists the sessions you have seen."
             ),
             "{refused}"
         );

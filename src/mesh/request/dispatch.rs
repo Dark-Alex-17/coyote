@@ -322,7 +322,10 @@ impl Dispatcher {
             }
             Rule::DefaultClosed => {
                 self.knocks.knock(knock);
-                log(&id8, &format!("refused: {rule:?} (knocked)"));
+                log(
+                    &id8,
+                    &format!("refused: {rule:?} (filed as a request to be trusted)"),
+                );
                 self.refuse()
             }
             Rule::IdentityChanged | Rule::DestinationDenied => {

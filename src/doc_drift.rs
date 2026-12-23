@@ -4821,7 +4821,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         "the link-timeout refusal no longer ends with the left-the-mesh hint: {link_timeout:?}"
     );
     let link_timeout_line = format!(
-        "{link_timeout}. Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later."
+        "{link_timeout}. Try again in a minute; `.mesh people list` shows when that session was last seen. A status request is answered live or not at all; nothing queues it for later."
     );
 
     let status = [
@@ -6868,7 +6868,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             PRESENCE_TRUST_HINT,
         ],
         [
-            "was heard under the key of user",
+            "was seen under the key of user",
             "is now presented under the key of user",
             "no record carries the session, so nothing is marked",
             "otherwise .mesh access block",
@@ -6914,8 +6914,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             "Unknown .mesh command '",
             "'. Type `.mesh help` for the list.",
-            "Asking the mesh for ",
-            "'s announce; Ctrl-C cancels...",
+            "Looking for ",
+            "; Ctrl-C cancels...",
             "Asking {who}{hash} for its status card; Ctrl-C cancels...",
             "Asking the nearest propagation node for held messages; Ctrl-C cancels...",
             "Asking ",
@@ -6958,7 +6958,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "hops",
             "last seen",
             "state",
-            "hashes"
+            "user ID / address"
         ]
     );
     assert_eq!(
@@ -6975,19 +6975,19 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ],
         [
             "(superseded by ",
-            ": same user announced a new session)",
-            "(stale: no announce for ",
+            ": same user seen on a new session)",
+            "(stale: not seen for ",
             " heartbeats; forgotten after ",
             ")",
             "(left ",
             ": it said it was leaving the mesh)",
-            "key changed: announced under the key of user ",
+            "key changed: seen under the key of user ",
             "session",
         ]
     );
     assert_eq!(
         stale_marker(),
-        "(stale: no announce for 2 heartbeats; forgotten after about 3 h)"
+        "(stale: not seen for 2 heartbeats; forgotten after about 3 h)"
     );
     assert_eq!(INFO_TABLE_HEADER, ["key", "value"]);
     assert_eq!(
@@ -7165,7 +7165,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         first_contact_lines(),
         [
-            "Asking the mesh for <dest8>'s announce; Ctrl-C cancels...",
+            "Looking for <dest8>; Ctrl-C cancels...",
             "Session <dest8> did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
             "<dest8> answered, but not as a Coyote session; check the hash.",
         ]
@@ -7289,9 +7289,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ],
         [
             format!(
-                "Asked <who> to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No propagation node is known yet to hold the request for it."
+                "Asked <who> to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No mailbox server is known yet to hold the request for it."
             ),
-            "The session is unreachable and no propagation node is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have heard from.".to_string(),
+            "The session is not reachable and no mailbox server is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have seen.".to_string(),
         ]
     );
     assert_eq!(left_mesh_hint_when(false), "");
@@ -7318,8 +7318,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         [link_timeout(None), link_timeout(Some("<who>"))],
         [
-            "No mesh link to that session came up within 15.0s",
-            "No mesh link to <who> came up within 15 s. Far sessions (several hops, a public gateway) can take longer; try once more",
+            "No mesh connection to that session came up within 15.0s",
+            "No mesh connection to <who> came up within 15 s. Far sessions (several hops, a public gateway) can take longer; try once more",
         ]
     );
     assert_eq!(
@@ -7333,8 +7333,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             LIST_PROGRESS_TEMPLATE,
         ],
         [
-            "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
-            "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+            "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen.",
+            "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
             "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
             "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.",
             "A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
@@ -7352,7 +7352,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             "Asked ",
             " to trust you",
-            "; no answer over the link, so a propagation node holds the request until the session fetches it. ",
+            "; no answer over the connection, so a mailbox server holds the request until the session fetches it. ",
             "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.",
         ]
     );
@@ -8527,7 +8527,7 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("the user-tier Note quotes no {lead:?} line:\n{note}"));
             assert!(
                 line.starts_with(&format!(
-                    "{lead}<user> / <session> (<dest8>) was heard under the key of user <old>"
+                    "{lead}<user> / <session> (<dest8>) was seen under the key of user <old>"
                 )),
                 "the quoted presence line does not name the session as <user> / <session>: {line}"
             );
@@ -9752,7 +9752,7 @@ mod mesh_docs {
             (
                 "knock_confirmation",
                 "the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports",
-                "\"; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}\"",
+                "\"; if the session is not reachable the request is held on a mailbox server. {KNOCK_PREVIEW_FIRST_CONTACT}\"",
             ),
             (
                 "list_remote",
@@ -13605,7 +13605,7 @@ mod mesh_docs {
         for needle in [
             "it is not stored with a propagation node as well (that would deliver it twice)",
             "names it as `mailbox server <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
-            "`The mesh link failed: no known path to mailbox server 9af2fd91 (configured)`",
+            "`The mesh connection failed: mailbox server 9af2fd91 (configured) is not reachable`",
         ] {
             assert!(
                 commands.contains(needle),

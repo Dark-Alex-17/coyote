@@ -6292,7 +6292,7 @@ async fn persist_tables_warns_of_a_failed_peer_table_write_in_the_triggers_words
         persist_tables(&peers, &Arc::new(PropagationNodeTable::new()), trigger).await;
 
         let expected = format!(
-            "{prefix}Mesh table of heard sessions '{}' is version {newer} ",
+            "{prefix}Mesh table of seen sessions '{}' is version {newer} ",
             path.display()
         );
         let warned = warn_snapshot();
@@ -9789,7 +9789,7 @@ async fn a_held_destination_whose_path_expired_and_whose_peer_is_gone_fails_afte
     let waited = asked.elapsed();
 
     assert!(
-        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("is not reachable")),
         "{result:?}"
     );
     assert!(
@@ -9852,7 +9852,7 @@ async fn a_left_session_that_answers_the_path_request_is_reached_on_the_same_for
         .await;
     let waited = asked.elapsed();
     assert!(
-        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("is not reachable")),
         "{result:?}"
     );
     assert!(
@@ -9891,7 +9891,7 @@ async fn a_foreground_request_to_a_gone_session_fails_after_about_the_gone_path_
     let waited = asked.elapsed();
 
     assert!(
-        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("is not reachable")),
         "{result:?}"
     );
     assert!(
@@ -9928,7 +9928,7 @@ async fn a_short_link_timeout_caps_the_gone_path_grace() {
     let waited = asked.elapsed();
 
     assert!(
-        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+        matches!(&result, Err(RequestError::LinkNotOpened(reason)) if reason.contains("is not reachable")),
         "{result:?}"
     );
     assert!(
@@ -13649,7 +13649,7 @@ async fn stop_waits_on_the_peer_table_lock_without_blocking_a_worker() {
     );
     let held = acquire_mesh_lock(
         &peers_path.with_added_extension("lock"),
-        "mesh table of heard sessions",
+        "mesh table of seen sessions",
         Duration::ZERO,
     )
     .unwrap();
@@ -13845,7 +13845,7 @@ mod persisted_propagation_node_tests {
         let waited = asked.elapsed();
 
         assert!(
-            matches!(&err, PropagationError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+            matches!(&err, PropagationError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("is not reachable")),
             "{err:?}"
         );
         assert!(
@@ -13915,7 +13915,7 @@ mod persisted_propagation_node_tests {
         let waited = asked.elapsed();
 
         assert!(
-            matches!(&err, SyncError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("no known path")),
+            matches!(&err, SyncError::Link(RequestError::LinkNotOpened(reason)) if reason.contains("is not reachable")),
             "{err:?}"
         );
         assert!(

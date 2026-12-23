@@ -491,11 +491,11 @@ impl fmt::Display for AccessError {
             ),
             Self::Untrusted => write!(
                 f,
-                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have heard."
+                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have seen."
             ),
             Self::UnknownDestination { recently_seen } => write!(
                 f,
-                "The session {}{} Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+                "The session {}{} Try again in a minute; nothing was queued for it, because a request can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
                 unreachable_cause(),
                 left_mesh_hint_when(*recently_seen)
             ),
@@ -523,7 +523,7 @@ impl fmt::Display for AccessError {
                 DeclineKind::Refused => write!(f, "{d}"),
                 DeclineKind::Silent => write!(
                     f,
-                    "{d} Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                    "{d} Nothing was queued, because no mailbox server is known yet to hold the access request for it; `.mesh people list` lists the sessions you have seen."
                 ),
             },
             Self::NotServed(_) => write!(
@@ -555,7 +555,7 @@ impl fmt::Display for AccessError {
             ),
             Self::NoPropagationNode => write!(
                 f,
-                "That session is unreachable and no propagation node is known yet to hold the access request for it. Run `.mesh people list` to see the sessions you have heard."
+                "That session is not reachable and no mailbox server is known yet to hold the access request for it. Run `.mesh people list` to see the sessions you have seen."
             ),
             Self::Propagation(err) => write!(
                 f,
@@ -1158,8 +1158,8 @@ impl AccessSurface for MeshSlot {
 
 fn via_word(via: PeerVia) -> &'static str {
     match via {
-        PeerVia::Direct => "its link",
-        PeerVia::StoreAndForward => "a propagation node",
+        PeerVia::Direct => "its connection",
+        PeerVia::StoreAndForward => "a mailbox server",
     }
 }
 
@@ -2020,7 +2020,7 @@ mod no_answer_tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "no answer from \"{who}\": most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard.",
+                "no answer from \"{who}\": most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no mailbox server is known yet to hold the access request for it; `.mesh people list` lists the sessions you have seen.",
             )
         );
         assert!(slot.stop().await.unwrap());
@@ -2050,7 +2050,7 @@ mod no_answer_tests {
         assert_eq!(err, AccessError::NoPropagationNode);
         assert!(
             err.to_string()
-                .starts_with("That session is unreachable and no propagation node is known yet"),
+                .starts_with("That session is not reachable and no mailbox server is known yet"),
             "{err}"
         );
         assert!(slot.stop().await.unwrap());
@@ -6412,13 +6412,13 @@ mod tests {
         assert_eq!(
             silent.to_string(),
             format!(
-                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no mailbox server is known yet to hold the access request for it; `.mesh people list` lists the sessions you have seen."
             )
         );
         assert_eq!(
             silent.log_text(),
             format!(
-                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the access request for it; `.mesh people list` lists the sessions you have heard."
+                "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no mailbox server is known yet to hold the access request for it; `.mesh people list` lists the sessions you have seen."
             )
         );
     }
@@ -7137,7 +7137,7 @@ mod tests {
         let text = unannounced.to_string();
         assert_eq!(
             text,
-            "The session could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard."
+            "The session could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; nothing was queued for it, because a request can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen."
         );
         assert!(
             !text.contains("since this node started") && !text.contains("sync"),

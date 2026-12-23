@@ -104,9 +104,6 @@ const ALLOW: &[(&str, &str, &str)] = &[
 /// so the list only shrinks: a literal more fails the scan, and so does a literal fewer
 /// until its count is lowered.
 const PENDING: &[(&str, &str, &str, usize)] = &[
-    ("src/mesh/access.rs", "announce", PEOPLE_PASS, 1),
-    ("src/mesh/access.rs", "link", PEOPLE_PASS, 1),
-    ("src/mesh/access.rs", "propagation node", PEOPLE_PASS, 4),
     (
         "src/mesh/envoy_sessions.rs",
         "destination",
@@ -121,10 +118,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
     ),
     ("src/mesh/idle.rs", "announce", MESSAGING_PASS, 2),
     ("src/mesh/idle.rs", "propagation node", MESSAGING_PASS, 1),
-    ("src/mesh/knock.rs", "link", PEOPLE_PASS, 1),
-    ("src/mesh/knock.rs", "propagation node", PEOPLE_PASS, 2),
-    ("src/mesh/knock.rs", "session hash", PEOPLE_PASS, 1),
-    ("src/mesh/knocks.rs", "knock", PEOPLE_PASS, 9),
     ("src/mesh/message/send.rs", "announce", MESSAGING_PASS, 4),
     ("src/mesh/message/send.rs", "link", MESSAGING_PASS, 3),
     (
@@ -133,9 +126,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         MESSAGING_PASS,
         13,
     ),
-    ("src/mesh/peers.rs", "destination", PEOPLE_PASS, 1),
-    ("src/mesh/peers.rs", "identity hash", PEOPLE_PASS, 1),
-    ("src/mesh/peers.rs", "name hash", PEOPLE_PASS, 1),
     (
         "src/mesh/propagation_fetch.rs",
         "announce",
@@ -171,7 +161,7 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
     ),
     ("src/mesh/propagation_nodes.rs", "rnsd", MESSAGING_PASS, 1),
     ("src/mesh/propagation.rs", "announce", MESSAGING_PASS, 3),
-    ("src/mesh/propagation.rs", "destination", MESSAGING_PASS, 3),
+    ("src/mesh/propagation.rs", "destination", MESSAGING_PASS, 2),
     ("src/mesh/propagation.rs", "link", MESSAGING_PASS, 5),
     ("src/mesh/propagation.rs", "lxmf", MESSAGING_PASS, 1),
     ("src/mesh/propagation.rs", "msgpack", MESSAGING_PASS, 2),
@@ -182,35 +172,7 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         MESSAGING_PASS,
         14,
     ),
-    ("src/mesh/request/dispatch.rs", "knock", PEOPLE_PASS, 1),
-    ("src/mesh/request/error.rs", "link", PEOPLE_PASS, 7),
-    ("src/mesh/request/link.rs", "destination", PEOPLE_PASS, 2),
-    ("src/mesh/request/link.rs", "link", PEOPLE_PASS, 1),
-    ("src/mesh/trust/events.rs", "destination", PEOPLE_PASS, 6),
-    ("src/mesh/trust/file.rs", "destination", PEOPLE_PASS, 4),
-    ("src/mesh/trust/file.rs", "knock", PEOPLE_PASS, 1),
-    ("src/mesh/trust/mod.rs", "announce", PEOPLE_PASS, 3),
-    ("src/mesh/trust/mod.rs", "knock", PEOPLE_PASS, 1),
-    ("src/mesh/trust/mod.rs", "name hash", PEOPLE_PASS, 2),
-    ("src/mesh/trust/mod.rs", "session hash", PEOPLE_PASS, 1),
-    ("src/mesh/trust/mod.rs", "user hash", PEOPLE_PASS, 1),
-    ("src/repl/mesh.rs", "announce", PEOPLE_PASS, 5),
     ("src/repl/mesh.rs", "link", MESSAGING_PASS, 2),
-    ("src/repl/mesh.rs", "session hash", PEOPLE_PASS, 2),
-    ("src/repl/mesh/access.rs", "announce", PEOPLE_PASS, 1),
-    ("src/repl/mesh/access.rs", "link", PEOPLE_PASS, 1),
-    (
-        "src/repl/mesh/access.rs",
-        "propagation node",
-        PEOPLE_PASS,
-        4,
-    ),
-    (
-        "src/repl/mesh/access.rs",
-        "store-and-forward",
-        PEOPLE_PASS,
-        1,
-    ),
     ("src/repl/mesh/messaging.rs", "announce", MESSAGING_PASS, 1),
     ("src/repl/mesh/messaging.rs", "link", MESSAGING_PASS, 4),
     (
@@ -225,9 +187,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         MESSAGING_PASS,
         1,
     ),
-    ("src/repl/mesh/people.rs", "announce", PEOPLE_PASS, 4),
-    ("src/repl/mesh/people.rs", "session hash", PEOPLE_PASS, 1),
-    ("src/repl/mesh/people.rs", "user hash", PEOPLE_PASS, 3),
 ];
 
 /// The retired terms `text` spells, each once. `text` is rendered, as a help line is: it
