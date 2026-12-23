@@ -10,10 +10,9 @@ to find and talk to. The steps come from that object:
       "session": "ben",
       "steps": [
         {"until": ".mesh people list", "expect": "(?P<user>[0-9a-f]{8}) +\\\\S +[0-9a-f]{8} ",
-         "every_s": 2, "timeout_s": 60},
+         "timeout_s": 60},
         {"send": ".mesh people name {user} \\"ada\\""},
-        {"expect": "is now ada"},
-        {"sleep_s": 2}
+        {"expect": "is now ada"}
       ]
     }
 
@@ -28,9 +27,8 @@ command that would ask y/N needs its --yes. `expect` waits for a regex in
 what Coyote printed since the last match, escape sequences taken out, and
 keeps the regex's named groups, which later lines take in place of {name}:
 the peer cannot know the filmed session's hashes before it hears them.
-`until` types its line again every `every_s` seconds (default 2) until what
-follows one of the sends matches. `sleep_s` waits. `timeout_s` defaults to
-30.
+`until` types its line again every 2 seconds until what follows one of the
+sends matches. `timeout_s` defaults to 30.
 
 After the last step the session stays up, so the filmed session keeps seeing
 a live peer, until SIGTERM, which types .exit and waits for Coyote to leave
@@ -59,7 +57,7 @@ import termios
 import time
 
 DEFAULT_TIMEOUT_S = 30
-DEFAULT_EVERY_S = 2
+RESEND_S = 2
 EXIT_TIMEOUT_S = 15
 ROWS, COLUMNS = 50, 160
 CURSOR_QUERY = b"\x1b[6n"
@@ -215,7 +213,7 @@ class Peer:
                 self.send(step["until"])
                 self.seen = len(plain_text(self.raw))
                 left = deadline - time.monotonic()
-                if self.expect(step["expect"], min(step.get("every_s", DEFAULT_EVERY_S), left)):
+                if self.expect(step["expect"], min(RESEND_S, left)):
                     return
                 if time.monotonic() >= deadline:
                     raise StepFailed(
@@ -226,11 +224,6 @@ class Peer:
         elif "expect" in step:
             if not self.expect(step["expect"], timeout_s):
                 raise StepFailed(f"no {step['expect']!r} in {timeout_s}s")
-        elif "sleep_s" in step:
-            self.note(f"sleep {step['sleep_s']}s")
-            self.pump(step["sleep_s"])
-            if self.interrupted():
-                raise StepFailed("stopped during a sleep step")
         else:
             raise StepFailed(f"unknown step {json.dumps(step)}")
 

@@ -141,9 +141,10 @@ scripts/record-demos/record.sh --wiki ../coyote.wiki          # every tape
 scripts/record-demos/record.sh --wiki ../coyote.wiki palette  # just one
 ```
 
-It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` on your `PATH`, and the
-release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters` tapes also need
-`sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal` tape needs `jq`.
+It needs [vhs](https://github.com/charmbracelet/vhs), `ttyd`, `ffmpeg`, `gifsicle` and `python3` (3.9 or newer) on your
+`PATH`, and the release binary from `cargo build --release`. The `agents--sql` and `agents--conversation-starters`
+tapes also need `sqlite3`, the `rag--git-loader` and `macros--macros` tapes need `git`, and the `tools--prompt-modal`
+tape needs `jq`.
 Each tape in `scripts/record-demos/tapes/` replays a scripted model from `scripts/record-demos/scenarios/` in a
 throwaway config dir. Coyote starts under `env -i` and gets only `PATH`, `HOME`, `TERM`, `LANG`, `LC_ALL`, `TZ`,
 `SHELL`, `EDITOR`, `VISUAL`, `COYOTE_CONFIG_DIR` and `COYOTE_CACHE_DIR`, all set by the script. Its `PATH` is the demo
@@ -180,10 +181,10 @@ A mesh tape films the mesh with a second, scripted Coyote session as the other s
 with the peer's display `name` and `session` (both default to `ben`), optional `replies` for a mock model of the peer's
 own, in the same shape as the tape's, and its `steps`: `{"send": "<line>"}` waits for the prompt, then types the line
 and Enter; `{"expect": "<regex>", "timeout_s": N}` waits for the regex in what the peer printed, and its named groups
-fill `{name}` in later lines; `{"until": "<line>", "expect": "<regex>", "every_s": N, "timeout_s": N}` types the line
-again until its output matches; `{"sleep_s": N}` waits. A top-level `mesh_name` (default `ada`) is the filmed
-session's display name. `scripts/record-demos/mesh_peer.py` enters the peer's session and runs `.mesh on --yes` before
-the first step, runs the steps while vhs films, and keeps the peer on the mesh until the tape ends. The peer joins
+fill `{name}` in later lines; `{"until": "<line>", "expect": "<regex>", "timeout_s": N}` types the line again every 2
+seconds until its output matches. The filmed session's display name is `ada`. `scripts/record-demos/mesh_peer.py`
+enters the peer's session and runs `.mesh on --yes` before the first step, runs the steps while vhs films, and keeps
+the peer on the mesh until the tape ends. The peer joins
 before the filmed session, so the filmed session hears it only once the peer announces again: when a tape needs the
 filmed session to see the peer, the peer's steps wait until `.mesh people list` shows the filmed session, then run
 `.mesh off --yes` and `.mesh on --yes`. Mesh tapes need `rnsd` on your `PATH`; `bash scripts/mesh-relay.sh

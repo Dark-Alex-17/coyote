@@ -106,16 +106,24 @@ die() {
 }
 
 # True when the JSON object in file $1 has key $2, and in it key $3 and so on.
+# A file that is not JSON stops the run instead of reading as a missing key,
+# which would record a mesh tape as a plain one.
 has_key() {
-  python3 - "$@" << 'EOF'
+  local rc=0
+  python3 - "$@" << 'EOF' || rc=$?
 import json, sys
-with open(sys.argv[1], encoding="utf-8") as f:
-    data = json.load(f)
+try:
+    with open(sys.argv[1], encoding="utf-8") as f:
+        data = json.load(f)
+except ValueError:
+    sys.exit(2)
 for key in sys.argv[2:]:
     if not isinstance(data, dict) or key not in data:
         sys.exit(1)
     data = data[key]
 EOF
+  [[ $rc -ne 2 ]] || die "$1 is not valid JSON; python3 -m json.tool $1 shows where"
+  return "$rc"
 }
 
 names=()
@@ -366,6 +374,8 @@ EOF
 # because the sessions dial mesh.rnsd.port, and on Linux rnsd would
 # otherwise share over an abstract socket. With no interfaces and no
 # transport, nothing but the two sessions can ever reach it.
+# A port that answers while rnsd is gone belongs to something else that took
+# it after free_ports, and the sessions must not join that.
 start_rnsd() {
   local dir="$1" port="$2" control="$3" _
   mkdir -p "$dir"
@@ -383,7 +393,11 @@ EOF
   rnsd --config "$dir" > "$dir/rnsd.log" 2>&1 &
   rnsd_pid=$!
   for _ in $(seq 100); do
-    (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null && return 0
+    if (: < "/dev/tcp/127.0.0.1/$port") 2> /dev/null; then
+      kill -0 "$rnsd_pid" 2> /dev/null \
+        || die "127.0.0.1:$port answers, but the demo rnsd for $current exited (see $run/$current/.demo/rnsd/rnsd.log)"
+      return 0
+    fi
     kill -0 "$rnsd_pid" 2> /dev/null || die "the demo rnsd for $current exited (see $run/$current/.demo/rnsd/rnsd.log)"
     sleep 0.1
   done
@@ -393,14 +407,15 @@ EOF
 # Sets up mesh tape $1 in its meta dir $2: the rnsd both sessions join, the
 # peer's config in peer/ with its mock model when the peer object has
 # replies, and mesh.yaml, the mesh block of the filmed session's config.
-# Without replies the peer's client points at a loopback port nothing
-# listens on, so a peer step that asks the model fails loudly instead of
-# eating a reply of the filmed session's mock.
+# Without replies the peer's client points at port 1, where the connection
+# is refused, so a peer step that asks the model fails loudly instead of
+# eating a reply of the filmed session's mock. The filmed session is always
+# ada on the mesh.
 setup_mesh() {
   local name="$1" meta="$2" scenario="$here/scenarios/$1.json" peer="$2/peer"
-  local ports rnsd_port control_port model_port
-  ports="$(free_ports 3)"
-  read -r rnsd_port control_port model_port <<< "$ports"
+  local ports rnsd_port control_port model_port=1
+  ports="$(free_ports 2)"
+  read -r rnsd_port control_port <<< "$ports"
   start_rnsd "$meta/rnsd" "$rnsd_port" "$control_port"
   mkdir -p "$peer/config" "$peer/cache"
   # The peer's display name and replies go into a scenario of its own,
@@ -425,7 +440,7 @@ with open(peer_scenario, "w", encoding="utf-8") as f:
 with open(mesh_yaml, "w", encoding="utf-8") as f:
     f.write(
         "mesh:\n"
-        f"  display_name: {json.dumps(data.get('mesh_name', 'ada'))}\n"
+        '  display_name: "ada"\n'
         f"  rnsd: {{port: {port}}}\n"
     )
 EOF
