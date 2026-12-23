@@ -385,9 +385,12 @@ mod tests {
     use crate::repl::run_repl_command_with_prefix;
     use crate::testing::TestConfigDirGuard;
     use crate::tui::cells::Cell;
-    use crate::tui::control::{TurnOutcome, spawn_core_run, spawn_turn, spawn_work};
+    use crate::tui::control::{
+        TurnOutcome, spawn_core_run, spawn_popup_run, spawn_turn, spawn_work,
+    };
     use crate::tui::events::{Clock, ManualClock};
     use crate::tui::popups::{PopupId, PopupOutcome};
+    use crate::tui::run_loop::{DetachedDeps, start_core_run};
     use crate::tui::run_now::{CommandOutput, run_now};
     use crate::tui::sink::UiMsg;
     use crate::tui::{App, Command, FooterInfo};
@@ -573,6 +576,68 @@ mod tests {
     }
 
     #[test]
+    fn a_core_job_from_a_popup_runs_detached_beside_a_turn_and_blocks_another() {
+        let mut app = app();
+        app.control = Some(Arc::new(repl_ctx()));
+        app.open_popup(PopupId::Mcp, None);
+        app.begin_turn("explain", false);
+        let Some(Command::RunPopup(PopupRun {
+            job: PopupJob::Core(_),
+            ..
+        })) = app.apply_popup_outcome(PopupOutcome::Run(warning_core()))
+        else {
+            panic!("the core job did not start beside the turn");
+        };
+        assert!(app.popup_run_detached);
+
+        assert!(
+            app.apply_popup_outcome(PopupOutcome::Run(warning_core()))
+                .is_none()
+        );
+        let Some((_, _, error)) = app.popup_results.last() else {
+            panic!("the second core job got no result");
+        };
+        assert_eq!(error.as_deref(), Some(ANOTHER_RUN));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_core_run_started_while_a_turn_holds_the_context_runs_on_the_detached_state() {
+        let mut app = app();
+        app.control = Some(Arc::new(repl_ctx()));
+        app.open_popup(PopupId::Mcp, None);
+        app.begin_turn("explain", false);
+        let Some(Command::RunPopup(PopupRun {
+            id,
+            job: PopupJob::Core(job),
+        })) = app.apply_popup_outcome(PopupOutcome::Run(failing_core()))
+        else {
+            panic!("the core job did not start beside the turn");
+        };
+        let slash = AppState {
+            config: Arc::new(AppConfig {
+                command_prefix: CommandPrefix::Slash,
+                ..Default::default()
+            }),
+            ..AppState::test_default()
+        };
+        let mut deps = DetachedDeps::of(&RequestContext::new(Arc::new(slash), WorkingMode::Repl));
+        let idle: Option<RequestContext> = None;
+
+        let run = start_core_run(&mut app, idle.as_ref(), &mut deps, id, job, false)
+            .expect("the core run started");
+        assert_eq!(run.id, id);
+        assert!(idle.is_none());
+        assert!(app.popup_run_detached);
+
+        let outcome = run.handle.await.expect("the core run finishes");
+        let error = outcome.error.as_deref().expect("the core failed");
+        assert!(error.contains("`/mesh status`"), "{error}");
+        app.finish_popup_run(id, &outcome);
+        assert!(app.popup_run.is_none());
+        assert!(!app.popup_run_detached);
+    }
+
+    #[test]
     fn a_core_warning_reaches_the_outcome_and_the_transcript_as_a_warning() {
         let outcome = run_core_job(warning_core(), CommandPrefix::Slash);
         assert_eq!(outcome.error, None);
@@ -753,6 +818,38 @@ mod tests {
                 CommandOutput::Text(_)
             ));
         });
+    }
+
+    #[test]
+    #[serial]
+    fn a_failing_mesh_line_reports_failed_when_idle_and_from_a_popup() {
+        let (idle, popup) = on_big_stack(|| async {
+            let _guard = TestConfigDirGuard::new("tui-core-verb-failed");
+            let _capture = capture::install();
+            let (tx, _rx) = unbounded_channel();
+            let (ctx, idle) = spawn_turn(
+                repl_ctx(),
+                create_abort_signal(),
+                ".mesh frobnicate".to_string(),
+                None,
+                tx.clone(),
+            )
+            .await
+            .unwrap();
+            let run = PopupRun {
+                id: RunId(1),
+                job: PopupJob::Line(".mesh frobnicate".to_string()),
+            };
+            let (_, popup) = spawn_popup_run(ctx, create_abort_signal(), run, tx)
+                .await
+                .unwrap();
+            (idle, popup)
+        });
+        assert!(idle.error.is_some());
+        assert_eq!(idle.verb_outcome, Some(VerbOutcome::Failed));
+        assert_eq!(tip_after_turn(idle.verb_outcome), None);
+        assert!(popup.error.is_some());
+        assert_eq!(popup.verb_outcome, Some(VerbOutcome::Failed));
     }
 
     #[test]
