@@ -1,7 +1,7 @@
 mod child_live;
 mod command_timing;
 mod control;
-mod grid;
+pub(crate) mod grid;
 mod half_page;
 mod image_paste;
 mod key_help;
