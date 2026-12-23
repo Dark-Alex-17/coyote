@@ -1229,7 +1229,7 @@ mod tests {
                 },
             ));
         }
-        for line in ["/mesh send", "::: .mesh status :::", "  .set x 1"] {
+        for line in ["/mesh status", "::: .mesh status :::", "  .set x 1"] {
             let verb = if line.contains("set") { "set" } else { "mesh" };
             rows.push((
                 worker(vec![profile(&[line])]),
@@ -1342,7 +1342,7 @@ mod tests {
 
     #[test]
     fn every_step_and_param_error_is_reported_at_once() {
-        let mut bad = profile(&[".mesh x", "ok", "{{nope}}"]);
+        let mut bad = profile(&[".mesh status", "ok", "{{nope}}"]);
         bad.params.insert(
             "s".to_string(),
             ParamConfig {
@@ -1442,9 +1442,9 @@ mod tests {
             Step::Prompt(Template(vec![Slot::Param("q".to_string())]))
         );
         let accepted = compiled
-            .validate(&params(json!({"q": ".mesh send x", "r": "reviewer"})))
+            .validate(&params(json!({"q": ".mesh status", "r": "reviewer"})))
             .unwrap();
-        assert_eq!(accepted.get("q"), Some(&json!(".mesh send x")));
+        assert_eq!(accepted.get("q"), Some(&json!(".mesh status")));
         for value in [".mesh", "/mesh", "a b", "-x", "a\nb", ""] {
             assert_eq!(
                 compiled.validate(&params(json!({ "r": value }))),
