@@ -126,12 +126,26 @@ pub(crate) fn confirm_or_flag_with(
         return Ok(true);
     }
     if !stdin_is_tty {
-        bail!(
+        return Err(NoTerminal(format!(
             "{question} Standard input is not a terminal, so there is no prompt to answer; pass {flag} to confirm."
-        );
+        ))
+        .into());
     }
     Ok(prompt(question).unwrap_or(false))
 }
+
+/// A confirmation refused because stdin is not a terminal, typed so a verb that no flag
+/// can confirm tells it apart from a prompt that failed.
+#[derive(Debug)]
+pub(crate) struct NoTerminal(String);
+
+impl std::fmt::Display for NoTerminal {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for NoTerminal {}
 
 const ANSWER_PROMPT: &str = "Your answer:";
 

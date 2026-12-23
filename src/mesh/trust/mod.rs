@@ -271,6 +271,7 @@ pub(crate) struct RevokedUser {
     pub was_granting: bool,
     /// Every destination record bound to the identity, on disk and for the session.
     pub removed: Vec<String>,
+    /// The steering grant and exclusions the revoke took, or for a dry run would.
     pub delegations: DroppedDelegations,
 }
 
@@ -327,6 +328,7 @@ pub(crate) struct Forgotten {
     /// The people section held names of the identity or of its sessions, which revoke
     /// and block leave in place.
     pub names: bool,
+    /// The steering grant and exclusions the sweep took, or with `dry_run` would.
     pub delegations: DroppedDelegations,
 }
 
@@ -346,6 +348,7 @@ impl Forgotten {
 pub(crate) struct BlockedIdentity {
     /// The destination records on disk that were bound to the identity.
     pub removed: Vec<String>,
+    /// The steering grant and exclusions the block took.
     pub delegations: DroppedDelegations,
 }
 

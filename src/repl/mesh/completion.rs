@@ -4015,7 +4015,7 @@ mod tests {
     #[serial]
     async fn repl_complete_mesh_steering_offers_its_words_grantees_and_exclusions() {
         let _guard = HelperConfigDirGuard::new();
-        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-steering").await;
+        let mut fixture = seed_mesh_completion_fixture("rc-mesh-complete-steering").await;
         let values = |args: &[&str]| -> Vec<String> {
             fixture
                 .complete(args)
@@ -4060,6 +4060,26 @@ mod tests {
         assert_eq!(
             values(&["steering", "include", "session", ""]),
             std::slice::from_ref(&fixture.trusted_destination)
+        );
+
+        let heard = fixture.heard_destination.clone();
+        fixture.ctx.session = Some(crate::config::Session::default());
+        assert!(
+            fixture
+                .ctx
+                .update_session_steering(|steering| {
+                    steering.excluded.insert(heard.clone());
+                })
+                .unwrap()
+        );
+        let rows = fixture.complete(&["steering", "include", "session", ""]);
+        assert_eq!(rows.len(), 2, "{rows:?}");
+        assert!(
+            rows.iter().any(|(value, description)| *value == heard
+                && description
+                    .as_deref()
+                    .is_some_and(|text| text.ends_with(" . this session"))),
+            "{rows:?}"
         );
         fixture.stop().await;
     }

@@ -44860,6 +44860,60 @@ mod tests {
                     });
                 }
 
+                /// A second grant names the one it replaces before asking and once
+                /// written; excluding, including and listing leave the grant as it was.
+                #[test]
+                #[serial]
+                fn a_grant_is_replaced_only_by_a_grant_that_says_so() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-replace");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-replace").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (dest, tia) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        trust
+                            .grant_steering(&tia, Some(3), SystemTime::now())
+                            .unwrap();
+
+                        let _script = prompt_script::install(&[true]);
+                        let out =
+                            out_of(&mut ctx, ".mesh steering grant user Tia --max-per-hour 5")
+                                .await
+                                .unwrap();
+                        assert!(
+                            out.contains(" It replaces the grant Tia holds now, made "),
+                            "{out}"
+                        );
+                        assert!(out.contains(", bound 3 per hour."), "{out}");
+                        assert!(
+                            out.ends_with(&format!(
+                                "Granted Tia steering, bound 5 per hour; it replaces the grant they held. .mesh steering revoke user {tia} takes it back."
+                            )),
+                            "{out}"
+                        );
+                        let held = reopened(&trust).steering_grant(&tia);
+                        assert_eq!(held.as_ref().map(|grant| grant.max_per_hour), Some(Some(5)));
+
+                        ctx.session = Some(Session::default());
+                        for line in [
+                            format!(".mesh steering exclude session {dest}"),
+                            format!(".mesh steering include session {dest}"),
+                            format!(".mesh steering exclude session {dest} --this-session"),
+                            format!(".mesh steering include session {dest}"),
+                            ".mesh steering list".to_string(),
+                        ] {
+                            out_of(&mut ctx, &line).await.unwrap();
+                            assert_eq!(reopened(&trust).steering_grant(&tia), held, "{line}");
+                        }
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
                 /// Revoking, blocking and forgetting a user take their steering records
                 /// with them, and both the dry run or warning and the result name them; a
                 /// user holding nothing but steering records still has them to revoke.

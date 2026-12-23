@@ -115,17 +115,19 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
     }
     let preview = out_text_shown(&preview);
     let question = format!("Let every session of {user} steer your working model?");
-    let confirmed = confirm_preview_or_flag(
+    let confirmed = match confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &preview,
         &question,
         "steering grant",
         false,
-    )
-    .unwrap_or_else(|_| {
-        out_text(GRANT_NEEDS_A_PROMPT);
-        false
-    });
+    ) {
+        Err(err) if err.downcast_ref::<NoTerminal>().is_some() => {
+            out_text(GRANT_NEEDS_A_PROMPT);
+            false
+        }
+        answer => answer?,
+    };
     if !confirmed {
         out_text(NOTHING_CHANGED);
         return Ok(());
