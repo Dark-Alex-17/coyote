@@ -582,7 +582,6 @@ pub(super) struct HeardFacts {
     pub(super) hops: Option<u8>,
 }
 
-/// A hop count as the listings show it: `-` when no path is held.
 fn hops_cell(hops: Option<u8>) -> String {
     hops.map_or_else(|| "-".to_string(), |hops| hops.to_string())
 }
