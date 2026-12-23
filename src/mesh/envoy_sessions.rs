@@ -15,6 +15,7 @@ use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{
     ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
 };
+use crate::mesh::pending::InboundRecord;
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
@@ -819,6 +820,26 @@ impl EnvoySessions {
                 );
                 fresh()
             }
+        }
+    }
+
+    /// The thread a filed record's session is kept under: the one it was filed with,
+    /// else its wire thread when the store holds nothing under the record's own id,
+    /// else that id. A record under the id that cannot be read still counts as the
+    /// session, so a write there is refused and says so rather than landing in the wire
+    /// thread. The caller checks the record's thread is a wire id first.
+    pub(crate) fn filed_thread<'a>(&self, record: &'a InboundRecord, now: SystemTime) -> &'a str {
+        if !record.session_thread.is_empty() {
+            return &record.session_thread;
+        }
+        match self.load(
+            &record.peer_identity,
+            &record.peer_destination,
+            &record.id,
+            now,
+        ) {
+            Ok(None) => &record.thread,
+            Ok(Some(_)) | Err(_) => &record.id,
         }
     }
 
@@ -4640,6 +4661,64 @@ mod tests {
                 && message.contains(&forget)),
             "captured: {warns:#?}"
         );
+    }
+
+    fn filed(session_thread: &str) -> InboundRecord {
+        InboundRecord {
+            id: "m-2".to_string(),
+            peer_identity: IDENTITY_A.to_string(),
+            peer_destination: DEST_A.to_string(),
+            thread: "t-wire".to_string(),
+            session_thread: session_thread.to_string(),
+            ..InboundRecord::fixture()
+        }
+    }
+
+    #[test]
+    fn a_filed_record_keeps_the_session_thread_it_was_filed_with() {
+        let tmp = TempDir::new("envoy-sessions-filed-session-thread");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(store.filed_thread(&filed("s-1"), t_epoch(1_000)), "s-1");
+    }
+
+    #[test]
+    fn a_filed_record_with_nothing_under_its_id_is_kept_under_its_wire_thread() {
+        let tmp = TempDir::new("envoy-sessions-filed-wire-thread");
+        let store = store(&tmp, &enabled());
+
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "t-wire");
+    }
+
+    #[test]
+    fn a_filed_record_with_a_record_under_its_id_is_kept_under_the_id() {
+        let tmp = TempDir::new("envoy-sessions-filed-own-id");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "m-2");
+    }
+
+    #[test]
+    fn a_filed_record_whose_record_under_its_id_cannot_be_read_is_kept_under_the_id() {
+        let tmp = TempDir::new("envoy-sessions-filed-unreadable");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+        fs::write(record_path(&store, IDENTITY_A, "m-2"), "{not yaml").unwrap();
+
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "m-2", t_epoch(1_000))
+                .is_err()
+        );
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "m-2");
     }
 
     /// An index that cannot be read is no fault of one thread, so the warning points

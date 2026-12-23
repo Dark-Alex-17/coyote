@@ -1594,22 +1594,7 @@ impl MeshSlot {
             return;
         }
         let now = SystemTime::now();
-        let thread = if !record.session_thread.is_empty() {
-            record.session_thread.as_str()
-        } else {
-            // A record under the id that cannot be read is still the session: the
-            // append below refuses it and says so, rather than landing in the wire
-            // thread.
-            match store.load(
-                &record.peer_identity,
-                &record.peer_destination,
-                &record.id,
-                now,
-            ) {
-                Ok(None) => record.thread.as_str(),
-                Ok(Some(_)) | Err(_) => record.id.as_str(),
-            }
-        };
+        let thread = store.filed_thread(record, now);
         let answer = EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: spoken.to_string(),
