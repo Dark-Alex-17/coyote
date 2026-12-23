@@ -1,0 +1,209 @@
+use super::*;
+use crate::mesh::test_support::{StartedRuntime, derived_sighting, started_runtime};
+use crate::testing::TestConfigDirGuard;
+use serial_test::serial;
+use std::time::Duration;
+
+/// A running node installed in an app state, which is all a core reads.
+struct Node {
+    started: StartedRuntime,
+    app: Arc<AppState>,
+}
+
+impl Node {
+    async fn start(tag: &str) -> Self {
+        let started = started_runtime(tag).await;
+        let app = AppState::test_with(|_| {});
+        app.mesh.install(started.runtime.clone()).unwrap();
+        Self { started, app }
+    }
+
+    fn store(&self) -> Arc<TrustStore> {
+        self.started.runtime.trust()
+    }
+
+    /// Hears a session of a fresh user, last seen `at`, and trusts that session as of
+    /// `at`; returns its (destination, identity).
+    fn trusted_session(&self, aspect: &str, at: SystemTime) -> (String, String) {
+        let sighting = derived_sighting(aspect, Some(aspect));
+        let heard = (
+            sighting.destination_hash.clone(),
+            sighting.identity_hash.clone(),
+        );
+        self.started.runtime.peers().observe(sighting, at);
+        self.store()
+            .trust_destination(
+                self.app.mesh.as_ref(),
+                &heard.0,
+                TrustOptions::default(),
+                at,
+            )
+            .unwrap();
+        heard
+    }
+
+    fn trust_file(&self) -> Vec<u8> {
+        std::fs::read(self.store().path()).unwrap()
+    }
+
+    fn trusted_hashes(&self) -> Vec<String> {
+        self.store()
+            .records()
+            .into_iter()
+            .map(|record| record.hash)
+            .collect()
+    }
+
+    async fn stop(self) {
+        assert!(self.app.mesh.stop().await.unwrap());
+        self.started.relay_handle.abort();
+    }
+}
+
+fn typed_token(confirm: Confirm) -> String {
+    match confirm {
+        Confirm::Typed { token, .. } => token,
+        _ => panic!("a token-consented verb confirms with a typed token"),
+    }
+}
+
+/// The forget token is the consent and is checked against the store as the core reads
+/// it: another user's token, a plain yes, and the right token replayed once the user is
+/// already forgotten are each refused without touching the trust file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn forget_core_refuses_a_wrong_or_stale_token_and_changes_nothing() {
+    let _guard = TestConfigDirGuard::new("access-core-forget");
+    let node = Node::start("access-core-forget").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+    };
+    let now = SystemTime::now();
+    let (_, ann) = node.trusted_session("access-core-ann", now);
+    let (_, bo) = node.trusted_session("access-core-bo", now);
+    let store = node.store();
+    let ann_token = typed_token(forget_confirm(&node.app, &store, &ann, None).unwrap());
+    let bo_token = typed_token(forget_confirm(&node.app, &store, &bo, None).unwrap());
+    let before = node.trust_file();
+
+    let Err(err) = forget_core(&cx, &ann, Consent::Token(bo_token)).await else {
+        panic!("another user's token forgot Ann");
+    };
+    assert!(err.to_string().contains(&ann_token), "{err}");
+    assert!(
+        forget_core(&cx, &ann, Consent::Token("forget-".to_string()))
+            .await
+            .is_err()
+    );
+    assert!(forget_core(&cx, &ann, Consent::Yes).await.is_err());
+    assert_eq!(node.trust_file(), before);
+
+    forget_core(&cx, &ann, Consent::Token(ann_token.clone()))
+        .await
+        .unwrap();
+    let after = node.trust_file();
+    assert_ne!(after, before);
+    assert!(
+        forget_core(&cx, &ann, Consent::Token(ann_token))
+            .await
+            .is_err()
+    );
+    assert_eq!(node.trust_file(), after);
+
+    node.stop().await;
+}
+
+/// The revoke token is checked the same way: another user's token and a plain yes are
+/// refused, and the right token replayed after the revocation finds nothing to revoke.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn untrust_user_core_refuses_a_wrong_or_stale_token_and_changes_nothing() {
+    let _guard = TestConfigDirGuard::new("access-core-revoke");
+    let node = Node::start("access-core-revoke").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+    };
+    let now = SystemTime::now();
+    let (ann_session, ann) = node.trusted_session("access-core-ann", now);
+    let (_, bo) = node.trusted_session("access-core-bo", now);
+    let store = node.store();
+    let ann_token = typed_token(untrust_user_confirm(&node.app, &store, &ann, None).unwrap());
+    let bo_token = typed_token(untrust_user_confirm(&node.app, &store, &bo, None).unwrap());
+    let before = node.trust_file();
+
+    let Err(err) = untrust_user_core(&cx, &ann, Consent::Token(bo_token)).await else {
+        panic!("another user's token revoked Ann");
+    };
+    assert!(err.to_string().contains(&ann_token), "{err}");
+    assert!(untrust_user_core(&cx, &ann, Consent::Yes).await.is_err());
+    assert_eq!(node.trust_file(), before);
+
+    untrust_user_core(&cx, &ann, Consent::Token(ann_token.clone()))
+        .await
+        .unwrap();
+    assert!(!node.trusted_hashes().contains(&ann_session));
+    let after = node.trust_file();
+    assert!(
+        untrust_user_core(&cx, &ann, Consent::Token(ann_token))
+            .await
+            .is_err()
+    );
+    assert_eq!(node.trust_file(), after);
+
+    node.stop().await;
+}
+
+/// The prune token names a count, and the core counts the stale list again: a token from
+/// a dry run the list has since outgrown, a token of another verb and a plain yes are
+/// refused with the trust file untouched, while a fresh dry run's token prunes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn prune_core_refuses_a_stale_or_wrong_token_and_changes_nothing() {
+    let _guard = TestConfigDirGuard::new("access-core-prune");
+    let node = Node::start("access-core-prune").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+    };
+    let long_ago = SystemTime::now() - Duration::from_secs(40 * 86_400);
+    let (old, _) = node.trusted_session("access-core-old", long_ago);
+    let store = node.store();
+    let Confirmation::Needed(dry_run) = prune_confirm(&node.app, &store, None).unwrap() else {
+        panic!("one trusted session is stale");
+    };
+    let stale_token = typed_token(dry_run);
+    let (older, _) = node.trusted_session("access-core-older", long_ago);
+    let before = node.trust_file();
+
+    assert!(
+        prune_core(&cx, None, Consent::Token(stale_token))
+            .await
+            .is_err()
+    );
+    assert!(
+        prune_core(&cx, None, Consent::Token("forget-0".to_string()))
+            .await
+            .is_err()
+    );
+    assert!(prune_core(&cx, None, Consent::Yes).await.is_err());
+    assert_eq!(node.trust_file(), before);
+    assert!(node.trusted_hashes().contains(&old));
+    assert!(node.trusted_hashes().contains(&older));
+
+    let Confirmation::Needed(dry_run) = prune_confirm(&node.app, &store, None).unwrap() else {
+        panic!("two trusted sessions are stale");
+    };
+    prune_core(&cx, None, Consent::Token(typed_token(dry_run)))
+        .await
+        .unwrap();
+    let hashes = node.trusted_hashes();
+    assert!(!hashes.contains(&old), "{hashes:?}");
+    assert!(!hashes.contains(&older), "{hashes:?}");
+
+    node.stop().await;
+}

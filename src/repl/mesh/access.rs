@@ -1,5 +1,12 @@
 use super::*;
 
+use crate::config::AppState;
+use crate::utils::create_abort_signal;
+use futures_util::FutureExt;
+
+mod cores;
+use cores::*;
+
 pub(super) const KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked or to a user you blocked; `.mesh access unblock session <who>` or `.mesh access trust session <who>` lifts the one, `.mesh access unblock user <who>` the other.";
 pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not heard; `.mesh access unblock session <who>` lifts the block.";
 
@@ -13,11 +20,12 @@ const OWN_IDENTITY_TRUSTED: &str =
 const PRUNE_DEFAULT_OLDER_THAN: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 pub(super) fn knocks(ctx: &RequestContext) -> Result<()> {
-    let runtime = live(ctx)?;
-    let now = SystemTime::now();
-    let records = runtime.pending_knocks(now)?;
-    let dropped = runtime.dropped_knocks(Instant::now());
-    MeshOutput.say(render_knocks(&runtime.namer(), &records, now, &dropped));
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    say_core_outcome(finished_core(knocks_core(&cx))?);
     Ok(())
 }
 
@@ -39,7 +47,49 @@ pub(super) async fn knock(
         return Ok(());
     };
     let destination = destination_hash(ctx, target)?;
-    let runtime = live(ctx)?;
+    let intro = args.intro.as_deref().unwrap_or("");
+    let Some(target) = knock_target(&ctx.app, abort_signal, destination, intro).await? else {
+        return Ok(());
+    };
+    let Ask { confirm, question } = knock_confirm(&target);
+    let preview = show_confirm(&confirm);
+    if !confirm_preview_or_flag(
+        ctx.prompter.as_ref(),
+        &preview,
+        &question,
+        "--yes",
+        args.yes,
+    )? {
+        MeshOutput.say("Nothing was sent.");
+        return Ok(());
+    }
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_core_outcome(knock_core(&cx, target, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The session `.mesh access ask` asks, as its confirmation names it.
+struct KnockTarget {
+    destination: String,
+    peer: PeerRecord,
+    asked: bool,
+    intro: KnockIntro,
+    name: String,
+    trust: &'static str,
+}
+
+/// The session at `destination` once it is heard, or asked of the mesh, and found not
+/// refused; `None` when Ctrl-C ended the wait, which has been said.
+async fn knock_target(
+    app: &AppState,
+    abort_signal: &AbortSignal,
+    destination: String,
+    intro: &str,
+) -> Result<Option<KnockTarget>> {
+    let runtime = live_runtime(app)?;
     let Some(Contact { peer, asked }) = heard_or_asked(
         &runtime,
         &destination,
@@ -48,7 +98,7 @@ pub(super) async fn knock(
     )
     .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     let trust = runtime.trust();
     let verdict = trust.authorize(&peer.identity_hash, &destination);
@@ -61,59 +111,56 @@ pub(super) async fn knock(
     {
         bail!(refusal);
     }
-    let intro = KnockIntro::new(args.intro.as_deref().unwrap_or(""))?;
-    let preview = knock_confirmation(
-        &name,
-        &destination,
-        trust_label(verdict, standing),
-        intro.as_str(),
-    )
-    .render(live_prefix());
-    out_path_text(&preview);
-    if !confirm_preview_or_flag(
-        ctx.prompter.as_ref(),
-        &preview,
-        "Ask to be trusted?",
-        "--yes",
-        args.yes,
-    )? {
-        MeshOutput.say("Nothing was sent.");
-        return Ok(());
+    let intro = KnockIntro::new(intro)?;
+    Ok(Some(KnockTarget {
+        destination,
+        peer,
+        asked,
+        intro,
+        name,
+        trust: trust_label(verdict, standing),
+    }))
+}
+
+/// Prints the text `confirm` shows and returns it as printed, for the dialog that
+/// repeats it.
+fn show_confirm(confirm: &Confirm) -> String {
+    let (Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. }) =
+        confirm;
+    let shown = text.render(live_prefix());
+    out_path_text(&shown);
+    shown
+}
+
+/// The question `confirmation` asks, or `None` once the lines it settled with are printed.
+fn settle_or_ask(confirmation: Confirmation<Ask>) -> Option<Ask> {
+    match confirmation {
+        Confirmation::Needed(ask) => Some(ask),
+        Confirmation::Settled(lines) => {
+            say_settled(lines);
+            None
+        }
     }
-    let route = match route_to(&runtime, &destination, asked, abort_signal).await {
-        Ok(route) => route,
-        Err(Unrouted::NoAnswer) => {
-            let text = format!(
-                "{}{} {KNOCK_UNREACHABLE_TAIL}",
-                unreachable_head(&destination),
-                left_mesh_hint(Some(&peer), SystemTime::now())
-            );
-            return Err(session_led_or_plain(text, &name, &destination));
-        }
-        Err(Unrouted::Interrupted) => {
-            MeshOutput.say("Request interrupted.");
-            return Ok(());
-        }
-    };
-    MeshOutput.say(
-        NoticeText::default()
-            .frame(ASKING_LEAD)
-            .peer(name.as_str())
-            .frame(KNOCK_PROGRESS_TAIL),
-    );
-    result_follows();
-    let outcome = tokio::select! {
-        outcome = runtime.knock(route, &intro) => outcome,
-        _ = wait_user_interrupt(Some(abort_signal)) => {
-            MeshOutput.say("Request interrupted.");
-            return Ok(());
-        }
-    };
-    match outcome {
-        Ok(outcome) => MeshOutput.say(knock_report(&name, &outcome)),
-        Err(err) => return Err(QuotingError::wrap(err.notice())),
+}
+
+fn say_settled(lines: Vec<NoticeText>) {
+    for line in lines {
+        MeshOutput.say(line);
     }
-    Ok(())
+}
+
+fn say_core_outcome(outcome: CoreOutcome) {
+    MeshOutput.say(outcome.text);
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// `core` run to its end on the spot, for the verbs the REPL dispatches without awaiting.
+/// Their cores never wait, so they finish on the first poll.
+fn finished_core(core: impl Future<Output = Result<CoreOutcome>>) -> Result<CoreOutcome> {
+    core.now_or_never()
+        .unwrap_or_else(|| Err(anyhow!("the access core waited where it never should")))
 }
 
 /// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
@@ -195,16 +242,19 @@ pub(super) async fn trust(
         MeshOutput.usage("access", "trust");
         return Ok(());
     };
-    let store = trust_store(ctx)?;
-    let mesh = &*ctx.app.mesh;
-    let now = SystemTime::now();
+    let store = trust_store(&ctx.app)?;
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
     match arg {
         TrustArg::Destination { target, yes } => {
             let destination = destination_hash(ctx, &target)?;
+            let mesh = &*ctx.app.mesh;
             if let Some(runtime) = mesh.get() {
                 refuse_own_session(&runtime, &destination)?;
                 if runtime.peer_row(&destination).is_none()
-                    && mesh.knock(&destination, now).is_none()
+                    && mesh.knock(&destination, SystemTime::now()).is_none()
                     && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
                         .await?
                         .is_none()
@@ -212,84 +262,30 @@ pub(super) async fn trust(
                     return Ok(());
                 }
             }
-            let refused = store.records().iter().any(|record| {
-                record.tier == Tier::Destination && record.hash == destination && record.denied
-            });
-            let who = session_who(ctx, &store, &destination);
-            let mut preview = format!(
-                "This trusts {who}: that session can message you, ask your envoy and fetch the files you share."
-            );
-            if refused {
-                preview.push_str(" This also lifts the block on it.");
-            }
-            let preview = out_text_shown(&preview);
-            let question = format!("Trust {who}?");
+            let Ask { confirm, question } = trust_session_confirm(&ctx.app, &store, &destination);
+            let preview = show_confirm(&confirm);
             if !confirm_preview_or_flag(ctx.prompter.as_ref(), &preview, &question, "--yes", yes)? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let outcome =
-                store.trust_destination(mesh, &destination, TrustOptions::default(), now)?;
-            reset_knock_surfacing(ctx, &outcome.identity_hash);
-            fetch_cards_after_grant(ctx, &outcome.identity_hash, Some(&outcome.destination_hash));
-            let namer = trust_namer(ctx, &store);
-            let mut lines = vec![trusted_destination_line(&store, &namer, &outcome)];
-            if outcome.deny_lifted {
-                lines.push("The block on this session is lifted.".to_string());
-            }
-            lines.extend(
-                outcome
-                    .superseded
-                    .iter()
-                    .map(|old| superseded_line(old, grants_all(&store, &old.bound_identity))),
-            );
-            out_text(&lines.join("\n"));
+            say_core_outcome(trust_session_core(&cx, &destination, Consent::Yes).await?);
         }
         TrustArg::Identity { target, yes } => {
             let (identity, via) = user_target(ctx, &target)?;
-            let own_identity = live(ctx)?.fingerprint() == identity;
-            let namer = trust_namer(ctx, &store);
-            let words = UserWords::of(&namer, &identity);
-            let UserWords {
-                user,
-                every_session,
-                theirs,
-                ..
-            } = &words;
-            if own_identity && grants_all(&store, &identity) {
-                out_text(&format!(
-                    "This is you, and every session of yours is trusted already, so nothing was changed; .mesh access revoke user {identity} takes that back."
-                ));
+            let Some(Ask { confirm, question }) = settle_or_ask(trust_user_confirm(
+                &ctx.app,
+                &store,
+                &identity,
+                via.as_deref(),
+            )?) else {
                 return Ok(());
-            }
-            let mut preview = via_session_clause(&namer, &identity, via.as_deref());
-            preview.push_str(&format!(
-                "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is heard under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
-            ));
-            let refused = store.denied_destinations_of(mesh, &identity)?.len();
-            if refused > 0 {
-                preview.push_str(&format!(
-                    " {} of {theirs} stay blocked; .mesh access unblock session <who> lifts each.",
-                    plural(refused, "session", "sessions")
-                ));
-            }
-            let preview = out_text_shown(&preview);
-            let question = format!("Trust {every_session}, now and later?");
+            };
+            let preview = show_confirm(&confirm);
             if !confirm_preview_or_flag(ctx.prompter.as_ref(), &preview, &question, "--yes", yes)? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let change = store.trust_identity(mesh, &identity, TrustOptions::default(), now)?;
-            reset_knock_surfacing(ctx, &identity);
-            fetch_cards_after_grant(ctx, &identity, None);
-            let mut lines = vec![format!(
-                "Trusted {user}, every session of {theirs}, now and later - {}.",
-                change_text(change)
-            )];
-            if own_identity {
-                lines.push(OWN_IDENTITY_TRUSTED.to_string());
-            }
-            out_text(&lines.join("\n"));
+            say_core_outcome(trust_user_core(&cx, &identity, Consent::Yes).await?);
         }
     }
     Ok(())
@@ -297,125 +293,18 @@ pub(super) async fn trust(
 
 /// The owner just acted on `identity`, so each of its instances earns one knock line
 /// again. A mesh that is off holds no gate and so nothing to reset.
-fn reset_knock_surfacing(ctx: &RequestContext, identity: &str) {
-    if let Some(runtime) = ctx.app.mesh.get() {
+fn reset_knock_surfacing(app: &AppState, identity: &str) {
+    if let Some(runtime) = app.mesh.get() {
         runtime.reset_knocks_surfaced(identity);
     }
 }
 
 /// The owner just trusted `identity` (or its one session `destination`), so each session
 /// the grant covers is asked for its card once, for the names it advertises.
-fn fetch_cards_after_grant(ctx: &RequestContext, identity: &str, destination: Option<&str>) {
-    if let Some(runtime) = ctx.app.mesh.get() {
+fn fetch_cards_after_grant(app: &AppState, identity: &str, destination: Option<&str>) {
+    if let Some(runtime) = app.mesh.get() {
         runtime.fetch_cards_after_owner_grant(identity, destination);
     }
-}
-
-/// Without `--confirm` this is a dry run: it lists what would go and prints the token that
-/// removes exactly that many. The token, not `--yes`, is the consent, and it is checked
-/// against a fresh count so a list that moved since the dry run is never pruned blind.
-fn prune(
-    ctx: &RequestContext,
-    store: &TrustStore,
-    mesh: &dyn LiveMesh,
-    older_than: Option<Duration>,
-    confirm: Option<String>,
-    now: SystemTime,
-) -> Result<()> {
-    let threshold = older_than.unwrap_or(PRUNE_DEFAULT_OLDER_THAN);
-    let threshold_text = older_than_text(threshold);
-    let expected = confirm.as_deref().map(prune_token_count).transpose()?;
-    let stale = store.prune_destinations(mesh, threshold, now, true)?;
-    if let Some(expected) = expected
-        && expected != stale.len()
-    {
-        bail!(
-            "The stale list has changed since the dry run (now {}, token names {expected}); run .mesh access revoke --stale again for a fresh token.",
-            stale.len()
-        );
-    }
-    if stale.is_empty() {
-        out_text(&format!(
-            "No trusted session has gone unheard for {threshold_text}; nothing to drop."
-        ));
-        return Ok(());
-    }
-    let namer = trust_namer(ctx, store);
-    let records = store.records();
-    let label_of = |hash: &str| {
-        records
-            .iter()
-            .find(|record| record.hash == *hash)
-            .map_or_else(
-                || short(hash).to_string(),
-                |record| record_label(&namer, record),
-            )
-    };
-    if expected.is_none() {
-        let mut lines = vec![format!(
-            "Trusted sessions not heard from in the last {threshold_text}:"
-        )];
-        let mut key_changed = 0;
-        for hash in &stale {
-            let who = records
-                .iter()
-                .find(|record| record.hash == *hash)
-                .map(|record| {
-                    let mut who = format!(
-                        "{}  last seen {}",
-                        record_label(&namer, record),
-                        age_text(now, record.last_seen_at)
-                    );
-                    if let Some(change) = &record.key_changed {
-                        key_changed += 1;
-                        who.push_str(&format!(
-                            " key changed: heard under user {} {}",
-                            short(&change.seen_identity),
-                            age_text(now, change.at)
-                        ));
-                    }
-                    who
-                })
-                .unwrap_or_default();
-            lines.push(format!("  {who}  {hash}"));
-        }
-        let older_than_flag = older_than
-            .map(|_| format!(" --older-than {threshold_text}"))
-            .unwrap_or_default();
-        let marked = match key_changed {
-            0 => String::new(),
-            n => format!(", {n} of them marked key-changed"),
-        };
-        lines.push(format!(
-            "{DRY_RUN_NOTHING_CHANGED} To revoke these {}{marked}, run: .mesh access revoke --stale{older_than_flag} --confirm prune-{}",
-            plural(stale.len(), "session", "sessions"),
-            stale.len()
-        ));
-        out_text(&lines.join("\n"));
-        return Ok(());
-    }
-    let removed = store.prune_destinations(mesh, threshold, now, false)?;
-    let mut lines = vec![format!(
-        "Revoked {}:",
-        plural(removed.len(), "trusted session", "trusted sessions")
-    )];
-    lines.extend(
-        removed
-            .iter()
-            .map(|hash| format!("  {}  {hash}", label_of(hash))),
-    );
-    out_text(&lines.join("\n"));
-    match live(ctx)?.prune_knocks(now) {
-        Ok(0) => {}
-        Ok(dropped) => out_text(&format!(
-            "Dropped {} that had expired.",
-            plural(dropped, "request to be trusted", "requests to be trusted")
-        )),
-        Err(err) => err_text(&format!(
-            "The expired requests to be trusted could not be dropped: {err:#}"
-        )),
-    }
-    Ok(())
 }
 
 /// The preview and the write are two store calls, so a change between them shows in the
@@ -431,9 +320,12 @@ pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         MeshOutput.usage("access", "revoke");
         return Ok(());
     };
-    let store = trust_store(ctx)?;
-    let mesh: &dyn LiveMesh = ctx.app.mesh.as_ref();
-    let now = SystemTime::now();
+    let store = trust_store(&ctx.app)?;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
     match arg {
         UntrustArg::Destination {
             target,
@@ -441,20 +333,13 @@ pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             dry_run,
         } => {
             let destination = destination_hash(ctx, &target)?;
-            let preview = store.untrust_destination(mesh, &destination, true)?;
-            let namer = trust_namer(ctx, &store);
-            let who = namer.who(Some(&preview.identity), &destination);
-            let disclosure = format!(
-                "{REVOKES_LEAD}{who}{REVOKES_MIDDLE}{}{REVOKES_TAIL}{}",
-                who.user,
-                untrusted_tail(&destination, preview.deny_stays)
-            );
-            let disclosure = out_text_shown(&disclosure);
+            let Ask { confirm, question } =
+                untrust_session_confirm(&ctx.app, &store, &destination)?;
+            let disclosure = show_confirm(&confirm);
             if dry_run {
                 out_text(DRY_RUN_NOTHING_CHANGED);
                 return Ok(());
             }
-            let question = format!("Revoke {who}?");
             if !confirm_preview_or_flag(
                 ctx.prompter.as_ref(),
                 &disclosure,
@@ -465,38 +350,46 @@ pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let outcome = store.untrust_destination(mesh, &destination, false)?;
-            reset_knock_surfacing(ctx, &outcome.identity);
-            let who = namer.who(Some(&outcome.identity), &destination);
-            out_text(&format!(
-                "Revoked {who}: {} stays known and can ask again. {}",
-                who.user,
-                untrusted_tail(&destination, outcome.deny_stays)
-            ));
+            say_core_outcome(finished_core(untrust_session_core(
+                &cx,
+                &destination,
+                Consent::Yes,
+            ))?);
         }
         UntrustArg::Identity { target, confirm } => {
             let (identity, via) = user_target(ctx, &target)?;
-            let confirmed = confirm.is_some();
-            let namer = trust_namer(ctx, &store);
-            untrust_identity(
-                &store,
-                &namer,
-                mesh,
-                &identity,
-                via.as_deref(),
-                confirm,
-                now,
-            )?;
-            if confirmed {
-                reset_knock_surfacing(ctx, &identity);
+            match confirm {
+                None => {
+                    show_confirm(&untrust_user_confirm(
+                        &ctx.app,
+                        &store,
+                        &identity,
+                        via.as_deref(),
+                    )?);
+                }
+                Some(token) => say_core_outcome(finished_core(untrust_user_core(
+                    &cx,
+                    &identity,
+                    Consent::Token(token),
+                ))?),
             }
         }
         UntrustArg::Stale {
             older_than,
             confirm,
-        } => {
-            prune(ctx, &store, mesh, older_than, confirm, now)?;
-        }
+        } => match confirm {
+            None => match prune_confirm(&ctx.app, &store, older_than)? {
+                Confirmation::Needed(confirm) => {
+                    show_confirm(&confirm);
+                }
+                Confirmation::Settled(lines) => say_settled(lines),
+            },
+            Some(token) => say_core_outcome(finished_core(prune_core(
+                &cx,
+                older_than,
+                Consent::Token(token),
+            ))?),
+        },
     }
     Ok(())
 }
@@ -524,113 +417,11 @@ pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
-fn trust_namer(ctx: &RequestContext, store: &TrustStore) -> Namer {
-    match ctx.app.mesh.get() {
+fn trust_namer(app: &AppState, store: &TrustStore) -> Namer {
+    match app.mesh.get() {
         Some(runtime) => runtime.namer(),
         None => Namer::new(store.people(&[]), None, HashMap::new()),
     }
-}
-
-/// Like `prune`, a dry run until the printed token comes back; the store's dry run is the
-/// refusal check and names what goes. Every grant goes, the one for every session and each
-/// session's own, while the user stays known but not trusted: their requests to be trusted
-/// are still listed, and their names and the envoy memory of them stay for `access forget`.
-/// `via` is the session the user was named by, which the dry run names first.
-fn untrust_identity(
-    store: &TrustStore,
-    namer: &Namer,
-    mesh: &dyn LiveMesh,
-    identity: &str,
-    via: Option<&str>,
-    confirm: Option<String>,
-    now: SystemTime,
-) -> Result<()> {
-    let preview = store.untrust_identity(mesh, identity, true)?;
-    let words = UserWords::of(namer, identity);
-    let UserWords {
-        user,
-        every_session,
-        theirs,
-        ..
-    } = &words;
-    let expected = format!("revoke-{}", short(identity));
-    if let Some(token) = &confirm
-        && *token != expected
-    {
-        bail!(
-            "'{token}' is not the token for {user}; run .mesh access revoke user {identity} --confirm {expected}"
-        );
-    }
-    let known_tail = if namer.is_you(identity) {
-        "Your other sessions on this config dir can no longer message this one.".to_string()
-    } else {
-        format!(
-            "{user} stays known but not trusted: they cannot message you or use anything you share, and when they ask to be trusted again, .mesh access requests lists it. Their name and what your envoy remembers of them stay; .mesh access forget user {identity} erases those too."
-        )
-    };
-    match confirm {
-        None => {
-            let records = store.records();
-            let mut lines = vec![format!(
-                "{}Revoking {user} takes back:",
-                via_session_clause(namer, identity, via)
-            )];
-            if preview.was_granting {
-                lines.push(format!("  the trust in {every_session}, now and later"));
-            }
-            for hash in &preview.removed {
-                let record = records.iter().find(|record| record.hash == *hash);
-                lines.push(format!(
-                    "  {}  last seen {}  {hash}",
-                    namer.who(Some(identity), hash),
-                    record.map_or_else(
-                        || "-".to_string(),
-                        |record| age_text(now, record.last_seen_at)
-                    ),
-                ));
-            }
-            let blocked = records
-                .iter()
-                .filter(|record| {
-                    record.tier == Tier::Destination
-                        && record.denied
-                        && record.identity.as_deref() == Some(identity)
-                })
-                .count();
-            match blocked {
-                0 => {}
-                1 => lines.push(format!(
-                    "  (1 session of {theirs} is blocked, and stays so)"
-                )),
-                n => lines.push(format!(
-                    "  ({n} sessions of {theirs} are blocked, and stay so)"
-                )),
-            }
-            lines.push(known_tail);
-            lines.push(format!(
-                "{DRY_RUN_NOTHING_CHANGED} To revoke, run: .mesh access revoke user {identity} --confirm {expected}"
-            ));
-            out_text(&lines.join("\n"));
-        }
-        Some(_) => {
-            let revoked = store.untrust_identity(mesh, identity, false)?;
-            let what = match (revoked.was_granting, revoked.removed.len()) {
-                (true, 0) => format!("the trust in every session of {theirs} is gone"),
-                (true, n) => format!(
-                    "the trust in every session of {theirs} and in {} is gone",
-                    plural(n, "session on its own", "sessions on their own")
-                ),
-                (false, n) => format!(
-                    "the trust in {} of {theirs} is gone",
-                    plural(n, "session", "sessions")
-                ),
-            };
-            out_text(&format!(
-                "Revoked {user}: {what}. {known_tail} .mesh access trust user {identity} trusts them again."
-            ));
-        }
-    }
-    Ok(())
 }
 
 /// What a revocation says of the envoy memory once its sweep has run, from the count
@@ -697,10 +488,7 @@ fn unreadable_memory_stores(stores: usize) -> Option<String> {
 }
 
 /// Like `access revoke user`, a dry run until the printed token comes back, with the
-/// `forget-<short>` token. The trust store is swept first and the knock gate after it, so
-/// a request to be trusted that lands between the two is filed against a stranger and
-/// kept. The remembered attachments, grants and access requests are swept third. The
-/// user's name is read before the sweep, since the sweep erases it.
+/// `forget-<short>` token.
 pub(super) fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
         MeshOutput.usage("access", "forget");
@@ -712,143 +500,28 @@ pub(super) fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         MeshOutput.usage("access", "forget");
         return Ok(());
     };
-    let store = trust_store(ctx)?;
-    let runtime = live(ctx)?;
-    let mesh: &dyn LiveMesh = ctx.app.mesh.as_ref();
-    let now = SystemTime::now();
+    let store = trust_store(&ctx.app)?;
     let (identity, via) = user_target(ctx, &target)?;
-    let namer = runtime.namer();
-    let user = namer.user(Some(&identity));
-    let preview = store.forget_identity(mesh, &identity, true)?;
-    let knocks = runtime
-        .pending_knocks(now)
-        .context("The list of requests to be trusted could not be read")?
-        .into_iter()
-        .filter(|knock| knock.identity_hash == identity)
-        .count();
-    let claims = runtime.memory().claim_count(&identity);
-    let memory = store.remembered_envoy_threads(&identity);
-    // Memory that cannot be counted, in whole or in one unreadable store, may hold
-    // threads, so the sweep is offered all the same.
-    let remembered = match &memory {
-        Some(Ok(remembered)) => remembered.threads > 0 || remembered.unreadable_stores > 0,
-        Some(Err(_)) => true,
-        None => false,
-    };
-    if preview.is_empty() && knocks == 0 && claims == 0 && !remembered {
-        bail!("{user}{STRANGER_ALREADY_LEAD}{identity}{STRANGER_ALREADY_TAIL}");
-    }
-    let expected = format!("forget-{}", short(&identity));
-    if let Some(token) = &confirm
-        && *token != expected
-    {
-        bail!(
-            "'{token}' is not the token for {user}; run .mesh access forget user {identity} --confirm {expected}"
-        );
-    }
-    let records = store.records();
-    let erased = |forgotten: &Forgotten, knocks: usize, claims: usize| -> Vec<String> {
-        let mut lines = Vec::new();
-        if forgotten.identity_record {
-            lines.push(format!("  the record of {user}  {identity}"));
-        }
-        for hash in &forgotten.instances {
-            let record = records.iter().find(|record| record.hash == *hash);
-            lines.push(format!(
-                "  {}  last seen {}{}  {hash}",
-                record.map_or_else(
-                    || namer.who(Some(&identity), hash).to_string(),
-                    |record| record_label(&namer, record)
-                ),
-                record.map_or_else(
-                    || "-".to_string(),
-                    |record| age_text(now, record.last_seen_at)
-                ),
-                if forgotten.denies.contains(hash) {
-                    "  blocked"
-                } else {
-                    ""
-                }
-            ));
-        }
-        for hash in &forgotten.denies {
-            if !forgotten.instances.contains(hash) {
-                lines.push(format!(
-                    "  the block on {}  {hash}",
-                    namer.who(Some(&identity), hash)
-                ));
-            }
-        }
-        if forgotten.blocked {
-            lines.push(format!("  the block on {user}"));
-        }
-        if forgotten.names {
-            lines.push("  the names of this user and their sessions".to_string());
-        }
-        if knocks > 0 {
-            lines.push(format!(
-                "  {}",
-                plural(knocks, "request to be trusted", "requests to be trusted")
-            ));
-        }
-        if claims > 0 {
-            lines.push(format!(
-                "  {}{FORGET_CLAIMS_TAIL}",
-                plural(claims, FORGET_CLAIMS_ONE, FORGET_CLAIMS_MANY)
-            ));
-        }
-        lines
-    };
     match confirm {
         None => {
-            let mut lines = vec![format!(
-                "{}Forgetting {user} erases:",
-                via_session_clause(&namer, &identity, via.as_deref())
-            )];
-            lines.extend(erased(&preview, knocks, claims));
-            match &memory {
-                Some(Ok(remembered)) if remembered.threads > 0 => lines.push(format!(
-                    "  {}",
-                    plural(
-                        remembered.threads,
-                        "remembered envoy conversation",
-                        "remembered envoy conversations"
-                    )
-                )),
-                Some(Err(err)) => lines.push(format!(
-                    "  remembered envoy conversations  could not be counted: {}; they are swept all the same",
-                    redact_hashes(&err.to_string())
-                )),
-                _ => {}
-            }
-            if let Some(Ok(remembered)) = &memory
-                && let Some(stores) = unreadable_memory_stores(remembered.unreadable_stores)
-            {
-                lines.push(format!("  {stores}"));
-            }
-            lines.push(format!(
-                "{DRY_RUN_NOTHING_CHANGED} To erase everything you know of {user}, run: .mesh access forget user {identity} --confirm {expected}"
-            ));
-            out_text(&lines.join("\n"));
-        }
-        Some(_) => {
-            let forgotten = store.forget_identity(mesh, &identity, false)?;
-            let knocks = runtime.forget_knocks_from(&identity);
-            let claims = runtime.memory().forget_identity(&identity);
-            runtime.forget_card_cadence(&identity);
-            let mut lines = vec![format!("{FORGOT_LEAD}{user}{FORGOT_TAIL}")];
-            lines.extend(erased(&forgotten, *knocks.as_ref().unwrap_or(&0), claims));
-            lines.extend(envoy_memory_sweep_line(
+            show_confirm(&forget_confirm(
+                &ctx.app,
+                &store,
                 &identity,
-                memory,
-                store.remembered_envoy_threads(&identity),
-            ));
-            out_text(&lines.join("\n"));
-            if let Err(err) = knocks {
-                err_text(&format!(
-                    "The list of requests to be trusted could not be rewritten, so theirs may still be listed: {err:#}; .mesh access forget user {identity} again rewrites it."
-                ));
-            }
+                via.as_deref(),
+            )?);
+        }
+        Some(token) => {
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &ctx.app,
+                abort: &abort,
+            };
+            say_core_outcome(finished_core(forget_core(
+                &cx,
+                &identity,
+                Consent::Token(token),
+            ))?);
         }
     }
     Ok(())
@@ -874,53 +547,40 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         MeshOutput.usage("access", "block");
         return Ok(());
     };
-    let store = trust_store(ctx)?;
-    let mesh: &dyn LiveMesh = ctx.app.mesh.as_ref();
-    let now = SystemTime::now();
-    let namer = trust_namer(ctx, &store);
+    let store = trust_store(&ctx.app)?;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
     match arg {
         BlockArg::Destination { target, yes, note } => {
             let destination = destination_hash(ctx, &target)?;
-            let preview = store.deny_destination(mesh, &destination, None, now, true)?;
-            let who = namer.who(preview.identity.as_deref(), &destination);
-            // A note is the one thing a repeat block changes; without one there is nothing to ask.
-            if preview.already_denied && !preview.record_removed && note.is_none() {
-                out_text(&format!("{who} is already blocked."));
-                out_text(NOTHING_CHANGED);
+            let Some(Ask { confirm, question }) = settle_or_ask(block_session_confirm(
+                &ctx.app,
+                &store,
+                &destination,
+                note.as_deref(),
+            )?) else {
                 return Ok(());
-            }
-            let user_clause = preview.identity.as_ref().map_or_else(String::new, |_| {
-                format!("; {} is otherwise unchanged", who.user)
-            });
-            let disclosure = format!(
-                "This blocks {who}: it is refused and its requests to be trusted are ignored, and any trust you gave it goes{user_clause}."
-            );
-            let disclosure = out_text_shown(&disclosure);
+            };
+            let disclosure = show_confirm(&confirm);
             if !confirm_preview_or_flag(
                 ctx.prompter.as_ref(),
                 &disclosure,
-                &format!("Block {who}?"),
+                &question,
                 "--yes",
                 yes,
             )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let outcome = store.deny_destination(mesh, &destination, note, now, false)?;
-            if let Some(identity) = &outcome.identity {
-                reset_knock_surfacing(ctx, identity);
-            }
-            let who = namer.who(outcome.identity.as_deref(), &destination);
-            let user_clause = outcome.identity.as_ref().map_or_else(String::new, |_| {
-                format!(" ({} otherwise unchanged)", who.user)
-            });
-            let mut lines = vec![format!(
-                "Blocked {who}: it is refused and its requests to be trusted are ignored{user_clause}. .mesh access unblock session {destination} lifts it."
-            )];
-            if outcome.record_removed {
-                lines.push("The trust you gave it is gone.".to_string());
-            }
-            out_text(&lines.join("\n"));
+            say_core_outcome(finished_core(block_session_core(
+                &cx,
+                &destination,
+                note,
+                Consent::Yes,
+            ))?);
         }
         BlockArg::Identity { target, yes, note } => {
             let (identity, via) = user_target(ctx, &target)?;
@@ -928,103 +588,34 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 identity: &identity,
                 via: via.as_deref(),
             };
-            let confirm = |preview: &str, question: &str| {
-                confirm_preview_or_flag(ctx.prompter.as_ref(), preview, question, "--yes", yes)
+            let Some(Ask { confirm, question }) = settle_or_ask(block_user_confirm(
+                &ctx.app,
+                &store,
+                target,
+                note.as_deref(),
+            )) else {
+                return Ok(());
             };
-            if block_identity(&store, &namer, mesh, target, confirm, note, now)? {
-                reset_knock_surfacing(ctx, &identity);
+            let disclosure = show_confirm(&confirm);
+            if !confirm_preview_or_flag(
+                ctx.prompter.as_ref(),
+                &disclosure,
+                &question,
+                "--yes",
+                yes,
+            )? {
+                out_text(NOTHING_CHANGED);
+                return Ok(());
             }
+            say_core_outcome(finished_core(block_user_core(
+                &cx,
+                &identity,
+                note,
+                Consent::Yes,
+            ))?);
         }
     }
     Ok(())
-}
-
-/// Whether the identity was blocked; a repeat block without a note and a declined
-/// confirmation change nothing. The person's names stay; only `access forget` erases them.
-fn block_identity(
-    store: &TrustStore,
-    namer: &Namer,
-    mesh: &dyn LiveMesh,
-    target: UserTarget<'_>,
-    confirm: impl FnOnce(&str, &str) -> Result<bool>,
-    note: Option<String>,
-    now: SystemTime,
-) -> Result<bool> {
-    let identity = target.identity;
-    let words = UserWords::of(namer, identity);
-    let UserWords {
-        user,
-        theirs,
-        their,
-        ..
-    } = &words;
-    // A note is the one thing a repeat block changes; without one there is nothing to ask.
-    if note.is_none() && store.is_blocked_identity(identity) {
-        out_text(&format!("{user} is already blocked."));
-        out_text(NOTHING_CHANGED);
-        return Ok(false);
-    }
-    let memory = store.remembered_envoy_threads(identity);
-    let mut memory_clause = match &memory {
-        Some(Ok(remembered)) if remembered.threads > 0 => format!(
-            ", and the {} remembered of it {} forgotten.",
-            plural(
-                remembered.threads,
-                "envoy conversation",
-                "envoy conversations"
-            ),
-            if remembered.threads == 1 { "is" } else { "are" }
-        ),
-        Some(Err(err)) => format!(
-            ". Its remembered envoy conversations could not be counted: {}; they are swept all the same.",
-            redact_hashes(&err.to_string())
-        ),
-        _ => ".".to_string(),
-    };
-    if let Some(Ok(remembered)) = &memory
-        && let Some(stores) = unreadable_memory_stores(remembered.unreadable_stores)
-    {
-        memory_clause.push_str(&format!(" {stores}."));
-    }
-    let disclosure = format!(
-        "{}This blocks {user}: every session of {theirs}, now and later, is refused, {their} requests to be trusted are dropped without a word, and any trust you gave {} goes{memory_clause}",
-        via_session_clause(namer, identity, target.via),
-        if namer.is_you(identity) {
-            "your sessions"
-        } else {
-            "them or their sessions"
-        }
-    );
-    let disclosure = out_text_shown(&disclosure);
-    if !confirm(
-        &disclosure,
-        &format!("Block {user} and every session of {theirs}, now and later?"),
-    )? {
-        out_text(NOTHING_CHANGED);
-        return Ok(false);
-    }
-    let removed = store.block_identity(mesh, identity, note, now)?;
-    let mut lines = vec![format!(
-        "Blocked {user}: every session of {theirs} is refused. .mesh access unblock user {identity} lifts it."
-    )];
-    if !removed.is_empty() {
-        lines.push(format!(
-            "Took back the trust in {} of {theirs}:",
-            plural(removed.len(), "session", "sessions")
-        ));
-        lines.extend(
-            removed
-                .iter()
-                .map(|hash| format!("  {}  {hash}", namer.who(Some(identity), hash))),
-        );
-    }
-    lines.extend(envoy_memory_sweep_line(
-        identity,
-        memory,
-        store.remembered_envoy_threads(identity),
-    ));
-    out_text(&lines.join("\n"));
-    Ok(true)
 }
 
 pub(super) fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
@@ -1038,59 +629,54 @@ pub(super) fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         MeshOutput.usage("access", "unblock");
         return Ok(());
     };
-    let store = trust_store(ctx)?;
-    let mesh: &dyn LiveMesh = ctx.app.mesh.as_ref();
-    let namer = trust_namer(ctx, &store);
+    let store = trust_store(&ctx.app)?;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
     match arg {
         BlockArg::Destination { target, yes, .. } => {
             let destination = destination_hash(ctx, &target)?;
-            let preview = store.undeny_destination(mesh, &destination, true)?;
-            let who = session_who(ctx, &store, &destination);
-            let disclosure = format!(
-                "This lifts the block on {who}; afterwards {}",
-                unblocked_standing(&namer, &destination, &preview)
-            );
-            let disclosure = out_text_shown(&disclosure);
+            let Ask { confirm, question } =
+                unblock_session_confirm(&ctx.app, &store, &destination)?;
+            let disclosure = show_confirm(&confirm);
             if !confirm_preview_or_flag(
                 ctx.prompter.as_ref(),
                 &disclosure,
-                &format!("Unblock {who}?"),
+                &question,
                 "--yes",
                 yes,
             )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let outcome = store.undeny_destination(mesh, &destination, false)?;
-            out_text(&format!(
-                "Unblocked {who}; {}",
-                unblocked_standing(&namer, &destination, &outcome)
-            ));
+            say_core_outcome(finished_core(unblock_session_core(
+                &cx,
+                &destination,
+                Consent::Yes,
+            ))?);
         }
         BlockArg::Identity { target, yes, .. } => {
             let (identity, via) = user_target(ctx, &target)?;
-            let user = namer.user(Some(&identity));
-            store.unblock_identity(mesh, &identity, true)?;
-            let disclosure = format!(
-                "{}This lifts the block on {user}, so {} may ask to be trusted again; trust is not restored.",
-                via_session_clause(&namer, &identity, via.as_deref()),
-                UserWords::of(&namer, &identity).they
-            );
-            let disclosure = out_text_shown(&disclosure);
+            let Ask { confirm, question } =
+                unblock_user_confirm(&ctx.app, &store, &identity, via.as_deref())?;
+            let disclosure = show_confirm(&confirm);
             if !confirm_preview_or_flag(
                 ctx.prompter.as_ref(),
                 &disclosure,
-                &format!("Unblock {user}?"),
+                &question,
                 "--yes",
                 yes,
             )? {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            store.unblock_identity(mesh, &identity, false)?;
-            out_text(&format!(
-                "Unblocked {user}; nothing is trusted: .mesh access trust user {identity} trusts every session of theirs, .mesh access trust session <who> one of them."
-            ));
+            say_core_outcome(finished_core(unblock_user_core(
+                &cx,
+                &identity,
+                Consent::Yes,
+            ))?);
         }
     }
     Ok(())
@@ -1120,12 +706,16 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
 
 /// The store behind every trust mutation, refused with the store's own teaching text while
 /// the mesh is off; the store checks again through `LiveMesh` on the call itself.
-fn trust_store(ctx: &RequestContext) -> Result<Arc<TrustStore>> {
-    ctx.app
-        .mesh
+fn trust_store(app: &AppState) -> Result<Arc<TrustStore>> {
+    app.mesh
         .get()
         .map(|runtime| runtime.trust())
         .ok_or_else(|| anyhow!(crate::mesh::trust::MESH_OFF))
+}
+
+/// `live` for a core, which has the app's state but no request context.
+fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
+    app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))
 }
 
 fn change_text(change: TrustChange) -> &'static str {
@@ -1231,7 +821,7 @@ fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<Stri
     let Ok(destination) = destination_hash(ctx, token) else {
         return as_user.map(|identity| (identity, None));
     };
-    match proven_identity_of_session(ctx, &destination) {
+    match proven_identity_of_session(&ctx.app, &destination) {
         Some(identity) => Ok((identity, Some(destination))),
         None => as_user.map(|identity| (identity, None)),
     }
@@ -1240,8 +830,8 @@ fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<Stri
 /// The proven identity of the session at `destination`, the only kind a user-wide verb
 /// may act on: a peer row the destination re-derives from, the trust record it is bound
 /// to, or one of the sessions `<user>/<session>` picks from.
-fn proven_identity_of_session(ctx: &RequestContext, destination: &str) -> Option<String> {
-    let runtime = ctx.app.mesh.get()?;
+fn proven_identity_of_session(app: &AppState, destination: &str) -> Option<String> {
+    let runtime = app.mesh.get()?;
     if let Some(identity) = runtime.identity_at(destination) {
         return Some(identity);
     }
@@ -1255,12 +845,11 @@ fn proven_identity_of_session(ctx: &RequestContext, destination: &str) -> Option
 /// The identity a line names the session at `destination` under: the proven one, else
 /// the one its request to be trusted claims, else the user the people section files the
 /// session's name under. For naming only; no verb acts on it.
-fn named_identity_of_session(ctx: &RequestContext, destination: &str) -> Option<String> {
-    let runtime = ctx.app.mesh.get()?;
-    proven_identity_of_session(ctx, destination)
+fn named_identity_of_session(app: &AppState, destination: &str) -> Option<String> {
+    let runtime = app.mesh.get()?;
+    proven_identity_of_session(app, destination)
         .or_else(|| {
-            ctx.app
-                .mesh
+            app.mesh
                 .knock(destination, SystemTime::now())
                 .map(|knock| knock.identity_hash)
         })
@@ -1324,9 +913,9 @@ impl UserWords {
 
 /// `<user> / <session>` for the session at `destination`, its user read as
 /// `named_identity_of_session` reads it.
-fn session_who(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Who {
-    trust_namer(ctx, store).who(
-        named_identity_of_session(ctx, destination).as_deref(),
+fn session_who(app: &AppState, store: &TrustStore, destination: &str) -> Who {
+    trust_namer(app, store).who(
+        named_identity_of_session(app, destination).as_deref(),
         destination,
     )
 }
@@ -1379,9 +968,7 @@ enum UntrustArg {
 fn classify_untrust(reach: Option<Reach>, args: MutationArgs) -> Result<Option<UntrustArg>> {
     if args.stale {
         if args.yes {
-            bail!(
-                "`.mesh access revoke --stale` takes `--confirm prune-<N>` from a dry run, not `--yes`."
-            );
+            return Err(stale_token_not_yes());
         }
         if let Some(target) = args.positional.first() {
             return Err(unexpected(target, "access", "revoke"));
@@ -1426,6 +1013,13 @@ fn classify_untrust(reach: Option<Reach>, args: MutationArgs) -> Result<Option<U
     }))
 }
 
+/// The refusal of a plain yes for `access revoke --stale`, whose consent is the token.
+fn stale_token_not_yes() -> anyhow::Error {
+    anyhow!(
+        "`.mesh access revoke --stale` takes `--confirm prune-<N>` from a dry run, not `--yes`."
+    )
+}
+
 /// The `user` form of `access revoke` and `access forget`: a dry run until
 /// `--confirm <verb>-<user-short>` comes back, never `--yes`.
 fn confirmed_user_arg(
@@ -1435,14 +1029,19 @@ fn confirmed_user_arg(
     verb: &str,
 ) -> Result<Option<String>> {
     if yes {
-        bail!(
-            "`.mesh access {verb} user` takes `--confirm {verb}-<user-short>` from a dry run, not `--yes`."
-        );
+        return Err(user_token_not_yes(verb));
     }
     if dry_run && confirm.is_some() {
         return Err(unexpected("--dry-run", "access", verb));
     }
     Ok(confirm)
+}
+
+/// The refusal of a plain yes for `access <verb> user`, whose consent is the token.
+fn user_token_not_yes(verb: &str) -> anyhow::Error {
+    anyhow!(
+        "`.mesh access {verb} user` takes `--confirm {verb}-<user-short>` from a dry run, not `--yes`."
+    )
 }
 
 #[derive(Debug)]
@@ -1627,3 +1226,6 @@ pub(crate) const KNOCKS_TABLE_HEADER: [&str; 6] =
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(test, unix))]
+mod core_tests;
