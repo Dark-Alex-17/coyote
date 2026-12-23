@@ -3314,7 +3314,7 @@ fn the_mesh_page_says_how_tool_results_name_users_and_sessions() {
             "the result carries it in `advertised_names`, fenced as that session's data (`{ADVERTISED_USER_LABEL}...` and `{ADVERTISED_SESSION_LABEL}...` lines)"
         ),
         "The tools still take the full session hash, never a name.".to_string(),
-        "opens on `<user> / <session> (session hash <hash>)`".to_string(),
+        "opens on `<user> / <session> (session address <hash>)`".to_string(),
     ];
     assert_phrase_fixture(&needles);
 

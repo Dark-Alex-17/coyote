@@ -492,7 +492,7 @@ fn not_a_session_hash(field: &str, value: &str, nothing: &str) -> Value {
         "status": "error",
         "kind": "not_a_session_hash",
         "message": format!(
-            "'{value}' is not a full session hash; `{field}` takes the session's full session hash, its `destination` in mesh__peers, never a name or an 8-character prefix. {nothing}"
+            "'{value}' is not a full session address; `{field}` takes the full session address, its `destination` in mesh__peers, never a name or an 8-character prefix. {nothing}"
         ),
     })
 }
@@ -905,7 +905,7 @@ pub(super) async fn handle_broadcast(runtime: &MeshRuntime, args: &Value) -> Res
             "id": outcome.id,
             "recipients": [],
             "count": 0,
-            "message": "No session you trust has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have heard.",
+            "message": "No session you trust is reachable right now; nothing was sent. mesh__peers lists the sessions you have heard.",
         }));
     }
     let tally = outcome.tally();

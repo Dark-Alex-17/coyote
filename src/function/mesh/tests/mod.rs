@@ -5513,7 +5513,7 @@ mod with_a_node {
         assert_eq!(
             refused["message"],
             format!(
-                "unnamed / 5a5a5a5a (session hash {unheard}) is not trusted for an access request. Trust it first with `.mesh access trust session {unheard}`; `.mesh people list` lists the sessions you have heard."
+                "unnamed / 5a5a5a5a (session address {unheard}) is not trusted for an access request. Trust it first with `.mesh access trust session {unheard}`; `.mesh people list` lists the sessions you have heard."
             ),
             "{refused}"
         );
@@ -6777,7 +6777,7 @@ mod with_a_node {
         assert_eq!(refused["status"], "error", "{refused}");
         assert_eq!(refused["kind"], "not_a_session_hash", "{refused}");
         let message = refused["message"].as_str().unwrap();
-        assert!(message.contains("full session hash"), "{refused}");
+        assert!(message.contains("full session address"), "{refused}");
         assert!(!message.contains("not trusted"), "{refused}");
         assert!(ctx.app.mesh.correlations().list().is_empty());
 
@@ -6832,7 +6832,7 @@ mod with_a_node {
             assert_eq!(
                 refused["message"],
                 format!(
-                    "'abababab' is not a full session hash; `{field}` takes the session's full session hash, its `destination` in mesh__peers, never a name or an 8-character prefix. {nothing}"
+                    "'abababab' is not a full session address; `{field}` takes the full session address, its `destination` in mesh__peers, never a name or an 8-character prefix. {nothing}"
                 ),
                 "{tool}: {refused}"
             );
@@ -7164,7 +7164,7 @@ mod with_a_node {
         assert_eq!(
             result["message"],
             format!(
-                "{} / {} (session hash {to}) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. A list or fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+                "{} / {} (session address {to}) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. A list or fetch runs live or not at all, so nothing was queued; try again in a minute. mesh__peers shows when it was last heard.",
                 short(&identity),
                 short(&to)
             ),
@@ -11779,7 +11779,7 @@ mod with_a_node {
                 "status": "error",
                 "kind": "not_trusted",
                 "message": format!(
-                    "{user} / {session} (session hash {to_a}) is not trusted for messaging. Trust it first with `.mesh access trust session {to_a}`; `.mesh people list` lists the sessions you have heard."
+                    "{user} / {session} (session address {to_a}) is not trusted for messaging. Trust it first with `.mesh access trust session {to_a}`; `.mesh people list` lists the sessions you have heard."
                 ),
                 "user": user,
                 "session": session,
