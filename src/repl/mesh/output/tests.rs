@@ -169,6 +169,155 @@ fn a_terminal_prompt_publishes_no_prompt_event() {
     assert!(published.is_empty(), "{published:?}");
 }
 
+fn access_trust_pick() -> Pick<'static> {
+    Pick {
+        group: "access",
+        verb: "trust",
+        question: "Which peer?",
+        options: vec!["alpha".to_string(), "bravo".to_string()],
+        help: Some("Esc leaves it".to_string()),
+    }
+}
+
+/// What `MeshOutput.usage` prints for `.mesh access trust`, recorded under its own capture.
+fn access_trust_usage() -> Vec<String> {
+    let _cap = capture::install();
+    MeshOutput.usage("access", "trust");
+    capture::stdout_lines()
+}
+
+#[test]
+fn the_pick_core_maps_each_answer() {
+    use crate::prompt::{PromptAnswer, PromptCancelled};
+    let pick = |answer: PromptAnswer| pick_one_with(access_trust_pick(), true, move |_| Ok(answer));
+    assert_eq!(
+        pick(PromptAnswer::Selected("bravo".to_string())).unwrap(),
+        Some("bravo".to_string())
+    );
+    assert_eq!(pick(PromptAnswer::Cancelled).unwrap(), None);
+    let err = pick(PromptAnswer::Interrupted).unwrap_err();
+    assert!(PromptCancelled::interrupted(&err), "{err}");
+    let err = pick(PromptAnswer::Selected("zulu".to_string())).unwrap_err();
+    assert_eq!(err.to_string(), "'zulu' is not one of the offered options");
+    let err = pick(PromptAnswer::NeedsHuman).unwrap_err();
+    assert!(crate::prompt::NeedsHuman::caused(&err), "{err}");
+}
+
+#[test]
+fn the_pick_core_passes_a_prompter_failure_on() {
+    let err = pick_one_with(access_trust_pick(), true, |_| {
+        Err(anyhow::anyhow!("the terminal went away"))
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "the terminal went away");
+}
+
+#[test]
+fn the_pick_core_refuses_an_empty_menu_without_asking() {
+    let pick = Pick {
+        options: Vec::new(),
+        ..access_trust_pick()
+    };
+    let err = pick_one_with(pick, true, |_| panic!("the prompt must not run")).unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "'Which peer?' has no options to choose from"
+    );
+}
+
+#[test]
+#[serial_test::serial]
+fn the_pick_core_prints_the_usage_without_a_terminal() {
+    let expected = access_trust_usage();
+    assert!(!expected.is_empty());
+    let _cap = capture::install();
+    let picked = pick_one_with(access_trust_pick(), false, |_| {
+        panic!("the prompt must not run")
+    })
+    .unwrap();
+    assert_eq!(picked, None);
+    assert_eq!(capture::stdout_lines(), expected);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_scripted_terminal_pick_asks_a_closed_select() {
+    use crate::prompt::{PromptAction, PromptAnswer};
+    let _script = prompt_script::install_picks(&[PromptAnswer::Selected("alpha".to_string())]);
+    let scripted = crate::prompt::ScriptedPrompter::refusing();
+    assert_eq!(
+        pick_one(&scripted, access_trust_pick()).unwrap(),
+        Some("alpha".to_string())
+    );
+    assert!(scripted.requests().is_empty());
+    let [req] = prompt_script::requests().try_into().unwrap();
+    assert_eq!(req.action, PromptAction::Select);
+    assert_eq!(req.question, "Which peer?");
+    assert_eq!(req.options, ["alpha", "bravo"]);
+    assert!(req.closed);
+    assert_eq!(req.help.as_deref(), Some("Esc leaves it"));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_scripted_terminal_pick_reads_esc_as_none_and_ctrl_c_as_an_interrupt() {
+    use crate::prompt::{PromptAnswer, PromptCancelled};
+    let scripted = crate::prompt::ScriptedPrompter::refusing();
+    let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+    assert_eq!(pick_one(&scripted, access_trust_pick()).unwrap(), None);
+    assert_eq!(prompt_script::prompts_asked(), 1);
+    let _script = prompt_script::install_picks(&[PromptAnswer::Interrupted]);
+    let err = pick_one(&scripted, access_trust_pick()).unwrap_err();
+    assert!(PromptCancelled::interrupted(&err), "{err}");
+    assert_eq!(prompt_script::prompts_asked(), 1);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_scripted_non_terminal_pick_prints_the_usage_without_asking() {
+    let expected = access_trust_usage();
+    let _script = prompt_script::install_non_interactive();
+    let _cap = capture::install();
+    let scripted = crate::prompt::ScriptedPrompter::refusing();
+    assert_eq!(pick_one(&scripted, access_trust_pick()).unwrap(), None);
+    assert_eq!(prompt_script::prompts_asked(), 0);
+    assert!(scripted.requests().is_empty());
+    assert_eq!(capture::stdout_lines(), expected);
+}
+
+#[test]
+#[serial_test::serial]
+fn under_the_tui_the_prompter_asks_the_pick() {
+    use crate::prompt::{PromptAction, PromptAnswer, PromptCancelled, ScriptedPrompter};
+    let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+    for (answer, picked) in [
+        (
+            PromptAnswer::Selected("bravo".to_string()),
+            Some("bravo".to_string()),
+        ),
+        (PromptAnswer::Cancelled, None),
+    ] {
+        let scripted = ScriptedPrompter::new(vec![answer.clone()]);
+        assert_eq!(
+            pick_one(&scripted, access_trust_pick()).unwrap(),
+            picked,
+            "{answer:?}"
+        );
+        let [req] = scripted.requests().try_into().unwrap();
+        assert_eq!(req.action, PromptAction::Select);
+        assert_eq!(req.question, "Which peer?");
+        assert_eq!(req.options, ["alpha", "bravo"]);
+        assert!(req.closed);
+        assert_eq!(req.help.as_deref(), Some("Esc leaves it"));
+    }
+    let scripted = ScriptedPrompter::new(vec![PromptAnswer::Interrupted]);
+    let err = pick_one(&scripted, access_trust_pick()).unwrap_err();
+    assert!(PromptCancelled::interrupted(&err), "{err}");
+    let failing = ScriptedPrompter::failing("the terminal went away");
+    let err = pick_one(&failing, access_trust_pick()).unwrap_err();
+    assert_eq!(err.to_string(), "the terminal went away");
+}
+
 #[test]
 fn colour_needs_a_terminal_and_no_opt_out() {
     assert!(colour_allowed(true, false));

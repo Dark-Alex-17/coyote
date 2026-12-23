@@ -96,7 +96,7 @@ fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<b
 /// Never the caller's prompter, which a headless run seats as one that refuses.
 #[expect(
     clippy::disallowed_methods,
-    reason = "the REPL's terminal; both callers check for the full-screen UI first"
+    reason = "the REPL's terminal; every caller checks for the full-screen UI first"
 )]
 fn terminal_prompter(stdin_is_tty: bool) -> (bool, Box<dyn Prompter>) {
     #[cfg(test)]
@@ -183,6 +183,78 @@ pub(super) fn prompt_answer_text_with(
 pub(crate) const NO_TERMINAL_ANSWER_LEAD: &str = "`.mesh ";
 pub(crate) const NO_TERMINAL_ANSWER_MIDDLE: &str = "` needs the text to send, and standard input is not a terminal, so there is no prompt to type it into; pass it on the line: `.mesh ";
 pub(crate) const NO_TERMINAL_ANSWER_TAIL: &str = " \"<text>\"`.";
+
+/// A closed menu for a `.mesh` verb whose argument was left off the line. `group` and
+/// `verb` name the command whose usage is printed when there is no terminal to ask on.
+pub(crate) struct Pick<'a> {
+    pub(crate) group: &'a str,
+    pub(crate) verb: &'a str,
+    pub(crate) question: &'a str,
+    pub(crate) options: Vec<String>,
+    pub(crate) help: Option<String>,
+}
+
+/// Asks the human to choose one of `pick.options`: Esc is `None`, while Ctrl-C and a
+/// failing prompter are errors, so the command stops. With no terminal on stdin the
+/// verb's usage is printed and nothing is asked, which keeps a script that leaves the
+/// argument off seeing what it always saw.
+#[cfg_attr( // TASK-1406 removes this when .mesh connect calls it
+    not(test),
+    expect(dead_code, reason = "the first picker verb calls it")
+)]
+pub(crate) fn pick_one(prompter: &dyn Prompter, pick: Pick<'_>) -> Result<Option<String>> {
+    #[cfg(test)]
+    if prompt_script::forced_tty().is_some() {
+        return pick_on_terminal(pick);
+    }
+    if crate::tui::active() {
+        let answer = crate::prompt::ask(prompter, pick_request(&pick)?)?;
+        return picked(answer, &pick.options);
+    }
+    pick_on_terminal(pick)
+}
+
+fn pick_on_terminal(pick: Pick<'_>) -> Result<Option<String>> {
+    // A test never opens a prompt on the terminal it was started from.
+    let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
+    pick_one_with(pick, stdin_is_tty, |req| prompter.prompt(req))
+}
+
+pub(super) fn pick_one_with(
+    pick: Pick<'_>,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(PromptRequest) -> Result<PromptAnswer>,
+) -> Result<Option<String>> {
+    if !stdin_is_tty {
+        MeshOutput.usage(pick.group, pick.verb);
+        return Ok(None);
+    }
+    let answer = prompt(pick_request(&pick)?)?;
+    picked(answer, &pick.options)
+}
+
+fn pick_request(pick: &Pick<'_>) -> Result<PromptRequest> {
+    if pick.options.is_empty() {
+        bail!("'{}' has no options to choose from", pick.question);
+    }
+    Ok(PromptRequest {
+        options: pick.options.clone(),
+        closed: true,
+        help: pick.help.clone(),
+        ..PromptRequest::new(PromptAction::Select, pick.question, Origin::detached())
+    })
+}
+
+fn picked(answer: PromptAnswer, options: &[String]) -> Result<Option<String>> {
+    let choice = match answer {
+        PromptAnswer::Cancelled => return Ok(None),
+        answer => answer.into_selected()?,
+    };
+    if !options.contains(&choice) {
+        bail!("'{choice}' is not one of the offered options");
+    }
+    Ok(Some(choice))
+}
 
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
     stream_is_tty && !no_color
@@ -275,11 +347,12 @@ impl MeshOutput {
 #[cfg(test)]
 pub(crate) mod prompt_script {
     //! Scripted stand-in for the `.mesh` prompts. The inquire prompter cannot run under
-    //! the test harness, so while a guard is installed `confirm_or_flag` and
-    //! `prompt_answer_text` take their terminal state from the guard and ask `Scripted`,
-    //! which answers each prompt from a queue (one of yes/no answers, one of typed texts),
-    //! or from a closure that runs while the question stands, counting and recording each
-    //! prompt asked. The script is process-global: tests using it must be `#[serial]`.
+    //! the test harness, so while a guard is installed `confirm_or_flag`,
+    //! `prompt_answer_text` and `pick_one` take their terminal state from the guard and
+    //! ask `Scripted`, which answers each prompt from a queue (one of yes/no answers, one
+    //! of typed texts, one of select answers), or from a closure that runs while the
+    //! question stands, counting and recording each prompt asked. The script is
+    //! process-global: tests using it must be `#[serial]`.
 
     use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
     use anyhow::Result;
@@ -296,6 +369,7 @@ pub(crate) mod prompt_script {
     static ASKED: AtomicUsize = AtomicUsize::new(0);
     static ANSWERS: Mutex<Vec<bool>> = Mutex::new(Vec::new());
     static TEXT_ANSWERS: Mutex<Vec<Option<String>>> = Mutex::new(Vec::new());
+    static PICK_ANSWERS: Mutex<Vec<PromptAnswer>> = Mutex::new(Vec::new());
     static ANSWERER: Mutex<Option<Answerer>> = Mutex::new(None);
     static REQUESTS: Mutex<Vec<PromptRequest>> = Mutex::new(Vec::new());
 
@@ -319,6 +393,17 @@ pub(crate) mod prompt_script {
             .iter()
             .map(|answer| answer.map(str::to_string))
             .collect();
+        guard
+    }
+
+    /// Forces a terminal on stdin and answers the select prompts with `answers`, front
+    /// to back; a select beyond them panics.
+    #[must_use]
+    pub fn install_picks(answers: &[PromptAnswer]) -> ScriptGuard {
+        let guard = install_with_state(TTY, &[]);
+        *PICK_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = answers.to_vec();
         guard
     }
 
@@ -349,6 +434,10 @@ pub(crate) mod prompt_script {
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
             .clear();
+        PICK_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clear();
         ANSWERER
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
@@ -372,6 +461,10 @@ pub(crate) mod prompt_script {
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
             TEXT_ANSWERS
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner())
+                .clear();
+            PICK_ANSWERS
                 .lock()
                 .unwrap_or_else(|poisoned| poisoned.into_inner())
                 .clear();
@@ -423,6 +516,7 @@ pub(crate) mod prompt_script {
                 PromptAction::Input => {
                     next_text(&req.question).map_or(PromptAnswer::Cancelled, PromptAnswer::Text)
                 }
+                PromptAction::Select => next_pick(&req.question),
                 other => panic!(
                     "mesh prompt asked a {other:?} the script cannot answer: {}",
                     req.question
@@ -461,6 +555,17 @@ pub(crate) mod prompt_script {
         assert!(
             !answers.is_empty(),
             "mesh text prompt asked with no scripted answer left: {question}"
+        );
+        answers.remove(0)
+    }
+
+    fn next_pick(question: &str) -> PromptAnswer {
+        let mut answers = PICK_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner());
+        assert!(
+            !answers.is_empty(),
+            "mesh select prompt asked with no scripted answer left: {question}"
         );
         answers.remove(0)
     }
