@@ -240,6 +240,14 @@ mod tests {
         assert!(begin_steer_turn(&ctx, now).is_none());
         assert!(!claimed(&slot, "s1"));
 
+        ctx.working_mode = WorkingMode::Repl;
+        let second = begin_steer_turn(&ctx, now).unwrap();
+        assert_ne!(second.handle, turn.handle);
+        assert!(ctx.steers_handed.lock().contains(&second.handle));
+        assert!(claimed(&slot, "s1"));
+        assert!(begin_steer_turn(&ctx, now).is_none());
+        assert!(!steer_turn_ready(&ctx, now));
+
         assert!(slot.stop().await.unwrap());
         relay_handle.abort();
     }
