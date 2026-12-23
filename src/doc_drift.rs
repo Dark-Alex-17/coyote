@@ -9820,27 +9820,27 @@ mod mesh_docs {
                 "\"{DISMISS_ALL_LEAD}{open_questions}{DISMISS_ALL_TOLD_TAIL}{HUMAN_DECLINED}.\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_confirm",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "\"{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_confirm",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "\"{INBOX_UNSEEN_LEAD}{which}{INBOX_UNSEEN_TAIL}\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_confirm",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "question.push_str(INBOX_CLEAR_UNDONE);",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_core",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "\"{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}\"",
             ),
             (
-                "clear_inbox",
+                "clear_inbox_core",
                 "the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines",
                 "done.push_str(&format!(\" {}\", kept_for_model_text(kept)));",
             ),
@@ -11091,10 +11091,10 @@ mod mesh_docs {
                 );
             }
         }
-        let show = fn_body("src/repl/mesh.rs", "show_inbox");
+        let show = fn_body("src/repl/mesh.rs", "show_inbox_core");
         assert!(
             show.contains("terminal_width()") && show.contains("!*NO_COLOR"),
-            "show_inbox does not pass the terminal width and the colour switch to render_inbox:\n{show}"
+            "show_inbox_core does not pass the terminal width and the colour switch to render_inbox:\n{show}"
         );
     }
 
@@ -11241,8 +11241,13 @@ mod mesh_docs {
             .find("prompt_answer_text(")
             .unwrap_or_else(|| panic!("fn answer never prompts for the text:\n{answer}"));
         let notice_at = answer
-            .find("sending_notice(")
-            .unwrap_or_else(|| panic!("fn answer prints no Sending notice:\n{answer}"));
+            .find("answer_core(")
+            .unwrap_or_else(|| panic!("fn answer never sends through answer_core:\n{answer}"));
+        let send = fn_body("src/repl/mesh.rs", "answer_core");
+        assert!(
+            send.contains("sending_notice("),
+            "fn answer_core prints no Sending notice:\n{send}"
+        );
         let unknown_id_at = answer
             .find("no_open_question(")
             .unwrap_or_else(|| panic!("fn answer never refuses an unknown id:\n{answer}"));
@@ -11434,13 +11439,13 @@ mod mesh_docs {
     /// expiry.
     #[test]
     fn the_commands_page_documents_dismiss_and_the_pending_expiry() {
-        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one");
+        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one_core");
         assert_eq!(
             one_source
-                .matches("out_path_text(&dismissed_line(id, &name, silent)")
+                .matches("core_text(dismissed_line(id, &name, silent))")
                 .count(),
             2,
-            "dismiss_one no longer prints the line dismissed_line builds on both the silent and the told path:\n{one_source}"
+            "dismiss_one_core no longer returns the line dismissed_line builds on both the silent and the told path:\n{one_source}"
         );
         let line_source = fn_body("src/repl/mesh.rs", "dismissed_line");
         assert!(
@@ -11460,13 +11465,16 @@ mod mesh_docs {
         );
         let all_source = fn_body("src/repl/mesh.rs", "dismiss_all");
         let all = string_literals(&all_source);
+        let all_confirm_source = fn_body("src/repl/mesh.rs", "dismiss_all_confirm");
+        let all_core_source = fn_body("src/repl/mesh.rs", "dismiss_all_core");
+        let all_core = string_literals(&all_core_source);
         assert_in_source_order(
-            "dismiss_all",
-            &all_source,
+            "dismiss_all_confirm",
+            &all_confirm_source,
             &[
                 "dismiss_all_row(",
                 "&record.id,",
-                "&ctx.app",
+                "&app",
                 ".mesh",
                 ".who(&record.peer_identity, &record.peer_destination),",
                 "&record.peer_destination,",
@@ -11503,12 +11511,14 @@ mod mesh_docs {
             "No open questions to dismiss; `.mesh envoy questions` lists what you know about.";
         let telling_template = "{DECLINING_LEAD}{}{DECLINING_TAIL}";
         let telling_all = format!("{DECLINING_LEAD}{{}}{DECLINING_TAIL}");
-        for needle in [none_open, telling_template] {
-            assert!(
-                all.iter().any(|literal| literal == needle),
-                "dismiss_all no longer prints {needle:?}: {all:?}"
-            );
-        }
+        assert!(
+            all.iter().any(|literal| literal == none_open),
+            "dismiss_all no longer prints {none_open:?}: {all:?}"
+        );
+        assert!(
+            all_core.iter().any(|literal| literal == telling_template),
+            "dismiss_all_core no longer prints {telling_template:?}: {all_core:?}"
+        );
         assert_in_squeezed_source_order(
             "dismiss_all",
             &all_source,
@@ -11520,8 +11530,8 @@ mod mesh_docs {
             ],
         );
         assert!(
-            all_source.contains("dismiss_all_summary(dismissed, &held, &stayed, silent)"),
-            "dismiss_all no longer prints the summary dismiss_all_summary builds:\n{all_source}"
+            all_core_source.contains("dismiss_all_summary(dismissed, &held, &stayed, silent)"),
+            "dismiss_all_core no longer returns the summary dismiss_all_summary builds:\n{all_core_source}"
         );
         let summary_source = fn_body("src/repl/mesh.rs", "dismiss_all_summary");
         assert!(
@@ -11562,8 +11572,8 @@ mod mesh_docs {
             "dismiss_all's confirmation no longer counts with the plural helper:\n{all_source}"
         );
         assert!(
-            all_source.contains(r#"plural(count, "asker", "askers")"#),
-            "dismiss_all's progress line no longer counts with the plural helper:\n{all_source}"
+            all_core_source.contains(r#"plural(count, "asker", "askers")"#),
+            "dismiss_all_core's progress line no longer counts with the plural helper:\n{all_core_source}"
         );
         let own_source = fn_body("src/repl/mesh.rs", "asked_by_this_node");
         let own = string_literals(&own_source)
@@ -11659,17 +11669,17 @@ mod mesh_docs {
             method_body("src/mesh/access.rs", "pending").contains("bail!(already_closed(id))"),
             "access::pending no longer words a request gone under the verb with the race sentence"
         );
-        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one");
+        let one_source = fn_body("src/repl/mesh.rs", "dismiss_one_core");
         assert!(
             one_source.contains("dismiss_inbound(id, true).await?")
                 && one_source.contains("dismiss_inbound(id, false).await?")
                 && !one_source.contains("already_closed"),
-            "dismiss_one no longer passes the node's own wording of a failed dismissal through:\n{one_source}"
+            "dismiss_one_core no longer passes the node's own wording of a failed dismissal through:\n{one_source}"
         );
         assert!(
-            all_source.contains("if err.downcast_ref::<AlreadyClosed>().is_none() {")
-                && all_source.contains("stayed.push(record.id.clone())"),
-            "dismiss_all no longer tells the race apart by its typed marker and leaves it uncounted:\n{all_source}"
+            all_core_source.contains("if err.downcast_ref::<AlreadyClosed>().is_none() {")
+                && all_core_source.contains("stayed.push(record.id.clone())"),
+            "dismiss_all_core no longer tells the race apart by its typed marker and leaves it uncounted:\n{all_core_source}"
         );
         let sweep_source = method_body("src/mesh/node/slot.rs", "sweep_expired_pending");
         assert!(
