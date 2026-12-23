@@ -5956,6 +5956,58 @@ mod tests {
         source.remove_dir();
     }
 
+    /// The answer handed to a held steer and sent to the peer is logged once, under the
+    /// steer's handle and as answered by whoever closed it.
+    #[cfg(unix)]
+    async fn a_sent_held_steer_answer_is_logged(tag: &str, by: Closer) {
+        let _cfg = TestConfigDirGuard::new(tag);
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = steering_link(tag, &app, None).await;
+        publish_steering(&app, TurnState::idle_now(), true);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| value["answer"].as_str().unwrap_or("?").to_string()),
+        );
+        runner.attach();
+        let id = "live-steer-sent";
+        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        wait_until("the run to hold the steer", || runner.holds(id)).await;
+        let handle = store.get(id).unwrap().unwrap().steer.unwrap().handle;
+
+        let closed = app.mesh.close_inbound(id, by).unwrap();
+        assert!(runner.answer_closed(closed, "yes, tidy it").is_ok());
+        wait_until("the steer to be logged", || !review_records(&app).is_empty()).await;
+        runner.stop().await;
+
+        let heard = link.heard_for(id);
+        assert!(heard.iter().any(|m| m.content == "yes, tidy it"), "{heard:?}");
+        let records = review_records(&app);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].handle, handle);
+        assert_eq!(records[0].answered_by, review::AnsweredBy::from(by));
+        assert_eq!(records[0].disposition, review::Disposition::Answered);
+        assert_eq!(records[0].answer, "yes, tidy it");
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_the_owner_s_sent_answer_to_a_held_steer_is_logged() {
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-owner", Closer::Owner).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_the_model_s_sent_answer_to_a_held_steer_is_logged() {
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-model", Closer::Model).await;
+    }
+
     /// A steer is held for only while an answer could come inside the hold: never while
     /// the session is idle with autonomous turns off, where the owner's line still names
     /// the peer and the question. A plain escalation is held whatever the session does.

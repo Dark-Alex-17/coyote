@@ -418,5 +418,39 @@ mod tests {
             assert_eq!(replies, ["by-owner", "between", "by-model", "raced"]);
             stop(&slot, stub, started).await;
         }
+
+        /// The peer's id is quoted in the model's loss message with its escape sequence
+        /// stripped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_lost_answer_quotes_the_peer_s_id_cleaned() {
+            let ctx = create_test_ctx();
+            let slot = Arc::clone(&ctx.app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-escaped-id").await;
+            let store = slot.inbound_store().unwrap();
+            let id = "q\u{1b}[31m-1";
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, id, now), now).unwrap();
+
+            let handle = steer_handle(&stub, id);
+            assert!(
+                slot.open_steers(SystemTime::now())
+                    .iter()
+                    .any(|open| open.handle == handle)
+            );
+            slot.answer_inbound(id, "yes").await.unwrap();
+            let lost = answer_open(&slot, &handle, "no").await;
+
+            assert_eq!(
+                lost,
+                json!({
+                    "status": "error",
+                    "message": "`q-1` was already answered by your user, so nothing more was sent.",
+                })
+            );
+            assert!(!lost["message"].as_str().unwrap().chars().any(char::is_control));
+            let replies = stub.seen();
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            stop(&slot, stub, started).await;
+        }
     }
 }

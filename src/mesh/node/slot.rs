@@ -1623,12 +1623,11 @@ impl MeshSlot {
 
     /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record`, or the model's
     /// answer to a steer, went to the peer with no live run. The reply lands in the inbox,
-    /// minted like the envoy's and carrying
-    /// the disposition of `reply_kind`, so the model reads what the peer heard, and
-    /// marked as this node's own like the envoy's; one note supersedes the "wait for
-    /// `.mesh envoy answer`" one and the person at the keyboard gets one line saying what they
-    /// did. An answer `by` the model gets no note, since the model wrote it, and its line
-    /// says the model answered.
+    /// minted like the envoy's and carrying the disposition of `reply_kind`, so the model
+    /// reads what the peer heard, and marked as this node's own like the envoy's; one note
+    /// supersedes the "wait for `.mesh envoy answer`" one and the person at the keyboard
+    /// gets one line saying what they did. An answer `by` the model gets no note, since
+    /// the model wrote it, and its line says the model answered.
     pub(super) fn record_human_reply(
         &self,
         record: &InboundRecord,
