@@ -5,7 +5,7 @@ use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use crate::tui::thread_tree::window_start;
-use crossterm::event::{KeyCode, KeyEvent};
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use ratatui::buffer::Buffer;
 use ratatui::layout::{Margin, Rect};
 use ratatui::style::{Modifier, Style};
@@ -243,6 +243,17 @@ fn wrapped(text: &str, width: usize) -> Vec<String> {
         .collect()
 }
 
+/// What a key did to a form.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FormEvent {
+    /// Ctrl+S: save what the form holds.
+    Submit,
+    /// The form used the key.
+    Taken,
+    /// The form had no use for the key, as with Esc or an action letter.
+    Unused,
+}
+
 /// A form's fields, the one with the focus and the banner over them.
 pub(crate) struct FormState {
     fields: Vec<Field>,
@@ -347,6 +358,22 @@ impl FormState {
             | PopupKey::PageDown
             | PopupKey::Filter
             | PopupKey::Esc => false,
+        }
+    }
+
+    /// Applies a key as `handle` does, except Ctrl+S, which asks to save.
+    /// The form checks nothing on it; the caller validates with `submit`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1818: compose uses it"))]
+    pub(crate) fn on_key(&mut self, key: PopupKey) -> FormEvent {
+        match key {
+            PopupKey::Text(event)
+                if event.code == KeyCode::Char('s')
+                    && event.modifiers.contains(KeyModifiers::CONTROL) =>
+            {
+                FormEvent::Submit
+            }
+            key if self.handle(key) => FormEvent::Taken,
+            _ => FormEvent::Unused,
         }
     }
 
@@ -1278,6 +1305,21 @@ mod tests {
             state.value("Transport"),
             Some(Value::Text("sse".to_string()))
         );
+    }
+
+    /// Ctrl+S asks to save without touching the text; a plain 's' is typed
+    /// like any other letter.
+    #[test]
+    fn ctrl_s_submits_and_other_keys_are_taken_or_left() {
+        let mut state = FormState::new(vec![Field::text("Name", "")]);
+        let ctrl_s = PopupKey::Text(KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL));
+        assert_eq!(state.on_key(ctrl_s), FormEvent::Submit);
+        assert_eq!(state.value("Name"), Some(Value::Text(String::new())));
+
+        assert_eq!(state.on_key(key(KeyCode::Char('s'))), FormEvent::Taken);
+        assert_eq!(state.on_key(key(KeyCode::Char('x'))), FormEvent::Taken);
+        assert_eq!(state.value("Name"), Some(Value::Text("sx".to_string())));
+        assert_eq!(state.on_key(PopupKey::Esc), FormEvent::Unused);
     }
 
     /// Enter or a typed character on the add row starts an item that
