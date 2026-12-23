@@ -608,12 +608,9 @@ mod help_output_tests {
         texts.push(joined_line("review", &"ab".repeat(16), true));
         let mut reticulum = 0;
         for text in &texts {
+            reticulum += text.to_ascii_lowercase().matches("reticulum").count();
             for term in crate::mesh::vocabulary::retired_terms(text) {
-                if term == "reticulum" {
-                    reticulum += text.to_ascii_lowercase().matches("reticulum").count();
-                } else {
-                    panic!("{term:?} in a help text: {text}");
-                }
+                assert_eq!(term, "reticulum", "{term:?} in a help text: {text}");
             }
             let text = text.replace("rotate-identity", "").to_ascii_lowercase();
             for word in ["this node", "identity", "destination", "instance", "knock"] {

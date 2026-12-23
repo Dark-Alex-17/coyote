@@ -136,7 +136,8 @@ pub(crate) fn plain_strings(source: &str) -> String {
 /// The body of every string literal in comment-free `code`, as `production_code` returns
 /// it, each beside the 1-based line of its opening quote, escapes left as written. Char
 /// literals, byte strings and the literals inside an invocation of one of
-/// `skipped_macros` (`name!(..)`) are left out.
+/// `skipped_macros` (`name!(..)`) are left out. A skipped invocation that never closes is
+/// a scanner fault and panics with its line.
 pub(crate) fn string_literals(code: &str, skipped_macros: &[&str]) -> Vec<(usize, String)> {
     let bytes = code.as_bytes();
     let literal = literal_mask(code);
@@ -148,7 +149,12 @@ pub(crate) fn string_literals(code: &str, skipped_macros: &[&str]) -> Vec<(usize
                 continue;
             }
             let open = at + call.len() - 1;
-            let end = closing(bytes, &literal, open, (b'(', b')')).unwrap_or(bytes.len() - 1);
+            let end = closing(bytes, &literal, open, (b'(', b')')).unwrap_or_else(|| {
+                panic!(
+                    "line {}: no closing parenthesis for `{name}!`",
+                    code[..at].matches('\n').count() + 1
+                )
+            });
             skipped[open..=end].fill(true);
         }
     }
@@ -1961,6 +1967,15 @@ mod tests {
                 (4, "three\n  lines".to_string()),
                 (5, "after".to_string()),
             ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "line 2: no closing parenthesis for `debug!`")]
+    fn an_unclosed_skipped_macro_is_a_scanner_fault() {
+        string_literals(
+            "let a = \"one\";\ndebug!(\"open\", f(\n\"two\";\n",
+            &["debug"],
         );
     }
 
