@@ -324,9 +324,10 @@ fn the_idle_hint_names_the_key_help_and_the_chords() {
         !frame.contains(HELP_MARK),
         "`?` on a non-empty composer opened the key help:\n{frame}"
     );
+    let hint = fitted(IDLE_STATUS, 80);
     assert!(
-        frame.contains(IDLE_STATUS) && !frame.contains("? = keys"),
-        "with text the hint should read `{IDLE_STATUS}` alone:\n{frame}"
+        frame.contains(&hint) && !frame.contains("? = keys"),
+        "with text the hint should read `{hint}` alone:\n{frame}"
     );
 }
 
@@ -378,7 +379,7 @@ fn the_key_help_lists_the_terminal_selection_and_the_copy_and_diagram_chords() {
             "Shift+drag / Option+drag Select with the terminal instead",
         ),
         ("Alt+C", "Alt+C Copy the focused tool call"),
-        ("Alt+M", "Alt+M Show diagrams, charts and"),
+        ("Alt+U", "Alt+U Show diagrams, charts and"),
     ] {
         assert!(
             help.contains(&squeezed(row)),
@@ -540,6 +541,7 @@ fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
         ('m', PopupId::Mcp),
         ('v', PopupId::Vault),
         ('c', PopupId::Clients),
+        ('e', PopupId::Mesh),
     ];
     for (letter, area) in areas {
         assert!(
