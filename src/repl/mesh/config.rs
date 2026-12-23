@@ -14,7 +14,7 @@ pub(super) fn print_core_outcome(outcome: CoreOutcome) {
 /// The words a confirmation shows: the question to answer, or a dry run naming its token.
 pub(super) fn confirm_text(confirm: Confirm) -> NoticeText {
     match confirm {
-        Confirm::YesNo(text) | Confirm::Preview(text) | Confirm::Typed { text, .. } => text,
+        Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => text,
     }
 }
 
