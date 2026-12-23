@@ -82,7 +82,7 @@ const MESH_OFF_PATTERN: &str = r"Mesh is off\. Run `\.mesh on` first\.";
 /// What `.mesh people list` says on a node that is on but has heard nobody. The stand-in
 /// rnsd answers no stats read, which the node takes as a LAN with no relay, so the empty
 /// list carries the silent-LAN note.
-const NO_PEERS_PATTERN: &str = r"No one heard yet\.";
+const NO_PEERS_PATTERN: &str = r"No one seen yet\.";
 
 /// Whether `line` is the one line a join prints for your session `session`:
 /// `Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands
@@ -4446,7 +4446,7 @@ fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     );
     assert!(
         refused.contains(&format!(
-            "Error: Local rnsd at {endpoint} is not reachable: "
+            "Error: The mesh service at {endpoint} is not reachable: "
         )),
         "{refused:?}"
     );
@@ -4457,7 +4457,7 @@ fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
         "the refusal names the refused dial: {refused:?}"
     );
     assert!(
-        refused.contains("start rnsd or fix mesh.rnsd."),
+        refused.contains("start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
         "{refused:?}"
     );
     assert!(!refused.contains("Nothing is listening on"), "{refused:?}");
@@ -4543,7 +4543,7 @@ fn a_cold_start_refuses_a_blank_rnsd_instance_and_port_zero_and_trims_the_instan
         (
             "rnsd-blank-instance-refused",
             "instance: '   '",
-            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default",
+            "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default",
         ),
         (
             "rnsd-port-zero-refused",
@@ -4735,7 +4735,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     // rnsd exits, taking its sockets with it: the attached client reports the drop with
     // the one reason a drop has, and the row holds it while the redials are refused.
     rnsd.stop();
-    let lost = format!("{endpoint}  lost, retrying: rnsd closed the socket");
+    let lost = format!("{endpoint}  lost, retrying: the mesh service closed the connection");
     let info = wait_for_local_row(
         &mut session,
         &lost,

@@ -470,7 +470,7 @@ mod help_output_tests {
                 "config: Show your mesh settings and replace your user ID",
                 "command | what it does",
                 ".mesh config show | Show the mesh settings and this session's place on the mesh",
-                ".mesh config rotate-identity | Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
+                ".mesh config rotate-identity | Get a new user ID while the mesh is off; everyone who trusted you must trust you again",
                 "`.mesh config <command> --help` shows a command's usage.",
                 "What the words mean:",
                 "word | meaning",

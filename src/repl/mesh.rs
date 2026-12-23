@@ -653,7 +653,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh config rotate-identity [--dry-run|--confirm rotate-<key-short>]",
         flags: &["--dry-run", "--confirm"],
         refused_flags: &["--yes"],
-        summary: "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
+        summary: "Get a new user ID while the mesh is off; everyone who trusted you must trust you again",
         note: Some(
             "Your user ID changes with the key: everyone who trusted you must trust you again, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
         ),
@@ -7389,19 +7389,19 @@ mod tests {
             ),
             (
                 "config",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "config help",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "config --help",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "help config",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "on --help",
@@ -7553,7 +7553,7 @@ mod tests {
             ),
             (
                 "config rotate-identity --help",
-                "12c99fa45adf5c85073665a35ab9cc28c8e206a29ef67f2d83b934ad5a0c03ae",
+                "49a19f246e9d49b459cca8d55e9f4244e7c74442501729ee2b4a4cedceb949fb",
             ),
             (
                 "session",
@@ -7646,13 +7646,13 @@ mod tests {
                 run_async(out_of(&mut ctx, ".mesh config")).unwrap(),
                 [
                     "config: Show your mesh settings and replace your user ID",
-                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────┐",
-                    "│ command                      ┆ what it does                                                                               │",
-                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════════╡",
-                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                                │",
-                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ .mesh config rotate-identity ┆ Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one │",
-                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────┘",
+                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ command                      ┆ what it does                                                                           │",
+                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                            │",
+                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ .mesh config rotate-identity ┆ Get a new user ID while the mesh is off; everyone who trusted you must trust you again │",
+                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────┘",
                     "`.mesh config <command> --help` shows a command's usage.",
                     "",
                     "What the words mean:",
@@ -8458,7 +8458,7 @@ mod tests {
 
             let err = err_of(&mut ctx, ".mesh config rotate-identity");
 
-            assert!(err.contains("No mesh identity"), "{err}");
+            assert!(err.contains("No mesh user ID"), "{err}");
             assert!(err.contains(".mesh on"), "{err}");
             assert!(!guard.path.join("mesh").exists());
         }
@@ -13136,11 +13136,14 @@ mod tests {
                     assert!(ctx.app.mesh.get().is_none());
                     assert!(
                         err.contains(&format!(
-                            "Local rnsd at 127.0.0.1:{closed} is not reachable: "
+                            "The mesh service at 127.0.0.1:{closed} is not reachable: "
                         )),
                         "{err}"
                     );
-                    assert!(err.ends_with("start rnsd or fix mesh.rnsd."), "{err}");
+                    assert!(
+                        err.ends_with("start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
+                        "{err}"
+                    );
                     assert!(
                         !stderr_lines()
                             .iter()

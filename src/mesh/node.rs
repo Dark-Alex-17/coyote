@@ -264,7 +264,7 @@ const LOCAL_RECONNECT_WAIT: Duration = Duration::from_secs(2);
 /// The note under an empty result the user asked for, `.mesh people list` with nobody in
 /// it or a name that resolves to nobody, on a node that knows no peer and sits on no
 /// relay (`MeshRuntime::silent_lan_note`). It is never printed unasked.
-pub(crate) const LAN_SILENT_NOTE: &str = "No one heard yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a TCP relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent.";
+pub(crate) const LAN_SILENT_NOTE: &str = "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent.";
 /// How often the peer table is written back if it changed; `stop` writes it regardless.
 const PEER_PERSIST_INTERVAL_SECS: u64 = 30;
 /// How often a node whose config sets `envoy_memory.prune_unused_after_days` sweeps every

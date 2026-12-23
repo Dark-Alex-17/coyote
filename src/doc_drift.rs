@@ -6753,7 +6753,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
         "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
         "`.mesh config show` lists your whole user hash, session hash and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
-        "`Local rnsd at 127.0.0.1:37428 is not reachable`",
+        "`The mesh service at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
     assert_phrase_fixture(&rung_needles);
@@ -6853,7 +6853,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         [LOCAL_EMPTY_INSTANCE, RNSD_PORT_ZERO],
         [
-            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default",
+            "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default",
             "mesh.rnsd.port 0 is out of range; use 1-65535",
         ]
     );
@@ -7184,9 +7184,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             LOCAL_JOIN_FAILURE_TAIL,
         ],
         [
-            "Local rnsd at ",
+            "The mesh service at ",
             " is not reachable: ",
-            ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd.",
+            ". This session cannot join the mesh until the mesh service answers there; start the mesh service (`rnsd`) or fix `mesh.rnsd`.",
         ]
     );
     assert_eq!(
@@ -7710,10 +7710,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             " reconnected upstream",
             "This host's network changed",
-            "; announced so other sessions can find this one again",
+            "; this session showed itself online again so other sessions can find it",
             "; this session already sent its ",
-            " greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now",
-            ", but announcing failed; the next heartbeat will announce this session (details in the log).",
+            " greetings for this hour, so it waits for its next heartbeat, within about an hour, to show itself online; .mesh off then .mesh on does it now",
+            ", but showing this session online failed; the next heartbeat will try again (details in the log).",
         ]
     );
     let destination = "ab".repeat(16);
@@ -13604,8 +13604,8 @@ mod mesh_docs {
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
         for needle in [
             "it is not stored with a propagation node as well (that would deliver it twice)",
-            "names it as `propagation node <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
-            "`The mesh link failed: no known path to propagation node 9af2fd91 (configured)`",
+            "names it as `mailbox server <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
+            "`The mesh link failed: no known path to mailbox server 9af2fd91 (configured)`",
         ] {
             assert!(
                 commands.contains(needle),
@@ -13800,9 +13800,9 @@ mod mesh_docs {
         for needle in [
             "One network switch that brings several upstreams back is one transition and one line.",
             "The reconnect line shares one limit of four greetings an hour, counted per transition, and the network line has a limit of its own, eight an hour; past them the line ends",
-            "`; this session already sent its 4 greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`",
+            "`; this session already sent its 4 greetings for this hour, so it waits for its next heartbeat, within about an hour, to show itself online; .mesh off then .mesh on does it now`",
             "(`its 8 greetings` for the network line)",
-            "`, but announcing failed; the next heartbeat will announce this session (details in the log).`",
+            "`, but showing this session online failed; the next heartbeat will try again (details in the log).`",
             "A session with `mesh.announce` off prints nothing for these",
             "(Mesh-Deployment#moving-between-networks)",
         ] {

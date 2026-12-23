@@ -5554,7 +5554,7 @@ mod tests {
         let a_dest8 = short(&a_destination);
         assert_eq!(
             idle.count(&format!(
-                "{a8} / {a_dest8}: already has a message with the envoy, refused on its link; further peer_concurrency refusals from this session are folded for the hour"
+                "{a8} / {a_dest8}: already has a message with the envoy, refused on its connection; further peer_concurrency refusals from this session are folded for the hour"
             )),
             1,
             "{:?}",
@@ -5590,7 +5590,7 @@ mod tests {
         );
         assert_eq!(
             idle.count(&format!(
-                "{a8} / {a_dest8}: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour"
+                "{a8} / {a_dest8}: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour"
             )),
             1,
             "{:?}",
@@ -7759,7 +7759,7 @@ mod tests {
         );
         assert_eq!(
             idle.count(&format!(
-                "{} / {}: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
+                "{} / {}: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
                 short(&identity),
                 short(&to)
             )),

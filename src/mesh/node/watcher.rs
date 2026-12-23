@@ -330,11 +330,10 @@ pub(super) fn upstream_line(
 pub(crate) const UPSTREAM_RECONNECTED_TAIL: &str = " reconnected upstream";
 pub(crate) const UPSTREAM_NETWORK_CHANGED: &str = "This host's network changed";
 pub(crate) const UPSTREAM_ANNOUNCED_TAIL: &str =
-    "; announced so other sessions can find this one again";
+    "; this session showed itself online again so other sessions can find it";
 pub(crate) const UPSTREAM_PAST_CAP_LEAD: &str = "; this session already sent its ";
-pub(crate) const UPSTREAM_PAST_CAP_TAIL: &str = " greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now";
-pub(crate) const UPSTREAM_FAILED_TAIL: &str =
-    ", but announcing failed; the next heartbeat will announce this session (details in the log).";
+pub(crate) const UPSTREAM_PAST_CAP_TAIL: &str = " greetings for this hour, so it waits for its next heartbeat, within about an hour, to show itself online; .mesh off then .mesh on does it now";
+pub(crate) const UPSTREAM_FAILED_TAIL: &str = ", but showing this session online failed; the next heartbeat will try again (details in the log).";
 
 /// What the local rnsd's latest reading says for the silent-LAN note: whether a relay is
 /// online and whether it has a LAN. `None`, no read having reached rnsd, reads as no relay
@@ -469,7 +468,7 @@ fn local_rnsd_line(
         (InterfaceState::Connected, InterfaceState::Disconnected { .. }) => {
             *lost_told = true;
             Some(format!(
-                "Lost the local rnsd ({endpoint}); redialing every {} s. Other sessions read \"no route\" until it is back.",
+                "Lost the mesh service ({endpoint}); redialing every {} s. Other sessions cannot reach this one until it is back.",
                 LOCAL_RECONNECT_WAIT.as_secs()
             ))
         }
@@ -477,7 +476,7 @@ fn local_rnsd_line(
             if std::mem::take(lost_told) =>
         {
             Some(format!(
-                "Back on the local rnsd ({endpoint}); this session announced again, and routes return as other sessions announce or when you address one."
+                "Back on the mesh service ({endpoint}); this session is online again, and other sessions become reachable as they come online or when you address one."
             ))
         }
         _ => None,
@@ -505,7 +504,7 @@ mod tests {
         let (_sender, events) = mpsc::channel(1);
         let mut local = Some(LocalWatch {
             index: 0,
-            label: "local rnsd at 127.0.0.1:37428".to_string(),
+            label: "mesh service at 127.0.0.1:37428".to_string(),
             endpoint: LocalEndpoint::Tcp("127.0.0.1:37428".parse().unwrap()),
             events,
             logged_dial_failure: None,
@@ -544,7 +543,7 @@ mod tests {
             row(runtime),
             InterfaceState::Connecting {
                 dial_failure: Some(DialFailure {
-                    reason: "rnsd did not answer".to_string(),
+                    reason: "the mesh service did not answer".to_string(),
                     advice: DialAdvice::Redialing,
                 }),
             },
@@ -583,7 +582,7 @@ mod tests {
                 reason: DisconnectReason::PeerClosed,
             }),
         );
-        assert_eq!(row(runtime), lost("rnsd closed the socket"));
+        assert_eq!(row(runtime), lost("the mesh service closed the connection"));
 
         follow_local_event(runtime, &mut local, None);
         assert!(local.is_none());
@@ -603,7 +602,7 @@ mod tests {
         let (_sender, events) = mpsc::channel(1);
         let mut local = Some(LocalWatch {
             index: 0,
-            label: "local rnsd at @rns/default".to_string(),
+            label: "mesh service at @rns/default".to_string(),
             endpoint: LocalEndpoint::Abstract("@rns/default".to_string()),
             events,
             logged_dial_failure: None,
@@ -641,11 +640,11 @@ mod tests {
             vec![
                 (
                     2,
-                    "Lost the local rnsd (@rns/default); redialing every 2 s. Other sessions read \"no route\" until it is back.".to_string()
+                    "Lost the mesh service (@rns/default); redialing every 2 s. Other sessions cannot reach this one until it is back.".to_string()
                 ),
                 (
                     7,
-                    "Back on the local rnsd (@rns/default); this session announced again, and routes return as other sessions announce or when you address one.".to_string()
+                    "Back on the mesh service (@rns/default); this session is online again, and other sessions become reachable as they come online or when you address one.".to_string()
                 ),
             ]
         );

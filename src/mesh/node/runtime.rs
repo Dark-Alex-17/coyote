@@ -541,7 +541,7 @@ impl MeshRuntime {
             Err(err) => {
                 abandon_start(transport, joined, Some(&request_handler)).await;
                 return Err(err.context(format!(
-                    "The mesh session's destination could not be registered within {}s",
+                    "The mesh session's address could not be registered within {}s",
                     SHUTDOWN_GRACE.as_secs()
                 )));
             }
@@ -563,7 +563,7 @@ impl MeshRuntime {
                 Err(_) => {
                     abandon_start(transport, joined, Some(&request_handler)).await;
                     bail!(
-                        "The mesh session's first announce for destination {} was not sent within {}s",
+                        "The mesh session did not show session address {} online within {}s",
                         hash.to_hex_string(),
                         ANNOUNCE_STAMP_GRACE.as_secs()
                     );
@@ -1661,7 +1661,7 @@ impl MeshRuntime {
             .iter()
             .any(|hash| hash.to_hex_string().eq_ignore_ascii_case(node_hex));
         format!(
-            "propagation node {}{}",
+            "mailbox server {}{}",
             short(node_hex),
             if configured { " (configured)" } else { "" }
         )
@@ -2107,7 +2107,7 @@ impl MeshRuntime {
             .await
             .map_err(|_| {
                 anyhow!(
-                    "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
+                    "The mesh transport did not show session address {} online within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                     state.hash.to_hex_string(),
                     ANNOUNCE_STAMP_GRACE.as_secs()
                 )
@@ -2143,7 +2143,7 @@ impl MeshRuntime {
         .await
         .map_err(|_| {
             anyhow!(
-                "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
+                "The mesh transport did not show session address {} online within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                 state.hash.to_hex_string(),
                 ANNOUNCE_STAMP_GRACE.as_secs()
             )
@@ -2193,7 +2193,7 @@ impl MeshRuntime {
         let mut state = self.destination.lock().await;
         if rekey.original_instance_id.as_deref() != Some(state.instance_id.as_str()) {
             bail!(
-                "The mesh session is serving instance {} rather than the forked session's instance {}, so the fork cannot take over its destination. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own destination.",
+                "The mesh session is serving instance {} rather than the forked session's instance {}, so the fork cannot take over its session address. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own session address.",
                 state.instance_id,
                 rekey.original_instance_id.as_deref().unwrap_or("(none)")
             );
@@ -2213,7 +2213,7 @@ impl MeshRuntime {
         .await
         .with_context(|| {
             format!(
-                "The fork's destination could not be registered within {}s, so the session still serves destination {}. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own destination.",
+                "The fork's session address could not be registered within {}s, so the session still serves session address {}. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own session address.",
                 REKEY_GRACE.as_secs(),
                 state.hash.to_hex_string(),
             )
