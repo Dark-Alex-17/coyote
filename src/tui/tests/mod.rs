@@ -1,6 +1,7 @@
 mod child_live;
 mod command_timing;
 mod control;
+mod grid;
 mod half_page;
 mod image_paste;
 mod key_help;
@@ -120,14 +121,14 @@ fn answered_image_prompt() -> (
     (ctx, harness, path, shot_guard)
 }
 
-struct Harness {
+pub(crate) struct Harness {
     clock: Arc<ManualClock>,
-    app: App,
+    pub(crate) app: App,
     terminal: Terminal<TestBackend>,
 }
 
 impl Harness {
-    fn new(width: u16, height: u16, config: Arc<AppConfig>, footer: FooterInfo) -> Self {
+    pub(crate) fn new(width: u16, height: u16, config: Arc<AppConfig>, footer: FooterInfo) -> Self {
         let clock = Arc::new(ManualClock::new());
         let mut app = App::new(
             Arc::clone(&clock) as Arc<dyn Clock>,
@@ -156,7 +157,7 @@ impl Harness {
     }
 
     /// A standalone harness with the control context a pop-up loads from.
-    fn with_control(width: u16, height: u16) -> Self {
+    pub(crate) fn with_control(width: u16, height: u16) -> Self {
         let mut harness = Self::standalone(width, height);
         harness.app.control = Some(Arc::new(chat_ctx()));
         harness
@@ -177,7 +178,7 @@ impl Harness {
 
     /// `TestBackend` cannot print a zero-width buffer, so the tiny
     /// screens go through `render` instead.
-    fn draw(&mut self) -> String {
+    pub(crate) fn draw(&mut self) -> String {
         self.render();
         self.terminal.backend().to_string()
     }

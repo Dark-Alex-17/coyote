@@ -12,6 +12,13 @@ use ratatui::widgets::Widget;
 /// Columns the keys take, then a blank before the labels.
 const KEY_COLUMNS: u16 = 8;
 
+/// `line`, a command written with a `.`, as the user types it under the
+/// prefix in use.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: mesh"))]
+pub(crate) fn command_line(line: &str) -> String {
+    live_prefix().spell(line)
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Action {
     /// What the row shows as its key. A single letter is also what fires
@@ -136,6 +143,8 @@ impl Widget for ActionListView<'_> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
+    use serial_test::serial;
 
     fn actions() -> ActionList {
         ActionList::new(vec![
@@ -221,5 +230,20 @@ mod tests {
             ]
         );
         assert_eq!(ActionList::default().height(30), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn a_command_line_takes_the_prefix_in_use() {
+        for (prefix, wanted) in [
+            (CommandPrefix::Dot, ".mesh status"),
+            (CommandPrefix::Slash, "/mesh status"),
+            (CommandPrefix::Both, ".mesh status"),
+        ] {
+            let live = LivePrefix::default();
+            live.store(prefix);
+            let _prefix = live_prefix_override::install(live);
+            assert_eq!(command_line(".mesh status"), wanted, "{prefix:?}");
+        }
     }
 }
