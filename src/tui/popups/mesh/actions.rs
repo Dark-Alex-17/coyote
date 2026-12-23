@@ -1,5 +1,6 @@
 //! The actions a mesh row offers, declared as static tables by the tabs and dialogs.
 
+use crate::repl::mesh::Verb;
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::actions::Action;
 use crate::tui::popups::run::PopupJob;
@@ -7,6 +8,10 @@ use crate::tui::popups::run::PopupJob;
 /// One action a row of type `R` offers: what it shows, when it applies and
 /// what it runs.
 pub(crate) struct ActionSpec<R> {
+    /// The `.mesh` verb the action runs; `None` for an action only the
+    /// screen offers.
+    #[expect(dead_code, reason = "TASK-1825: the coverage test reads it")]
+    pub(crate) verb: Option<Verb>,
     pub(crate) key: &'static str,
     pub(crate) label: &'static str,
     /// `Err` carries why the action cannot run on this row here.
@@ -39,6 +44,7 @@ mod tests {
 
     static ACTIONS: &[ActionSpec<Row>] = &[
         ActionSpec {
+            verb: Some(Verb::MessagingSend),
             key: "s",
             label: "send",
             applies: |_, _| Ok(()),
@@ -47,6 +53,7 @@ mod tests {
             danger: false,
         },
         ActionSpec {
+            verb: Some(Verb::AccessRevoke),
             key: "b",
             label: "block",
             applies: |row, _| {
@@ -61,6 +68,7 @@ mod tests {
             danger: true,
         },
         ActionSpec {
+            verb: Some(Verb::MessagingSync),
             key: "y",
             label: "sync",
             applies: |_, cx| {
