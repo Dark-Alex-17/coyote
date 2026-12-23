@@ -1,5 +1,8 @@
 use super::*;
 
+use crate::config::AppState;
+use crate::utils::create_abort_signal;
+
 pub(super) const FETCH_REFUSAL_TAIL: &str = "Nothing is fetched from a session you do not trust.";
 pub(super) const LIST_REFUSAL_TAIL: &str = "No listing is asked of a session you do not trust.";
 /// Above this many matching files a share pattern is confirmed before it is written.
@@ -38,71 +41,165 @@ pub(super) async fn request(
         MeshOutput.usage("files", "request");
         return Ok(());
     };
-    let destination = destination_hash(ctx, &args.destination)?;
-    let runtime = live(ctx)?;
+    let yes = args.yes;
+    let args = FilesRequestArgs {
+        destination: destination_hash(ctx, &args.destination)?,
+        paths: args.paths,
+        reason: args.reason,
+    };
+    let Some(pending) = request_confirm(&ctx.app, abort_signal, &args).await? else {
+        return Ok(());
+    };
+    let question = confirm_text(&pending.confirm).plain();
+    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
+        MeshOutput.say("Nothing was sent.");
+        return Ok(());
+    }
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_outcome(request_core(&cx, pending, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The access request a `.mesh files request` sends, its session already resolved.
+pub(crate) struct FilesRequestArgs {
+    pub(crate) destination: String,
+    pub(crate) paths: Vec<String>,
+    pub(crate) reason: Option<String>,
+}
+
+/// An access request that passed the contact gate and the peer's rules, waiting on the
+/// human's answer to `confirm`.
+pub(crate) struct PendingRequest {
+    pub(crate) confirm: Confirm,
+    contact: RequestContact,
+    valid: ValidAccess,
+    reason: String,
+}
+
+/// Runs the checks `.mesh files request` makes before its question, printing their
+/// progress, and returns the question with what passed them. `None` when Ctrl-C ended
+/// the announce wait, which has been said.
+pub(crate) async fn request_confirm(
+    app: &AppState,
+    abort_signal: &AbortSignal,
+    args: &FilesRequestArgs,
+) -> Result<Option<PendingRequest>> {
+    let Some(contact) = request_contact(app, &args.destination, abort_signal).await? else {
+        return Ok(None);
+    };
+    let valid = valid_request(args)?;
+    Ok(Some(PendingRequest {
+        confirm: Confirm::YesNo(
+            NoticeText::default().peer(request_question(&args.destination, &valid)),
+        ),
+        contact,
+        valid,
+        reason: args.reason.clone().unwrap_or_default(),
+    }))
+}
+
+/// Sends the access request the human said yes to.
+pub(crate) async fn request_core(
+    cx: &CoreCx<'_>,
+    pending: PendingRequest,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let PendingRequest {
+        contact,
+        valid,
+        reason,
+        ..
+    } = pending;
+    send_request(
+        cx.app,
+        cx.abort,
+        &contact.runtime,
+        contact.trusted,
+        contact.asked,
+        &valid,
+        &reason,
+    )
+    .await
+}
+
+/// The session an access request goes to, judged by the contact gate.
+struct RequestContact {
+    runtime: Arc<MeshRuntime>,
+    trusted: TrustedContact,
+    asked: bool,
+}
+
+/// The pre-flight of `.mesh files request`: the session asked of the mesh when unheard,
+/// then held to the contact gate. `None` when Ctrl-C ended the wait, which has been said.
+async fn request_contact(
+    app: &AppState,
+    destination: &str,
+    abort_signal: &AbortSignal,
+) -> Result<Option<RequestContact>> {
+    let runtime = live_runtime(app)?;
     let Some(contact) = heard_or_asked(
         &runtime,
-        &destination,
-        &request_refusal_tail(&destination, None),
+        destination,
+        &request_refusal_tail(destination, None),
         abort_signal,
     )
     .await?
     else {
-        return Ok(());
+        return Ok(None);
     };
     // The unblock is named only for a row this command did not have to ask for: one it
     // asked for may not be the identity the user had in mind.
-    let trusted = trusted_or_refused(&runtime, &destination, &contact, |verdict| {
+    let trusted = trusted_or_refused(&runtime, destination, &contact, |verdict| {
         let blocked = !contact.asked && verdict.rule == Rule::IdentityBlocked;
         request_refusal_tail(
-            &destination,
+            destination,
             blocked.then_some(contact.peer.identity_hash.as_str()),
         )
     })?;
+    Ok(Some(RequestContact {
+        runtime,
+        trusted,
+        asked: contact.asked,
+    }))
+}
+
+fn valid_request(args: &FilesRequestArgs) -> Result<ValidAccess> {
     let reason = args.reason.as_deref().unwrap_or("");
     // The id is only for the check; the send mints its own.
     let id = uuid::Uuid::new_v4().simple().to_string();
-    let valid = match validate_access(&id, args.paths, reason) {
-        Ok(valid) => valid,
+    match validate_access(&id, args.paths.clone(), reason) {
+        Ok(valid) => Ok(valid),
         Err("a path is not a wire path") => bail!(REQUEST_NOT_A_WIRE_PATH),
         Err(rule) => bail!(AccessError::Invalid(rule).to_string()),
-    };
-    let question = format!(
+    }
+}
+
+fn request_question(destination: &str, valid: &ValidAccess) -> String {
+    format!(
         "Ask {} for {} path(s): {}?",
-        short(&destination),
+        short(destination),
         valid.paths.len(),
         valid.paths.join(", ")
-    );
-    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", args.yes)? {
-        MeshOutput.say("Nothing was sent.");
-        return Ok(());
-    }
-    send_request(
-        ctx,
-        abort_signal,
-        &runtime,
-        trusted,
-        contact.asked,
-        &valid,
-        reason,
     )
-    .await
 }
 
 pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
 
 /// Links to the peer `trusted` names and sends the access request on that verdict of the
-/// contact gate; prints the outcome. `asked` says the command just asked the mesh for the
-/// unheard peer, which makes the link a first contact.
+/// contact gate, printing its progress; returns the outcome. `asked` says the command
+/// just asked the mesh for the unheard peer, which makes the link a first contact.
 async fn send_request(
-    ctx: &RequestContext,
+    app: &AppState,
     abort_signal: &AbortSignal,
     runtime: &MeshRuntime,
     trusted: TrustedContact,
     asked: bool,
     valid: &ValidAccess,
     reason: &str,
-) -> Result<()> {
+) -> Result<CoreOutcome> {
     // Owned, since `trusted` goes to the task that sends the request.
     let destination = trusted.destination().to_string();
     let destination = destination.as_str();
@@ -120,8 +217,9 @@ async fn send_request(
             return Err(session_led_or_plain(text, &who, destination));
         }
         Err(Unrouted::Interrupted) => {
-            MeshOutput.say("Request interrupted; nothing was sent.");
-            return Ok(());
+            return Ok(text_outcome(NoticeText::from(
+                "Request interrupted; nothing was sent.",
+            )));
         }
     };
     let d8 = short(destination);
@@ -135,7 +233,7 @@ async fn send_request(
     // may already be with the peer, and the task still settles an inline answer (a grant
     // remembered, a refusal's correlation and claim dropped) or leaves the correlation
     // open for a decision that comes later.
-    let mesh = Arc::clone(&ctx.app.mesh);
+    let mesh = Arc::clone(&app.mesh);
     let (to, paths, why) = (
         destination.to_string(),
         valid.paths.clone(),
@@ -154,10 +252,9 @@ async fn send_request(
     let joined = tokio::select! {
         joined = &mut handle => joined,
         _ = wait_user_interrupt(Some(abort_signal)) => {
-            MeshOutput.say(format!(
+            return Ok(text_outcome(NoticeText::from(format!(
                 "Request interrupted; it may still reach {d8}. If it does, the decision arrives as an idle line; .mesh messaging inbox lists it."
-            ));
-            return Ok(());
+            ))));
         }
     };
     let Ok(outcome) = joined else {
@@ -166,21 +263,18 @@ async fn send_request(
         );
     };
     match outcome {
-        Ok(outcome) => out_path_text(&request_outcome_line(
+        Ok(outcome) => Ok(path_outcome(request_outcome_line(
             &outcome,
             destination,
             &valid.paths,
             live_prefix(),
+        ))),
+        Err(err) => Err(quoted_access_failure(
+            err,
+            destination,
+            &runtime.who_at(destination).to_string(),
         )),
-        Err(err) => {
-            return Err(quoted_access_failure(
-                err,
-                destination,
-                &runtime.who_at(destination).to_string(),
-            ));
-        }
     }
-    Ok(())
 }
 
 pub(crate) const REQUEST_PROGRESS_FOR: &str = " for ";
@@ -249,15 +343,51 @@ pub(super) async fn fetch(
         return Ok(());
     };
     let destination = destination_hash(ctx, &args.destination)?;
-    let runtime = live(ctx)?;
+    let args = FilesFetchArgs {
+        session: typed_session(&args.destination, &destination),
+        destination,
+        path: args.path,
+        if_sha256: args.if_sha256,
+    };
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_outcome_lines(fetch_core(&cx, args, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The file a `.mesh files fetch` pulls: the session's full hash, the session as the
+/// retry names it, and the path with an optional sha256 the copy held already has.
+pub(crate) struct FilesFetchArgs {
+    pub(crate) destination: String,
+    pub(crate) session: String,
+    pub(crate) path: String,
+    pub(crate) if_sha256: Option<[u8; 32]>,
+}
+
+/// Fetches one file into the staging inbox, printing the progress lines on the way.
+pub(crate) async fn fetch_core(
+    cx: &CoreCx<'_>,
+    args: FilesFetchArgs,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let FilesFetchArgs {
+        destination,
+        session,
+        path,
+        if_sha256,
+    } = args;
+    let abort_signal = cx.abort;
+    let runtime = live_runtime(cx.app)?;
     let Some(Contact {
         peer: record,
         asked,
     }) = peer_for_contact(&runtime, &destination, FETCH_REFUSAL_TAIL, abort_signal).await?
     else {
-        return Ok(());
+        return Ok(nothing_more());
     };
-    let shown = shown_pattern(&args.path);
+    let shown = shown_pattern(&path);
     let peer = short(&destination);
     let who = runtime.who_at(&destination).to_string();
     let named = with_hash(&who, &destination);
@@ -265,11 +395,11 @@ pub(super) async fn fetch(
         runtime.memory(),
         &destination,
         &record.identity_hash,
-        &args.path,
+        &path,
         SystemTime::now(),
     ) {
         return Err(QuotingError::wrap(
-            not_shared_refusal(&named, peer, &shown, &args.path, &reason).then(
+            not_shared_refusal(&named, peer, &shown, &path, &reason).then(
                 NoticeText::from_template(
                     FETCH_ANSWERED_LOCALLY_TEMPLATE,
                     &[],
@@ -291,10 +421,9 @@ pub(super) async fn fetch(
             return Err(refusal.unwrap_or_else(|| anyhow!(text)));
         }
         Err(Unrouted::Interrupted) => {
-            out_path_text(&format!(
+            return Ok(path_outcome(format!(
                 "Fetch of `{shown}` interrupted; nothing was staged."
-            ));
-            return Ok(());
+            )));
         }
     };
     out_path_text(&format!(
@@ -303,24 +432,18 @@ pub(super) async fn fetch(
     ));
     result_follows();
     let outcome = tokio::select! {
-        outcome = runtime.fetch_file(route, &args.path, args.if_sha256) => outcome,
+        outcome = runtime.fetch_file(route, &path, if_sha256) => outcome,
         _ = wait_user_interrupt(Some(abort_signal)) => {
-            out_path_text(&format!("Fetch of `{shown}` interrupted; nothing was staged."));
-            return Ok(());
+            return Ok(path_outcome(format!("Fetch of `{shown}` interrupted; nothing was staged.")));
         }
     };
-    match outcome {
-        Ok(Fetched::Staged { path, size, sha256 }) => {
-            out_path_text(&format!(
-                "Staged `{shown}` from {named}: {size} bytes, sha256 {}, at {}.",
-                hex_lower(&sha256),
-                path.display()
-            ));
-            MeshOutput.say(
-                "The file is that session's; move it into the tree yourself if you want it there.",
-            );
-        }
-        Ok(Fetched::NotModified { .. }) => out_path_text(&format!(
+    let text = match outcome {
+        Ok(Fetched::Staged {
+            path: staged,
+            size,
+            sha256,
+        }) => staged_text(&shown, &named, size, &sha256, &staged),
+        Ok(Fetched::NotModified { .. }) => NoticeText::default().peer(format!(
             "That session's copy of `{shown}` still has the sha256 you hold; nothing was fetched."
         )),
         Ok(Fetched::NotShared) => {
@@ -328,11 +451,11 @@ pub(super) async fn fetch(
                 runtime.memory(),
                 &destination,
                 &record.identity_hash,
-                &args.path,
+                &path,
                 SystemTime::now(),
             );
             return Err(QuotingError::wrap(not_shared_refusal(
-                &named, peer, &shown, &args.path, &reason,
+                &named, peer, &shown, &path, &reason,
             )));
         }
         Ok(Fetched::InvalidPath { rule }) => {
@@ -346,7 +469,7 @@ pub(super) async fn fetch(
                 &named,
                 peer,
                 &shown,
-                &args.path,
+                &path,
                 &NotSharedReason::PeerWithoutFetch,
             )));
         }
@@ -358,19 +481,14 @@ pub(super) async fn fetch(
             | FileShareError::Corrupt
             | FileShareError::UnknownStatus),
         ) => {
-            return Err(undelivered_refusal(&named, peer, &shown, &args.path, &err));
+            return Err(undelivered_refusal(&named, peer, &shown, &path, &err));
         }
         Err(FileShareError::Transport(RequestError::LinkDropped)) => {
-            return Err(fetch_link_dropped_failure(
-                &named,
-                &typed_session(&args.destination, &destination),
-                &shown,
-                &args.path,
-            ));
+            return Err(fetch_link_dropped_failure(&named, &session, &shown, &path));
         }
         Err(err) => return Err(quoted_fetch_failure(err, &who)),
-    }
-    Ok(())
+    };
+    Ok(text_outcome(text))
 }
 
 pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
@@ -383,6 +501,19 @@ pub(crate) const FETCH_UNREACHABLE_TAIL: &str = "A fetch runs live or not at all
 /// Follows the not-shared refusal of a spent attachment `.mesh files fetch` answers
 /// without asking the session.
 pub(crate) const FETCH_ANSWERED_LOCALLY_TEMPLATE: &str = " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.";
+
+/// The two lines a staged fetch ends with: the first carries a path and is printed byte
+/// for byte, the second is this node's own and follows the prefix.
+fn staged_text(shown: &str, named: &str, size: u64, sha256: &[u8], staged: &Path) -> NoticeText {
+    NoticeText::default()
+        .peer(format!(
+            "Staged `{shown}` from {named}: {size} bytes, sha256 {}, at {}.",
+            hex_lower(sha256),
+            staged.display()
+        ))
+        .frame("\n")
+        .frame("The file is that session's; move it into the tree yourself if you want it there.")
+}
 
 /// The fetched path is quoted as it stands in each fetch refusal, since a `.vault` is a
 /// file name there and not a command.
@@ -475,41 +606,217 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         peer,
         force,
     } = args;
-    if force && peer.is_some() {
+    let peer = match peer {
+        Some(peer) => {
+            // The pattern is judged before the peer is resolved, so a bad pattern is
+            // refused as such whatever peer was typed.
+            allow_pattern_checks(&ctx.app, &pattern, force, true)?;
+            Some(peer_hash(ctx, &peer)?)
+        }
+        None => None,
+    };
+    let args = FilesAllowArgs {
+        pattern,
+        scope,
+        peer,
+        force,
+    };
+    let preview = allow_confirm(&ctx.app, &args)?;
+    if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
+        return Ok(());
+    }
+    let args = FilesAllowArgs {
+        scope: preview.scope,
+        ..args
+    };
+    say_outcome_lines(allow_apply(
+        &ctx.app,
+        args,
+        preview_consent(preview.confirm),
+    )?);
+    Ok(())
+}
+
+/// The allow rule `.mesh files allow` writes; `peer` is a resolved user or session hash.
+pub(crate) struct FilesAllowArgs {
+    pub(crate) pattern: String,
+    pub(crate) scope: WriteScope,
+    pub(crate) peer: Option<String>,
+    pub(crate) force: bool,
+}
+
+/// The preview `.mesh files allow` shows and the question it asks before a broad allow.
+pub(crate) fn allow_confirm(app: &AppState, args: &FilesAllowArgs) -> Result<SharePreview> {
+    let plan = allow_plan(app, args)?;
+    Ok(SharePreview::new(
+        &plan.matches,
+        plan.held.then(|| plan.already()),
+        plan.intent(false),
+        plan.intent(true),
+        plan.question(),
+        plan.token,
+        plan.target.write_scope(),
+    ))
+}
+
+/// Writes the allow rule when `consent` carries the token of the share files as they
+/// are now; a stale or missing token writes nothing.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
+pub(crate) async fn allow_core(
+    cx: &CoreCx<'_>,
+    args: FilesAllowArgs,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    allow_apply(cx.app, args, consent)
+}
+
+fn allow_apply(app: &AppState, args: FilesAllowArgs, consent: Consent) -> Result<CoreOutcome> {
+    let mut plan = allow_plan(app, &args)?;
+    refuse_stale_preview(&consent, &plan.token, "allow")?;
+    if plan.held {
+        return Ok(path_outcome(plan.already()));
+    }
+    let FilesAllowArgs {
+        pattern,
+        peer,
+        force,
+        ..
+    } = args;
+    let scope = plan.target.write_scope();
+    let mut changed = plan
+        .set
+        .apply(
+            Mutation::Allow {
+                pattern: pattern.clone(),
+                peer,
+            },
+            scope,
+        )
+        .map_err(quoted_share_write)?
+        .changed;
+    if force {
+        changed |= plan
+            .set
+            .apply(
+                Mutation::Override {
+                    path: pattern.clone(),
+                },
+                scope,
+            )
+            .map_err(quoted_share_write)?
+            .changed;
+    }
+    if !changed {
+        return Ok(path_outcome(plan.already()));
+    }
+    let audience = &plan.audience;
+    let mut text = NoticeText::default().peer(format!(
+        "Allowed `{pattern}` for {audience}; written to {}.",
+        plan.target.written_to()
+    ));
+    if force {
+        text = text.frame("\n").peer(format!(
+            "The built-in deny for `{pattern}` is lifted by an override in the same file."
+        ));
+    }
+    Ok(text_outcome(text))
+}
+
+/// The pattern checks `.mesh files allow` makes before it touches the node or resolves a
+/// peer. `scoped` says a `--peer` was given.
+fn allow_pattern_checks(app: &AppState, pattern: &str, force: bool, scoped: bool) -> Result<()> {
+    if force && scoped {
         bail!(
             "`--force` lifts the built-in deny for every user or session whose allow names `{pattern}`, so it cannot be scoped with `--peer`; drop `--peer` (every trusted session with a matching allow will see the file)."
         );
     }
-    if let Some(destination) = canonical_hash(&pattern) {
+    if let Some(destination) = canonical_hash(pattern) {
         bail!(
             "`.mesh files allow` takes a file pattern, not a session; to trust the session {} run `.mesh access trust session {destination}`, or scope a share to it with `--peer {destination}`.",
             short(&destination)
         );
     }
-    refuse_protected_directory_pattern(ctx, &pattern, "allow")?;
-    refuse_directory_pattern(&pattern, "share what is under it with")?;
-    validate_pattern(&pattern)?;
-    let peer = peer
-        .as_deref()
-        .map(|peer| peer_hash(ctx, peer))
-        .transpose()?;
-    if force {
-        validate_override(&pattern)?;
+    refuse_protected_directory_pattern(app, pattern, "allow")?;
+    refuse_directory_pattern(pattern, "share what is under it with")?;
+    validate_pattern(pattern)?;
+    Ok(())
+}
+
+/// What `.mesh files allow` would write and where, with the token naming that state.
+struct AllowPlan {
+    set: ShareSet,
+    target: ShareTarget,
+    matches: Breadth,
+    pattern: String,
+    audience: String,
+    force: bool,
+    held: bool,
+    token: String,
+}
+
+impl AllowPlan {
+    fn already(&self) -> String {
+        let (pattern, audience) = (&self.pattern, &self.audience);
+        format!(
+            "`{pattern}` is already allowed for {audience} in {}; nothing was changed.",
+            self.target.path.display()
+        )
     }
-    let (root, mut set, case_insensitive) = writable_share_set(ctx)?;
-    if let Some(head) = set.protected_head(&pattern) {
-        bail!(never_shared_sentence(&pattern, &head, "allow"));
+
+    fn intent(&self, dry_run: bool) -> String {
+        let (pattern, audience) = (&self.pattern, &self.audience);
+        let lift = if self.force {
+            ", and an override lifting the built-in deny for it"
+        } else {
+            ""
+        };
+        format!(
+            "{} write to {}: allow `{pattern}` for {audience}{lift}.",
+            intent_verb(dry_run),
+            self.target.written_to()
+        )
+    }
+
+    /// The question a broad allow is confirmed with; `None` for a narrow one.
+    fn question(&self) -> Option<String> {
+        let (pattern, audience) = (&self.pattern, &self.audience);
+        self.matches.broad.then(|| {
+            format!(
+                "Share {} files matching `{pattern}` with {audience}?",
+                self.matches.words
+            )
+        })
+    }
+}
+
+/// The token covers what the rule is (pattern, peer, force) and the layer and file it
+/// lands in with whether that layer holds it already, as the deny token does.
+fn allow_plan(app: &AppState, args: &FilesAllowArgs) -> Result<AllowPlan> {
+    let FilesAllowArgs {
+        pattern,
+        scope,
+        peer,
+        force,
+    } = args;
+    let force = *force;
+    allow_pattern_checks(app, pattern, force, peer.is_some())?;
+    if force {
+        validate_override(pattern)?;
+    }
+    let (root, set, case_insensitive) = writable_share_set(app)?;
+    if let Some(head) = set.protected_head(pattern) {
+        bail!(never_shared_sentence(pattern, &head, "allow"));
     }
     refuse_link_in_pattern(
         &root,
         &set,
-        &pattern,
+        pattern,
         case_insensitive,
         "allow",
         "share what is under it with",
     )?;
-    refuse_existing_directory(&root, &pattern, "share what is under it with")?;
-    let target = ShareTarget::of(&set, scope);
+    refuse_existing_directory(&root, pattern, "share what is under it with")?;
+    let target = ShareTarget::of(&set, *scope);
     refuse_symlink(&target.path)?;
     if force {
         if target.layer == Layer::Workspace {
@@ -518,7 +825,7 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 set.locations().workspace.display()
             );
         }
-        match set.builtin_denies(&pattern, case_insensitive)? {
+        match set.builtin_denies(pattern, case_insensitive)? {
             Some(BuiltinHit::ByText) => {}
             Some(BuiltinHit::ByResolution { resolved }) => {
                 let resolved = shown_pattern(&resolved);
@@ -533,14 +840,14 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 )
             }
             Some(BuiltinHit::UnresolvableLink) => {
-                bail!(dead_link_sentence(&root.join(&pattern), &pattern))
+                bail!(dead_link_sentence(&root.join(pattern), pattern))
             }
             None => bail!(
                 "`{pattern}` is not under the built-in deny, so there is nothing for `--force` to lift; drop `--force`."
             ),
         }
     } else if !pattern.contains(GLOB_METACHARACTERS) {
-        match set.builtin_denies(&pattern, case_insensitive)? {
+        match set.builtin_denies(pattern, case_insensitive)? {
             Some(BuiltinHit::ByText) => bail!(
                 "`{pattern}` is under the built-in deny, so an allow alone would share nothing; `.mesh files allow {pattern} --force --global` lifts it for this one file."
             ),
@@ -557,17 +864,12 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 )
             }
             Some(BuiltinHit::UnresolvableLink) => {
-                bail!(dead_link_sentence(&root.join(&pattern), &pattern))
+                bail!(dead_link_sentence(&root.join(pattern), pattern))
             }
             None => {}
         }
     }
-    let matches = describe_matches(&set, &pattern, &root, case_insensitive)?;
-    let audience = share_audience(peer.as_deref());
-    let already = format!(
-        "`{pattern}` is already allowed for {audience} in {}; nothing was changed.",
-        target.path.display()
-    );
+    let matches = describe_matches(&set, pattern, &root, case_insensitive)?;
     let held = layer_holds(
         &set,
         target.layer,
@@ -583,71 +885,24 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 path: pattern.clone(),
             },
         ));
-    if held {
-        out_path_text(&already);
-        return Ok(());
-    }
-    let lift = if force {
-        ", and an override lifting the built-in deny for it"
-    } else {
-        ""
-    };
-    let intent = format!(
-        "{} write to {}: allow `{pattern}` for {audience}{lift}.",
-        intent_verb(dry_run),
-        target.written_to()
-    );
-    out_path_text(&intent);
-    if dry_run {
-        out_text(DRY_RUN_NOTHING_CHANGED);
-        return Ok(());
-    }
-    if matches.broad {
-        let question = format!(
-            "Share {} files matching `{pattern}` with {audience}?",
-            matches.words
-        );
-        if !confirm_preview_or_flag(ctx.prompter.as_ref(), &intent, &question, "--yes", yes)? {
-            out_text(NOTHING_CHANGED);
-            return Ok(());
-        }
-        set = loaded_for_writing(ctx)?.1;
-    }
-    let mut changed = set
-        .apply(
-            Mutation::Allow {
-                pattern: pattern.clone(),
-                peer,
-            },
-            target.write_scope(),
-        )
-        .map_err(quoted_share_write)?
-        .changed;
-    if force {
-        changed |= set
-            .apply(
-                Mutation::Override {
-                    path: pattern.clone(),
-                },
-                target.write_scope(),
-            )
-            .map_err(quoted_share_write)?
-            .changed;
-    }
-    if !changed {
-        out_path_text(&already);
-        return Ok(());
-    }
-    out_path_text(&format!(
-        "Allowed `{pattern}` for {audience}; written to {}.",
-        target.written_to()
-    ));
-    if force {
-        out_path_text(&format!(
-            "The built-in deny for `{pattern}` is lifted by an override in the same file."
-        ));
-    }
-    Ok(())
+    let token = preview_token(&[
+        pattern,
+        peer.as_deref().unwrap_or(""),
+        &force.to_string(),
+        &format!("{:?}", target.layer),
+        &target.path.display().to_string(),
+        &held.to_string(),
+    ]);
+    Ok(AllowPlan {
+        set,
+        target,
+        matches,
+        pattern: pattern.clone(),
+        audience: share_audience(peer.as_deref()),
+        force,
+        held,
+        token,
+    })
 }
 
 /// `.mesh files deny <pattern>`: a deny rule, which no allow in either file gets past. A hash
@@ -669,83 +924,172 @@ pub(super) fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         dry_run,
         ..
     } = args;
-    if let Some(destination) = canonical_hash(&pattern) {
+    let args = FilesDenyArgs { pattern, scope };
+    let preview = deny_confirm(&ctx.app, &args)?;
+    if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
+        return Ok(());
+    }
+    let args = FilesDenyArgs {
+        scope: preview.scope,
+        ..args
+    };
+    say_outcome(deny_apply(
+        &ctx.app,
+        args,
+        preview_consent(preview.confirm),
+    )?);
+    Ok(())
+}
+
+/// The deny rule `.mesh files deny` writes.
+pub(crate) struct FilesDenyArgs {
+    pub(crate) pattern: String,
+    pub(crate) scope: WriteScope,
+}
+
+/// The preview `.mesh files deny` shows and the question it asks before a broad deny.
+pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<SharePreview> {
+    let plan = deny_plan(app, args)?;
+    Ok(SharePreview::new(
+        &plan.matches,
+        plan.held.then(|| plan.already()),
+        plan.intent(false),
+        plan.intent(true),
+        plan.question(),
+        plan.token,
+        plan.target.write_scope(),
+    ))
+}
+
+/// Writes the deny rule when `consent` carries the token of the share files as they are
+/// now; a stale or missing token writes nothing.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
+pub(crate) async fn deny_core(
+    cx: &CoreCx<'_>,
+    args: FilesDenyArgs,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    deny_apply(cx.app, args, consent)
+}
+
+fn deny_apply(app: &AppState, args: FilesDenyArgs, consent: Consent) -> Result<CoreOutcome> {
+    let mut plan = deny_plan(app, &args)?;
+    refuse_stale_preview(&consent, &plan.token, "deny")?;
+    if plan.held {
+        return Ok(path_outcome(plan.already()));
+    }
+    let pattern = args.pattern;
+    let applied = plan
+        .set
+        .apply(
+            Mutation::Deny {
+                pattern: pattern.clone(),
+            },
+            plan.target.write_scope(),
+        )
+        .map_err(quoted_share_write)?;
+    Ok(path_outcome(if applied.changed {
+        format!(
+            "Denied `{pattern}` to every session; written to {}.",
+            plan.target.written_to()
+        )
+    } else {
+        plan.already()
+    }))
+}
+
+/// What `.mesh files deny` would write and where, with the token naming that state.
+struct DenyPlan {
+    set: ShareSet,
+    target: ShareTarget,
+    matches: Breadth,
+    pattern: String,
+    held: bool,
+    token: String,
+}
+
+impl DenyPlan {
+    fn already(&self) -> String {
+        let pattern = &self.pattern;
+        format!(
+            "`{pattern}` is already denied to every session in {}; nothing was changed.",
+            self.target.path.display()
+        )
+    }
+
+    fn intent(&self, dry_run: bool) -> String {
+        let pattern = &self.pattern;
+        format!(
+            "{} write to {}: deny `{pattern}` to every session.",
+            intent_verb(dry_run),
+            self.target.written_to()
+        )
+    }
+
+    /// The question a broad deny is confirmed with; `None` for a narrow one.
+    fn question(&self) -> Option<String> {
+        let pattern = &self.pattern;
+        self.matches.broad.then(|| {
+            format!(
+                "Deny {} files matching `{pattern}` to every session?",
+                self.matches.words
+            )
+        })
+    }
+}
+
+/// The token covers the pattern, the layer and file the rule lands in and whether that
+/// layer holds it already, rather than the scope flag, so a core handed the layer the
+/// preview resolved reads the same state. The match count stays out: files coming and
+/// going under the root while the prompt is open do not change the share list.
+fn deny_plan(app: &AppState, args: &FilesDenyArgs) -> Result<DenyPlan> {
+    let pattern = &args.pattern;
+    if let Some(destination) = canonical_hash(pattern) {
         bail!(
             "`.mesh files deny` takes a file pattern, not a session; to refuse the session {} run `.mesh access block session {destination}`.",
             short(&destination)
         );
     }
-    refuse_protected_directory_pattern(ctx, &pattern, "deny")?;
-    refuse_directory_pattern(&pattern, "keep what is under it back with")?;
-    validate_pattern(&pattern)?;
-    let (root, mut set, case_insensitive) = writable_share_set(ctx)?;
-    if let Some(head) = set.protected_head(&pattern) {
-        bail!(never_shared_sentence(&pattern, &head, "deny"));
+    refuse_protected_directory_pattern(app, pattern, "deny")?;
+    refuse_directory_pattern(pattern, "keep what is under it back with")?;
+    validate_pattern(pattern)?;
+    let (root, set, case_insensitive) = writable_share_set(app)?;
+    if let Some(head) = set.protected_head(pattern) {
+        bail!(never_shared_sentence(pattern, &head, "deny"));
     }
     refuse_link_in_pattern(
         &root,
         &set,
-        &pattern,
+        pattern,
         case_insensitive,
         "deny",
         "keep what is under it back with",
     )?;
-    refuse_existing_directory(&root, &pattern, "keep what is under it back with")?;
-    let target = ShareTarget::of(&set, scope);
+    refuse_existing_directory(&root, pattern, "keep what is under it back with")?;
+    let target = ShareTarget::of(&set, args.scope);
     refuse_symlink(&target.path)?;
-    let matches = describe_matches(&set, &pattern, &root, case_insensitive)?;
-    let already = format!(
-        "`{pattern}` is already denied to every session in {}; nothing was changed.",
-        target.path.display()
-    );
-    if layer_holds(
+    let matches = describe_matches(&set, pattern, &root, case_insensitive)?;
+    let held = layer_holds(
         &set,
         target.layer,
         &RawKind::Deny {
             pattern: pattern.clone(),
         },
-    ) {
-        out_path_text(&already);
-        return Ok(());
-    }
-    let intent = format!(
-        "{} write to {}: deny `{pattern}` to every session.",
-        intent_verb(dry_run),
-        target.written_to()
     );
-    out_path_text(&intent);
-    if dry_run {
-        out_text(DRY_RUN_NOTHING_CHANGED);
-        return Ok(());
-    }
-    if matches.broad {
-        let question = format!(
-            "Deny {} files matching `{pattern}` to every session?",
-            matches.words
-        );
-        if !confirm_preview_or_flag(ctx.prompter.as_ref(), &intent, &question, "--yes", yes)? {
-            out_text(NOTHING_CHANGED);
-            return Ok(());
-        }
-        set = loaded_for_writing(ctx)?.1;
-    }
-    let applied = set
-        .apply(
-            Mutation::Deny {
-                pattern: pattern.clone(),
-            },
-            target.write_scope(),
-        )
-        .map_err(quoted_share_write)?;
-    if applied.changed {
-        out_path_text(&format!(
-            "Denied `{pattern}` to every session; written to {}.",
-            target.written_to()
-        ));
-    } else {
-        out_path_text(&already);
-    }
-    Ok(())
+    let token = preview_token(&[
+        pattern,
+        &format!("{:?}", target.layer),
+        &target.path.display().to_string(),
+        &held.to_string(),
+    ]);
+    Ok(DenyPlan {
+        set,
+        target,
+        matches,
+        pattern: pattern.clone(),
+        held,
+        token,
+    })
 }
 
 /// `.mesh files unshare <pattern>`: removes every rule whose text is `pattern`, allow, deny or
@@ -769,85 +1113,286 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         dry_run,
         ..
     } = args;
-    refuse_directory_pattern(&pattern, "name what is under it with")?;
-    validate_pattern(&pattern)?;
-    let (root, mut set, case_insensitive) = writable_share_set(ctx)?;
-    let locations = set.locations().clone();
-    let path_of = |layer: Layer| match layer {
-        Layer::Global => locations.global.display(),
-        Layer::Workspace => locations.workspace.display(),
-    };
+    let args = FilesUnshareArgs { pattern, scope };
+    let preview = unshare_confirm(&ctx.app, &args)?;
+    if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
+        return Ok(());
+    }
+    match unshare_apply(&ctx.app, args, preview_consent(preview.confirm)) {
+        Ok(outcome) => {
+            say_outcome_lines(outcome);
+            Ok(())
+        }
+        Err(err) => match err.downcast::<UnsharePartlyDone>() {
+            Ok(partly) => {
+                for line in &partly.removed {
+                    out_path_text(line);
+                }
+                Err(partly.err)
+            }
+            Err(err) => Err(err),
+        },
+    }
+}
+
+/// The pattern `.mesh files unshare` removes, and the file the flag points it at.
+pub(crate) struct FilesUnshareArgs {
+    pub(crate) pattern: String,
+    pub(crate) scope: WriteScope,
+}
+
+/// The preview `.mesh files unshare` shows and the question it asks before more than one
+/// rule or a broad pattern goes.
+pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result<SharePreview> {
+    let plan = unshare_plan(app, args)?;
+    Ok(SharePreview::new(
+        &plan.matches,
+        None,
+        plan.preview(false),
+        plan.preview(true),
+        plan.question(),
+        plan.state.token,
+        args.scope,
+    ))
+}
+
+/// Removes the rules when `consent` carries the token of the share files as they are
+/// now; a stale or missing token removes nothing.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
+pub(crate) async fn unshare_core(
+    cx: &CoreCx<'_>,
+    args: FilesUnshareArgs,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    unshare_apply(cx.app, args, consent)
+}
+
+/// The token is checked before anything else is judged, so a holder that went or came
+/// while the prompt was open reads as a changed share list. The rest was judged when
+/// the token was handed out, against the same holders. A write that fails after an
+/// earlier layer was edited returns `UnsharePartlyDone`.
+fn unshare_apply(app: &AppState, args: FilesUnshareArgs, consent: Consent) -> Result<CoreOutcome> {
+    let mut state = unshare_state(app, &args)?;
+    refuse_stale_preview(&consent, &state.token, "unshare")?;
+    let pattern = args.pattern;
+    let mut removed: Vec<String> = Vec::new();
+    for layer in state.layers.clone() {
+        let kinds = kind_list(&state.held_in(layer));
+        let file = state.file(layer);
+        let scope = match layer {
+            Layer::Global => WriteScope::Global,
+            Layer::Workspace => WriteScope::Workspace,
+        };
+        if let Err(err) = state.set.apply(
+            Mutation::Unshare {
+                pattern: pattern.clone(),
+            },
+            scope,
+        ) {
+            let err = quoted_share_write(err);
+            if removed.is_empty() {
+                return Err(err);
+            }
+            return Err(anyhow::Error::new(UnsharePartlyDone { removed, err }));
+        }
+        removed.push(format!("Removed the {kinds} for `{pattern}` from {file}."));
+    }
+    Ok(path_outcome(removed.join("\n")))
+}
+
+/// An unshare that edited one file and failed on the next: `removed` holds the line for
+/// each removal already written, which is said before `err`. Display and source pass
+/// straight through to `err`.
+#[derive(Debug)]
+pub(crate) struct UnsharePartlyDone {
+    pub(crate) removed: Vec<String>,
+    pub(crate) err: anyhow::Error,
+}
+
+impl std::fmt::Display for UnsharePartlyDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.err, f)
+    }
+}
+
+impl std::error::Error for UnsharePartlyDone {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.err.chain().nth(1)
+    }
+}
+
+/// The share files as `.mesh files unshare` reads them: every holder of the pattern, the
+/// layers it would edit, and the token naming both.
+struct UnshareState {
+    root: PathBuf,
+    set: ShareSet,
+    case_insensitive: bool,
+    holders: Vec<ShareHolder>,
+    layers: Vec<Layer>,
+    token: String,
+}
+
+impl UnshareState {
+    fn held_in(&self, layer: Layer) -> Vec<&ShareHolder> {
+        self.holders
+            .iter()
+            .filter(|holder| holder.layer == layer)
+            .collect()
+    }
+
+    fn file(&self, layer: Layer) -> String {
+        let locations = self.set.locations();
+        match layer {
+            Layer::Global => locations.global.display().to_string(),
+            Layer::Workspace => locations.workspace.display().to_string(),
+        }
+    }
+}
+
+/// Every layer holding the pattern, narrowed to the one a flag names.
+fn unshare_state(app: &AppState, args: &FilesUnshareArgs) -> Result<UnshareState> {
+    let pattern = &args.pattern;
+    refuse_directory_pattern(pattern, "name what is under it with")?;
+    validate_pattern(pattern)?;
+    let (root, set, case_insensitive) = writable_share_set(app)?;
+    let holders = share_holders(&set, pattern);
+    let layers: Vec<Layer> = [Layer::Global, Layer::Workspace]
+        .into_iter()
+        .filter(|layer| holders.iter().any(|holder| holder.layer == *layer))
+        .filter(|layer| match args.scope {
+            WriteScope::Global => *layer == Layer::Global,
+            WriteScope::Workspace => *layer == Layer::Workspace,
+            WriteScope::Auto => true,
+        })
+        .collect();
+    let token = preview_token(&[pattern, &format!("{holders:?}"), &format!("{layers:?}")]);
+    Ok(UnshareState {
+        root,
+        set,
+        case_insensitive,
+        holders,
+        layers,
+        token,
+    })
+}
+
+/// What `.mesh files unshare` would remove, judged against the share files as they stand.
+struct UnsharePlan {
+    state: UnshareState,
+    matches: Breadth,
+    pattern: String,
+    /// The holders listed one per line, when more than one rule would go.
+    held_by: Vec<String>,
+    /// The kinds each edited file loses, and the file.
+    removals: Vec<(String, String)>,
+    total: usize,
+}
+
+impl UnsharePlan {
+    fn preview(&self, dry_run: bool) -> String {
+        let pattern = &self.pattern;
+        let mut shown = self.held_by.clone();
+        for (kinds, file) in &self.removals {
+            shown.push(format!(
+                "{} remove the {kinds} for `{pattern}` from {file}.",
+                intent_verb(dry_run)
+            ));
+        }
+        shown.join("\n")
+    }
+
+    /// The question asked before more than one rule or a broad pattern goes; `None` when
+    /// one narrow rule goes unasked.
+    fn question(&self) -> Option<String> {
+        let (pattern, total) = (&self.pattern, self.total);
+        if total <= 1 && !self.matches.broad {
+            return None;
+        }
+        let breadth = if self.matches.broad {
+            format!(" ({} files)", self.matches.words)
+        } else {
+            String::new()
+        };
+        Some(match self.removals.as_slice() {
+            [(kinds, file)] if total == 1 => {
+                format!("Remove the {kinds} for `{pattern}`{breadth} from {file}?")
+            }
+            _ => format!("Remove all {total} rules for `{pattern}`{breadth}?"),
+        })
+    }
+}
+
+fn unshare_plan(app: &AppState, args: &FilesUnshareArgs) -> Result<UnsharePlan> {
+    let pattern = &args.pattern;
+    let state = unshare_state(app, args)?;
     let flag_of = |layer: Layer| match layer {
         Layer::Global => "--global",
         Layer::Workspace => "--workspace",
     };
-    let holders = share_holders(&set, &pattern);
-    let mut targets: Vec<(Layer, Vec<&ShareHolder>)> = [Layer::Global, Layer::Workspace]
+    let Some(first_layer) = [Layer::Global, Layer::Workspace]
         .into_iter()
-        .filter_map(|layer| {
-            let held: Vec<&ShareHolder> = holders
-                .iter()
-                .filter(|holder| holder.layer == layer)
-                .collect();
-            (!held.is_empty()).then_some((layer, held))
-        })
-        .collect();
-    let Some((first_layer, first_held)) = targets.first().cloned() else {
+        .find(|layer| !state.held_in(*layer).is_empty())
+    else {
         return Err(no_share_rule(
-            &pattern,
-            path_of(Layer::Global),
-            path_of(Layer::Workspace),
+            pattern,
+            state.file(Layer::Global),
+            state.file(Layer::Workspace),
         ));
     };
-    match scope {
+    let held_by_layer = |layer: Layer| !state.held_in(layer).is_empty();
+    match args.scope {
         WriteScope::Global | WriteScope::Workspace => {
-            let picked = match scope {
+            let picked = match args.scope {
                 WriteScope::Workspace => Layer::Workspace,
                 _ => Layer::Global,
             };
-            if !targets.iter().any(|(held, _)| *held == picked) {
+            if !held_by_layer(picked) {
                 return Err(held_elsewhere(
-                    &pattern,
-                    &path_of(first_layer).to_string(),
-                    &kind_list(&first_held),
+                    pattern,
+                    &state.file(first_layer),
+                    &kind_list(&state.held_in(first_layer)),
                     NoticeText::default()
                         .frame(", not by ")
-                        .peer(path_of(picked).to_string()),
+                        .peer(state.file(picked)),
                     flag_of(first_layer),
                 ));
             }
-            targets.retain(|(held, _)| *held == picked);
         }
         WriteScope::Auto => {
-            let reach = set.write_target(WriteScope::Auto);
-            if !targets.iter().any(|(held, _)| *held == reach) {
+            let reach = state.set.write_target(WriteScope::Auto);
+            if !held_by_layer(reach) {
                 return Err(held_elsewhere(
-                    &pattern,
-                    &path_of(first_layer).to_string(),
-                    &kind_list(&first_held),
+                    pattern,
+                    &state.file(first_layer),
+                    &kind_list(&state.held_in(first_layer)),
                     NoticeText::default()
                         .frame("; without a flag `.mesh files unshare` edits ")
-                        .peer(path_of(reach).to_string())
+                        .peer(state.file(reach))
                         .frame(", which does not hold it"),
                     flag_of(first_layer),
                 ));
             }
         }
     }
-    for (layer, _) in &targets {
+    let locations = state.set.locations();
+    for layer in &state.layers {
         refuse_symlink(match layer {
             Layer::Global => &locations.global,
             Layer::Workspace => &locations.workspace,
         })?;
     }
-    let total: usize = targets.iter().map(|(_, held)| held.len()).sum();
-    let matches = describe_matches(&set, &pattern, &root, case_insensitive)?;
-    let mut shown = Vec::new();
+    let total: usize = state
+        .layers
+        .iter()
+        .map(|layer| state.held_in(*layer).len())
+        .sum();
+    let matches = describe_matches(&state.set, pattern, &state.root, state.case_insensitive)?;
+    let mut held_by = Vec::new();
     if total > 1 {
-        shown.push(format!("`{pattern}` is held by:"));
-        let namer = ctx.app.mesh.namer();
-        for (layer, held) in &targets {
-            for holder in held {
+        held_by.push(format!("`{pattern}` is held by:"));
+        let namer = app.mesh.namer();
+        for layer in &state.layers {
+            for holder in state.held_in(*layer) {
                 let scope = match &holder.peer {
                     None if holder.kind == "allow" => " (every trusted session)".to_string(),
                     None => String::new(),
@@ -855,7 +1400,7 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                         format!(
                             " (only {})",
                             rule_peer_name(&namer, hash, &|hash: &str| {
-                                ctx.app.mesh.identity_at(hash)
+                                app.mesh.identity_at(hash)
                             })
                         )
                     }
@@ -863,68 +1408,27 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                         format!(" (scoped to no user or session: `{}`)", shown_pattern(text))
                     }
                 };
-                shown.push(format!("  {}{scope} in {}", holder.kind, path_of(*layer)));
+                held_by.push(format!(
+                    "  {}{scope} in {}",
+                    holder.kind,
+                    state.file(*layer)
+                ));
             }
         }
     }
-    for (layer, held) in &targets {
-        shown.push(format!(
-            "{} remove the {} for `{pattern}` from {}.",
-            intent_verb(dry_run),
-            kind_list(held),
-            path_of(*layer)
-        ));
-    }
-    let shown = shown.join("\n");
-    out_path_text(&shown);
-    if dry_run {
-        out_text(DRY_RUN_NOTHING_CHANGED);
-        return Ok(());
-    }
-    if total > 1 || matches.broad {
-        let breadth = if matches.broad {
-            format!(" ({} files)", matches.words)
-        } else {
-            String::new()
-        };
-        let question = match targets.as_slice() {
-            [(layer, held)] if total == 1 => format!(
-                "Remove the {} for `{pattern}`{breadth} from {}?",
-                kind_list(held),
-                path_of(*layer)
-            ),
-            _ => format!("Remove all {total} rules for `{pattern}`{breadth}?"),
-        };
-        if !confirm_preview_or_flag(ctx.prompter.as_ref(), &shown, &question, "--yes", yes)? {
-            out_text(NOTHING_CHANGED);
-            return Ok(());
-        }
-        set = loaded_for_writing(ctx)?.1;
-        if share_holders(&set, &pattern) != holders {
-            bail!(
-                "The share list changed while the prompt was open; run `.mesh files unshare` again."
-            );
-        }
-    }
-    for (layer, held) in &targets {
-        let scope = match layer {
-            Layer::Global => WriteScope::Global,
-            Layer::Workspace => WriteScope::Workspace,
-        };
-        set.apply(
-            Mutation::Unshare {
-                pattern: pattern.clone(),
-            },
-            scope,
-        )
-        .map_err(quoted_share_write)?;
-        out_path_text(&format!(
-            "Removed the {} for `{pattern}` from {}.",
-            kind_list(held),
-            path_of(*layer)
-        ));
-    }
-    Ok(())
+    let removals = state
+        .layers
+        .iter()
+        .map(|layer| (kind_list(&state.held_in(*layer)), state.file(*layer)))
+        .collect();
+    Ok(UnsharePlan {
+        state,
+        matches,
+        pattern: pattern.clone(),
+        held_by,
+        removals,
+        total,
+    })
 }
 
 /// `.mesh files list`: the rules as the two files hold them, or with `--effective` the files
@@ -939,34 +1443,93 @@ pub(super) async fn files_list(
     rest: Option<&str>,
 ) -> Result<()> {
     let args = parse_mutation_args(rest.unwrap_or(""), "files", "list")?;
-    let Some(token) = args.positional.first() else {
-        if args.prefix.is_some() || args.next.is_some() {
-            bail!(
-                "`--prefix` and `--next` narrow what a session shares with you: run `.mesh files list <session> --prefix <path>`. Nothing was listed."
-            );
+    let listing = match args.positional.first() {
+        None => {
+            if args.prefix.is_some() || args.next.is_some() {
+                bail!(
+                    "`--prefix` and `--next` narrow what a session shares with you: run `.mesh files list <session> --prefix <path>`. Nothing was listed."
+                );
+            }
+            if args.all && !args.effective {
+                bail!(
+                    "`--all` works with `--effective`: run `.mesh files list --effective --all`."
+                );
+            }
+            FilesListArgs::Own {
+                peer: args
+                    .peer
+                    .as_deref()
+                    .map(|peer| peer_hash(ctx, peer))
+                    .transpose()?,
+                effective: args.effective,
+                all: args.all,
+            }
         }
-        return shares(ctx, &args);
+        Some(token) => {
+            if token.contains(GLOB_METACHARACTERS) && names_no_one(ctx, token) {
+                return Err(QuotingError::wrap(
+                    NoticeText::default().frame("'").peer(token.as_str()).frame(
+                        "' is a file pattern, not a session. `.mesh files list` shows what you share; `.mesh files list <session> --prefix <path>` narrows what a session shares with you. Nothing was listed.",
+                    ),
+                ));
+            }
+            if args.peer.is_some() || args.effective || args.all {
+                bail!(
+                    "`.mesh files list <session>` asks that session which files it shares with you; `--peer`, `--effective` and `--all` read your own share rules, so run them without the session, as in `.mesh files list --effective --peer <who>`. Nothing was listed."
+                );
+            }
+            let destination = destination_hash(ctx, token)?;
+            FilesListArgs::Remote(RemoteListArgs {
+                session: typed_session(token, &destination),
+                destination,
+                prefix: args.prefix.clone(),
+                cursor: args.next.clone(),
+            })
+        }
     };
-    if token.contains(GLOB_METACHARACTERS) && names_no_one(ctx, token) {
-        return Err(QuotingError::wrap(
-            NoticeText::default().frame("'").peer(token.as_str()).frame(
-                "' is a file pattern, not a session. `.mesh files list` shows what you share; `.mesh files list <session> --prefix <path>` narrows what a session shares with you. Nothing was listed.",
-            ),
-        ));
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_outcome(list_core(&cx, listing, Consent::Yes).await?);
+    Ok(())
+}
+
+/// What `.mesh files list` lists: your own share rules, or what a session shares with you.
+pub(crate) enum FilesListArgs {
+    /// The rules, or with `effective` the files they resolve to; `peer` is a resolved
+    /// user or session hash the listing is scoped to.
+    Own {
+        peer: Option<String>,
+        effective: bool,
+        all: bool,
+    },
+    Remote(RemoteListArgs),
+}
+
+/// One page of a session's listing: its full hash, the session as the next command
+/// names it, and the prefix and cursor that narrow the page.
+pub(crate) struct RemoteListArgs {
+    pub(crate) destination: String,
+    pub(crate) session: String,
+    pub(crate) prefix: Option<String>,
+    pub(crate) cursor: Option<String>,
+}
+
+/// Lists the share rules or a session's files; a live listing prints its progress first.
+pub(crate) async fn list_core(
+    cx: &CoreCx<'_>,
+    args: FilesListArgs,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    match args {
+        FilesListArgs::Own {
+            peer,
+            effective,
+            all,
+        } => shares(cx.app, peer, effective, all),
+        FilesListArgs::Remote(remote) => list_remote(cx.app, cx.abort, remote).await,
     }
-    if args.peer.is_some() || args.effective || args.all {
-        bail!(
-            "`.mesh files list <session>` asks that session which files it shares with you; `--peer`, `--effective` and `--all` read your own share rules, so run them without the session, as in `.mesh files list --effective --peer <who>`. Nothing was listed."
-        );
-    }
-    list_remote(
-        ctx,
-        abort_signal,
-        token,
-        args.prefix.as_deref(),
-        args.next.as_deref(),
-    )
-    .await
 }
 
 /// Whether `token` resolves to no session and no name you know is spelled so. A name
@@ -987,20 +1550,24 @@ fn names_no_one(ctx: &RequestContext, token: &str) -> bool {
 /// a trusted session shares with you, as mesh__list reads it. The paths are that
 /// session's own text, quoted as they stand; nothing is fetched.
 async fn list_remote(
-    ctx: &RequestContext,
+    app: &AppState,
     abort_signal: &AbortSignal,
-    token: &str,
-    prefix: Option<&str>,
-    cursor: Option<&str>,
-) -> Result<()> {
-    let destination = destination_hash(ctx, token)?;
-    let runtime = live(ctx)?;
+    args: RemoteListArgs,
+) -> Result<CoreOutcome> {
+    let RemoteListArgs {
+        destination,
+        session,
+        prefix,
+        cursor,
+    } = args;
+    let (prefix, cursor) = (prefix.as_deref(), cursor.as_deref());
+    let runtime = live_runtime(app)?;
     let Some(Contact {
         peer: record,
         asked,
     }) = peer_for_contact(&runtime, &destination, LIST_REFUSAL_TAIL, abort_signal).await?
     else {
-        return Ok(());
+        return Ok(nothing_more());
     };
     let peer = short(&destination);
     let who = runtime.who_at(&destination).to_string();
@@ -1016,8 +1583,9 @@ async fn list_remote(
             return Err(session_led_or_plain(text, &who, &destination));
         }
         Err(Unrouted::Interrupted) => {
-            out_text("Listing interrupted; nothing was listed.");
-            return Ok(());
+            return Ok(text_outcome(NoticeText::from(
+                "Listing interrupted; nothing was listed.",
+            )));
         }
     };
     let progress = NoticeText::from_template(LIST_PROGRESS_TEMPLATE, &[], &[("named", &named)]);
@@ -1026,8 +1594,7 @@ async fn list_remote(
     let outcome = tokio::select! {
         outcome = runtime.list_shares(route, prefix, cursor) => outcome,
         _ = wait_user_interrupt(Some(abort_signal)) => {
-            out_text("Listing interrupted; nothing was listed.");
-            return Ok(());
+            return Ok(text_outcome(NoticeText::from("Listing interrupted; nothing was listed.")));
         }
     };
     let page = match outcome {
@@ -1052,10 +1619,7 @@ async fn list_remote(
             )));
         }
         Err(FileShareError::Transport(RequestError::LinkDropped)) => {
-            let mut retry = NoticeText::from(format!(
-                ".mesh files list {}",
-                typed_session(token, &destination)
-            ));
+            let mut retry = NoticeText::from(format!(".mesh files list {session}"));
             if let Some(prefix) = prefix {
                 retry = retry.frame(" --prefix ").peer(shown_pattern(prefix));
             }
@@ -1070,9 +1634,7 @@ async fn list_remote(
         }
         Err(err) => return Err(quoted_fetch_failure(err, &who)),
     };
-    let spelled = typed_session(token, &destination);
-    MeshOutput.say(listed_page(&page, &named, &spelled, prefix));
-    Ok(())
+    Ok(text_outcome(listed_page(&page, &named, &session, prefix)))
 }
 
 pub(crate) const LIST_PROGRESS_TEMPLATE: &str =
@@ -1137,20 +1699,15 @@ pub(super) fn listed_page(
     ))
 }
 
-pub(super) fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
-    if args.all && !args.effective {
-        bail!("`--all` works with `--effective`: run `.mesh files list --effective --all`.");
-    }
-    let peer = args
-        .peer
-        .as_deref()
-        .map(|peer| peer_hash(ctx, peer))
-        .transpose()?;
-    let (root, set) = share_set(ctx)?;
+/// Your own share rules, or with `effective` the files they resolve to. A share file
+/// refused at load is a warning, as is a rule set that cannot be compiled.
+fn shares(app: &AppState, peer: Option<String>, effective: bool, all: bool) -> Result<CoreOutcome> {
+    let (root, set) = share_set_of(app)?;
     if let Some(refusal) = set.refusal() {
-        err_path_text(&shown_refusal(refusal));
-        out_text("Nothing is shared until it is fixed.");
-        return Ok(());
+        return Ok(CoreOutcome {
+            text: NoticeText::from("Nothing is shared until it is fixed."),
+            warnings: vec![NoticeText::default().peer(shown_refusal(refusal))],
+        });
     }
     let peer_ref = match peer.as_deref() {
         Some(hash) => PeerRef {
@@ -1159,11 +1716,13 @@ pub(super) fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
         },
         None => PeerRef::unscoped(),
     };
-    let text = if args.effective {
-        let case = root_case(ctx, &root)?;
+    let text = if effective {
+        let case = root_case_of(app, &root)?;
         if let Err(err) = set.rules(&peer_ref, case.unwrap_or(false)) {
-            err_path_text(&shown_refusal(&format!("{err:#}")));
-            return Ok(());
+            return Ok(CoreOutcome {
+                text: NoticeText::default(),
+                warnings: vec![NoticeText::default().peer(shown_refusal(&format!("{err:#}")))],
+            });
         }
         render_effective_shares(
             &set,
@@ -1171,7 +1730,7 @@ pub(super) fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
             &share_audience(peer.as_deref()),
             &root,
             case,
-            args.all,
+            all,
             DEFAULT_LIST_WALK_BOUND,
         )
     } else {
@@ -1179,13 +1738,12 @@ pub(super) fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
             &set,
             &peer_ref,
             peer.as_deref(),
-            &ctx.app.mesh.namer(),
-            &|hash: &str| ctx.app.mesh.identity_at(hash),
-            ctx.command_prefix(),
+            &app.mesh.namer(),
+            &|hash: &str| app.mesh.identity_at(hash),
+            app.config.command_prefix,
         )
     };
-    out_path_text(&text);
-    Ok(())
+    Ok(path_outcome(text))
 }
 
 /// `.mesh files grant <id>`: lets the peer behind an access request read what it asked for,
@@ -1218,15 +1776,49 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         );
     }
     let scope = scope_flag(&args, "grant")?;
-    let runtime = live(ctx)?;
+    let id = open_request_id(ctx, id)?;
+    let args = FilesGrantArgs {
+        id,
+        standing: args.standing,
+        scope,
+        ttl: args.for_,
+    };
+    // The REPL hands `.mesh files grant` no Ctrl-C, and its core never reads one.
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    say_outcome(grant_core(&cx, args, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The grant `.mesh files grant` sends: the request's full id, and either a one-off grant
+/// lasting `ttl` (the default length when `None`) or with `standing` an allow rule per
+/// path written to the file `scope` names.
+pub(crate) struct FilesGrantArgs {
+    pub(crate) id: String,
+    pub(crate) standing: bool,
+    pub(crate) scope: WriteScope,
+    pub(crate) ttl: Option<Duration>,
+}
+
+/// Grants the access request, printing what it will write or send before the wait.
+pub(crate) async fn grant_core(
+    cx: &CoreCx<'_>,
+    args: FilesGrantArgs,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let app = cx.app;
+    let runtime = live_runtime(app)?;
     let now = SystemTime::now();
-    ctx.app.mesh.sweep_expired_pending(now);
-    let record = open_access_request(ctx, id, now)?;
+    app.mesh.sweep_expired_pending(now);
+    let record = open_access_request_of(app, &args.id, now)?;
     let id = &record.id;
-    refuse_unservable(ctx, &runtime, id, &record)?;
+    refuse_unservable(app, &runtime, id, &record)?;
     let target = args
         .standing
-        .then(|| loaded_for_writing(ctx).map(|(_, set)| ShareTarget::of(&set, scope)))
+        .then(|| loaded_for_writing(app).map(|(_, set)| ShareTarget::of(&set, args.scope)))
         .transpose()?;
     let kind = match &target {
         Some(target) => {
@@ -1245,18 +1837,16 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
                 "Paths asked for: {}.",
                 listed_paths(&record.paths)
             ));
-            GrantKind::OneOff { ttl: args.for_ }
+            GrantKind::OneOff { ttl: args.ttl }
         }
     };
     MeshOutput.say(sending_notice(
-        &ctx.app
-            .mesh
+        &app.mesh
             .who(&record.peer_identity, &record.peer_destination),
         &record.peer_destination,
     ));
     result_follows();
-    let report = ctx
-        .app
+    let report = app
         .mesh
         .access()
         .grant(id, kind)
@@ -1267,14 +1857,13 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         (None, Some(expires)) => format!(" until {}, each fetchable once", rfc3339_utc(expires)),
         (None, None) => String::new(),
     };
-    out_text(&format!(
+    Ok(text_outcome(NoticeText::from(format!(
         "Granted {}: {} for {}{tail} (via {}).",
         short(&report.id),
         plural(report.path_count, "path", "paths"),
         short(&report.peer_destination),
         via_text(report.via)
-    ));
-    Ok(())
+    ))))
 }
 
 /// `.mesh files refuse <id>`: tells the peer no; nothing is written.
@@ -1287,27 +1876,59 @@ pub(super) async fn refuse(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     if let Some(token) = split_tokens(flags).first() {
         return Err(unexpected(token, "files", "refuse"));
     }
-    live(ctx)?;
+    let args = FilesRefuseArgs {
+        id: open_request_id(ctx, id)?,
+    };
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    say_outcome(refuse_core(&cx, args, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The access request `.mesh files refuse` answers, by its full id.
+pub(crate) struct FilesRefuseArgs {
+    pub(crate) id: String,
+}
+
+/// Tells the peer no, printing the sending line before the wait; nothing is written.
+pub(crate) async fn refuse_core(
+    cx: &CoreCx<'_>,
+    args: FilesRefuseArgs,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
+    let app = cx.app;
+    live_runtime(app)?;
     let now = SystemTime::now();
-    ctx.app.mesh.sweep_expired_pending(now);
-    let record = open_access_request(ctx, id, now)?;
+    app.mesh.sweep_expired_pending(now);
+    let record = open_access_request_of(app, &args.id, now)?;
     let id = &record.id;
     MeshOutput.say(sending_notice(
-        &ctx.app
-            .mesh
+        &app.mesh
             .who(&record.peer_identity, &record.peer_destination),
         &record.peer_destination,
     ));
     result_follows();
-    let report = ctx.app.mesh.access().refuse(id).await?;
-    out_text(&format!(
+    let report = app.mesh.access().refuse(id).await?;
+    Ok(text_outcome(NoticeText::from(format!(
         "Refused {}: {} for {} (via {}).",
         short(&report.id),
         plural(report.path_count, "path", "paths"),
         short(&report.peer_destination),
         via_text(report.via)
-    ));
-    Ok(())
+    ))))
+}
+
+/// The full id of the open access request `id` names, for `.mesh files grant` and
+/// `.mesh files refuse`: the mesh gate first, then the sweep of expired requests, then
+/// the lookup.
+fn open_request_id(ctx: &RequestContext, id: &str) -> Result<String> {
+    live_runtime(&ctx.app)?;
+    let now = SystemTime::now();
+    ctx.app.mesh.sweep_expired_pending(now);
+    Ok(open_access_request(ctx, id, now)?.id)
 }
 
 /// The access request `id` names, whole or by prefix, or the sentence for a missing one
@@ -1319,8 +1940,12 @@ pub(super) fn open_access_request(
     id: &str,
     now: SystemTime,
 ) -> Result<InboundRecord> {
-    let id = &pending_id(ctx, id, now)?;
-    let record = match ctx.app.mesh.inbound_store() {
+    open_access_request_of(&ctx.app, &pending_id(ctx, id, now)?, now)
+}
+
+/// `open_access_request` for an id already resolved whole, read from the app's state.
+fn open_access_request_of(app: &AppState, id: &str, now: SystemTime) -> Result<InboundRecord> {
+    let record = match app.mesh.inbound_store() {
         Some(store) => store.get(id)?,
         None => None,
     };
@@ -1330,7 +1955,7 @@ pub(super) fn open_access_request(
             Err(question_not_an_access_request(id))
         }
         Some(record) => Ok(record),
-        None if ctx.app.mesh.correlations().get(id).is_some() => Err(asked_by_this_node(id)),
+        None if app.mesh.correlations().get(id).is_some() => Err(asked_by_this_node(id)),
         None => Err(no_open_access_request(id)),
     }
 }
@@ -1353,16 +1978,16 @@ fn no_open_access_request(id: &str) -> anyhow::Error {
 /// nothing, so it stops the grant first. A path that resolves to nothing has no rule to
 /// lift and is left to the grant.
 fn refuse_unservable(
-    ctx: &RequestContext,
+    app: &AppState,
     runtime: &MeshRuntime,
     id: &str,
     record: &InboundRecord,
 ) -> Result<()> {
-    let (root, set) = share_set(ctx)?;
+    let (root, set) = share_set_of(app)?;
     if let Some(refusal) = set.refusal() {
         return Err(refused_at_load(refusal, " Nothing was sent."));
     }
-    let case_insensitive = root_case(ctx, &root)?.unwrap_or(false);
+    let case_insensitive = root_case_of(app, &root)?.unwrap_or(false);
     let peer = PeerRef {
         identity: &record.peer_identity,
         destination: &record.peer_destination,
@@ -1728,16 +2353,12 @@ fn refuse_directory_pattern(pattern: &str, does: &str) -> Result<()> {
 /// `.git` and the workspace config directory's names otherwise, so it fires before the
 /// mesh gate. `files unshare` keeps the teaching, since a rule under such a directory an older
 /// file holds can still be removed.
-fn refuse_protected_directory_pattern(
-    ctx: &RequestContext,
-    pattern: &str,
-    verb: &str,
-) -> Result<()> {
+fn refuse_protected_directory_pattern(app: &AppState, pattern: &str, verb: &str) -> Result<()> {
     if !pattern.ends_with('/') {
         return Ok(());
     }
     let dir = pattern.trim_end_matches('/');
-    let protected = match share_locations(ctx) {
+    let protected = match share_locations_of(app) {
         Some((_, locations)) => ShareSet::load_quietly(locations).0.protected_head(dir),
         None => protected_segment(dir, &paths::workspace_config_dirs()).map(str::to_string),
     };
@@ -1883,38 +2504,229 @@ fn relative_text(relative: &Path) -> String {
 /// The share root and where its two files live, with the configured inbox protected
 /// whether or not a node is running; `None` before a snapshot names the root.
 pub(super) fn share_locations(ctx: &RequestContext) -> Option<(PathBuf, ShareLocations)> {
-    ctx.share_locations()
+    share_locations_of(&ctx.app)
+}
+
+/// `share_locations` read from the app's state, for a core.
+fn share_locations_of(app: &AppState) -> Option<(PathBuf, ShareLocations)> {
+    app.mesh
+        .share_locations(|| app.config.mesh.fetch.inbox_dir())
 }
 
 /// The share root and the two share files, loaded; the verbs' one way in. Each verb
 /// reads `refusal` itself, so the load's warning is not repeated here.
-pub(super) fn share_set(ctx: &RequestContext) -> Result<(PathBuf, ShareSet)> {
-    let Some((root, locations)) = share_locations(ctx) else {
+fn share_set_of(app: &AppState) -> Result<(PathBuf, ShareSet)> {
+    let Some((root, locations)) = share_locations_of(app) else {
         bail!(SHARE_ROOT_UNKNOWN);
     };
     let (set, _warning) = ShareSet::load_quietly(locations);
     Ok((root, set))
 }
 
-/// `share_set` for a mutation: the mesh gate first, so an unattended verb never prompts
+/// `share_set_of` for a test that holds a request context.
+#[cfg(test)]
+pub(super) fn share_set(ctx: &RequestContext) -> Result<(PathBuf, ShareSet)> {
+    share_set_of(&ctx.app)
+}
+
+/// `share_set_of` for a mutation: the mesh gate first, so an unattended verb never prompts
 /// about a node that is not there, then a refused file stops everything.
-fn writable_share_set(ctx: &RequestContext) -> Result<(PathBuf, ShareSet, bool)> {
-    live(ctx)?;
-    let (root, set) = loaded_for_writing(ctx)?;
-    let case_insensitive = root_case(ctx, &root)?.unwrap_or(false);
+fn writable_share_set(app: &AppState) -> Result<(PathBuf, ShareSet, bool)> {
+    live_runtime(app)?;
+    let (root, set) = loaded_for_writing(app)?;
+    let case_insensitive = root_case_of(app, &root)?.unwrap_or(false);
     Ok((root, set, case_insensitive))
 }
 
-/// `share_set` with a refused file stopping everything. A verb that asked a question
-/// reads the files again through this before it writes, since the copy it showed may be
-/// stale by the time the human answers; otherwise its write would drop whatever changed
-/// while the prompt was open.
-fn loaded_for_writing(ctx: &RequestContext) -> Result<(PathBuf, ShareSet)> {
-    let (root, set) = share_set(ctx)?;
+/// `share_set_of` with a refused file stopping everything. A verb's core reads the files
+/// again through this before it writes, since the copy a preview showed may be stale by
+/// the time the human answers; otherwise its write would drop whatever changed while the
+/// prompt was open.
+fn loaded_for_writing(app: &AppState) -> Result<(PathBuf, ShareSet)> {
+    let (root, set) = share_set_of(app)?;
     if let Some(refusal) = set.refusal() {
         return Err(refused_at_load(refusal, " Nothing was written."));
     }
     Ok((root, set))
+}
+
+/// `live` read from the app's state, for a core.
+fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
+    match app.mesh.get() {
+        Some(runtime) => Ok(runtime),
+        None => bail!(MESH_OFF),
+    }
+}
+
+/// `root_case` read from the app's state, for a core: the node's memoised probe while
+/// the mesh is on, the read-only hint while it is off.
+fn root_case_of(app: &AppState, root: &Path) -> Result<Option<bool>> {
+    match app.mesh.get() {
+        Some(runtime) => runtime
+            .serving()
+            .case_insensitive_for(root)
+            .map(Some)
+            .ok_or_else(|| {
+                anyhow!(
+                    "The share root {} could not be probed, so you serve nothing from it; fix the directory's permissions and run `.mesh off` then `.mesh on`.",
+                    root.display()
+                )
+            }),
+        None => Ok(case_folding_hint(root)),
+    }
+}
+
+/// A digest of `parts`, each prefixed with its length so no two lists of parts collide.
+fn preview_token(parts: &[&str]) -> String {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update(part.len().to_le_bytes());
+        digest.update(part.as_bytes());
+    }
+    hex_lower(&digest.finalize())
+}
+
+/// Refuses a share-list change unless `consent` carries `token`, the digest of the share
+/// files as they are now; one from an older preview means they changed since.
+fn refuse_stale_preview(consent: &Consent, token: &str, verb: &str) -> Result<()> {
+    match consent {
+        Consent::Token(given) if given == token => Ok(()),
+        _ => bail!(
+            "The share list changed while the prompt was open; run `.mesh files {verb}` again."
+        ),
+    }
+}
+
+/// What `.mesh files allow`, `deny` and `unshare` show before they write: `confirm` for
+/// a screen, and the lines the REPL prints one by one around its prompt.
+pub(crate) struct SharePreview {
+    pub(crate) confirm: Confirm,
+    /// Asked before the change; `None` when it goes unasked.
+    pub(crate) question: Option<String>,
+    /// The scope the core is handed: the layer the intent named, so a workspace file
+    /// that appears or goes while the prompt stands does not move the write.
+    pub(crate) scope: WriteScope,
+    matches_line: String,
+    /// Said instead of the intent when the rule is in place already.
+    held: Option<String>,
+    intent: String,
+    dry_run_intent: String,
+}
+
+impl SharePreview {
+    fn new(
+        matches: &Breadth,
+        held: Option<String>,
+        intent: String,
+        dry_run_intent: String,
+        question: Option<String>,
+        token: String,
+        scope: WriteScope,
+    ) -> Self {
+        let shown = held.as_deref().unwrap_or(&intent);
+        Self {
+            confirm: Confirm::Preview {
+                text: NoticeText::default().peer(format!("{}\n{shown}", matches.line)),
+                token,
+            },
+            question: question.filter(|_| held.is_none()),
+            scope,
+            matches_line: matches.line.clone(),
+            held,
+            intent,
+            dry_run_intent,
+        }
+    }
+}
+
+/// Prints a share change's preview and asks its question; false when the change stops
+/// there, as a rule already held, a dry run or a no does.
+fn shown_and_agreed(
+    ctx: &RequestContext,
+    preview: &SharePreview,
+    dry_run: bool,
+    yes: bool,
+) -> Result<bool> {
+    out_path_text(&preview.matches_line);
+    if let Some(held) = &preview.held {
+        out_path_text(held);
+        return Ok(false);
+    }
+    if dry_run {
+        out_path_text(&preview.dry_run_intent);
+        out_text(DRY_RUN_NOTHING_CHANGED);
+        return Ok(false);
+    }
+    out_path_text(&preview.intent);
+    if let Some(question) = &preview.question
+        && !confirm_preview_or_flag(
+            ctx.prompter.as_ref(),
+            &preview.intent,
+            question,
+            "--yes",
+            yes,
+        )?
+    {
+        out_text(NOTHING_CHANGED);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The consent a REPL arm hands its core for the confirmation it printed.
+fn preview_consent(confirm: Confirm) -> Consent {
+    match confirm {
+        Confirm::Preview { token, .. } | Confirm::Typed { token, .. } => Consent::Token(token),
+        Confirm::YesNo(_) => Consent::Yes,
+    }
+}
+
+fn confirm_text(confirm: &Confirm) -> &NoticeText {
+    match confirm {
+        Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => text,
+    }
+}
+
+fn text_outcome(text: NoticeText) -> CoreOutcome {
+    CoreOutcome {
+        text,
+        warnings: Vec::new(),
+    }
+}
+
+/// A result line printed byte for byte, since it carries a path or a share pattern.
+fn path_outcome(line: String) -> CoreOutcome {
+    text_outcome(NoticeText::default().peer(line))
+}
+
+/// What a core returns when the line that ended it is printed already, as a Ctrl-C
+/// during the announce wait is.
+fn nothing_more() -> CoreOutcome {
+    text_outcome(NoticeText::default())
+}
+
+/// Prints a core's outcome the way the verb printed it: its warnings, then its text as
+/// one print.
+fn say_outcome(outcome: CoreOutcome) {
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+    if outcome.text != NoticeText::default() {
+        MeshOutput.say(outcome.text);
+    }
+}
+
+/// `say_outcome` for a verb that printed each line of its result on its own.
+fn say_outcome_lines(outcome: CoreOutcome) {
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+    let text = outcome.text.render(live_prefix());
+    if !text.is_empty() {
+        for line in text.split('\n') {
+            out_path_text(line);
+        }
+    }
 }
 
 /// Where a mutation lands, taken before it is applied so `created` is truthful.
@@ -1956,11 +2768,13 @@ impl ShareTarget {
 struct Breadth {
     words: String,
     broad: bool,
+    /// The line the verbs print before their intent.
+    line: String,
 }
 
-/// Prints how many files `pattern` reaches under the root and says whether that is broad
-/// enough to confirm: `**` at the head, more than `BROAD_MATCH_LIMIT` files, or a walk
-/// that stopped before it could tell.
+/// How many files `pattern` reaches under the root, and whether that is broad enough to
+/// confirm: `**` at the head, more than `BROAD_MATCH_LIMIT` files, or a walk that
+/// stopped before it could tell.
 fn describe_matches(
     set: &ShareSet,
     pattern: &str,
@@ -1974,12 +2788,12 @@ fn describe_matches(
         BROAD_MATCH_LIMIT + 1,
     )?;
     let words = breadth_words(&count);
-    out_path_text(&format!(
-        "`{pattern}` matches {words} file(s) under {}.",
-        root.display()
-    ));
     Ok(Breadth {
         broad: is_broad_pattern(pattern) || count.files > BROAD_MATCH_LIMIT || count.truncated,
+        line: format!(
+            "`{pattern}` matches {words} file(s) under {}.",
+            root.display()
+        ),
         words,
     })
 }

@@ -9635,7 +9635,7 @@ mod mesh_docs {
                 "\"{STALE_LEGEND_LEAD}{}+ {}{STALE_LEGEND_DROPPED}{}.\", PEER_STALE_AFTER.as_secs() / HEARTBEAT_PERIOD_SECS, heartbeat_cadence(), period_text(PEER_TTL)",
             ),
             (
-                "fetch",
+                "fetch_core",
                 "fetch_progress_line",
                 "\"{FETCH_PROGRESS_LEAD}{shown}{FETCH_PROGRESS_FROM}{named}{FETCH_PROGRESS_WAIT}{}{FETCH_PROGRESS_TAIL}\", FILE_FETCH_REQUEST_TIMEOUT.as_secs()",
             ),
@@ -9720,7 +9720,7 @@ mod mesh_docs {
                 "\"{}{} {KNOCK_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
-                "fetch",
+                "fetch_core",
                 "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
                 "\"{}{} {FETCH_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
             ),
@@ -9735,7 +9735,7 @@ mod mesh_docs {
                 "\"{}{} {LIST_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&record), SystemTime::now())",
             ),
             (
-                "fetch",
+                "fetch_core",
                 "the_file_pages_quote_the_not_shared_sentences_and_the_local_answer",
                 "NoticeText::from_template(FETCH_ANSWERED_LOCALLY_TEMPLATE, &[], &[(\"peer\", &named)],)",
             ),
@@ -12619,7 +12619,7 @@ mod mesh_docs {
             );
         }
         assert_eq!(
-            fn_body("src/repl/mesh.rs", "fetch")
+            fn_body("src/repl/mesh.rs", "fetch_core")
                 .matches("not_shared_refusal(")
                 .count(),
             2,
@@ -12816,7 +12816,7 @@ mod mesh_docs {
     /// source is read here.
     #[test]
     fn fetch_and_grant_raise_the_size_refusals_doc_drift_quotes() {
-        let fetch = fn_body("src/repl/mesh.rs", "fetch");
+        let fetch = fn_body("src/repl/mesh.rs", "fetch_core");
         assert!(
             fetch.contains("return Err(too_large_refusal(&named, &shown, limit));"),
             "fetch no longer refuses a too-large file with too_large_refusal:\n{fetch}"
