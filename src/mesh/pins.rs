@@ -694,7 +694,7 @@ mod tests {
             assert_eq!(example, template);
             for clause in [
                 "envoy_model: null",
-                "Model the envoy answers peers with",
+                "Model the envoy answers other sessions with",
                 "null = the configured model_id",
                 "the envoy never follows a `.model` switch",
                 "if the default refuses or over-escalates",

@@ -9292,7 +9292,7 @@ mod mesh_docs {
         for needle in [
             "instance: null",
             "port: null",
-            "Set, the node dials TCP 127.0.0.1:<port> on every platform",
+            "Set, this session dials TCP 127.0.0.1:<port> on every platform",
         ] {
             assert!(
                 template.contains(needle),
@@ -11890,14 +11890,23 @@ mod mesh_docs {
             collect.contains("\"asked_by_another_session\""),
             "mesh__collect's refusal kind moved:\n{collect}"
         );
-        for twin in [
-            "README.md",
-            "config.example.yaml",
-            "assets/config-template.yaml",
+        for (twin, key) in [
+            (
+                "README.md",
+                "per (sender identity, sending destination, thread)",
+            ),
+            (
+                "config.example.yaml",
+                "per (sending user, sending session address, thread)",
+            ),
+            (
+                "assets/config-template.yaml",
+                "per (sending user, sending session address, thread)",
+            ),
         ] {
             let text = flat(&read(repo_root().join(twin)));
             assert!(
-                text.contains("per (sender identity, sending destination, thread)"),
+                text.contains(key),
                 "{twin} does not key the envoy memory by the sending destination"
             );
         }
