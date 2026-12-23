@@ -600,7 +600,7 @@ fn esc_backs_out_of_the_leader_with_no_side_effect() {
     harness.app.handle_key(alt_o);
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert!(harness.app.turn.is_some(), "Esc interrupted the turn");
-    assert_ne!(status(&harness), LEADER_STATUS);
+    assert!(!status(&harness).contains("Esc cancel"));
 
     let mut harness = Harness::standalone(80, 24);
     harness.type_text("draft");
@@ -626,7 +626,7 @@ fn a_question_after_alt_o_takes_the_next_key() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.handle_key(alt_o);
     let asker = ask_on_a_thread(&mut harness, confirm_request(None));
-    assert_ne!(status(&harness), LEADER_STATUS);
+    assert!(!status(&harness).contains("Esc cancel"));
     harness.press(KeyCode::Char('m'));
     assert_eq!(open_popup_id(&harness), None);
     harness.press(KeyCode::Esc);

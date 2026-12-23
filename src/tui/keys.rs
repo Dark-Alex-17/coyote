@@ -6448,10 +6448,9 @@ mod tests {
         );
     }
 
-    /// Alt+U flips the rich view on the composer and under a question;
-    /// Alt+M no longer does.
+    /// Alt+U flips the rich view on the composer and under a question; Alt+M does not.
     #[test]
-    fn alt_u_toggles_the_rich_view_where_alt_m_used_to() {
+    fn alt_u_toggles_the_rich_view_and_alt_m_does_not() {
         let alt_u = press(KeyCode::Char('u'), KeyModifiers::ALT);
         let alt_m = press(KeyCode::Char('m'), KeyModifiers::ALT);
         for ctx in [IDLE, TYPING, CONFIRM, INPUT] {
