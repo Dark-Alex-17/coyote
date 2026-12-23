@@ -104,7 +104,8 @@ impl StoreRecord for ReviewRecord {
 
 impl ReviewRecord {
     /// A record whose time does not parse reads as stale: the reader refuses such a line,
-    /// so this only decides for a stamp it has already accepted.
+    /// so this only decides for a stamp it has already accepted. An answer dated in the
+    /// future is kept, since a skewed clock must not erase it.
     fn is_stale(&self, now: SystemTime) -> bool {
         parse_rfc3339(&self.answered_at).is_none_or(|at| {
             now.duration_since(at)
@@ -238,6 +239,18 @@ mod tests {
             .collect()
     }
 
+    /// Writes the file directly, as if the entries aged while nothing was running, so no
+    /// `record` sweep runs first.
+    fn seed(store: &ReviewStore, entries: &[ReviewRecord]) -> Vec<u8> {
+        let lines: String = entries
+            .iter()
+            .map(|entry| format!("{}\n", serde_json::to_string(entry).unwrap()))
+            .collect();
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(store.path(), &lines).unwrap();
+        lines.into_bytes()
+    }
+
     #[test]
     fn a_missing_file_is_empty_and_creates_nothing() {
         let tmp = TempDir::new("steer-review-missing");
@@ -305,28 +318,45 @@ mod tests {
     }
 
     #[test]
-    fn an_entry_older_than_seven_days_is_absent_after_the_next_load() {
-        let (store, tmp) = store("steer-review-age");
-        store
-            .record(entry("old", NOW - 8 * DAY), t_epoch(NOW - 8 * DAY))
-            .unwrap();
-        store
-            .record(entry("edge", NOW - 7 * DAY), t_epoch(NOW - 7 * DAY))
-            .unwrap();
-        store.record(entry("new", NOW), t_epoch(NOW)).unwrap();
+    fn reading_leaves_out_a_stale_entry_without_rewriting_the_file() {
+        let (store, _tmp) = store("steer-review-age-read");
+        let before = seed(
+            &store,
+            &[
+                entry("old", NOW - 8 * DAY),
+                entry("edge", NOW - 7 * DAY),
+                entry("new", NOW),
+                entry("ahead", NOW + DAY),
+            ],
+        );
 
         assert_eq!(
             correlation_ids(&store.list(t_epoch(NOW)).unwrap()),
-            ["edge", "new"]
+            ["edge", "new", "ahead"]
         );
         assert_eq!(store.find(&handle("old"), t_epoch(NOW)).unwrap(), None);
+        assert!(store.find(&handle("edge"), t_epoch(NOW)).unwrap().is_some());
+        assert_eq!(fs::read(store.path()).unwrap(), before);
 
-        let reopened = ReviewStore::open(&tmp.path, "inst", t_epoch(NOW)).unwrap();
-        let on_disk = fs::read_to_string(reopened.path()).unwrap();
-        assert_eq!(on_disk.lines().count(), 2, "{on_disk}");
-        assert!(!on_disk.contains(&handle("old").to_string()), "{on_disk}");
-        assert_eq!(reopened.prune(t_epoch(NOW)).unwrap(), 0);
-        assert_eq!(reopened.prune(t_epoch(NOW + 1)).unwrap(), 1);
+        assert_eq!(
+            correlation_ids(&store.list(t_epoch(NOW + 1)).unwrap()),
+            ["new", "ahead"]
+        );
+        assert_eq!(fs::read(store.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn opening_removes_a_stale_entry_from_disk() {
+        let (store, tmp) = store("steer-review-age-open");
+        let fresh = entry("new", NOW);
+        seed(&store, &[entry("old", NOW - 8 * DAY), fresh.clone()]);
+
+        ReviewStore::open(&tmp.path, "inst", t_epoch(NOW)).unwrap();
+
+        assert_eq!(
+            fs::read_to_string(store.path()).unwrap(),
+            format!("{}\n", serde_json::to_string(&fresh).unwrap())
+        );
     }
 
     #[test]
