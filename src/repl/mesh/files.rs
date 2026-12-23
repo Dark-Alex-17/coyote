@@ -47,27 +47,19 @@ pub(super) async fn request(
         paths: args.paths,
         reason: args.reason,
     };
-    let Some(contact) = request_contact(&ctx.app, &args.destination, abort_signal).await? else {
+    let Some(pending) = request_confirm(&ctx.app, abort_signal, &args).await? else {
         return Ok(());
     };
-    let valid = valid_request(&args)?;
-    let question = request_question(&args.destination, &valid);
+    let question = confirm_text(&pending.confirm).plain();
     if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
         MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
-    say_outcome(
-        send_request(
-            &ctx.app,
-            abort_signal,
-            &contact.runtime,
-            contact.trusted,
-            contact.asked,
-            &valid,
-            args.reason.as_deref().unwrap_or(""),
-        )
-        .await?,
-    );
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_outcome(request_core(&cx, pending, Consent::Yes).await?);
     Ok(())
 }
 
@@ -78,27 +70,49 @@ pub(crate) struct FilesRequestArgs {
     pub(crate) reason: Option<String>,
 }
 
-/// The question `.mesh files request` puts before it sends.
-#[expect(dead_code, reason = "TASK-1822: the request screen asks it")]
-pub(crate) fn request_confirm(args: &FilesRequestArgs) -> Result<Confirm> {
-    let valid = valid_request(args)?;
-    Ok(Confirm::YesNo(
-        NoticeText::default().peer(request_question(&args.destination, &valid)),
-    ))
+/// An access request that passed the contact gate and the peer's rules, waiting on the
+/// human's answer to `confirm`.
+pub(crate) struct PendingRequest {
+    pub(crate) confirm: Confirm,
+    contact: RequestContact,
+    valid: ValidAccess,
+    reason: String,
 }
 
-/// Sends the access request once the human said yes, after the same contact checks the
-/// REPL runs before its question.
-#[expect(dead_code, reason = "TASK-1822: the request screen runs it")]
+/// Runs the checks `.mesh files request` makes before its question, printing their
+/// progress, and returns the question with what passed them. `None` when Ctrl-C ended
+/// the announce wait, which has been said.
+pub(crate) async fn request_confirm(
+    app: &AppState,
+    abort_signal: &AbortSignal,
+    args: &FilesRequestArgs,
+) -> Result<Option<PendingRequest>> {
+    let Some(contact) = request_contact(app, &args.destination, abort_signal).await? else {
+        return Ok(None);
+    };
+    let valid = valid_request(args)?;
+    Ok(Some(PendingRequest {
+        confirm: Confirm::YesNo(
+            NoticeText::default().peer(request_question(&args.destination, &valid)),
+        ),
+        contact,
+        valid,
+        reason: args.reason.clone().unwrap_or_default(),
+    }))
+}
+
+/// Sends the access request the human said yes to.
 pub(crate) async fn request_core(
     cx: &CoreCx<'_>,
-    args: FilesRequestArgs,
+    pending: PendingRequest,
     _consent: Consent,
 ) -> Result<CoreOutcome> {
-    let Some(contact) = request_contact(cx.app, &args.destination, cx.abort).await? else {
-        return Ok(nothing_more());
-    };
-    let valid = valid_request(&args)?;
+    let PendingRequest {
+        contact,
+        valid,
+        reason,
+        ..
+    } = pending;
     send_request(
         cx.app,
         cx.abort,
@@ -106,7 +120,7 @@ pub(crate) async fn request_core(
         contact.trusted,
         contact.asked,
         &valid,
-        args.reason.as_deref().unwrap_or(""),
+        &reason,
     )
     .await
 }
@@ -428,16 +442,7 @@ pub(crate) async fn fetch_core(
             path: staged,
             size,
             sha256,
-        }) => NoticeText::default()
-            .peer(format!(
-                "Staged `{shown}` from {named}: {size} bytes, sha256 {}, at {}.",
-                hex_lower(&sha256),
-                staged.display()
-            ))
-            .frame("\n")
-            .frame(
-                "The file is that session's; move it into the tree yourself if you want it there.",
-            ),
+        }) => staged_text(&shown, &named, size, &sha256, &staged),
         Ok(Fetched::NotModified { .. }) => NoticeText::default().peer(format!(
             "That session's copy of `{shown}` still has the sha256 you hold; nothing was fetched."
         )),
@@ -496,6 +501,19 @@ pub(crate) const FETCH_UNREACHABLE_TAIL: &str = "A fetch runs live or not at all
 /// Follows the not-shared refusal of a spent attachment `.mesh files fetch` answers
 /// without asking the session.
 pub(crate) const FETCH_ANSWERED_LOCALLY_TEMPLATE: &str = " This was answered from your own records without asking {peer}; if {peer} now shares it some other way, a mesh__list call from the model that lists the path (following its cursor if needed) lets the next fetch ask {peer}.";
+
+/// The two lines a staged fetch ends with: the first carries a path and is printed byte
+/// for byte, the second is this node's own and follows the prefix.
+fn staged_text(shown: &str, named: &str, size: u64, sha256: &[u8], staged: &Path) -> NoticeText {
+    NoticeText::default()
+        .peer(format!(
+            "Staged `{shown}` from {named}: {size} bytes, sha256 {}, at {}.",
+            hex_lower(sha256),
+            staged.display()
+        ))
+        .frame("\n")
+        .frame("The file is that session's; move it into the tree yourself if you want it there.")
+}
 
 /// The fetched path is quoted as it stands in each fetch refusal, since a `.vault` is a
 /// file name there and not a command.
@@ -603,31 +621,19 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         peer,
         force,
     };
-    let plan = allow_plan(&ctx.app, &args)?;
-    out_path_text(&plan.matches.line);
-    if plan.held {
-        out_path_text(&plan.already());
+    let preview = allow_confirm(&ctx.app, &args)?;
+    if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
         return Ok(());
     }
-    let intent = plan.intent(dry_run);
-    out_path_text(&intent);
-    if dry_run {
-        out_text(DRY_RUN_NOTHING_CHANGED);
-        return Ok(());
-    }
-    if let Some(question) = plan.question()
-        && !confirm_preview_or_flag(ctx.prompter.as_ref(), &intent, &question, "--yes", yes)?
-    {
-        out_text(NOTHING_CHANGED);
-        return Ok(());
-    }
-    // The layer the intent named, so a workspace file that appears or goes while the
-    // prompt stands does not move the write.
     let args = FilesAllowArgs {
-        scope: plan.target.write_scope(),
+        scope: preview.scope,
         ..args
     };
-    say_outcome_lines(allow_apply(&ctx.app, args)?);
+    say_outcome_lines(allow_apply(
+        &ctx.app,
+        args,
+        preview_consent(preview.confirm),
+    )?);
     Ok(())
 }
 
@@ -639,31 +645,34 @@ pub(crate) struct FilesAllowArgs {
     pub(crate) force: bool,
 }
 
-/// The intent line and the question `.mesh files allow` asks before a broad allow;
-/// `None` when it asks nothing.
-#[expect(dead_code, reason = "TASK-1823: the shares screen asks it")]
-pub(crate) fn allow_confirm(app: &AppState, args: &FilesAllowArgs) -> Result<Option<Confirm>> {
+/// The preview `.mesh files allow` shows and the question it asks before a broad allow.
+pub(crate) fn allow_confirm(app: &AppState, args: &FilesAllowArgs) -> Result<SharePreview> {
     let plan = allow_plan(app, args)?;
-    if plan.held {
-        return Ok(None);
-    }
-    Ok(plan.question().map(|question| {
-        Confirm::YesNo(NoticeText::default().peer(format!("{}\n{question}", plan.intent(false))))
-    }))
+    Ok(SharePreview::new(
+        &plan.matches,
+        plan.held.then(|| plan.already()),
+        plan.intent(false),
+        plan.intent(true),
+        plan.question(),
+        plan.token,
+        plan.target.write_scope(),
+    ))
 }
 
-/// Writes the allow rule, judged again against the share files as they are now.
-#[expect(dead_code, reason = "TASK-1823: the shares screen runs it")]
+/// Writes the allow rule when `consent` carries the token of the share files as they
+/// are now; a stale or missing token writes nothing.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn allow_core(
     cx: &CoreCx<'_>,
     args: FilesAllowArgs,
-    _consent: Consent,
+    consent: Consent,
 ) -> Result<CoreOutcome> {
-    allow_apply(cx.app, args)
+    allow_apply(cx.app, args, consent)
 }
 
-fn allow_apply(app: &AppState, args: FilesAllowArgs) -> Result<CoreOutcome> {
+fn allow_apply(app: &AppState, args: FilesAllowArgs, consent: Consent) -> Result<CoreOutcome> {
     let mut plan = allow_plan(app, &args)?;
+    refuse_stale_preview(&consent, &plan.token, "allow")?;
     if plan.held {
         return Ok(path_outcome(plan.already()));
     }
@@ -733,8 +742,7 @@ fn allow_pattern_checks(app: &AppState, pattern: &str, force: bool, scoped: bool
     Ok(())
 }
 
-/// What `.mesh files allow` would write and where, judged against the share files as
-/// they stand.
+/// What `.mesh files allow` would write and where, with the token naming that state.
 struct AllowPlan {
     set: ShareSet,
     target: ShareTarget,
@@ -743,6 +751,7 @@ struct AllowPlan {
     audience: String,
     force: bool,
     held: bool,
+    token: String,
 }
 
 impl AllowPlan {
@@ -780,6 +789,8 @@ impl AllowPlan {
     }
 }
 
+/// The token covers what the rule is (pattern, peer, force) and the layer and file it
+/// lands in with whether that layer holds it already, as the deny token does.
 fn allow_plan(app: &AppState, args: &FilesAllowArgs) -> Result<AllowPlan> {
     let FilesAllowArgs {
         pattern,
@@ -874,6 +885,14 @@ fn allow_plan(app: &AppState, args: &FilesAllowArgs) -> Result<AllowPlan> {
                 path: pattern.clone(),
             },
         ));
+    let token = preview_token(&[
+        pattern,
+        peer.as_deref().unwrap_or(""),
+        &force.to_string(),
+        &format!("{:?}", target.layer),
+        &target.path.display().to_string(),
+        &held.to_string(),
+    ]);
     Ok(AllowPlan {
         set,
         target,
@@ -882,6 +901,7 @@ fn allow_plan(app: &AppState, args: &FilesAllowArgs) -> Result<AllowPlan> {
         audience: share_audience(peer.as_deref()),
         force,
         held,
+        token,
     })
 }
 
@@ -905,31 +925,19 @@ pub(super) fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         ..
     } = args;
     let args = FilesDenyArgs { pattern, scope };
-    let plan = deny_plan(&ctx.app, &args)?;
-    out_path_text(&plan.matches.line);
-    if plan.held {
-        out_path_text(&plan.already());
+    let preview = deny_confirm(&ctx.app, &args)?;
+    if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
         return Ok(());
     }
-    let intent = plan.intent(dry_run);
-    out_path_text(&intent);
-    if dry_run {
-        out_text(DRY_RUN_NOTHING_CHANGED);
-        return Ok(());
-    }
-    if let Some(question) = plan.question()
-        && !confirm_preview_or_flag(ctx.prompter.as_ref(), &intent, &question, "--yes", yes)?
-    {
-        out_text(NOTHING_CHANGED);
-        return Ok(());
-    }
-    // The layer the intent named, as `files allow` keeps it; the token names that layer,
-    // so the core checks the same state the preview read.
     let args = FilesDenyArgs {
-        scope: plan.target.write_scope(),
+        scope: preview.scope,
         ..args
     };
-    say_outcome(deny_apply(&ctx.app, args, Consent::Token(plan.token))?);
+    say_outcome(deny_apply(
+        &ctx.app,
+        args,
+        preview_consent(preview.confirm),
+    )?);
     Ok(())
 }
 
@@ -939,19 +947,18 @@ pub(crate) struct FilesDenyArgs {
     pub(crate) scope: WriteScope,
 }
 
-/// The preview `.mesh files deny` shows, with the token its core is handed back.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
-pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<Confirm> {
+/// The preview `.mesh files deny` shows and the question it asks before a broad deny.
+pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<SharePreview> {
     let plan = deny_plan(app, args)?;
-    let shown = if plan.held {
-        plan.already()
-    } else {
-        plan.intent(false)
-    };
-    Ok(Confirm::Preview {
-        text: NoticeText::default().peer(format!("{}\n{shown}", plan.matches.line)),
-        token: plan.token,
-    })
+    Ok(SharePreview::new(
+        &plan.matches,
+        plan.held.then(|| plan.already()),
+        plan.intent(false),
+        plan.intent(true),
+        plan.question(),
+        plan.token,
+        plan.target.write_scope(),
+    ))
 }
 
 /// Writes the deny rule when `consent` carries the token of the share files as they are
@@ -1031,9 +1038,10 @@ impl DenyPlan {
     }
 }
 
-/// The token covers the pattern, the layer and file the rule lands in, whether that
-/// layer holds it already and the match count shown, rather than the scope flag, so a
-/// core handed the layer the preview resolved reads the same state.
+/// The token covers the pattern, the layer and file the rule lands in and whether that
+/// layer holds it already, rather than the scope flag, so a core handed the layer the
+/// preview resolved reads the same state. The match count stays out: files coming and
+/// going under the root while the prompt is open do not change the share list.
 fn deny_plan(app: &AppState, args: &FilesDenyArgs) -> Result<DenyPlan> {
     let pattern = &args.pattern;
     if let Some(destination) = canonical_hash(pattern) {
@@ -1073,7 +1081,6 @@ fn deny_plan(app: &AppState, args: &FilesDenyArgs) -> Result<DenyPlan> {
         &format!("{:?}", target.layer),
         &target.path.display().to_string(),
         &held.to_string(),
-        &matches.words,
     ]);
     Ok(DenyPlan {
         set,
@@ -1107,26 +1114,25 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         ..
     } = args;
     let args = FilesUnshareArgs { pattern, scope };
-    let plan = unshare_plan(&ctx.app, &args)?;
-    out_path_text(&plan.matches.line);
-    let shown = plan.preview(dry_run);
-    out_path_text(&shown);
-    if dry_run {
-        out_text(DRY_RUN_NOTHING_CHANGED);
+    let preview = unshare_confirm(&ctx.app, &args)?;
+    if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
         return Ok(());
     }
-    if let Some(question) = plan.question()
-        && !confirm_preview_or_flag(ctx.prompter.as_ref(), &shown, &question, "--yes", yes)?
-    {
-        out_text(NOTHING_CHANGED);
-        return Ok(());
+    match unshare_apply(&ctx.app, args, preview_consent(preview.confirm)) {
+        Ok(outcome) => {
+            say_outcome_lines(outcome);
+            Ok(())
+        }
+        Err(err) => match err.downcast::<UnsharePartlyDone>() {
+            Ok(partly) => {
+                for line in &partly.removed {
+                    out_path_text(line);
+                }
+                Err(partly.err)
+            }
+            Err(err) => Err(err),
+        },
     }
-    say_outcome_lines(unshare_apply(
-        &ctx.app,
-        args,
-        Consent::Token(plan.state.token),
-    )?);
-    Ok(())
 }
 
 /// The pattern `.mesh files unshare` removes, and the file the flag points it at.
@@ -1135,14 +1141,19 @@ pub(crate) struct FilesUnshareArgs {
     pub(crate) scope: WriteScope,
 }
 
-/// The preview `.mesh files unshare` shows, with the token its core is handed back.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
-pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result<Confirm> {
+/// The preview `.mesh files unshare` shows and the question it asks before more than one
+/// rule or a broad pattern goes.
+pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result<SharePreview> {
     let plan = unshare_plan(app, args)?;
-    Ok(Confirm::Preview {
-        text: NoticeText::default().peer(format!("{}\n{}", plan.matches.line, plan.preview(false))),
-        token: plan.state.token,
-    })
+    Ok(SharePreview::new(
+        &plan.matches,
+        None,
+        plan.preview(false),
+        plan.preview(true),
+        plan.question(),
+        plan.state.token,
+        args.scope,
+    ))
 }
 
 /// Removes the rules when `consent` carries the token of the share files as they are
@@ -1158,7 +1169,8 @@ pub(crate) async fn unshare_core(
 
 /// The token is checked before anything else is judged, so a holder that went or came
 /// while the prompt was open reads as a changed share list. The rest was judged when
-/// the token was handed out, against the same holders.
+/// the token was handed out, against the same holders. A write that fails after an
+/// earlier layer was edited returns `UnsharePartlyDone`.
 fn unshare_apply(app: &AppState, args: FilesUnshareArgs, consent: Consent) -> Result<CoreOutcome> {
     let mut state = unshare_state(app, &args)?;
     refuse_stale_preview(&consent, &state.token, "unshare")?;
@@ -1177,16 +1189,36 @@ fn unshare_apply(app: &AppState, args: FilesUnshareArgs, consent: Consent) -> Re
             },
             scope,
         ) {
-            // A removal already written is reported before the failure that stopped the
-            // next one.
-            for line in &removed {
-                out_path_text(line);
+            let err = quoted_share_write(err);
+            if removed.is_empty() {
+                return Err(err);
             }
-            return Err(quoted_share_write(err));
+            return Err(anyhow::Error::new(UnsharePartlyDone { removed, err }));
         }
         removed.push(format!("Removed the {kinds} for `{pattern}` from {file}."));
     }
     Ok(path_outcome(removed.join("\n")))
+}
+
+/// An unshare that edited one file and failed on the next: `removed` holds the line for
+/// each removal already written, which is said before `err`. Display and source pass
+/// straight through to `err`.
+#[derive(Debug)]
+pub(crate) struct UnsharePartlyDone {
+    pub(crate) removed: Vec<String>,
+    pub(crate) err: anyhow::Error,
+}
+
+impl std::fmt::Display for UnsharePartlyDone {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        std::fmt::Display::fmt(&self.err, f)
+    }
+}
+
+impl std::error::Error for UnsharePartlyDone {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        self.err.chain().nth(1)
+    }
 }
 
 /// The share files as `.mesh files unshare` reads them: every holder of the pattern, the
@@ -2562,6 +2594,96 @@ fn refuse_stale_preview(consent: &Consent, token: &str, verb: &str) -> Result<()
         _ => bail!(
             "The share list changed while the prompt was open; run `.mesh files {verb}` again."
         ),
+    }
+}
+
+/// What `.mesh files allow`, `deny` and `unshare` show before they write: `confirm` for
+/// a screen, and the lines the REPL prints one by one around its prompt.
+pub(crate) struct SharePreview {
+    pub(crate) confirm: Confirm,
+    /// Asked before the change; `None` when it goes unasked.
+    pub(crate) question: Option<String>,
+    /// The scope the core is handed: the layer the intent named, so a workspace file
+    /// that appears or goes while the prompt stands does not move the write.
+    pub(crate) scope: WriteScope,
+    matches_line: String,
+    /// Said instead of the intent when the rule is in place already.
+    held: Option<String>,
+    intent: String,
+    dry_run_intent: String,
+}
+
+impl SharePreview {
+    fn new(
+        matches: &Breadth,
+        held: Option<String>,
+        intent: String,
+        dry_run_intent: String,
+        question: Option<String>,
+        token: String,
+        scope: WriteScope,
+    ) -> Self {
+        let shown = held.as_deref().unwrap_or(&intent);
+        Self {
+            confirm: Confirm::Preview {
+                text: NoticeText::default().peer(format!("{}\n{shown}", matches.line)),
+                token,
+            },
+            question: question.filter(|_| held.is_none()),
+            scope,
+            matches_line: matches.line.clone(),
+            held,
+            intent,
+            dry_run_intent,
+        }
+    }
+}
+
+/// Prints a share change's preview and asks its question; false when the change stops
+/// there, as a rule already held, a dry run or a no does.
+fn shown_and_agreed(
+    ctx: &RequestContext,
+    preview: &SharePreview,
+    dry_run: bool,
+    yes: bool,
+) -> Result<bool> {
+    out_path_text(&preview.matches_line);
+    if let Some(held) = &preview.held {
+        out_path_text(held);
+        return Ok(false);
+    }
+    if dry_run {
+        out_path_text(&preview.dry_run_intent);
+        out_text(DRY_RUN_NOTHING_CHANGED);
+        return Ok(false);
+    }
+    out_path_text(&preview.intent);
+    if let Some(question) = &preview.question
+        && !confirm_preview_or_flag(
+            ctx.prompter.as_ref(),
+            &preview.intent,
+            question,
+            "--yes",
+            yes,
+        )?
+    {
+        out_text(NOTHING_CHANGED);
+        return Ok(false);
+    }
+    Ok(true)
+}
+
+/// The consent a REPL arm hands its core for the confirmation it printed.
+fn preview_consent(confirm: Confirm) -> Consent {
+    match confirm {
+        Confirm::Preview { token, .. } | Confirm::Typed { token, .. } => Consent::Token(token),
+        Confirm::YesNo(_) => Consent::Yes,
+    }
+}
+
+fn confirm_text(confirm: &Confirm) -> &NoticeText {
+    match confirm {
+        Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => text,
     }
 }
 

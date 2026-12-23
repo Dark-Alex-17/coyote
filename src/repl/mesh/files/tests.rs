@@ -856,8 +856,8 @@ mod peer_text_prefix_tests {
     }
 }
 
-/// A deny or unshare core writes only for the token of the preview it was shown, read
-/// against the share files as they are when it runs.
+/// An allow, deny or unshare core writes only for the token of the preview it was shown,
+/// read against the share files as they are when it runs.
 #[cfg(unix)]
 mod preview_token_tests {
     use super::*;
@@ -871,7 +871,7 @@ mod preview_token_tests {
     struct Node {
         app: Arc<AppState>,
         started: StartedRuntime,
-        _root: TempDir,
+        root: TempDir,
         global: PathBuf,
     }
 
@@ -891,7 +891,7 @@ mod preview_token_tests {
             Self {
                 app,
                 started,
-                _root: root,
+                root,
                 global: locations.global,
             }
         }
@@ -910,10 +910,19 @@ mod preview_token_tests {
         }
     }
 
-    fn preview_token_of(confirm: Confirm) -> String {
-        match confirm {
+    fn preview_token_of(preview: SharePreview) -> String {
+        match preview.confirm {
             Confirm::Preview { token, .. } => token,
             _ => panic!("a share-list preview carries a token"),
+        }
+    }
+
+    fn allow_args() -> FilesAllowArgs {
+        FilesAllowArgs {
+            pattern: "docs/*.md".to_string(),
+            scope: WriteScope::Auto,
+            peer: None,
+            force: false,
         }
     }
 
@@ -1017,5 +1026,114 @@ mod preview_token_tests {
         let (_, set) = share_set_of(&node.app).unwrap();
         assert!(share_holders(&set, "docs/**").is_empty());
         node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn allow_core_writes_only_for_the_token_of_the_current_share_files() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-allow-token");
+        let node = Node::new("repl-mesh-allow-token").await;
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &node.app,
+            abort: &abort,
+        };
+        node.write_global(ALLOW_DOCS);
+
+        let wrong = Consent::Token("0".repeat(64));
+        assert!(allow_core(&cx, allow_args(), wrong).await.is_err());
+        assert_eq!(node.global_yaml(), ALLOW_DOCS);
+
+        assert!(allow_core(&cx, allow_args(), Consent::Yes).await.is_err());
+        assert_eq!(node.global_yaml(), ALLOW_DOCS);
+
+        let stale = preview_token_of(allow_confirm(&node.app, &allow_args()).unwrap());
+        let edited = format!("{ALLOW_DOCS}- pattern: docs/*.md\n");
+        node.write_global(&edited);
+        assert!(
+            allow_core(&cx, allow_args(), Consent::Token(stale))
+                .await
+                .is_err()
+        );
+        assert_eq!(node.global_yaml(), edited);
+
+        node.write_global(ALLOW_DOCS);
+        let fresh = preview_token_of(allow_confirm(&node.app, &allow_args()).unwrap());
+        allow_core(&cx, allow_args(), Consent::Token(fresh))
+            .await
+            .unwrap();
+        let (_, set) = share_set_of(&node.app).unwrap();
+        assert!(layer_holds(
+            &set,
+            Layer::Global,
+            &RawKind::Allow {
+                pattern: "docs/*.md".to_string(),
+                peer: None,
+            },
+        ));
+        node.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_file_made_under_the_root_while_a_deny_is_asked_does_not_stale_its_token() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-deny-token-files");
+        let node = Node::new("repl-mesh-deny-token-files").await;
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &node.app,
+            abort: &abort,
+        };
+        node.write_global(ALLOW_DOCS);
+
+        let token = preview_token_of(deny_confirm(&node.app, &deny_args()).unwrap());
+        fs::write(node.root.path.join("docs/b.md"), "b").unwrap();
+        deny_core(&cx, deny_args(), Consent::Token(token))
+            .await
+            .unwrap();
+        let (_, set) = share_set_of(&node.app).unwrap();
+        assert!(layer_holds(
+            &set,
+            Layer::Global,
+            &RawKind::Deny {
+                pattern: "docs/*.md".to_string(),
+            },
+        ));
+        node.stop().await;
+    }
+}
+
+/// The lines a staged fetch ends with leave through its core's outcome with the bytes
+/// the verb printed itself: the path line verbatim, the closing line in the prefix.
+mod staged_fetch_lines {
+    use super::*;
+    use crate::config::{LivePrefix, live_prefix_override};
+    use crate::repl::mesh::capture;
+    use serial_test::serial;
+
+    #[test]
+    #[serial]
+    fn the_staged_lines_print_as_the_fetch_verb_printed_them_under_a_slash_prefix() {
+        let _capture = capture::install();
+        let live = LivePrefix::default();
+        live.store(CommandPrefix::Slash);
+        let _prefix = live_prefix_override::install(live);
+        let (shown, named, sha256) = (".vault/key", "Ann / .mesh (0123abcd)", [7u8; 32]);
+        let staged = Path::new("/inbox/.vault/key");
+
+        out_path_text(&format!(
+            "Staged `{shown}` from {named}: 3 bytes, sha256 {}, at {}.",
+            hex_lower(&sha256),
+            staged.display()
+        ));
+        MeshOutput.say(
+            "The file is that session's; move it into the tree yourself if you want it there.",
+        );
+        let before = capture::stdout_lines();
+        say_outcome_lines(text_outcome(staged_text(shown, named, 3, &sha256, staged)));
+        let lines = capture::stdout_lines();
+
+        assert_eq!(before.len(), 2);
+        assert_eq!(lines[before.len()..], before[..]);
     }
 }
