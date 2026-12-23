@@ -16,7 +16,7 @@ use crate::mesh::node::{FullEnvoy, MeshSlot, RecordingEnvoy};
 use crate::mesh::notify::Source;
 use crate::mesh::peers::{FarewellTime, LeftMark};
 use crate::mesh::pending::{
-    CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, WaitOutcome,
+    CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy, WaitOutcome,
 };
 use crate::mesh::propagation::PropagationOptions;
 use crate::mesh::request as link;
@@ -80,6 +80,7 @@ fn pending_for(ask: &OutboundPeer, responder: &Responder) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        sent_by: SentBy::Human,
     }
 }
 

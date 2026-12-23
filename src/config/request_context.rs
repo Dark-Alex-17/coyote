@@ -27937,7 +27937,7 @@ mod tests {
         use crate::mesh::message::{PeerKind, PeerMessage};
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::PeerSighting;
         use crate::utils::untrusted_content::wrap_short;
@@ -28010,6 +28010,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         ctx.app.mesh.deliver_peer(

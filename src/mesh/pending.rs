@@ -93,13 +93,29 @@ impl CorrelationKind {
     }
 }
 
+/// Who asked for a send: the person at the prompt or the model through a tool.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum SentBy {
+    #[default]
+    Human,
+    Model,
+}
+
+impl SentBy {
+    pub(crate) fn is_human(&self) -> bool {
+        *self == Self::Human
+    }
+}
+
 /// One line of `pending-<instance_id>.jsonl`. Unknown fields are rejected, so any layout
 /// change bumps `PENDING_RECORD_VERSION` and a reader refuses the whole file on a version
 /// it does not write. The one exception is a field added with `#[serde(default)]`, which
 /// keeps the version because a line written without it still loads: `reply` is such a
 /// field, skipped when `None`, and a line without one loads as a question not yet
 /// answered; `kind` is another, skipped for a question, so a line without one loads as
-/// a question.
+/// a question; `sent_by` is a third, skipped for a human send, so a line without one
+/// loads as sent by the human.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PendingRecord {
@@ -127,6 +143,9 @@ pub(crate) struct PendingRecord {
     /// answer waits to be collected.
     #[serde(default, skip_serializing_if = "CorrelationKind::is_ask")]
     pub kind: CorrelationKind,
+    /// Who asked for the send this record tracks.
+    #[serde(default, skip_serializing_if = "SentBy::is_human")]
+    pub sent_by: SentBy,
 }
 
 pub(crate) const PENDING_STORE: Store = Store {
@@ -1247,6 +1266,7 @@ mod tests {
             state,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Human,
         }
     }
 
@@ -3562,6 +3582,32 @@ mod tests {
             serde_json::from_str::<PendingRecord>(&line).unwrap(),
             message
         );
+    }
+
+    /// A human send's line carries no `sent_by`, so a line from before the field
+    /// existed loads as the human's; a model send names itself and loads back unchanged.
+    #[test]
+    fn only_a_model_send_writes_who_sent_it_on_the_line() {
+        let human = record("q1", t_epoch(1_000), PendingState::Open);
+        let fields = serde_json::to_value(&human).unwrap();
+        assert!(fields.get("sent_by").is_none(), "{fields}");
+        let loaded: PendingRecord = serde_json::from_value(fields).unwrap();
+        assert_eq!(loaded.sent_by, SentBy::Human);
+
+        let model = PendingRecord {
+            sent_by: SentBy::Model,
+            ..record("q2", t_epoch(1_000), PendingState::Open)
+        };
+        let mut fields = serde_json::to_value(&model).unwrap();
+        assert_eq!(fields["sent_by"], serde_json::json!("model"));
+        assert_eq!(
+            serde_json::from_value::<PendingRecord>(fields.clone()).unwrap(),
+            model
+        );
+
+        fields.as_object_mut().unwrap().remove("sent_by");
+        let without: PendingRecord = serde_json::from_value(fields).unwrap();
+        assert_eq!(without.sent_by, SentBy::Human);
     }
 
     /// A version-1 file (no `thread`) is refused whole with the `schema::version_refusal`

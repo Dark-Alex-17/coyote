@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::pending::SentBy;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -424,6 +425,7 @@ pub(super) async fn handle_send(
                     destination: &destination,
                     identity,
                 }),
+                sent_by: SentBy::Model,
                 to,
                 out: &out,
                 thread,
@@ -546,6 +548,7 @@ pub(super) async fn handle_ask(
             TrackedSend {
                 open: Some(TrackedOpen::Required(CorrelationOpen {
                     kind: CorrelationKind::Ask,
+                    sent_by: SentBy::Model,
                     destination: &destination,
                     identity: &peer.identity_hash,
                     id: &out.id,
@@ -554,6 +557,7 @@ pub(super) async fn handle_ask(
                     now,
                     timeout,
                 })),
+                sent_by: SentBy::Model,
                 to: &destination,
                 out: &out,
                 thread: Some(&thread),
@@ -1030,7 +1034,9 @@ pub(super) async fn handle_request_access(slot: &MeshSlot, args: &Value) -> Resu
     if canonical_hash(peer).is_none() {
         return Ok(not_a_session_hash("peer", peer, "Nothing was requested."));
     }
-    let outcome = slot.request_access(peer, &paths, reason, None).await;
+    let outcome = slot
+        .request_access(peer, &paths, reason, None, SentBy::Model)
+        .await;
     if let Err(err) = &outcome {
         debug!(
             "Mesh tool access request to {} failed: {}",

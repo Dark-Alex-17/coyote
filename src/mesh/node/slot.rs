@@ -718,6 +718,7 @@ impl MeshSlot {
             state: PendingState::Open,
             reply: None,
             kind: open.kind,
+            sent_by: open.sent_by,
         })
     }
 
@@ -736,6 +737,7 @@ impl MeshSlot {
         destination: &str,
         identity: &str,
         out: &OutboundPeer,
+        sent_by: SentBy,
         now: SystemTime,
     ) {
         if out.kind != PeerKind::Message || out.in_reply_to.is_some() {
@@ -743,6 +745,7 @@ impl MeshSlot {
         }
         let opened = self.open_correlation(CorrelationOpen {
             kind: CorrelationKind::Message,
+            sent_by,
             destination,
             identity,
             id: &out.id,
@@ -786,7 +789,13 @@ impl MeshSlot {
             Some(TrackedOpen::Message {
                 destination,
                 identity,
-            }) => self.open_message_correlation(destination, identity, send.out, SystemTime::now()),
+            }) => self.open_message_correlation(
+                destination,
+                identity,
+                send.out,
+                send.sent_by,
+                SystemTime::now(),
+            ),
             Some(TrackedOpen::Required(open)) => self.open_correlation(open)?,
             None => {}
         }

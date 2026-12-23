@@ -162,6 +162,7 @@ mod request_outcome {
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Human,
         };
         let left = Some(now - Duration::from_secs(3600));
         let row = QuestionRow::outbound(&record, "bob".to_string()).waiting_on(&record, left);

@@ -7,7 +7,7 @@ use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, Statu
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
 use crate::mesh::pending::{
-    Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,
+    Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState, SentBy,
 };
 use crate::mesh::people::Namer;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
@@ -290,6 +290,8 @@ pub(crate) struct Sent {
     pub(crate) id: MessageId,
     pub(crate) to: SessionId,
     pub(crate) kind: SentKind,
+    /// Who asked for the send, shown as you or your assistant.
+    pub(crate) sent_by: SentBy,
     pub(crate) text: String,
     pub(crate) at: SystemTime,
     pub(crate) gives_up_at: Option<SystemTime>,
@@ -733,6 +735,7 @@ fn sent_of(entry: Correlation, now: SystemTime) -> Sent {
             CorrelationKind::Ask => SentKind::Question,
             CorrelationKind::Message => SentKind::Message,
         },
+        sent_by: record.sent_by,
         text: record.question,
         at: record.sent_at.time().unwrap_or(now),
         gives_up_at: record.timeout_at.time(),
@@ -1068,11 +1071,13 @@ mod tests {
             state: PendingState::Answered,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Model,
         };
         let reply = Some(PeerMessage::fixture().with_content("Friday"));
         let sent = sent_of(Correlation { record, reply }, at(1_000));
         let want = (SentKind::Question, SentState::Answered);
         assert_eq!((sent.kind, sent.state), want);
+        assert_eq!(sent.sent_by, SentBy::Model);
         assert_eq!((sent.at, sent.gives_up_at), (at(100), Some(at(500))));
         assert_eq!(sent.answer.as_deref(), Some("Friday"));
         assert_eq!(sent.to, SessionId::new(&hash("e1")));

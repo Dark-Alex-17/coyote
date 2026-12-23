@@ -158,7 +158,7 @@ use crate::mesh::peers::{
 use crate::mesh::pending::{
     Answered, CorrelationKind, Correlations, DEFAULT_COLLECT_TIMEOUT, InboundKind, InboundRecord,
     InboundStore, OtherSessionAsk, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION,
-    PendingRecord, PendingState, PendingStore, access_not_a_question, other_sessions_asked,
+    PendingRecord, PendingState, PendingStore, SentBy, access_not_a_question, other_sessions_asked,
 };
 use crate::mesh::people::{Namer, Who, hash_after};
 use crate::mesh::periodic::{FirstTick, run_periodic, spawn_periodic};

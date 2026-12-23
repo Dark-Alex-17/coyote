@@ -305,6 +305,7 @@ impl OwnEntryMarks {
 /// reply is due. `question` is the raw text; the opener shortens it for display.
 pub(crate) struct CorrelationOpen<'a> {
     pub kind: CorrelationKind,
+    pub sent_by: SentBy,
     pub destination: &'a str,
     pub identity: &'a str,
     pub id: &'a str,
@@ -386,6 +387,7 @@ pub(crate) enum TrackedOpen<'a> {
 /// remembers `thread`.
 pub(crate) struct TrackedSend<'a> {
     pub open: Option<TrackedOpen<'a>>,
+    pub sent_by: SentBy,
     pub to: &'a str,
     pub out: &'a OutboundPeer,
     pub thread: Option<&'a str>,

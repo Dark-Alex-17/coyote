@@ -245,7 +245,7 @@ async fn send_request(
     let mut handle = tokio::spawn(with_output_of_caller(
         output,
         crate::mesh::with_progress(Arc::new(out_path_text), async move {
-            mesh.request_access(&to, &paths, &why, Some((trusted, route)))
+            mesh.request_access(&to, &paths, &why, Some((trusted, route)), SentBy::Human)
                 .await
         }),
     ));

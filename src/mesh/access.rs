@@ -34,7 +34,7 @@ use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
     CorrelationKind, DEFAULT_COLLECT_TIMEOUT, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
     InboundStore, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingState,
-    question_not_an_access_request,
+    SentBy, question_not_an_access_request,
 };
 use crate::mesh::propagation::{OutboundMessage, PropagationError, PropagationOptions};
 use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink};
@@ -670,6 +670,7 @@ impl MeshSlot {
         paths: &[String],
         reason: &str,
         judged: Option<(TrustedContact, Route)>,
+        sent_by: SentBy,
     ) -> Result<AccessRequestOutcome, AccessError> {
         let id = uuid::Uuid::new_v4().simple().to_string();
         let request = validate_access(&id, paths.to_vec(), reason).map_err(AccessError::Invalid)?;
@@ -721,6 +722,7 @@ impl MeshSlot {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by,
             })
             .map_err(|err| AccessError::NotFiled(format!("{err:#}")))?;
         runtime.memory().remember_pending_access(
@@ -3477,6 +3479,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         let reply = decision_reply(
@@ -3527,6 +3530,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
@@ -6852,7 +6856,7 @@ mod tests {
 
         let pending = installed
             .slot
-            .request_access(&to, &paths, "need the struct", None)
+            .request_access(&to, &paths, "need the struct", None, SentBy::Human)
             .await
             .unwrap();
 
@@ -6917,7 +6921,7 @@ mod tests {
         }));
         let granted = installed
             .slot
-            .request_access(&to, &paths[..1], "", None)
+            .request_access(&to, &paths[..1], "", None, SentBy::Human)
             .await
             .unwrap();
         assert_eq!(
@@ -6950,7 +6954,7 @@ mod tests {
         )));
         let refused = installed
             .slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap();
         assert_eq!(
@@ -6962,7 +6966,7 @@ mod tests {
         responder.set(AccessScript::Refuse(RefusalCode::InvalidData));
         let err = installed
             .slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(err, AccessError::Refused(RefusalCode::InvalidData));
@@ -7037,7 +7041,7 @@ mod tests {
 
         let pending = installed
             .slot
-            .request_access(&to, &paths, "need the struct", None)
+            .request_access(&to, &paths, "need the struct", None, SentBy::Human)
             .await
             .unwrap();
 
@@ -7079,19 +7083,19 @@ mod tests {
         let slot = &installed.slot;
 
         let invalid = slot
-            .request_access(&to, &strings(&["../x.rs"]), "", None)
+            .request_access(&to, &strings(&["../x.rs"]), "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(invalid, AccessError::Invalid("a path is not a wire path"));
 
         let stranger = hex_lower(&[0x5a; 16]);
         let unknown = slot
-            .request_access(&stranger, &paths, "", None)
+            .request_access(&stranger, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(unknown, AccessError::Untrusted);
         let garbled = slot
-            .request_access("not a hash", &paths, "", None)
+            .request_access("not a hash", &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(garbled, AccessError::Untrusted);
@@ -7111,7 +7115,7 @@ mod tests {
             .unwrap();
         let asked = std::time::Instant::now();
         let unannounced = slot
-            .request_access(&silent_destination, &paths, "", None)
+            .request_access(&silent_destination, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         let waited = asked.elapsed();
@@ -7140,7 +7144,7 @@ mod tests {
         fs::create_dir_all(store.path().parent().unwrap()).unwrap();
         fs::write(store.path(), "not a pending question\n").unwrap();
         let not_filed = slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         let AccessError::NotFiled(reason) = not_filed else {
@@ -7155,7 +7159,7 @@ mod tests {
             .untrust_destination(slot.as_ref(), &to, false)
             .unwrap();
         let withdrawn = slot
-            .request_access(&to, &paths, "", None)
+            .request_access(&to, &paths, "", None, SentBy::Human)
             .await
             .unwrap_err();
         assert_eq!(withdrawn, AccessError::Untrusted);
@@ -7190,6 +7194,7 @@ mod tests {
                 &strings(&["src/x.rs"]),
                 "",
                 Some((trusted, route)),
+                SentBy::Human,
             )
             .await
             .unwrap_err();
@@ -7228,7 +7233,13 @@ mod tests {
 
         let refused = installed
             .slot
-            .request_access(&own, &strings(&["src/x.rs"]), "", Some((trusted, route)))
+            .request_access(
+                &own,
+                &strings(&["src/x.rs"]),
+                "",
+                Some((trusted, route)),
+                SentBy::Human,
+            )
             .await
             .unwrap_err();
 

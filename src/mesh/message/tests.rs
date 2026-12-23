@@ -4825,7 +4825,7 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
     use crate::mesh::Rfc3339;
     use crate::mesh::access::{access_message, validate_access};
     use crate::mesh::pending::{
-        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, PendingStore,
+        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, PendingStore, SentBy,
     };
 
     let tmp = TempDir::new("message-hold-replies");
@@ -4846,6 +4846,7 @@ fn only_a_reply_another_session_owns_is_left_on_the_node() {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,
+                    sent_by: SentBy::Human,
                 },
                 now,
             )
