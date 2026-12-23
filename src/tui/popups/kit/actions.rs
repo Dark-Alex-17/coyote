@@ -14,7 +14,6 @@ const KEY_COLUMNS: u16 = 8;
 
 /// `line`, a command written with a `.`, as the user types it under the
 /// prefix in use.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: mesh"))]
 pub(crate) fn command_line(line: &str) -> String {
     live_prefix().spell(line)
 }

@@ -3,7 +3,7 @@
 use crate::repl::mesh::Verb;
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::actions::Action;
-use crate::tui::popups::run::PopupJob;
+use crate::tui::popups::run::CoreJob;
 
 /// One action a row of type `R` offers: what it shows, when it applies and
 /// what it runs.
@@ -18,8 +18,9 @@ pub(crate) struct ActionSpec<R> {
     pub(crate) applies: fn(&R, &PopupCx) -> Result<(), &'static str>,
     /// The command line the action stands for, as the user would type it.
     pub(crate) command: fn(&R) -> Option<String>,
-    #[expect(dead_code, reason = "TASK-1811: run once the action fires")]
-    pub(crate) job: fn(&R) -> Option<PopupJob>,
+    /// The core the action runs; the area wraps it with `run::core_job`, so
+    /// no table builds a job of another kind.
+    pub(crate) job: fn(&R) -> Option<CoreJob>,
     pub(crate) danger: bool,
 }
 

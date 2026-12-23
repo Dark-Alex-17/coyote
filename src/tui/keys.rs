@@ -83,7 +83,8 @@ pub(crate) enum NoticeFocus {
 }
 
 /// The part of a pop-up that has the focus. A filter or form field types
-/// the letters the other panes take as actions.
+/// the letters the other panes take as actions. A page shows no list, so
+/// `j` and `k` are actions there rather than moves.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum PopupPane {
     List,
@@ -91,6 +92,7 @@ pub(crate) enum PopupPane {
     Form,
     Dialog,
     Filter,
+    Page,
 }
 
 /// The layer that takes the keys: whichever of these is open first, in
@@ -1730,15 +1732,16 @@ fn notice_key(key: KeyEvent, code: KeyCode, focus: NoticeFocus) -> Action {
 /// leave a field before it closes. `?` opens the key help outside a
 /// field. A field also gets the Ctrl chords, Ctrl+S for a form's save
 /// among them. Outside a field, `j` and `k` move down and up like the
-/// arrows. The rest, a capital `Q` included, go to the pop-up, and
-/// nothing under it is reached. A letter keeps its case, told by the key
-/// as typed or by Shift.
+/// arrows, but on a page, which has no list, they are actions. The rest,
+/// a capital `Q` included, go to the pop-up, and nothing under it is
+/// reached. A letter keeps its case, told by the key as typed or by Shift.
 fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
     let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
     let alt = key.modifiers.contains(KeyModifiers::ALT);
     let upper = key.modifiers.contains(KeyModifiers::SHIFT)
         || matches!(key.code, KeyCode::Char(c) if c.is_ascii_uppercase());
     let typing = matches!(pane, PopupPane::Filter | PopupPane::Form);
+    let moves = pane != PopupPane::Page;
     let popup_key = match code {
         KeyCode::Esc => PopupKey::Esc,
         KeyCode::F(_) => return Action::Nothing,
@@ -1758,8 +1761,8 @@ fn popup_key(key: KeyEvent, code: KeyCode, pane: PopupPane) -> Action {
         KeyCode::Tab => PopupKey::Tab,
         KeyCode::BackTab => PopupKey::BackTab,
         _ if typing => PopupKey::Text(key),
-        KeyCode::Char('j') if !upper => PopupKey::Down,
-        KeyCode::Char('k') if !upper => PopupKey::Up,
+        KeyCode::Char('j') if moves && !upper => PopupKey::Down,
+        KeyCode::Char('k') if moves && !upper => PopupKey::Up,
         KeyCode::Char(' ') => PopupKey::Space,
         KeyCode::Char('/') => PopupKey::Filter,
         KeyCode::Char(c) if upper => PopupKey::Act(c.to_ascii_uppercase()),
@@ -6294,6 +6297,60 @@ mod tests {
         ];
         for (key, expected) in cases {
             assert_eq!(map_key(key, &ctx), expected, "{key:?}");
+        }
+    }
+
+    /// A page has no list, so bare `j` and `k` reach the pop-up as
+    /// actions while the arrows still move and the shared keys still work.
+    #[test]
+    fn a_popup_page_takes_j_and_k_as_actions() {
+        let ctx = KeyContext {
+            overlay: Some(OverlayKind::Popup(PopupPane::Page)),
+            ..IDLE
+        };
+        let cases = [
+            (
+                plain(KeyCode::Char('j')),
+                Action::PopupInput(PopupKey::Act('j')),
+            ),
+            (
+                plain(KeyCode::Char('k')),
+                Action::PopupInput(PopupKey::Act('k')),
+            ),
+            (
+                plain(KeyCode::Char('J')),
+                Action::PopupInput(PopupKey::Act('J')),
+            ),
+            (plain(KeyCode::Down), Action::PopupInput(PopupKey::Down)),
+            (plain(KeyCode::Up), Action::PopupInput(PopupKey::Up)),
+            (plain(KeyCode::Char('q')), Action::PopupClose),
+            (ctrl('c'), Action::PopupClose),
+            (plain(KeyCode::Char('?')), Action::ToggleHelp),
+            (plain(KeyCode::Esc), Action::PopupInput(PopupKey::Esc)),
+        ];
+        for (key, expected) in cases {
+            assert_eq!(map_key(key, &ctx), expected, "{key:?}");
+        }
+    }
+
+    /// Every pane but a page and the typing fields moves on `j` and `k`.
+    #[test]
+    fn j_and_k_move_on_every_pane_with_a_list() {
+        for pane in [PopupPane::List, PopupPane::Detail, PopupPane::Dialog] {
+            let ctx = KeyContext {
+                overlay: Some(OverlayKind::Popup(pane)),
+                ..IDLE
+            };
+            assert_eq!(
+                map_key(plain(KeyCode::Char('j')), &ctx),
+                Action::PopupInput(PopupKey::Down),
+                "{pane:?}"
+            );
+            assert_eq!(
+                map_key(plain(KeyCode::Char('k')), &ctx),
+                Action::PopupInput(PopupKey::Up),
+                "{pane:?}"
+            );
         }
     }
 

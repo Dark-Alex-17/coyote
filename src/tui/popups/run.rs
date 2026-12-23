@@ -84,7 +84,6 @@ impl PopupJob {
 
 /// The job for mesh core `core`. Mesh pop-ups build theirs here rather than as
 /// `Detached`, whose prints would land in the turn's output.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: no pop-up runs a core yet"))]
 pub(crate) fn core_job<F>(core: F) -> PopupJob
 where
     F: for<'a> FnOnce(
@@ -378,7 +377,6 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, CommandPrefix, WorkingMode};
     use crate::events::NoticeKind;
-    use crate::mesh::notify::NoticeText;
     use crate::prompt::PromptMemory;
     use crate::render::MeshVerbError;
     use crate::repl::mesh::{self, VerbOutcome, capture, out_text};
@@ -475,8 +473,8 @@ mod tests {
         core_job(|_| {
             Box::pin(async {
                 Ok(CoreOutcome {
-                    text: NoticeText::from("Done."),
-                    warnings: vec![NoticeText::from("Run `.mesh status` to check the link.")],
+                    text: "Done.".into(),
+                    warnings: vec!["Run `.mesh status` to check the link.".into()],
                 })
             })
         })
@@ -527,7 +525,7 @@ mod tests {
         let job = core_job(|_| {
             Box::pin(async {
                 Ok(CoreOutcome {
-                    text: NoticeText::from("Core done."),
+                    text: "Core done.".into(),
                     warnings: Vec::new(),
                 })
             })
@@ -721,7 +719,7 @@ mod tests {
                 out_text("Waiting for a fresh route.");
                 mesh::err_text("The route is slow.");
                 Ok(CoreOutcome {
-                    text: NoticeText::from("Reached."),
+                    text: "Reached.".into(),
                     warnings: Vec::new(),
                 })
             })
@@ -747,9 +745,9 @@ mod tests {
         let progress = "Core progress line for the capture test.";
         let job = core_job(move |_| {
             Box::pin(async move {
-                crate::mesh::say_progress(progress);
+                crate::tui::popups::mesh::say_progress(progress);
                 Ok(CoreOutcome {
-                    text: NoticeText::from("Done."),
+                    text: "Done.".into(),
                     warnings: Vec::new(),
                 })
             })

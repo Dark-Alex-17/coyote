@@ -13,7 +13,6 @@ pub(crate) struct Tabs {
     active: usize,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: drawn by the mesh"))]
 impl Tabs {
     pub(crate) fn new(count: usize) -> Self {
         Self { count, active: 0 }
@@ -49,7 +48,6 @@ pub(crate) fn badge_text(count: usize) -> Option<String> {
 /// inner row, so the rule runs border to border; the strip keeps the
 /// body's blank first column itself. Tabs past the right edge are cut,
 /// never wrapped.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: drawn by the mesh"))]
 pub(crate) fn tab_strip(
     area: Rect,
     buf: &mut Buffer,

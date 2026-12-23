@@ -1,13 +1,13 @@
 //! The mesh state the area shows, read from the running mesh into plain data.
-#![cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: the frame reads it"))]
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
+pub(crate) use crate::mesh::pending::SentBy;
 use crate::mesh::pending::{
-    Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState, SentBy,
+    Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,
 };
 use crate::mesh::people::Namer;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
@@ -15,6 +15,8 @@ use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, TrustStore, trust
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
 use crate::supervisor::mailbox::EnvelopePayload;
 
+#[cfg(test)]
+pub(crate) use crate::mesh::say_progress;
 use rns_transport::hash::AddressHash;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -97,16 +99,19 @@ pub(crate) struct MeshView {
 impl MeshView {
     /// The sessions heard recently enough to count as online; agrees with
     /// `online_count` read at the same moment.
+    #[cfg(test)]
     pub(crate) fn online(&self) -> usize {
         self.sessions()
             .filter(|(_, session)| session.presence == Presence::Online)
             .count()
     }
 
+    #[cfg(test)]
     pub(crate) fn session(&self, id: &SessionId) -> Option<(&Person, &Session)> {
         self.sessions().find(|(_, session)| session.id == *id)
     }
 
+    #[cfg(test)]
     fn sessions(&self) -> impl Iterator<Item = (&Person, &Session)> {
         self.people
             .iter()

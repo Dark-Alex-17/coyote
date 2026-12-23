@@ -2,12 +2,11 @@
 
 use super::view::{
     Activity, Card, Envoy, EnvoyMemory, Me, MeshView, MessageId, MessageKind, Person, Presence,
-    Received, Repo, Request, RequestKey, RequestKind, Sent, SentKind, SentState, Session,
+    Received, Repo, Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState, Session,
     SessionId, ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, ThisSession, Todo,
     UserId, builtin_denies, settings_of,
 };
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
-use crate::mesh::pending::SentBy;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
