@@ -14,3 +14,8 @@ pub(crate) mod isolation;
     expect(dead_code, reason = "the work stores are not wired in yet")
 )]
 pub(crate) mod store;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the task lifecycle is not wired in yet")
+)]
+pub(crate) mod task;

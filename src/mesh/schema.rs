@@ -259,6 +259,10 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
         ],
     ),
     ("work/grant.rs", &["WorkGrant", "BudgetOverrides"]),
+    (
+        "work/task.rs",
+        &["TaskRecord", "TaskState", "TerminalOutcome"],
+    ),
 ];
 
 #[cfg(test)]
