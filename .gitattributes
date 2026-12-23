@@ -45,6 +45,7 @@ scripts/mesh-relay.sh comment-hygiene
 scripts/reticulum.config.tmpl comment-hygiene
 src/config/envoy.rs comment-hygiene
 src/config/envoy_tools_tests.rs comment-hygiene
+src/config/mesh_block.rs comment-hygiene
 src/config/mesh_config.rs comment-hygiene
 src/config/mesh_digest.rs comment-hygiene
 src/config/mesh_envoy.rs comment-hygiene
