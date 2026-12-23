@@ -12,6 +12,7 @@ use crate::mesh::message::{
     PEER_TITLE_MAX_CHARS, PeerMessage, emitted_fields_len,
 };
 use crate::mesh::notify::NoticeText;
+use crate::mesh::propagation_fetch::MAX_FETCHED_MESSAGE_BYTES;
 use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::sent_threads::instances_holding_thread;
@@ -974,7 +975,7 @@ impl InboundStore {
 
 /// A steer rides only on a question filed as a proposal, under the handle its own
 /// sender and id mint, and carries no more than a peer message may.
-fn validate_steer(record: &InboundRecord) -> Result<()> {
+pub(crate) fn validate_steer(record: &InboundRecord) -> Result<()> {
     let Some(steer) = &record.steer else {
         return Ok(());
     };
@@ -1041,7 +1042,27 @@ fn validate_steer(record: &InboundRecord) -> Result<()> {
             );
         }
     }
+    if steer_proposal_bytes(proposal) > MAX_FETCHED_MESSAGE_BYTES {
+        bail!(
+            "An inbound steer takes more than {MAX_FETCHED_MESSAGE_BYTES} bytes in all; refusing to store it."
+        );
+    }
     Ok(())
+}
+
+fn steer_proposal_bytes(proposal: &SteerProposal) -> usize {
+    let parts: usize = proposal
+        .parts
+        .iter()
+        .map(|part| match part {
+            SteerPart::Text { text } => text.len(),
+            SteerPart::Data { data } => emitted_fields_len(data),
+        })
+        .sum();
+    proposal.title.as_ref().map_or(0, String::len)
+        + proposal.content.len()
+        + proposal.fields.as_ref().map_or(0, emitted_fields_len)
+        + parts
 }
 
 /// The kind-specific fields have to agree with `kind`: a question carries no paths or
@@ -2509,6 +2530,15 @@ mod tests {
                     };
                 }),
                 "Part 1 of an inbound steer is larger than a message part may be; refusing to store it.".to_string(),
+            ),
+            (
+                with(&|record| {
+                    let wide = "\u{1F980}".repeat(PEER_CONTENT_MAX_CHARS);
+                    let proposal = proposal_of(record);
+                    proposal.content = wide.clone();
+                    proposal.parts = vec![SteerPart::Text { text: wide }; MAX_PARTS];
+                }),
+                format!("An inbound steer takes more than {MAX_FETCHED_MESSAGE_BYTES} bytes in all; refusing to store it."),
             ),
         ];
         for (broken, refusal) in cases {

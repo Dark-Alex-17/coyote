@@ -22,6 +22,21 @@ impl Default for Notifier {
     }
 }
 
+/// A steer held out of `open_steers` by `MeshSlot::steer_announcing`, announced when
+/// dropped, so every way the filing ends (an error, a cancelled or panicking task
+/// included) lets the steer open.
+#[must_use = "dropping the guard announces the steer at once"]
+pub(crate) struct SteerAnnouncing<'a> {
+    slot: &'a MeshSlot,
+    id: String,
+}
+
+impl Drop for SteerAnnouncing<'_> {
+    fn drop(&mut self) {
+        self.slot.steer_announced(&self.id);
+    }
+}
+
 /// The process-wide home of the running node. Empty until the mesh is turned on; shared by
 /// every `AppState` clone so replacing the config never detaches the runtime.
 ///
@@ -656,23 +671,18 @@ impl MeshSlot {
         self.inbound_store().map_or(0, |store| store.epoch())
     }
 
-    /// Holds the steer about to be filed under `id` out of `open_steers` until
-    /// `steer_announced(id)`, which must follow whether or not the filing and the reply
-    /// went through.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called when the envoy files a steer")
-    )]
-    pub(crate) fn steer_announcing(&self, id: &str) {
+    /// Holds the steer about to be filed under `id` out of `open_steers` until the
+    /// returned guard drops, whether or not the filing and the reply went through.
+    pub(crate) fn steer_announcing(&self, id: &str) -> SteerAnnouncing<'_> {
         self.unannounced_steers.lock().insert(id.to_string());
+        SteerAnnouncing {
+            slot: self,
+            id: id.to_string(),
+        }
     }
 
     /// The `escalated` reply for the steer under `id` has been tried: the steer is open
     /// from here on. Moves the epoch only when `id` was held back.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "called when the envoy has told the sender")
-    )]
     pub(crate) fn steer_announced(&self, id: &str) {
         let was_held = self.unannounced_steers.lock().remove(id);
         if was_held && let Some(store) = self.inbound_store() {

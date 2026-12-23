@@ -17,10 +17,6 @@ use std::time::{Duration, Instant};
 
 pub(crate) const PEER_WINDOW: Duration = Duration::from_secs(60 * 60);
 /// The window the per-identity steer bound counts over, in seconds, for notice text.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read once escalate checks the steer bound")
-)]
 pub(crate) const STEER_WINDOW_SECS: u64 = PEER_WINDOW.as_secs();
 /// Identities the limiter keeps windows for. Only trusted identities get this far, so the
 /// cap is a backstop against a trust list of thousands, not against an attacker minting
@@ -503,10 +499,6 @@ impl PeerLimits {
     /// steer fits. A `max` of 0 is unlimited and never refused. An identity with no
     /// slot is refused, since nothing could count its steers, and an evicted identity
     /// comes back with a fresh count, as the other counters do.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "read once escalate checks the steer bound")
-    )]
     pub(crate) fn claim_steer(&self, identity: &str, max: u32, now: Instant) -> bool {
         if max == 0 {
             return true;

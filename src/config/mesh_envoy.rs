@@ -29,7 +29,7 @@ use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, EnvoySessions, En
 use crate::mesh::events::MeshEvent;
 use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::inbox::inbox_relative;
-use crate::mesh::limits::{PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PeerRefusal, RefusalReason, STEER_WINDOW_SECS};
 use crate::mesh::message::{
     Disposition, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_LINE_MAX_CHARS, PEER_TITLE_MAX_CHARS,
     PENDING_FULL_TEXT_POINTER, Part, PeerKind, PeerMessage, PeerVia, SendError, is_wire_id,
@@ -37,8 +37,11 @@ use crate::mesh::message::{
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::pending::{
     EscalationClass, INBOUND_ENVOY_QUESTION_MAX_CHARS, INBOUND_RECORD_VERSION, InboundKind,
-    InboundRecord, PENDING_QUESTION_MAX_CHARS,
+    InboundRecord, InboundStore, PENDING_QUESTION_MAX_CHARS, SteerMark, SteerPart, SteerProposal,
+    validate_steer,
 };
+use crate::mesh::snapshot::TurnState;
+use crate::mesh::steering::{Policy, SteerHandle};
 use crate::mesh::{
     CappedText, MeshSlot, Rfc3339, age_text, canonical_hash, capped_peer_text, display_text,
     redact_hashes, refusal_reply, short,
@@ -616,6 +619,33 @@ struct NoticeBound<'a> {
     session_thread: &'a str,
 }
 
+/// Why a run escalates: the envoy put a question to the human through a `user__` tool,
+/// or the run ended with no outcome of its own.
+#[derive(Clone, Copy)]
+enum Escalation<'a> {
+    Proposal { question: &'a str },
+    Unclassified,
+}
+
+/// How an escalated proposal is filed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SteerFiling {
+    Plain,
+    /// The row already filed under the id carries a steer, which the filing keeps.
+    Kept,
+    New,
+    /// The sender has used its `max` steers this window.
+    OverBound {
+        max: u32,
+    },
+}
+
+impl SteerFiling {
+    fn is_steer(self) -> bool {
+        matches!(self, Self::Kept | Self::New)
+    }
+}
+
 pub(crate) struct EnvoyRunner {
     app: ArcSwap<AppState>,
     jobs: mpsc::Sender<EnvoyJob>,
@@ -1093,8 +1123,11 @@ impl EnvoyRunner {
                                 remaining: ceiling.saturating_sub(started.elapsed()),
                                 session_thread: &session_thread,
                             };
-                            match self.escalate(message, None, None, &mut hold_until, bound).await {
-                                Ok(()) => EnvoyOutcome::Escalated { cut_short: false },
+                            match self
+                                .escalate(message, Escalation::Unclassified, None, &mut hold_until, bound)
+                                .await
+                            {
+                                Ok(_) => EnvoyOutcome::Escalated { cut_short: false },
                                 Err(err) => EnvoyOutcome::Failed(err),
                             }
                         }
@@ -1135,17 +1168,24 @@ impl EnvoyRunner {
                         });
                         let question = strip_tool_tag(&request.question);
                         let held = hold.map(|hold| (request.reply_tx, hold));
-                        if let Err(err) = self
-                            .escalate(message, Some(question), held, &mut hold_until, bound)
+                        let held = match self
+                            .escalate(
+                                message,
+                                Escalation::Proposal { question },
+                                held,
+                                &mut hold_until,
+                                bound,
+                            )
                             .await
                         {
-                            break EnvoyOutcome::Failed(err);
-                        }
+                            Ok(held) => held,
+                            Err(err) => break EnvoyOutcome::Failed(err),
+                        };
                         // The answer may have arrived while the notice was in flight.
                         if hold_until.is_some() && !self.holding() {
                             hold_until = None;
                         }
-                        if hold.is_none() {
+                        if !held {
                             break EnvoyOutcome::Escalated { cut_short: false };
                         }
                     }
@@ -1164,6 +1204,17 @@ impl EnvoyRunner {
             .lock()
             .as_ref()
             .is_some_and(|run| run.held.is_some())
+    }
+
+    /// The steer on the question under `id` whose answer this run took; that close
+    /// removed its row from the store.
+    fn answered_steer(&self, id: &str) -> Option<SteerMark> {
+        let current = self.current.lock();
+        let record = current.as_ref()?.closed.as_ref()?.record();
+        if record.id != id {
+            return None;
+        }
+        record.steer.clone()
     }
 
     /// Charges the run to the sender's window: the provider's figures when it reported
@@ -1198,9 +1249,15 @@ impl EnvoyRunner {
 
     /// Files the question, tells the human, holds the run open for the answer when `hold`
     /// carries the channel the answer goes back on and how long to wait, and then tells
-    /// the peer its question has gone to the human. `envoy_question` is the question the
-    /// envoy put through a `user__` tool; with none the run came to no outcome of its
-    /// own, so the human's line shows the peer's own words, marked as unclassified.
+    /// the peer its question has gone to the human. A `Proposal` carries the question the
+    /// envoy put through a `user__` tool, and is filed as a steer when the sender may
+    /// steer; an `Unclassified` run came to no outcome of its own, so the human's line
+    /// shows the peer's own words, marked as unclassified. Returns whether the run holds.
+    ///
+    /// A new steer stays out of `open_steers` until the peer has been told, or the send
+    /// has failed or been skipped, so the model never answers one its sender has not
+    /// heard was filed. A steer is not held for while the session is idle with
+    /// autonomous turns off, since no answer could arrive inside the hold.
     ///
     /// The hold is taken before the question is filed, under the one lock `holds` and
     /// `answer` read, so a human who sees the question on file can always answer it
@@ -1212,11 +1269,11 @@ impl EnvoyRunner {
     async fn escalate(
         &self,
         message: &PeerMessage,
-        envoy_question: Option<&str>,
+        escalation: Escalation<'_>,
         hold: Option<(oneshot::Sender<String>, Duration)>,
         hold_until: &mut Option<Pin<Box<Sleep>>>,
         bound: NoticeBound<'_>,
-    ) -> Result<(), String> {
+    ) -> Result<bool, String> {
         // A full load: the notice send below can wait out the run's whole ceiling, too
         // long to hold a swap guard.
         let app = self.app.load_full();
@@ -1229,7 +1286,11 @@ impl EnvoyRunner {
             return Err("could not file the escalated question: the mesh is off".to_string());
         };
         let now = SystemTime::now();
-        let record = InboundRecord {
+        let envoy_question = match escalation {
+            Escalation::Proposal { question } => Some(question),
+            Escalation::Unclassified => None,
+        };
+        let mut record = InboundRecord {
             version: INBOUND_RECORD_VERSION,
             id: message.message_id.clone(),
             peer_destination: message.source_destination.clone(),
@@ -1248,6 +1309,16 @@ impl EnvoyRunner {
             class: EscalationClass::Unclassified,
             steer: None,
         };
+        let filing = match escalation {
+            Escalation::Proposal { .. } => {
+                let answered = self.answered_steer(&message.message_id);
+                file_as_steer(&app, &store, message, answered, now, &mut record)
+            }
+            Escalation::Unclassified => SteerFiling::Plain,
+        };
+        let hold = hold.filter(|_| !filing.is_steer() || steer_may_be_answered(&app.mesh));
+        let _announcing =
+            (filing == SteerFiling::New).then(|| app.mesh.steer_announcing(&message.message_id));
         let (wait, displaced) = {
             let mut current = self.current.lock();
             let wait = hold.map(|(reply_tx, wait)| {
@@ -1290,6 +1361,15 @@ impl EnvoyRunner {
             },
             answer_command(&message.message_id),
         );
+        if let SteerFiling::OverBound { max } = filing {
+            app.mesh.push_idle(IdleNotify {
+                source: Source::Message,
+                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                text: over_steer_bound_line(&who, &message.source_identity, max),
+                model_note: None,
+            });
+        }
+        let held = wait.is_some();
         if let Some(wait) = wait {
             *hold_until = Some(Box::pin(tokio::time::sleep(wait)));
         }
@@ -1298,7 +1378,7 @@ impl EnvoyRunner {
         if bound.first {
             self.tell_peer_escalated(&app, message, bound).await;
         }
-        Ok(())
+        Ok(held)
     }
 
     /// The immediate `escalated` reply: the peer hears at once that its question went
@@ -1724,6 +1804,131 @@ fn strip_tool_tag(question: &str) -> &str {
         None => question,
     }
     .trim()
+}
+
+/// Decides whether the proposal `message` escalates is filed as a steer, and when it
+/// is, puts the steer on `record`. A steer already filed under the id, on a stored
+/// row not yet expired at `now` or on the question this run's owner answered
+/// (`answered`, whose close took the row), is kept and spends nothing more. An expired
+/// row frees its id as the store's insert does. Otherwise the steering policy, then the
+/// sender's bound, then a handle and a proposal the store would take must all allow
+/// it. A proposal past the bound, or one whose handle or proposal fails, is filed
+/// plain, and a claim taken before such a failure stays spent.
+fn file_as_steer(
+    app: &AppState,
+    store: &InboundStore,
+    message: &PeerMessage,
+    answered: Option<SteerMark>,
+    now: SystemTime,
+    record: &mut InboundRecord,
+) -> SteerFiling {
+    let id = &message.message_id;
+    let identity = &message.source_identity;
+    let destination = &message.source_destination;
+    let kept = match store.get(id) {
+        Ok(stored) => stored
+            .filter(|stored| !stored.is_expired(now))
+            .and_then(|stored| stored.steer)
+            .or(answered),
+        Err(err) => {
+            warn!(
+                "Mesh envoy could not read the filed question {id} from {}, so it is filed without a steer: {}",
+                short(identity),
+                redact_hashes(&format!("{err:#}"))
+            );
+            return SteerFiling::Plain;
+        }
+    };
+    if let Some(mark) = kept {
+        record.class = EscalationClass::Proposal;
+        record.steer = Some(mark);
+        return SteerFiling::Kept;
+    }
+    let Some(runtime) = app.mesh.get() else {
+        return SteerFiling::Plain;
+    };
+    if !Policy::load(&app.mesh).may_steer(identity, destination) {
+        return SteerFiling::Plain;
+    }
+    let max = runtime
+        .trust()
+        .steering_grant(identity)
+        .and_then(|grant| grant.max_per_hour)
+        .unwrap_or(app.config.mesh.steering.max_per_hour);
+    if !app.mesh.limits().claim_steer(identity, max, Instant::now()) {
+        return SteerFiling::OverBound { max };
+    }
+    let handle = match SteerHandle::mint(identity, destination, id) {
+        Ok(handle) => handle,
+        Err(err) => {
+            warn!(
+                "Mesh envoy could not mint a steer handle for {id} from {}, so it is filed as a plain escalation: {}",
+                short(identity),
+                redact_hashes(&format!("{err:#}"))
+            );
+            return SteerFiling::Plain;
+        }
+    };
+    record.class = EscalationClass::Proposal;
+    record.steer = Some(SteerMark {
+        handle,
+        proposal: steer_proposal(message),
+        turn_begun: false,
+    });
+    if let Err(err) = validate_steer(record) {
+        record.class = EscalationClass::Unclassified;
+        record.steer = None;
+        warn!(
+            "Mesh envoy could not file {id} from {} as a steer, so it is filed as a plain escalation: {}",
+            short(identity),
+            redact_hashes(&format!("{err:#}"))
+        );
+        return SteerFiling::Plain;
+    }
+    SteerFiling::New
+}
+
+/// The peer's message as a steer proposes it, its file parts counted and left out.
+fn steer_proposal(message: &PeerMessage) -> SteerProposal {
+    use Part::{Data, File, Text};
+
+    let mut files_withheld = 0;
+    let parts = message
+        .parts
+        .iter()
+        .filter_map(|part| match part {
+            Text { text } => Some(SteerPart::Text { text: text.clone() }),
+            Data { data } => Some(SteerPart::Data { data: data.clone() }),
+            File { .. } => {
+                files_withheld += 1;
+                None
+            }
+        })
+        .collect();
+    SteerProposal {
+        title: message.title.clone(),
+        content: message.content.clone(),
+        fields: message.fields.clone(),
+        parts,
+        files_withheld,
+    }
+}
+
+/// Whether an answer to a steer could arrive while the run holds: the published
+/// snapshot shows a turn under way, or autonomous turns on. With no snapshot it cannot.
+fn steer_may_be_answered(slot: &MeshSlot) -> bool {
+    slot.snapshot().is_some_and(|snapshot| {
+        snapshot.steering.autonomous || matches!(snapshot.state, TurnState::Working { .. })
+    })
+}
+
+/// The owner's line for a proposal filed plain because its sender used its bound. It
+/// names the sender and never the message, which the escalation line already shows.
+fn over_steer_bound_line(who: &str, identity: &str, max: u32) -> NoticeText {
+    NoticeText::default().peer(who).frame(format!(
+        " (user {}) has used its {max} steers per {STEER_WINDOW_SECS} seconds, so its proposal was escalated as a plain question",
+        short(identity)
+    ))
 }
 
 /// The line the person at the keyboard sees for an escalated `question`: the peer's
@@ -5163,6 +5368,610 @@ mod tests {
 
         link.close(&app).await;
         source.remove_dir();
+    }
+
+    /// Publishes a snapshot that takes steers, in `state` and with autonomous turns as
+    /// `autonomous`.
+    #[cfg(unix)]
+    fn publish_steering(app: &AppState, state: TurnState, autonomous: bool) {
+        let mut snapshot = crate::mesh::test_support::snapshot_fixture();
+        snapshot.state = state;
+        snapshot.steering.switch_on = true;
+        snapshot.steering.capable = true;
+        snapshot.steering.autonomous = autonomous;
+        app.mesh.publish(snapshot);
+    }
+
+    #[cfg(unix)]
+    fn grant_steering(app: &AppState, link: &LiveLink, max_per_hour: Option<u32>) {
+        app.mesh
+            .get()
+            .unwrap()
+            .trust()
+            .grant_steering(&link.stub.identity_hex(), max_per_hour, SystemTime::now())
+            .unwrap();
+    }
+
+    /// A live link on a node opted in to steering, with a snapshot published that takes
+    /// steers while idle with autonomous turns off, and no grant yet.
+    #[cfg(unix)]
+    async fn steering_link_ungranted(tag: &str, app: &Arc<AppState>) -> LiveLink {
+        let link = LiveLink::open_with(tag, app, |config| config.steering.enabled = true).await;
+        publish_steering(app, TurnState::idle_now(), false);
+        link
+    }
+
+    /// `steering_link_ungranted` with the stub's identity granted `max_per_hour`.
+    #[cfg(unix)]
+    async fn steering_link(tag: &str, app: &Arc<AppState>, max_per_hour: Option<u32>) -> LiveLink {
+        let link = steering_link_ungranted(tag, app).await;
+        grant_steering(app, &link, max_per_hour);
+        link
+    }
+
+    /// An idle runner whose `escalate` the steering tests call straight.
+    #[cfg(unix)]
+    fn idle_runner(app: &Arc<AppState>) -> Arc<EnvoyRunner> {
+        EnvoyRunner::start_with(
+            Arc::clone(app),
+            drive_of(|_, _, _| async { Ok("never".into()) }),
+        )
+    }
+
+    /// Escalates `message` through `runner` with the run's whole ceiling left; returns
+    /// what `escalate` returned and whether it set a hold.
+    #[cfg(unix)]
+    async fn escalate_directly(
+        runner: &EnvoyRunner,
+        message: &PeerMessage,
+        escalation: Escalation<'_>,
+        hold: Option<(oneshot::Sender<String>, Duration)>,
+        first: bool,
+    ) -> (Result<bool, String>, bool) {
+        let cancel = CancellationToken::new();
+        let mut hold_until = None;
+        let bound = NoticeBound {
+            first,
+            cancel: &cancel,
+            remaining: Duration::from_secs(ENVOY_RUN_TIMEOUT_SECS),
+            session_thread: "",
+        };
+        let held = runner
+            .escalate(message, escalation, hold, &mut hold_until, bound)
+            .await;
+        (held, hold_until.is_some())
+    }
+
+    #[cfg(unix)]
+    fn open_steer_ids(app: &AppState) -> Vec<String> {
+        app.mesh
+            .open_steers(SystemTime::now())
+            .into_iter()
+            .map(|open| open.record.id)
+            .collect()
+    }
+
+    #[cfg(unix)]
+    fn steers_of(app: &AppState, identity: &str) -> u32 {
+        app.mesh
+            .limits()
+            .window_of(identity, Instant::now())
+            .map_or(0, |window| window.steers)
+    }
+
+    #[cfg(unix)]
+    const PROPOSAL: Escalation<'static> = Escalation::Proposal {
+        question: "May I tidy the module?",
+    };
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_granted_proposal_is_filed_as_a_steer_that_opens_once_the_peer_is_told()
+     {
+        use crate::mesh::limits::WindowView;
+
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-filed");
+        let app = test_app();
+        let link = steering_link("envoy-steer-filed", &app, None).await;
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let identity = link.stub.identity_hex();
+        let mut message = link.ask("live-steer", "tidy the module");
+        message.title = Some("tidy".into());
+        message.parts = vec![
+            serde_json::from_value(json!({"type": "text", "text": "the detail"})).unwrap(),
+            serde_json::from_value(json!({
+                "type": "file",
+                "name": "notes.txt",
+                "size": 5,
+                "sha256": "ab".repeat(32),
+            }))
+            .unwrap(),
+        ];
+        // Opens the sender's window, so every counter can be compared across the filing.
+        app.mesh
+            .limits()
+            .take_fold_reports(&identity, Instant::now());
+        let window = || {
+            app.mesh
+                .limits()
+                .window_of(&identity, Instant::now())
+                .unwrap()
+        };
+        let before = window();
+        let epoch = app.mesh.steer_epoch();
+
+        let escalating = escalate_directly(&runner, &message, PROPOSAL, None, true);
+        tokio::pin!(escalating);
+        let (held, holding) = loop {
+            tokio::select! {
+                done = &mut escalating => break done,
+                () = tokio::time::sleep(Duration::from_millis(2)) => {
+                    if open_steer_ids(&app).contains(&"live-steer".to_string()) {
+                        assert!(
+                            !link.heard_for("live-steer").is_empty(),
+                            "the steer opened before the peer heard `escalated`"
+                        );
+                    }
+                }
+            }
+        };
+        assert_eq!(held, Ok(false));
+        assert!(!holding);
+
+        let heard = link.heard_for("live-steer");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_escalated_notice(&heard[0], "live-steer");
+        assert_eq!(open_steer_ids(&app), ["live-steer"]);
+        assert!(app.mesh.steer_epoch() > epoch);
+        let record = store
+            .get("live-steer")
+            .unwrap()
+            .expect("the steer is filed");
+        assert_eq!(record.class, EscalationClass::Proposal);
+        let mark = record.steer.expect("the record carries a steer");
+        assert_eq!(
+            mark.handle,
+            SteerHandle::mint(&identity, &link.to, "live-steer").unwrap()
+        );
+        assert_eq!(
+            mark.proposal,
+            SteerProposal {
+                title: Some("tidy".into()),
+                content: "tidy the module".into(),
+                fields: message.fields.clone(),
+                parts: vec![SteerPart::Text {
+                    text: "the detail".into(),
+                }],
+                files_withheld: 1,
+            }
+        );
+        assert!(!mark.turn_begun);
+        assert_eq!(
+            window(),
+            WindowView {
+                steers: before.steers + 1,
+                ..before
+            },
+            "the steer bound is the only counter the filing moves"
+        );
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_an_unclassified_escalation_from_a_granted_sender_is_never_a_steer() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-unclassified");
+        let app = test_app();
+        let link = steering_link("envoy-steer-unclassified", &app, None).await;
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let message = link.ask("live-unclassified", "what is the plan?");
+
+        let (held, _) =
+            escalate_directly(&runner, &message, Escalation::Unclassified, None, true).await;
+        assert_eq!(held, Ok(false));
+
+        assert_escalated_notice(&link.heard_for("live-unclassified")[0], "live-unclassified");
+        let record = store.get("live-unclassified").unwrap().unwrap();
+        assert_eq!(record.class, EscalationClass::Unclassified);
+        assert_eq!(record.steer, None);
+        assert_eq!(steers_of(&app, &link.stub.identity_hex()), 0);
+        assert!(open_steer_ids(&app).is_empty());
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    /// The grant's own bound wins over the config's, and a proposal past it is escalated
+    /// as any question is, with one line telling the owner the bound was reached.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_proposal_over_the_steer_bound_is_escalated_plainly_and_the_owner_told()
+     {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-bound");
+        let app = test_app();
+        let link = steering_link("envoy-steer-bound", &app, Some(1)).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let identity = link.stub.identity_hex();
+        assert!(app.mesh.limits().claim_steer(&identity, 1, Instant::now()));
+        let message = link.ask("live-bound", "tidy the secret module");
+
+        let (held, _) = escalate_directly(&runner, &message, PROPOSAL, None, true).await;
+        assert_eq!(held, Ok(false));
+
+        let heard = link.heard_for("live-bound");
+        assert_eq!(heard.len(), 1, "{heard:?}");
+        assert_escalated_notice(&heard[0], "live-bound");
+        let record = store.get("live-bound").unwrap().unwrap();
+        assert_eq!(record.class, EscalationClass::Unclassified);
+        assert_eq!(record.steer, None);
+        assert!(
+            idle.has("asks: May I tidy the module?"),
+            "{:?}",
+            idle.texts()
+        );
+        let notices: Vec<String> = idle
+            .texts()
+            .into_iter()
+            .filter(|text| text.contains("steers per"))
+            .collect();
+        assert_eq!(notices.len(), 1, "{:?}", idle.texts());
+        assert!(
+            notices[0].contains(&format!(
+                "(user {}) has used its 1 steers per 3600 seconds",
+                short(&identity)
+            )),
+            "{}",
+            notices[0]
+        );
+        assert!(!notices[0].contains("secret"), "{}", notices[0]);
+        assert!(!notices[0].contains("tidy"), "{}", notices[0]);
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_proposal_too_large_in_all_is_escalated_plainly() {
+        install_log_collector();
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-oversize");
+        let app = test_app();
+        let link = steering_link("envoy-steer-oversize", &app, None).await;
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let identity = link.stub.identity_hex();
+        let wide = "\u{1F980}".repeat(PEER_CONTENT_MAX_CHARS);
+        let mut message = link.ask("live-oversize", "tidy the module");
+        message.content = wide.clone();
+        message.parts = vec![Part::Text { text: wide }; crate::mesh::message::MAX_PARTS];
+        let warned_before = warn_snapshot().len();
+
+        let (held, _) = escalate_directly(&runner, &message, PROPOSAL, None, true).await;
+        assert_eq!(held, Ok(false));
+
+        assert_escalated_notice(&link.heard_for("live-oversize")[0], "live-oversize");
+        let record = store.get("live-oversize").unwrap().unwrap();
+        assert_eq!(record.class, EscalationClass::Unclassified);
+        assert_eq!(record.steer, None);
+        assert_eq!(steers_of(&app, &identity), 1, "the claim stays spent");
+        let warned: Vec<String> = warn_snapshot().into_iter().skip(warned_before).collect();
+        assert!(
+            warned
+                .iter()
+                .any(|line| line.contains("could not file live-oversize from")),
+            "{warned:?}"
+        );
+        assert!(
+            warned.iter().all(|line| !line.contains(&identity)),
+            "{warned:?}"
+        );
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    /// Once the steering policy passes, an id past `PEER_ID_MAX_CHARS` is the only input
+    /// left that fails the mint, and `PeerMessage::new` already caps that away. The store
+    /// refuses the same id, so the plain escalation the mint falls back to is not filed
+    /// either; the claim taken before the mint stays spent.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_proposal_whose_handle_cannot_be_minted_is_not_filed_as_a_steer() {
+        use crate::mesh::message::PEER_ID_MAX_CHARS;
+
+        install_log_collector();
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-mint");
+        let app = test_app();
+        let link = steering_link("envoy-steer-mint", &app, None).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let identity = link.stub.identity_hex();
+        let id = "m".repeat(PEER_ID_MAX_CHARS + 1);
+        let mut message = link.ask("live-mint", "tidy the module");
+        message.message_id = id.clone();
+        let warned_before = warn_snapshot().len();
+
+        let (held, holding) = escalate_directly(&runner, &message, PROPOSAL, None, true).await;
+        let err = held.expect_err("the store refuses the id the mint refused");
+        assert!(
+            err.starts_with("could not file the escalated question:"),
+            "{err}"
+        );
+        assert!(!holding);
+
+        assert!(store.get(&id).unwrap().is_none());
+        assert!(link.heard_for(&id).is_empty());
+        assert!(idle.texts().is_empty(), "{:?}", idle.texts());
+        assert!(open_steer_ids(&app).is_empty());
+        assert_eq!(steers_of(&app, &identity), 1, "the claim stays spent");
+        let warned: Vec<String> = warn_snapshot().into_iter().skip(warned_before).collect();
+        assert!(
+            warned
+                .iter()
+                .any(|line| line.contains("could not mint a steer handle for")),
+            "{warned:?}"
+        );
+        assert!(
+            warned
+                .iter()
+                .all(|line| !line.contains(&identity) && !line.contains(&link.to)),
+            "{warned:?}"
+        );
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    /// An expired row frees its id, so a peer reusing the id of its own expired steer
+    /// is judged and bounded afresh rather than handed the old steer back.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_proposal_reusing_an_expired_steer_id_is_decided_afresh() {
+        use crate::mesh::pending::PENDING_TTL;
+
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-expired");
+        let app = test_app();
+        let link = steering_link("envoy-steer-expired", &app, Some(5)).await;
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let identity = link.stub.identity_hex();
+        let first = link.ask("live-expired", "tidy the old module");
+        let (held, _) = escalate_directly(&runner, &first, PROPOSAL, None, true).await;
+        assert_eq!(held, Ok(false));
+        let mut stale = store.get("live-expired").unwrap().unwrap();
+        assert!(stale.steer.is_some());
+        let long_ago = SystemTime::now() - PENDING_TTL - Duration::from_secs(60);
+        stale.received_at = Rfc3339::at(long_ago);
+        store.upsert(stale, long_ago).unwrap();
+        assert!(
+            store
+                .get("live-expired")
+                .unwrap()
+                .unwrap()
+                .is_expired(SystemTime::now())
+        );
+        assert_eq!(steers_of(&app, &identity), 1);
+
+        let second = link.ask("live-expired", "tidy the new module");
+        let (held, _) = escalate_directly(&runner, &second, PROPOSAL, None, false).await;
+        assert_eq!(held, Ok(false));
+
+        assert_eq!(steers_of(&app, &identity), 2, "the reuse claims a slot");
+        let record = store.get("live-expired").unwrap().unwrap();
+        assert!(!record.is_expired(SystemTime::now()));
+        assert_eq!(record.class, EscalationClass::Proposal);
+        let mark = record.steer.expect("the reuse is filed as a steer");
+        assert_eq!(mark.proposal.content, "tidy the new module");
+        assert!(!mark.turn_begun);
+        assert_eq!(open_steer_ids(&app), ["live-expired"]);
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    /// However often one run escalates its proposal, it is one steer on one bound slot:
+    /// whether the row is still on file, or the owner's answer closed it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_second_escalation_in_a_run_keeps_one_steer_and_one_bound_slot() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-twice");
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = steering_link("envoy-steer-twice", &app, None).await;
+        publish_steering(&app, TurnState::idle_now(), true);
+        let idle = RecordingIdleSink::attach(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let identity = link.stub.identity_hex();
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            drive_of(|ctx, _, _| async move {
+                let mut ctx = ctx;
+                for question in ["Should we merge?", "And deploy?"] {
+                    handle_user_tool(&mut ctx, "user__input", &json!({ "question": question }))
+                        .await?;
+                }
+                Ok("done".into())
+            }),
+        );
+
+        let filed = link.ask("live-filed-twice", "tidy the module");
+        let (held, _) = escalate_directly(&runner, &filed, PROPOSAL, None, true).await;
+        assert_eq!(held, Ok(false));
+        let first = store.get("live-filed-twice").unwrap().unwrap().steer;
+        let epoch = app.mesh.steer_epoch();
+        let (held, _) = escalate_directly(&runner, &filed, PROPOSAL, None, false).await;
+        assert_eq!(held, Ok(false));
+        let record = store.get("live-filed-twice").unwrap().unwrap();
+        assert_eq!(record.class, EscalationClass::Proposal);
+        assert_eq!(record.steer, first);
+        assert_eq!(steers_of(&app, &identity), 1);
+        assert_eq!(
+            app.mesh.steer_epoch(),
+            epoch + 1,
+            "only the re-filing moves the epoch"
+        );
+
+        runner.attach();
+        app.mesh
+            .deliver_peer(link.ask("live-asked-twice", "tidy it all"));
+        wait_until("the first question to be held", || {
+            runner.holds("live-asked-twice")
+        })
+        .await;
+        let first = store.get("live-asked-twice").unwrap().unwrap().steer;
+        assert!(first.is_some());
+        assert_eq!(steers_of(&app, &identity), 2);
+        assert!(hand_answer(&runner, "live-asked-twice", "yes"));
+        wait_until("the second question to be held", || {
+            idle.has("asks: And deploy?") && runner.holds("live-asked-twice")
+        })
+        .await;
+        let record = store.get("live-asked-twice").unwrap().unwrap();
+        assert_eq!(record.class, EscalationClass::Proposal);
+        assert_eq!(record.steer, first);
+        assert_eq!(steers_of(&app, &identity), 2);
+        assert!(hand_answer(&runner, "live-asked-twice", "go"));
+        wait_until("the peer to hear the answer", || {
+            link.heard_for("live-asked-twice").len() >= 2
+        })
+        .await;
+
+        runner.stop().await;
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    /// A steer is held for only while an answer could come inside the hold: never while
+    /// the session is idle with autonomous turns off, where the owner's line still names
+    /// the peer and the question. A plain escalation is held whatever the session does.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_steer_is_not_held_while_the_session_is_idle_with_autonomous_off() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-hold");
+        let app = test_app();
+        let link = steering_link("envoy-steer-hold", &app, None).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let wait = Duration::from_secs(30);
+
+        let idle_ask = link.ask("live-idle", "tidy the module");
+        let (reply_tx, reply_rx) = oneshot::channel();
+        let (held, holding) =
+            escalate_directly(&runner, &idle_ask, PROPOSAL, Some((reply_tx, wait)), true).await;
+        assert_eq!(held, Ok(false));
+        assert!(!holding);
+        assert!(reply_rx.await.is_err(), "the reply channel is dropped");
+        let who = app.mesh.sender(&idle_ask);
+        assert!(
+            idle.texts().iter().any(|text| {
+                text.contains(&format!("{who} asks: May I tidy the module?"))
+                    && text.contains("`.mesh envoy answer live-idle \"<text>\"`")
+            }),
+            "{:?}",
+            idle.texts()
+        );
+        let mark = store.get("live-idle").unwrap().unwrap().steer.unwrap();
+        assert!(!mark.turn_begun, "no turn begins");
+
+        for (id, state, autonomous) in [
+            (
+                "live-working",
+                TurnState::Working {
+                    since: SystemTime::now(),
+                },
+                false,
+            ),
+            ("live-autonomous", TurnState::idle_now(), true),
+        ] {
+            publish_steering(&app, state, autonomous);
+            let (reply_tx, _reply_rx) = oneshot::channel();
+            let ask = link.ask(id, "tidy the module");
+            let (held, holding) =
+                escalate_directly(&runner, &ask, PROPOSAL, Some((reply_tx, wait)), true).await;
+            assert_eq!(held, Ok(true), "{id}");
+            assert!(holding, "{id}");
+            assert!(store.get(id).unwrap().unwrap().steer.is_some(), "{id}");
+        }
+
+        publish_steering(&app, TurnState::idle_now(), false);
+        let (reply_tx, _reply_rx) = oneshot::channel();
+        let plain = link.ask("live-plain", "what is the plan?");
+        let (held, holding) = escalate_directly(
+            &runner,
+            &plain,
+            Escalation::Unclassified,
+            Some((reply_tx, wait)),
+            true,
+        )
+        .await;
+        assert_eq!(held, Ok(true));
+        assert!(holding);
+
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_the_escalated_reply_is_the_same_with_and_without_a_grant() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-same-reply");
+        let app = test_app();
+        let link = steering_link_ungranted("envoy-steer-same-reply", &app).await;
+        let runner = idle_runner(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+
+        let plain = link.ask("live-plain-1", "tidy the module");
+        assert_eq!(
+            escalate_directly(&runner, &plain, PROPOSAL, None, true)
+                .await
+                .0,
+            Ok(false)
+        );
+        grant_steering(&app, &link, None);
+        let steer = link.ask("live-steer-1", "tidy the module");
+        assert_eq!(
+            escalate_directly(&runner, &steer, PROPOSAL, None, true)
+                .await
+                .0,
+            Ok(false)
+        );
+        assert_eq!(store.get("live-plain-1").unwrap().unwrap().steer, None);
+        assert!(store.get("live-steer-1").unwrap().unwrap().steer.is_some());
+
+        let without_ids = |id: &str| {
+            let heard = link.heard_for(id);
+            assert_eq!(heard.len(), 1, "{heard:?}");
+            assert_escalated_notice(&heard[0], id);
+            PeerBody {
+                id: String::new(),
+                in_reply_to: None,
+                thread: None,
+                content: String::new(),
+                timestamp: None,
+                ..heard[0].clone()
+            }
+        };
+        assert_eq!(without_ids("live-plain-1"), without_ids("live-steer-1"));
+
+        runner.stop().await;
+        link.close(&app).await;
     }
 
     /// Final text that leads with `REFUSED:` is an answer like any other, sent word for
