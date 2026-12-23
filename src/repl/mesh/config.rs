@@ -436,7 +436,13 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     };
     match args.confirm {
         None => MeshOutput.say(confirm_text(rotate_identity_confirm(&cx)?)),
-        Some(token) => print_core_outcome(rotate_identity_apply(&cx, Consent::Token(token))?),
+        Some(token) => {
+            let rotation = rotate_identity_apply(&cx, Consent::Token(token))?;
+            MeshOutput.say(rotation.text);
+            if let Some(failure) = rotation.trust_failure {
+                return Err(failure);
+            }
+        }
     }
     Ok(())
 }
@@ -484,13 +490,24 @@ fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
 
 /// Rotates only on the token for the key it reads itself, so a token from a dry run of an
 /// earlier key, or a plain yes, is refused and the key is left as it is. A trust list the
-/// rotation could not update is an error raised after the rotation's own text is printed.
+/// rotation could not update is a warning beside the rotation's own text.
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
 async fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
-    rotate_identity_apply(cx, consent)
+    let rotation = rotate_identity_apply(cx, consent)?;
+    Ok(CoreOutcome {
+        text: rotation.text,
+        warnings: rotation.trust_failure.iter().map(error_notice).collect(),
+    })
 }
 
-fn rotate_identity_apply(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+/// A done rotation: what it reports, and the error naming the trust list it could not
+/// update, if any. The REPL raises that error after the text; a screen shows it as a warning.
+struct RotationReport {
+    text: NoticeText,
+    trust_failure: Option<anyhow::Error>,
+}
+
+fn rotate_identity_apply(cx: &CoreCx<'_>, consent: Consent) -> Result<RotationReport> {
     if cx.app.mesh.get().is_some() {
         bail!(ROTATE_NEEDS_OFF);
     }
@@ -518,29 +535,31 @@ fn rotate_identity_apply(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcom
         "Rotated your mesh key: {} -> {new}.\nPredecessors recorded: {}. Run .mesh on to announce the new key; other users must trust it again.",
         rotation.old_fingerprint, rotation.predecessors
     );
-    if let Ok(own_trust) = &moved {
-        text.push('\n');
-        text.push_str(&rotated_self_trust_text(new, *own_trust));
-    }
-    if let Err(err) = moved {
-        out_text(&text);
-        let trust_path = trust_file_path(&config_dir);
-        return Err(QuotingError::wrap(
-            NoticeText::default()
-                .frame("Your trust list at ")
-                .peer(trust_path.clone())
-                .frame(" was not updated for the new key (")
-                .peer(format!("{err:#}"))
-                .frame("), so it is not trusted and your sessions on this config dir cannot message each other yet. Make the file readable and writable again (fix or move ")
-                .peer(trust_path)
-                .frame(format!(
-                    "), then run .mesh on, then .mesh access trust user {new}; .mesh access revoke user {old} withdraws the old key's \"{SELF_TRUST_LABEL}\" grant if the list still holds it."
-                )),
-        ));
-    }
-    Ok(CoreOutcome {
+    let trust_failure = match moved {
+        Ok(own_trust) => {
+            text.push('\n');
+            text.push_str(&rotated_self_trust_text(new, own_trust));
+            None
+        }
+        Err(err) => {
+            let trust_path = trust_file_path(&config_dir);
+            Some(QuotingError::wrap(
+                NoticeText::default()
+                    .frame("Your trust list at ")
+                    .peer(trust_path.clone())
+                    .frame(" was not updated for the new key (")
+                    .peer(format!("{err:#}"))
+                    .frame("), so it is not trusted and your sessions on this config dir cannot message each other yet. Make the file readable and writable again (fix or move ")
+                    .peer(trust_path)
+                    .frame(format!(
+                        "), then run .mesh on, then .mesh access trust user {new}; .mesh access revoke user {old} withdraws the old key's \"{SELF_TRUST_LABEL}\" grant if the list still holds it."
+                    )),
+            ))
+        }
+    };
+    Ok(RotationReport {
         text: text.into(),
-        warnings: Vec::new(),
+        trust_failure,
     })
 }
 
@@ -1088,3 +1107,6 @@ mod rotate_core_tests;
 
 #[cfg(test)]
 pub(super) mod core_fit_tests;
+
+#[cfg(test)]
+mod core_outcome_tests;

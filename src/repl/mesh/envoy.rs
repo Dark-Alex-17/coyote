@@ -12,7 +12,7 @@ pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> 
         BriefArg::Show => brief_apply(&cx),
         BriefArg::Note(text) => brief_note_apply(&cx, Some(text)),
         BriefArg::NoteClear => brief_note_apply(&cx, None),
-        BriefArg::Mode(mode) => brief_mode_core(ctx, mode, Consent::Yes)?,
+        BriefArg::Mode(mode) => brief_mode_apply(ctx, mode),
         BriefArg::Retired(word) => bail!(
             "{}",
             ctx.render_hints(&format!(
@@ -72,16 +72,21 @@ fn brief_note_apply(cx: &CoreCx<'_>, note: Option<&str>) -> CoreOutcome {
 
 /// The brief mode lives in the session's in-memory config, which only the context can
 /// rewrite.
-fn brief_mode_core(
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+async fn brief_mode_core(
     ctx: &mut RequestContext,
     mode: MeshBrief,
     _consent: Consent,
 ) -> Result<CoreOutcome> {
+    Ok(brief_mode_apply(ctx, mode))
+}
+
+fn brief_mode_apply(ctx: &mut RequestContext, mode: MeshBrief) -> CoreOutcome {
     ctx.set_mesh_brief_for_session(mode);
-    Ok(CoreOutcome {
+    CoreOutcome {
         text: ctx.render_hints(brief_mode_line(mode)).into_owned().into(),
         warnings: Vec::new(),
-    })
+    }
 }
 
 /// `text` with its hints spelled in the session's configured prefix.
@@ -573,3 +578,6 @@ mod core_fit_tests {
         });
     }
 }
+
+#[cfg(test)]
+mod core_outcome_tests;
