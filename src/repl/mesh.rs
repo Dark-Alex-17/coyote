@@ -30170,7 +30170,6 @@ mod tests {
                     assert_eq!(prompt_script::prompts_asked(), 2);
                 }
 
-                /// Checked on without a snapshot, then on with one.
                 #[test]
                 #[serial]
                 fn bare_share_verbs_print_usage_while_on_with_or_without_a_root() {
@@ -31832,7 +31831,7 @@ mod tests {
                     });
                 }
 
-                /// The three new mutators and `files list` each have a usage line,
+                /// The three mutators and `files list` each have a usage line,
                 /// an unknown flag is a usage error that acts on nothing, and `--dry-run`
                 /// with `--yes` is refused as a usage error before the mesh gate on every
                 /// mutator (not just `files allow`).
@@ -35838,7 +35837,7 @@ mod tests {
                         assert!(gate.heard.lock().is_empty(), "{:?}", gate.heard.lock());
                         // A request that is pending again has not been granted; a one-off
                         // grant the peer never heard of would outlive the human's next
-                        // decision. Recorded here, asserted below with its consequence.
+                        // decision.
                         let orphan_after_failed_grant = fx.grants();
 
                         // The records came back whole: the human refuses a-1 and the peer
@@ -41159,7 +41158,7 @@ mod tests {
 
                 /// A reference is only as good as the fetch behind it: a file above the
                 /// limit this node serves is refused before any grant is written, and
-                /// one exactly at it goes by reference as before.
+                /// one exactly at it goes by reference.
                 #[test]
                 #[serial]
                 fn an_attached_reference_above_the_serving_limit_is_refused_and_nothing_is_sent() {
