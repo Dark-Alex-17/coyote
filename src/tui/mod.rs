@@ -26,6 +26,7 @@ mod events;
 mod fold;
 mod help;
 mod history;
+mod idle_target;
 mod keys;
 mod lend;
 mod mesh_host;
@@ -1499,7 +1500,7 @@ impl App {
                 self.popup_runs += 1;
                 let id = RunId(self.popup_runs);
                 self.popup_run = Some((id, opener));
-                self.popup_run_detached = matches!(job, PopupJob::Detached(_));
+                self.popup_run_detached = matches!(job, PopupJob::Detached(_) | PopupJob::Core(_));
                 self.popup_context_changed();
                 Some(Command::RunPopup(PopupRun { id, job }))
             }

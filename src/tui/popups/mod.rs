@@ -466,6 +466,12 @@ impl Popup {
         }
     }
 
+    /// Offers the warnings a core job raised to the pop-up that ran it;
+    /// the caller puts any handed back in the transcript.
+    pub(crate) fn on_warnings(&mut self, warnings: Vec<String>) -> Result<(), Vec<String>> {
+        Err(warnings)
+    }
+
     pub(crate) fn on_result(&mut self, result: RunResult) {
         match self {
             Popup::Mcp(state) => state.on_result(result),
