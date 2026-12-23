@@ -10,7 +10,7 @@ use crate::mesh::access::{AccessOptions, access_message, validate_access};
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, session_key};
 use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
-use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
+use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, RefusalWindow};
 use crate::mesh::message::{
     PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions, from_request_body,
     is_received_reply, peer_lxmf_message, to_request_body,
@@ -3094,6 +3094,7 @@ fn a_sub_second_window_remainder_is_told_as_one_second() {
             let refusal = PeerRefusal {
                 reason,
                 retry_after: left,
+                window: RefusalWindow::Hour,
             };
             let reply = refusal_reply("m-1", None, &refusal).unwrap();
             assert_eq!(
@@ -5807,6 +5808,7 @@ fn a_refusal_reply_closes_the_original_with_its_disposition_thread_and_retry_aft
     let refusal = PeerRefusal {
         reason: RefusalReason::RateLimited,
         retry_after: Duration::from_millis(90_500),
+        window: RefusalWindow::Hour,
     };
 
     let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
@@ -5816,7 +5818,10 @@ fn a_refusal_reply_closes_the_original_with_its_disposition_thread_and_retry_aft
     assert_eq!(reply.disposition, Some(Disposition::BudgetExhausted));
     assert_eq!(reply.retry_after, Some(91), "rounded up like the fields");
     assert_eq!(reply.fields, Some(refusal.fields()));
-    assert_eq!(reply.content, RefusalReason::RateLimited.peer_text());
+    assert_eq!(
+        reply.content,
+        RefusalReason::RateLimited.peer_text(RefusalWindow::Hour)
+    );
 
     let rooted = refusal_reply("m-1", None, &refusal).unwrap();
     assert_eq!(
@@ -5841,6 +5846,7 @@ fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
         let refusal = PeerRefusal {
             reason,
             retry_after: Duration::from_secs(90),
+            window: RefusalWindow::Hour,
         };
         let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
 
@@ -5928,7 +5934,7 @@ fn a_refusal_reply_sends_retry_after_beside_its_disposition_on_both_routes() {
 /// Every reason a peer can be told goes out `budget_exhausted`, with `retry_after`
 /// the rounded-up window remainder for a window ceiling and the capacity wait for the
 /// rest; `fields` keeps the typed reason and the same wait. The loop guard, which is
-/// never sent, is the one `refused`.
+/// never sent, and the profile and parameter refusals go out `refused`.
 #[test]
 fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() {
     let window_left = Duration::from_millis(1_800_200);
@@ -5939,11 +5945,15 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
             | RefusalReason::CostCeiling => PeerRefusal {
                 reason,
                 retry_after: window_left,
+                window: RefusalWindow::Hour,
             },
             RefusalReason::EnvoyBusy
             | RefusalReason::EnvoyStopping
             | RefusalReason::PeerConcurrency
-            | RefusalReason::LoopGuard => PeerRefusal::capacity(reason),
+            | RefusalReason::LoopGuard
+            | RefusalReason::WorkQueueFull
+            | RefusalReason::NoProfile
+            | RefusalReason::InvalidParams => PeerRefusal::capacity(reason),
         };
         let name = reason.as_str();
         let expected_wait = if refusal.retry_after == window_left {
@@ -5951,10 +5961,11 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
         } else {
             u32::try_from(PEER_RETRY_AFTER_CAPACITY.as_secs()).unwrap()
         };
-        let expected_disposition = if reason == RefusalReason::LoopGuard {
-            Disposition::Refused
-        } else {
-            Disposition::BudgetExhausted
+        let expected_disposition = match reason {
+            RefusalReason::LoopGuard | RefusalReason::NoProfile | RefusalReason::InvalidParams => {
+                Disposition::Refused
+            }
+            _ => Disposition::BudgetExhausted,
         };
 
         let reply = refusal_reply("m-1", Some("t-root"), &refusal).unwrap();
@@ -5970,7 +5981,43 @@ fn every_sent_refusal_reason_is_a_budget_exhausted_reply_with_its_retry_after() 
             "{name}"
         );
         assert_eq!(reply.fields, Some(refusal.fields()), "{name}");
-        assert_eq!(reply.content, reason.peer_text(), "{name}");
+        assert_eq!(
+            reply.content,
+            reason.peer_text(RefusalWindow::Hour),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_day_window_refusal_speaks_of_the_day_and_profile_and_parameter_refusals_are_refused() {
+    let hour = PeerRefusal {
+        reason: RefusalReason::TokenCeiling,
+        retry_after: Duration::from_secs(600),
+        window: RefusalWindow::Hour,
+    };
+    let day = PeerRefusal {
+        window: RefusalWindow::Day,
+        ..hour.clone()
+    };
+    let hour_reply = refusal_reply("m-1", Some("t-root"), &hour).unwrap();
+    let day_reply = refusal_reply("m-1", Some("t-root"), &day).unwrap();
+    assert_eq!(
+        day_reply.content,
+        RefusalReason::TokenCeiling.peer_text(RefusalWindow::Day)
+    );
+    assert!(day_reply.content.contains("in the last 24 hours"));
+    assert_eq!(day_reply.fields, hour_reply.fields);
+    assert_eq!(day_reply.disposition, Some(Disposition::BudgetExhausted));
+    assert_eq!(day_reply.disposition, hour_reply.disposition);
+
+    for (reason, disposition) in [
+        (RefusalReason::NoProfile, Disposition::Refused),
+        (RefusalReason::InvalidParams, Disposition::Refused),
+        (RefusalReason::WorkQueueFull, Disposition::BudgetExhausted),
+    ] {
+        let reply = refusal_reply("m-1", None, &PeerRefusal::capacity(reason)).unwrap();
+        assert_eq!(reply.disposition, Some(disposition), "{}", reason.as_str());
     }
 }
 

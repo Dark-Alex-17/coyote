@@ -1019,9 +1019,12 @@ impl MeshSlot {
             return;
         }
         let owed = via == PeerVia::Direct
-            || self
-                .limits
-                .claim_peer_reply(&identity, refusal.reason, Instant::now());
+            || self.limits.claim_peer_reply(
+                &identity,
+                refusal.reason,
+                refusal.window,
+                Instant::now(),
+            );
         if owed {
             self.send_refusal_reply(&destination, &id, Some(&thread), &refusal);
         }
@@ -2030,7 +2033,9 @@ impl PeerSurface for MeshSlot {
                 self.surface_refusal(identity, &refusal, who, path);
                 if request.via == PeerVia::StoreAndForward
                     && request.in_reply_to.is_none()
-                    && self.limits.claim_peer_reply(identity, refusal.reason, now)
+                    && self
+                        .limits
+                        .claim_peer_reply(identity, refusal.reason, refusal.window, now)
                 {
                     self.send_refusal_reply(
                         request.source_destination,

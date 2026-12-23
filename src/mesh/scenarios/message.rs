@@ -6,7 +6,7 @@ use crate::mesh::idle::Origin;
 use crate::mesh::knock::{
     KnockError, KnockFallback, KnockIntro, KnockMessage, KnockOutcome, KnockSurface, KnockVia,
 };
-use crate::mesh::limits::{PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PeerRefusal, RefusalReason, RefusalWindow};
 use crate::mesh::message::{
     Departure, Disposition, LxmfPeer, OutboundPeer, PEER_WIRE_VERSION, Part, PartLimits, PeerKind,
     PeerLxmf, PeerSendOptions, PeerVia, RawPart, Route, SendError, SendOutcome, from_request_body,
@@ -410,7 +410,10 @@ async fn a_refused_message_is_answered_with_a_budget_exhausted_disposition_and_r
     assert!(reply.retry_after.is_some_and(|secs| secs >= 1), "{reply:?}");
     let refusal = PeerRefusal::capacity(RefusalReason::EnvoyBusy);
     assert_eq!(reply.fields, Some(refusal.fields()));
-    assert_eq!(reply.content, RefusalReason::EnvoyBusy.peer_text());
+    assert_eq!(
+        reply.content,
+        RefusalReason::EnvoyBusy.peer_text(RefusalWindow::Hour)
+    );
     let (envelopes, _) = slot.peer_inbox().drain();
     assert_eq!(only_peer(&envelopes).message_id, message.id);
     pair.stop_node_a().await;

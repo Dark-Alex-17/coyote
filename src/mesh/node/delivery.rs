@@ -394,19 +394,28 @@ pub(crate) struct TrackedSend<'a> {
 /// The correlated reply that closes a peer's message `id` with a typed refusal:
 /// `budget_exhausted` whatever the budget, `retry_after` how long to wait, and `fields`
 /// naming the reason and repeating the wait for readers of the old shape. A loop-guard
-/// refusal is built `refused`, since it is never sent. The reply inherits `thread`, or
-/// names the original as its own root.
+/// refusal is built `refused`, since it is never sent, and so are profile and parameter
+/// refusals, which no wait cures. The reply inherits `thread`, or names the original as
+/// its own root.
 pub(crate) fn refusal_reply(
     id: &str,
     thread: Option<&str>,
     refusal: &PeerRefusal,
 ) -> Result<OutboundPeer, SendError> {
     let disposition = match refusal.reason {
-        RefusalReason::LoopGuard => Disposition::Refused,
-        _ => Disposition::BudgetExhausted,
+        RefusalReason::LoopGuard | RefusalReason::NoProfile | RefusalReason::InvalidParams => {
+            Disposition::Refused
+        }
+        RefusalReason::RateLimited
+        | RefusalReason::EnvoyBusy
+        | RefusalReason::EnvoyStopping
+        | RefusalReason::PeerConcurrency
+        | RefusalReason::TokenCeiling
+        | RefusalReason::CostCeiling
+        | RefusalReason::WorkQueueFull => Disposition::BudgetExhausted,
     };
     let retry_after = u32::try_from(refusal.retry_after_secs()).unwrap_or(u32::MAX);
-    let text = refusal.reason.peer_text();
+    let text = refusal.reason.peer_text(refusal.window);
     OutboundPeer::new(
         PeerKind::Reply,
         text,
@@ -737,6 +746,18 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
         }
         (RefusalReason::LoopGuard, Filed(_)) => {
             "sent a reply the envoy will not answer, filed in the inbox"
+        }
+        (RefusalReason::WorkQueueFull, Link) => "the work queue is full, refused on its link",
+        (RefusalReason::WorkQueueFull, Filed(_)) => "the work queue is full, filed in the inbox",
+        (RefusalReason::NoProfile, Link) => "named a profile it may not use, refused on its link",
+        (RefusalReason::NoProfile, Filed(_)) => {
+            "named a profile it may not use, filed in the inbox"
+        }
+        (RefusalReason::InvalidParams, Link) => {
+            "sent parameters the profile does not accept, refused on its link"
+        }
+        (RefusalReason::InvalidParams, Filed(_)) => {
+            "sent parameters the profile does not accept, filed in the inbox"
         }
     }
 }

@@ -35,7 +35,7 @@ use crate::mesh::knock::{
     intro_from_request_body, knock_message,
 };
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockRecord};
-use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PEER_RETRY_AFTER_CAPACITY, PeerRefusal, RefusalReason, RefusalWindow};
 use crate::mesh::message::{
     Disposition, LxmfPeer, MAX_PARTS, MAX_PARTS_BYTES, OutboundPeer, PEER_CONTENT_MAX_CHARS,
     PEER_FIELDS_MAX_BYTES, PEER_FIELDS_MAX_DEPTH, PEER_ID_MAX_CHARS, PEER_MESSAGE_TYPE,
@@ -3943,6 +3943,9 @@ fn code_vectors() -> Vec<Vector> {
                         "token_ceiling",
                         "cost_ceiling",
                         "loop_guard",
+                        "work_queue_full",
+                        "no_profile",
+                        "invalid_params",
                     ],
                 )?;
                 same("KNOCK_TYPE", KNOCK_TYPE, "scope.knock/1")?;
@@ -7631,6 +7634,7 @@ fn message_vectors() -> Vec<Vector> {
                     PeerRefusal {
                         reason,
                         retry_after,
+                        window: RefusalWindow::Hour,
                     }
                     .fields()
                 };
@@ -11523,7 +11527,9 @@ fn disp_vectors() -> Vec<Vector> {
                     let out = refusal_reply("q-1", Some("t-1"), &refusal)
                         .map_err(|err| err.to_string())?;
                     let expected = match reason {
-                        RefusalReason::LoopGuard => Disposition::Refused,
+                        RefusalReason::LoopGuard
+                        | RefusalReason::NoProfile
+                        | RefusalReason::InvalidParams => Disposition::Refused,
                         _ => Disposition::BudgetExhausted,
                     };
                     let name = reason.as_str();
