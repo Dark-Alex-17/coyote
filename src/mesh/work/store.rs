@@ -29,6 +29,10 @@ pub(crate) struct VersionedDoc<T> {
 /// consumer refuses to start on it rather than overwrite what the person may still want.
 #[derive(Debug)]
 pub(crate) struct Unreadable {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller branches on the kind of refusal yet")
+    )]
     pub kind: UnreadableKind,
     refusal: String,
 }

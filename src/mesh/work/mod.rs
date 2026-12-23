@@ -3,6 +3,7 @@ pub(crate) mod fields;
 pub(crate) mod isolation;
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "the work stores are not wired in yet")
+    expect(dead_code, reason = "no caller until the worker accepts tasks")
 )]
+pub(crate) mod sessions;
 pub(crate) mod store;

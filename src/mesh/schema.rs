@@ -258,6 +258,10 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
             "EnvoySessionEntry",
         ],
     ),
+    (
+        "work/sessions.rs",
+        &["WorkSessionsFile", "WorkSessionRecord"],
+    ),
 ];
 
 #[cfg(test)]
@@ -284,6 +288,8 @@ mod tests {
         ("work/fields.rs", "ParamDescriptor"),
         // A fieldless enum, serialized as a bare string.
         ("work/fields.rs", "ParamType"),
+        // A fieldless enum, serialized as a bare string.
+        ("work/sessions.rs", "RecordedIsolation"),
     ];
 
     /// The name a `struct`/`enum` line declares, with any generics, tuple body or brace
