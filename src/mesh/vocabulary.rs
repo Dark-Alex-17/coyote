@@ -60,7 +60,6 @@ const SKIPPED: &[&str] = &[
 
 const PEOPLE_PASS: &str = "people and access wording pass";
 const MESSAGING_PASS: &str = "messaging, envoy and notifier wording pass";
-const FILES_PASS: &str = "files wording pass";
 const ON_OFF_PASS: &str = "on/off/setup wording pass";
 const CONFIG_SHOW_PASS: &str = "config show wording pass";
 const TOOL_RESULT_PASS: &str = "tool result wording pass";
@@ -70,7 +69,6 @@ const TOOL_DECLARATION_PASS: &str = "tool declaration wording pass";
 const PENDING_PASSES: &[&str] = &[
     PEOPLE_PASS,
     MESSAGING_PASS,
-    FILES_PASS,
     ON_OFF_PASS,
     CONFIG_SHOW_PASS,
     TOOL_RESULT_PASS,
@@ -107,7 +105,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         MESSAGING_PASS,
         1,
     ),
-    ("src/mesh/grants.rs", "destination", FILES_PASS, 1),
     ("src/mesh/idle.rs", "announce", MESSAGING_PASS, 2),
     ("src/mesh/idle.rs", "propagation node", MESSAGING_PASS, 1),
     ("src/mesh/knock.rs", "link", PEOPLE_PASS, 1),
@@ -205,7 +202,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
     ("src/mesh/request/error.rs", "link", PEOPLE_PASS, 7),
     ("src/mesh/request/link.rs", "destination", PEOPLE_PASS, 2),
     ("src/mesh/request/link.rs", "link", PEOPLE_PASS, 1),
-    ("src/mesh/shares.rs", "session hash", FILES_PASS, 1),
     ("src/mesh/trust/events.rs", "destination", PEOPLE_PASS, 6),
     ("src/mesh/trust/file.rs", "destination", PEOPLE_PASS, 4),
     ("src/mesh/trust/file.rs", "knock", PEOPLE_PASS, 1),
@@ -246,9 +242,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         1,
     ),
     ("src/repl/mesh/config.rs", "user hash", CONFIG_SHOW_PASS, 3),
-    ("src/repl/mesh/files.rs", "link", FILES_PASS, 12),
-    ("src/repl/mesh/files.rs", "propagation node", FILES_PASS, 1),
-    ("src/repl/mesh/files.rs", "session hash", FILES_PASS, 1),
     ("src/repl/mesh/messaging.rs", "announce", MESSAGING_PASS, 1),
     ("src/repl/mesh/messaging.rs", "link", MESSAGING_PASS, 4),
     (
