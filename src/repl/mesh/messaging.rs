@@ -1,8 +1,91 @@
 use super::*;
+use crate::config::AppState;
+use crate::mesh::message::HumanView;
+use crate::utils::create_abort_signal;
+use futures_util::FutureExt;
 
 pub(super) const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that has a known path right now. Sessions you have not trusted receive nothing.";
 pub(super) const MESSAGE_REFUSAL_TAIL: &str = "Nothing is sent to a session you do not trust.";
 const INBOX_CONTENT_MAX_CHARS: usize = 200;
+const TOKEN_NOT_ASKED: &str =
+    "This command is confirmed with a yes, not a typed token; nothing was done.";
+const TOKEN_NEEDED: &str =
+    "This command is confirmed with the token its preview gave; nothing was done.";
+
+/// The consent of a core whose question is a plain yes or no.
+fn yes_only(consent: Consent) -> Result<()> {
+    match consent {
+        Consent::Yes => Ok(()),
+        Consent::Token(_) => bail!(TOKEN_NOT_ASKED),
+    }
+}
+
+/// The token a previewed change was agreed to with; a plain yes would skip the check that
+/// the state is still the one previewed.
+fn preview_token(consent: Consent) -> Result<String> {
+    match consent {
+        Consent::Token(token) => Ok(token),
+        Consent::Yes => bail!(TOKEN_NEEDED),
+    }
+}
+
+/// A digest of the values a preview was built from, which its core recomputes from the
+/// state as it is when the change runs.
+fn snapshot_token<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
+    let mut digest = Sha256::new();
+    for part in parts {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    hex_lower(&digest.finalize())
+}
+
+/// `live` for a core, which has the app's state but no request context.
+fn running(cx: &CoreCx<'_>) -> Result<Arc<MeshRuntime>> {
+    cx.app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))
+}
+
+fn core_text(text: impl Into<NoticeText>) -> CoreOutcome {
+    CoreOutcome {
+        text: text.into(),
+        warnings: Vec::new(),
+    }
+}
+
+/// Prints a core's outcome: the text on stdout, then each warning on stderr. A core whose
+/// lines all went out while it ran leaves its text empty, and nothing more is printed.
+fn say_outcome(outcome: CoreOutcome) {
+    if !outcome.text.plain().is_empty() {
+        MeshOutput.say(outcome.text);
+    }
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// The text a confirmation shows, and the token its consent carries back, if it has one.
+fn confirm_parts(confirm: Confirm) -> (NoticeText, Option<String>) {
+    match confirm {
+        Confirm::YesNo(text) => (text, None),
+        Confirm::Preview { token, text } | Confirm::Typed { token, text } => (text, Some(token)),
+    }
+}
+
+/// Runs a core that never awaits, for an arm the dispatcher calls synchronously.
+fn run_now(core: impl Future<Output = Result<CoreOutcome>>) -> Result<CoreOutcome> {
+    core.now_or_never()
+        .expect("the inbox and listing cores finish without waiting")
+}
+
+/// Runs `core` with a context over `ctx`'s app and an abort nothing raises, for the arms
+/// the dispatcher hands no abort signal.
+fn with_core_cx<T>(ctx: &RequestContext, core: impl FnOnce(&CoreCx<'_>) -> T) -> T {
+    let abort = create_abort_signal();
+    core(&CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    })
+}
 
 pub(super) fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let Some(rest) = rest else {
@@ -30,21 +113,29 @@ pub(super) fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     purge_inbox_files(ctx, args.yes, args.dry_run)
 }
 
+fn show_inbox(ctx: &RequestContext) -> Result<()> {
+    say_outcome(with_core_cx(ctx, |cx| {
+        run_now(show_inbox_core(cx, Consent::Yes))
+    })?);
+    Ok(())
+}
+
 /// Everything the inbox holds for the person at the keyboard, oldest first, the entries
 /// they had not been shown marked new. Nothing is removed and the model's own reading
 /// position is left where it was.
-fn show_inbox(ctx: &RequestContext) -> Result<()> {
-    let (entries, dropped) = ctx.app.mesh.peer_inbox().read_for_human();
+pub(crate) async fn show_inbox_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let (entries, dropped) = cx.app.mesh.peer_inbox().read_for_human();
     let rows: Vec<InboxRow> = entries
         .into_iter()
         .filter_map(|entry| match entry.envelope.payload {
             EnvelopePayload::Peer(message) => {
-                let sender = if ctx.app.mesh.is_from_self(&message) {
+                let sender = if cx.app.mesh.is_from_self(&message) {
                     InboxSender::ThisNode {
-                        answered: ctx.app.mesh.who_at(&message.destination),
+                        answered: cx.app.mesh.who_at(&message.destination),
                     }
                 } else {
-                    InboxSender::Peer(ctx.app.mesh.sender(&message))
+                    InboxSender::Peer(cx.app.mesh.sender(&message))
                 };
                 Some(InboxRow {
                     sender,
@@ -56,7 +147,7 @@ fn show_inbox(ctx: &RequestContext) -> Result<()> {
             _ => None,
         })
         .collect();
-    let awaiting_collect: Vec<String> = ctx
+    let awaiting_collect: Vec<String> = cx
         .app
         .mesh
         .correlations()
@@ -65,28 +156,30 @@ fn show_inbox(ctx: &RequestContext) -> Result<()> {
         .filter(|correlation| correlation.reply.is_some())
         .map(|correlation| correlation.record.id)
         .collect();
-    out_path_text(&render_inbox(
-        &rows,
-        &awaiting_collect,
-        terminal_width(),
-        !*NO_COLOR,
-    ));
+    let listing = render_inbox(&rows, &awaiting_collect, terminal_width(), !*NO_COLOR);
+    let mut outcome = core_text(NoticeText::default().peer(listing));
     if dropped > 0 {
-        err_text(&dropped_warning(dropped));
+        outcome.warnings.push(dropped_warning(dropped).into());
     }
+    Ok(outcome)
+}
+
+fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
+    let view = ctx.app.mesh.peer_inbox().human_view();
+    if view.shown > 0 {
+        let (question, _) = confirm_parts(clear_inbox_confirm(&view));
+        if !confirm_or_flag(ctx.prompter.as_ref(), &question.plain(), "--yes", yes)? {
+            out_text(NOTHING_CHANGED);
+            return Ok(());
+        }
+    }
+    say_outcome(with_core_cx(ctx, |cx| {
+        run_now(clear_inbox_core(cx, view, Consent::Yes))
+    })?);
     Ok(())
 }
 
-/// Empties the human's view of the inbox once confirmed: what the model has read too
-/// leaves the inbox, and what it has not stays for `mesh__check_inbox`. The clear takes
-/// exactly what the question counted; a message that lands while it is asked stays.
-fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
-    let inbox = ctx.app.mesh.peer_inbox();
-    let view = inbox.human_view();
-    if view.shown == 0 {
-        out_text(INBOX_NOTHING_TO_CLEAR);
-        return Ok(());
-    }
+pub(crate) fn clear_inbox_confirm(view: &HumanView) -> Confirm {
     let messages = plural(view.shown, "message", "messages");
     let mut question = format!("{INBOX_CLEAR_LEAD}{messages}{INBOX_CLEAR_TAIL}");
     if view.unseen > 0 {
@@ -101,17 +194,28 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
         question.push_str(&format!(" {}", kept_for_model_text(view.unread_by_model)));
     }
     question.push_str(INBOX_CLEAR_UNDONE);
-    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
-        out_text(NOTHING_CHANGED);
-        return Ok(());
+    Confirm::YesNo(question.into())
+}
+
+/// Empties the human's view of the inbox: what the model has read too leaves the inbox,
+/// and what it has not stays for `mesh__check_inbox`. The clear takes exactly `view`, the
+/// snapshot the question counted; a message that lands while it is asked stays.
+pub(crate) async fn clear_inbox_core(
+    cx: &CoreCx<'_>,
+    view: HumanView,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    if view.shown == 0 {
+        return Ok(core_text(INBOX_NOTHING_TO_CLEAR));
     }
-    let kept = inbox.clear_for_human(&view);
+    let kept = cx.app.mesh.peer_inbox().clear_for_human(&view);
+    let messages = plural(view.shown, "message", "messages");
     let mut done = format!("{INBOX_CLEARED_LEAD}{messages}{INBOX_CLEARED_TAIL}");
     if kept > 0 {
         done.push_str(&format!(" {}", kept_for_model_text(kept)));
     }
-    out_text(&done);
-    Ok(())
+    Ok(core_text(done))
 }
 
 pub(crate) const INBOX_NOTHING_TO_CLEAR: &str = "Inbox is empty; nothing to clear.";
@@ -139,22 +243,119 @@ pub(crate) const KEPT_FOR_MODEL_ONE: &str =
 /// How many staged paths a `--purge-files --dry-run` lists before counting the rest.
 const PURGE_PREVIEW_LINES: usize = 20;
 
-/// The staged files are the peers' copies, so only the human removes them, confirmed with
-/// the count and size. The removal takes exactly `<inbox root>/<instance_id>`: a symlinked
-/// root or instance directory is refused rather than followed, the directory must resolve
-/// under its parent, and the walk that counts what goes never follows a link inside the
-/// tree.
 fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<()> {
     let runtime = live(ctx)?;
     let staging = runtime.inbox_staging();
     let inbox_root = staging.root();
+    let Some(staged) = staged_for_purge(inbox_root, &runtime.current_instance_id())? else {
+        out_text(&nothing_staged(inbox_root));
+        return Ok(());
+    };
+    let (text, token) = confirm_parts(purge_inbox_files_confirm(inbox_root, &staged, dry_run));
+    if dry_run {
+        out_path_text(&format!("{}\n{DRY_RUN_NOTHING_CHANGED}", text.plain()));
+        return Ok(());
+    }
+    if !confirm_or_flag(ctx.prompter.as_ref(), &text.plain(), "--yes", yes)? {
+        out_text(NOTHING_CHANGED);
+        return Ok(());
+    }
+    let consent = token.map_or(Consent::Yes, Consent::Token);
+    say_outcome(with_core_cx(ctx, |cx| {
+        run_now(purge_inbox_files_core(cx, consent))
+    })?);
+    Ok(())
+}
+
+fn nothing_staged(inbox_root: &Path) -> String {
+    format!("Nothing is staged under {}.", inbox_root.display())
+}
+
+/// The question a purge of `inbox_root` asks, or with `dry_run` the list `--dry-run`
+/// prints of what it takes, with the token of the walk either came from. The staged
+/// paths are printed byte for byte.
+pub(crate) fn purge_inbox_files_confirm(
+    inbox_root: &Path,
+    staged: &StagedWalk,
+    dry_run: bool,
+) -> Confirm {
+    let token = staged.token();
+    if !dry_run {
+        return Confirm::Preview {
+            token,
+            text: NoticeText::from(format!(
+                "Remove {} ({}) staged under {}? They are copies other sessions sent; this cannot be undone.",
+                staged.count_text(),
+                human_size(staged.bytes),
+                inbox_root.display()
+            )),
+        };
+    }
+    let mut lines = vec![format!(
+        "Would remove {} ({}) staged under {}:",
+        staged.count_text(),
+        human_size(staged.bytes),
+        inbox_root.display()
+    )];
+    lines.extend(
+        staged
+            .paths
+            .iter()
+            .take(PURGE_PREVIEW_LINES)
+            .map(|path| format!("  {path}")),
+    );
+    if staged.paths.len() > PURGE_PREVIEW_LINES {
+        lines.push(format!(
+            "  and {} more",
+            staged.paths.len() - PURGE_PREVIEW_LINES
+        ));
+    }
+    Confirm::Preview {
+        token,
+        text: NoticeText::default().peer(lines.join("\n")),
+    }
+}
+
+/// The staged files are the peers' copies, so only the human removes them, confirmed with
+/// the count and size. The tree is walked again first and the removal is refused unless
+/// that walk gives the token the confirmation carried, so a file that lands while the
+/// question stands is never removed unseen.
+pub(crate) async fn purge_inbox_files_core(
+    cx: &CoreCx<'_>,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    let token = preview_token(consent)?;
+    let runtime = running(cx)?;
+    let staging = runtime.inbox_staging();
+    let inbox_root = staging.root();
+    let staged = staged_for_purge(inbox_root, &runtime.current_instance_id())?;
+    let Some(staged) = staged.filter(|staged| staged.token() == token) else {
+        bail!(
+            "What is staged under {} changed since it was counted; nothing was removed. Run the command again to see what is there now.",
+            inbox_root.display()
+        );
+    };
+    fs::remove_dir_all(inbox_root)
+        .with_context(|| format!("Failed to remove '{}'", inbox_root.display()))?;
+    Ok(core_text(format!(
+        "Removed {} ({}) from {}.",
+        staged.count_text(),
+        human_size(staged.bytes),
+        inbox_root.display()
+    )))
+}
+
+/// What a purge of `inbox_root` would take, `None` when nothing is staged there. The
+/// removal takes exactly `<inbox root>/<instance_id>`: a symlinked root or instance
+/// directory is refused rather than followed, the directory must resolve under its
+/// parent, and the walk that counts what goes never follows a link inside the tree.
+fn staged_for_purge(inbox_root: &Path, instance_id: &str) -> Result<Option<StagedWalk>> {
     let Some(parent) = inbox_root.parent() else {
         bail!(
             "'{}' has no parent directory; nothing was removed.",
             inbox_root.display()
         );
     };
-    let nothing_staged = || format!("Nothing is staged under {}.", inbox_root.display());
     if fs::symlink_metadata(parent).is_ok_and(|meta| meta.file_type().is_symlink()) {
         bail!(
             "'{}' is a symlink; the inbox is only purged under a real directory.",
@@ -167,10 +368,7 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
             inbox_root.display()
         ),
         Ok(_) => {}
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-            out_text(&nothing_staged());
-            return Ok(());
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
         Err(err) => {
             return Err(err)
                 .with_context(|| format!("Failed to read metadata of '{}'", inbox_root.display()));
@@ -187,8 +385,7 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
             parent.display()
         );
     }
-    let instance_id = runtime.current_instance_id();
-    if inbox_root.file_name() != Some(std::ffi::OsStr::new(instance_id.as_str())) {
+    if inbox_root.file_name() != Some(std::ffi::OsStr::new(instance_id)) {
         bail!(
             "'{}' is not this session's inbox directory; nothing was removed.",
             inbox_root.display()
@@ -196,56 +393,14 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
     }
     let staged = walk_staged(inbox_root, DEFAULT_LIST_WALK_BOUND)
         .with_context(|| format!("Failed to read '{}'", inbox_root.display()))?;
-    if staged.paths.is_empty() {
-        out_text(&nothing_staged());
-        return Ok(());
-    }
-    let count = staged.count_text();
-    let size = human_size(staged.bytes);
-    if dry_run {
-        let mut lines = vec![format!(
-            "Would remove {count} ({size}) staged under {}:",
-            inbox_root.display()
-        )];
-        lines.extend(
-            staged
-                .paths
-                .iter()
-                .take(PURGE_PREVIEW_LINES)
-                .map(|path| format!("  {path}")),
-        );
-        if staged.paths.len() > PURGE_PREVIEW_LINES {
-            lines.push(format!(
-                "  and {} more",
-                staged.paths.len() - PURGE_PREVIEW_LINES
-            ));
-        }
-        lines.push(DRY_RUN_NOTHING_CHANGED.to_string());
-        out_path_text(&lines.join("\n"));
-        return Ok(());
-    }
-    let question = format!(
-        "Remove {count} ({size}) staged under {}? They are copies other sessions sent; this cannot be undone.",
-        inbox_root.display()
-    );
-    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
-        out_text(NOTHING_CHANGED);
-        return Ok(());
-    }
-    fs::remove_dir_all(inbox_root)
-        .with_context(|| format!("Failed to remove '{}'", inbox_root.display()))?;
-    out_text(&format!(
-        "Removed {count} ({size}) from {}.",
-        inbox_root.display()
-    ));
-    Ok(())
+    Ok((!staged.paths.is_empty()).then_some(staged))
 }
 
 /// What a purge would take: every non-directory entry under the root as a `/`-separated
 /// path relative to it, sorted, and the bytes of the regular files among them. A symlink
 /// is one entry of no bytes marked ` (link)`; its target is never read.
 #[derive(Default)]
-struct StagedWalk {
+pub(crate) struct StagedWalk {
     paths: Vec<String>,
     bytes: u64,
     truncated: bool,
@@ -259,6 +414,17 @@ impl StagedWalk {
         } else {
             files
         }
+    }
+
+    fn token(&self) -> String {
+        let bytes = self.bytes.to_string();
+        let truncated = self.truncated.to_string();
+        snapshot_token(
+            self.paths
+                .iter()
+                .map(String::as_str)
+                .chain([bytes.as_str(), truncated.as_str()]),
+        )
     }
 }
 
@@ -301,17 +467,29 @@ fn walk_staged(root: &Path, bound: usize) -> std::io::Result<StagedWalk> {
     Ok(walk)
 }
 
+pub(super) fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
+    say_outcome(with_core_cx(ctx, |cx| {
+        run_now(pending_core(cx, list, Consent::Yes))
+    })?);
+    Ok(())
+}
+
 /// Expired escalations are swept first, so their `[mesh:message]` lines are pushed
 /// once and no row that just expired renders.
-pub(super) fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
-    let runtime = live(ctx)?;
+pub(super) async fn pending_core(
+    cx: &CoreCx<'_>,
+    list: PendingList,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let runtime = running(cx)?;
     let now = SystemTime::now();
-    ctx.app.mesh.sweep_expired_pending(now);
+    cx.app.mesh.sweep_expired_pending(now);
     let namer = runtime.namer();
     let name_at =
         |destination: &str, identity: &str| namer.who(Some(identity), destination).to_string();
     let left_at = |destination: &str| runtime.peer_row(destination).and_then(|peer| peer.left_at);
-    let mut asked: Vec<QuestionRow> = ctx
+    let mut asked: Vec<QuestionRow> = cx
         .app
         .mesh
         .correlations()
@@ -345,7 +523,7 @@ pub(super) fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
                 .waiting_on(record, left_at(&record.peer_destination))
             }),
     );
-    let inbound = match ctx.app.mesh.inbound_store() {
+    let inbound = match cx.app.mesh.inbound_store() {
         Some(store) => match store.list(now) {
             Ok(records) => records,
             Err(err) if list == PendingList::Asked => {
@@ -367,7 +545,7 @@ pub(super) fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
             InboundKind::Question => escalated.push(QuestionRow::inbound(record, name, now)),
         }
     }
-    MeshOutput.say(render_pending(
+    Ok(core_text(render_pending(
         list,
         &asked,
         &escalated,
@@ -375,13 +553,12 @@ pub(super) fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
         now,
         terminal_width(),
         !*NO_COLOR,
-    ));
-    Ok(())
+    )))
 }
 
 /// What `.mesh envoy answer <id>` sends to: the destination of the peer whose escalated
 /// question `id` names, or the question this node asked under `id`.
-enum Answering {
+pub(super) enum Answering {
     Peer(String),
     OwnQuestion(Box<Correlation>),
     /// A message this session sent whose reply already closed it: the follow-up goes as
@@ -394,7 +571,7 @@ enum Answering {
 /// other kind. The attachment is judged before anything is printed, as every attach
 /// refusal promises; then the question block, so the human reads what they are
 /// answering before the prompt asks for the text (a refused `--attach` therefore never
-/// lands after the answer was typed); the send comes last.
+/// lands after the answer was typed); `answer_core` sends last.
 pub(super) async fn answer(
     ctx: &RequestContext,
     wanted: AnswerRoute,
@@ -489,62 +666,82 @@ pub(super) async fn answer(
             }
         },
     };
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    say_outcome(answer_core(&cx, id, answering, &who, &text, attachment, Consent::Yes).await?);
+    Ok(())
+}
+
+/// Sends `text` as the answer `answering` names, under the question `id`, to the session
+/// `who` names. Each route says where the text goes, and what file travels with it, before
+/// the send; an attached answer to a question the envoy holds is refused before that.
+pub(super) async fn answer_core(
+    cx: &CoreCx<'_>,
+    id: &str,
+    answering: Answering,
+    who: &str,
+    text: &str,
+    attachment: Option<Attachment>,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let runtime = running(cx)?;
     // A reply to a swept session is asked for by the send but not retried as a first
     // contact; only a verb that asked for the session first does that.
     let first_contact = false;
-    match answering {
+    let line = match answering {
         Answering::Peer(destination) => {
-            MeshOutput.say(sending_notice(&who, &destination));
+            if attachment.is_some() {
+                cx.app.mesh.refuse_held_by_envoy(id)?;
+            }
+            MeshOutput.say(sending_notice(who, &destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, &destination));
             }
             result_follows();
             match attachment {
                 Some(attachment) => {
-                    ctx.app
+                    cx.app
                         .mesh
-                        .answer_inbound_with_file(id, &text, attachment.part)
+                        .answer_inbound_with_file(id, text, attachment.part)
                         .await?;
                 }
-                None => ctx.app.mesh.answer_inbound(id, &text).await?,
+                None => cx.app.mesh.answer_inbound(id, text).await?,
             }
-            MeshOutput.say(answered_line(id));
+            answered_line(id)
         }
         Answering::OwnQuestion(correlation) => {
             let destination = &correlation.record.peer_destination;
-            MeshOutput.say(follow_up_notice(&who, destination));
+            MeshOutput.say(follow_up_notice(who, destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, destination));
             }
             result_follows();
             let out = outbound_answer(
                 &correlation,
-                &text,
+                text,
                 parts_of(attachment),
                 &runtime.part_limits(),
             )?;
             let outcome = runtime
                 .send_peer_lending_reference(destination, &out, first_contact)
                 .await
-                .map_err(|err| quoted_send_failure(err, &who))?;
-            MeshOutput.say(own_reply_sent_line(
-                &outcome,
-                destination,
-                &who,
-                id,
-                SystemTime::now(),
-            ));
+                .map_err(|err| quoted_send_failure(err, who))?;
+            own_reply_sent_line(&outcome, destination, who, id, SystemTime::now())
         }
         Answering::ClosedThread(sent) => {
             let destination = &sent.destination;
-            MeshOutput.say(follow_up_notice(&who, destination));
+            MeshOutput.say(follow_up_notice(who, destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, destination));
             }
             result_follows();
             let out = OutboundPeer::with_parts(
                 PeerKind::Message,
-                &text,
+                text,
                 None,
                 None,
                 None,
@@ -552,7 +749,7 @@ pub(super) async fn answer(
                 &runtime.part_limits(),
             )?
             .with_thread(Some(sent.thread.clone()))?;
-            let (sent_out, ()) = ctx
+            let (sent_out, ()) = cx
                 .app
                 .mesh
                 .send_tracked(
@@ -579,25 +776,19 @@ pub(super) async fn answer(
                 .await?;
             let outcome = match sent_out {
                 Ok(outcome) => outcome,
-                Err(err) => return Err(quoted_send_failure(err, &who)),
+                Err(err) => return Err(quoted_send_failure(err, who)),
             };
-            MeshOutput.say(thread_follow_up_line(
-                &outcome,
-                destination,
-                &who,
-                &sent.thread,
-                SystemTime::now(),
-            ));
+            thread_follow_up_line(&outcome, destination, who, &sent.thread, SystemTime::now())
         }
-    }
-    Ok(())
+    };
+    Ok(core_text(line))
 }
 
 /// A message this session sent whose reply closed it, as a follow-up continues it: the
 /// thread it opened and the session that replied in it. `inferred` marks a session read
 /// from the one reply in the thread rather than kept when the message went out, so it is
 /// kept only once a follow-up reaches it.
-struct SentThread {
+pub(super) struct SentThread {
     thread: String,
     destination: String,
     identity: String,
@@ -837,28 +1028,49 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
     let now = SystemTime::now();
     ctx.app.mesh.sweep_expired_pending(now);
     let record = open_escalated_question(ctx, id, now)?;
-    let id = &record.id;
-    ctx.app.mesh.refuse_dismiss_held_by_envoy(id)?;
+    ctx.app.mesh.refuse_dismiss_held_by_envoy(&record.id)?;
     let name = ctx
         .app
         .mesh
         .who(&record.peer_identity, &record.peer_destination);
     MeshOutput.say(render_question_block(
-        &QuestionRow::inbound(&record, name.clone(), now),
+        &QuestionRow::inbound(&record, name, now),
         now,
         terminal_width(),
         !*NO_COLOR,
     ));
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    say_outcome(dismiss_one_core(&cx, record, silent, Consent::Yes).await?);
+    Ok(())
+}
+
+/// Closes the escalated question `record` without answering it. A hold the envoy took on
+/// it since it was looked up is refused before anything is sent.
+pub(crate) async fn dismiss_one_core(
+    cx: &CoreCx<'_>,
+    record: InboundRecord,
+    silent: bool,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let id = &record.id;
+    cx.app.mesh.refuse_dismiss_held_by_envoy(id)?;
+    let name = cx
+        .app
+        .mesh
+        .who(&record.peer_identity, &record.peer_destination);
     if silent {
-        ctx.app.mesh.dismiss_inbound(id, true).await?;
-        out_path_text(&dismissed_line(id, &name, silent).render(live_prefix()));
-        return Ok(());
+        cx.app.mesh.dismiss_inbound(id, true).await?;
+        return Ok(core_text(dismissed_line(id, &name, silent)));
     }
     MeshOutput.say(declining_notice(&record.peer_destination));
     result_follows();
-    ctx.app.mesh.dismiss_inbound(id, false).await?;
-    out_path_text(&dismissed_line(id, &name, silent).render(live_prefix()));
-    Ok(())
+    cx.app.mesh.dismiss_inbound(id, false).await?;
+    Ok(core_text(dismissed_line(id, &name, silent)))
 }
 
 /// The line a dismissed question ends with. The id and the asker's name are quoted as
@@ -882,53 +1094,27 @@ pub(crate) const DISMISSED_TOLD_TEMPLATE: &str =
     "Dismissed {id}; {name} hears that {declined}. .mesh envoy questions shows what is still open.";
 
 /// Every open escalated question is listed first, one row each, so the person sees what
-/// goes before confirming; a send that fails or a hold the envoy has on the question
-/// leaves it filed and the loop goes on, and the summary names what stayed and why. A
-/// question that is gone by the time its turn comes (swept or closed meanwhile) is
-/// reported by the race sentence but did not stay; any other failure, a put-back that
-/// failed included, counts as stayed. Expired escalations are swept first, so none is
-/// listed. The rows carry full ids: a question id resolves by exact key, so the id a
-/// row shows is the one `.mesh envoy dismiss <id>` then takes.
+/// goes before confirming. Expired escalations are swept first, so none is listed.
 async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: bool) -> Result<()> {
     live(ctx)?;
     let now = SystemTime::now();
     ctx.app.mesh.sweep_expired_pending(now);
-    let questions: Vec<InboundRecord> = match ctx.app.mesh.inbound_store() {
-        Some(store) => store.list(now)?,
-        None => Vec::new(),
-    }
-    .into_iter()
-    .filter(|record| record.kind == InboundKind::Question)
-    .collect();
+    let questions = escalated_questions(&ctx.app, now)?;
     if questions.is_empty() {
         MeshOutput.say(
             "No open questions to dismiss; `.mesh envoy questions` lists what you know about.",
         );
         return Ok(());
     }
-    let mut lines: Vec<NoticeText> = questions
-        .iter()
-        .map(|record| {
-            let asked = match record.received_at.time() {
-                Some(when) => age_text(now, when),
-                None => PENDING_UNKNOWN_AGE.to_string(),
-            };
-            dismiss_all_row(
-                &record.id,
-                &ctx.app
-                    .mesh
-                    .who(&record.peer_identity, &record.peer_destination),
-                &record.peer_destination,
-                &asked,
-            )
-        })
-        .collect();
+    let (rows, token) = confirm_parts(dismiss_all_confirm(&ctx.app, &questions, now));
     if dry_run {
-        lines.push(NoticeText::from(DRY_RUN_NOTHING_CHANGED));
-        MeshOutput.say(joined_text(lines, "\n"));
+        MeshOutput.say(
+            rows.frame("\n")
+                .then(NoticeText::from(DRY_RUN_NOTHING_CHANGED)),
+        );
         return Ok(());
     }
-    let rows = joined_text(lines, "\n").render(live_prefix());
+    let rows = rows.render(live_prefix());
     out_path_text(&rows);
     let count = questions.len();
     let open_questions = plural(count, "open question", "open questions");
@@ -941,6 +1127,84 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         MeshOutput.say(NOTHING_CHANGED);
         return Ok(());
     }
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    let consent = token.map_or(Consent::Yes, Consent::Token);
+    say_outcome(dismiss_all_core(&cx, questions, silent, consent).await?);
+    Ok(())
+}
+
+/// The open escalated questions, newest first, as `--all` lists and dismisses them.
+fn escalated_questions(app: &AppState, now: SystemTime) -> Result<Vec<InboundRecord>> {
+    Ok(match app.mesh.inbound_store() {
+        Some(store) => store.list(now)?,
+        None => Vec::new(),
+    }
+    .into_iter()
+    .filter(|record| record.kind == InboundKind::Question)
+    .collect())
+}
+
+fn open_questions_token(questions: &[InboundRecord]) -> String {
+    snapshot_token(questions.iter().map(|record| record.id.as_str()))
+}
+
+/// The rows `--all` lists before it asks, with the token of the questions they show. The
+/// rows carry full ids: a question id resolves by exact key, so the id a row shows is the
+/// one `.mesh envoy dismiss <id>` then takes.
+pub(crate) fn dismiss_all_confirm(
+    app: &AppState,
+    questions: &[InboundRecord],
+    now: SystemTime,
+) -> Confirm {
+    let lines = questions.iter().map(|record| {
+        let asked = match record.received_at.time() {
+            Some(when) => age_text(now, when),
+            None => PENDING_UNKNOWN_AGE.to_string(),
+        };
+        dismiss_all_row(
+            &record.id,
+            &app.mesh
+                .who(&record.peer_identity, &record.peer_destination),
+            &record.peer_destination,
+            &asked,
+        )
+    });
+    Confirm::Preview {
+        token: open_questions_token(questions),
+        text: joined_text(lines, "\n"),
+    }
+}
+
+/// Dismisses exactly `questions`, the ones the confirmation listed, refusing unless the
+/// consent carries the token of that list. The open questions are then read again and
+/// the dismissal is refused while one of them was filed since the list was shown, since
+/// consent was never given for it. A listed question closed since is not a refusal: its
+/// turn reports it. A send that fails or a hold the envoy has on the question leaves it
+/// filed and the loop goes on, and the summary names what stayed and why. A question
+/// that is gone by the time its turn comes (swept or closed meanwhile) is reported by the
+/// race sentence but did not stay; any other failure, a put-back that failed included,
+/// counts as stayed.
+pub(crate) async fn dismiss_all_core(
+    cx: &CoreCx<'_>,
+    questions: Vec<InboundRecord>,
+    silent: bool,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    let refusal = "This confirmation was given for other questions than these; nothing was dismissed. List them again to see what is open now.";
+    if open_questions_token(&questions) != preview_token(consent)? {
+        bail!(refusal);
+    }
+    let filed_since = escalated_questions(cx.app, SystemTime::now())?
+        .iter()
+        .any(|open| !questions.iter().any(|listed| listed.id == open.id));
+    if filed_since {
+        bail!(refusal);
+    }
+    let count = questions.len();
     if !silent {
         MeshOutput.say(format!(
             "{DECLINING_LEAD}{}{DECLINING_TAIL}",
@@ -952,12 +1216,12 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     let mut held: Vec<String> = Vec::new();
     let mut stayed: Vec<String> = Vec::new();
     for record in &questions {
-        if let Err(err) = ctx.app.mesh.refuse_dismiss_held_by_envoy(&record.id) {
+        if let Err(err) = cx.app.mesh.refuse_dismiss_held_by_envoy(&record.id) {
             out_path_text(&dismiss_failure_line(&err, live_prefix()));
             held.push(record.id.clone());
             continue;
         }
-        match ctx.app.mesh.dismiss_inbound(&record.id, silent).await {
+        match cx.app.mesh.dismiss_inbound(&record.id, silent).await {
             Ok(()) => dismissed += 1,
             Err(err) => {
                 out_path_text(&dismiss_failure_line(&err, live_prefix()));
@@ -967,8 +1231,8 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
             }
         }
     }
-    MeshOutput.say(dismiss_all_summary(dismissed, &held, &stayed, silent));
-    Ok(())
+    let summary = dismiss_all_summary(dismissed, &held, &stayed, silent);
+    Ok(core_text(summary))
 }
 
 pub(crate) const DISMISS_ALL_LEAD: &str = "Dismiss ";
@@ -1132,22 +1396,20 @@ pub(super) async fn message(
     };
     let attachment = prepared_attachment(ctx, attach, &runtime)?;
     let trust = runtime.trust();
-    let who = runtime.who_at(&destination);
-    let name = who.to_string();
-    let mut preview = send_confirmation(
+    let name = runtime.who_at(&destination).to_string();
+    let lines = send_preview(
         &name,
         &destination,
         trust_label(
             trust.authorize(&peer.identity_hash, &destination),
             trust.identity_standing(&peer.identity_hash),
         ),
-    )
-    .render(live_prefix());
-    out_path_text(&preview);
-    if let Some(attachment) = &attachment {
-        let notice = attaching_notice(attachment, &destination);
-        out_path_text(&notice);
-        preview = format!("{preview}\n{notice}");
+        attachment.as_ref(),
+    );
+    let (preview, _) = confirm_parts(message_confirm(&lines));
+    let preview = preview.render(live_prefix());
+    for line in lines {
+        MeshOutput.say(line);
     }
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
@@ -1159,54 +1421,110 @@ pub(super) async fn message(
         MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
+    let message = MessageToSend {
+        target,
+        destination: &destination,
+        identity: &peer.identity_hash,
+        first_contact: asked,
+        text: outgoing.text,
+        attachment,
+    };
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_outcome(message_core(&cx, message, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The lines `.mesh messaging send` shows before it asks: where the text goes, then the
+/// file that travels with it, whose line is printed byte for byte since it names a path.
+fn send_preview(
+    name: &str,
+    destination: &str,
+    trust: &str,
+    attachment: Option<&Attachment>,
+) -> Vec<NoticeText> {
+    let mut lines = vec![send_confirmation(name, destination, trust)];
+    if let Some(attachment) = attachment {
+        lines.push(NoticeText::default().peer(attaching_notice(attachment, destination)));
+    }
+    lines
+}
+
+pub(crate) fn message_confirm(preview: &[NoticeText]) -> Confirm {
+    Confirm::YesNo(joined_text(preview.iter().cloned(), "\n"))
+}
+
+/// What `message_core` sends: the text and its attachment, and the session it goes to,
+/// as the human typed it and as the mesh resolved it.
+pub(crate) struct MessageToSend<'a> {
+    pub(crate) target: &'a str,
+    pub(crate) destination: &'a str,
+    pub(crate) identity: &'a str,
+    /// This verb asked the mesh for the session's path first, so the send may retry it as
+    /// a first contact.
+    pub(crate) first_contact: bool,
+    pub(crate) text: &'a str,
+    pub(crate) attachment: Option<Attachment>,
+}
+
+pub(crate) async fn message_core(
+    cx: &CoreCx<'_>,
+    message: MessageToSend<'_>,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let runtime = running(cx)?;
+    let MessageToSend {
+        target,
+        destination,
+        identity,
+        first_contact,
+        text,
+        attachment,
+    } = message;
     let out = OutboundPeer::with_parts(
         PeerKind::Message,
-        outgoing.text,
+        text,
         None,
         None,
         None,
         parts_of(attachment),
         &runtime.part_limits(),
     )?;
-    let (sent, ()) = ctx
+    let who = runtime.who_at(destination);
+    let name = who.to_string();
+    let (sent, ()) = cx
         .app
         .mesh
         .send_tracked(
             &runtime,
-            ForegroundLending {
-                first_contact: asked,
-            },
+            ForegroundLending { first_contact },
             TrackedSend {
                 open: Some(TrackedOpen::Message {
-                    destination: &destination,
-                    identity: &peer.identity_hash,
+                    destination,
+                    identity,
                 }),
-                to: &destination,
+                to: destination,
                 out: &out,
                 thread: Some(&out.id),
             },
             |_| (),
-            |()| {
-                Some((
-                    out.id.as_str(),
-                    destination.as_str(),
-                    peer.identity_hash.clone(),
-                ))
-            },
+            |()| Some((out.id.as_str(), destination, identity.to_string())),
         )
         .await?;
     let outcome = match sent {
         Ok(outcome) => outcome,
-        Err(err) => return Err(message_send_failure(err, &name, &destination, target)),
+        Err(err) => return Err(message_send_failure(err, &name, destination, target)),
     };
-    MeshOutput.say(sent_line(
+    Ok(core_text(sent_line(
         &outcome,
-        &destination,
+        destination,
         &name,
         &who.user,
         SystemTime::now(),
-    ));
-    Ok(())
+    )))
 }
 
 /// The line `.mesh messaging send` ends with: where the message went, or, for a peer that had
@@ -1586,8 +1904,9 @@ pub(super) async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Resul
         MeshOutput.usage("messaging", "broadcast");
         return Ok(());
     };
-    let runtime = live(ctx)?;
-    let notice = out_text_shown(BROADCAST_NOTICE);
+    live(ctx)?;
+    let (notice, _) = confirm_parts(broadcast_confirm());
+    let notice = out_text_shown(&notice.plain());
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &notice,
@@ -1598,7 +1917,27 @@ pub(super) async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Resul
         out_text("Nothing was sent.");
         return Ok(());
     }
-    let out = OutboundPeer::new(PeerKind::Bulletin, outgoing.text, None, None, None)?;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: &abort,
+    };
+    say_outcome(broadcast_core(&cx, outgoing.text, Consent::Yes).await?);
+    Ok(())
+}
+
+pub(crate) fn broadcast_confirm() -> Confirm {
+    Confirm::YesNo(BROADCAST_NOTICE.into())
+}
+
+pub(crate) async fn broadcast_core(
+    cx: &CoreCx<'_>,
+    text: &str,
+    consent: Consent,
+) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let runtime = running(cx)?;
+    let out = OutboundPeer::new(PeerKind::Bulletin, text, None, None, None)?;
     let outcome = runtime.broadcast(&out).await?;
     let namer = runtime.namer();
     let who = |destination: &str| {
@@ -1606,22 +1945,32 @@ pub(super) async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Resul
             .who(runtime.identity_at(destination).as_deref(), destination)
             .to_string()
     };
-    MeshOutput.say(render_broadcast(&outcome, who));
-    Ok(())
+    Ok(core_text(render_broadcast(&outcome, who)))
 }
 
-/// The automatic sync runs on the idle-time driver's interval; this runs one now. A
-/// fetch already running, here or in another process of this identity, is reported and
-/// left to finish rather than treated as a failure. With several configured propagation
-/// nodes on file it asks each of them in turn, one line each, and a node that fails does
-/// not keep the next from being asked.
 pub(super) async fn sync(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
     parse_args(rest, &[], "messaging", "sync")?;
-    let runtime = live(ctx)?;
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+    };
+    say_outcome(sync_core(&cx, Consent::Yes).await?);
+    Ok(())
+}
+
+/// The automatic sync runs on the idle-time driver's interval; this runs one now. A
+/// fetch already running, here or in another process of this identity, is reported and
+/// left to finish rather than treated as a failure. With several configured propagation
+/// nodes on file it asks each of them in turn, and a node that fails does not keep the
+/// next from being asked. Each node's line is printed as its fetch ends, so the text
+/// comes back empty unless the sync was interrupted.
+pub(crate) async fn sync_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let runtime = running(cx)?;
     // Each pinned node is asked by name, so none is asked twice whatever the automatic
     // rotation does meanwhile; with fewer than two, the usual pick.
     let pinned = runtime.propagation_nodes().pinned_nodes();
@@ -1641,10 +1990,7 @@ pub(super) async fn sync(
     for target in targets {
         let outcome = tokio::select! {
             outcome = runtime.fetch_propagated_from(&LoggingInboundSink, target, true) => outcome,
-            _ = wait_user_interrupt(Some(abort_signal)) => {
-                out_text("Sync interrupted.");
-                return Ok(());
-            }
+            _ = wait_user_interrupt(Some(cx.abort)) => return Ok(core_text("Sync interrupted.")),
         };
         // Another fetch holds the mailbox: every later round would say so again.
         let held = matches!(
@@ -1668,7 +2014,7 @@ pub(super) async fn sync(
             "None of your {rounds} configured propagation nodes could be synced from; each one's reason is above."
         );
     }
-    Ok(())
+    Ok(core_text(NoticeText::default()))
 }
 
 pub(crate) const SYNC_PROGRESS_LINE: &str =
@@ -2473,3 +2819,6 @@ pub(super) fn render_broadcast(
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod core_tests;
