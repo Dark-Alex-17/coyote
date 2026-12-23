@@ -5870,6 +5870,10 @@ mod tests {
         let store = app.mesh.inbound_store().expect("install opens the store");
         let wait = Duration::from_secs(30);
 
+        let published = TurnState::Idle {
+            since: SystemTime::now(),
+        };
+        publish_steering(&app, published, false);
         let idle_ask = link.ask("live-idle", "tidy the module");
         let (reply_tx, reply_rx) = oneshot::channel();
         let (held, holding) =
@@ -5888,6 +5892,17 @@ mod tests {
         );
         let mark = store.get("live-idle").unwrap().unwrap().steer.unwrap();
         assert!(!mark.turn_begun, "no turn begins");
+        assert_eq!(
+            app.mesh.snapshot().unwrap().state,
+            published,
+            "filing the steer leaves the session idle since the same moment"
+        );
+        assert_eq!(idle.count("live-idle"), 1, "{:?}", idle.texts());
+        // Last, because claiming consumes the steer's one turn.
+        assert!(
+            store.claim_turn("live-idle").unwrap(),
+            "nothing claimed a turn for the steer"
+        );
 
         for (id, state, autonomous) in [
             (
