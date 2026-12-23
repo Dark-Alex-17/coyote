@@ -342,7 +342,6 @@ pub(crate) async fn capture_core<F: Future>(work: F) -> (String, F::Output) {
 }
 
 /// What a mesh core works with: the app's state, and the abort that ends its waits.
-#[expect(dead_code, reason = "TASK-1804: no core reads them yet")]
 pub(crate) struct CoreCx<'a> {
     pub(crate) app: &'a AppState,
     pub(crate) abort: &'a AbortSignal,

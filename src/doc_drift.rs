@@ -9710,9 +9710,9 @@ mod mesh_docs {
                 "\"{LOOPBACK_REACH_LEAD}{}{LOOPBACK_REACH_TAIL}\"",
             ),
             (
-                "peer_status",
+                "people_status_core",
                 "the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits",
-                "\"{}{} {STATUS_UNREACHABLE_TAIL}\", unreachable_head(&destination), left_mesh_hint(Some(&peer), SystemTime::now())",
+                "\"{}{} {STATUS_UNREACHABLE_TAIL}\", unreachable_head(destination), left_mesh_hint(Some(&peer), SystemTime::now())",
             ),
             (
                 "knock",
@@ -13316,10 +13316,15 @@ mod mesh_docs {
                 "Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own))"
             )
         );
-        for verb in ["info", "trust"] {
+        for (verb, call) in [
+            (
+                "people_info_core",
+                "refuse_own_session(&runtime, destination)?",
+            ),
+            ("trust", "refuse_own_session(&runtime, &destination)?"),
+        ] {
             assert!(
-                fn_body("src/repl/mesh.rs", verb)
-                    .contains("refuse_own_session(&runtime, &destination)?"),
+                fn_body("src/repl/mesh.rs", verb).contains(call),
                 "{verb} does not refuse the own hash"
             );
         }
