@@ -1,3 +1,8 @@
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the status card carries work")
+)]
+pub(crate) mod card;
 pub(crate) mod constants;
 pub(crate) mod fields;
 #[cfg_attr(
