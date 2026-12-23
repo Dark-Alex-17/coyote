@@ -1415,12 +1415,12 @@ mod tests {
         let now = Instant::now();
         let mut schedule = SyncSchedule::new(300, true);
         let hash = "ab".repeat(16);
-        let failure = format!("no known path to destination {hash}");
+        let failure = format!("session {hash} is not reachable");
         schedule.started(NODE.to_string());
         let line = schedule.finished(&link_failure(&failure), now).unwrap();
         assert_eq!(
             line,
-            "sync from deadbeef failed: The mesh link failed: no known path to destination abababab"
+            "sync from deadbeef failed: The mesh connection failed: session abababab is not reachable"
         );
         assert_eq!(schedule.due_at(), Some(now + Duration::from_secs(300)));
 

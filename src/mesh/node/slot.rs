@@ -1014,17 +1014,19 @@ impl MeshSlot {
                 .limits
                 .claim_peer_reply(&identity, refusal.reason, Instant::now());
         if owed {
-            self.send_refusal_reply(&destination, &id, Some(&thread), &refusal);
+            self.send_refusal_reply(&destination, &identity, &id, Some(&thread), &refusal);
         }
     }
 
-    /// Sends the peer at `destination` the typed refusal of its message `id`, off the
-    /// request path since this runs where nothing may await. A reply that cannot go is
-    /// logged; the REPL has its line and the inbox the original. `thread` is the
-    /// original's when the caller still has it; `None` means the original was its own.
+    /// Sends the peer at `destination`, admitted as `proven`, the typed refusal of its
+    /// message `id`, off the request path since this runs where nothing may await. A
+    /// reply that cannot go is logged; the REPL has its line and the inbox the original.
+    /// `thread` is the original's when the caller still has it; `None` means the
+    /// original was its own.
     fn send_refusal_reply(
         &self,
         destination: &str,
+        proven: &str,
         id: &str,
         thread: Option<&str>,
         refusal: &PeerRefusal,
@@ -1043,9 +1045,10 @@ impl MeshSlot {
         match (self.get(), tokio::runtime::Handle::try_current()) {
             (Some(runtime), Ok(handle)) => {
                 let destination = destination.to_string();
+                let proven = proven.to_string();
                 let id = id.to_string();
                 handle.spawn(async move {
-                    if let Err(err) = runtime.send_peer(&destination, &out).await {
+                    if let Err(err) = runtime.send_peer_reply(&destination, &proven, &out).await {
                         warn!(
                             "Mesh refusal of {id} to instance {dest8} could not be sent: {}",
                             redact_hashes(&err.log_text())
@@ -1405,10 +1408,15 @@ impl MeshSlot {
             .with_thread(Some(record.thread.clone()))?
             .with_disposition(reply_kind.disposition(), None);
         take_question(store, record)?;
-        // The question came from this peer, so it was heard and is not asked for.
+        // The question came from this peer, so the reply is never a first contact.
         let first_contact = false;
         let outcome = match runtime
-            .send_peer_lending_reference(&record.peer_destination, &reply, first_contact)
+            .send_peer_lending_reference(
+                &record.peer_destination,
+                &reply,
+                first_contact,
+                Some(&record.peer_identity),
+            )
             .await
         {
             Ok(outcome) => outcome,
@@ -2019,6 +2027,7 @@ impl PeerSurface for MeshSlot {
                 {
                     self.send_refusal_reply(
                         request.source_destination,
+                        identity,
                         request.message_id,
                         request.thread,
                         &refusal,

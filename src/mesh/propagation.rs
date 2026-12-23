@@ -295,7 +295,7 @@ impl std::error::Error for PropagationError {}
 
 impl PropagationError {
     /// This error with the node's destination hash `hex`, where a link error's own text
-    /// spells it (`no known path to destination <hex>`), replaced by `label`, the node as
+    /// spells it (`session <hex> is not reachable`), replaced by `label`, the node as
     /// the user knows it: a propagation node is never named by its bare hash.
     pub(crate) fn naming_node(self, hex: &str, label: &str) -> Self {
         match self {
@@ -306,10 +306,10 @@ impl PropagationError {
 }
 
 /// `err` with the propagation node's destination hash `hex`, where its own text spells it
-/// (`no known path to destination <hex>`), replaced by `label`; any other error as it is.
+/// (`session <hex> is not reachable`), replaced by `label`; any other error as it is.
 pub(crate) fn naming_node_in(err: RequestError, hex: &str, label: &str) -> RequestError {
     let rename = |text: String| {
-        text.replace(&format!("destination {hex}"), label)
+        text.replace(&format!("session {hex}"), label)
             .replace(hex, label)
     };
     match err {
@@ -1280,15 +1280,15 @@ mod tests {
         let hex = "9af2fd9114dc43947dbcfb810276a19c";
         let label = "propagation node 9af2fd91 (configured)";
         let no_path = PropagationError::Link(RequestError::LinkNotOpened(format!(
-            "no known path to destination {hex}"
+            "session {hex} is not reachable"
         )))
         .naming_node(hex, label);
         assert_eq!(
             no_path.to_string(),
-            "The mesh link failed: no known path to propagation node 9af2fd91 (configured)"
+            "The mesh connection failed: propagation node 9af2fd91 (configured) is not reachable"
         );
         let no_link = PropagationError::Link(RequestError::LinkNotOpened(format!(
-            "no link to destination {hex}: the transport said no"
+            "could not connect to session {hex}: the transport said no"
         )))
         .naming_node(hex, label);
         assert!(!no_link.to_string().contains(hex), "{no_link}");
@@ -1298,11 +1298,11 @@ mod tests {
             PropagationError::TransferFailed
         );
         let sync = crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(
-            format!("no known path to destination {hex}"),
+            format!("session {hex} is not reachable"),
         ))
         .naming_node(hex, label);
         assert!(
-            matches!(&sync, crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(text)) if text == "no known path to propagation node 9af2fd91 (configured)"),
+            matches!(&sync, crate::mesh::propagation_fetch::SyncError::Link(RequestError::LinkNotOpened(text)) if text == "propagation node 9af2fd91 (configured) is not reachable"),
             "{sync:?}"
         );
     }
@@ -2382,7 +2382,7 @@ mod tests {
                 ),
                 (
                     PropagationError::Link(RequestError::LinkClosed),
-                    "The mesh link closed before the request completed",
+                    "The mesh connection closed before the request completed",
                 ),
                 (
                     PropagationError::TransferFailed,

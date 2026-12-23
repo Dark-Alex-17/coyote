@@ -2528,11 +2528,10 @@ clients:
         assert_eq!(cfg.mesh, MeshConfig::default());
     }
 
-    /// The `collision_protection` comment is one text in the template and the example,
-    /// and it and the README row each name the same refusal in their own words: over a
-    /// record under another user or a people-list row under one trusted for every session. The
-    /// template wraps the comment onto continuation lines whose `#` sits under the key
-    /// line's; they are read as one text.
+    /// The `collision_protection` comment is one text in the template, the example and the
+    /// README row, and names the refusal over a record under another user or a people-list
+    /// row under one trusted for every session. The template wraps the comment onto
+    /// continuation lines whose `#` sits under the key line's; they are read as one text.
     #[test]
     fn the_collision_protection_comment_is_one_text_across_readme_template_and_example() {
         const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
@@ -2566,15 +2565,13 @@ clients:
             ),
             "the comment lacks the collision clause: {template:?}"
         );
-        let clause = "recorded under another identity, or heard in the peer table under one \
-                      trusted for all destinations";
         let row = README
             .lines()
             .find(|line| line.starts_with("| `mesh.collision_protection`"))
             .expect("the README has a mesh.collision_protection row");
         assert!(
-            row.contains(clause),
-            "the README row lacks {clause:?}: {row:?}"
+            row.contains(&template),
+            "the README row does not say the template's comment {template:?}: {row:?}"
         );
     }
 

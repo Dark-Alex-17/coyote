@@ -173,7 +173,7 @@ pub(crate) enum KnockFallback {
 
 /// The sentence every unanswered request report ends with: what a request to be trusted
 /// can and cannot do.
-pub(crate) const KNOCK_IS_NOT_FIRST_CONTACT: &str = "A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session hashes and run `.mesh access trust session <who>` on both sides.";
+pub(crate) const KNOCK_IS_NOT_FIRST_CONTACT: &str = "A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session addresses and run `.mesh access trust session <who>` on both sides.";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct KnockOutcome {
@@ -225,11 +225,11 @@ impl fmt::Display for KnockError {
             ),
             Self::Unanswered { who } => write!(
                 f,
-                "Asked {who} to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No propagation node is known yet to hold the request for it."
+                "Asked {who} to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No mailbox server is known yet to hold the request for it."
             ),
             Self::NoPropagationNode => write!(
                 f,
-                "The session is unreachable and no propagation node is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have heard from."
+                "The session is not reachable and no mailbox server is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have seen."
             ),
             Self::Propagation {
                 fallback: KnockFallback::Unreachable,
@@ -247,7 +247,7 @@ impl fmt::Display for KnockError {
             } => {
                 write!(
                     f,
-                    "The session did not answer the request over the link, and the request could not be stored either: {err}. {}",
+                    "The session did not answer the request over the connection, and the request could not be stored either: {err}. {}",
                     propagation_remedy(err)
                 )
             }
@@ -342,7 +342,7 @@ mod knock_error_quoting_tests {
         let slash = shown_as(&direct, CommandPrefix::Slash);
         assert_eq!(
             slash,
-            "Error: The request to be trusted could not be sent: The mesh link failed: no route to .vault. Try again in a minute; `/mesh people list` shows when that session was last heard"
+            "Error: The request to be trusted could not be sent: The mesh connection failed: no route to .vault. Try again in a minute; `/mesh people list` shows when that session was last seen"
         );
         assert!(slash.contains("no route to .vault"), "{slash}");
         assert!(slash.contains("`/mesh people list`"), "{slash}");
@@ -351,7 +351,7 @@ mod knock_error_quoting_tests {
         assert!(!slash.contains("/vault"), "{slash}");
         assert_eq!(
             shown_as(&KnockError::NoPropagationNode, CommandPrefix::Slash),
-            "Error: The session is unreachable and no propagation node is known yet to hold the request for it. Run `/mesh people list` to see which sessions you have heard from."
+            "Error: The session is not reachable and no mailbox server is known yet to hold the request for it. Run `/mesh people list` to see which sessions you have seen."
         );
     }
 }
@@ -1243,7 +1243,7 @@ mod tests {
                 err: PropagationError::Oversize { len: 9, max: 8 },
             }
             .to_string(),
-            "The session did not answer the request over the link, and the request could not be stored either: The propagation envelope is 9 bytes, above the mailbox server's 8-byte limit. The limit is the mailbox server's; shorten the message or send fewer parts so the envelope fits, then send it again"
+            "The session did not answer the request over the connection, and the request could not be stored either: The propagation envelope is 9 bytes, above the mailbox server's 8-byte limit. The limit is the mailbox server's; shorten the message or send fewer parts so the envelope fits, then send it again"
         );
     }
 

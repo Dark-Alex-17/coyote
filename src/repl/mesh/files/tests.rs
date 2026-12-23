@@ -40,7 +40,7 @@ mod request_outcome {
                 &["docs/a.md"],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: pending; no answer over the link, so a propagation node holds it until fedcba98 fetches it (the decision arrives as an idle line; .mesh messaging inbox lists it)"
+            "request 01234567 to fedcba98: pending; no answer over the connection, so a mailbox server holds it until fedcba98 fetches it (the decision arrives as an idle line; .mesh messaging inbox lists it)"
         );
     }
 

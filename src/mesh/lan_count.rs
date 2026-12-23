@@ -222,7 +222,10 @@ fn resolve_target(
     abstract_sockets: bool,
 ) -> Result<(RpcEndpoint, RpcKey), String> {
     if !dir.is_dir() {
-        return Err(format!("no rnsd config directory at {}", dir.display()));
+        return Err(format!(
+            "no mesh service config directory at {}",
+            dir.display()
+        ));
     }
     let config = dir.join("config");
     let settings = fs::read_to_string(&config)
@@ -477,7 +480,7 @@ impl RnsdLanReader {
         };
         if refuses_for_the_run(&err) {
             tell_unavailable(&format!(
-                "{err} at the rnsd configured in {}",
+                "{err} at the mesh service configured in {}",
                 dir.display()
             ));
             *target = RpcTarget::Unavailable;
@@ -499,7 +502,7 @@ impl RnsdLanReader {
         }
         let dir = self.locator.config_dir();
         let resolved = dir
-            .ok_or_else(|| "no home directory to look for rnsd's config in".to_string())
+            .ok_or_else(|| "no home directory to look for the mesh service's config in".to_string())
             .and_then(|dir| {
                 let abstract_sockets = cfg!(any(target_os = "linux", target_os = "android"));
                 resolve_target(&dir, &self.instance, abstract_sockets)

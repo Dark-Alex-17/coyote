@@ -1309,7 +1309,7 @@ mod rnsd_tests {
         let text = format!("{err}. {}.", crate::mesh::request::request_remedy(&err));
         assert_eq!(
             text,
-            "No mesh link to Ann / laptop came up within 10 s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last heard."
+            "No mesh connection to Ann / laptop came up within 10 s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last seen."
         );
         assert!(!text.contains("may have left"), "{text}");
     }
@@ -1347,7 +1347,7 @@ mod rnsd_tests {
         assert!(!err.falls_back_to_store(), "never stored as well");
         assert_eq!(
             err.to_string(),
-            "The request went out on a mesh link that came up late, and no answer came within 30 s; it may have arrived"
+            "The request went out on a mesh connection that came up late, and no answer came within 30 s; it may have arrived"
         );
 
         let status_timeout = RequestError::Timeout {

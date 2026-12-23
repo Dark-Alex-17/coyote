@@ -15,7 +15,7 @@ pub(super) fn unreachable_live(runtime: &MeshRuntime, destination: &str) -> Valu
         "status": "error",
         "kind": "unknown_destination",
         "message": format!(
-            "{head}{hint} A list or fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+            "{head}{hint} A list or fetch runs live or not at all, so nothing was queued; try again in a minute. mesh__peers shows when it was last heard.",
         ),
     });
     naming.name(&mut result, identity.as_deref(), destination);
@@ -120,7 +120,7 @@ impl Naming {
 /// when it does not open on `lead`.
 pub(super) fn session_led(text: &str, lead: &str, who: &Who, destination: &str) -> String {
     match session_tail(text, lead) {
-        Some(tail) => format!("{who} (session hash {destination}){tail}"),
+        Some(tail) => format!("{who} (session address {destination}){tail}"),
         None => text.to_string(),
     }
 }

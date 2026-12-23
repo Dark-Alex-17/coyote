@@ -35,8 +35,8 @@ pub(crate) const PEER_STALE_AFTER: Duration = Duration::from_secs(2 * HEARTBEAT_
 pub(crate) const PEER_TABLE_VERSION: u64 = 2;
 
 const PEER_TABLE_STORE: Store = Store {
-    store: "table of heard sessions",
-    record: "table of heard sessions",
+    store: "table of seen sessions",
+    record: "table of seen sessions",
     version: PEER_TABLE_VERSION,
     remedy: Remedy::Cache,
 };
@@ -123,16 +123,16 @@ impl PeerRecord {
             return ignored("is not a public key");
         };
         if identity.address_hash.to_hex_string() != self.identity_hash {
-            return ignored("does not derive its identity hash");
+            return ignored("does not derive its user ID");
         }
         let Some(name_hash) = decode_hex(&self.name_hash)
             .and_then(|bytes| <[u8; NAME_HASH_LEN]>::try_from(bytes).ok())
         else {
-            return ignored("cannot be checked without a name hash");
+            return ignored("cannot be checked without the hash of its session name");
         };
         let address_hash = destination_address(&name_hash, &identity.address_hash);
         if address_hash.to_hex_string() != self.destination_hash {
-            return ignored("does not derive its destination hash");
+            return ignored("does not derive its session address");
         }
         Some(DestinationDesc {
             identity,
@@ -696,7 +696,7 @@ impl PeerTable {
     fn persist(&self) -> Result<()> {
         let _held = acquire_mesh_lock(
             &self.path.with_added_extension("lock"),
-            "mesh table of heard sessions",
+            "mesh table of seen sessions",
             EXCLUSIVE_LOCK_WAIT,
         )?;
         let on_disk = match fs::read(&self.path).map(|bytes| parse_peer_file(&bytes)) {
@@ -767,7 +767,7 @@ impl PeerTable {
             peers,
         };
         let json = serde_json::to_vec_pretty(&file)
-            .context("Failed to serialize the mesh table of heard sessions")?;
+            .context("Failed to serialize the mesh table of seen sessions")?;
         write_atomically(&self.path, &json)
     }
 }
@@ -935,7 +935,7 @@ mod public_key_tests {
         assert!(garbage.verified_destination().is_none());
 
         let expected = format!(
-            "Mesh peer {} has a stored public key that does not derive its identity hash; it is not used",
+            "Mesh peer {} has a stored public key that does not derive its user ID; it is not used",
             short(&row.destination_hash)
         );
         assert!(
@@ -2475,7 +2475,7 @@ mod tests {
                 b"{\"version\": 2, \"peers\": [], \"later\": true}"
             ),
             set_aside_text(
-                "is not a version-2 table of heard sessions: unknown field `later`, expected `version` or `peers` at line 1 column 35"
+                "is not a version-2 table of seen sessions: unknown field `later`, expected `version` or `peers` at line 1 column 35"
             )
         );
         let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
@@ -2506,10 +2506,10 @@ mod tests {
                     "{unversioned}: invalid type: map, expected u64 at line 1 column 1"
                 )),
                 set_aside_text(
-                    "is not a version-2 table of heard sessions: unknown field `later`, expected one of `destination_hash`, `identity_hash`, `name_hash`, `public_key`, `display_name`, `protocol_version`, `compatibility`, `hops`, `first_seen`, `last_seen`, `left_at`, `served_instances` at line 1 column 309"
+                    "is not a version-2 table of seen sessions: unknown field `later`, expected one of `destination_hash`, `identity_hash`, `name_hash`, `public_key`, `display_name`, `protocol_version`, `compatibility`, `hops`, `first_seen`, `last_seen`, `left_at`, `served_instances` at line 1 column 309"
                 ),
                 set_aside_text(
-                    "is not a version-2 table of heard sessions: unknown field `later`, expected `found` at line 1 column 202"
+                    "is not a version-2 table of seen sessions: unknown field `later`, expected `found` at line 1 column 202"
                 ),
             ]
         );
@@ -2592,7 +2592,7 @@ mod tests {
             assert_eq!(
                 err,
                 format!(
-                    "Mesh table of heard sessions '{}' is version {found} but this Coyote writes version 2. {cause} It is cache: move the file aside to start fresh.",
+                    "Mesh table of seen sessions '{}' is version {found} but this Coyote writes version 2. {cause} It is cache: move the file aside to start fresh.",
                     path.display()
                 )
             );
@@ -2661,7 +2661,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Mesh table of heard sessions '{}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                "Mesh table of seen sessions '{}' is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
                 table.path.display()
             )
         );

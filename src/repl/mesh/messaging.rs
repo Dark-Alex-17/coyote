@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that has a known path right now. Sessions you have not trusted receive nothing.";
+pub(super) const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that is reachable right now. Sessions you have not trusted receive nothing.";
 pub(super) const MESSAGE_REFUSAL_TAIL: &str = "Nothing is sent to a session you do not trust.";
 const INBOX_CONTENT_MAX_CHARS: usize = 200;
 
@@ -524,7 +524,7 @@ pub(super) async fn answer(
                 &runtime.part_limits(),
             )?;
             let outcome = runtime
-                .send_peer_lending_reference(destination, &out, first_contact)
+                .send_peer_lending_reference(destination, &out, first_contact, None)
                 .await
                 .map_err(|err| quoted_send_failure(err, &who))?;
             MeshOutput.say(own_reply_sent_line(
@@ -2419,7 +2419,7 @@ pub(super) fn render_broadcast(
     who: impl Fn(&str) -> String,
 ) -> NoticeText {
     if outcome.recipients.is_empty() {
-        return "No trusted session has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have seen.".into();
+        return "No trusted session is reachable right now; nothing was sent. `.mesh people list` lists the sessions you have seen.".into();
     }
     let mut report = NoticeText::default();
     for recipient in &outcome.recipients {

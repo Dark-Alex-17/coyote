@@ -22,7 +22,7 @@ use crate::mesh::request::{
     MESSAGE_PATH, RefusalCode, RequestError, RequestOptions, left_mesh_hint_when, redact_hashes,
     refusal_remedy, request_remedy, short,
 };
-use crate::mesh::trust::Decision;
+use crate::mesh::trust::{Decision, same_hash};
 use crate::mesh::{age_text, canonical_hash, display_text};
 
 use futures_util::{StreamExt, stream};
@@ -39,8 +39,12 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) enum SendError {
     /// Unknown to the peer table, known but untrusted, denied or blocked: one text for
     /// all four, since telling them apart tells the model nothing it can act on.
+    /// `heard` is false when it is a session hash the peer table holds no row for, which
+    /// the trust command would refuse too, so the text then offers the command only once
+    /// it has been heard.
     NotTrusted {
         destination: String,
+        heard: bool,
     },
     /// Trusted, but neither the peer table nor the transport holds a key for it, and the
     /// network did not answer this node's path request in time, so there is no description
@@ -132,9 +136,19 @@ pub(crate) fn own_session_refusal(own: &str) -> String {
 impl fmt::Display for SendError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotTrusted { destination } => write!(
+            Self::NotTrusted {
+                destination,
+                heard: true,
+            } => write!(
                 f,
                 "Session {destination} is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have seen."
+            ),
+            Self::NotTrusted {
+                destination,
+                heard: false,
+            } => write!(
+                f,
+                "Session {destination} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {destination}`."
             ),
             Self::UnknownDestination {
                 destination,
@@ -359,7 +373,7 @@ impl SendError {
     /// incompatible version included, though its text also opens on the session.
     pub(crate) fn session_lead(&self) -> Option<(&str, String)> {
         match self {
-            Self::NotTrusted { destination } | Self::UnknownDestination { destination, .. } => {
+            Self::NotTrusted { destination, .. } | Self::UnknownDestination { destination, .. } => {
                 Some((destination, format!("Session {destination}")))
             }
             Self::Throttled { destination } => Some((destination, short(destination).to_string())),
@@ -956,6 +970,14 @@ mod recipient_outcome_tests {
             (
                 SendError::NotTrusted {
                     destination: typed.clone(),
+                    heard: true,
+                },
+                Some(format!("Session {typed}")),
+            ),
+            (
+                SendError::NotTrusted {
+                    destination: typed.clone(),
+                    heard: false,
                 },
                 Some(format!("Session {typed}")),
             ),
@@ -1148,7 +1170,10 @@ pub(crate) fn unix_now() -> f64 {
 impl MeshRuntime {
     /// Sends `message` to the trusted instance at `destination_hex`. The link is tried
     /// first; a peer that cannot be reached gets the message held by a propagation node
-    /// until it next fetches.
+    /// until it next fetches. Outside the tests every send says whether it is a first
+    /// contact or a reply, through the variants below. Compiled only for the unix test
+    /// fixtures, which are its only callers.
+    #[cfg(all(test, unix))]
     pub(crate) async fn send_peer(
         &self,
         destination_hex: &str,
@@ -1172,19 +1197,40 @@ impl MeshRuntime {
         self.send_peer_with(destination_hex, message, options).await
     }
 
+    /// `send_peer` for a reply to a message this node admitted from `proven_identity`.
+    /// A sender the peer table has no row for is asked for on the mesh when the trust
+    /// list allows that identity there, and the row that comes back must be its.
+    pub(crate) async fn send_peer_reply(
+        &self,
+        destination_hex: &str,
+        proven_identity: &str,
+        message: &OutboundPeer,
+    ) -> Result<SendOutcome, SendError> {
+        self.send_peer_with_proof(
+            destination_hex,
+            message,
+            self.peer_send_options(),
+            Some(proven_identity),
+        )
+        .await
+    }
+
     /// `send_peer` for a send the user typed, whose request is a foreground one.
     /// `first_contact` says the command just asked the mesh for the unheard peer, so a
-    /// link that does not come up is tried once more.
+    /// link that does not come up is tried once more. `proven_identity` is the sender's
+    /// when the send replies to a message this node admitted, as for `send_peer_reply`.
     pub(crate) async fn send_peer_foreground(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
         first_contact: bool,
+        proven_identity: Option<&str>,
     ) -> Result<SendOutcome, SendError> {
         let mut options = self.peer_send_options();
         options.request.foreground = true;
         options.request.first_contact = first_contact;
-        self.send_peer_with(destination_hex, message, options).await
+        self.send_peer_with_proof(destination_hex, message, options, proven_identity)
+            .await
     }
 
     fn peer_send_options(&self) -> PeerSendOptions {
@@ -1217,8 +1263,19 @@ impl MeshRuntime {
         message: &OutboundPeer,
         options: PeerSendOptions,
     ) -> Result<SendOutcome, SendError> {
+        self.send_peer_with_proof(destination_hex, message, options, None)
+            .await
+    }
+
+    async fn send_peer_with_proof(
+        &self,
+        destination_hex: &str,
+        message: &OutboundPeer,
+        options: PeerSendOptions,
+        proven_identity: Option<&str>,
+    ) -> Result<SendOutcome, SendError> {
         let outcome = self
-            .send_peer_inner(destination_hex, message, options, false)
+            .send_peer_inner(destination_hex, message, options, proven_identity, false)
             .await;
         // A bulletin's fan-out reports once, through `mesh.bulletin.sent`.
         if message.kind != PeerKind::Bulletin {
@@ -1246,26 +1303,39 @@ impl MeshRuntime {
     /// had gone: it skips the path-table read after a failed link, which beside an rnsd
     /// that does not answer would take the whole farewell budget from the post, and its
     /// link is tried once, with no path dropped or asked for, before the post.
+    /// `proven_identity`, when given, replaces the trust list's general rule for asking
+    /// the mesh about a peer with no row: it is asked for only when that identity is
+    /// trusted there, and any row must belong to that identity.
     pub(super) async fn send_peer_inner(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
         options: PeerSendOptions,
+        proven_identity: Option<&str>,
         farewell_leg: bool,
     ) -> Result<SendOutcome, SendError> {
         // The error text names the destination, so a value that is not a hash is
-        // cleaned before it can carry anything into a hook or the model's view.
+        // cleaned before it can carry anything into a hook or the model's view. It is
+        // no session that could be heard, so it gets the with-row text.
         let Some(destination) = canonical_hash(destination_hex) else {
             return Err(SendError::NotTrusted {
                 destination: display_text(destination_hex, 64).unwrap_or_default(),
+                heard: true,
             });
         };
-        let not_trusted = || SendError::NotTrusted {
+        let not_trusted = |heard| SendError::NotTrusted {
             destination: destination.clone(),
+            heard,
+        };
+        let may_ask = || match proven_identity {
+            Some(identity) => {
+                self.trust().authorize(identity, &destination).decision == Decision::Allow
+            }
+            None => self.trust().may_be_asked_for(&destination),
         };
         let peer = match self.peers().get(&destination) {
             Some(peer) => peer,
-            None if self.trust().may_be_asked_for(&destination) => {
+            None if may_ask() => {
                 self.peer_asking_if_unheard(&destination)
                     .await
                     .map_err(|miss| SendError::Unheard {
@@ -1274,15 +1344,18 @@ impl MeshRuntime {
                     })?
                     .0
             }
-            None => return Err(not_trusted()),
+            None => return Err(not_trusted(false)),
         };
-        if self
-            .trust()
-            .authorize(&peer.identity_hash, &destination)
-            .decision
-            != Decision::Allow
+        let proven_elsewhere =
+            proven_identity.is_some_and(|proven| !same_hash(&peer.identity_hash, proven));
+        if proven_elsewhere
+            || self
+                .trust()
+                .authorize(&peer.identity_hash, &destination)
+                .decision
+                != Decision::Allow
         {
-            return Err(not_trusted());
+            return Err(not_trusted(true));
         }
         let route = self.resolve_route(&destination).await.ok_or_else(|| {
             SendError::UnknownDestination {
@@ -1622,7 +1695,7 @@ impl MeshRuntime {
                 (&delivered, &held, &skip_reasons, &message, &transport);
             async move {
                 let via = if leg.direct {
-                    self.send_peer_inner(&leg.peer.destination_hash, message, options, true)
+                    self.send_peer_inner(&leg.peer.destination_hash, message, options, None, true)
                         .await
                         .map(|sent| sent.via)
                         .map_err(|err| {

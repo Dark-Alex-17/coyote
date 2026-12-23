@@ -646,7 +646,7 @@ async fn a_link_message_from_an_identity_whose_cost_window_is_spent_is_refused_b
     let lines: Vec<String> = idle.0.lock().iter().map(|note| note.text.plain()).collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("cost_ceiling"), "{lines:?}");
-    assert!(lines[0].contains("refused on its link"), "{lines:?}");
+    assert!(lines[0].contains("refused on its connection"), "{lines:?}");
 
     let bulletin = OutboundPeer::new(PeerKind::Bulletin, "fyi", None, None, None).unwrap();
     let outcome = b_sends_to_a(&pair, &bulletin).await.unwrap();
@@ -847,7 +847,10 @@ async fn the_link_gate_admits_a_second_run_when_two_are_allowed() {
     let refusals: Vec<&String> = lines.iter().filter(|line| line.contains("refus")).collect();
     assert_eq!(refusals.len(), 1, "{lines:?}");
     assert!(refusals[0].contains("peer_concurrency"), "{lines:?}");
-    assert!(refusals[0].contains("refused on its link"), "{lines:?}");
+    assert!(
+        refusals[0].contains("refused on its connection"),
+        "{lines:?}"
+    );
 
     drop(second);
     let outcome = b_sends_to_a(&pair, &again).await.unwrap();
@@ -1021,8 +1024,9 @@ async fn timers_at_the_cap_carry_a_live_request_to_its_reply() {
 }
 
 /// Trust is checked before anything touches the wire: a destination node A has heard
-/// but does not trust, or has never heard at all, gets the same refusal and node B
-/// sees no request.
+/// but does not trust, or has never heard at all, is refused as not trusted and node
+/// B sees no request. The unheard one is offered the trust command only once it has
+/// been heard, since the command refuses an unheard session.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_send_to_an_untrusted_destination_never_touches_the_wire() {
     let pair = NodePair::start_as_started("request-peer-untrusted-send").await;
@@ -1039,6 +1043,7 @@ async fn a_send_to_an_untrusted_destination_never_touches_the_wire() {
         err,
         SendError::NotTrusted {
             destination: b_instance.clone(),
+            heard: true,
         }
     );
     assert!(
@@ -1057,7 +1062,13 @@ async fn a_send_to_an_untrusted_destination_never_touches_the_wire() {
         err,
         SendError::NotTrusted {
             destination: stranger,
+            heard: false,
         }
+    );
+    assert!(
+        err.to_string()
+            .contains("has not been heard on the mesh yet; once it shows in `.mesh people list`"),
+        "{err}"
     );
     assert_eq!(pair.recorder_b.seen_count(), 0, "nothing reached node B");
     pair.stop_node_a().await;

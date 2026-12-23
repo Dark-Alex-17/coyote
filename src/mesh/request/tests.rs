@@ -3215,7 +3215,10 @@ mod network {
         assert_eq!(
             *logged.lock(),
             vec![
-                (id8.clone(), "refused: DefaultClosed (knocked)".to_string()),
+                (
+                    id8.clone(),
+                    "refused: DefaultClosed (filed as a request to be trusted)".to_string(),
+                ),
                 (id8, "refused: DestinationDenied".to_string()),
             ]
         );
@@ -3969,7 +3972,7 @@ mod network {
         );
         assert_eq!(recorder.seen_count(), 0);
         assert_debug_logged(&format!(
-            "from {} on link {}: refused: DefaultClosed (knocked)",
+            "from {} on link {}: refused: DefaultClosed (filed as a request to be trusted)",
             &identity_hex(&requester)[..8],
             link_id.to_hex_string()
         ));
@@ -5055,7 +5058,7 @@ mod network {
         let text = format!("{err:#}");
         assert!(
             text.contains(&format!(
-                "The mesh announce for destination {} failed for the test",
+                "Telling the mesh that session address {} is online failed for the test",
                 hash.to_hex_string()
             )),
             "the refusal must be the announce's: {text}"
@@ -5160,7 +5163,7 @@ mod network {
         assert!(
             debug_snapshot()
                 .iter()
-                .any(|m| m.contains("refused: DefaultClosed (knocked)"))
+                .any(|m| m.contains("refused: DefaultClosed (filed as a request to be trusted)"))
                 && debug_snapshot()
                     .iter()
                     .any(|m| m.contains("refused: DestinationDenied")),
@@ -5409,8 +5412,10 @@ mod network {
             0,
             "a knock never enters the handler"
         );
-        let knocked_on =
-            link_in_refusal_log(&b_identity_hex[..8], "refused: DefaultClosed (knocked)");
+        let knocked_on = link_in_refusal_log(
+            &b_identity_hex[..8],
+            "refused: DefaultClosed (filed as a request to be trusted)",
+        );
         assert_debug_logged(&format!(
             "Mesh knock from {} for destination {} on link {} via",
             &b_identity_hex[..8],
@@ -6907,7 +6912,7 @@ mod network {
         let Err(RequestError::LinkNotOpened(reason)) = opened else {
             panic!("expected LinkNotOpened for a destination without a path");
         };
-        assert_eq!(reason, format!("no known path to destination {ghost_hex}"));
+        assert_eq!(reason, format!("session {ghost_hex} is not reachable"));
         assert!(
             waited < Duration::from_millis(500),
             "a link whose path was already asked for does not wait: {waited:?}"
@@ -6939,7 +6944,7 @@ mod network {
         let Err(RequestError::LinkNotOpened(reason)) = opened else {
             panic!("expected LinkNotOpened for a destination without a path");
         };
-        assert_eq!(reason, format!("no known path to destination {ghost_hex}"));
+        assert_eq!(reason, format!("session {ghost_hex} is not reachable"));
         assert!(
             waited < Duration::from_millis(500),
             "a spent deadline does not wait: {waited:?}"
