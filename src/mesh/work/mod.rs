@@ -1,5 +1,13 @@
 pub(crate) mod constants;
 pub(crate) mod fields;
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the trust file stores work grants"
+    )
+)]
+pub(crate) mod grant;
 pub(crate) mod isolation;
 #[cfg_attr(
     not(test),
