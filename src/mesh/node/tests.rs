@@ -3791,8 +3791,10 @@ async fn answer_inbound_refuses_an_access_request_and_leaves_it_filed() {
     assert!(slot.correlations().list().is_empty());
 }
 
+/// The question is closed before a live run is offered the answer, so the run holds
+/// the only right to reply; dropped unsent, that close files the question again.
 #[tokio::test]
-async fn answer_inbound_hands_the_answer_to_a_live_run_and_leaves_the_question_filed() {
+async fn answer_inbound_closes_the_question_and_hands_the_close_to_a_live_run() {
     let tmp = TempDir::new("slot-answer-live");
     let slot = slot_with_inbound(&tmp);
     let store = slot.inbound_store().unwrap();
@@ -3800,6 +3802,7 @@ async fn answer_inbound_hands_the_answer_to_a_live_run_and_leaves_the_question_f
         .upsert(inbound_record("a-1"), SystemTime::now())
         .unwrap();
     let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
     slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
 
     slot.answer_inbound("a-1", "yes, go ahead").await.unwrap();
@@ -3809,12 +3812,18 @@ async fn answer_inbound_hands_the_answer_to_a_live_run_and_leaves_the_question_f
         [("a-1".to_string(), "yes, go ahead".to_string())]
     );
     assert!(
-        store.get("a-1").unwrap().is_some(),
-        "the run that took the answer forgets the question once it delivers"
+        store.get("a-1").unwrap().is_none(),
+        "the question leaves the store when the run takes its close"
     );
+    assert_eq!(envoy.taken.lock().len(), 1);
     assert!(
         slot.correlations().list().is_empty(),
         "a peer's question is never one of ours"
+    );
+    envoy.taken.lock().clear();
+    assert!(
+        store.get("a-1").unwrap().is_some(),
+        "a close dropped without a reply files the question again"
     );
 }
 
@@ -3886,6 +3895,186 @@ async fn answer_inbound_with_no_live_run_and_the_mesh_off_keeps_the_question() {
         store.get("a-1").unwrap().is_some(),
         "an answer that went nowhere leaves the question open"
     );
+}
+
+/// Two answers racing for one question: exactly one wins the close and reaches the
+/// run, and the other is told which closer took it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn two_answers_racing_for_one_question_close_it_once() {
+    let tmp = TempDir::new("slot-answer-race");
+    let slot = Arc::new(slot_with_inbound(&tmp));
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+    let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+
+    let answer = |text: &'static str, by: Closer| {
+        let slot = Arc::clone(&slot);
+        tokio::spawn(async move { slot.answer_inbound_as("a-1", text, by).await })
+    };
+    let owner = answer("from the owner", Closer::Owner);
+    let model = answer("from the model", Closer::Model);
+    let (owner, model) = (owner.await.unwrap(), model.await.unwrap());
+
+    let winner = match (owner, model) {
+        (Ok(()), Err(CloseError::AlreadyClosed { by })) => {
+            assert_eq!(by, Some(Closer::Owner));
+            "from the owner"
+        }
+        (Err(CloseError::AlreadyClosed { by }), Ok(())) => {
+            assert_eq!(by, Some(Closer::Model));
+            "from the model"
+        }
+        other => panic!("one answer must win and the other lose: {other:?}"),
+    };
+    assert_eq!(
+        *envoy.answers.lock(),
+        [("a-1".to_string(), winner.to_string())]
+    );
+    assert_eq!(envoy.taken.lock().len(), 1);
+    assert!(store.get("a-1").unwrap().is_none());
+}
+
+/// A close lost to another closer in this process names the winner to the loser; one
+/// lost to the same closer, or with no close remembered here, keeps the wording of a
+/// close made by another process.
+#[tokio::test]
+async fn a_lost_close_names_who_answered_first() {
+    let tmp = TempDir::new("slot-answer-lost-close");
+    let slot = slot_with_inbound(&tmp);
+    let store = slot.inbound_store().unwrap();
+    for id in ["by-owner", "by-model"] {
+        store.upsert(inbound_record(id), SystemTime::now()).unwrap();
+    }
+    let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+
+    slot.answer_inbound("by-owner", "yes").await.unwrap();
+    let model_lost = slot
+        .answer_inbound_as("by-owner", "no", Closer::Model)
+        .await
+        .unwrap_err()
+        .into_error("by-owner", Closer::Model);
+    assert!(model_lost.downcast_ref::<AlreadyClosed>().is_some());
+    assert_eq!(
+        model_lost.to_string(),
+        "`by-owner` was already answered by your user, so nothing more was sent."
+    );
+    let owner_again = slot.answer_inbound("by-owner", "yes").await.unwrap_err();
+    assert_eq!(
+        owner_again.to_string(),
+        already_closed("by-owner").to_string()
+    );
+
+    slot.answer_inbound_as("by-model", "no", Closer::Model)
+        .await
+        .unwrap();
+    let owner_lost = slot.answer_inbound("by-model", "yes").await.unwrap_err();
+    assert!(owner_lost.downcast_ref::<AlreadyClosed>().is_some());
+    assert_eq!(
+        owner_lost.to_string(),
+        "`by-model` was already answered by your model, so nothing more was sent."
+    );
+    let dismissed = slot.dismiss_inbound("by-model", true).await.unwrap_err();
+    assert_eq!(dismissed.to_string(), owner_lost.to_string());
+
+    let elsewhere = slot
+        .answer_inbound_as("never-filed", "yes", Closer::Model)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(elsewhere, CloseError::AlreadyClosed { by: None }),
+        "{elsewhere:?}"
+    );
+}
+
+/// A close taken again after the question was filed anew supersedes the first, so a
+/// reply held under the first can tell it would be a second one.
+#[test]
+fn a_later_close_of_a_refiled_question_supersedes_the_first() {
+    let tmp = TempDir::new("slot-close-superseded");
+    let slot = slot_with_inbound(&tmp);
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+
+    let first = slot.close_inbound("a-1", Closer::Owner).unwrap();
+    assert!(!first.superseded());
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+    let second = slot.close_inbound("a-1", Closer::Owner).unwrap();
+    assert!(first.superseded());
+    assert!(!second.superseded());
+    first.settle();
+    second.settle();
+    assert!(store.get("a-1").unwrap().is_none());
+}
+
+/// A superseded token dropped unsettled files nothing: the later close owns the
+/// question, and its reply may already be on the way to the peer.
+#[test]
+fn dropping_a_superseded_close_leaves_the_question_closed() {
+    let tmp = TempDir::new("slot-close-superseded-drop");
+    let slot = slot_with_inbound(&tmp);
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+
+    let first = slot.close_inbound("a-1", Closer::Owner).unwrap();
+    store
+        .upsert(inbound_record("a-1"), SystemTime::now())
+        .unwrap();
+    let second = slot.close_inbound("a-1", Closer::Model).unwrap();
+    second.settle();
+    drop(first);
+
+    assert!(store.get("a-1").unwrap().is_none());
+    let err = slot.close_inbound("a-1", Closer::Owner).unwrap_err();
+    assert!(
+        matches!(
+            err,
+            CloseError::AlreadyClosed {
+                by: Some(Closer::Model)
+            }
+        ),
+        "{err:?}"
+    );
+}
+
+/// An answer whose send fails puts the question back and forgets who closed it: it is
+/// listed again, and the next answer takes it as if the first had never been tried.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn answer_inbound_puts_the_question_back_when_the_send_fails() {
+    let started = started_runtime("node-answer-send-fails").await;
+    let slot = Arc::new(MeshSlot::default());
+    slot.install(started.runtime.clone()).unwrap();
+    let store = slot.inbound_store().unwrap();
+    let record = inbound_record("a-1");
+    store.upsert(record.clone(), SystemTime::now()).unwrap();
+
+    let err = slot.answer_inbound("a-1", "yes").await.unwrap_err();
+
+    assert!(err.downcast_ref::<AlreadyClosed>().is_none(), "{err}");
+    assert_eq!(store.list(SystemTime::now()).unwrap(), [record]);
+    assert!(slot.peer_inbox().drain().0.is_empty(), "nothing is filed");
+    let envoy = RecordingEnvoy::new(true, true);
+    envoy.keep_closes.store(true, Ordering::SeqCst);
+    slot.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+    slot.answer_inbound_as("a-1", "yes", Closer::Model)
+        .await
+        .unwrap();
+    assert_eq!(envoy.taken.lock().len(), 1);
+    assert!(store.get("a-1").unwrap().is_none());
+    assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
 }
 
 #[cfg(unix)]
@@ -4818,19 +5007,15 @@ async fn a_human_answer_takes_the_question_before_it_sends_and_puts_it_back_when
         peer_identity: stub.identity_hex(),
         ..inbound_record("a-1")
     };
-    let reply = OutboundPeer::new(PeerKind::Reply, "yes", None, Some("a-1"), None).unwrap();
 
-    let err = slot
-        .send_human_reply(
-            &runtime,
-            &store,
-            &record,
-            reply,
-            "yes",
-            HumanReply::Answered,
-        )
-        .await
-        .unwrap_err();
+    let err = close_question(
+        &store,
+        record.clone(),
+        Closer::Owner,
+        &SharedCloseLog::default(),
+    )
+    .unwrap_err()
+    .into_error("a-1", Closer::Owner);
 
     assert_eq!(
         err.to_string(),
@@ -4904,29 +5089,16 @@ async fn a_reference_answer_on_a_taken_question_lends_nothing_and_a_refused_one_
         bytes: None,
         reference: Some("big.bin".to_string()),
     };
-    let reply = OutboundPeer::with_parts(
-        PeerKind::Reply,
-        "see this",
-        None,
-        Some("q-1"),
-        None,
-        vec![part.clone()],
-        &runtime.part_limits(),
-    )
-    .unwrap();
 
-    // Taken by another process: nothing is lent, nothing is sent.
-    let err = slot
-        .send_human_reply(
-            &runtime,
-            &store,
-            &record,
-            reply,
-            "see this",
-            HumanReply::Answered,
-        )
-        .await
-        .unwrap_err();
+    // Taken by another process: the close is lost, so nothing is lent or sent.
+    let err = close_question(
+        &store,
+        record.clone(),
+        Closer::Owner,
+        &SharedCloseLog::default(),
+    )
+    .unwrap_err()
+    .into_error("q-1", Closer::Owner);
 
     assert_eq!(
         err.to_string(),

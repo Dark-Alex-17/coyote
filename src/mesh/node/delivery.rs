@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::bounded_fifo::BoundedFifo;
 
 /// Registers the destination for `instance_id`, with `request_handler` serving every known
 /// path on it, and attaches `app_data` to its announces; each transport wait gives up at
@@ -420,11 +421,198 @@ pub(crate) fn refusal_reply(
 
 /// Takes `record` out of `store` before anything is sent for it, so two processes
 /// closing the same question cannot both tell the peer.
-pub(super) fn take_question(store: &InboundStore, record: &InboundRecord) -> Result<()> {
+fn take_question(store: &InboundStore, record: &InboundRecord) -> Result<()> {
     if !store.remove(&record.id)? {
         bail!(already_closed(&record.id));
     }
     Ok(())
+}
+
+/// How many closes `CloseLog` remembers before the oldest is forgotten.
+const CLOSES_REMEMBERED: usize = 256;
+
+/// Who closed a filed question in this process.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Closer {
+    /// The person at the keyboard, through `.mesh envoy answer` or `.mesh envoy dismiss`.
+    Owner,
+    /// The session's model, answering for its user.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1716 closes as the model"))]
+    Model,
+    /// The envoy run that escalated the question, settling it with its own last words.
+    Envoy,
+}
+
+/// Why a close was not won.
+#[derive(Debug)]
+pub(crate) enum CloseError {
+    /// The question was gone when the close came. `by` names the closer in this process
+    /// that took it; `None` when another process did, or the close is no longer
+    /// remembered.
+    AlreadyClosed { by: Option<Closer> },
+    /// The question could not be read or taken, or the answer could not be sent.
+    Failed(anyhow::Error),
+}
+
+impl CloseError {
+    /// The error `loser` is shown. A close lost to another closer in this process names
+    /// it; one lost to the same closer, or to another process, reads as `already_closed`.
+    /// Either way a lost close downcasts to `AlreadyClosed`; a failure comes back as it
+    /// was.
+    pub(crate) fn into_error(self, id: &str, loser: Closer) -> anyhow::Error {
+        match self {
+            Self::AlreadyClosed { by: Some(by) } if by != loser => {
+                anyhow::Error::new(already_answered(id, by))
+            }
+            Self::AlreadyClosed { .. } => anyhow::Error::new(already_closed(id)),
+            Self::Failed(err) => err,
+        }
+    }
+}
+
+/// The closes this process made, oldest first, each numbered so a token can tell
+/// whether a later close took the same id. A close in another process leaves no entry.
+#[derive(Default)]
+pub(super) struct CloseLog {
+    closes: BoundedFifo<String, (Closer, u64), CLOSES_REMEMBERED>,
+    next: u64,
+}
+
+impl CloseLog {
+    pub(super) fn closer_of(&self, id: &str) -> Option<Closer> {
+        self.closes.get(id).map(|&(by, _)| by)
+    }
+
+    fn note(&mut self, id: &str, by: Closer) -> u64 {
+        self.next += 1;
+        self.closes.remove(id);
+        self.closes.insert(id.to_string(), (by, self.next));
+        self.next
+    }
+
+    fn serial_of(&self, id: &str) -> Option<u64> {
+        self.closes.get(id).map(|&(_, serial)| serial)
+    }
+}
+
+pub(super) type SharedCloseLog = Arc<parking_lot::Mutex<CloseLog>>;
+
+/// A filed question taken out of the store by a close only one caller can win, and the
+/// right to send its one reply. Not `Clone`, so the reply cannot be sent twice. A send
+/// that succeeds `settle`s it and one that fails puts it back. Dropped unsettled (a run
+/// cut off, a panic) it files the question again, so a close never loses a question.
+pub(crate) struct ClosedQuestion {
+    // Boxed so the token stays small enough to hand back in an `Err`.
+    record: Box<InboundRecord>,
+    by: Closer,
+    serial: u64,
+    store: Arc<InboundStore>,
+    log: SharedCloseLog,
+    settled: bool,
+}
+
+impl ClosedQuestion {
+    pub(crate) fn record(&self) -> &InboundRecord {
+        &self.record
+    }
+
+    pub(crate) fn by(&self) -> Closer {
+        self.by
+    }
+
+    /// Whether a close after this one took the same id: the question was filed again
+    /// and closed by someone else, so a reply under this token would be a second one.
+    pub(crate) fn superseded(&self) -> bool {
+        self.log
+            .lock()
+            .serial_of(&self.record.id)
+            .is_some_and(|serial| serial != self.serial)
+    }
+
+    /// The question is answered: nothing goes back on file.
+    pub(crate) fn settle(mut self) {
+        self.settled = true;
+    }
+
+    /// Files the question again after `err` stopped its reply, worded as
+    /// `access::put_back` words it, and forgets who closed it.
+    pub(crate) fn put_back(mut self, slot: &MeshSlot, err: anyhow::Error) -> anyhow::Error {
+        self.settled = true;
+        self.forget_closer();
+        put_back(slot, &self.store, &self.record, err)
+    }
+
+    fn forget_closer(&self) {
+        let mut log = self.log.lock();
+        if log.serial_of(&self.record.id) == Some(self.serial) {
+            log.closes.remove(&self.record.id);
+        }
+    }
+}
+
+impl fmt::Debug for ClosedQuestion {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("ClosedQuestion")
+            .field("id", &self.record.id)
+            .field("by", &self.by)
+            .field("settled", &self.settled)
+            .finish()
+    }
+}
+
+impl Drop for ClosedQuestion {
+    fn drop(&mut self) {
+        if self.settled {
+            return;
+        }
+        // A later close of the same id owns the question now; filing it again would
+        // reopen one the peer may already have its reply for.
+        let mut log = self.log.lock();
+        match log.serial_of(&self.record.id) {
+            Some(serial) if serial != self.serial => return,
+            Some(_) => {
+                log.closes.remove(&self.record.id);
+            }
+            None => {}
+        }
+        if let Err(err) = self.store.upsert((*self.record).clone(), SystemTime::now()) {
+            warn!(
+                "Mesh question {} was closed but never answered, and could not be filed again: {}",
+                self.record.id,
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
+    }
+}
+
+/// Closes `record` for `by`. The close is noted under the log's lock, held across the
+/// store's remove, so a close that loses in this process always finds the winner.
+pub(super) fn close_question(
+    store: &Arc<InboundStore>,
+    record: InboundRecord,
+    by: Closer,
+    log: &SharedCloseLog,
+) -> Result<ClosedQuestion, CloseError> {
+    let mut held = log.lock();
+    match take_question(store, &record) {
+        Ok(()) => {}
+        Err(err) if err.is::<AlreadyClosed>() => {
+            return Err(CloseError::AlreadyClosed {
+                by: held.closer_of(&record.id),
+            });
+        }
+        Err(err) => return Err(CloseError::Failed(err)),
+    }
+    let serial = held.note(&record.id, by);
+    drop(held);
+    Ok(ClosedQuestion {
+        record: Box::new(record),
+        by,
+        serial,
+        store: Arc::clone(store),
+        log: Arc::clone(log),
+        settled: false,
+    })
 }
 
 /// A question or access request another process closed under a verb that had found it
@@ -452,6 +640,20 @@ pub(crate) fn already_closed(id: &str) -> AlreadyClosed {
     AlreadyClosed(NoticeText::from_template(
         "`{id}` was already closed by another process, so nothing more was done. .mesh envoy questions and .mesh files requests show what is still open.",
         &[],
+        &[("id", id)],
+    ))
+}
+
+/// A question `by` closed in this process before the caller's close came.
+fn already_answered(id: &str, by: Closer) -> AlreadyClosed {
+    let who = match by {
+        Closer::Owner => "your user",
+        Closer::Model => "your model",
+        Closer::Envoy => "the envoy",
+    };
+    AlreadyClosed(NoticeText::from_template(
+        "`{id}` was already answered by {who}, so nothing more was sent.",
+        &[("who", who)],
         &[("id", id)],
     ))
 }

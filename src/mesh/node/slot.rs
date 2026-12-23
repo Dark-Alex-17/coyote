@@ -72,6 +72,9 @@ pub(crate) struct MeshSlot {
     correlations: Correlations,
     model_notes: ModelNotes,
     pub(super) inbound: parking_lot::Mutex<Option<Arc<InboundStore>>>,
+    /// Who in this process closed which filed question, so a close that loses can say
+    /// who won.
+    closes: SharedCloseLog,
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
@@ -1248,25 +1251,71 @@ impl MeshSlot {
         ));
     }
 
-    /// A human answer to the escalated inbound question `id`. A live envoy run still
-    /// holding the question takes it, and the question stays filed until that run
-    /// delivers; otherwise it goes to the peer as a reply, leaves the store here and is
-    /// recorded for the leader, whose earlier note said to wait for it.
+    /// A human answer to the escalated inbound question `id`. The question is closed
+    /// first, so the peer hears one reply whoever else answers it. A live envoy run still
+    /// holding the question takes the closed question and sends the answer itself;
+    /// otherwise the answer goes to the peer as a reply from here and is recorded for
+    /// the leader, whose earlier note said to wait for it.
     /// Never touches `correlations`: this answers a peer's question, not one of ours.
     pub(crate) async fn answer_inbound(&self, id: &str, text: &str) -> Result<()> {
-        let (store, record) = self.open_question(id, SystemTime::now())?;
-        if self
-            .envoy_delivery
-            .envoy()
-            .is_some_and(|sink| sink.answer(id, text))
-        {
-            return Ok(());
-        }
-        let runtime = self.runtime_to_answer(id, &record)?;
-        let reply = OutboundPeer::new(PeerKind::Reply, text, None, Some(id), None)?;
-        self.send_human_reply(&runtime, &store, &record, reply, text, HumanReply::Answered)
-            .await?;
+        self.answer_inbound_as(id, text, Closer::Owner)
+            .await
+            .map_err(|err| err.into_error(id, Closer::Owner))
+    }
+
+    /// `answer_inbound` for whoever `by` is. A question someone closed first comes back
+    /// as `CloseError::AlreadyClosed` naming the closer in this process that won; an
+    /// answer that could not be sent leaves the question filed again.
+    pub(crate) async fn answer_inbound_as(
+        &self,
+        id: &str,
+        text: &str,
+        by: Closer,
+    ) -> Result<(), CloseError> {
+        let closed = self.close_inbound(id, by)?;
+        let closed = match self.envoy_delivery.envoy() {
+            Some(sink) => match sink.answer_closed(closed, text) {
+                Ok(()) => return Ok(()),
+                Err(closed) => closed,
+            },
+            None => closed,
+        };
+        let prepared = self
+            .runtime_to_answer(id, closed.record())
+            .and_then(|runtime| {
+                let reply = OutboundPeer::new(PeerKind::Reply, text, None, Some(id), None)?;
+                Ok((runtime, reply))
+            });
+        let (runtime, reply) = match prepared {
+            Ok(prepared) => prepared,
+            Err(err) => return Err(CloseError::Failed(closed.put_back(self, err))),
+        };
+        self.send_human_reply(&runtime, closed, reply, text, HumanReply::Answered)
+            .await
+            .map_err(CloseError::Failed)?;
         Ok(())
+    }
+
+    /// Closes the open question `id` for `by`. For a caller outside this module that
+    /// sends its own reply under the token, as an envoy run settling the question it
+    /// escalated does.
+    pub(crate) fn close_inbound(&self, id: &str, by: Closer) -> Result<ClosedQuestion, CloseError> {
+        let (store, record) = self.open_to_close(id)?;
+        close_question(&store, record, by, &self.closes)
+    }
+
+    /// `open_question`, with a question already gone read as a close lost to whoever in
+    /// this process closed it.
+    fn open_to_close(&self, id: &str) -> Result<(Arc<InboundStore>, InboundRecord), CloseError> {
+        self.open_question(id, SystemTime::now()).map_err(|err| {
+            if err.is::<AlreadyClosed>() {
+                CloseError::AlreadyClosed {
+                    by: self.closes.lock().closer_of(id),
+                }
+            } else {
+                CloseError::Failed(err)
+            }
+        })
     }
 
     /// `answer_inbound` carrying one file part, which goes to the peer from this node
@@ -1279,7 +1328,8 @@ impl MeshSlot {
         text: &str,
         part: RawPart,
     ) -> Result<SendOutcome> {
-        let (store, record) = self.open_question(id, SystemTime::now())?;
+        let lost = |err: CloseError| err.into_error(id, Closer::Owner);
+        let (store, record) = self.open_to_close(id).map_err(lost)?;
         self.refuse_held_by_envoy(id)?;
         let runtime = self.runtime_to_answer(id, &record)?;
         let reply = OutboundPeer::with_parts(
@@ -1291,7 +1341,8 @@ impl MeshSlot {
             vec![part],
             &runtime.part_limits(),
         )?;
-        self.send_human_reply(&runtime, &store, &record, reply, text, HumanReply::Answered)
+        let closed = close_question(&store, record, Closer::Owner, &self.closes).map_err(lost)?;
+        self.send_human_reply(&runtime, closed, reply, text, HumanReply::Answered)
             .await
     }
 
@@ -1302,24 +1353,30 @@ impl MeshSlot {
     /// leaves the question filed and says so with the retry and the silent form.
     /// Never touches `correlations`: this closes a peer's question, not one of ours.
     pub(crate) async fn dismiss_inbound(&self, id: &str, silent: bool) -> Result<()> {
-        let (store, record) = self.open_question(id, SystemTime::now())?;
+        let lost = |err: CloseError| err.into_error(id, Closer::Owner);
+        let (store, record) = self.open_to_close(id).map_err(lost)?;
         self.refuse_dismiss_held_by_envoy(id)?;
         if silent {
-            take_question(&store, &record)?;
+            close_question(&store, record, Closer::Owner, &self.closes)
+                .map_err(lost)?
+                .settle();
             return Ok(());
         }
         let runtime = self.runtime_to_answer(id, &record)?;
         let reply = OutboundPeer::new(PeerKind::Reply, HUMAN_DECLINED, None, Some(id), None)?;
-        let sent = self
-            .send_human_reply(
-                &runtime,
-                &store,
-                &record,
-                reply,
-                HUMAN_DECLINED,
-                HumanReply::Declined,
-            )
-            .await;
+        let sent = match close_question(&store, record.clone(), Closer::Owner, &self.closes) {
+            Ok(closed) => {
+                self.send_human_reply(
+                    &runtime,
+                    closed,
+                    reply,
+                    HUMAN_DECLINED,
+                    HumanReply::Declined,
+                )
+                .await
+            }
+            Err(err) => Err(lost(err)),
+        };
         // A failure that left the question filed (the send, or a store that would not
         // give it up) is worded as a retry; one that found it already gone is not.
         match sent {
@@ -1398,22 +1455,22 @@ impl MeshSlot {
     }
 
     /// The tail the human's answers and dismissals share: in the question's thread,
-    /// worded with `reply_kind`, taken out of the store first so two processes closing
-    /// the same question cannot both tell the peer, then sent with any reference lent
-    /// and filed for the leader. A send that fails puts the question back as pending.
+    /// worded with `reply_kind`, sent under the close `closed` won with any reference
+    /// lent, and filed for the leader. A send that fails puts the question back as
+    /// pending.
     pub(super) async fn send_human_reply(
         &self,
         runtime: &MeshRuntime,
-        store: &InboundStore,
-        record: &InboundRecord,
+        closed: ClosedQuestion,
         reply: OutboundPeer,
         text: &str,
         reply_kind: HumanReply,
     ) -> Result<SendOutcome> {
-        let reply = reply
-            .with_thread(Some(record.thread.clone()))?
-            .with_disposition(reply_kind.disposition(), None);
-        take_question(store, record)?;
+        let record = closed.record();
+        let reply = match reply.with_thread(Some(record.thread.clone())) {
+            Ok(reply) => reply.with_disposition(reply_kind.disposition(), None),
+            Err(err) => return Err(closed.put_back(self, err.into())),
+        };
         // The question came from this peer, so it was heard and is not asked for.
         let first_contact = false;
         let outcome = match runtime
@@ -1421,10 +1478,11 @@ impl MeshSlot {
             .await
         {
             Ok(outcome) => outcome,
-            Err(err) => return Err(put_back(self, store, record, err)),
+            Err(err) => return Err(closed.put_back(self, err)),
         };
         self.record_human_reply(record, text, reply_kind);
         self.remember_human_answer(record, &reply.content);
+        closed.settle();
         Ok(outcome)
     }
 
@@ -2213,13 +2271,17 @@ impl MeshSlot {
 
 /// An envoy that keeps every job it is offered, or refuses them all with one reason
 /// (a full queue unless told otherwise); answers are consumed or not as configured, and
-/// it reports a hold on whichever question `held` names.
+/// it reports a hold on whichever question `held` names. A consumed answer's close is
+/// dropped, filing the question again as a run cut off before its reply would, unless
+/// `keep_closes` is set: then it stays in `taken` as a live run keeps it.
 #[cfg(test)]
 pub(crate) struct RecordingEnvoy {
     refusal: Option<PeerRefusal>,
     consume_answers: bool,
     pub(crate) jobs: parking_lot::Mutex<Vec<PeerMessage>>,
     pub(crate) answers: parking_lot::Mutex<Vec<(String, String)>>,
+    pub(crate) keep_closes: AtomicBool,
+    pub(crate) taken: parking_lot::Mutex<Vec<ClosedQuestion>>,
     pub(crate) interrupts: std::sync::atomic::AtomicUsize,
     pub(crate) held: parking_lot::Mutex<Option<String>>,
 }
@@ -2241,6 +2303,8 @@ impl RecordingEnvoy {
             consume_answers,
             jobs: parking_lot::Mutex::new(Vec::new()),
             answers: parking_lot::Mutex::new(Vec::new()),
+            keep_closes: AtomicBool::new(false),
+            taken: parking_lot::Mutex::new(Vec::new()),
             interrupts: std::sync::atomic::AtomicUsize::new(0),
             held: parking_lot::Mutex::new(None),
         })
@@ -2265,9 +2329,17 @@ impl EnvoySink for RecordingEnvoy {
         Ok(())
     }
 
-    fn answer(&self, id: &str, text: &str) -> bool {
-        self.answers.lock().push((id.to_string(), text.to_string()));
-        self.consume_answers
+    fn answer_closed(&self, closed: ClosedQuestion, text: &str) -> Result<(), ClosedQuestion> {
+        self.answers
+            .lock()
+            .push((closed.record().id.clone(), text.to_string()));
+        if !self.consume_answers {
+            return Err(closed);
+        }
+        if self.keep_closes.load(Ordering::SeqCst) {
+            self.taken.lock().push(closed);
+        }
+        Ok(())
     }
 
     fn holds(&self, id: &str) -> bool {

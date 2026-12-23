@@ -32,13 +32,14 @@ pub(crate) use delivery::DRAINED_ON_ABANDON;
 use delivery::REGISTERED_REQUEST_PATHS;
 use delivery::{
     AllowedRequestHook, BodyDedup, HandOff, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
-    ReceivedFacts, RefusalPath, abandon_start, answer_held_by_envoy, decline_not_told,
-    drain_request_handlers, envoy_bound, fold_lines, fold_report_lines, register_destination,
-    take_question,
+    ReceivedFacts, RefusalPath, SharedCloseLog, abandon_start, answer_held_by_envoy,
+    close_question, decline_not_told, drain_request_handlers, envoy_bound, fold_lines,
+    fold_report_lines, register_destination,
 };
 pub(crate) use delivery::{
-    AlreadyClosed, Background, CorrelationOpen, ForegroundLending, SendMode, TrackedOpen,
-    TrackedSend, already_closed, dismiss_held_by_envoy, refusal_reply,
+    AlreadyClosed, Background, CloseError, ClosedQuestion, Closer, CorrelationOpen,
+    ForegroundLending, SendMode, TrackedOpen, TrackedSend, already_closed, dismiss_held_by_envoy,
+    refusal_reply,
 };
 #[cfg(test)]
 pub(crate) use delivery::{DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL};
