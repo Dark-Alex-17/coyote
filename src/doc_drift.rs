@@ -4786,7 +4786,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     let timeout = PATH_REQUEST_TIMEOUT.as_secs();
     let cause = unreachable_cause();
     assert!(
-        cause.starts_with("could not be reached: you asked the network for a route to it"),
+        cause.starts_with("could not be reached: no answer came within"),
         "unreachable_cause no longer opens the way the pages quote it: {cause:?}"
     );
     let named_head = format!("<user> / <session> (<dest8>) {cause}");
@@ -5707,7 +5707,7 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
     let unrouted = no_route
         .status(now)
         .replacen(&age_text(now, last_seen), "<age>", 1);
-    let see_back = ".mesh people list shows when it announces again.";
+    let see_back = ".mesh people list shows when it is seen again.";
     let commands = [
         "`Sent <id8> to <user> / <session> (<dest8>, via direct|store-and-forward).`".to_string(),
         format!(
@@ -5770,7 +5770,7 @@ fn the_pages_say_a_held_reply_is_left_for_the_session_that_asked() {
     let commands = [
         "(presence, duplicates, discarded, deferred and left-on-the-node counts are added when non-zero".to_string(),
         format!(
-            "`Fetched from propagation node <node8>: N listed, N wanted, N received, N delivered, N duplicates, N discarded, N deferred. N {LEFT_FOR_ANOTHER_SESSION}.`"
+            "`Fetched from mailbox server <node8>: N listed, N wanted, N received, N delivered, N duplicates, N discarded, N deferred. N {LEFT_FOR_ANOTHER_SESSION}.`"
         ),
         format!(
             "`{QUIET_SYNC_LEAD}<node8>: N{QUIET_SYNC_LISTED}N{QUIET_SYNC_PROCESSED}N {LEFT_FOR_ANOTHER_SESSION}.`"
@@ -6917,7 +6917,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "Asking the mesh for ",
             "'s announce; Ctrl-C cancels...",
             "Asking {who}{hash} for its status card; Ctrl-C cancels...",
-            "Asking the nearest propagation node for held messages; Ctrl-C cancels...",
+            "Asking the nearest mailbox server for held messages; Ctrl-C cancels...",
             "Asking ",
             " to trust you; Ctrl-C cancels...",
             " for ",
@@ -6939,7 +6939,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [SYNC_EACH_LEAD, SYNC_EACH_TAIL],
         [
             "Asking each of your ",
-            " configured propagation nodes for held messages; Ctrl-C cancels...",
+            " configured mailbox servers for held messages; Ctrl-C cancels...",
         ]
     );
     assert_eq!(
@@ -7166,15 +7166,15 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         first_contact_lines(),
         [
             "Asking the mesh for <dest8>'s announce; Ctrl-C cancels...",
-            "Session <dest8> did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+            "Session <dest8> did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
             "<dest8> answered, but not as a Coyote session; check the hash.",
         ]
     );
     assert_eq!(
         list_request_lines(),
         [
-            "Propagation node <node8> did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a propagation node that does not allow this identity refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it last announced",
-            "The link to propagation node <node8> closed before it answered the request for its message list, so the propagation node stopped answering or the way to it broke; .mesh messaging sync tries again, and .mesh config show shows when it last announced",
+            "Mailbox server <node8> did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a mailbox server that does not allow your user ID refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it was last seen",
+            "The connection to mailbox server <node8> closed before it answered the request for its message list, so the mailbox server stopped answering or the way to it broke; .mesh messaging sync tries again, and .mesh config show shows when it was last seen",
         ]
     );
     assert_eq!(
@@ -7226,7 +7226,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ],
         [
             " left 2h ago",
-            " has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard 2h ago)",
+            " has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen 2h ago)",
         ]
     );
     assert_eq!(
@@ -7238,10 +7238,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             HUMAN_DECLINED,
         ],
         [
-            "; held at the propagation node, delivered to any of ",
+            "; held at the mailbox server, delivered to any of ",
             "'s sessions when one syncs",
-            "; held at the propagation node, delivered to the session that asked when it syncs",
-            "left on the propagation node for another session",
+            "; held at the mailbox server, delivered to the session that asked when it syncs",
+            "left on the mailbox server for another of your sessions",
             "the human declined to answer",
         ]
     );
@@ -7303,7 +7303,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         unknown.strip_prefix(&unreachable_head("<hash>")),
         Some(
-            " Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard."
+            " Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen."
         )
     );
     let link_timeout = |retried_to: Option<&str>| {
@@ -7421,11 +7421,11 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             NOTHING_HELD_LEAD,
         ],
         [
-            "Nothing new held for you at propagation node ",
+            "Nothing new held for you at mailbox server ",
             " listed, ",
             " already processed, ",
             "all already processed.",
-            "Nothing held for you at propagation node ",
+            "Nothing held for you at mailbox server ",
         ]
     );
     assert_eq!(
@@ -11316,7 +11316,7 @@ mod mesh_docs {
     #[test]
     fn the_held_lines_end_with_the_pointer_doc_drift_quotes() {
         let see_back = const_str("src/repl/mesh.rs", "SEE_WHEN_IT_IS_BACK");
-        assert_eq!(see_back, ".mesh people list shows when it announces again.");
+        assert_eq!(see_back, ".mesh people list shows when it is seen again.");
         let own_reply = fn_body("src/repl/mesh.rs", "own_reply_sent_line");
         assert!(
             own_reply.contains("{HELD_REPLY_FOR_DEPARTED}. {SEE_WHEN_IT_IS_BACK}"),

@@ -1505,7 +1505,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     // The verb that line names asks the mesh for the unheard hash first; nothing on the
     // relay answers for it, so it is refused and writes nothing.
     let expected = format!(
-        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
         &dest[..8]
     );
     let out = trust_verb(
@@ -2764,14 +2764,14 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     let sync = command_text(
         &mut session,
         ".mesh messaging sync",
-        "No LXMF propagation node has announced itself",
+        "No mailbox server has been seen",
         SESSION_PROMPT,
     );
     let lines = transcript_lines(&sync);
     let asking = lines
         .iter()
         .position(|line| {
-            *line == "Asking the nearest propagation node for held messages; Ctrl-C cancels..."
+            *line == "Asking the nearest mailbox server for held messages; Ctrl-C cancels..."
         })
         .unwrap_or_else(|| panic!("no sync progress line: {sync}"));
     assert_eq!(
@@ -2780,7 +2780,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "an empty line parts the progress line from the result: {lines:?}"
     );
     assert!(
-        lines[asking + 2].contains("No LXMF propagation node has announced itself"),
+        lines[asking + 2].contains("No mailbox server has been seen"),
         "the result follows the empty line at once: {lines:?}"
     );
 
@@ -2979,7 +2979,7 @@ fn untrust_of_an_instance_under_an_identity_grant_refuses_at_a_cold_prompt_and_b
     // The verb that line names asks the mesh for the unheard hash first; nothing answers,
     // so the grant stands and no record is written.
     let expected = format!(
-        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
         &dest[..8]
     );
     let out = trust_verb(

@@ -965,7 +965,9 @@ fn link_dropped_failure(what: NoticeText, named: &str, retry: NoticeText) -> any
     QuotingError::wrap(
         what.frame(" ")
             .peer(named)
-            .frame(" stopped partway: the link to that session dropped. Nothing was kept; run ")
+            .frame(
+                " stopped partway: the connection to that session dropped. Nothing was kept; run ",
+            )
             .then(retry)
             .frame(" again once .mesh people list shows it reachable."),
     )
@@ -976,7 +978,7 @@ fn link_dropped_failure(what: NoticeText, named: &str, retry: NoticeText) -> any
 /// how to find out before sending it again.
 fn answer_dropped_failure(what: &str, named: &str, check: &str) -> anyhow::Error {
     QuotingError::wrap(NoticeText::from_template(
-        "The answer to your {what} for {named} stopped partway: the link to that session dropped, so the {what} may have arrived. {check}",
+        "The answer to your {what} for {named} stopped partway: the connection to that session dropped, so the {what} may have arrived. {check}",
         &[("what", what), ("check", check)],
         &[("named", named)],
     ))
@@ -1029,7 +1031,7 @@ mod peer_side_refusal_tests {
         let text = err.to_string();
         assert_eq!(
             text,
-            "The transfer of `notes.md` from Maki / m (51515151) stopped partway: the link to that session dropped. Nothing was kept; run .mesh files fetch m notes.md again once .mesh people list shows it reachable."
+            "The transfer of `notes.md` from Maki / m (51515151) stopped partway: the connection to that session dropped. Nothing was kept; run .mesh files fetch m notes.md again once .mesh people list shows it reachable."
         );
         assert!(!text.contains("resource"), "{text}");
         let fallback = quoted_fetch_failure(
@@ -1048,7 +1050,7 @@ mod peer_side_refusal_tests {
         let slash = shown_as(err, None, CommandPrefix::Slash);
         assert_eq!(
             slash,
-            "Error: The transfer of `.session` from Maki / m (51515151) stopped partway: the link to that session dropped. Nothing was kept; run /mesh files fetch m .session again once /mesh people list shows it reachable."
+            "Error: The transfer of `.session` from Maki / m (51515151) stopped partway: the connection to that session dropped. Nothing was kept; run /mesh files fetch m .session again once /mesh people list shows it reachable."
         );
     }
 
@@ -1067,7 +1069,7 @@ mod peer_side_refusal_tests {
         .to_string();
         assert_eq!(
             text,
-            "The answer to your message for Maki / m (51515151) stopped partway: the link to that session dropped, so the message may have arrived. Check with that session (or wait for its reply) before you run .mesh messaging send m <text> again."
+            "The answer to your message for Maki / m (51515151) stopped partway: the connection to that session dropped, so the message may have arrived. Check with that session (or wait for its reply) before you run .mesh messaging send m <text> again."
         );
         let closed = message_send_failure(
             anyhow::Error::new(SendError::Direct(RequestError::LinkClosed)),
@@ -1099,7 +1101,7 @@ mod peer_side_refusal_tests {
         .to_string();
         assert_eq!(
             text,
-            "The answer to your access request for Maki / m (51515151) stopped partway: the link to that session dropped, so the access request may have arrived. If it did, its decision arrives as an idle line and .mesh messaging inbox lists it; run .mesh files request 51515151 <path> again only if none comes."
+            "The answer to your access request for Maki / m (51515151) stopped partway: the connection to that session dropped, so the access request may have arrived. If it did, its decision arrives as an idle line and .mesh messaging inbox lists it; run .mesh files request 51515151 <path> again only if none comes."
         );
     }
 
@@ -1174,7 +1176,7 @@ mod peer_side_refusal_tests {
         let text = unreachable.to_string();
         assert!(
             text.starts_with(
-                "Session unnamed / abababab could not be reached: you asked the network"
+                "Session unnamed / abababab could not be reached: no answer came within"
             ),
             "a session named by its hash is not named twice: {text}"
         );
@@ -1198,7 +1200,7 @@ mod peer_side_refusal_tests {
         );
         assert_eq!(
             left.to_string(),
-            "Ann / laptop left 8s ago and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."
+            "Ann / laptop left 8s ago and no mailbox server is known to hold the message, so it was not sent. It is delivered once a mailbox server is seen or that session is back; .mesh people list shows both."
         );
     }
 
@@ -1227,7 +1229,7 @@ mod peer_side_refusal_tests {
         let text = unreachable.to_string();
         assert!(
             text.starts_with(
-                "Session Ann / laptop (abababab) could not be reached: you asked the network"
+                "Session Ann / laptop (abababab) could not be reached: no answer came within"
             ),
             "{text}"
         );
@@ -1252,7 +1254,7 @@ mod peer_side_refusal_tests {
                     .into(),
                     "Ann / laptop",
                 ),
-                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.",
+                "Session Ann / laptop (abababab) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen.",
             ),
             (
                 quoted_access_failure(
@@ -1262,7 +1264,7 @@ mod peer_side_refusal_tests {
                     &destination,
                     "Ann / laptop",
                 ),
-                "Session Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+                "Session Ann / laptop (abababab) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
             ),
             (
                 quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
@@ -1290,7 +1292,7 @@ mod peer_side_refusal_tests {
                 None,
                 CommandPrefix::Dot
             ),
-            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
         );
         assert_eq!(
             shown_as(
@@ -1298,7 +1300,7 @@ mod peer_side_refusal_tests {
                 None,
                 CommandPrefix::Dot
             ),
-            "Error: Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+            "Error: Ann / laptop (abababab) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
         );
     }
 
@@ -1349,7 +1351,7 @@ mod peer_side_refusal_tests {
             (
                 quoted_send_failure(SendError::Declined(silence.clone()).into(), who),
                 format!(
-                    "{silent} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                    "{silent} Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
                 ),
             ),
             (
@@ -6152,7 +6154,7 @@ mod tests {
             let out = stdout_lines();
             assert!(
                 !out.iter().any(|line| {
-                    line.starts_with("Asking the nearest propagation node")
+                    line.starts_with("Asking the nearest mailbox server")
                         || line.starts_with("This asks ")
                         || line.ends_with(" to trust you; Ctrl-C cancels...")
                 }),
@@ -6231,7 +6233,7 @@ mod tests {
             let line = render_sync(&report);
             assert_eq!(
                 line,
-                "Fetched from propagation node deadbeef: 7 listed, 6 wanted, 5 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred.\n`.mesh messaging help` says what the sync counts mean."
+                "Fetched from mailbox server deadbeef: 7 listed, 6 wanted, 5 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred.\n`.mesh messaging help` says what the sync counts mean."
             );
             assert!(
                 !line.contains(&node),
@@ -6245,7 +6247,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&empty),
-                "Nothing held for you at propagation node deadbeef."
+                "Nothing held for you at mailbox server deadbeef."
             );
             let none_served = FetchReport {
                 listed: 7,
@@ -6255,7 +6257,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&none_served),
-                "Propagation node deadbeef lists 7 messages for you and 3 were asked for, but none were served; run .mesh messaging sync again or check its logs."
+                "Mailbox server deadbeef lists 7 messages for you and 3 were asked for, but none were served; run .mesh messaging sync again or check its logs."
             );
             let full_page_none_served = FetchReport {
                 listed: 100,
@@ -6273,7 +6275,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&all_known),
-                "Nothing new held for you at propagation node deadbeef: 7 listed, all already processed."
+                "Nothing new held for you at mailbox server deadbeef: 7 listed, all already processed."
             );
             let full_page = FetchReport {
                 listed: 100,
@@ -6283,7 +6285,7 @@ mod tests {
             };
             assert_eq!(
                 render_sync(&full_page),
-                "Fetched from propagation node deadbeef: 100 listed, 64 wanted, 64 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred. More may be held; run .mesh messaging sync again.\n`.mesh messaging help` says what the sync counts mean."
+                "Fetched from mailbox server deadbeef: 100 listed, 64 wanted, 64 received, 2 delivered, 1 duplicates, 1 discarded, 1 deferred. More may be held; run .mesh messaging sync again.\n`.mesh messaging help` says what the sync counts mean."
             );
         }
 
@@ -9319,7 +9321,7 @@ mod tests {
                         let err = run(&mut ctx, ".mesh messaging sync").await.unwrap_err();
                         let out = stdout_lines()[before..].join("\n");
                         assert!(
-                            out.contains("Asking each of your 2 configured propagation nodes"),
+                            out.contains("Asking each of your 2 configured mailbox servers"),
                             "{out}"
                         );
                         for (asked, node) in [(true, &first), (true, &second), (false, &stranger)] {
@@ -9332,7 +9334,7 @@ mod tests {
                         }
                         assert!(
                             err.to_string()
-                                .contains("None of your 2 configured propagation nodes"),
+                                .contains("None of your 2 configured mailbox servers"),
                             "{err}"
                         );
                         assert_eq!(
@@ -13316,7 +13318,7 @@ mod tests {
                     let out = stdout_lines();
                     assert!(
                         !out.iter().any(|line| line.contains("delivered")
-                            || line.contains("store-and-forward")
+                            || line.contains("through a mailbox server")
                             || line.starts_with("Bulletin ")),
                         "nothing was sent: {out:?}"
                     );
@@ -15087,7 +15089,7 @@ mod tests {
                         let err = run(&mut ctx, &line).await.unwrap_err().to_string();
                         assert!(
                             err.starts_with(&format!(
-                                "Tia / {dest8} could not be reached: you asked the network for a route to it"
+                                "Tia / {dest8} could not be reached: no answer came within"
                             )),
                             "{line}: {err}"
                         );
@@ -21449,7 +21451,7 @@ mod tests {
                         )
                     );
                     assert!(
-                        !err.contains("belongs to identity"),
+                        !err.contains("belongs to user ID"),
                         "the pasted identity's grant is no reason to refuse: {err}"
                     );
                     assert_eq!(trust_file(&trust), before);
@@ -22733,7 +22735,7 @@ mod tests {
                     let lines = stdout_lines();
                     let asking = index_of(
                         &lines,
-                        "Asking the nearest propagation node for held messages; Ctrl-C cancels...",
+                        "Asking the nearest mailbox server for held messages; Ctrl-C cancels...",
                     );
                     assert_eq!(
                         lines[asking + 1],
@@ -22743,7 +22745,7 @@ mod tests {
                     let nothing = index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -22801,10 +22803,7 @@ mod tests {
                     ctx.app.mesh.install(started.runtime.clone()).unwrap();
 
                     let err = refusal(&mut ctx, ".mesh messaging sync").await;
-                    assert!(
-                        err.starts_with("No LXMF propagation node has announced itself"),
-                        "{err}"
-                    );
+                    assert!(err.starts_with("No mailbox server has been seen"), "{err}");
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
@@ -22835,7 +22834,7 @@ mod tests {
                     index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -22871,7 +22870,7 @@ mod tests {
                     index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -22933,7 +22932,7 @@ mod tests {
                     index_of(
                         &lines,
                         &format!(
-                            "Nothing held for you at propagation node {}.",
+                            "Nothing held for you at mailbox server {}.",
                             short(&fake.hex())
                         ),
                     );
@@ -23357,7 +23356,7 @@ mod tests {
                     assert!(
                         err.starts_with(&format!("{who} left "))
                             && err.contains(
-                                " ago and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."
+                                " ago and no mailbox server is known to hold the message, so it was not sent. It is delivered once a mailbox server is seen or that session is back; .mesh people list shows both."
                             ),
                         "{err}"
                     );
@@ -23527,7 +23526,7 @@ mod tests {
                     let held_for = |text: &str, name: &str, user: &str| {
                         let head = format!("{name} left ");
                         let tail = format!(
-                            "s ago; held at the propagation node, delivered to any of {user}'s sessions when one syncs"
+                            "s ago; held at the mailbox server, delivered to any of {user}'s sessions when one syncs"
                         );
                         let Some(start) = text.find(&head) else {
                             return false;
@@ -23629,7 +23628,7 @@ mod tests {
                     assert!(
                         message.starts_with(&format!("Tia / {} left ", short(&peer)))
                             && message.ends_with(
-                                "s ago; held at the propagation node, delivered to the session that asked when it syncs"
+                                "s ago; held at the mailbox server, delivered to the session that asked when it syncs"
                             ),
                         "{result}"
                     );
@@ -23726,13 +23725,13 @@ mod tests {
                     .unwrap();
                     assert!(
                         out.contains(&format!(
-                            "Tia / {} has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard ",
+                            "Tia / {} has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen ",
                             short(&peer)
                         )),
                         "{out}"
                     );
                     assert!(
-                        out.contains("; held at the propagation node, delivered to any of Tia's sessions when one syncs."),
+                        out.contains("; held at the mailbox server, delivered to any of Tia's sessions when one syncs."),
                         "{out}"
                     );
                     pn.next_received().await;
@@ -24064,7 +24063,7 @@ mod tests {
                         assert_eq!(
                             err,
                             format!(
-                                "{no_answer} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                                "{no_answer} Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
                             )
                         );
 
@@ -24295,7 +24294,7 @@ mod tests {
                     assert!(
                         lines.iter().any(|line| line.starts_with("Bulletin ")
                             && line.ends_with(
-                                ": 1 delivered, 0 store-and-forward, 0 unreachable, 1 refused."
+                                ": 1 delivered, 0 through a mailbox server, 0 unreachable, 1 refused."
                             )),
                         "{out}"
                     );
@@ -25116,7 +25115,7 @@ mod tests {
                         assert_eq!(
                             unanswered_path_request(&unheard),
                             format!(
-                                "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+                                "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
                                 short(&unheard)
                             )
                         );
@@ -41912,7 +41911,7 @@ mod tests {
                         assert_eq!(
                             err,
                             format!(
-                                "`escape/secret.txt` lies outside {shown_root} once its links are followed; nothing was sent."
+                                "`escape/secret.txt` lies outside {shown_root} once its symlinks are followed; nothing was sent."
                             ),
                             "{line}"
                         );
@@ -44148,7 +44147,7 @@ mod tests {
                                 ),
                                 format!("  {PEER_DIR}/b.bin"),
                                 format!("  {PEER_DIR}/docs/a.md"),
-                                format!("  {PEER_DIR}/link.txt (link)"),
+                                format!("  {PEER_DIR}/link.txt (symlink)"),
                                 DRY_RUN_NOTHING_CHANGED.to_string(),
                             ],
                             "{out}"

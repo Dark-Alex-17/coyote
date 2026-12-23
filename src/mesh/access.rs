@@ -6774,7 +6774,7 @@ mod tests {
         );
         assert_eq!(
             AccessError::Propagation(PropagationError::TransferFailed).to_string(),
-            "That session is unreachable and the access request could not be stored: The transfer to the propagation node did not complete. Try again in a minute; `.mesh people list` shows when that session was last heard"
+            "That session is unreachable and the access request could not be stored: The transfer to the mailbox server did not complete. Try again in a minute; `.mesh people list` shows when that session was last heard"
         );
     }
 
@@ -7129,7 +7129,7 @@ mod tests {
         let text = unannounced.to_string();
         assert_eq!(
             text,
-            "The session could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard."
+            "The session could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard."
         );
         assert!(
             !text.contains("since this node started") && !text.contains("sync"),
