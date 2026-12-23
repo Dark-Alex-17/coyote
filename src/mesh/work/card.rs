@@ -161,7 +161,8 @@ impl WorkOffer {
     /// `None` when `work` must be read as absent: not a map, or over `WORK_CARD_MAX_BYTES`
     /// as rmpv encodes it. Anything inside the map only skips an entry or leaves a
     /// profile's params undescribed. Of a key sent more than once, the first occurrence is
-    /// the value, and a nil reads as absent.
+    /// the value, as in every wire map outside the envelope and `fields`. A nil reads as
+    /// the key's absence, so a nil required key is missing.
     pub(crate) fn from_value(work: &Value) -> Option<Self> {
         let Some(fields) = MapReader::of(work, Dupes::FirstWins) else {
             debug!("Mesh status card `work` is not a map; read as absent");
