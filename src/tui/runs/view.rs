@@ -10,8 +10,8 @@ use super::{
 };
 use crate::function::jobs::JOB_KILL_GRACE;
 use crate::runs::format::{
-    MISSING, SEPARATOR, elapsed_text, fit_width, started_text, status_text, strip_control,
-    task_text,
+    MISSING, SEPARATOR, elapsed_text, fit_width, group_requester, started_text, status_text,
+    strip_control, task_text,
 };
 use crate::runs::log::sanitize;
 use crate::runs::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus};
@@ -294,7 +294,7 @@ impl RunsView<'_> {
                 Some(summary) => (
                     format!(
                         "{} {}{PARALLEL_MARK}",
-                        strip_control(&summary.name),
+                        group_name(summary, &self.screen.snapshot.runs),
                         summary.parallel
                     ),
                     group_state(summary, theme),
@@ -346,7 +346,7 @@ impl RunsView<'_> {
                     .group_summaries()
                     .iter()
                     .find(|summary| &summary.name == name)
-                    .map(group_header)
+                    .map(|summary| group_header(summary, &screen.snapshot.runs))
                     .unwrap_or_else(|| strip_control(name)),
             };
             buf.set_stringn(
@@ -930,7 +930,13 @@ impl RunsView<'_> {
             | Command::Clean(name)
             | Command::GroupRemove(name) => self
                 .summary(name)
-                .map(|summary| vec![indented(group_header(&summary), theme.faded, room)])
+                .map(|summary| {
+                    vec![indented(
+                        group_header(&summary, &self.screen.snapshot.runs),
+                        theme.faded,
+                        room,
+                    )]
+                })
                 .unwrap_or_default(),
             _ => Vec::new(),
         };
@@ -1247,9 +1253,9 @@ fn all_header(runs: &[RunRecord]) -> String {
 /// The name, `parallel N`, the state and the running, queued and finished
 /// counts joined by `SEPARATOR`, or `idle` in place of the state and counts
 /// when the group has no runs.
-fn group_header(summary: &GroupSummary) -> String {
+fn group_header(summary: &GroupSummary, runs: &[RunRecord]) -> String {
     let mut parts = vec![
-        strip_control(&summary.name),
+        group_name(summary, runs),
         format!("parallel {}", summary.parallel),
     ];
     if summary.running + summary.queued + summary.finished == 0 {
@@ -1262,6 +1268,15 @@ fn group_header(summary: &GroupSummary) -> String {
         ));
     }
     parts.join(SEPARATOR)
+}
+
+/// The group's name, then its requester in parentheses when worker runs fill it.
+fn group_name(summary: &GroupSummary, runs: &[RunRecord]) -> String {
+    let name = strip_control(&summary.name);
+    match group_requester(runs, &summary.name) {
+        Some(requester) => format!("{name} ({requester})"),
+        None => name,
+    }
 }
 
 /// The `all` row's state: how many runs every group has going.

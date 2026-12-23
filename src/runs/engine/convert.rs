@@ -84,6 +84,7 @@ fn record(state: &State, task: &Task, id: RunId, paths: &RunsPaths) -> RunRecord
         ended_at: ended_at.map(|at| at.with_timezone(&Utc)),
         usage,
         log_path: get_log_path(task.id, &paths.engine_dir()),
+        worker: meta.worker,
     }
 }
 

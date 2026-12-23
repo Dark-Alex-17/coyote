@@ -233,6 +233,111 @@ fn the_table_lists_active_runs_first_and_counts_the_hidden_finished_ones() {
     assert!(row_of("example-api/pr:1691") < row_of("example-api/pr:1674"));
 }
 
+/// A worker group beside an untagged one; the worker run carries a prompt
+/// to prove it never shows.
+fn with_worker(requester_label: &str) -> RunsSnapshot {
+    let worker = RunRecord {
+        prompt: Some("peer task text".to_string()),
+        worker: Some(crate::runs::records::WorkerRunTag {
+            task: "task-7".to_string(),
+            requester_label: requester_label.to_string(),
+        }),
+        ..started(
+            run(
+                70,
+                "work-ab12cd34",
+                RunStatus::Running,
+                "work:dev 7f3a9c01",
+                None,
+            ),
+            43,
+        )
+    };
+    RunsSnapshot {
+        groups: vec![
+            group("triage", GroupStatus::Running, 5),
+            group("work-ab12cd34", GroupStatus::Running, 2),
+        ],
+        runs: vec![
+            started(
+                run(
+                    56,
+                    "triage",
+                    RunStatus::Running,
+                    "triage bug 4823",
+                    Some("triage"),
+                ),
+                142,
+            ),
+            worker,
+        ],
+    }
+}
+
+#[test]
+fn a_worker_run_shows_its_tag_and_its_group_the_requester() {
+    let mut harness = runs_harness(120, 36, with_worker("alice"));
+    open(&mut harness);
+    let frame = harness.draw();
+    assert!(frame.contains("worker · alice · task task-7"), "{frame}");
+    assert!(
+        frame.contains("run 70 · worker · alice · task task-7"),
+        "{frame}"
+    );
+    assert!(frame.contains("triage bug 4823"), "{frame}");
+    assert!(!frame.contains("work:dev"), "{frame}");
+    assert!(!frame.contains("peer task text"), "{frame}");
+
+    harness.press(KeyCode::Char('i'));
+    let frame = harness.draw();
+    assert!(frame.contains("run 70 · details"), "{frame}");
+    assert!(
+        frame.contains("task       worker · alice · task task-7"),
+        "{frame}"
+    );
+    assert!(!frame.contains("peer task text"), "{frame}");
+
+    harness.press(KeyCode::BackTab);
+    harness.press(KeyCode::Down);
+    let frame = harness.draw();
+    assert!(frame.contains("triage · parallel 5 · running"), "{frame}");
+    assert!(!frame.contains("triage ("), "{frame}");
+    harness.press(KeyCode::Down);
+    let frame = harness.draw();
+    assert!(
+        frame.contains("work-ab12cd34 (alice) · parallel 2 · running"),
+        "{frame}"
+    );
+}
+
+#[test]
+fn a_worker_run_drops_control_characters_from_its_requester() {
+    let mut harness = runs_harness(120, 36, with_worker("al\u{1b}[31mice\u{7}\r\n\u{202E}"));
+    open(&mut harness);
+    let frame = harness.draw();
+    assert!(
+        frame.contains("worker · al[31mice · task task-7"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains(['\u{1b}', '\u{7}', '\r', '\u{202E}']),
+        "{frame:?}"
+    );
+
+    harness.press(KeyCode::BackTab);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Down);
+    let frame = harness.draw();
+    assert!(
+        frame.contains("work-ab12cd34 (al[31mice) · parallel 2"),
+        "{frame}"
+    );
+    assert!(
+        !frame.contains(['\u{1b}', '\u{7}', '\r', '\u{202E}']),
+        "{frame:?}"
+    );
+}
+
 /// Alt+Q is not `q`: it leaves the screen open, as Ctrl+Q does.
 #[test]
 fn alt_r_esc_and_q_close_the_runs_screen() {

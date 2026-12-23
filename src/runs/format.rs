@@ -3,6 +3,7 @@
 //! every label, prompt and log line goes through before it prints.
 
 use super::model::{RunRecord, RunStatus};
+use super::records::WorkerRunTag;
 use chrono::{DateTime, TimeZone, Utc};
 use std::fmt::Display;
 use std::time::Duration;
@@ -128,9 +129,34 @@ pub(crate) fn elapsed_text(record: &RunRecord, now: DateTime<Utc>) -> String {
     }
 }
 
-/// What a run is about: its label, else the first line of its prompt,
-/// else its arguments, with control characters stripped.
+/// A worker run's marker, requester and task: `worker · alice · task task-7`.
+pub(crate) fn worker_text(tag: &WorkerRunTag) -> String {
+    format!(
+        "worker{SEPARATOR}{}{SEPARATOR}task {}",
+        strip_control(&tag.requester_label),
+        strip_control(&tag.task)
+    )
+}
+
+/// The requester label of the newest worker run in `group`, stripped, or
+/// `None` when no run in it carries a worker tag.
+pub(crate) fn group_requester<'a>(
+    runs: impl IntoIterator<Item = &'a RunRecord>,
+    group: &str,
+) -> Option<String> {
+    runs.into_iter()
+        .filter(|run| run.group == group)
+        .filter_map(|run| Some((run.created_at, run.worker.as_ref()?)))
+        .max_by_key(|(created_at, _)| *created_at)
+        .map(|(_, tag)| strip_control(&tag.requester_label))
+}
+
+/// What a run is about: its worker tag, else its label, else the first line
+/// of its prompt, else its arguments, with control characters stripped.
 pub(crate) fn task_text(record: &RunRecord) -> String {
+    if let Some(tag) = &record.worker {
+        return worker_text(tag);
+    }
     if let Some(label) = &record.label {
         return strip_control(label);
     }
@@ -236,6 +262,54 @@ mod tests {
         assert_eq!(task_text(&labelled), "pr[2J:812");
         assert_eq!(task_text(&prompted), "fix[31m itnow");
         assert_eq!(task_text(&macro_only), "--macro triage");
+    }
+
+    fn tagged(id: u64, group: &str, requester_label: &str, minute: u32) -> RunRecord {
+        RunRecord {
+            label: Some("work:dev 7f3a9c01".to_string()),
+            prompt: Some("peer task text".to_string()),
+            created_at: Utc.with_ymd_and_hms(2026, 12, 13, 18, minute, 0).unwrap(),
+            worker: Some(WorkerRunTag {
+                task: "task-7".to_string(),
+                requester_label: requester_label.to_string(),
+            }),
+            ..record(id, group, RunStatus::Running)
+        }
+    }
+
+    #[test]
+    fn a_worker_run_is_its_tag_and_never_its_label_or_prompt() {
+        let run = tagged(70, "work-ab12cd34", "alice", 0);
+
+        assert_eq!(task_text(&run), "worker · alice · task task-7");
+    }
+
+    #[test]
+    fn the_worker_tag_drops_control_characters() {
+        let tag = WorkerRunTag {
+            task: "task\u{1b}[2J-7\u{7}".to_string(),
+            requester_label: "al\u{1b}[31mice\u{7}\r\n\u{202E}".to_string(),
+        };
+
+        assert_eq!(worker_text(&tag), "worker · al[31mice · task task[2J-7");
+    }
+
+    #[test]
+    fn a_group_takes_the_requester_of_its_newest_worker_run() {
+        let runs = [
+            tagged(70, "work-ab12cd34", "alice", 5),
+            tagged(71, "work-ab12cd34", "alice (laptop)", 9),
+            tagged(72, "work-ab12cd34", "old name", 1),
+            tagged(73, "work-ffff0000", "bob", 30),
+            record(74, "reviews", RunStatus::Running),
+        ];
+
+        assert_eq!(
+            group_requester(&runs, "work-ab12cd34").as_deref(),
+            Some("alice (laptop)")
+        );
+        assert_eq!(group_requester(&runs, "reviews"), None);
+        assert_eq!(group_requester(&runs, "missing"), None);
     }
 
     #[test]

@@ -1667,6 +1667,45 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn a_worker_run_prints_its_tag_as_the_flags_print_it() {
+        use crate::runs::records::{self, RunMeta, WorkerRunTag};
+        let daemon = TestDaemon::start().await;
+        daemon.add_stashed(&[("COYOTE_RUN_ID", "1")]).await;
+        let paths = daemon.paths();
+        let meta = RunMeta {
+            label: Some("work:dev 7f3a9c01".to_string()),
+            prompt: Some("peer task text".to_string()),
+            worker: Some(WorkerRunTag {
+                task: "task-7".to_string(),
+                requester_label: "al\u{1b}[31mice\u{7}".to_string(),
+            }),
+            ..RunMeta::default()
+        };
+        records::write_meta(paths, RunId(1), &meta).unwrap();
+
+        for (args, flags) in [
+            ("list", &["--list-runs"][..]),
+            ("show 1", &["--run-show", "1"]),
+        ] {
+            let repl = printed(paths, false, args).await;
+            let tui = printed(paths, true, args).await;
+            let text: String = repl.iter().map(|(_, line)| line.as_str()).collect();
+
+            assert!(text.contains("worker · al[31mice · task task-7"), "{text}");
+            assert!(!text.contains("peer task text"), "{text}");
+            assert!(!text.contains(['\u{1b}', '\u{7}']), "{text:?}");
+            assert_eq!(repl, cli_printed(paths, flags).await);
+            assert_eq!(tui[..tui.len() - 1], repl[..]);
+        }
+        let listed = printed(paths, false, "list").await;
+        assert!(
+            listed[0].1.starts_with("default (al[31mice)  "),
+            "{listed:?}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn in_the_tui_every_runs_output_ends_with_the_runs_screen_hint() {
         let daemon = TestDaemon::start().await;
         daemon.add_stashed(&[("COYOTE_RUN_ID", "1")]).await;

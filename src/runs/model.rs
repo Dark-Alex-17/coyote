@@ -1,5 +1,6 @@
 //! Coyote's run vocabulary. Nothing here names the engine underneath.
 
+use crate::runs::records::WorkerRunTag;
 use chrono::{DateTime, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize, Serializer};
 use std::collections::{BTreeMap, HashSet};
@@ -157,6 +158,9 @@ pub(crate) struct RunRecord {
     pub(crate) ended_at: Option<DateTime<Utc>>,
     pub(crate) usage: Option<RunUsage>,
     pub(crate) log_path: PathBuf,
+    /// Kept out of the JSON so the requester label never reaches hook payloads.
+    #[serde(skip)]
+    pub(crate) worker: Option<WorkerRunTag>,
 }
 
 fn utc_seconds<S: Serializer>(at: &DateTime<Utc>, serializer: S) -> Result<S::Ok, S::Error> {
@@ -273,6 +277,7 @@ pub(crate) mod test_support {
             ended_at: None,
             usage: None,
             log_path: PathBuf::from(format!("/logs/{id}.log")),
+            worker: None,
         }
     }
 }

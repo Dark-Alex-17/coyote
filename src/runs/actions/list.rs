@@ -3,8 +3,8 @@
 use super::{ActionReport, COLUMN_GAP, OutcomeKind, ReportData, no_run_message, table_line};
 use crate::runs::engine::Engine;
 use crate::runs::format::{
-    MISSING, SEPARATOR, elapsed_text, fit_width, started_text, status_text, strip_control,
-    task_text,
+    MISSING, SEPARATOR, elapsed_text, fit_width, group_requester, started_text, status_text,
+    strip_control, task_text, worker_text,
 };
 use crate::runs::model::{
     FinishedView, RunGroup, RunId, RunRecord, RunStatus, RunUsage, RunsSnapshot, finished_view,
@@ -290,8 +290,11 @@ fn section_header(section: &Section) -> String {
     .filter(|&(count, _)| count > 0)
     .map(|(count, stage)| format!("{count} {stage}"))
     .collect();
+    let requester = group_requester(&section.runs, &section.group.name)
+        .map(|label| format!(" ({label})"))
+        .unwrap_or_default();
     format!(
-        "{}  {}{SEPARATOR}parallel {}{SEPARATOR}{}",
+        "{}{requester}  {}{SEPARATOR}parallel {}{SEPARATOR}{}",
         strip_control(&section.group.name),
         section.group.status.as_str(),
         section.group.parallel,
@@ -385,6 +388,11 @@ where
         format!("Run {}  {}", record.id, show_status(record)),
         field_line("group", &strip_control(&record.group), &[]),
         field_line("label", &text(record.label.as_deref()), &[]),
+    ];
+    if let Some(tag) = &record.worker {
+        lines.push(field_line("worker", &worker_text(tag), &[]));
+    }
+    lines.extend([
         field_line(
             "agent",
             &text(record.agent.as_deref()),
@@ -421,8 +429,9 @@ where
         field_line("env", &env_text(record), &[]),
         field_line("log", &strip_control(&home_relative(&record.log_path)), &[]),
         field_line("command", &command_text(record), &[]),
-    ];
-    if let Some(prompt) = &record.prompt {
+    ]);
+    // A worker run's prompt would be a peer's task text, which never prints.
+    if let Some(prompt) = record.prompt.as_ref().filter(|_| record.worker.is_none()) {
         lines.push(format!("{INDENT}prompt"));
         let prompt_lines: Vec<&str> = prompt.lines().collect();
         for line in prompt_lines.iter().take(PROMPT_LINES) {
@@ -545,6 +554,7 @@ mod tests {
     use crate::runs::format::ELLIPSIS;
     use crate::runs::model::test_support::record;
     use crate::runs::model::{GroupStatus, RunEnv};
+    use crate::runs::records::WorkerRunTag;
     use serde_json::{Value, json};
     use std::fs;
 
@@ -722,6 +732,23 @@ mod tests {
         RunDetail {
             record,
             log_tail: Vec::new(),
+        }
+    }
+
+    fn worker_run(id: u64, requester_label: &str, task: &str) -> RunRecord {
+        RunRecord {
+            label: Some("work:dev 7f3a9c01".to_string()),
+            argv: vec![
+                "--worker-run=launch".to_string(),
+                "--worker-task".to_string(),
+                task.to_string(),
+            ],
+            started_at: Some(utc(15, 13, 5, 40)),
+            worker: Some(WorkerRunTag {
+                task: task.to_string(),
+                requester_label: requester_label.to_string(),
+            }),
+            ..record(id, "work-ab12cd34", RunStatus::Running)
         }
     }
 
@@ -915,6 +942,78 @@ re[2Jviews  running · parallel 2 · 1 running, 1 queued
     }
 
     #[test]
+    fn a_worker_run_lists_its_requester_and_task_under_a_labelled_group() {
+        let snapshot = RunsSnapshot {
+            groups: vec![
+                group("triage", GroupStatus::Running, 5),
+                group("work-ab12cd34", GroupStatus::Running, 2),
+            ],
+            runs: vec![
+                run(
+                    55,
+                    "triage",
+                    RunStatus::Paused,
+                    "triage bug 4821",
+                    Some("triage"),
+                    (Some(utc(15, 12, 58, 2)), None),
+                ),
+                worker_run(70, "alice", "task-7"),
+            ],
+        };
+        let report = list_report(&snapshot, None, false);
+
+        assert_eq!(
+            list_text(run_list(&report), &now(), false, None).unwrap(),
+            "\
+triage  running · parallel 5 · 1 paused
+  ID  STATUS   TASK                          AGENT   STARTED   TIME
+  55  paused   triage bug 4821               triage  12:58:02  8m21s
+
+work-ab12cd34 (alice)  running · parallel 2 · 1 running
+  ID  STATUS   TASK                          AGENT   STARTED   TIME
+  70  running  worker · alice · task task-7  (none)  13:05:40  0m43s"
+        );
+    }
+
+    #[test]
+    fn a_worker_run_drops_control_characters_from_its_requester_and_task() {
+        let snapshot = RunsSnapshot {
+            groups: vec![group("work-ab12cd34", GroupStatus::Running, 2)],
+            runs: vec![worker_run(
+                70,
+                "al\u{1b}[31mice\u{7}\r\n\u{202E}",
+                "task\u{1b}[2J-7\u{7}",
+            )],
+        };
+        let report = list_report(&snapshot, None, false);
+        let text = list_text(run_list(&report), &now(), false, None).unwrap();
+        let detail = show_report(&snapshot, RunId(70));
+        let Some(ReportData::Show(detail)) = &detail.data else {
+            panic!("not a run: {detail:?}");
+        };
+        let shown = show_text(detail, &now());
+
+        assert!(
+            text.starts_with("work-ab12cd34 (al[31mice)  running"),
+            "{text}"
+        );
+        assert!(
+            text.contains("  70  running  worker · al[31mice · task task[2J-7  "),
+            "{text}"
+        );
+        assert!(
+            shown.contains("\n  worker     worker · al[31mice · task task[2J-7\n"),
+            "{shown}"
+        );
+        for output in [&text, &shown] {
+            assert!(
+                !output.contains(['\u{1b}', '\u{7}', '\r', '\u{202E}']),
+                "{output:?}"
+            );
+        }
+    }
+
+    #[test]
     fn the_list_json_holds_the_shown_groups_and_their_run_records() {
         let snapshot = sample();
         let report = list_report(&snapshot, Some("triage"), false);
@@ -997,6 +1096,44 @@ Run 7  queued
   prompt
     one[2J line"
         );
+    }
+
+    #[test]
+    fn show_marks_a_worker_run_and_never_prints_its_prompt() {
+        let run = RunRecord {
+            prompt: Some("peer task text".to_string()),
+            ..worker_run(70, "alice", "task-7")
+        };
+
+        assert_eq!(
+            show_text(&shown(run), &now()),
+            "\
+Run 70  running
+  group      work-ab12cd34
+  label      work:dev 7f3a9c01
+  worker     worker · alice · task task-7
+  agent      -                    model  -
+  cwd        /work
+  created    2026-12-13 18:00:00   started  Dec 15 13:05   ended  -   took  0m43s
+  after      -                    rerun of  -
+  usage      -
+  env        0 inherited
+  log        /logs/70.log
+  command    coyote --worker-run=launch --worker-task task-7"
+        );
+    }
+
+    #[test]
+    fn a_worker_run_json_leaves_the_tag_out() {
+        let snapshot = RunsSnapshot {
+            groups: vec![group("work-ab12cd34", GroupStatus::Running, 2)],
+            runs: vec![worker_run(70, "alice", "task-7")],
+        };
+
+        let json = show_report(&snapshot, RunId(70)).json().unwrap();
+
+        assert!(!json.contains("alice"), "{json}");
+        assert!(!json.contains("\"worker\""), "{json}");
     }
 
     #[test]
