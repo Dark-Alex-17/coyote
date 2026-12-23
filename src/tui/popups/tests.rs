@@ -31,7 +31,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use tokio::sync::mpsc::unbounded_channel;
 
-const AREAS: [PopupId; 10] = [
+const AREAS: [PopupId; 11] = [
     PopupId::Mcp,
     PopupId::Tools,
     PopupId::Skills,
@@ -42,6 +42,7 @@ const AREAS: [PopupId; 10] = [
     PopupId::Rags,
     PopupId::Sessions,
     PopupId::Agents,
+    PopupId::Mesh,
 ];
 
 fn app() -> App {
@@ -306,6 +307,7 @@ fn assert_stay_disabled(cx: &PopupCx, reason: &str, name: &str) {
 fn each_area_command_names_its_popup() {
     let names = [
         "mcp", "tool", "skill", "vault", "client", "model", "role", "rag", "session", "agent",
+        "mesh",
     ];
     for (name, id) in names.into_iter().zip(AREAS) {
         assert_eq!(PopupId::from_command(name), Some(id), "{name}");

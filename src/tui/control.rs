@@ -432,6 +432,7 @@ fn popup_noun(id: PopupId) -> &'static str {
         PopupId::Rags => "RAGs",
         PopupId::Sessions => "sessions",
         PopupId::Agents => "agents",
+        PopupId::Mesh => "mesh",
         PopupId::SignIn => "sign-in",
         PopupId::McpAdd => "new MCP server form",
         PopupId::ClientAdd => "new client form",

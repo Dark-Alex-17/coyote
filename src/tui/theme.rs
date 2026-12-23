@@ -37,13 +37,15 @@ const FOOTER_SEPARATOR: Color = Color::DarkGray;
 
 type Rgb = (u8, u8, u8);
 
-/// The regions' backgrounds and the faded text drawn over them.
+/// The regions' backgrounds and the faded text and separators drawn over
+/// them.
 struct Palette {
     base: Rgb,
     raised: Rgb,
     chrome: Rgb,
     faded: Rgb,
     selection: Rgb,
+    separator: Rgb,
 }
 
 /// One blue-grey hue; the light palette mirrors the dark one's lightness.
@@ -53,6 +55,7 @@ const DARK_PALETTE: Palette = Palette {
     chrome: (0x16, 0x19, 0x22),
     faded: (0x9a, 0xa5, 0xbf),
     selection: (0x3b, 0x4a, 0x6b),
+    separator: (0x5c, 0x63, 0x70),
 };
 const LIGHT_PALETTE: Palette = Palette {
     base: (0xec, 0xef, 0xf5),
@@ -60,6 +63,7 @@ const LIGHT_PALETTE: Palette = Palette {
     chrome: (0xf6, 0xf7, 0xfa),
     faded: (0x56, 0x60, 0x7a),
     selection: (0xc5, 0xd3, 0xec),
+    separator: (0x8a, 0x8f, 0x99),
 };
 
 /// The colours a sub-session's state is drawn in.
@@ -380,6 +384,10 @@ pub(super) struct Theme {
     pub(super) surface_chrome: Style,
     /// Text that steps back from what is around it; dim under `NO_COLOR`.
     pub(super) faded: Style,
+    /// The thin rules and dividers inside a pop-up's body, quieter than
+    /// `rule`.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: drawn by the mesh"))]
+    pub(super) separator: Style,
     /// The background across every row of a user's line, the composer's
     /// own, so the line reads as typed there.
     pub(super) user_prompt_tint: Style,
@@ -478,6 +486,7 @@ impl Theme {
             surface_raised: surface(palette.raised),
             surface_chrome: surface(palette.chrome),
             faded,
+            separator: thread(palette.separator),
             user_prompt_tint: surface(palette.raised),
             user_prompt_bar: thread(your_turn.accent),
             image_placeholder: paint(Style::new(), rgb(your_turn.accent)),
@@ -527,6 +536,46 @@ impl Theme {
             .expect("a plain renderer");
         Self::new(renderer.markdown_render(), no_color, false)
     }
+
+    /// The colour each design token is drawn in, by the field that carries
+    /// it; `None` under `NO_COLOR`. Ordinary text is drawn unstyled, so
+    /// `Text` is the terminal's own foreground under every theme.
+    pub(super) fn tokens(&self) -> [(Token, Option<Color>); 13] {
+        [
+            (Token::Base, self.surface_base.bg),
+            (Token::Raised, self.surface_raised.bg),
+            (Token::Chrome, self.surface_chrome.bg),
+            (Token::Text, Some(Color::Reset)),
+            (Token::Faded, self.faded.fg),
+            (Token::Selection, self.selection.bg),
+            (Token::Accent, self.your_turn.fg),
+            (Token::Soft, self.your_turn_soft.fg),
+            (Token::Orange, self.thread_running.fg),
+            (Token::Green, self.thread_completed.fg),
+            (Token::Red, self.thread_failed.fg),
+            (Token::Rule, self.rule.fg),
+            (Token::Separator, self.separator.fg),
+        ]
+    }
+}
+
+/// The design palette's colours, each drawn by a `Theme` field.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum Token {
+    Base,
+    Raised,
+    Chrome,
+    Text,
+    Faded,
+    Selection,
+    Accent,
+    Soft,
+    Orange,
+    Green,
+    Red,
+    Rule,
+    Separator,
 }
 
 #[cfg(test)]
@@ -587,6 +636,55 @@ mod tests {
                 assert!(matches!(style.bg, Some(Color::Indexed(_))), "{style:?}");
             }
             assert!(matches!(theme.faded.fg, Some(Color::Indexed(_))));
+        }
+    }
+
+    /// Every design token takes its side's value, and none at all under
+    /// `NO_COLOR` except text, which is the terminal's foreground always.
+    #[test]
+    fn every_token_takes_its_sides_colour_and_only_text_under_no_color() {
+        let rgb = Color::from_u32;
+        let dark = [
+            rgb(0x1e2230),
+            rgb(0x2a3042),
+            rgb(0x161922),
+            Color::Reset,
+            rgb(0x9aa5bf),
+            rgb(0x3b4a6b),
+            rgb(0x7aa2f7),
+            rgb(0x4f6390),
+            rgb(0xffa657),
+            rgb(0x7ee787),
+            rgb(0xff7b72),
+            Color::White,
+            rgb(0x5c6370),
+        ];
+        let light = [
+            rgb(0xeceff5),
+            rgb(0xdde2ec),
+            rgb(0xf6f7fa),
+            Color::Reset,
+            rgb(0x56607a),
+            rgb(0xc5d3ec),
+            rgb(0x2f5bb7),
+            rgb(0x8aa0cc),
+            rgb(0x9a4f00),
+            rgb(0x116329),
+            rgb(0xb3261e),
+            Color::Black,
+            rgb(0x8a8f99),
+        ];
+        let truecolor = renderer(true);
+        for (is_light, wanted) in [(false, dark), (true, light)] {
+            let theme = Theme::new(truecolor.markdown_render(), false, is_light);
+            for ((token, colour), wanted) in theme.tokens().into_iter().zip(wanted) {
+                assert_eq!(colour, Some(wanted), "{token:?}");
+            }
+            let plain = Theme::new(truecolor.markdown_render(), true, is_light);
+            for (token, colour) in plain.tokens() {
+                let wanted = (token == Token::Text).then_some(Color::Reset);
+                assert_eq!(colour, wanted, "{token:?}");
+            }
         }
     }
 
