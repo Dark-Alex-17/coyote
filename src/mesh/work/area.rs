@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 /// Session-level directories the node writes: run state, and the task inputs it
 /// provisioned, which collecting would echo back to the requester as artifacts.
 pub(crate) const RESERVED_DIRS: [&str; 2] = [".coyote-work", "inputs"];
-const RUN_STATE_DIR: &str = RESERVED_DIRS[0];
+pub(crate) const RUN_STATE_DIR: &str = RESERVED_DIRS[0];
 const INPUTS_DIR: &str = RESERVED_DIRS[1];
 
 /// Directory entries `collect_outputs` looks at before it stops walking.
