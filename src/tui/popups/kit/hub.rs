@@ -4,36 +4,43 @@ use crate::tui::popups::PopupKey;
 use crate::tui::popups::kit::actions::ActionList;
 use crate::tui::popups::kit::detail::{DetailPane, DetailView};
 use crate::tui::popups::kit::frame::{Fold, HintLadder, HubFrame, hub_frame, hub_panes};
-use crate::tui::popups::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
+use crate::tui::popups::kit::list::{
+    Column, FilterList, FilterListView, ListItem, ListRow, StyledRow,
+};
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::text::Line;
 use ratatui::widgets::Widget;
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: tabs build on it"))]
 pub(crate) enum HubItem<D> {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-1824: the Me tab's heading row")
+    )]
     Group(String),
     /// A row known to the caller by `key`; the row's own text key is what
     /// the filter matches and the selection follows across reloads.
-    Row {
-        key: D,
-        row: ListRow,
-    },
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "TASK-1824: the Me tab's settings rows")
+    )]
+    Row { key: D, row: ListRow },
+    /// A `Row` whose cells each carry several styles.
+    Styled { key: D, row: StyledRow },
 }
 
 /// A filtered list beside the detail of its highlighted row, in the hub
 /// frame, folding on a narrow screen.
 pub(crate) struct Hub<D> {
     title: &'static str,
-    command: &'static str,
+    command: String,
     list_columns: u16,
     list: FilterList,
     keys: Vec<(String, D)>,
     fold: Fold,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: tabs build on it"))]
 impl<D> Hub<D> {
     /// `list_columns` is the list's width beside the detail.
     pub(crate) fn new(
@@ -44,7 +51,7 @@ impl<D> Hub<D> {
     ) -> Self {
         Self {
             title,
-            command,
+            command: command.to_string(),
             list_columns,
             list: FilterList::new(columns),
             keys: Vec::new(),
@@ -53,7 +60,8 @@ impl<D> Hub<D> {
     }
 
     /// Replaces the rows, keeping the selection on its row if it is still
-    /// listed.
+    /// listed. No two rows may share a text key: the typed key of the
+    /// selection is looked up by it.
     pub(crate) fn set_rows(&mut self, items: Vec<HubItem<D>>) {
         self.keys.clear();
         let items = items
@@ -64,8 +72,19 @@ impl<D> Hub<D> {
                     self.keys.push((row.key.clone(), key));
                     ListItem::Row(row)
                 }
+                HubItem::Styled { key, row } => {
+                    self.keys.push((row.key.clone(), key));
+                    ListItem::Styled(row)
+                }
             })
             .collect();
+        debug_assert!(
+            self.keys
+                .iter()
+                .enumerate()
+                .all(|(i, (text, _))| self.keys[..i].iter().all(|(seen, _)| seen != text)),
+            "two hub rows share a text key"
+        );
         self.list.set_items(items);
     }
 
@@ -75,6 +94,11 @@ impl<D> Hub<D> {
 
     pub(crate) fn set_query(&mut self, query: String) {
         self.list.set_query(query);
+    }
+
+    /// Replaces what the frame shows at the right of its top border.
+    pub(crate) fn set_command(&mut self, command: String) {
+        self.command = command;
     }
 
     /// The key of the highlighted row.
@@ -108,23 +132,30 @@ impl<D> Hub<D> {
     /// Draws the frame with `hints` in `upper`, the list, and the detail
     /// `detail` builds for the highlighted row's key. The detail is built
     /// after the list is drawn, since drawing the list can move the
-    /// selection.
+    /// selection. `chrome` draws what the frame holds above the panes,
+    /// such as a tab strip: it is handed the frame's body and gives back
+    /// the rows left for the panes, `None` to draw none. Gives back the
+    /// frame's body.
     pub(crate) fn render(
         &mut self,
         upper: Rect,
         buf: &mut Buffer,
         theme: &Theme,
         hints: HintLadder,
+        chrome: impl FnOnce(Rect, &mut Buffer) -> Option<Rect>,
         detail: impl FnOnce(Option<&D>) -> (DetailPane, Option<ActionList>),
-    ) {
+    ) -> Rect {
         let frame = HubFrame {
             title: self.title,
-            command: self.command,
+            command: &self.command,
             hints,
         };
         let body = hub_frame(upper, buf, &frame, theme);
+        let Some(panes_area) = chrome(body, buf) else {
+            return body;
+        };
         let panes = hub_panes(
-            body,
+            panes_area,
             upper.width,
             self.list_columns,
             self.fold.detail_open,
@@ -147,6 +178,7 @@ impl<D> Hub<D> {
             }
             .render(area, buf);
         }
+        body
     }
 }
 
@@ -157,6 +189,7 @@ mod tests {
     use crate::tui::popups::kit::detail::Section;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use ratatui::style::Style;
     use ratatui::text::Span;
     use serial_test::serial;
 
@@ -264,10 +297,17 @@ mod tests {
                     height: height - BELOW_UPPER,
                     ..frame.area()
                 };
-                hub.render(upper, frame.buffer_mut(), &theme, WIDE_HINTS, |key| {
-                    shown = Some(key.copied());
-                    gemini_detail()
-                });
+                hub.render(
+                    upper,
+                    frame.buffer_mut(),
+                    &theme,
+                    WIDE_HINTS,
+                    |body, _| Some(body),
+                    |key| {
+                        shown = Some(key.copied());
+                        gemini_detail()
+                    },
+                );
             })
             .unwrap();
         (terminal.backend().to_string(), shown)
@@ -300,6 +340,83 @@ mod tests {
         hub.set_query(String::new());
         hub.set_rows(vec![HubItem::Group("Configured".to_string())]);
         assert_eq!(hub.selected(), None);
+    }
+
+    fn fruit_hub() -> Hub<u8> {
+        let mut hub = Hub::new("Fruit", "/fruit", vec![Column::flex("")], 30);
+        hub.set_rows(vec![
+            HubItem::Styled {
+                key: 1,
+                row: StyledRow {
+                    key: "apple".to_string(),
+                    cells: vec![Line::from(vec![Span::raw("* "), Span::raw("apple")])],
+                },
+            },
+            HubItem::Styled {
+                key: 2,
+                row: StyledRow {
+                    key: "pear".to_string(),
+                    cells: vec![Line::raw("pear")],
+                },
+            },
+        ]);
+        hub
+    }
+
+    /// The screen's rows from column `x` on.
+    fn rows_from(buf: &Buffer, x: u16) -> Vec<String> {
+        (0..buf.area.height)
+            .map(|y| (x..buf.area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect()
+    }
+
+    #[test]
+    fn chrome_draws_above_the_panes_inside_the_frame() {
+        let mut hub = fruit_hub();
+        hub.set_command("ripe".to_string());
+        assert!(hub.on_key(PopupKey::Down, 80));
+        assert_eq!(hub.selected(), Some(&2));
+        let theme = Theme::fallback(true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 16));
+        let body = hub.render(
+            buf.area,
+            &mut buf,
+            &theme,
+            WIDE_HINTS,
+            |body, buf| {
+                buf.set_string(body.x, body.y, "HEAD", Style::new());
+                Some(Rect {
+                    y: body.y + 1,
+                    height: body.height - 1,
+                    ..body
+                })
+            },
+            |_| (DetailPane::new("pear"), None),
+        );
+        let rows = rows_from(&buf, body.x);
+        let top = usize::from(body.y);
+        assert!(rows[top - 1].contains(" ripe "), "{}", rows[top - 1]);
+        assert!(rows[top].starts_with("HEAD"), "{}", rows[top]);
+        assert!(rows[top + 1].starts_with("  * apple"), "{}", rows[top + 1]);
+        assert!(rows[top + 2].starts_with("▸ pear"), "{}", rows[top + 2]); // debris-exempt: the fold glyph is drawn
+    }
+
+    #[test]
+    fn chrome_that_gives_back_no_rows_draws_no_panes() {
+        let mut hub = fruit_hub();
+        let theme = Theme::fallback(true);
+        let mut buf = Buffer::empty(Rect::new(0, 0, 80, 16));
+        hub.render(
+            buf.area,
+            &mut buf,
+            &theme,
+            WIDE_HINTS,
+            |_, _| None,
+            |_| panic!("no detail is drawn without panes"),
+        );
+        let rows = rows_from(&buf, 0);
+        assert!(rows.iter().any(|row| row.contains(" Fruit ")));
+        assert!(!rows.iter().any(|row| row.contains("apple")));
     }
 
     /// On a narrow screen Enter opens the detail in the list's place and

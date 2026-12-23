@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/mod.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ───────────────────────────────────────────────────────────────── off ┐ "
+"I│  Inbox   Requests   Contacts   Files   Me                                  │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+"P│  You're not on the mesh                                                    │ "
+"•│────────────────────────────────────────────────────────────────────────────│ "
+"•│  This session isn't connected to other sessions right now.                 │ "
+" │                                                                            │ "
+" │  • j join for this session only (same as .mesh on; config.yaml is not chang│ "
+" │                                                                            │ "
+"R│                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" └ j join  Esc close ─────────────────────────────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

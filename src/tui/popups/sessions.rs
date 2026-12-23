@@ -989,6 +989,7 @@ mod tests {
             .map(|item| match item {
                 ListItem::Group(name) => format!("-- {name}"),
                 ListItem::Row(row) => row.key,
+                ListItem::Styled(row) => row.key,
             })
             .collect()
     }
