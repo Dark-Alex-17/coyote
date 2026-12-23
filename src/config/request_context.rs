@@ -2070,13 +2070,6 @@ impl RequestContext {
     /// canonical hashes, and settings left all unset remove the session's `steering`
     /// key. `Ok(false)` when there is no session; an error, with the session untouched,
     /// when `f` leaves an exclusion that is not a hash.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no command edits the session's steering settings yet"
-        )
-    )]
     pub fn update_session_steering(
         &mut self,
         f: impl FnOnce(&mut SessionSteering),

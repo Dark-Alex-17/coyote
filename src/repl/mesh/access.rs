@@ -524,7 +524,7 @@ pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
-fn trust_namer(ctx: &RequestContext, store: &TrustStore) -> Namer {
+pub(super) fn trust_namer(ctx: &RequestContext, store: &TrustStore) -> Namer {
     match ctx.app.mesh.get() {
         Some(runtime) => runtime.namer(),
         None => Namer::new(store.people(&[]), None, HashMap::new()),
@@ -551,6 +551,7 @@ fn untrust_identity(
         user,
         every_session,
         theirs,
+        their,
         ..
     } = &words;
     let expected = format!("revoke-{}", short(identity));
@@ -606,6 +607,9 @@ fn untrust_identity(
                     "  ({n} sessions of {theirs} are blocked, and stay so)"
                 )),
             }
+            if let Some((records, _)) = steering_records(their, &preview.delegations) {
+                lines.push(format!("  {records}"));
+            }
             lines.push(known_tail);
             lines.push(format!(
                 "{DRY_RUN_NOTHING_CHANGED} To revoke, run: .mesh access revoke user {identity} --confirm {expected}"
@@ -620,13 +624,15 @@ fn untrust_identity(
                     "the trust in every session of {theirs} and in {} is gone",
                     plural(n, "session on its own", "sessions on their own")
                 ),
+                (false, 0) => format!("no session of {theirs} was trusted"),
                 (false, n) => format!(
                     "the trust in {} of {theirs} is gone",
                     plural(n, "session", "sessions")
                 ),
             };
+            let steering = steering_records_line(their, &revoked.delegations, true);
             out_text(&format!(
-                "Revoked {user}: {what}. {known_tail} .mesh access trust user {identity} trusts them again."
+                "Revoked {user}: {what}.{steering} {known_tail} .mesh access trust user {identity} trusts them again."
             ));
         }
     }
@@ -694,6 +700,40 @@ fn unreadable_memory_stores(stores: usize) -> Option<String> {
             "{n} envoy memory stores whose index cannot be read may hold more of it; run .mesh envoy memory forget all to empty them"
         )),
     }
+}
+
+/// The steering records a revoke, block or forget of a user takes, as the item of a list
+/// (`their steering grant and 2 session-address exclusions`), and whether it names more
+/// than one; `None` when the user holds none.
+fn steering_records(their: &str, dropped: &DroppedDelegations) -> Option<(String, bool)> {
+    let exclusions = plural(
+        dropped.exclusions,
+        "session-address exclusion",
+        "session-address exclusions",
+    );
+    match (dropped.steering_grant, dropped.exclusions) {
+        (false, 0) => None,
+        (true, 0) => Some((format!("{their} steering grant"), false)),
+        (false, n) => Some((format!("{their} {exclusions}"), n > 1)),
+        (true, _) => Some((format!("{their} steering grant and {exclusions}"), true)),
+    }
+}
+
+/// The sentence a revoke or block line adds, space first, when the user's steering
+/// records go with it: `go too` before it runs, `are gone too` once `done`. Empty when
+/// the user holds none.
+fn steering_records_line(their: &str, dropped: &DroppedDelegations, done: bool) -> String {
+    let Some((mut records, many)) = steering_records(their, dropped) else {
+        return String::new();
+    };
+    records[..1].make_ascii_uppercase();
+    let verb = match (done, many) {
+        (false, false) => "goes too",
+        (false, true) => "go too",
+        (true, false) => "is gone too",
+        (true, true) => "are gone too",
+    };
+    format!(" {records} {verb}.")
 }
 
 /// Like `access revoke user`, a dry run until the printed token comes back, with the
@@ -784,6 +824,9 @@ pub(super) fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         }
         if forgotten.names {
             lines.push("  the names of this user and their sessions".to_string());
+        }
+        if let Some((records, _)) = steering_records("their", &forgotten.delegations) {
+            lines.push(format!("  {records}"));
         }
         if knocks > 0 {
             lines.push(format!(
@@ -986,6 +1029,11 @@ fn block_identity(
     {
         memory_clause.push_str(&format!(" {stores}."));
     }
+    memory_clause.push_str(&steering_records_line(
+        their,
+        &store.delegations_of(identity),
+        false,
+    ));
     let disclosure = format!(
         "{}This blocks {user}: every session of {theirs}, now and later, is refused, {their} requests to be trusted are dropped without a word, and any trust you gave {} goes{memory_clause}",
         via_session_clause(namer, identity, target.via),
@@ -1003,9 +1051,11 @@ fn block_identity(
         out_text(NOTHING_CHANGED);
         return Ok(false);
     }
-    let removed = store.block_identity(mesh, identity, note, now)?;
+    let blocked = store.block_identity(mesh, identity, note, now)?;
+    let removed = &blocked.removed;
     let mut lines = vec![format!(
-        "Blocked {user}: every session of {theirs} is refused. .mesh access unblock user {identity} lifts it."
+        "Blocked {user}: every session of {theirs} is refused.{} .mesh access unblock user {identity} lifts it.",
+        steering_records_line(their, &blocked.delegations, true)
     )];
     if !removed.is_empty() {
         lines.push(format!(
@@ -1120,7 +1170,7 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
 
 /// The store behind every trust mutation, refused with the store's own teaching text while
 /// the mesh is off; the store checks again through `LiveMesh` on the call itself.
-fn trust_store(ctx: &RequestContext) -> Result<Arc<TrustStore>> {
+pub(super) fn trust_store(ctx: &RequestContext) -> Result<Arc<TrustStore>> {
     ctx.app
         .mesh
         .get()
@@ -1218,7 +1268,7 @@ struct UserTarget<'a> {
 /// hash or prefix of a user; failing those, a session's address, which names that
 /// session's user (returned with the session's destination so the confirmation can say
 /// so). A whole hash is a user unless only a session is known by it.
-fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<String>)> {
+pub(super) fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<String>)> {
     let as_user = identity_hash(ctx, token);
     if let Ok(identity) = &as_user {
         let known_user = known_hashes(ctx, HashKind::Identity)
@@ -1240,7 +1290,10 @@ fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<Stri
 /// The proven identity of the session at `destination`, the only kind a user-wide verb
 /// may act on: a peer row the destination re-derives from, the trust record it is bound
 /// to, or one of the sessions `<user>/<session>` picks from.
-fn proven_identity_of_session(ctx: &RequestContext, destination: &str) -> Option<String> {
+pub(super) fn proven_identity_of_session(
+    ctx: &RequestContext,
+    destination: &str,
+) -> Option<String> {
     let runtime = ctx.app.mesh.get()?;
     if let Some(identity) = runtime.identity_at(destination) {
         return Some(identity);
@@ -1274,7 +1327,7 @@ fn named_identity_of_session(ctx: &RequestContext, destination: &str) -> Option<
 }
 
 /// What a confirmation says first when a user was named by one of their sessions.
-fn via_session_clause(namer: &Namer, identity: &str, via: Option<&str>) -> String {
+pub(super) fn via_session_clause(namer: &Namer, identity: &str, via: Option<&str>) -> String {
     match via {
         Some(destination) => format!(
             "{} is a session of {user}, so this acts on {user} and every session of theirs. ",
@@ -1324,7 +1377,7 @@ impl UserWords {
 
 /// `<user> / <session>` for the session at `destination`, its user read as
 /// `named_identity_of_session` reads it.
-fn session_who(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Who {
+pub(super) fn session_who(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Who {
     trust_namer(ctx, store).who(
         named_identity_of_session(ctx, destination).as_deref(),
         destination,

@@ -772,6 +772,7 @@ async fn forget_of_an_identity_leaves_no_record_in_any_store() {
             denies: vec![other_instance.clone()],
             blocked: false,
             names: false,
+            delegations: Default::default(),
         }
     );
     assert_eq!(knocks, 1);
