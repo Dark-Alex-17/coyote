@@ -950,6 +950,10 @@ fn the_async_people_cores_fit_a_screen_job() {
         Box::pin(async move { people_info_core(&cx, &InfoSubject::User(String::new())).await })
     });
     fits_a_screen_job(|cx| Box::pin(async move { people_status_core(&cx, "", "").await }));
+    fits_a_screen_job(|cx| Box::pin(async move { people_name_core(&cx, "", None).await }));
+    fits_a_screen_job(|cx| {
+        Box::pin(async move { session_name_core(&cx, "", "", Some("label")).await })
+    });
 }
 
 #[cfg(unix)]
@@ -986,15 +990,84 @@ mod with_a_node {
             };
             let identity = hex_lower(&[0x3c; 16]);
 
-            let named = people_name_core(&cx, &identity, Some("Zed")).unwrap();
+            let named = people_name_core(&cx, &identity, Some("Zed")).await.unwrap();
             assert!(capture::lines().is_empty(), "{:?}", capture::lines());
             assert!(named.warnings.is_empty());
             assert!(named.text.plain().contains("Zed"), "{}", named.text);
 
-            let cleared = people_name_core(&cx, &identity, None).unwrap();
+            let cleared = people_name_core(&cx, &identity, None).await.unwrap();
             assert!(capture::lines().is_empty(), "{:?}", capture::lines());
             assert!(cleared.warnings.is_empty());
             assert_ne!(cleared.text, NoticeText::default());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn session_name_core_labels_a_session_and_refuses_a_label_another_own_session_has() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-session-name-core");
+        let _capture = capture::install();
+        run_async(async {
+            let started = started_runtime("repl-mesh-session-name-core").await;
+            let runtime = started.runtime.clone();
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(runtime.clone()).unwrap();
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+            };
+            runtime.rename_session("probe");
+            let me = runtime.fingerprint().to_string();
+            let own = runtime.current_destination_hash();
+            assert_eq!(
+                runtime.own_sessions().get(&own).map(String::as_str),
+                Some("probe")
+            );
+            let other = hex_lower(&[0x6d; 16]);
+            let label = |runtime: &MeshRuntime| {
+                runtime
+                    .namer()
+                    .people()
+                    .session(&me, &other)
+                    .map(|alias| alias.text.clone())
+            };
+
+            let labelled = session_name_core(&cx, &me, &other, Some("build"))
+                .await
+                .unwrap();
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(labelled.warnings.is_empty());
+            assert_eq!(label(&runtime).as_deref(), Some("build"));
+
+            let Err(err) = session_name_core(&cx, &me, &other, Some(" PROBE ")).await else {
+                panic!("a label another own session has is refused");
+            };
+            assert_eq!(err.to_string(), NAME_TAKEN);
+            assert_eq!(label(&runtime).as_deref(), Some("build"));
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn people_name_core_refuses_your_own_user_and_stores_nothing() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-people-name-core-self");
+        let _capture = capture::install();
+        run_async(async {
+            let started = started_runtime("repl-mesh-people-name-core-self").await;
+            let runtime = started.runtime.clone();
+            let app = AppState::test_with(|_| {});
+            app.mesh.install(runtime.clone()).unwrap();
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+            };
+            let me = runtime.fingerprint().to_string();
+
+            assert!(people_name_core(&cx, &me, Some("Zed")).await.is_err());
+            assert!(capture::lines().is_empty(), "{:?}", capture::lines());
+            assert!(runtime.namer().people().person(&me).is_none());
         });
     }
 

@@ -247,13 +247,23 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         app: &ctx.app,
         abort: &abort,
     };
-    say_outcome(people_name_core(&cx, &identity, alias.as_deref())?);
+    say_outcome(people_name_apply(&cx, &identity, alias.as_deref())?);
     Ok(())
 }
 
 /// Names the user `identity`, or with `None` clears their name, and says what they read
-/// as now. Your own user is refused.
-fn people_name_core(cx: &CoreCx<'_>, identity: &str, alias: Option<&str>) -> Result<CoreOutcome> {
+/// as now. Your own user is refused. A screen awaits this; the sync REPL arm calls
+/// `people_name_apply`, the same body.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: a screen awaits it"))]
+async fn people_name_core(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    alias: Option<&str>,
+) -> Result<CoreOutcome> {
+    people_name_apply(cx, identity, alias)
+}
+
+fn people_name_apply(cx: &CoreCx<'_>, identity: &str, alias: Option<&str>) -> Result<CoreOutcome> {
     let runtime = core_live(cx)?;
     if same_hash(identity, runtime.fingerprint()) {
         bail!(
@@ -296,7 +306,7 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
         app: &ctx.app,
         abort: &abort,
     };
-    say_outcome(session_name_core(
+    say_outcome(session_name_apply(
         &cx,
         &identity,
         &destination,
@@ -307,8 +317,19 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
 
 /// Labels the session `destination` of the user `identity`, or with `None` clears its
 /// label, and says what it reads as now. One of your own sessions may not take a label
-/// another of yours has.
-fn session_name_core(
+/// another of yours has. A screen awaits this; the sync REPL arm calls
+/// `session_name_apply`, the same body.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: a screen awaits it"))]
+async fn session_name_core(
+    cx: &CoreCx<'_>,
+    identity: &str,
+    destination: &str,
+    alias: Option<&str>,
+) -> Result<CoreOutcome> {
+    session_name_apply(cx, identity, destination, alias)
+}
+
+fn session_name_apply(
     cx: &CoreCx<'_>,
     identity: &str,
     destination: &str,
