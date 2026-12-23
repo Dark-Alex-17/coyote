@@ -156,6 +156,12 @@ pub enum HookEvent {
     MeshFetchServed,
     MeshAccessRequested,
     MeshAccessDecided,
+    MeshTaskReceived,
+    MeshTaskAccepted,
+    MeshTaskRefused,
+    MeshTaskStarted,
+    MeshTaskFinished,
+    MeshTaskCancelled,
     RunQueued,
     RunStashed,
     RunStarted,
@@ -217,6 +223,12 @@ impl HookEvent {
             HookEvent::MeshFetchServed => "mesh.fetch.served",
             HookEvent::MeshAccessRequested => "mesh.access.requested",
             HookEvent::MeshAccessDecided => "mesh.access.decided",
+            HookEvent::MeshTaskReceived => "mesh.task.received",
+            HookEvent::MeshTaskAccepted => "mesh.task.accepted",
+            HookEvent::MeshTaskRefused => "mesh.task.refused",
+            HookEvent::MeshTaskStarted => "mesh.task.started",
+            HookEvent::MeshTaskFinished => "mesh.task.finished",
+            HookEvent::MeshTaskCancelled => "mesh.task.cancelled",
             HookEvent::RunQueued => "run.queued",
             HookEvent::RunStashed => "run.stashed",
             HookEvent::RunStarted => "run.started",
@@ -229,7 +241,7 @@ impl HookEvent {
         }
     }
 
-    pub(crate) const ALL: [HookEvent; 56] = [
+    pub(crate) const ALL: [HookEvent; 62] = [
         HookEvent::TurnStarted,
         HookEvent::TurnCompleted,
         HookEvent::TurnInterrupted,
@@ -277,6 +289,12 @@ impl HookEvent {
         HookEvent::MeshFetchServed,
         HookEvent::MeshAccessRequested,
         HookEvent::MeshAccessDecided,
+        HookEvent::MeshTaskReceived,
+        HookEvent::MeshTaskAccepted,
+        HookEvent::MeshTaskRefused,
+        HookEvent::MeshTaskStarted,
+        HookEvent::MeshTaskFinished,
+        HookEvent::MeshTaskCancelled,
         HookEvent::RunQueued,
         HookEvent::RunStashed,
         HookEvent::RunStarted,
@@ -2191,6 +2209,12 @@ mod tests {
             (HookEvent::MeshFetchServed, "mesh.fetch.served"),
             (HookEvent::MeshAccessRequested, "mesh.access.requested"),
             (HookEvent::MeshAccessDecided, "mesh.access.decided"),
+            (HookEvent::MeshTaskReceived, "mesh.task.received"),
+            (HookEvent::MeshTaskAccepted, "mesh.task.accepted"),
+            (HookEvent::MeshTaskRefused, "mesh.task.refused"),
+            (HookEvent::MeshTaskStarted, "mesh.task.started"),
+            (HookEvent::MeshTaskFinished, "mesh.task.finished"),
+            (HookEvent::MeshTaskCancelled, "mesh.task.cancelled"),
             (HookEvent::RunQueued, "run.queued"),
             (HookEvent::RunStashed, "run.stashed"),
             (HookEvent::RunStarted, "run.started"),
@@ -2277,7 +2301,7 @@ mod tests {
             .map(|event| event.as_str())
             .filter(|name| name.starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 15);
+        assert_eq!(mesh_events.len(), 21);
         for event in mesh_events {
             assert!(
                 entry_is_valid_wildcard(&format!("{event}.*")),
@@ -2307,7 +2331,7 @@ mod tests {
             .copied()
             .filter(|event| event.as_str().starts_with("mesh."))
             .collect();
-        assert_eq!(mesh_events.len(), 15);
+        assert_eq!(mesh_events.len(), 21);
         let mut global = HooksMap::default();
         for event in &mesh_events {
             global.extend(hooks_map(event.as_str(), &[("watch", "cmd-mesh")]));
