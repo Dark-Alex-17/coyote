@@ -3,6 +3,7 @@
 
 use super::model::{RunEnv, RunId, RunUsage};
 use super::paths::RunsPaths;
+use super::submit::EnvBase;
 use crate::utils::fs::{
     EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all, write_private_atomic,
 };
@@ -35,6 +36,8 @@ pub(crate) struct RunMeta {
     pub(crate) rerun_of: Option<RunId>,
     pub(crate) priority: i32,
     pub(crate) env: RunEnv,
+    #[serde(default, skip_serializing_if = "EnvBase::is_submitter")]
+    pub(crate) env_base: EnvBase,
     /// The process that submitted the run, so it can tell its own runs'
     /// notifications from others'.
     pub(crate) submitter_pid: u32,
@@ -222,7 +225,9 @@ mod tests {
                 inherited: 23,
                 excluded: vec!["ANTHROPIC_API_KEY".to_string()],
                 deferred: vec!["GH_TOKEN=cmd:gh auth token".to_string()],
+                literal_names: Vec::new(),
             },
+            env_base: EnvBase::Submitter,
             submitter_pid: 4242,
             worker: None,
         }
@@ -356,6 +361,30 @@ mod tests {
         assert_eq!(meta.argv, vec!["hi".to_string()]);
         assert_eq!(meta.submitter_pid, 1);
         assert_eq!(meta.worker, None);
+        assert_eq!(meta.env_base, EnvBase::Submitter);
+    }
+
+    #[test]
+    fn an_empty_env_base_round_trips_with_its_literal_names() {
+        let dir = TempDir::new("runs-meta-env-base");
+        let paths = RunsPaths::under(&dir.path);
+        let mut meta = RunMeta {
+            env_base: EnvBase::Empty,
+            ..sample_meta()
+        };
+        meta.env.literal_names = vec!["MODE".to_string()];
+
+        write_meta(&paths, RunId(1), &meta).unwrap();
+
+        assert_eq!(read_meta(&paths, RunId(1)).unwrap(), Some(meta));
+    }
+
+    #[test]
+    fn a_submitter_meta_writes_no_env_base_or_literal_names_key() {
+        let json = serde_json::to_string(&sample_meta()).unwrap();
+
+        assert!(!json.contains("env_base"), "{json}");
+        assert!(!json.contains("literal_names"), "{json}");
     }
 
     #[test]

@@ -312,6 +312,10 @@ async fn queue_run(
     rerun_of: Option<RunId>,
 ) -> Result<Result<(RunRecord, RunsSnapshot), Vec<Outcome>>> {
     let captured = captured_for(request.env_base).await?;
+    let locators = match request.env_base {
+        EnvBase::Submitter => BTreeMap::new(),
+        EnvBase::Empty => paths.locator_envs()?,
+    };
     let (mut engine, _autostart) = Engine::connect_or_start_locked(paths).await?;
     let snapshot = engine.snapshot().await?;
     if !snapshot
@@ -349,7 +353,7 @@ async fn queue_run(
     let stdin = request.stdin;
     let spec = AddSpec {
         run_id: id,
-        envs: engine_envs(captured.stored, request.literal_env),
+        envs: engine_envs(captured.stored, request.literal_env, locators),
         group: request.group,
         label: request.label,
         priority: Some(request.priority),
@@ -388,12 +392,19 @@ async fn captured_for(env_base: EnvBase) -> Result<CapturedEnv> {
     })
 }
 
-/// A literal value wins over a captured one of the same name.
+/// A literal value wins over a captured one of the same name, and a locator
+/// wins over both, so the run's wrapper always finds the runs dir it was
+/// queued in.
 fn engine_envs(
     captured: BTreeMap<String, String>,
     literal_env: BTreeMap<String, String>,
+    locators: BTreeMap<String, String>,
 ) -> HashMap<String, String> {
-    captured.into_iter().chain(literal_env).collect()
+    captured
+        .into_iter()
+        .chain(literal_env)
+        .chain(locators)
+        .collect()
 }
 
 /// Removes the record of a run the daemon did not queue. An add whose answer
@@ -582,9 +593,13 @@ mod tests {
     use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::RunGroup;
     use crate::runs::model::test_support::record;
+    use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use anyhow::anyhow;
     use clap::Parser;
     use serde_json::json;
+    use serial_test::serial;
+
+    const SENTINEL: &str = "RUNS_ENV_SENTINEL";
 
     fn group(name: &str, status: GroupStatus, counts: [usize; 4]) -> GroupSummary {
         GroupSummary {
@@ -650,14 +665,18 @@ mod tests {
     }
 
     #[test]
-    fn the_engine_envs_of_an_empty_base_are_the_literal_ones() {
+    fn the_engine_envs_of_an_empty_base_are_the_literal_ones_and_the_locators() {
         let literal = BTreeMap::from([("MODE".to_string(), "fast".to_string())]);
+        let locators = BTreeMap::from([("COYOTE_CACHE_DIR".to_string(), "/cache".to_string())]);
 
-        let envs = engine_envs(CapturedEnv::default().stored, literal);
+        let envs = engine_envs(CapturedEnv::default().stored, literal, locators);
 
         assert_eq!(
             envs,
-            HashMap::from([("MODE".to_string(), "fast".to_string())])
+            HashMap::from([
+                ("MODE".to_string(), "fast".to_string()),
+                ("COYOTE_CACHE_DIR".to_string(), "/cache".to_string()),
+            ])
         );
     }
 
@@ -669,7 +688,7 @@ mod tests {
         ]);
         let literal = BTreeMap::from([("MODE".to_string(), "fast".to_string())]);
 
-        let envs = engine_envs(captured, literal);
+        let envs = engine_envs(captured, literal, BTreeMap::new());
 
         assert_eq!(
             envs,
@@ -678,6 +697,89 @@ mod tests {
                 ("PATH".to_string(), "/bin".to_string()),
             ])
         );
+    }
+
+    /// The default group is paused so the run stays queued rather than
+    /// starting the test binary as a run.
+    async fn queue_paused(
+        daemon: &TestDaemon,
+        env_base: EnvBase,
+    ) -> (RunId, HashMap<String, String>) {
+        let paths = daemon.paths();
+        let mut engine = Engine::connect(paths).await.unwrap();
+        engine.pause_group("default").await.unwrap();
+        record_test_daemon_version(paths);
+        let meta = RunMeta {
+            prompt: Some("hi".to_string()),
+            cwd: paths.dir().to_path_buf(),
+            ..RunMeta::default()
+        };
+        let request = SubmitRequest {
+            env_base,
+            literal_env: BTreeMap::from([("MODE".to_string(), "literal-value".to_string())]),
+            deferred_env: vec!["TOKEN=cmd:echo hi".to_string()],
+            ..SubmitRequest::from_meta(&meta, None)
+        };
+
+        let (record, _) = queue_run(paths, request, None).await.unwrap().unwrap();
+
+        (record.id, engine.task_envs(record.id).await.unwrap())
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_empty_base_run_reaches_the_engine_with_only_its_literals_and_locators() {
+        let config = TestConfigDirGuard::new("runs-queue-empty");
+        let _sentinel = EnvVarGuard::set(SENTINEL, "leaked");
+        let daemon = TestDaemon::start().await;
+        let paths = daemon.paths();
+
+        let (id, envs) = queue_paused(&daemon, EnvBase::Empty).await;
+
+        let cache = paths.dir().parent().unwrap().to_string_lossy().into_owned();
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("MODE".to_string(), "literal-value".to_string()),
+                ("COYOTE_RUN_ID".to_string(), id.to_string()),
+                ("COYOTE_CACHE_DIR".to_string(), cache),
+                (
+                    "COYOTE_CONFIG_DIR".to_string(),
+                    config.path.to_string_lossy().into_owned()
+                ),
+            ])
+        );
+        let meta = records::read_meta(paths, id).unwrap().unwrap();
+        assert_eq!(meta.env_base, EnvBase::Empty);
+        assert_eq!(meta.env.literal_names, vec!["MODE".to_string()]);
+        assert_eq!(meta.env.deferred, vec!["TOKEN=cmd:echo hi".to_string()]);
+        assert_eq!(meta.env.inherited, 0);
+        let stored = std::fs::read_to_string(
+            paths
+                .dir()
+                .join("records")
+                .join(id.to_string())
+                .join("meta.json"),
+        )
+        .unwrap();
+        assert!(!stored.contains("literal-value"), "{stored}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_submitter_base_run_reaches_the_engine_with_the_captured_env() {
+        let _config = TestConfigDirGuard::new("runs-queue-submitter");
+        let _sentinel = EnvVarGuard::set(SENTINEL, "leaked");
+        let daemon = TestDaemon::start().await;
+
+        let (id, envs) = queue_paused(&daemon, EnvBase::Submitter).await;
+
+        assert_eq!(envs.get(SENTINEL).map(String::as_str), Some("leaked"));
+        assert_eq!(envs.get("MODE").map(String::as_str), Some("literal-value"));
+        let meta = records::read_meta(daemon.paths(), id).unwrap().unwrap();
+        assert_eq!(meta.env_base, EnvBase::Submitter);
+        assert!(meta.env.literal_names.is_empty());
+        assert!(meta.env.inherited > 0);
     }
 
     #[test]
