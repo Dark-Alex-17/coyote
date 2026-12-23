@@ -1,1 +1,1198 @@
 //! The mesh state the area shows, read from the running mesh into plain data.
+#![cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: the frame reads it"))]
+
+use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
+use crate::config::{AppConfig, AppState};
+use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
+use crate::mesh::knocks::KnockRecord;
+use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
+use crate::mesh::pending::{
+    Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,
+};
+use crate::mesh::people::Namer;
+use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
+use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, TrustStore, trust_label};
+use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
+use crate::supervisor::mailbox::EnvelopePayload;
+
+use rns_transport::hash::AddressHash;
+use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// A user, by identity hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct UserId(String);
+
+/// A session, by destination hash.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct SessionId(String);
+
+/// A peer message, by the id it carries.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub(crate) struct MessageId(String);
+
+impl UserId {
+    pub(crate) fn new(hash: &str) -> Self {
+        Self(hash.to_ascii_lowercase())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn short(&self) -> &str {
+        short(&self.0)
+    }
+}
+
+impl SessionId {
+    pub(crate) fn new(hash: &str) -> Self {
+        Self(hash.to_ascii_lowercase())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+
+    pub(crate) fn short(&self) -> &str {
+        short(&self.0)
+    }
+}
+
+impl MessageId {
+    pub(crate) fn new(id: &str) -> Self {
+        Self(id.to_string())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+/// What a request is filed under: an escalated question or access request by its
+/// message id, a knock by the session that knocked.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) enum RequestKey {
+    Inbound(MessageId),
+    Knock(SessionId),
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct MeshView {
+    pub(crate) on: bool,
+    pub(crate) me: Me,
+    /// Every session `received`, `requests` and `sent` name is among these.
+    pub(crate) people: Vec<Person>,
+    /// Oldest first, as the inbox holds them.
+    pub(crate) received: Vec<Received>,
+    /// Newest first.
+    pub(crate) requests: Vec<Request>,
+    /// Newest first.
+    pub(crate) sent: Vec<Sent>,
+    pub(crate) shares: Shares,
+}
+
+impl MeshView {
+    /// The sessions heard recently enough to count as online; agrees with
+    /// `online_count` read at the same moment.
+    pub(crate) fn online(&self) -> usize {
+        self.sessions()
+            .filter(|(_, session)| session.presence == Presence::Online)
+            .count()
+    }
+
+    pub(crate) fn session(&self, id: &SessionId) -> Option<(&Person, &Session)> {
+        self.sessions().find(|(_, session)| session.id == *id)
+    }
+
+    fn sessions(&self) -> impl Iterator<Item = (&Person, &Session)> {
+        self.people
+            .iter()
+            .flat_map(|person| person.sessions.iter().map(move |session| (person, session)))
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Me {
+    /// `None` while the mesh is off.
+    pub(crate) this: Option<ThisSession>,
+    pub(crate) envoy: Envoy,
+    pub(crate) settings: Vec<Setting>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ThisSession {
+    pub(crate) id: SessionId,
+    pub(crate) user: UserId,
+    pub(crate) name: String,
+    pub(crate) display_name: Option<String>,
+    /// The card trusted peers are served.
+    pub(crate) card: Card,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Envoy {
+    pub(crate) brief_mode: MeshBrief,
+    /// The note the user wrote for the envoy.
+    pub(crate) note: Option<String>,
+    /// The brief as peers are served it.
+    pub(crate) brief: Option<String>,
+    pub(crate) memory: EnvoyMemory,
+    pub(crate) hands_off_after_secs: u64,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum EnvoyMemory {
+    #[default]
+    Off,
+    On {
+        conversations: usize,
+        users: usize,
+    },
+    Unreadable,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Setting {
+    pub(crate) key: String,
+    pub(crate) value: String,
+}
+
+/// Where a session stands with you; the declaration order is the order the trees
+/// group sessions in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub(crate) enum Standing {
+    Me,
+    Trusted,
+    Known,
+    Untrusted,
+    Blocked,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Presence {
+    ThisSession,
+    Online,
+    /// Not heard for `PEER_STALE_AFTER`.
+    Quiet,
+    /// Said goodbye.
+    Left,
+    /// Known from the trust list or a message, but absent from the peer table.
+    Unheard,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Person {
+    pub(crate) id: UserId,
+    pub(crate) name: String,
+    /// Trusted for every session, present and future.
+    pub(crate) every_session: bool,
+    pub(crate) sessions: Vec<Session>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Session {
+    pub(crate) id: SessionId,
+    pub(crate) name: String,
+    pub(crate) standing: Standing,
+    pub(crate) presence: Presence,
+    pub(crate) last_heard: Option<SystemTime>,
+    pub(crate) left_at: Option<SystemTime>,
+    pub(crate) hops: Option<u8>,
+    /// The last card the session answered with.
+    pub(crate) card: Option<Card>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Card {
+    pub(crate) activity: Activity,
+    pub(crate) since: Option<SystemTime>,
+    pub(crate) objective: Option<String>,
+    pub(crate) repo: Option<Repo>,
+    pub(crate) todo: Option<Todo>,
+    pub(crate) about: Option<String>,
+    /// By the serving session's clock; `None` past what a time can hold.
+    pub(crate) served_at: Option<SystemTime>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Activity {
+    Idle,
+    Working,
+    Unknown,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Repo {
+    pub(crate) name: String,
+    pub(crate) branch: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Todo {
+    pub(crate) goal: Option<String>,
+    pub(crate) done: u32,
+    pub(crate) total: u32,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Received {
+    pub(crate) id: MessageId,
+    pub(crate) from: SessionId,
+    pub(crate) kind: MessageKind,
+    pub(crate) text: String,
+    /// When it landed here.
+    pub(crate) at: SystemTime,
+    /// Not yet shown to you.
+    pub(crate) new: bool,
+    pub(crate) model_unread: bool,
+    /// What your envoy answered, for a question it answered.
+    pub(crate) envoy_reply: Option<String>,
+    pub(crate) via_mailbox: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MessageKind {
+    Message,
+    Question,
+    Reply,
+    Bulletin,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Request {
+    pub(crate) key: RequestKey,
+    pub(crate) from: SessionId,
+    pub(crate) at: SystemTime,
+    pub(crate) kind: RequestKind,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum RequestKind {
+    /// A question your envoy passed to you, with what it asked you about it.
+    Question {
+        text: String,
+        envoy_question: String,
+    },
+    Files {
+        paths: Vec<String>,
+        reason: String,
+    },
+    Contact {
+        intro: Option<String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Sent {
+    pub(crate) id: MessageId,
+    pub(crate) to: SessionId,
+    pub(crate) kind: SentKind,
+    pub(crate) text: String,
+    pub(crate) at: SystemTime,
+    pub(crate) gives_up_at: Option<SystemTime>,
+    pub(crate) state: SentState,
+    pub(crate) answer: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SentKind {
+    Question,
+    Message,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SentState {
+    Open,
+    /// The other side's human has been asked.
+    Escalated,
+    Answered,
+}
+
+#[derive(Debug, Clone, Default, PartialEq)]
+pub(crate) struct Shares {
+    /// Global file first, each in file order; empty while a file is refused.
+    pub(crate) rules: Vec<ShareRule>,
+    pub(crate) builtin_deny: &'static [&'static str],
+    pub(crate) global_file: Option<PathBuf>,
+    pub(crate) workspace_file: Option<PathBuf>,
+    /// Why nothing is shared, when a share file could not be read.
+    pub(crate) refusal: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShareRule {
+    pub(crate) layer: ShareLayer,
+    pub(crate) kind: ShareKind,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ShareLayer {
+    Global,
+    Workspace,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShareKind {
+    Allow { pattern: String, with: ShareWith },
+    Deny { pattern: String },
+    Override { path: String },
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum ShareWith {
+    EveryTrusted,
+    User(UserId),
+    Session(SessionId),
+    /// A hash no known user or session carries, as written.
+    Unknown(String),
+}
+
+/// Reads the mesh as it stands without changing it: no read mark moves and no
+/// store is pruned. The file reads run off the async runtime.
+pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
+    let config = Arc::clone(&app.config);
+    let Some(runtime) = app.mesh.get() else {
+        return Ok(off_view(&config));
+    };
+    let peers = runtime.listed_peers();
+    let wanted: Vec<_> = peers.iter().filter_map(listed_destination).collect();
+    let routed = runtime.routed(&wanted).await;
+    let slot = Arc::clone(&app.mesh);
+    tokio::task::spawn_blocking(move || {
+        on_view(&slot, &runtime, &config, &peers, &routed, SystemTime::now())
+    })
+    .await?
+}
+
+/// The sessions online now, by the same rule as `MeshView::online`, read without
+/// copying the peer table.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: footer count"))]
+pub(crate) fn online_count(slot: &MeshSlot) -> usize {
+    let Some(runtime) = slot.get() else {
+        return 0;
+    };
+    let own = runtime.current_destination_hash();
+    let now = SystemTime::now();
+    runtime.count_peers_matching(|peer| is_online_peer(peer, &own, now))
+}
+
+/// The patterns no share file can open, listed beside the rules.
+pub(crate) fn builtin_denies() -> &'static [&'static str] {
+    builtin_deny_list()
+}
+
+fn presence_of(peer: &PeerRecord, now: SystemTime) -> Presence {
+    if peer.left_at.is_some() {
+        Presence::Left
+    } else if peer.is_stale(now) {
+        Presence::Quiet
+    } else {
+        Presence::Online
+    }
+}
+
+/// Every standing counts: online says the session is there, not that you trust it.
+fn is_online_peer(peer: &PeerRecord, own_destination: &str, now: SystemTime) -> bool {
+    !peer.destination_hash.eq_ignore_ascii_case(own_destination)
+        && presence_of(peer, now) == Presence::Online
+}
+
+fn off_view(config: &AppConfig) -> MeshView {
+    let mut view = MeshView::default();
+    view.me.envoy.brief_mode = config.mesh.brief;
+    view.me.settings = settings_of(&config.mesh);
+    view
+}
+
+pub(crate) fn settings_of(mesh: &MeshConfig) -> Vec<Setting> {
+    mesh_settings_rows(mesh)
+        .into_iter()
+        .map(|(key, value)| Setting { key, value })
+        .collect()
+}
+
+/// What every row is named and judged by, read once per load.
+struct Lookup<'a> {
+    namer: Namer,
+    trust: Arc<TrustStore>,
+    own_identity: &'a str,
+    own_destination: String,
+}
+
+impl Lookup<'_> {
+    /// Your own identity is `Me` whatever the list says; anyone else stands where the
+    /// trust column would show them.
+    fn standing(&self, identity: &str, destination: &str) -> Standing {
+        if identity.eq_ignore_ascii_case(self.own_identity) {
+            return Standing::Me;
+        }
+        let label = trust_label(
+            self.trust.authorize(identity, destination),
+            self.trust.identity_standing(identity),
+        );
+        let standings = [
+            Standing::Trusted,
+            Standing::Known,
+            Standing::Untrusted,
+            Standing::Blocked,
+            Standing::Blocked,
+        ];
+        TRUST_LABELS
+            .iter()
+            .zip(standings)
+            .find_map(|(known, standing)| (*known == label).then_some(standing))
+            .unwrap_or(Standing::Untrusted)
+    }
+
+    fn unheard(&self, identity: &str, destination: &str) -> Session {
+        Session {
+            id: SessionId::new(destination),
+            name: self.namer.session(Some(identity), destination),
+            standing: self.standing(identity, destination),
+            presence: Presence::Unheard,
+            last_heard: None,
+            left_at: None,
+            hops: None,
+            card: None,
+        }
+    }
+
+    /// Adds `session` under the person `identity` names, who is added when new.
+    fn file(&self, people: &mut Vec<Person>, identity: &str, session: Session) {
+        let id = UserId::new(identity);
+        match people.iter_mut().find(|person| person.id == id) {
+            Some(person) => person.sessions.push(session),
+            None => people.push(Person {
+                id,
+                name: self.namer.user(Some(identity)),
+                every_session: self.trust.identity_standing(identity)
+                    == IdentityStanding::Trusted {
+                        all_destinations: true,
+                    },
+                sessions: vec![session],
+            }),
+        }
+    }
+}
+
+fn on_view(
+    slot: &Arc<MeshSlot>,
+    runtime: &MeshRuntime,
+    config: &AppConfig,
+    peers: &[PeerRecord],
+    routed: &HashMap<AddressHash, u8>,
+    now: SystemTime,
+) -> anyhow::Result<MeshView> {
+    let lookup = Lookup {
+        namer: runtime.namer(),
+        trust: runtime.trust(),
+        own_identity: runtime.fingerprint(),
+        own_destination: runtime.current_destination_hash(),
+    };
+    let me = read_me(slot, runtime, config, &lookup, now);
+    let mut people = Vec::new();
+    if let Some(this) = &me.this {
+        lookup.file(&mut people, lookup.own_identity, this_row(this));
+    }
+    read_people(&mut people, runtime, &lookup, peers, routed, now);
+
+    let inbound = match slot.inbound_store() {
+        Some(store) => store.list(now)?,
+        None => Vec::new(),
+    };
+    let knocks = runtime.pending_knocks(now)?;
+    let entries = slot.peer_inbox().peek();
+    let correlations = slot.correlations().list();
+    let mut mentioned: Vec<(&String, &String)> = Vec::new();
+    for record in &inbound {
+        mentioned.push((&record.peer_identity, &record.peer_destination));
+    }
+    for knock in &knocks {
+        mentioned.push((&knock.identity_hash, &knock.destination_hash));
+    }
+    for record in correlations.iter().map(|entry| &entry.record) {
+        mentioned.push((&record.peer_identity, &record.peer_destination));
+    }
+    for entry in &entries {
+        if let EnvelopePayload::Peer(message) = &entry.envelope.payload
+            && !slot.is_from_self(message)
+        {
+            mentioned.push((&message.source_identity, &message.source_destination));
+        }
+    }
+    add_unlisted(&mut people, &mentioned, &lookup);
+
+    let waiting: HashSet<&str> = inbound.iter().map(|record| record.id.as_str()).collect();
+    let received = received_rows(entries, |message| slot.is_from_self(message), &waiting);
+    let requests = requests_of(inbound, knocks, now);
+    let sent = correlations
+        .into_iter()
+        .map(|entry| sent_of(entry, now))
+        .collect();
+    let shares = read_shares(slot, config, &people);
+    Ok(MeshView {
+        on: true,
+        me,
+        people,
+        received,
+        requests,
+        sent,
+        shares,
+    })
+}
+
+fn read_me(
+    slot: &Arc<MeshSlot>,
+    runtime: &MeshRuntime,
+    config: &AppConfig,
+    lookup: &Lookup<'_>,
+    now: SystemTime,
+) -> Me {
+    let source: Arc<dyn CardSource> = slot.clone();
+    let card = StatusHandler::new(Arc::downgrade(&source)).card(now);
+    let (identity, destination) = (lookup.own_identity, &lookup.own_destination);
+    let this = ThisSession {
+        id: SessionId::new(destination),
+        user: UserId::new(identity),
+        name: lookup.namer.session(Some(identity), destination),
+        display_name: runtime.display_name().map(str::to_string),
+        card: card_of(&card),
+    };
+    let envoy = Envoy {
+        brief_mode: config.mesh.brief,
+        note: slot.user_brief().map(|note| note.to_string()),
+        brief: slot.brief().map(|brief| brief.text.clone()),
+        memory: envoy_memory_of(runtime.envoy_memory().map(|store| store.stats())),
+        hands_off_after_secs: config.mesh.envoy_escalation_timeout,
+    };
+    Me {
+        this: Some(this),
+        envoy,
+        settings: settings_of(&config.mesh),
+    }
+}
+
+fn this_row(this: &ThisSession) -> Session {
+    Session {
+        id: this.id.clone(),
+        name: this.name.clone(),
+        standing: Standing::Me,
+        presence: Presence::ThisSession,
+        last_heard: None,
+        left_at: None,
+        hops: None,
+        card: Some(this.card.clone()),
+    }
+}
+
+/// Every heard row, then each trusted, denied or blocked session the table no longer
+/// holds as unheard.
+fn read_people(
+    people: &mut Vec<Person>,
+    runtime: &MeshRuntime,
+    lookup: &Lookup<'_>,
+    peers: &[PeerRecord],
+    routed: &HashMap<AddressHash, u8>,
+    now: SystemTime,
+) {
+    for peer in peers {
+        let (identity, destination) = (&peer.identity_hash, &peer.destination_hash);
+        let session = Session {
+            id: SessionId::new(destination),
+            name: lookup.namer.session(Some(identity), destination),
+            standing: lookup.standing(identity, destination),
+            presence: presence_of(peer, now),
+            last_heard: Some(peer.last_seen),
+            left_at: peer.left_at,
+            hops: listed_destination(peer).and_then(|hash| routed.get(&hash).copied()),
+            card: runtime.last_card(destination).as_ref().map(card_of),
+        };
+        lookup.file(people, identity, session);
+    }
+    for record in lookup.trust.records() {
+        let Some(identity) = record.identity.as_deref() else {
+            continue;
+        };
+        if record.tier != Tier::Destination
+            || record.hash.eq_ignore_ascii_case(&lookup.own_destination)
+            || knows_session(people, &record.hash)
+        {
+            continue;
+        }
+        lookup.file(people, identity, lookup.unheard(identity, &record.hash));
+    }
+}
+
+/// Files every session a list names that `people` lacks, as unheard.
+fn add_unlisted(people: &mut Vec<Person>, mentioned: &[(&String, &String)], lookup: &Lookup<'_>) {
+    for (identity, destination) in mentioned {
+        if destination.is_empty() || knows_session(people, destination) {
+            continue;
+        }
+        lookup.file(people, identity, lookup.unheard(identity, destination));
+    }
+}
+
+fn knows_session(people: &[Person], destination: &str) -> bool {
+    let id = SessionId::new(destination);
+    people
+        .iter()
+        .any(|person| person.sessions.iter().any(|session| session.id == id))
+}
+
+/// The human's inbox rows. A reply this session's envoy filed rides on the question
+/// it answers, and a question still waiting as a request is left to that request.
+fn received_rows(
+    entries: Vec<PeekedEntry>,
+    is_from_self: impl Fn(&PeerMessage) -> bool,
+    waiting: &HashSet<&str>,
+) -> Vec<Received> {
+    let mut rows: Vec<Received> = Vec::new();
+    let mut envoy_replies = Vec::new();
+    for entry in entries {
+        let EnvelopePayload::Peer(message) = entry.envelope.payload else {
+            continue;
+        };
+        let message = *message;
+        if is_from_self(&message) {
+            if let Some(question) = message.in_reply_to {
+                envoy_replies.push((question, message.content));
+            }
+            continue;
+        }
+        if waiting.contains(message.message_id.as_str()) {
+            continue;
+        }
+        rows.push(Received {
+            id: MessageId::new(&message.message_id),
+            from: SessionId::new(&message.source_destination),
+            kind: match message.kind {
+                PeerKind::Message => MessageKind::Message,
+                PeerKind::Ask => MessageKind::Question,
+                PeerKind::Reply => MessageKind::Reply,
+                PeerKind::Bulletin => MessageKind::Bulletin,
+            },
+            text: message.content,
+            at: SystemTime::from(entry.envelope.timestamp),
+            new: entry.new,
+            model_unread: entry.unread_by_model,
+            envoy_reply: None,
+            via_mailbox: message.via == PeerVia::StoreAndForward,
+        });
+    }
+    for (question, reply) in envoy_replies {
+        if let Some(row) = rows.iter_mut().find(|row| row.id.as_str() == question) {
+            row.envoy_reply = Some(reply);
+        }
+    }
+    rows
+}
+
+/// Stored times passed the store's own check on the way in, so `now` stands in only
+/// for a time that cannot be read.
+fn requests_of(
+    inbound: Vec<InboundRecord>,
+    knocks: Vec<KnockRecord>,
+    now: SystemTime,
+) -> Vec<Request> {
+    let inbound = inbound.into_iter().map(|record| Request {
+        key: RequestKey::Inbound(MessageId::new(&record.id)),
+        from: SessionId::new(&record.peer_destination),
+        at: record.received_at.time().unwrap_or(now),
+        kind: match record.kind {
+            InboundKind::Question => RequestKind::Question {
+                text: record.question,
+                envoy_question: record.envoy_question,
+            },
+            InboundKind::Access => RequestKind::Files {
+                paths: record.paths,
+                reason: record.reason,
+            },
+        },
+    });
+    let knocks = knocks.into_iter().map(|knock| Request {
+        key: RequestKey::Knock(SessionId::new(&knock.destination_hash)),
+        from: SessionId::new(&knock.destination_hash),
+        at: knock.received_at.time().unwrap_or(now),
+        kind: RequestKind::Contact { intro: knock.intro },
+    });
+    let mut requests: Vec<Request> = inbound.chain(knocks).collect();
+    requests.sort_by(|a, b| b.at.cmp(&a.at));
+    requests
+}
+
+fn sent_of(entry: Correlation, now: SystemTime) -> Sent {
+    let record = entry.record;
+    Sent {
+        id: MessageId::new(&record.id),
+        to: SessionId::new(&record.peer_destination),
+        kind: match record.kind {
+            CorrelationKind::Ask => SentKind::Question,
+            CorrelationKind::Message => SentKind::Message,
+        },
+        text: record.question,
+        at: record.sent_at.time().unwrap_or(now),
+        gives_up_at: record.timeout_at.time(),
+        state: match record.state {
+            PendingState::Open => SentState::Open,
+            PendingState::Escalated => SentState::Escalated,
+            PendingState::Answered => SentState::Answered,
+        },
+        answer: entry.reply.or(record.reply).map(|reply| reply.content),
+    }
+}
+
+fn card_of(card: &StatusCard) -> Card {
+    Card {
+        activity: match card.state.code {
+            STATE_IDLE => Activity::Idle,
+            STATE_WORKING => Activity::Working,
+            _ => Activity::Unknown,
+        },
+        since: card.state.since_secs.and_then(unix_time),
+        objective: card.objective.clone(),
+        repo: card.repo.as_ref().map(|repo| Repo {
+            name: repo.name.clone(),
+            branch: repo.branch.clone(),
+        }),
+        todo: card.todo.as_ref().map(|todo| Todo {
+            goal: todo.goal.clone(),
+            done: todo.done,
+            total: todo.total,
+        }),
+        about: card.about.clone(),
+        served_at: unix_time(card.served_at_secs),
+    }
+}
+
+/// A card's seconds come from a peer unclamped, so one past what a time holds is none.
+fn unix_time(secs: u64) -> Option<SystemTime> {
+    UNIX_EPOCH.checked_add(Duration::from_secs(secs))
+}
+
+fn envoy_memory_of<E>(stats: Option<Result<(usize, usize), E>>) -> EnvoyMemory {
+    match stats {
+        None => EnvoyMemory::Off,
+        Some(Ok((conversations, users))) => EnvoyMemory::On {
+            conversations,
+            users,
+        },
+        Some(Err(_)) => EnvoyMemory::Unreadable,
+    }
+}
+
+/// With no share root yet, as before the first turn, only the built-in denies are known.
+fn read_shares(slot: &MeshSlot, config: &AppConfig, people: &[Person]) -> Shares {
+    let builtin_deny = builtin_denies();
+    let Some((_, locations)) = slot.share_locations(|| config.mesh.fetch.inbox_dir()) else {
+        return Shares {
+            builtin_deny,
+            ..Shares::default()
+        };
+    };
+    let global_file = Some(locations.global.clone());
+    let workspace_file = Some(locations.workspace.clone());
+    let (set, _warning) = ShareSet::load_quietly(locations);
+    Shares {
+        rules: set
+            .entries()
+            .into_iter()
+            .map(|entry| share_rule_of(entry, people))
+            .collect(),
+        builtin_deny,
+        global_file,
+        workspace_file,
+        refusal: set.refusal().map(str::to_string),
+    }
+}
+
+fn share_rule_of(entry: RawEntry, people: &[Person]) -> ShareRule {
+    let layer = match entry.layer {
+        Layer::Global => ShareLayer::Global,
+        Layer::Workspace => ShareLayer::Workspace,
+    };
+    let kind = match entry.kind {
+        RawKind::Allow { pattern, peer } => ShareKind::Allow {
+            pattern,
+            with: peer.map_or(ShareWith::EveryTrusted, |hash| share_with(hash, people)),
+        },
+        RawKind::Deny { pattern } => ShareKind::Deny { pattern },
+        RawKind::Override { path } => ShareKind::Override { path },
+    };
+    ShareRule { layer, kind }
+}
+
+/// An allow names a user or a session by hash; which one is told by who carries it.
+fn share_with(hash: String, people: &[Person]) -> ShareWith {
+    let user = UserId::new(&hash);
+    if people.iter().any(|person| person.id == user) {
+        return ShareWith::User(user);
+    }
+    if knows_session(people, &hash) {
+        return ShareWith::Session(SessionId::new(&hash));
+    }
+    ShareWith::Unknown(hash)
+}
+
+#[cfg(test)]
+mod live_tests;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::PEER_STALE_AFTER;
+    use crate::mesh::Rfc3339;
+    use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_UNKNOWN};
+    use crate::mesh::message::PeerInbox;
+    use crate::mesh::pending::PendingRecord;
+    use crate::mesh::test_support::TrustList;
+    use std::collections::BTreeSet;
+
+    fn at(secs: u64) -> SystemTime {
+        UNIX_EPOCH + Duration::from_secs(secs)
+    }
+
+    fn hash(byte: &str) -> String {
+        byte.repeat(16)
+    }
+
+    fn peer(destination: &str, last_seen: SystemTime) -> PeerRecord {
+        PeerRecord {
+            destination_hash: destination.to_string(),
+            identity_hash: hash("ee"),
+            name_hash: String::new(),
+            public_key: None,
+            display_name: None,
+            protocol_version: 1,
+            compatibility: Default::default(),
+            retired_hops: None,
+            first_seen: last_seen,
+            last_seen,
+            left_at: None,
+            served_instances: BTreeSet::new(),
+        }
+    }
+
+    fn lookup(own_identity: &str, trust: Arc<TrustStore>) -> Lookup<'_> {
+        Lookup {
+            namer: Namer::default(),
+            trust,
+            own_identity,
+            own_destination: hash("00"),
+        }
+    }
+
+    #[test]
+    fn presence_is_left_then_quiet_then_online() {
+        let now = at(1_000_000);
+        let fresh = now - PEER_STALE_AFTER + Duration::from_secs(1);
+        let future = now + Duration::from_secs(60);
+        assert_eq!(presence_of(&peer("a", fresh), now), Presence::Online);
+        let stale = now - PEER_STALE_AFTER;
+        assert_eq!(presence_of(&peer("a", stale), now), Presence::Quiet);
+        assert_eq!(presence_of(&peer("a", future), now), Presence::Online);
+        let mut left = peer("a", now);
+        left.left_at = Some(now);
+        assert_eq!(presence_of(&left, now), Presence::Left);
+    }
+
+    #[test]
+    fn standing_follows_the_trust_list_and_your_own_identity_is_me() {
+        let (me, trusted, known, blocked_user) = (hash("01"), hash("02"), hash("03"), hash("04"));
+        let (trusted_at, known_at, denied_at) = (hash("a2"), hash("a3"), hash("a5"));
+        let (trust, _tmp) = TrustList::default()
+            .destination(&trusted_at, &trusted)
+            .identity(&known, false)
+            .deny(&denied_at)
+            .block(&blocked_user)
+            .open("view-standing");
+        let lookup = lookup(&me, trust);
+        let cases = [
+            (&me, &hash("a1"), Standing::Me),
+            (&trusted, &trusted_at, Standing::Trusted),
+            (&known, &known_at, Standing::Known),
+            (&hash("09"), &hash("a9"), Standing::Untrusted),
+            (&hash("06"), &denied_at, Standing::Blocked),
+            (&blocked_user, &hash("a4"), Standing::Blocked),
+        ];
+        for (identity, destination, want) in cases {
+            assert_eq!(lookup.standing(identity, destination), want, "{identity}");
+        }
+    }
+
+    #[test]
+    fn is_online_peer_skips_this_session_and_counts_every_standing() {
+        let now = at(1_000_000);
+        let own = hash("00");
+        assert!(!is_online_peer(&peer(&own, now), &own, now));
+        let shouted = peer(&own.to_ascii_uppercase(), now);
+        assert!(!is_online_peer(&shouted, &own, now));
+        assert!(is_online_peer(&peer(&hash("0a"), now), &own, now));
+        let quiet = peer(&hash("0b"), now - PEER_STALE_AFTER);
+        assert!(!is_online_peer(&quiet, &own, now));
+    }
+
+    #[tokio::test]
+    async fn with_the_mesh_off_a_load_reads_only_config_and_nobody_is_online() {
+        let app = AppState::test_default();
+        let view = load(&app).await.unwrap();
+        assert!(!view.on && view.me.this.is_none());
+        assert!(view.people.is_empty() && view.received.is_empty());
+        assert!(view.requests.is_empty() && view.sent.is_empty());
+        assert_eq!(view.shares, Shares::default());
+        assert_eq!(view.me.envoy.brief_mode, MeshBrief::default());
+        let rows = mesh_settings_rows(&MeshConfig::default());
+        assert_eq!(view.me.settings.len(), rows.len());
+        assert_eq!(online_count(&app.mesh), 0);
+    }
+
+    fn delivered(id: &str, kind: PeerKind) -> PeerMessage {
+        PeerMessage::fixture()
+            .with_message_id(id)
+            .with_kind(kind)
+            .with_source_destination(hash("b1"))
+    }
+
+    fn peeked(messages: Vec<PeerMessage>) -> Vec<PeekedEntry> {
+        let inbox = PeerInbox::default();
+        for message in messages {
+            inbox.deliver(message);
+        }
+        inbox.peek()
+    }
+
+    #[test]
+    fn received_pairs_envoy_replies_and_leaves_waiting_questions_to_requests() {
+        let reply = PeerMessage::fixture()
+            .with_message_id("r1")
+            .with_kind(PeerKind::Reply)
+            .with_in_reply_to(Some("q1".to_string()))
+            .with_content("not today");
+        let entries = peeked(vec![
+            delivered("q1", PeerKind::Ask),
+            reply.clone(),
+            delivered("q2", PeerKind::Ask),
+            delivered("b1", PeerKind::Bulletin),
+        ]);
+        let waiting = HashSet::from(["q2"]);
+        let rows = received_rows(entries, |message| *message == reply, &waiting);
+        let kinds: Vec<_> = rows.iter().map(|row| (row.id.as_str(), row.kind)).collect();
+        assert_eq!(
+            kinds,
+            [("q1", MessageKind::Question), ("b1", MessageKind::Bulletin)]
+        );
+        assert_eq!(rows[0].envoy_reply.as_deref(), Some("not today"));
+        assert!(rows.iter().all(|row| row.new && row.model_unread));
+        assert_eq!(rows[0].from, SessionId::new(&hash("b1")));
+    }
+
+    #[test]
+    fn reading_received_moves_neither_mark() {
+        let slot = MeshSlot::default();
+        let inbox = slot.peer_inbox();
+        inbox.deliver(delivered("m1", PeerKind::Message));
+        let read = || received_rows(inbox.peek(), |_| false, &HashSet::new());
+        assert_eq!((read().len(), read().len()), (1, 1));
+        let view = inbox.human_view();
+        assert_eq!((view.unseen, view.unread_by_model), (1, 1));
+    }
+
+    fn inbound(id: &str, kind: InboundKind, received: u64) -> InboundRecord {
+        InboundRecord {
+            version: 3,
+            id: id.to_string(),
+            peer_destination: hash("c1"),
+            peer_identity: hash("c2"),
+            thread: "t".to_string(),
+            question: "may I?".to_string(),
+            envoy_question: "let them?".to_string(),
+            received_at: Rfc3339::at(at(received)),
+            kind,
+            paths: vec!["docs/a.md".to_string()],
+            reason: "to read".to_string(),
+            session_thread: String::new(),
+        }
+    }
+
+    #[test]
+    fn requests_map_questions_access_and_knocks_newest_first() {
+        let knock = KnockRecord {
+            version: 1,
+            received_at: Rfc3339::at(at(300)),
+            identity_hash: hash("d2"),
+            destination_hash: hash("d1"),
+            name_hash: String::new(),
+            display_name: None,
+            intro: Some("hello".to_string()),
+            hops: 0,
+        };
+        let requests = requests_of(
+            vec![
+                inbound("q", InboundKind::Question, 100),
+                inbound("f", InboundKind::Access, 200),
+            ],
+            vec![knock],
+            at(1_000),
+        );
+        let keys: Vec<_> = requests.iter().map(|request| request.key.clone()).collect();
+        assert_eq!(
+            keys,
+            [
+                RequestKey::Knock(SessionId::new(&hash("d1"))),
+                RequestKey::Inbound(MessageId::new("f")),
+                RequestKey::Inbound(MessageId::new("q")),
+            ]
+        );
+        assert_eq!(requests[0].at, at(300));
+        let contact = &requests[0].kind;
+        assert!(matches!(contact, RequestKind::Contact { intro: Some(_) }));
+        assert!(matches!(&requests[1].kind, RequestKind::Files { paths, .. } if paths.len() == 1));
+        assert!(matches!(&requests[2].kind, RequestKind::Question { .. }));
+        assert_eq!(requests[2].from, SessionId::new(&hash("c1")));
+    }
+
+    #[test]
+    fn sent_maps_kind_state_timeout_and_answer() {
+        let record = PendingRecord {
+            version: 1,
+            id: "s1".to_string(),
+            peer_destination: hash("e1"),
+            peer_identity: hash("e2"),
+            thread: "s1".to_string(),
+            question: "when?".to_string(),
+            sent_at: Rfc3339::at(at(100)),
+            timeout_at: Rfc3339::at(at(500)),
+            state: PendingState::Answered,
+            reply: None,
+            kind: CorrelationKind::Ask,
+        };
+        let reply = Some(PeerMessage::fixture().with_content("Friday"));
+        let sent = sent_of(Correlation { record, reply }, at(1_000));
+        let want = (SentKind::Question, SentState::Answered);
+        assert_eq!((sent.kind, sent.state), want);
+        assert_eq!((sent.at, sent.gives_up_at), (at(100), Some(at(500))));
+        assert_eq!(sent.answer.as_deref(), Some("Friday"));
+        assert_eq!(sent.to, SessionId::new(&hash("e1")));
+    }
+
+    fn status_card(code: u64) -> StatusCard {
+        StatusCard {
+            display_name: None,
+            session: None,
+            person_name: None,
+            objective: Some("ship".to_string()),
+            state: CardState {
+                code,
+                since_secs: Some(100),
+            },
+            repo: Some(CardRepo {
+                name: "coyote".to_string(),
+                branch: None,
+            }),
+            todo: Some(CardTodo {
+                goal: None,
+                done: 2,
+                total: 5,
+            }),
+            about: None,
+            caps: Vec::new(),
+            snapshot_age_secs: None,
+            served_at_secs: 200,
+        }
+    }
+
+    #[test]
+    fn card_maps_each_state_code_and_its_times() {
+        for (code, want) in [
+            (STATE_IDLE, Activity::Idle),
+            (STATE_WORKING, Activity::Working),
+            (STATE_UNKNOWN, Activity::Unknown),
+            (99, Activity::Unknown),
+        ] {
+            assert_eq!(card_of(&status_card(code)).activity, want, "{code}");
+        }
+        let card = card_of(&status_card(STATE_WORKING));
+        assert_eq!((card.since, card.served_at), (Some(at(100)), Some(at(200))));
+        assert_eq!(card.todo.map(|todo| (todo.done, todo.total)), Some((2, 5)));
+        assert_eq!(card.repo.map(|repo| repo.name), Some("coyote".to_string()));
+        let mut far = status_card(STATE_IDLE);
+        far.served_at_secs = u64::MAX;
+        assert_eq!(card_of(&far).served_at, None);
+    }
+
+    #[test]
+    fn a_share_rule_keeps_its_layer_and_names_who_it_is_shared_with() {
+        let me = hash("01");
+        let (trust, _tmp) = TrustList::default().open("view-shares");
+        let (user, session) = (hash("f1"), hash("f2"));
+        let mut people = Vec::new();
+        add_unlisted(&mut people, &[(&user, &session)], &lookup(&me, trust));
+        let allow = |peer: Option<String>| RawEntry {
+            layer: Layer::Workspace,
+            kind: RawKind::Allow {
+                pattern: "docs/**".to_string(),
+                peer,
+            },
+        };
+        let with = |entry| match share_rule_of(entry, &people).kind {
+            ShareKind::Allow { with, .. } => with,
+            other => panic!("not an allow: {other:?}"),
+        };
+        let rule = share_rule_of(allow(None), &people);
+        assert_eq!(rule.layer, ShareLayer::Workspace);
+        let session_id = SessionId::new(&session);
+        let cases = [
+            (None, ShareWith::EveryTrusted),
+            (Some(user.clone()), ShareWith::User(UserId::new(&user))),
+            (Some(session.clone()), ShareWith::Session(session_id)),
+            (Some(hash("f3")), ShareWith::Unknown(hash("f3"))),
+        ];
+        for (peer, want) in cases {
+            assert_eq!(with(allow(peer)), want);
+        }
+    }
+
+    #[test]
+    fn envoy_memory_maps_off_counts_and_unreadable() {
+        assert_eq!(envoy_memory_of::<()>(None), EnvoyMemory::Off);
+        let counted = EnvoyMemory::On {
+            conversations: 7,
+            users: 3,
+        };
+        assert_eq!(envoy_memory_of::<()>(Some(Ok((7, 3)))), counted);
+        assert_eq!(envoy_memory_of(Some(Err(()))), EnvoyMemory::Unreadable);
+    }
+
+    #[test]
+    fn every_session_a_list_names_is_in_people() {
+        let me = hash("01");
+        let (trust, _tmp) = TrustList::default().open("view-unlisted");
+        let lookup = lookup(&me, trust);
+        let (stranger, stranger_at, mine_at) = (hash("07"), hash("b7"), hash("b1"));
+        let (known, known_at, none) = (hash("f1"), hash("f2"), String::new());
+        let mut people = Vec::new();
+        let mentioned = [
+            (&known, &known_at),
+            (&stranger, &stranger_at),
+            (&stranger, &stranger_at),
+            (&me, &mine_at),
+            (&stranger, &none),
+        ];
+        add_unlisted(&mut people, &mentioned, &lookup);
+        let view = MeshView {
+            people,
+            ..MeshView::default()
+        };
+        let (person, session) = view.session(&SessionId::new(&stranger_at)).unwrap();
+        assert_eq!(person.id, UserId::new(&stranger));
+        assert_eq!(person.sessions.len(), 1, "a session is filed once");
+        let want = (Standing::Untrusted, Presence::Unheard);
+        assert_eq!((session.standing, session.presence), want);
+        let (_, mine) = view.session(&SessionId::new(&mine_at)).unwrap();
+        assert_eq!(mine.standing, Standing::Me);
+        assert_eq!(view.people.len(), 3);
+    }
+}

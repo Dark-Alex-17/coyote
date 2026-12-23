@@ -1505,6 +1505,42 @@ fn peer_inbox_human_and_model_never_take_messages_from_each_other() {
     assert_eq!(inbox.len(), 3, "reading removes nothing");
 }
 
+/// A peek reports each entry's two marks as they stand and moves neither, and skips
+/// what the human cleared.
+#[test]
+fn peek_reports_both_marks_and_moves_neither() {
+    let inbox = PeerInbox::default();
+    inbox.deliver(numbered(0));
+    inbox.deliver(numbered(1));
+    inbox.read_for_human();
+    inbox.deliver(numbered(2));
+    inbox.read_for_model();
+    inbox.deliver(numbered(3));
+    let marks = |inbox: &PeerInbox| -> Vec<(String, bool, bool)> {
+        inbox
+            .peek()
+            .iter()
+            .map(|entry| {
+                let id = envelope_ids(std::slice::from_ref(&entry.envelope)).remove(0);
+                (id, entry.new, entry.unread_by_model)
+            })
+            .collect()
+    };
+    let expected = [
+        ("m0".to_string(), false, false),
+        ("m1".to_string(), false, false),
+        ("m2".to_string(), true, false),
+        ("m3".to_string(), true, true),
+    ];
+    assert_eq!(marks(&inbox), expected);
+    assert_eq!(marks(&inbox), expected, "the first peek moved a mark");
+    let view = inbox.human_view();
+    assert_eq!((view.shown, view.unseen, view.unread_by_model), (4, 2, 1));
+
+    inbox.clear_for_human(&view);
+    assert!(inbox.peek().is_empty(), "a cleared entry is not peeked");
+}
+
 /// An entry is new to the human only until the human has been shown it once.
 #[test]
 fn peer_inbox_marks_entries_new_since_the_human_last_looked() {

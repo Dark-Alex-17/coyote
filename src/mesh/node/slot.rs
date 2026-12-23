@@ -447,7 +447,6 @@ impl MeshSlot {
         self.brief_board.set_user_brief(text, self, &self.hooks);
     }
 
-    #[cfg(test)]
     pub(crate) fn user_brief(&self) -> Option<Arc<String>> {
         self.brief_board.user_brief()
     }
