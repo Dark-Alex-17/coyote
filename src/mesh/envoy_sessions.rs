@@ -343,7 +343,7 @@ impl std::error::Error for EnvoyMemoryError {
 /// this digest's input distinct from `destination_address`'s, which also chains an
 /// address hash. The address bytes, not their hex, so the key is the same whatever case
 /// the caller spelt.
-fn key_of(identity: &AddressHash, destination: &AddressHash, thread: &str) -> String {
+pub(crate) fn key_of(identity: &AddressHash, destination: &AddressHash, thread: &str) -> String {
     AddressHash::new_from_hash(&Hash::new(
         Hash::generator()
             .chain_update(identity.as_slice())
