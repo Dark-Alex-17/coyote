@@ -146,7 +146,7 @@ mod request_outcome {
     }
 
     /// An open question whose peer said it left reads `session left <age>` beside its
-    /// state in `.mesh messaging sent`; a row without the mark reads as before.
+    /// state in `.mesh messaging sent`; a row without the mark has no such note.
     #[test]
     fn an_open_question_to_a_peer_that_left_says_so_in_pending() {
         let now = SystemTime::now();
