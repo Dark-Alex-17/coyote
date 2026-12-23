@@ -212,7 +212,7 @@ impl Why {
     /// Owner-facing, shown as "inert: <text>".
     pub(crate) fn text(self) -> &'static str {
         match self {
-            Self::WorkOff => "work is turned off on this node",
+            Self::WorkOff => "work is turned off here",
             Self::DestinationNotTrusted => "the destination is not trusted",
             Self::NoGrant => "the identity holds no work grant",
         }
