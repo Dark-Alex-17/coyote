@@ -28,6 +28,9 @@ fn letter(token: Token) -> char {
 
 /// One row of `buf` per line: a blank cell is a space, any other the
 /// letter of the token whose colour its foreground is, or `?` for none.
+/// The letter comes from the cell's foreground only, as the mockup grids
+/// record it, so a background colour never shows (text on a raised or
+/// selected row reads `t`).
 pub(crate) fn token_grid(buf: &Buffer, theme: &Theme) -> String {
     let tokens = theme.tokens();
     let area = buf.area;
@@ -50,19 +53,37 @@ pub(crate) fn token_grid(buf: &Buffer, theme: &Theme) -> String {
         .join("\n")
 }
 
-#[test]
-fn each_cell_names_the_token_of_its_colour() {
+fn dark_truecolor_theme() -> Theme {
     let options = RenderOptions {
         truecolor: true,
         ..RenderOptions::default()
     };
     let renderer = Renderer::new(options).expect("a plain renderer");
-    let theme = Theme::new(renderer.markdown_render(), false, false);
-    let mut buf = Buffer::empty(Rect::new(0, 0, 4, 2));
-    buf.set_string(0, 0, "ab", theme.your_turn);
-    buf.set_string(3, 0, "c", theme.thread_running);
-    buf.set_string(0, 1, "d", Style::new().fg(Color::Magenta));
-    buf.set_string(1, 1, "x", Style::new());
-    buf.set_string(2, 1, "e", theme.faded);
-    assert_eq!(token_grid(&buf, &theme), "aa o\n?tf ");
+    Theme::new(renderer.markdown_render(), false, false)
+}
+
+#[test]
+fn each_cell_names_the_token_of_its_foreground() {
+    let theme = dark_truecolor_theme();
+    let tokens = theme.tokens();
+    let mut buf = Buffer::empty(Rect::new(0, 0, 13, 2));
+    for (x, (_, colour)) in (0..).zip(tokens) {
+        let colour = colour.expect("every token has a colour");
+        buf.set_string(x, 0, "x", Style::new().fg(colour));
+    }
+    buf.set_string(1, 1, "x", Style::new().fg(Color::Magenta));
+    let raised = theme.surface_raised.bg.expect("a raised background");
+    let selection = theme.selection.bg.expect("a selection background");
+    buf.set_string(2, 1, "x", Style::new().bg(raised));
+    buf.set_string(3, 1, "x", Style::new().bg(selection));
+    assert_eq!(token_grid(&buf, &theme), "bRctfSasogrup\n ?tt         ");
+}
+
+#[test]
+fn the_dark_truecolor_tokens_have_distinct_colours() {
+    let colours = dark_truecolor_theme().tokens().map(|(_, colour)| colour);
+    assert!(colours.iter().all(Option::is_some), "{colours:?}");
+    for (i, colour) in colours.iter().enumerate() {
+        assert!(!colours[i + 1..].contains(colour), "{colours:?}");
+    }
 }

@@ -104,7 +104,7 @@ impl State {
         );
     }
 
-    #[expect(dead_code, reason = "TASK-1813: the shared refresh tick calls it")]
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: the tick calls it"))]
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
         tabs::contacts::on_tick(cx)
     }
@@ -233,5 +233,17 @@ mod tests {
         assert!(mesh.reloads_on(NoticeSource::Message));
         assert!(!mesh.reloads_on(NoticeSource::Job));
         assert!(!tools.reloads_on(NoticeSource::Message));
+    }
+
+    #[test]
+    fn a_tick_on_the_mesh_area_does_nothing_yet() {
+        let mut state = State::new(OpenOpts { filter: None });
+        let cx = PopupCx {
+            width: 120,
+            turn_running: false,
+            run_in_flight: false,
+        };
+        let outcome = state.on_tick(&cx);
+        assert!(matches!(outcome, PopupOutcome::None));
     }
 }
