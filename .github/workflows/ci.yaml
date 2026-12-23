@@ -91,9 +91,9 @@ jobs:
       if: steps.duckdb-extensions.outputs.cache-hit != 'true'
       run: cargo test --all duckdb
 
-    # `cargo test --all` also runs the mesh fuzz harness (src/mesh/fuzz): 2000 iterations per
-    # target under a 10 s wall cap, on all three legs. Setting COYOTE_MESH_FUZZ_ITERS=<n> runs
-    # exactly n iterations and lifts the wall cap (a local soak, not for CI).
+    # The suite includes the mesh fuzz harness (src/mesh/fuzz): 2000 iterations per target under
+    # a 10 s wall cap, on all three legs. Setting COYOTE_MESH_FUZZ_ITERS=<n> runs exactly n
+    # iterations and lifts the wall cap (a local soak, not for CI).
     # macOS runs the relay scenario table under /bin/bash 3.2, the bash the README
     # one-liner lands in on a Mac; elsewhere it is the bash on PATH.
     - name: Test
@@ -118,13 +118,12 @@ jobs:
   # Informational: not part of the required `All` matrix or branch protection until it
   # proves stable, so a red run here never blocks a merge. Deliberately NOT
   # `continue-on-error`: a red interop suite (or a missing reference) must show as a red
-  # job, not vanish into a green run; the wall-clock is in the step summary. Linux-only
-  # because the Python reference harness is unix-only and the reachability suite needs
-  # Linux network namespaces; the mesh itself is covered on every OS by the unit tests and
-  # the platform-independent vectors in `All`. Creating the namespaces needs root
-  # (CAP_NET_ADMIN and CAP_SYS_ADMIN), which the ubuntu runners provide through
-  # passwordless sudo; the tests themselves stay unprivileged and enter the namespaces
-  # with `sudo -n ip netns exec`.
+  # job, not vanish into a green run. Linux-only because the Python reference harness is
+  # unix-only and the reachability suite needs Linux network namespaces; the mesh itself is
+  # covered on every OS by the unit tests and the platform-independent vectors in `All`.
+  # Creating the namespaces needs root (CAP_NET_ADMIN and CAP_SYS_ADMIN), which the ubuntu
+  # runners provide through passwordless sudo; the tests themselves stay unprivileged and
+  # enter the namespaces with `sudo -n ip netns exec`.
   mesh-interop:
     name: Mesh Interop
 
@@ -182,18 +181,9 @@ jobs:
           echo "Outcome: ${{ job.status }}"
         } >> "$GITHUB_STEP_SUMMARY"
 
-  # The shell and PowerShell scripts under scripts/: shellcheck and PSScriptAnalyzer on
-  # the ubuntu leg, the installer flag probes, and the parts of the mesh relay that need
-  # the network or the runner itself, under a throwaway HOME on all three OSes: a real
-  # install of rnsd from the network and an idempotent second run under each shell, the
-  # runner-level refusals (the PowerShell relay off Windows, Git Bash, root or
-  # Administrator), the launchd plist under plutil on macOS, the Windows-only scenarios,
-  # the venv rung under the Roaming profile and Windows PowerShell 5.1. The other relay
-  # scenarios run as the relay scenario table inside `cargo test --all`
-  # (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs). The checks the table
-  # does not make stay inline: on Windows the config scenarios whose rows the ps1
-  # executor skips or runs without these checks, and on both shells the --relay and
-  # existing-config checks on a real install.
+  # Only the parts of the mesh relay that need the network or the runner itself run here,
+  # under a throwaway HOME; the other relay scenarios run as the relay scenario table in
+  # `All` (tests/mesh_relay_script.rs, tests/mesh_relay_ps1_script.rs).
   # Service installation is NOT exercised here: GitHub runners have no user session
   # manager (no `systemctl --user` bus, no logged-in launchd GUI domain, no interactive
   # logon for a Scheduled Task), so that path is checked by hand on a VM.
@@ -584,11 +574,8 @@ jobs:
   # the entrypoint contract around the latest released coyote, not the PR's Rust (that is
   # `All`'s job). Host arch only, no QEMU. Informational like `mesh-interop`: not in
   # branch protection, and deliberately NOT `continue-on-error`, so a red smoke shows as
-  # a red job. The build runs uncached every time: measured in October 2026 at about 6.5
-  # minutes, 5 of them the build stage's rustup and two `cargo install`s. No
-  # `cache-from`/`cache-to`: the image is over 4 GB and a GHA layer cache of it would
-  # evict the rust-cache entries the `All` matrix depends on. The runner's free disk
-  # (86 GB then) covers the build stage and the flattened image without a clean-up step.
+  # a red job. No `cache-from`/`cache-to`: the image is over 4 GB and a GHA layer cache of
+  # it would evict the rust-cache entries the `All` matrix depends on.
   image-smoke:
     name: Image Smoke
 

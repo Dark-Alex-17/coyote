@@ -445,7 +445,6 @@ function Write-Config {
       return
     }
     if ($own) {
-      # The config this script wrote: nothing to merge, so no stanzas to print.
       Write-Info "$script:RnsConfig is the one this script wrote (already there); not touched"
       if ($stanzas.PublicDials -gt 0) {
         $nodes = if ($stanzas.PublicDials -eq 1) { 'relay' } else { 'relays' }
@@ -853,7 +852,6 @@ function Wait-Ready {
   exit 3
 }
 
-# True once 127.0.0.1:$ListenPort is closed, polled for up to $StopWaitSeconds.
 function Wait-LoopbackPortClosed {
   $deadline = [DateTime]::UtcNow.AddSeconds($StopWaitSeconds)
   do {
