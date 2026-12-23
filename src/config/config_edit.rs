@@ -176,6 +176,29 @@ pub(crate) fn verify_remove(original: &str, edited: &str, name: &str) -> Result<
     Ok(())
 }
 
+/// Checks that `edited` differs from `original` only in the top-level `key`,
+/// which must read back as `value`. Placeholders are compared as written.
+pub(crate) fn verify_rewrite(
+    original: &str,
+    edited: &str,
+    key: &str,
+    value: &serde_json::Value,
+) -> Result<()> {
+    let before = ConfigView::parse(original)?;
+    let mut after = ConfigView::parse(edited)?;
+
+    let key_value = serde_yaml::Value::String(key.to_string());
+    let mut before_rest = before.rest;
+    before_rest.remove(&key_value);
+    if after.rest.remove(&key_value) != Some(serde_yaml::to_value(value)?) {
+        bail!("`{key}` in the edited config.yaml does not read back as given");
+    }
+    if after.model != before.model || after.clients != before.clients || after.rest != before_rest {
+        bail!("the edit changed keys other than `{key}` in config.yaml");
+    }
+    Ok(())
+}
+
 /// Names of the clients already configured in the config text `src`, as
 /// [`entry_name`] gives them.
 pub(crate) fn client_names_from_str(src: &str) -> Result<Vec<String>> {
@@ -248,7 +271,7 @@ pub(crate) fn write_with_backup(path: &Path, original: &str, content: &str) -> R
         .with_context(|| format!("Failed to write '{}'", target.display()))
 }
 
-fn parse(src: &str) -> Result<Document> {
+pub(super) fn parse(src: &str) -> Result<Document> {
     let doc = parse_document(src).context("config.yaml cannot be edited in place")?;
     let value: serde_yaml::Value =
         serde_yaml::from_str(src).context("config.yaml is not valid YAML")?;
@@ -275,7 +298,7 @@ fn has_collection_key(value: &serde_yaml::Value) -> bool {
     }
 }
 
-fn to_noyalib_value(client: &serde_json::Value) -> Result<Value> {
+pub(super) fn to_noyalib_value(client: &serde_json::Value) -> Result<Value> {
     noyalib::from_str(&serde_yaml::to_string(client)?)
         .context("cannot convert the client entry to YAML")
 }
@@ -283,7 +306,11 @@ fn to_noyalib_value(client: &serde_json::Value) -> Result<Value> {
 /// Renders `client` as the body of a block sequence item whose content
 /// starts at `column`. `push_back` supplies the `- ` and the first line's
 /// indentation but splices the remaining lines verbatim.
-fn item_fragment(client: &serde_json::Value, column: usize, src: &str) -> Result<String> {
+pub(super) fn item_fragment(
+    client: &serde_json::Value,
+    column: usize,
+    src: &str,
+) -> Result<String> {
     let yaml = serde_yaml::to_string(client)?;
     let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
     let indent = " ".repeat(column);

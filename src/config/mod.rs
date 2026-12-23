@@ -22,6 +22,11 @@ mod mcp_factory;
 mod mcp_tool_policy;
 pub(crate) mod memory;
 pub(crate) mod memory_migrate;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the mesh profile commands will call it")
+)]
+pub(crate) mod mesh_block;
 pub(crate) mod mesh_config;
 pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
