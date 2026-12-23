@@ -79,7 +79,7 @@ pub(crate) struct FilesRequestArgs {
 }
 
 /// The question `.mesh files request` puts before it sends.
-#[expect(dead_code, reason = "TASK-1811: the request screen asks it")]
+#[expect(dead_code, reason = "TASK-1822: the request screen asks it")]
 pub(crate) fn request_confirm(args: &FilesRequestArgs) -> Result<Confirm> {
     let valid = valid_request(args)?;
     Ok(Confirm::YesNo(
@@ -89,7 +89,7 @@ pub(crate) fn request_confirm(args: &FilesRequestArgs) -> Result<Confirm> {
 
 /// Sends the access request once the human said yes, after the same contact checks the
 /// REPL runs before its question.
-#[expect(dead_code, reason = "TASK-1811: the request screen runs it")]
+#[expect(dead_code, reason = "TASK-1822: the request screen runs it")]
 pub(crate) async fn request_core(
     cx: &CoreCx<'_>,
     args: FilesRequestArgs,
@@ -940,10 +940,7 @@ pub(crate) struct FilesDenyArgs {
 }
 
 /// The preview `.mesh files deny` shows, with the token its core is handed back.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1823: the shares screen asks it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<Confirm> {
     let plan = deny_plan(app, args)?;
     let shown = if plan.held {
@@ -959,10 +956,7 @@ pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<Confi
 
 /// Writes the deny rule when `consent` carries the token of the share files as they are
 /// now; a stale or missing token writes nothing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1823: the shares screen runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn deny_core(
     cx: &CoreCx<'_>,
     args: FilesDenyArgs,
@@ -1142,10 +1136,7 @@ pub(crate) struct FilesUnshareArgs {
 }
 
 /// The preview `.mesh files unshare` shows, with the token its core is handed back.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1823: the shares screen asks it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result<Confirm> {
     let plan = unshare_plan(app, args)?;
     Ok(Confirm::Preview {
@@ -1156,10 +1147,7 @@ pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result
 
 /// Removes the rules when `consent` carries the token of the share files as they are
 /// now; a stale or missing token removes nothing.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1823: the shares screen runs it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn unshare_core(
     cx: &CoreCx<'_>,
     args: FilesUnshareArgs,
