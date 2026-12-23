@@ -443,6 +443,32 @@ impl Input {
         self.request_preamble = Some(strip_image_slots(&text.into()));
     }
 
+    /// `set_request_preamble`, after any preamble already set.
+    pub(crate) fn add_request_preamble(&mut self, text: impl Into<String>) {
+        let text = text.into();
+        let text = match self.request_preamble.take() {
+            Some(earlier) => format!("{}\n\n{text}", earlier.trim_end()),
+            None => text,
+        };
+        self.set_request_preamble(text);
+    }
+
+    /// Declares `declaration` on this input's requests from here on, or withdraws it.
+    /// An input that declares no functions is left declaring none.
+    pub(crate) fn set_declared(&mut self, declaration: FunctionDeclaration, declared: bool) {
+        let Some(functions) = self.functions.as_mut() else {
+            return;
+        };
+        let at = functions.iter().position(|f| f.name == declaration.name);
+        match (at, declared) {
+            (Some(at), false) => {
+                functions.remove(at);
+            }
+            (None, true) => functions.push(declaration),
+            _ => {}
+        }
+    }
+
     pub fn set_cached_prefix(&mut self, text: impl Into<String>) {
         // An empty cached block is rejected by Anthropic, so blank means none.
         let text = strip_image_slots(&text.into());
@@ -3024,6 +3050,48 @@ mod tests {
             .iter()
             .map(|m| (m.role.is_user(), m.content.to_text()))
             .collect()
+    }
+
+    #[test]
+    fn add_request_preamble_goes_after_the_one_already_set() {
+        let ctx = create_test_ctx();
+        let mut input = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
+        input.add_request_preamble("A steer");
+        assert_eq!(input.message_content().to_text(), "A steer\n\nhi");
+
+        input.set_request_preamble("Last graph run\n");
+        input.add_request_preamble("A steer");
+
+        assert_eq!(
+            input.message_content().to_text(),
+            "Last graph run\n\nA steer\n\nhi"
+        );
+        assert_eq!(input.text(), "hi");
+    }
+
+    #[test]
+    fn set_declared_adds_a_declaration_once_and_withdraws_it() {
+        let ctx = create_test_ctx();
+        let functions = Some(vec![declaration("fs_read")]);
+        let mut input =
+            Input::attached_with_role(&ctx, "hi", Role::new("r", ""), functions).unwrap();
+        let names = |input: &Input| {
+            let mut names: Vec<String> = input.declared_function_names().into_iter().collect();
+            names.sort();
+            names
+        };
+
+        input.set_declared(declaration("answer"), true);
+        input.set_declared(declaration("answer"), true);
+        assert_eq!(input.functions.as_ref().unwrap().len(), 2);
+        assert_eq!(names(&input), ["answer", "fs_read"]);
+
+        input.set_declared(declaration("answer"), false);
+        assert_eq!(names(&input), ["fs_read"]);
+
+        let mut bare = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
+        bare.set_declared(declaration("answer"), true);
+        assert!(bare.functions.is_none());
     }
 
     #[test]

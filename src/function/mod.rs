@@ -35,8 +35,9 @@ use crate::mcp::{
 use crate::parsers::{bash, python, typescript};
 use crate::prompt::{PromptMemory, Prompter};
 use crate::supervisor::notification::{
-    Channel, SystemNotification, TASK_NOTIFICATION_INSTRUCTION, UNANSWERED_USER_TURN_HEADER,
-    USER_MESSAGE_EVENT, USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
+    Channel, STEER_INSTRUCTION, SystemNotification, TASK_NOTIFICATION_INSTRUCTION,
+    UNANSWERED_USER_TURN_HEADER, USER_MESSAGE_EVENT,
+    USER_MESSAGE_IMAGES_MAY_BE_DROPPED_INSTRUCTION, USER_MESSAGE_INSTRUCTION,
     USER_MESSAGE_WITH_IMAGES_INSTRUCTION, USER_TURN_HEADER, USER_TURN_RECORD_HEADER,
     unanswered_user_turn_header_plural, user_turn_header_plural, user_turn_record_header_plural,
 };
@@ -69,7 +70,7 @@ use std::{
     env, fs, io,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    time::{Duration, Instant},
+    time::{Duration, Instant, SystemTime},
 };
 use strum_macros::AsRefStr;
 use todo::TODO_FUNCTION_PREFIX;
@@ -665,6 +666,7 @@ pub async fn eval_tool_calls(
         };
         let mut notifications = Vec::new();
         mesh::mesh_notification_pass(ctx, &mut notifications);
+        notifications.extend(steer_notifications(ctx));
         let live = drain_live_notifications(ctx);
         let room = MAX_ATTACHMENTS_PER_TOOL_RESULT.saturating_sub(last.attachments.len());
         let (others, user_images) = load_user_images(ctx, &live, room).await;
@@ -754,6 +756,18 @@ pub(crate) fn drain_live_notification_values(ctx: &RequestContext) -> Vec<Value>
     drain_live_notifications(ctx)
         .iter()
         .map(SystemNotification::to_value)
+        .collect()
+}
+
+/// The `event` a steer handed to the model in a tool round's notifications carries.
+const STEER_EVENT: &str = "steer";
+
+/// The steers this context's model has not been handed yet, as notification entries;
+/// each is marked handed.
+fn steer_notifications(ctx: &RequestContext) -> Vec<Value> {
+    ctx.hand_over_steers(SystemTime::now())
+        .iter()
+        .map(|handoff| json!({"event": STEER_EVENT, "text": handoff.as_notification()}))
         .collect()
 }
 
@@ -886,8 +900,8 @@ fn reason_without_path(err: &anyhow::Error, path: &str) -> String {
 
 /// Single-pass merge of both system channels onto the last tool result of a
 /// batch: pending escalations (children are blocked; listed first) and
-/// system notifications (background-task completions and user messages typed
-/// mid-turn), whose instruction is derived from the kinds of entries present.
+/// system notifications (background-task completions, steers and user messages
+/// typed mid-turn), whose instruction is derived from the kinds of entries present.
 /// A single pass is mandatory: two independent mergers would each apply the
 /// non-object wrap and nest the output twice. With both channels empty this
 /// is a no-op, and with only escalations it produces exactly the
@@ -908,12 +922,19 @@ fn merge_system_channel(
     let escalation_instruction = "Child agents are BLOCKED waiting for your reply. \
         Call agent__reply_escalation for each pending escalation to unblock them.";
     let task_instruction = TASK_NOTIFICATION_INSTRUCTION;
-    let has_tasks = notifications
-        .iter()
-        .any(|n| n.get("event").and_then(Value::as_str) != Some(USER_MESSAGE_EVENT));
-    let has_user_message = notifications
-        .iter()
-        .any(|n| n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT));
+    let has_event = |event: &str| {
+        notifications
+            .iter()
+            .any(|n| n.get("event").and_then(Value::as_str) == Some(event))
+    };
+    let has_tasks = notifications.iter().any(|n| {
+        !matches!(
+            n.get("event").and_then(Value::as_str),
+            Some(USER_MESSAGE_EVENT | STEER_EVENT)
+        )
+    });
+    let has_steer = has_event(STEER_EVENT);
+    let has_user_message = has_event(USER_MESSAGE_EVENT);
     let has_user_images = notifications.iter().any(|n| {
         n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT)
             && n.get("images").is_some()
@@ -935,10 +956,18 @@ fn merge_system_channel(
              tool and next_action).",
         );
     }
-    let notification_instruction = match (has_tasks, has_user_message) {
-        (false, true) => user_message_instruction.to_string(),
-        (true, true) => format!("{task_instruction} {user_message_instruction}"),
-        (true, false) | (false, false) => task_instruction,
+    let present: Vec<&str> = [
+        (has_tasks, task_instruction.as_str()),
+        (has_steer, STEER_INSTRUCTION),
+        (has_user_message, user_message_instruction),
+    ]
+    .into_iter()
+    .filter_map(|(present, instruction)| present.then_some(instruction))
+    .collect();
+    let notification_instruction = if present.is_empty() {
+        task_instruction.clone()
+    } else {
+        present.join(" ")
     };
 
     let map = output_object(&mut last.output);
@@ -4842,6 +4871,30 @@ mod tests {
             serde_json::to_string(&result.output).unwrap(),
             serde_json::to_string(&expected).unwrap()
         );
+    }
+
+    #[test]
+    fn a_steer_entry_gets_its_own_instruction_and_is_not_counted_as_a_task() {
+        let steer = json!({"event": STEER_EVENT, "text": "fenced steer"});
+        let mut alone = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut alone, vec![], vec![steer.clone()], true);
+
+        assert_eq!(alone.output["notification_instruction"], STEER_INSTRUCTION);
+        assert_eq!(alone.output["system_notifications"], json!([steer]));
+        assert!(alone.user_messages.is_empty());
+
+        let task = job_notification("job_1", "execute_command", true).to_value();
+        let user = json!({"event": USER_MESSAGE_EVENT, "text": "hello"});
+        let mut mixed = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut mixed, vec![], vec![task, steer, user], true);
+
+        assert_eq!(
+            mixed.output["notification_instruction"],
+            format!(
+                "{TASK_NOTIFICATION_INSTRUCTION} {STEER_INSTRUCTION} {USER_MESSAGE_INSTRUCTION}"
+            )
+        );
+        assert_eq!(mixed.user_messages, ["hello"]);
     }
 
     #[test]

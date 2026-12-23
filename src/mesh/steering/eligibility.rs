@@ -115,10 +115,6 @@ impl Policy {
 
 /// One open steer, with the record it was read from, so its reader never goes back to
 /// the store for it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read when steers are delivered to the model")
-)]
 #[derive(Debug, Clone)]
 pub(crate) struct SteerRef {
     pub handle: SteerHandle,

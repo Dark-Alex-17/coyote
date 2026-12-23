@@ -1,8 +1,8 @@
 //! Steers: a trusted peer's proposal, answered by the model in any turn or by the owner.
 
-mod answer;
+pub(crate) mod answer;
 mod eligibility;
-mod handoff;
+pub(crate) mod handoff;
 pub(crate) mod review;
 mod turn;
 
