@@ -714,6 +714,9 @@ impl App {
                     && let Some(popup) = self.open_popup_mut(opener)
                     && let Err(warnings) = popup.on_warnings(outcome.warnings.clone())
                 {
+                    if self.turn.is_some() {
+                        self.transcript.cut_stream();
+                    }
                     self.push_warning_notices(&warnings);
                 }
                 self.hand_popup_result(opener, output, error);

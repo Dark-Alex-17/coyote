@@ -389,6 +389,7 @@ mod tests {
     use crate::tui::events::{Clock, ManualClock};
     use crate::tui::popups::{PopupId, PopupOutcome};
     use crate::tui::run_now::{CommandOutput, run_now};
+    use crate::tui::sink::UiMsg;
     use crate::tui::{App, Command, FooterInfo};
     use crate::utils::create_abort_signal;
     use anyhow::anyhow;
@@ -610,6 +611,40 @@ mod tests {
         let warnings = warning_notices(&app);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`.mesh status`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_core_warning_handed_back_mid_reply_lands_between_the_parts_of_the_reply() {
+        let mut app = app();
+        app.control = Some(Arc::new(repl_ctx()));
+        app.open_popup(PopupId::Mcp, None);
+        app.begin_turn("explain", false);
+        app.handle_msg(UiMsg::TextDelta("First part.\n".to_string()));
+        let Some(Command::RunPopup(PopupRun { id, job })) =
+            app.apply_popup_outcome(PopupOutcome::Run(warning_core()))
+        else {
+            panic!("the open pop-up ran no job");
+        };
+        let outcome = run_core_job(job, CommandPrefix::Dot);
+        app.finish_popup_run(id, &outcome);
+        app.handle_msg(UiMsg::TextDelta("Second part.".to_string()));
+
+        assert!(app.popup_open(PopupId::Mcp));
+        let tail: Vec<String> = app.transcript.cells()[app.transcript.len() - 3..]
+            .iter()
+            .map(|cell| match cell {
+                Cell::Assistant { source, .. } => format!("reply: {source}"),
+                Cell::Notice {
+                    kind: NoticeKind::ToolWarning,
+                    ..
+                } => "warning".to_string(),
+                _ => "another cell".to_string(),
+            })
+            .collect();
+        assert_eq!(
+            tail,
+            ["reply: First part.\n", "warning", "reply: Second part."]
+        );
     }
 
     #[test]
