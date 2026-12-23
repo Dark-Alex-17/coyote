@@ -163,7 +163,7 @@ fn a_forged_marker_in_an_advertised_name_stays_inside_the_one_fence() {
 
 /// A send refused because the session is not trusted, cannot be reached, is busy or
 /// did not answer the path request names it by the local `<user> / <session>` and
-/// its session hash, never by a name it advertised.
+/// its session address, never by a name it advertised.
 #[test]
 fn a_refused_send_names_the_session_in_local_words_and_by_its_session_hash() {
     let mut entries = advertised("Bea", "review");
@@ -234,8 +234,8 @@ fn a_refused_send_names_the_session_in_local_words_and_by_its_session_hash() {
 
 /// The whole result of a send refused because the session is not trusted, cannot be
 /// reached, is busy or left with no propagation node to hold the message, serialised:
-/// the message opens on the session's local name and its session hash, and the naming
-/// fields follow the error's own.
+/// the message opens on the session's local name and its session address, and the
+/// naming fields follow the error's own.
 #[test]
 fn a_named_send_error_serialises_in_full() {
     let mut entries = advertised("Bea", "review");
