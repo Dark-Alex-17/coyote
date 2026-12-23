@@ -254,7 +254,7 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
 /// Names the user `identity`, or with `None` clears their name, and says what they read
 /// as now. Your own user is refused. A screen awaits this; the sync REPL arm calls
 /// `people_name_apply`, the same body.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: a screen awaits it"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1820: contacts names it"))]
 async fn people_name_core(
     cx: &CoreCx<'_>,
     identity: &str,
@@ -319,7 +319,7 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
 /// label, and says what it reads as now. One of your own sessions may not take a label
 /// another of yours has. A screen awaits this; the sync REPL arm calls
 /// `session_name_apply`, the same body.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: a screen awaits it"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: Me tab names it"))]
 async fn session_name_core(
     cx: &CoreCx<'_>,
     identity: &str,
