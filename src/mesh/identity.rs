@@ -68,7 +68,7 @@ impl IdentityLock {
             Ok(()) => {
                 if let Err(err) = write_holder_pid(&mut file) {
                     debug!(
-                        "Mesh identity lock '{}' holds no pid: {}",
+                        "Mesh user ID lock '{}' holds no pid: {}",
                         path.display(),
                         redact_hashes(&err.to_string())
                     );
@@ -76,11 +76,11 @@ impl IdentityLock {
                 Ok(Self { file })
             }
             Err(TryLockError::WouldBlock) => bail!(
-                "The mesh identity is being rotated by another Coyote process{}. Run `.mesh on` again once it finishes.",
+                "Your mesh user ID is being replaced by another Coyote process{}. Run `.mesh on` again once it finishes.",
                 holder_suffix(read_holder_pid(&mut file))
             ),
             Err(TryLockError::Error(err)) => Err(err).with_context(|| {
-                format!("Failed to take the mesh identity lock '{}'", path.display())
+                format!("Failed to take the mesh user ID lock '{}'", path.display())
             }),
         }
     }
@@ -92,18 +92,18 @@ impl IdentityLock {
         match file.try_lock() {
             Ok(()) => Self::hold(&path, file),
             Err(TryLockError::WouldBlock) => bail!(
-                "A mesh session on this config dir is running in a Coyote process{}; the identity is rotated only while no session on this config dir is on the mesh. Run `.mesh off` in every Coyote session that shares this config dir (the holder may be another process), then rotate again.",
+                "A mesh session on this config dir is running in a Coyote process{}; your user ID is replaced only while no session on this config dir is on the mesh. Run `.mesh off` in every Coyote session that shares this config dir (the holder may be another process), then rotate again.",
                 holder_suffix(read_holder_pid(&mut file))
             ),
             Err(TryLockError::Error(err)) => Err(err).with_context(|| {
-                format!("Failed to take the mesh identity lock '{}'", path.display())
+                format!("Failed to take the mesh user ID lock '{}'", path.display())
             }),
         }
     }
 
     fn hold(path: &Path, mut file: File) -> Result<Self> {
         write_holder_pid(&mut file)
-            .with_context(|| format!("Failed to write mesh identity lock '{}'", path.display()))?;
+            .with_context(|| format!("Failed to write mesh user ID lock '{}'", path.display()))?;
         Ok(Self { file })
     }
 }
@@ -112,7 +112,7 @@ impl Drop for IdentityLock {
     fn drop(&mut self) {
         if let Err(err) = self.file.unlock() {
             warn!(
-                "Failed to release a mesh identity lock: {}",
+                "Failed to release a mesh user ID lock: {}",
                 redact_hashes(&err.to_string())
             );
         }
@@ -154,7 +154,7 @@ pub(crate) fn current_identity(path: &Path) -> Result<PrivateIdentity> {
     refuse_symlink(path)?;
     if fs::symlink_metadata(path).is_err() {
         bail!(
-            "No mesh identity at '{}': `.mesh on` mints one the first time the mesh starts.",
+            "No mesh user ID at '{}' yet: `.mesh on` creates one the first time the mesh starts.",
             path.display()
         );
     }
@@ -168,7 +168,7 @@ fn remove_stale_staged_key(path: &Path) -> Result<()> {
     match fs::remove_file(&staged) {
         Ok(()) => {
             debug!(
-                "Removed '{}' left by an interrupted mesh identity rotation",
+                "Removed '{}' left by an interrupted mesh user ID rotation",
                 staged.display()
             );
             Ok(())
@@ -220,7 +220,7 @@ pub(crate) fn rotate_identity(
     let old_fingerprint = fingerprint(&old);
     if old_fingerprint != expected_old {
         bail!(
-            "The mesh identity changed since the dry run; run .mesh config rotate-identity again for a fresh token"
+            "Your user ID changed since the dry run; run .mesh config rotate-identity again for a fresh token"
         );
     }
     refuse_symlink(&predecessors_path(path))?;
@@ -241,7 +241,7 @@ pub(crate) fn rotate_identity(
             && cleanup.kind() != ErrorKind::NotFound
         {
             warn!(
-                "Failed to remove the staged mesh identity key after the rename failed: {}",
+                "Failed to remove the staged key for the new mesh user ID after the rename failed: {}",
                 redact_hashes(&cleanup.to_string())
             );
             context.push_str(&format!(
@@ -252,7 +252,7 @@ pub(crate) fn rotate_identity(
         return Err(err).context(context);
     }
     info!(
-        "Rotated mesh identity {} -> {}",
+        "Rotated mesh user ID {} -> {}",
         short(&old_fingerprint),
         short(&new_fingerprint)
     );
@@ -270,7 +270,7 @@ pub(crate) fn rotate_identity(
     )
     .with_context(|| {
         format!(
-            "The mesh identity was rotated from {old_fingerprint} to {new_fingerprint}, but the old hash could not be recorded"
+            "Your user ID was replaced ({old_fingerprint} became {new_fingerprint}), but the old user ID could not be recorded"
         )
     })?;
     if let Some(parent) = path.parent() {
@@ -278,7 +278,7 @@ pub(crate) fn rotate_identity(
     }
     load_identity(path).with_context(|| {
         format!(
-            "The mesh identity was rotated from {old_fingerprint} to {new_fingerprint}, but the new key could not be read back"
+            "Your user ID was replaced ({old_fingerprint} became {new_fingerprint}), but the new key could not be read back"
         )
     })?;
     Ok(Rotation {
@@ -380,7 +380,7 @@ pub(crate) fn load_or_mint_identity(path: &Path) -> Result<PrivateIdentity> {
     }
     match write_owner_only_file(path, &identity.to_private_key_bytes()) {
         Ok(()) => {
-            debug!("Minted mesh identity {}", short(&fingerprint(&identity)));
+            debug!("Created mesh user ID {}", short(&fingerprint(&identity)));
             Ok(identity)
         }
         // Another process minted first; its key is the one every later start will load.
@@ -415,7 +415,7 @@ fn load_identity(path: &Path) -> Result<PrivateIdentity> {
             .mode();
         if mode & 0o077 != 0 {
             bail!(
-                "Mesh identity file '{}' is readable by other users (mode {:o}). A private key other users can read must not be used. Run `chmod 600 {}` and try again.",
+                "The key file behind your mesh user ID, '{}', is readable by other users (mode {:o}). A private key other users can read must not be used. Run `chmod 600 {}` and try again.",
                 path.display(),
                 mode & 0o777,
                 path.display()
@@ -424,19 +424,23 @@ fn load_identity(path: &Path) -> Result<PrivateIdentity> {
     }
 
     #[cfg(not(windows))]
-    let bytes = fs::read(path)
-        .with_context(|| format!("Failed to read mesh identity file '{}'", path.display()))?;
+    let bytes = fs::read(path).with_context(|| {
+        format!(
+            "Failed to read the key file behind your mesh user ID, '{}'",
+            path.display()
+        )
+    })?;
     #[cfg(windows)]
     let bytes = read_owner_only_key(path)?;
     if bytes.len() != PRIVATE_KEY_LENGTH {
         bail!(
-            "Mesh identity file '{}' is corrupt: expected {PRIVATE_KEY_LENGTH} bytes, found {}. Move the file aside to mint a new identity; any trust other users hold for the old identity is lost.",
+            "The key file behind your mesh user ID, '{}', is corrupt: expected {PRIVATE_KEY_LENGTH} bytes, found {}. Move the file aside to get a new user ID; any trust other users hold for the old user ID is lost.",
             path.display(),
             bytes.len()
         );
     }
     PrivateIdentity::from_private_key_bytes(&bytes)
-        .with_context(|| format!("Failed to load mesh identity from '{}'", path.display()))
+        .with_context(|| format!("Failed to load your mesh user ID from '{}'", path.display()))
 }
 
 /// Windows counterpart of the unix mode check in `load_identity`, reading the key through
@@ -455,7 +459,12 @@ fn load_identity(path: &Path) -> Result<PrivateIdentity> {
 fn read_owner_only_key(path: &Path) -> Result<Vec<u8>> {
     use std::io::Read;
 
-    let read_context = || format!("Failed to read mesh identity file '{}'", path.display());
+    let read_context = || {
+        format!(
+            "Failed to read the key file behind your mesh user ID, '{}'",
+            path.display()
+        )
+    };
     let mut file = match File::open(path) {
         Ok(file) => file,
         Err(err) if err.kind() == ErrorKind::PermissionDenied => {
@@ -464,7 +473,7 @@ fn read_owner_only_key(path: &Path) -> Result<Vec<u8>> {
                 Err(query_err) => {
                     let advice = owner_only_advice(path, true)?;
                     return Err(query_err).context(format!(
-                        "Mesh identity file '{}' refused even to report its permissions, a right the account that owns a file always holds, so another user owns it. {advice}",
+                        "The key file behind your mesh user ID, '{}', refused even to report its permissions, a right the account that owns a file always holds, so another user owns it. {advice}",
                         path.display()
                     ));
                 }
@@ -474,7 +483,7 @@ fn read_owner_only_key(path: &Path) -> Result<Vec<u8>> {
             }
             let advice = owner_only_advice(path, false)?;
             return Err(err).context(format!(
-                "Mesh identity file '{}' refused to open for reading: its only entry does not grant read. {advice}",
+                "The key file behind your mesh user ID, '{}', refused to open for reading: its only entry does not grant read. {advice}",
                 path.display()
             ));
         }
@@ -522,7 +531,7 @@ fn owner_only_verdict(
 fn owner_only_refusal(path: &Path, problem: windows_acl::OwnerOnlyProblem) -> Result<String> {
     let owner_is_wrong = problem == windows_acl::OwnerOnlyProblem::OwnerIsNotCurrentUser;
     Ok(format!(
-        "Mesh identity file '{}' {problem}. {}",
+        "The key file behind your mesh user ID, '{}', {problem}. {}",
         path.display(),
         owner_only_advice(path, owner_is_wrong)?
     ))
@@ -540,7 +549,7 @@ fn owner_only_advice(path: &Path, owner_is_wrong: bool) -> Result<String> {
         ""
     };
     Ok(format!(
-        "A private key whose permissions cannot be vouched for must not be used. Run {remedy} and try again, or delete the file to mint a new identity; any trust other users hold for the old identity is lost.{elevation}"
+        "A private key whose permissions cannot be vouched for must not be used. Run {remedy} and try again, or delete the file to get a new user ID; any trust other users hold for the old user ID is lost.{elevation}"
     ))
 }
 
@@ -619,7 +628,7 @@ fn acl_less_volume_warning(path: &Path, fs_name: &str, persistent_acls: bool) ->
         return None;
     }
     Some(format!(
-        "Mesh identity file '{}' is on a {fs_name} volume, which stores no file permissions: every user of this machine can read the key. Keep the config dir on an NTFS or ReFS volume to keep the key private.",
+        "The key file behind your mesh user ID, '{}', is on a {fs_name} volume, which stores no file permissions: every user of this machine can read the key. Keep the config dir on an NTFS or ReFS volume to keep the key private.",
         path.display()
     ))
 }
@@ -692,7 +701,7 @@ pub(crate) fn write_owner_only_file(
     #[cfg(not(any(unix, windows)))]
     {
         bail!(
-            "Mesh is not supported on this platform: the mesh identity must be stored in a file only your account can read, and Coyote can create one only on Unix and Windows. Run the mesh from a Unix or Windows host."
+            "Mesh is not supported on this platform: the key behind your mesh user ID must be stored in a file only your account can read, and Coyote can create one only on Unix and Windows. Run the mesh from a Unix or Windows host."
         )
     }
 }
@@ -1786,7 +1795,7 @@ mod tests {
         let rotation = IdentityLock::exclusive(&path).unwrap();
 
         let err = IdentityLock::share(&path).unwrap_err().to_string();
-        assert!(err.contains("rotated"), "{err}");
+        assert!(err.contains("being replaced"), "{err}");
         assert!(err.contains(".mesh on"), "{err}");
         assert!(
             err.contains(&format!("pid {}", std::process::id())),

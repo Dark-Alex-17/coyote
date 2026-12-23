@@ -12,7 +12,7 @@ pub(super) async fn announce_destination(
     #[cfg(all(test, unix))]
     if FAIL_NEXT_ANNOUNCE_OF.lock().remove(hash) {
         bail!(
-            "The mesh announce for destination {} failed for the test",
+            "Telling the mesh that session address {} is online failed for the test",
             hash.to_hex_string()
         );
     }
@@ -37,7 +37,7 @@ pub(super) async fn announce_destination(
             return Ok(Instant::now());
         }
         Err(err) => bail!(
-            "Failed to build the mesh announce for destination {}: {err}",
+            "Failed to show session address {} online on the mesh: {err}",
             hash.to_hex_string()
         ),
     }
@@ -692,7 +692,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Failed to build the mesh announce for destination {}: stamp unavailable",
+                "Failed to show session address {} online on the mesh: stamp unavailable",
                 hash.to_hex_string()
             )
         );

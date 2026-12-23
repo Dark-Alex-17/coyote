@@ -1,9 +1,9 @@
 //! The mesh glossary held to every string a user can read: no production string literal
-//! under `src/mesh`, `src/repl/mesh` and `src/function/mesh` spells a retired term, except
-//! the files `ALLOW` justifies and the ones `PENDING` lists until the wording pass each
-//! entry names rewrites them. Log and assert macros are skipped (a developer reads those),
-//! and so is a literal that is one bare token as written, with no whitespace and no brace,
-//! which is a key, a file name or a wire value.
+//! under `src/mesh`, `src/repl/mesh`, `src/function/mesh` and `src/config/mesh*.rs` spells
+//! a retired term, except the files `ALLOW` justifies and the ones `PENDING` lists until the
+//! wording pass each entry names rewrites them. Log and assert macros are skipped (a
+//! developer reads those), and so is a literal that is one bare token as written, with no
+//! whitespace and no brace, which is a key, a file name or a wire value.
 //!
 //! The terms are plain literals here: this file is test-gated, so no production scan,
 //! this one included, reads it back.
@@ -60,7 +60,6 @@ const SKIPPED: &[&str] = &[
 
 const PEOPLE_PASS: &str = "people and access wording pass";
 const MESSAGING_PASS: &str = "messaging, envoy and notifier wording pass";
-const ON_OFF_PASS: &str = "on/off/setup wording pass";
 const CONFIG_SHOW_PASS: &str = "config show wording pass";
 const TOOL_RESULT_PASS: &str = "tool result wording pass";
 const TOOL_DECLARATION_PASS: &str = "tool declaration wording pass";
@@ -69,7 +68,6 @@ const TOOL_DECLARATION_PASS: &str = "tool declaration wording pass";
 const PENDING_PASSES: &[&str] = &[
     PEOPLE_PASS,
     MESSAGING_PASS,
-    ON_OFF_PASS,
     CONFIG_SHOW_PASS,
     TOOL_RESULT_PASS,
     TOOL_DECLARATION_PASS,
@@ -78,11 +76,28 @@ const PENDING_PASSES: &[&str] = &[
 /// `(file, term, why)` for a term a file may spell for good: a wire or JSON key, a config
 /// key, a verb or flag name, a log target, a model-facing machine value, or text the
 /// protocol requires.
-const ALLOW: &[(&str, &str, &str)] = &[(
-    "src/repl/mesh/help.rs",
-    "reticulum",
-    "the overview names what the mesh runs on, once",
-)];
+const ALLOW: &[(&str, &str, &str)] = &[
+    (
+        "src/config/mesh_config.rs",
+        "announce",
+        "the `.info` row names the config key mesh.announce",
+    ),
+    (
+        "src/config/mesh_config.rs",
+        "rnsd",
+        "the startup refusals name the config keys mesh.rnsd.instance and mesh.rnsd.port",
+    ),
+    (
+        "src/config/mesh_envoy.rs",
+        "link",
+        "the envoy prompt's Via value, a model-facing machine value",
+    ),
+    (
+        "src/repl/mesh/help.rs",
+        "reticulum",
+        "the overview names what the mesh runs on, once",
+    ),
+];
 
 /// `(file, term, pass, count)` for a term a file still spells in `count` literals until the
 /// wording pass it names, one of `PENDING_PASSES`, rewrites the file. The counts are exact,
@@ -92,7 +107,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
     ("src/mesh/access.rs", "announce", PEOPLE_PASS, 1),
     ("src/mesh/access.rs", "link", PEOPLE_PASS, 1),
     ("src/mesh/access.rs", "propagation node", PEOPLE_PASS, 4),
-    ("src/mesh/announce.rs", "announce", ON_OFF_PASS, 1),
     (
         "src/mesh/envoy_sessions.rs",
         "destination",
@@ -112,7 +126,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
     ("src/mesh/knock.rs", "session hash", PEOPLE_PASS, 1),
     ("src/mesh/knocks.rs", "knock", PEOPLE_PASS, 9),
     ("src/mesh/lan_count.rs", "rnsd", CONFIG_SHOW_PASS, 3),
-    ("src/mesh/lock.rs", "destination", ON_OFF_PASS, 2),
     ("src/mesh/message/send.rs", "announce", MESSAGING_PASS, 4),
     ("src/mesh/message/send.rs", "link", MESSAGING_PASS, 3),
     (
@@ -121,34 +134,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         MESSAGING_PASS,
         13,
     ),
-    ("src/mesh/node/announces.rs", "announce", ON_OFF_PASS, 2),
-    ("src/mesh/node/announces.rs", "destination", ON_OFF_PASS, 2),
-    ("src/mesh/node/delivery.rs", "announce", ON_OFF_PASS, 2),
-    ("src/mesh/node/delivery.rs", "destination", ON_OFF_PASS, 2),
-    ("src/mesh/node/delivery.rs", "link", ON_OFF_PASS, 7),
-    (
-        "src/mesh/node/delivery.rs",
-        "store-and-forward",
-        ON_OFF_PASS,
-        1,
-    ),
-    ("src/mesh/node/interfaces.rs", "rnsd", ON_OFF_PASS, 6),
-    (
-        "src/mesh/node/interfaces.rs",
-        "shared instance",
-        ON_OFF_PASS,
-        2,
-    ),
-    ("src/mesh/node/runtime.rs", "announce", ON_OFF_PASS, 3),
-    ("src/mesh/node/runtime.rs", "destination", ON_OFF_PASS, 6),
-    (
-        "src/mesh/node/runtime.rs",
-        "propagation node",
-        ON_OFF_PASS,
-        1,
-    ),
-    ("src/mesh/node/watcher.rs", "announce", ON_OFF_PASS, 4),
-    ("src/mesh/node/watcher.rs", "rnsd", ON_OFF_PASS, 2),
     ("src/mesh/peers.rs", "destination", PEOPLE_PASS, 1),
     ("src/mesh/peers.rs", "identity hash", PEOPLE_PASS, 1),
     ("src/mesh/peers.rs", "name hash", PEOPLE_PASS, 1),
@@ -398,12 +383,24 @@ fn literal_hits(code: &str) -> Vec<(usize, &'static str, String)> {
 }
 
 /// The production files the scan reads: every file under `src/mesh` and
-/// `src/function/mesh`, and the REPL's `mesh` module, without the test-only ones.
+/// `src/function/mesh`, the REPL's `mesh` module and the `src/config/mesh*.rs` files that
+/// hold the mesh config, without the test-only ones.
 fn sources(root: &Path) -> Vec<PathBuf> {
     let src = root.join("src");
     let mut files =
         source_scan::rust_files(&[&src.join("mesh"), &src.join("function").join("mesh")]);
     files.extend(source_scan::module_files(&src.join("repl"), "mesh"));
+    let config = src.join("config");
+    files.extend(
+        source_scan::rust_files(&[&config])
+            .into_iter()
+            .filter(|path| {
+                path.parent() == Some(config.as_path())
+                    && path
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("mesh"))
+            }),
+    );
     files.retain(|path| !source_scan::is_test_file(path));
     files
 }

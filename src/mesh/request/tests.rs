@@ -5055,7 +5055,7 @@ mod network {
         let text = format!("{err:#}");
         assert!(
             text.contains(&format!(
-                "The mesh announce for destination {} failed for the test",
+                "Telling the mesh that session address {} is online failed for the test",
                 hash.to_hex_string()
             )),
             "the refusal must be the announce's: {text}"

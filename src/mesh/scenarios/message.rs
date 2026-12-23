@@ -646,7 +646,7 @@ async fn a_link_message_from_an_identity_whose_cost_window_is_spent_is_refused_b
     let lines: Vec<String> = idle.0.lock().iter().map(|note| note.text.plain()).collect();
     assert_eq!(lines.len(), 1, "{lines:?}");
     assert!(lines[0].contains("cost_ceiling"), "{lines:?}");
-    assert!(lines[0].contains("refused on its link"), "{lines:?}");
+    assert!(lines[0].contains("refused on its connection"), "{lines:?}");
 
     let bulletin = OutboundPeer::new(PeerKind::Bulletin, "fyi", None, None, None).unwrap();
     let outcome = b_sends_to_a(&pair, &bulletin).await.unwrap();
@@ -847,7 +847,10 @@ async fn the_link_gate_admits_a_second_run_when_two_are_allowed() {
     let refusals: Vec<&String> = lines.iter().filter(|line| line.contains("refus")).collect();
     assert_eq!(refusals.len(), 1, "{lines:?}");
     assert!(refusals[0].contains("peer_concurrency"), "{lines:?}");
-    assert!(refusals[0].contains("refused on its link"), "{lines:?}");
+    assert!(
+        refusals[0].contains("refused on its connection"),
+        "{lines:?}"
+    );
 
     drop(second);
     let outcome = b_sends_to_a(&pair, &again).await.unwrap();
