@@ -1850,11 +1850,11 @@ fn file_as_steer(
     if !Policy::load(&app.mesh).may_steer(identity, destination) {
         return SteerFiling::Plain;
     }
+    let config_max = app.config.mesh.steering.max_per_hour;
     let max = runtime
         .trust()
         .steering_grant(identity)
-        .and_then(|grant| grant.max_per_hour)
-        .unwrap_or(app.config.mesh.steering.max_per_hour);
+        .map_or(config_max, |grant| grant.max_per_hour_or(config_max));
     if !app.mesh.limits().claim_steer(identity, max, Instant::now()) {
         return SteerFiling::OverBound { max };
     }
