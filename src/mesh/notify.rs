@@ -5,7 +5,11 @@
 //! tool result carries them is `crate::supervisor::notification`.
 
 use crate::config::{CommandPrefix, LivePrefix};
-use crate::mesh::display_chars;
+use crate::mesh::{
+    display_chars,
+    limits::RefusalReason,
+    work::fields::{FailureReason, SessionFlag},
+};
 use crate::supervisor::notification::{Channel, SystemNotification};
 
 use std::borrow::Cow;
@@ -35,10 +39,12 @@ pub(crate) enum Source {
     /// Advice on reaching peers through a relay when the node's own network carries none,
     /// and the lines for losing the local rnsd and having it back.
     Relay,
+    /// Tasks this node sent to worker peers, and tasks it runs for requesting peers.
+    Work,
 }
 
 impl Source {
-    pub(crate) const ALL: [Source; 7] = [
+    pub(crate) const ALL: [Source; 8] = [
         Source::Mesh,
         Source::Knock,
         Source::Message,
@@ -46,6 +52,7 @@ impl Source {
         Source::Propagation,
         Source::Access,
         Source::Relay,
+        Source::Work,
     ];
 
     pub(crate) fn prefix(self) -> &'static str {
@@ -57,6 +64,7 @@ impl Source {
             Source::Propagation => "[mesh:propagation]",
             Source::Access => "[mesh:access]",
             Source::Relay => "[mesh:relay]",
+            Source::Work => "[mesh:work]",
         }
     }
 }
@@ -544,6 +552,157 @@ pub(crate) fn mesh_events_dropped(
     mesh_notification(MESH_EVENTS_DROPPED_EVENT, "mesh", reporter, true, text)
 }
 
+fn session_and_queue(session: SessionFlag, queue_position: Option<u64>) -> String {
+    let mut text = format!(" ({} session)", session.as_str());
+    if let Some(position) = queue_position {
+        text.push_str(&format!(", queued at position {position}"));
+    }
+    text
+}
+
+/// A worker peer took a task this node sent it.
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_requester_accepted(
+    peer: &str,
+    task_id: &str,
+    session: SessionFlag,
+    queue_position: Option<u64>,
+) -> Notification {
+    let text = NoticeText::default()
+        .peer(peer)
+        .frame(" accepted task ")
+        .peer(task_id)
+        .frame(session_and_queue(session, queue_position));
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_requester_progress(
+    peer: &str,
+    task_id: &str,
+    percent: Option<u8>,
+) -> Notification {
+    let mut text = NoticeText::default()
+        .peer(peer)
+        .frame(" is running task ")
+        .peer(task_id);
+    if let Some(percent) = percent {
+        text = text.frame(format!(": {percent}% done"));
+    }
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_requester_answered(peer: &str, task_id: &str) -> Notification {
+    let text = NoticeText::default()
+        .peer(peer)
+        .frame(" answered task ")
+        .peer(task_id);
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_requester_failed(
+    peer: &str,
+    task_id: &str,
+    reason: FailureReason,
+) -> Notification {
+    let text = NoticeText::default()
+        .peer(peer)
+        .frame(" reports task ")
+        .peer(task_id)
+        .frame(format!(" failed: {}", reason.as_str()));
+    Notification::new(Source::Work, text)
+}
+
+/// The reason is the worker's wire spelling, which may name a refusal this node does not
+/// know, so it prints as the peer sent it.
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_requester_refused(peer: &str, task_id: &str, reason: &str) -> Notification {
+    let text = NoticeText::default()
+        .peer(peer)
+        .frame(" refused task ")
+        .peer(task_id)
+        .frame(": ")
+        .peer(reason);
+    Notification::new(Source::Work, text)
+}
+
+/// A requesting peer sent this node a task, before it is accepted or refused.
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_worker_arrived(peer: &str, task_id: &str) -> Notification {
+    let text = NoticeText::default()
+        .peer(peer)
+        .frame(" sent task ")
+        .peer(task_id);
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_worker_accepted(
+    peer: &str,
+    task_id: &str,
+    session: SessionFlag,
+    queue_position: Option<u64>,
+) -> Notification {
+    let text = NoticeText::default()
+        .frame("accepted task ")
+        .peer(task_id)
+        .frame(" from ")
+        .peer(peer)
+        .frame(session_and_queue(session, queue_position));
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_worker_refused(
+    peer: &str,
+    task_id: &str,
+    reason: RefusalReason,
+) -> Notification {
+    let text = NoticeText::default()
+        .frame("refused task ")
+        .peer(task_id)
+        .frame(" from ")
+        .peer(peer)
+        .frame(format!(": {}", reason.as_str()));
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_worker_started(peer: &str, task_id: &str, profile: &str) -> Notification {
+    let text = NoticeText::default()
+        .frame("started task ")
+        .peer(task_id)
+        .frame(" from ")
+        .peer(peer)
+        .frame(" with profile \"")
+        .peer(profile)
+        .frame("\"");
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_worker_finished(peer: &str, task_id: &str) -> Notification {
+    let text = NoticeText::default()
+        .frame("finished task ")
+        .peer(task_id)
+        .frame(" from ")
+        .peer(peer);
+    Notification::new(Source::Work, text)
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
+pub(crate) fn work_worker_budget_hit(peer: &str, task_id: &str, tokens: u64) -> Notification {
+    let text = NoticeText::default()
+        .frame("task ")
+        .peer(task_id)
+        .frame(" from ")
+        .peer(peer)
+        .frame(format!(" hit its token budget after {tokens} tokens"));
+    Notification::new(Source::Work, text)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -627,6 +786,7 @@ mod tests {
             Source::Propagation,
             Source::Access,
             Source::Relay,
+            Source::Work,
         ] {
             match source {
                 Source::Mesh
@@ -635,11 +795,12 @@ mod tests {
                 | Source::Reply
                 | Source::Propagation
                 | Source::Access
-                | Source::Relay => {}
+                | Source::Relay
+                | Source::Work => {}
             }
             assert!(Source::ALL.contains(&source), "{source:?} missing from ALL");
         }
-        assert_eq!(Source::ALL.len(), 7);
+        assert_eq!(Source::ALL.len(), 8);
         for source in Source::ALL {
             assert!(source.prefix().starts_with("[mesh"), "{source:?}");
         }
@@ -650,6 +811,7 @@ mod tests {
         assert_eq!(Source::Propagation.prefix(), "[mesh:propagation]");
         assert_eq!(Source::Access.prefix(), "[mesh:access]");
         assert_eq!(Source::Relay.prefix(), "[mesh:relay]");
+        assert_eq!(Source::Work.prefix(), "[mesh:work]");
     }
 
     #[test]
@@ -911,6 +1073,171 @@ mod tests {
             assert_eq!(framed.leading_peer(), None);
             let empty = rendered(NoticeText::default());
             assert_eq!(empty.leading_peer(), None);
+        }
+    }
+
+    /// The work builders take only ids, reasons, counts and the profile name, so no task
+    /// content, params, progress text or run output can reach these lines.
+    mod work_notice_tests {
+        use super::*;
+
+        fn lines(note: Notification) -> Vec<String> {
+            note.render().render_notification_lines(CommandPrefix::Dot)
+        }
+
+        #[test]
+        fn work_notices_carry_the_work_prefix() {
+            assert_eq!(Source::Work.prefix(), "[mesh:work]");
+            let rendered = work_worker_arrived("Sam", "job7").render();
+            assert_eq!(rendered.source(), Source::Work);
+        }
+
+        #[test]
+        fn requester_accepted_names_the_session_and_any_queue_position() {
+            assert_eq!(
+                lines(work_requester_accepted(
+                    "Sam",
+                    "job7",
+                    SessionFlag::Fresh,
+                    None
+                )),
+                ["[mesh:work] Sam accepted task job7 (fresh session)"]
+            );
+            assert_eq!(
+                lines(work_requester_accepted(
+                    "Sam",
+                    "job7",
+                    SessionFlag::Resumed,
+                    Some(2)
+                )),
+                ["[mesh:work] Sam accepted task job7 (resumed session), queued at position 2"]
+            );
+        }
+
+        #[test]
+        fn requester_progress_shows_a_percent_only_when_given() {
+            assert_eq!(
+                lines(work_requester_progress("Sam", "job7", Some(42))),
+                ["[mesh:work] Sam is running task job7: 42% done"]
+            );
+            assert_eq!(
+                lines(work_requester_progress("Sam", "job7", None)),
+                ["[mesh:work] Sam is running task job7"]
+            );
+        }
+
+        #[test]
+        fn requester_answered_names_peer_and_task() {
+            assert_eq!(
+                lines(work_requester_answered("Sam", "job7")),
+                ["[mesh:work] Sam answered task job7"]
+            );
+        }
+
+        #[test]
+        fn requester_failed_spells_the_reason_as_on_the_wire() {
+            assert_eq!(
+                lines(work_requester_failed(
+                    "Sam",
+                    "job7",
+                    FailureReason::RunTimeout
+                )),
+                ["[mesh:work] Sam reports task job7 failed: run_timeout"]
+            );
+        }
+
+        #[test]
+        fn requester_refused_prints_the_reason_the_peer_sent() {
+            assert_eq!(
+                lines(work_requester_refused("Sam", "job7", "work_queue_full")),
+                ["[mesh:work] Sam refused task job7: work_queue_full"]
+            );
+        }
+
+        #[test]
+        fn worker_arrived_names_peer_and_task() {
+            assert_eq!(
+                lines(work_worker_arrived("Sam", "job7")),
+                ["[mesh:work] Sam sent task job7"]
+            );
+        }
+
+        #[test]
+        fn worker_accepted_names_the_session_and_any_queue_position() {
+            assert_eq!(
+                lines(work_worker_accepted(
+                    "Sam",
+                    "job7",
+                    SessionFlag::Fresh,
+                    None
+                )),
+                ["[mesh:work] accepted task job7 from Sam (fresh session)"]
+            );
+            assert_eq!(
+                lines(work_worker_accepted(
+                    "Sam",
+                    "job7",
+                    SessionFlag::Resumed,
+                    Some(3)
+                )),
+                ["[mesh:work] accepted task job7 from Sam (resumed session), queued at position 3"]
+            );
+        }
+
+        #[test]
+        fn worker_refused_spells_the_reason_as_on_the_wire() {
+            assert_eq!(
+                lines(work_worker_refused(
+                    "Sam",
+                    "job7",
+                    RefusalReason::WorkQueueFull
+                )),
+                ["[mesh:work] refused task job7 from Sam: work_queue_full"]
+            );
+        }
+
+        #[test]
+        fn worker_started_quotes_the_profile() {
+            assert_eq!(
+                lines(work_worker_started("Sam", "job7", "reviewer")),
+                ["[mesh:work] started task job7 from Sam with profile \"reviewer\""]
+            );
+        }
+
+        #[test]
+        fn worker_finished_names_peer_and_task() {
+            assert_eq!(
+                lines(work_worker_finished("Sam", "job7")),
+                ["[mesh:work] finished task job7 from Sam"]
+            );
+        }
+
+        #[test]
+        fn worker_budget_hit_counts_the_tokens() {
+            assert_eq!(
+                lines(work_worker_budget_hit("Sam", "job7", 12000)),
+                ["[mesh:work] task job7 from Sam hit its token budget after 12000 tokens"]
+            );
+        }
+
+        #[test]
+        fn peer_runs_keep_their_bytes_under_the_slash_prefix() {
+            let notes = [
+                work_requester_refused(".vault", ".info", ".mesh access trust x"),
+                work_worker_started(".vault", ".info", ".mesh files"),
+            ];
+            assert_eq!(
+                notes
+                    .into_iter()
+                    .map(|note| note
+                        .render()
+                        .render_notification_lines(CommandPrefix::Slash))
+                    .collect::<Vec<_>>(),
+                [
+                    ["[mesh:work] .vault refused task .info: .mesh access trust x"],
+                    ["[mesh:work] started task .info from .vault with profile \".mesh files\""],
+                ]
+            );
         }
     }
 

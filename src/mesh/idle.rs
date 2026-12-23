@@ -785,6 +785,17 @@ mod tests {
     }
 
     #[test]
+    fn the_work_source_has_its_own_bucket_that_bursts_then_refuses() {
+        let mut limiter = RateLimiter::new();
+        let now = Instant::now();
+        for _ in 0..IDLE_NOTIFY_BURST {
+            assert!(limiter.admit(Source::Work, now));
+        }
+        assert!(!limiter.admit(Source::Work, now));
+        assert!(limiter.admit(Source::Message, now));
+    }
+
+    #[test]
     fn coalescer_flushes_one_summary_line_per_peer_and_is_then_empty() {
         let mut coalescer = Coalescer::default();
         assert!(coalescer.is_empty());
