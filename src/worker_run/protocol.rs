@@ -209,23 +209,47 @@ pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
         .join(OUTCOME_FILE_NAME)
 }
 
-/// A task id in the peer message-id alphabet. It names a directory under the session
-/// directory, so `.` and `..` are refused as well.
+/// Whether a peer-derived name is safe to use as a single directory component on every
+/// platform. Windows treats a `:` as a drive or stream separator, strips trailing dots and
+/// spaces, and maps device names such as `CON` or `com1.txt` to devices, so all of those
+/// are refused everywhere rather than only on Windows.
+pub(crate) fn is_safe_path_component(name: &str) -> bool {
+    const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
+    const NUMBERED_DEVICE_PREFIXES: [&str; 2] = ["COM", "LPT"];
+
+    if name.is_empty()
+        || name.contains([':', '/', '\\', '\0'])
+        || name.bytes().all(|b| b == b'.')
+        || name.ends_with(['.', ' '])
+    {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name);
+    let is_device = DEVICE_NAMES.iter().any(|d| stem.eq_ignore_ascii_case(d))
+        || NUMBERED_DEVICE_PREFIXES.iter().any(|prefix| {
+            stem.len() == prefix.len() + 1
+                && stem.is_char_boundary(prefix.len())
+                && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
+                && matches!(stem.as_bytes()[prefix.len()], b'1'..=b'9')
+        });
+    !is_device
+}
+
+/// A task id in the peer message-id alphabet without `:`, that also passes
+/// [`is_safe_path_component`], because it names a directory under the session directory.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WorkerTaskId(String);
 
 impl WorkerTaskId {
     pub(crate) fn parse(id: &str) -> Result<Self> {
-        let valid = !id.is_empty()
-            && id.len() <= TASK_ID_MAX_BYTES
+        let valid = id.len() <= TASK_ID_MAX_BYTES
             && id
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
-            && id != "."
-            && id != "..";
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
+            && is_safe_path_component(id);
         if !valid {
             bail!(
-                "A worker task id is 1 to {TASK_ID_MAX_BYTES} characters from [0-9A-Za-z_.:-] and not `.` or `..`; refusing {id:?}."
+                "A worker task id is 1 to {TASK_ID_MAX_BYTES} characters from [0-9A-Za-z_.-], not only dots, not ending in `.`, and not a Windows device name such as CON or COM1; refusing {id:?}."
             );
         }
         Ok(Self(id.to_string()))
@@ -456,7 +480,7 @@ mod tests {
 
     #[test]
     fn argv_round_trips_for_every_stage_and_isolation() {
-        for id in ["01J9.task:1-a_b", "--abc", "-", "---", "--worker-box"] {
+        for id in ["01J9.task-1_b", "--abc", "-", "---", "--worker-box"] {
             let task = WorkerTaskId::parse(id).unwrap();
             for stage in [
                 WorkerRunStage::Launch,
@@ -801,13 +825,19 @@ mod tests {
 
     #[test]
     fn worker_task_ids_accept_only_the_message_id_alphabet() {
-        for valid in ["t1", "01J9.task:1-a_b", "...", &"a".repeat(64)] {
+        for valid in ["t1", "01J9.task-1_b", ".hidden", &"a".repeat(64)] {
             assert_eq!(WorkerTaskId::parse(valid).unwrap().as_str(), valid);
         }
         for invalid in [
             "",
             ".",
             "..",
+            "...",
+            "a.",
+            "C:",
+            "t:x",
+            "CON",
+            "com1.txt",
             "a/b",
             "a\\b",
             "caf\u{e9}",
@@ -815,7 +845,92 @@ mod tests {
             &"a".repeat(65),
         ] {
             let err = WorkerTaskId::parse(invalid).unwrap_err().to_string();
-            assert!(err.contains("[0-9A-Za-z_.:-]"), "{invalid:?}: {err}");
+            assert!(err.contains("[0-9A-Za-z_.-]"), "{invalid:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn safe_path_components_refuse_names_windows_would_reinterpret() {
+        for refused in [
+            "", "C:", "t:x", "a/b", "a\\b", "a\0b", ".", "..", "...", "a.", "a ", "CON", "con",
+            "Con.txt", "nul", "PRN.json", "aux", "COM1", "com9.log", "LPT1", "lpt9.a.b",
+        ] {
+            assert!(!is_safe_path_component(refused), "{refused:?}");
+        }
+        for accepted in [
+            "COM0",
+            "COM10",
+            "LPT",
+            "console",
+            "nul1",
+            "a.b",
+            ".hidden",
+            "-",
+            "--abc",
+            "01J9.task-1_b",
+        ] {
+            assert!(is_safe_path_component(accepted), "{accepted:?}");
+        }
+    }
+
+    fn joins_as_one_child(base: &Path, name: &str) -> bool {
+        let joined = base.join(name);
+        joined.parent() == Some(base) && joined.file_name() == Some(OsStr::new(name))
+    }
+
+    #[test]
+    fn accepted_task_ids_stay_one_component_under_the_dir() {
+        let base = state_dir();
+        let long = "a".repeat(64);
+        for id in [
+            "t1",
+            "COM0",
+            "COM10",
+            "LPT",
+            "console",
+            "nul1",
+            "a.b",
+            ".hidden",
+            "-",
+            "--abc",
+            "01J9.task-1_b",
+            &long,
+        ] {
+            let task = WorkerTaskId::parse(id).unwrap();
+            assert!(joins_as_one_child(&base, id), "{id:?}");
+            let rel = outcome_rel_path(&task);
+            let components: Vec<_> = rel.components().collect();
+            assert_eq!(components.len(), 3, "{id:?}");
+            assert!(
+                components.iter().all(|c| matches!(c, Component::Normal(_))),
+                "{id:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn every_short_safe_component_joins_as_one_child() {
+        let base = state_dir();
+        let alphabet = ['a', '.', ':', '-', '/', '\\', ' ', 'C'];
+        let mut names = vec![String::new()];
+        for _ in 0..3 {
+            names = names
+                .iter()
+                .flat_map(|prefix| {
+                    alphabet.iter().map(move |c| {
+                        let mut name = prefix.clone();
+                        name.push(*c);
+                        name
+                    })
+                })
+                .chain(names.iter().cloned())
+                .collect();
+        }
+        names.sort();
+        names.dedup();
+        assert_eq!(names.len(), 1 + 8 + 64 + 512);
+        for name in names.iter().filter(|n| is_safe_path_component(n)) {
+            assert!(joins_as_one_child(&base, name), "{name:?}");
         }
     }
 
