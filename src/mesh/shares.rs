@@ -69,6 +69,12 @@ pub(crate) const ALL_LIST_ROWS: usize = 200;
 const BUILTIN_DENY: [&str; 7] = [
     ".env", ".env.*", "*.pem", "*.key", "id_*", ".git", ".git/**",
 ];
+
+/// The built-in deny patterns as written, for a view that lists them beside the rules.
+pub(crate) fn builtin_deny_list() -> &'static [&'static str] {
+    &BUILTIN_DENY
+}
+
 pub(crate) const GLOB_METACHARACTERS: [char; 6] = ['*', '?', '[', ']', '{', '}'];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -3773,6 +3779,21 @@ mod tests {
         );
         assert_eq!(set.protected_head("cfg"), Some(".git".into()));
         assert_eq!(set.protected_head(".git"), Some(".git".into()));
+    }
+
+    #[test]
+    fn each_listed_builtin_pattern_is_denied_by_the_builtin_matcher() {
+        let fx = Fixture::new("builtin-deny-list");
+        let set = fx.load();
+
+        assert!(!builtin_deny_list().is_empty());
+        for pattern in builtin_deny_list() {
+            assert_eq!(
+                set.builtin_denies(pattern, false).unwrap(),
+                Some(BuiltinHit::ByText),
+                "{pattern}"
+            );
+        }
     }
 
     #[test]

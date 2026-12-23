@@ -39,6 +39,13 @@ pub(crate) struct InboxEntry {
     pub(crate) new: bool,
 }
 
+/// One entry of the human's inbox view as `peek` reports it, with both readers' marks.
+pub(crate) struct PeekedEntry {
+    pub(crate) envelope: Envelope,
+    pub(crate) new: bool,
+    pub(crate) unread_by_model: bool,
+}
+
 /// The peer messages this session received, kept as a ring of `PEER_INBOX_CAPACITY`
 /// entries, each numbered in arrival order, and read by two readers that never take
 /// messages from each other: the person at the keyboard (`messaging inbox`) and the
@@ -166,6 +173,22 @@ impl PeerInbox {
             }
         }
         view
+    }
+
+    /// The entries `read_for_human` would return, each marked new to the human and
+    /// unread by the model; neither reader's mark moves.
+    pub(crate) fn peek(&self) -> Vec<PeekedEntry> {
+        let state = self.state.lock();
+        state
+            .entries
+            .iter()
+            .filter(|(seq, _)| *seq > state.hidden_from_human)
+            .map(|(seq, envelope)| PeekedEntry {
+                envelope: envelope.clone(),
+                new: *seq > state.human.seen,
+                unread_by_model: *seq > state.model.seen,
+            })
+            .collect()
     }
 
     /// Empties the human's view as `view` saw it: of those entries, the ones the model

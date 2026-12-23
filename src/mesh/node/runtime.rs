@@ -1388,6 +1388,12 @@ impl MeshRuntime {
         self.peers.clone()
     }
 
+    /// How many rows of the shared table, this session's own included, `keep` picks;
+    /// nothing is copied, so a redraw can afford it.
+    pub(crate) fn count_peers_matching(&self, keep: impl FnMut(&PeerRecord) -> bool) -> usize {
+        self.peers.count_matching(keep)
+    }
+
     /// The shared table's row for `destination` as heard, this session's own included
     /// when a sibling session filed it, for describing what was heard; a contact starts
     /// from `contact_row` instead.
