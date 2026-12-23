@@ -12,9 +12,17 @@
 //! than duplicated here), the `[logging]` section without
 //! which `rnsd -v` is ignored, the unbuffered-stdout environment every service
 //! log sink needs, and the shell/PowerShell strict-mode scaffolding.
+//!
+//! The docs-media recorder's mesh mode and its peer driver run for real, with
+//! stub tools on PATH in place of vhs and rnsd and a fake REPL in place of
+//! Coyote.
 
 use std::fs;
 use std::path::{Path, PathBuf};
+#[cfg(unix)]
+use std::process::{Command, Output, Stdio};
+#[cfg(unix)]
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use fancy_regex::Regex;
 
@@ -37,6 +45,14 @@ const IMAGE_SCRIPTS: [&str; 3] = [
     "docker-entrypoint.sh",
     "image-smoke.sh",
     "reticulum.config.tmpl",
+];
+const RECORD_DEMO_SCRIPTS: [&str; 6] = [
+    "record.sh",
+    "leak_scan.sh",
+    "mesh_peer.py",
+    "mock_llm.py",
+    "alt_keys.py",
+    "notes_mcp.py",
 ];
 
 /// The value of `ARG RNS_VERSION=` in the root Dockerfile, the single place the
@@ -1225,7 +1241,12 @@ fn relay_scripts_carry_the_strict_mode_scaffolding() {
 fn scripts_are_ascii_lf_and_free_of_plan_labels() {
     let tracking_id = Regex::new(r"(?i)\b(task|plan|scope)-[0-9A-Z]").unwrap();
     let attributes = read(repo_root().join(".gitattributes"));
-    for pattern in ["Dockerfile", "scripts/*.sh", "scripts/*.tmpl"] {
+    for pattern in [
+        "Dockerfile",
+        "scripts/*.sh",
+        "scripts/*.tmpl",
+        "scripts/record-demos/**",
+    ] {
         assert!(
             attributes
                 .lines()
@@ -1238,6 +1259,11 @@ fn scripts_are_ascii_lf_and_free_of_plan_labels() {
         .chain(INSTALLERS.iter())
         .chain(IMAGE_SCRIPTS.iter())
         .map(|name| scripts_dir().join(name))
+        .chain(
+            RECORD_DEMO_SCRIPTS
+                .iter()
+                .map(|name| scripts_dir().join("record-demos").join(name)),
+        )
         .chain([repo_root().join("Dockerfile")])
         .collect();
     for path in &paths {
@@ -2273,4 +2299,669 @@ fn the_interop_record_names_its_host_and_its_python_pins_match_the_harness() {
             "src/mesh/conformance/interop.rs must re-check {repo} at the README's `{pin}`"
         );
     }
+}
+
+#[cfg(unix)]
+struct TempDir(PathBuf);
+
+#[cfg(unix)]
+impl TempDir {
+    fn new(label: &str) -> Self {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "coyote-scripts-pins-{label}-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        Self(dir)
+    }
+}
+
+#[cfg(unix)]
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[cfg(unix)]
+fn write_executable(path: &Path, text: &str) {
+    use std::os::unix::fs::PermissionsExt;
+
+    fs::write(path, text).unwrap_or_else(|e| panic!("write {}: {e}", path.display()));
+    fs::set_permissions(path, fs::Permissions::from_mode(0o755)).unwrap();
+}
+
+#[cfg(unix)]
+fn wait_for_text(path: &Path, needle: &str, within: Duration) -> bool {
+    let deadline = Instant::now() + within;
+    while Instant::now() < deadline {
+        if fs::read_to_string(path).is_ok_and(|text| text.contains(needle)) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    false
+}
+
+#[cfg(unix)]
+fn sigterm(child: &std::process::Child) {
+    let status = Command::new("kill")
+        .args(["-TERM", &child.id().to_string()])
+        .status()
+        .expect("run kill");
+    assert!(status.success(), "kill -TERM {} failed", child.id());
+}
+
+/// A stand-in for `coyote --repl` that mesh_peer.py can drive. Each prompt ends
+/// with the cursor position query reedline sends, and the answer arrives ahead
+/// of the typed line. `list` shows a peer only from its second call on, and
+/// `ask <text>` posts the text to its config's api_base and prints the answer.
+/// It logs its start, the api_base, display_name and rnsd lines of its config,
+/// whether its model still answered when it quit, and its exit, to `@LOG@`.
+#[cfg(unix)]
+const FAKE_REPL: &str = r##"#!/bin/bash
+log='@LOG@'
+[ "$1" = --repl ] || exit 64
+echo "coyote started" >> "$log"
+grep -E 'api_base|display_name|rnsd:' "$COYOTE_CONFIG_DIR/config.yaml" 2> /dev/null | sed 's/^/peer: /' >> "$log"
+api_base="$(sed -n "s/^ *api_base: '\(.*\)'$/\1/p" "$COYOTE_CONFIG_DIR/config.yaml" 2> /dev/null)"
+stty -echo
+session=
+lists=0
+while :; do
+  printf '> \033[6n'
+  IFS= read -r -d R _ || exit 0
+  IFS= read -r line || exit 0
+  case "$line" in
+    ".session "*) session="${line#.session }"; echo "in session $session" ;;
+    ".mesh on --yes") echo "Joined the mesh as you / $session (0a1b2c3d); .mesh help shows the verbs" ;;
+    list)
+      lists=$((lists + 1))
+      if [ "$lists" -lt 2 ]; then echo "nobody yet"; else echo "5e6f7a8b ada"; fi
+      ;;
+    "greet "*) echo "hello to ${line#greet }" ;;
+    "ask "*)
+      curl -s "$api_base/chat/completions" -d "{\"messages\": [{\"role\": \"user\", \"content\": \"${line#ask }\"}]}"
+      echo
+      ;;
+    .exit)
+      if curl -s "$api_base/models" > /dev/null 2>&1; then echo "model up at exit" >> "$log"; fi
+      echo "coyote exit" >> "$log"; echo "left the mesh"; exit 0
+      ;;
+    *) echo "said $line" ;;
+  esac
+done
+"##;
+
+/// Starts mesh_peer.py on the fake REPL with a peer object of session `ben`
+/// and the given steps. The REPL logs to `repl.log` and the peer to `peer.log`
+/// in the returned dir.
+#[cfg(unix)]
+fn spawn_mesh_peer(steps: &str) -> (TempDir, std::process::Child) {
+    let dir = TempDir::new("mesh-peer");
+    let binary = dir.0.join("coyote");
+    let repl_log = dir.0.join("repl.log").display().to_string();
+    write_executable(&binary, &FAKE_REPL.replace("@LOG@", &repl_log));
+    let scenario = dir.0.join("scenario.json");
+    fs::write(
+        &scenario,
+        format!(r#"{{"peer": {{"session": "ben", "steps": {steps}}}}}"#),
+    )
+    .unwrap();
+    let child = Command::new("python3")
+        .arg(scripts_dir().join("record-demos").join("mesh_peer.py"))
+        .arg("--binary")
+        .arg(&binary)
+        .arg("--dir")
+        .arg(dir.0.join("peer"))
+        .arg("--scenario")
+        .arg(&scenario)
+        .arg("--log")
+        .arg(dir.0.join("peer.log"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start mesh_peer.py");
+    (dir, child)
+}
+
+#[cfg(unix)]
+#[test]
+fn mesh_peer_resends_until_a_match_fills_captured_names_and_quits_on_sigterm() {
+    let (dir, child) = spawn_mesh_peer(
+        r#"[
+            {"until": "list", "expect": "(?P<who>[0-9a-f]{8}) ada", "timeout_s": 20},
+            {"send": "greet {who}"},
+            {"expect": "hello to 5e6f7a8b"}
+        ]"#,
+    );
+    let log = dir.0.join("peer.log");
+    let finished = wait_for_text(&log, "mesh_peer: steps done", Duration::from_secs(60));
+    sigterm(&child);
+    let out = child.wait_with_output().expect("wait for mesh_peer.py");
+    let text = read(&log);
+    assert!(
+        finished,
+        "mesh_peer.py never finished its steps: {out:?}\n{text}"
+    );
+    assert!(
+        out.status.success(),
+        "mesh_peer.py failed after SIGTERM: {out:?}\n{text}"
+    );
+    assert!(
+        text.ends_with("\ndone\n"),
+        "the peer log must end with the done line record.sh checks for:\n{text}"
+    );
+    assert_eq!(
+        text.matches("mesh_peer: send \"list\"").count(),
+        2,
+        "until must type its line again while the output does not match, and stop once it does:\n{text}"
+    );
+    assert!(
+        text.contains("mesh_peer: send \"greet 5e6f7a8b\""),
+        "a named group an expect captured must fill {{who}} in a later line:\n{text}"
+    );
+    assert!(
+        read(dir.0.join("repl.log")).contains("coyote exit"),
+        "SIGTERM must end the session with .exit, which leaves the mesh"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mesh_peer_exits_1_without_a_done_line_when_a_step_cannot_finish() {
+    for (steps, reason) in [
+        (
+            r#"[{"expect": "never printed", "timeout_s": 1}]"#,
+            "no 'never printed' in 1s",
+        ),
+        (
+            r#"[{"send": "greet {nobody}"}]"#,
+            "names {nobody}, which no expect captured",
+        ),
+    ] {
+        let (dir, child) = spawn_mesh_peer(steps);
+        let out = child.wait_with_output().expect("wait for mesh_peer.py");
+        let text = read(dir.0.join("peer.log"));
+        assert_eq!(out.status.code(), Some(1), "{steps}: {out:?}\n{text}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{steps} must fail naming why ({reason}): {out:?}"
+        );
+        assert!(
+            !text.contains("\ndone\n"),
+            "{steps} must leave no done line:\n{text}"
+        );
+    }
+    let (dir, child) = spawn_mesh_peer(r#"[{"expect": "never printed", "timeout_s": 60}]"#);
+    let log = dir.0.join("peer.log");
+    let waiting = wait_for_text(
+        &log,
+        "mesh_peer: expect \"never printed\"",
+        Duration::from_secs(30),
+    );
+    sigterm(&child);
+    let out = child.wait_with_output().expect("wait for mesh_peer.py");
+    let text = read(&log);
+    assert!(
+        waiting,
+        "mesh_peer.py never reached its step: {out:?}\n{text}"
+    );
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "a SIGTERM before the steps finished must fail: {out:?}\n{text}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("stopped while waiting for 'never printed'"),
+        "an early SIGTERM must say which step it cut short: {out:?}"
+    );
+    assert!(
+        !text.contains("\ndone\n"),
+        "an early SIGTERM must leave no done line:\n{text}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn mesh_peer_refuses_a_malformed_step_before_starting_coyote() {
+    for (steps, reason) in [
+        (
+            r#"[{"until": "list"}]"#,
+            r#"peer step 1 {"until": "list"}: an until step needs an expect"#,
+        ),
+        (
+            r#"[{"send": "wave"}, {"expect": "("}]"#,
+            "peer step 2 {\"expect\": \"(\"}: expect is not a valid regex",
+        ),
+        (
+            r#"[{"send": "wave", "timeout_s": 2}]"#,
+            "send steps do not take timeout_s",
+        ),
+        (
+            r#"[{"expect": "x", "timeout_s": 0}]"#,
+            "timeout_s must be a positive number",
+        ),
+        (
+            r#"[{"sleep_s": 1}]"#,
+            "has none of send, expect or until",
+        ),
+    ] {
+        let (dir, child) = spawn_mesh_peer(steps);
+        let out = child.wait_with_output().expect("wait for mesh_peer.py");
+        let text = read(dir.0.join("peer.log"));
+        assert_eq!(out.status.code(), Some(1), "{steps}: {out:?}\n{text}");
+        assert!(
+            String::from_utf8_lossy(&out.stderr).contains(reason),
+            "{steps} must fail naming why ({reason}): {out:?}"
+        );
+        assert!(
+            text.contains("mesh_peer: failed: ") && text.contains(reason),
+            "{steps} must log why it failed:\n{text}"
+        );
+        assert!(
+            !text.contains("\ndone\n"),
+            "{steps} must leave no done line:\n{text}"
+        );
+        assert!(
+            !fs::read_to_string(dir.0.join("repl.log"))
+                .unwrap_or_default()
+                .contains("coyote started"),
+            "{steps} must be refused before Coyote starts"
+        );
+    }
+}
+
+/// Logs how it was called and the filmed session's mesh block, waits for the
+/// peer to finish or fail its steps when there is one, and leaves the screen
+/// log, text dump and gif a real recording would. When the peer has a mock
+/// model, it logs that mock's port, pid and whether its log exists.
+#[cfg(unix)]
+const STUB_VHS: &str = r#"#!/bin/bash
+log='@LOG@'
+echo "vhs $*" >> "$log"
+grep -A2 '^mesh:' /tmp/demo/.config/coyote/config.yaml | sed 's/^/filmed: /' >> "$log"
+if [ -d /tmp/demo/.demo/peer ]; then
+  for _ in $(seq 300); do
+    grep -qE '^mesh_peer: (steps done|failed)' /tmp/demo/.demo/peer.log 2> /dev/null && break
+    sleep 0.1
+  done
+fi
+if [ -s /tmp/demo/.demo/peer/port ]; then
+  echo "peer mock port $(cat /tmp/demo/.demo/peer/port)" >> "$log"
+  echo "peer mock pid $(pgrep -f 'mock_llm.py --scenario /tmp/demo/.demo/peer/' | head -n 1)" >> "$log"
+  if [ -f /tmp/demo/.demo/peer/mock.log ]; then echo "peer mock log" >> "$log"; fi
+fi
+echo 'the demo session' > /tmp/demo/.demo/screen.log
+echo 'the demo session' > demo.txt
+printf 'GIF89a' > demo.gif
+"#;
+
+/// Listens on the shared instance port of the config it is given until
+/// SIGTERM, logging its arguments, that port, whatever its config lists under
+/// [interfaces], and its stop.
+#[cfg(unix)]
+const STUB_RNSD: &str = r#"#!/usr/bin/env python3
+import os, re, signal, socket, sys
+log = open("@LOG@", "a", buffering=1)
+config_dir = sys.argv[sys.argv.index("--config") + 1]
+with open(os.path.join(config_dir, "config"), encoding="utf-8") as f:
+    config = f.read()
+port = re.search(r"shared_instance_port = (\d+)", config).group(1)
+log.write(f"rnsd {' '.join(sys.argv[1:])}\n")
+log.write(f"rnsd port {port}\n")
+log.write(f"rnsd interfaces {config.split('[interfaces]', 1)[1].strip()!r}\n")
+sock = socket.socket()
+sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+sock.bind(("127.0.0.1", int(port)))
+sock.listen()
+
+def stop(*_):
+    log.write("rnsd stopped\n")
+    sys.exit(0)
+
+signal.signal(signal.SIGTERM, stop)
+while True:
+    signal.pause()
+"#;
+
+/// One tape per case, each with the scenario that selects it.
+#[cfg(unix)]
+const RECORDER_TAPES: [(&str, &str); 8] = [
+    ("plain", r#"{"replies": []}"#),
+    (
+        "mesh--peer",
+        r#"{"replies": [], "peer": {"steps": [{"send": "wave"}, {"expect": "said wave"}]}}"#,
+    ),
+    (
+        "mesh--peer-model",
+        r#"{"replies": [], "peer": {"replies": [{"match": "hello", "text": "hi from the model"}],
+            "steps": [{"send": "ask hello"}, {"expect": "hi from the model"}]}}"#,
+    ),
+    (
+        "mesh--peer-unused",
+        r#"{"replies": [], "peer": {"replies": [{"match": "hello", "text": "hi from the model"}],
+            "steps": [{"send": "wave"}, {"expect": "said wave"}]}}"#,
+    ),
+    (
+        "mesh--own-mesh",
+        r#"{"replies": [], "config": "mesh:\n  enabled: true\n", "peer": {"steps": []}}"#,
+    ),
+    (
+        "mesh--leaky-peer",
+        r#"{"replies": [], "peer": {"steps": [{"send": "api_key"}]}}"#,
+    ),
+    (
+        "mesh--stalled-peer",
+        r#"{"replies": [], "peer": {"steps": [{"expect": "never printed", "timeout_s": 1}]}}"#,
+    ),
+    ("broken", r#"{"replies": [], "peer": {"#),
+];
+
+/// A copy of scripts/record-demos holding only the RECORDER_TAPES, with the
+/// fake REPL as its release binary and stubs for the tools record.sh needs.
+/// Every stub logs to one file, read back after each run. Dropping it also
+/// removes /tmp/demo when that did not exist before.
+#[cfg(unix)]
+struct RecorderTree {
+    root: TempDir,
+    log: PathBuf,
+    owns_demo: bool,
+}
+
+#[cfg(unix)]
+impl RecorderTree {
+    fn new() -> Self {
+        let owns_demo = !Path::new("/tmp/demo").exists();
+        let root = TempDir::new("recorder");
+        let log = root.0.join("stub.log");
+        let log_text = log.display().to_string();
+        let demos = root.0.join("scripts").join("record-demos");
+        for dir in [
+            demos.join("tapes"),
+            demos.join("scenarios"),
+            root.0.join("target").join("release"),
+            root.0.join("tools"),
+            root.0.join("rnsd"),
+            root.0.join("wiki"),
+            root.0.join("home"),
+            root.0.join("tmp"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        for name in [
+            "record.sh",
+            "leak_scan.sh",
+            "mock_llm.py",
+            "mesh_peer.py",
+            "settings.tape",
+        ] {
+            let from = scripts_dir().join("record-demos").join(name);
+            fs::copy(&from, demos.join(name))
+                .unwrap_or_else(|e| panic!("copy {}: {e}", from.display()));
+        }
+        for (tape, scenario) in RECORDER_TAPES {
+            fs::write(
+                demos.join("tapes").join(format!("{tape}.tape")),
+                "Output demo.gif\n",
+            )
+            .unwrap();
+            fs::write(
+                demos.join("scenarios").join(format!("{tape}.json")),
+                scenario,
+            )
+            .unwrap();
+        }
+        write_executable(
+            &root.0.join("target").join("release").join("coyote"),
+            &FAKE_REPL.replace("@LOG@", &log_text),
+        );
+        // A wrapper rather than the dir python3 is in, which may hold a real
+        // rnsd too.
+        let python = Command::new("python3")
+            .args(["-c", "import sys; print(sys.executable)"])
+            .output()
+            .expect("python3 on PATH");
+        let python = String::from_utf8(python.stdout).unwrap();
+        let tools = root.0.join("tools");
+        write_executable(
+            &tools.join("python3"),
+            &format!("#!/bin/sh\nexec '{}' \"$@\"\n", python.trim()),
+        );
+        write_executable(&tools.join("hostname"), "#!/bin/sh\necho wombathost\n");
+        for tool in ["ttyd", "ffmpeg", "gifsicle"] {
+            write_executable(&tools.join(tool), "#!/bin/sh\nexit 0\n");
+        }
+        write_executable(&tools.join("vhs"), &STUB_VHS.replace("@LOG@", &log_text));
+        write_executable(
+            &root.0.join("rnsd").join("rnsd"),
+            &STUB_RNSD.replace("@LOG@", &log_text),
+        );
+        Self {
+            root,
+            log,
+            owns_demo,
+        }
+    }
+
+    /// Runs record.sh on `tape` under a clean env and returns its output and
+    /// what the stubs logged. A failed run's dir under /tmp is removed.
+    fn record(&self, tape: &str, with_rnsd: bool) -> (Output, String) {
+        let _ = fs::remove_file(&self.log);
+        let mut path = self.root.0.join("tools").display().to_string();
+        if with_rnsd {
+            path = format!("{path}:{}", self.root.0.join("rnsd").display());
+        }
+        let out = Command::new("/bin/bash")
+            .arg(
+                self.root
+                    .0
+                    .join("scripts")
+                    .join("record-demos")
+                    .join("record.sh"),
+            )
+            .arg("--wiki")
+            .arg(self.root.0.join("wiki"))
+            .arg(tape)
+            .env_clear()
+            .env("PATH", format!("{path}:/usr/bin:/bin:/usr/sbin:/sbin"))
+            .env("HOME", self.root.0.join("home"))
+            .env("USER", "quokkauser")
+            .env("TMPDIR", self.root.0.join("tmp"))
+            .output()
+            .expect("run record.sh");
+        for line in String::from_utf8_lossy(&out.stderr).lines() {
+            if let Some(run) = line
+                .strip_prefix("record.sh: left ")
+                .and_then(|rest| rest.strip_suffix(" for inspection"))
+            {
+                let _ = fs::remove_dir_all(run);
+            }
+        }
+        (out, fs::read_to_string(&self.log).unwrap_or_default())
+    }
+}
+
+#[cfg(unix)]
+impl Drop for RecorderTree {
+    fn drop(&mut self) {
+        if self.owns_demo {
+            let _ = fs::remove_dir_all("/tmp/demo");
+        }
+    }
+}
+
+/// One test, because record.sh records in the fixed /tmp/demo and the cases
+/// cannot share it.
+#[cfg(unix)]
+#[test]
+fn record_sh_films_a_peer_scenario_on_its_own_rnsd_and_a_plain_one_as_before() {
+    assert!(
+        !Path::new("/tmp/demo").exists(),
+        "/tmp/demo exists, and record.sh needs it free; finish or remove the recording that left it"
+    );
+    let tree = RecorderTree::new();
+    let stderr = |out: &Output| String::from_utf8_lossy(&out.stderr).into_owned();
+
+    let (out, log) = tree.record("mesh--peer", false);
+    assert_eq!(
+        stderr(&out),
+        "record.sh: rnsd is not on PATH for mesh--peer; bash scripts/mesh-relay.sh --no-service installs it\n",
+        "a peer scenario must need rnsd before anything starts: {out:?}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        log.is_empty(),
+        "nothing may start before the rnsd check:\n{log}"
+    );
+
+    let (out, log) = tree.record("broken", true);
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        stderr(&out).contains("scenarios/broken.json is not valid JSON"),
+        "a scenario that is not JSON must stop the run naming it, not read as one without a peer: {out:?}"
+    );
+    assert!(
+        log.is_empty(),
+        "nothing may start for a broken scenario:\n{log}"
+    );
+
+    let (out, log) = tree.record("mesh--own-mesh", true);
+    assert_eq!(
+        stderr(&out),
+        "record.sh: the scenario of mesh tape mesh--own-mesh sets mesh: in its config, which would take its sessions off the demo rnsd; drop it\n",
+        "a peer scenario must not replace the recorder's mesh block: {out:?}"
+    );
+    assert_eq!(out.status.code(), Some(1), "{out:?}");
+    assert!(
+        log.is_empty(),
+        "nothing may start for a peer scenario with its own mesh block:\n{log}"
+    );
+
+    let (out, log) = tree.record("plain", false);
+    assert!(
+        out.status.success(),
+        "a scenario without a peer must record with no rnsd on PATH: {out:?}\n{log}"
+    );
+    assert!(log.contains("vhs "), "vhs never ran:\n{log}");
+    for absent in ["rnsd", "peer: ", "peer mock", "filmed: ", "coyote "] {
+        assert!(
+            !log.contains(absent),
+            "a scenario without a peer must start no rnsd or peer and add no mesh block ({absent}):\n{log}"
+        );
+    }
+    assert!(tree.root.0.join("wiki/images/tui/demo.gif").is_file());
+
+    let (out, log) = tree.record("mesh--peer", true);
+    assert!(
+        out.status.success(),
+        "the peer scenario failed: {out:?}\n{log}"
+    );
+    let port = log
+        .lines()
+        .find_map(|line| line.strip_prefix("rnsd port "))
+        .unwrap_or_else(|| panic!("rnsd never started:\n{log}"));
+    for line in [
+        "rnsd --config /tmp/demo/.demo/rnsd".to_string(),
+        "rnsd interfaces ''".to_string(),
+        format!("filmed:   rnsd: {{port: {port}}}"),
+        "filmed:   display_name: \"ada\"".to_string(),
+        format!("peer:   rnsd: {{port: {port}}}"),
+        "peer:   display_name: \"ben\"".to_string(),
+        "peer:     api_base: 'http://127.0.0.1:1/v1'".to_string(),
+    ] {
+        assert!(
+            log.lines().any(|logged| logged == line),
+            "the stubs never logged `{line}`:\n{log}"
+        );
+    }
+    let at = |needle: &str| {
+        log.lines()
+            .position(|logged| logged == needle)
+            .unwrap_or_else(|| panic!("the stubs never logged `{needle}`:\n{log}"))
+    };
+    assert!(
+        at("coyote exit") < at("rnsd stopped"),
+        "the peer must leave the mesh before rnsd stops:\n{log}"
+    );
+    assert!(tree.root.0.join("wiki/images/mesh/tui-demo.gif").is_file());
+
+    let (out, log) = tree.record("mesh--peer-model", true);
+    assert!(
+        out.status.success(),
+        "the peer scenario with replies failed: {out:?}\n{log}"
+    );
+    let mock_port = log
+        .lines()
+        .find_map(|line| line.strip_prefix("peer mock port "))
+        .unwrap_or_else(|| panic!("the peer's mock never reported its port:\n{log}"));
+    for line in [
+        "peer mock log".to_string(),
+        format!("peer:     api_base: 'http://127.0.0.1:{mock_port}/v1'"),
+    ] {
+        assert!(
+            log.lines().any(|logged| logged == line),
+            "the stubs never logged `{line}`:\n{log}"
+        );
+    }
+    let at = |needle: &str| {
+        log.lines()
+            .position(|logged| logged == needle)
+            .unwrap_or_else(|| panic!("the stubs never logged `{needle}`:\n{log}"))
+    };
+    assert!(
+        at("model up at exit") < at("coyote exit"),
+        "the peer's mock must outlive the peer:\n{log}"
+    );
+    let mock_pid = log
+        .lines()
+        .find_map(|line| line.strip_prefix("peer mock pid "))
+        .filter(|pid| !pid.is_empty())
+        .unwrap_or_else(|| panic!("the peer's mock pid was never logged:\n{log}"));
+    let alive = Command::new("kill")
+        .args(["-0", mock_pid])
+        .stderr(Stdio::null())
+        .status()
+        .expect("run kill");
+    assert!(
+        !alive.success(),
+        "the peer's mock {mock_pid} outlived the tape"
+    );
+
+    let (out, log) = tree.record("mesh--peer-unused", true);
+    assert_eq!(out.status.code(), Some(1), "{out:?}\n{log}");
+    assert!(
+        stderr(&out).contains("mesh--peer-unused's peer left scripted replies unused"),
+        "the peer's mock log must be checked like the filmed session's: {out:?}"
+    );
+
+    let (out, log) = tree.record("mesh--leaky-peer", true);
+    assert_eq!(out.status.code(), Some(1), "{out:?}\n{log}");
+    assert!(
+        stderr(&out).contains("mesh--leaky-peer/peer.txt shows: api_key"),
+        "the peer's log must be leak-scanned: {out:?}"
+    );
+    assert!(
+        log.contains("rnsd stopped"),
+        "rnsd outlived the tape:\n{log}"
+    );
+
+    let (out, log) = tree.record("mesh--stalled-peer", true);
+    assert_eq!(out.status.code(), Some(1), "{out:?}\n{log}");
+    assert!(
+        stderr(&out).contains("the demo peer of mesh--stalled-peer did not finish its steps"),
+        "a peer log without its done line must fail the tape: {out:?}"
+    );
+    assert!(
+        log.contains("rnsd stopped"),
+        "rnsd outlived the tape:\n{log}"
+    );
+    assert!(
+        !Path::new("/tmp/demo").exists(),
+        "record.sh left /tmp/demo behind"
+    );
 }
