@@ -143,7 +143,11 @@ pub(crate) struct PendingRecord {
     /// answer waits to be collected.
     #[serde(default, skip_serializing_if = "CorrelationKind::is_ask")]
     pub kind: CorrelationKind,
-    /// Who asked for the send this record tracks.
+    /// Who asked for the send this record tracks; a line without it loads as the human's.
+    /// `Human` is never written, so a human send's line is the same bytes as one from
+    /// before the field and an older reader still loads it. An older reader refuses a
+    /// `Model` line, since unknown fields are rejected, so a downgrade refuses that record
+    /// rather than misreading it; that is why the field stays inside `PENDING_RECORD_VERSION`.
     #[serde(default, skip_serializing_if = "SentBy::is_human")]
     pub sent_by: SentBy,
 }

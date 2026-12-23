@@ -9470,6 +9470,32 @@ mod with_a_node {
         live.stub.stop().await;
     }
 
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_model_request_access_files_its_correlation_as_sent_by_the_model() {
+        let mut live = trusted_stub("mesh-tool-request-access-sent-by").await;
+        live.stub.serve(
+            ACCESS_PATH,
+            ScriptedAccess::answering(AccessOutcome::Pending),
+        );
+
+        let asked = handle_mesh_tool(
+            &mut live.ctx,
+            &format!("{MESH_FUNCTION_PREFIX}request_access"),
+            &json!({"peer": live.to, "paths": ["docs/a.md"], "reason": "to read it"}),
+        )
+        .await
+        .unwrap();
+
+        let id = asked["id"].as_str().unwrap();
+        let filed = live.ctx.app.mesh.correlations().get(id).unwrap();
+        assert_eq!(filed.record.sent_by, SentBy::Model);
+        assert_eq!(filed.record.kind, CorrelationKind::Ask);
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
     /// Serves `/fetch` as a `ScriptedFetch` serving `SHARED_PATH` does until `closed` is
     /// set, then answers `not_shared` for every path, as a peer whose one-off lend is
     /// spent does.
