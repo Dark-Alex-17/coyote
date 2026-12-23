@@ -10914,6 +10914,29 @@ mod with_a_node {
         started.relay_handle.abort();
     }
 
+    /// A peer value that is not a session hash names no session that could be heard,
+    /// so the refusal does not tell the model to wait until it has been. The tools turn
+    /// such a value away before the trust gate, so the gate is called directly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_trust_gate_gives_a_value_that_is_not_a_hash_no_not_heard_advice() {
+        let _guard = TestConfigDirGuard::new("mesh-tool-not-a-hash");
+        let started = started_runtime("mesh-tool-not-a-hash").await;
+        let ctx = plain_ctx();
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+        let Err(refused) = trusted_peer(&started.runtime, "not-a-hash").await else {
+            panic!("a value that is not a hash was let through");
+        };
+
+        assert_eq!(refused["kind"], "not_trusted", "{refused}");
+        let message = refused["message"].as_str().unwrap_or_default();
+        assert!(message.contains("not-a-hash"), "{refused}");
+        assert!(!message.contains("has not been heard"), "{refused}");
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
     /// A tool addressed to a destination this node has not heard may ask the mesh for
     /// it only when the trust list could allow it; otherwise the refusal comes before
     /// any path request, so a model cannot send path requests at will.

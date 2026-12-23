@@ -8087,7 +8087,7 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: "not-a-hash".to_string(),
-            heard: false,
+            heard: true,
         }
     );
     let envs = one_fire(&sink, HookEvent::MeshMessageFailed);
@@ -8128,6 +8128,26 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         sink.drain().is_empty(),
         "a bulletin's fan-out reports through mesh.bulletin.sent alone"
     );
+    runtime.shutdown().await.unwrap();
+    started.relay_handle.abort();
+}
+
+/// A value that is not a session hash names no session that could be heard, so its
+/// refusal does not say to wait until it has been.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_to_a_value_that_is_not_a_hash_gets_no_not_heard_advice() {
+    let started = started_runtime("node-send-not-a-hash").await;
+    let runtime = &started.runtime;
+    let message = OutboundPeer::new(PeerKind::Message, "hello", None, None, None).unwrap();
+
+    let err = runtime
+        .send_peer("not-a-hash", &message)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(!err.contains("has not been heard"), "{err}");
     runtime.shutdown().await.unwrap();
     started.relay_handle.abort();
 }

@@ -39,8 +39,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 pub(crate) enum SendError {
     /// Unknown to the peer table, known but untrusted, denied or blocked: one text for
     /// all four, since telling them apart tells the model nothing it can act on.
-    /// `heard` is false when the peer table holds no row for it, which the trust command
-    /// would refuse too, so the text then offers the command only once it has been heard.
+    /// `heard` is false when it is a session hash the peer table holds no row for, which
+    /// the trust command would refuse too, so the text then offers the command only once
+    /// it has been heard.
     NotTrusted {
         destination: String,
         heard: bool,
@@ -1311,11 +1312,12 @@ impl MeshRuntime {
         farewell_leg: bool,
     ) -> Result<SendOutcome, SendError> {
         // The error text names the destination, so a value that is not a hash is
-        // cleaned before it can carry anything into a hook or the model's view.
+        // cleaned before it can carry anything into a hook or the model's view. It is
+        // no session that could be heard, so it gets the with-row text.
         let Some(destination) = canonical_hash(destination_hex) else {
             return Err(SendError::NotTrusted {
                 destination: display_text(destination_hex, 64).unwrap_or_default(),
-                heard: false,
+                heard: true,
             });
         };
         let not_trusted = |heard| SendError::NotTrusted {

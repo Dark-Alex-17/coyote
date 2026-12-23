@@ -150,12 +150,13 @@ pub(super) fn collect_timeout(args: &Value) -> Result<Duration> {
 /// `PATH_REQUEST_TIMEOUT` and one that files no row is an `unknown_destination`
 /// envelope, so the delay and the kind tell a caller the trust list could allow the
 /// destination. Every miss it rules out unasked is the same immediate `not_trusted`
-/// envelope, so a caller learns nothing about which; only its naming fields differ, in
-/// your own words, as `mesh__peers` already shows them. This session's own hash is an
-/// immediate `own_session` envelope, with or without a row for it. The flag returned
-/// with the row says this call sent the path request that filed it, so the link that
-/// follows is a first contact.
-async fn trusted_peer(
+/// envelope, the same kind and fields, so a caller learns nothing about which. The
+/// naming fields are in your own words, as `mesh__peers` already shows them, and the
+/// hint text says whether a well-formed session hash has been heard. This session's
+/// own hash is an immediate `own_session` envelope, with or without a row for it. The
+/// flag returned with the row says this call sent the path request that filed it, so
+/// the link that follows is a first contact.
+pub(super) async fn trusted_peer(
     runtime: &MeshRuntime,
     peer: &str,
 ) -> Result<(String, PeerRecord, bool), Value> {
@@ -171,7 +172,7 @@ async fn trusted_peer(
             ContactRefusal::NotTrusted => refusal(SendError::NotTrusted {
                 destination: peer.to_string(),
                 heard: canonical_hash(peer)
-                    .is_some_and(|destination| runtime.peer_row(&destination).is_some()),
+                    .is_none_or(|destination| runtime.peer_row(&destination).is_some()),
             }),
             ContactRefusal::Unheard { destination, miss } => {
                 refusal(SendError::Unheard { destination, miss })

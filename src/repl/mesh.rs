@@ -13450,7 +13450,7 @@ mod tests {
                         .to_string();
                     assert!(!err.contains("No open question"), "{err}");
                     assert!(
-                        err.contains(&asked_peer[..8]),
+                        err.contains(&asked_peer),
                         "outbound id routes to its peer: {err}"
                     );
                     assert!(ctx.app.mesh.correlations().get("q1").is_some());
@@ -13461,7 +13461,7 @@ mod tests {
                         .to_string();
                     assert!(!err.contains("No open question"), "{err}");
                     assert!(
-                        err.contains(&asker_peer[..8]),
+                        err.contains(&asker_peer),
                         "inbound id routes to its asker: {err}"
                     );
                     assert!(
