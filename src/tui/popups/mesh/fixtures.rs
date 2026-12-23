@@ -7,6 +7,7 @@ use super::view::{
     UserId, builtin_denies, settings_of,
 };
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
+use crate::mesh::pending::SentBy;
 use std::path::PathBuf;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -343,6 +344,7 @@ fn sent() -> Vec<Sent> {
             id: MessageId::new("s2"),
             to: session_id("ephemeris"),
             kind: SentKind::Message,
+            sent_by: SentBy::Human,
             text: "I'm on the parser tests today".to_string(),
             at: ago(5),
             gives_up_at: Some(ago(5) + two_days),
@@ -353,6 +355,7 @@ fn sent() -> Vec<Sent> {
             id: MessageId::new("s3"),
             to: session_id("laptop"),
             kind: SentKind::Question,
+            sent_by: SentBy::Human,
             text: "Can you share the rollout doc?".to_string(),
             at: ago(20),
             gives_up_at: Some(now() + two_days + Duration::from_secs(10 * 60)),
@@ -363,6 +366,7 @@ fn sent() -> Vec<Sent> {
             id: MessageId::new("s1"),
             to: session_id("review"),
             kind: SentKind::Question,
+            sent_by: SentBy::Human,
             text: "When is the release?".to_string(),
             at: ago(120),
             gives_up_at: Some(ago(120) + two_days),

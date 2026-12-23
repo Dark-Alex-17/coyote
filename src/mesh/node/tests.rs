@@ -734,6 +734,7 @@ fn pending(id: &str) -> PendingRecord {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Ask,
+        sent_by: SentBy::Human,
     }
 }
 
@@ -20241,9 +20242,15 @@ async fn drive(
             let trusted = runtime
                 .trusted_contact(to, &runtime.listed_peer(to).unwrap())
                 .unwrap();
-            slot.request_access(to, &["docs/a.md".to_string()], "", Some((trusted, route)))
-                .await
-                .unwrap_err();
+            slot.request_access(
+                to,
+                &["docs/a.md".to_string()],
+                "",
+                Some((trusted, route)),
+                SentBy::Human,
+            )
+            .await
+            .unwrap_err();
         }
         STATUS_PATH => {
             runtime.request_status(route).await.unwrap_err();

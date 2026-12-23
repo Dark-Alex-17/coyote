@@ -222,6 +222,7 @@ mod live {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
         app.mesh.correlations().get(id).unwrap()

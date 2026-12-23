@@ -16,7 +16,7 @@ use crate::mesh::notify::{
 };
 use crate::mesh::pending::{
     INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PENDING_QUESTION_MAX_CHARS,
-    PENDING_RECORD_VERSION, PendingRecord, PendingStore,
+    PENDING_RECORD_VERSION, PendingRecord, PendingStore, SentBy,
 };
 use crate::mesh::test_support::TempDir;
 use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict, trust_label};
@@ -279,6 +279,7 @@ fn open_correlation_in(slot: &MeshSlot, id: &str, thread: &str, kind: Correlatio
             state: PendingState::Open,
             reply: None,
             kind,
+            sent_by: SentBy::Human,
         })
         .unwrap();
 }
@@ -1210,6 +1211,7 @@ fn a_reply_to_our_own_open_question_inherits_the_question_thread() {
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Human,
         })
         .unwrap();
 
@@ -2064,12 +2066,24 @@ fn a_note_with_in_reply_to_and_a_bulletin_open_no_correlation() {
     let bulletin = outbound_from_args(PeerKind::Bulletin, "deploy at noon", &json!({})).unwrap();
 
     for out in [&note, &bulletin] {
-        slot.open_message_correlation(&destination, &identity, out, SystemTime::now());
+        slot.open_message_correlation(
+            &destination,
+            &identity,
+            out,
+            SentBy::Human,
+            SystemTime::now(),
+        );
     }
     assert_eq!(slot.correlations().list().len(), 0);
 
     let root = outbound_from_args(PeerKind::Message, "hello", &json!({})).unwrap();
-    slot.open_message_correlation(&destination, &identity, &root, SystemTime::now());
+    slot.open_message_correlation(
+        &destination,
+        &identity,
+        &root,
+        SentBy::Human,
+        SystemTime::now(),
+    );
     assert!(
         slot.correlations().is_open(&root.id),
         "a root message opens one"
@@ -2088,6 +2102,7 @@ fn a_reply_opens_no_correlation() {
         &hex_lower(&[0xab; 16]),
         &hex_lower(&[0xcd; 16]),
         &reply,
+        SentBy::Human,
         SystemTime::now(),
     );
     assert_eq!(slot.correlations().list().len(), 0);
@@ -2118,11 +2133,12 @@ fn a_root_message_files_its_correlation_record_exactly() {
         state: PendingState::Open,
         reply: None,
         kind: CorrelationKind::Message,
+        sent_by: SentBy::Human,
     };
 
     let root =
         outbound_from_args(PeerKind::Message, "can you review the branch?", &json!({})).unwrap();
-    slot.open_message_correlation(&destination, &identity, &root, now);
+    slot.open_message_correlation(&destination, &identity, &root, SentBy::Human, now);
     let filed = slot.correlations().get(&root.id).unwrap();
     assert_eq!(filed.record, expected(&root, &root.id));
     assert_eq!(filed.record.question, "can you review the branch?");
@@ -2134,7 +2150,7 @@ fn a_root_message_files_its_correlation_record_exactly() {
         &json!({"thread": "t-1"}),
     )
     .unwrap();
-    slot.open_message_correlation(&destination, &identity, &in_thread, now);
+    slot.open_message_correlation(&destination, &identity, &in_thread, SentBy::Human, now);
     let filed = slot.correlations().get(&in_thread.id).unwrap();
     assert_eq!(filed.record, expected(&in_thread, "t-1"));
     assert_eq!(filed.record.question, "and then the tests?");
@@ -2158,6 +2174,7 @@ fn a_message_whose_correlation_cannot_be_filed_opens_nothing_and_does_not_fail()
         &hex_lower(&[0xab; 16]),
         &hex_lower(&[0xcd; 16]),
         &root,
+        SentBy::Human,
         SystemTime::now(),
     );
     assert_eq!(slot.correlations().get(&root.id), None);
@@ -6734,6 +6751,7 @@ mod with_a_node {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Message,
+                    sent_by: SentBy::Human,
                 },
                 now,
             )
@@ -7355,6 +7373,7 @@ mod with_a_node {
                     state: PendingState::Open,
                     reply: None,
                     kind: CorrelationKind::Ask,
+                    sent_by: SentBy::Model,
                 }
             );
             assert_eq!(filed.reply, None);
@@ -7437,6 +7456,7 @@ mod with_a_node {
             .get(&id)
             .expect("a root message opens a correlation");
         assert_eq!(opened.record.kind, CorrelationKind::Message);
+        assert_eq!(opened.record.sent_by, SentBy::Model);
         assert_eq!(opened.record.thread, id);
         assert_eq!(opened.record.peer_identity, stub.identity_hex());
         assert_eq!(opened.record.question, "can you review the branch?");
@@ -9445,6 +9465,32 @@ mod with_a_node {
                 "reviewing the plan".to_string()
             )]
         );
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_model_request_access_files_its_correlation_as_sent_by_the_model() {
+        let mut live = trusted_stub("mesh-tool-request-access-sent-by").await;
+        live.stub.serve(
+            ACCESS_PATH,
+            ScriptedAccess::answering(AccessOutcome::Pending),
+        );
+
+        let asked = handle_mesh_tool(
+            &mut live.ctx,
+            &format!("{MESH_FUNCTION_PREFIX}request_access"),
+            &json!({"peer": live.to, "paths": ["docs/a.md"], "reason": "to read it"}),
+        )
+        .await
+        .unwrap();
+
+        let id = asked["id"].as_str().unwrap();
+        let filed = live.ctx.app.mesh.correlations().get(id).unwrap();
+        assert_eq!(filed.record.sent_by, SentBy::Model);
+        assert_eq!(filed.record.kind, CorrelationKind::Ask);
 
         assert!(live.ctx.app.mesh.stop().await.unwrap());
         live.stub.stop().await;

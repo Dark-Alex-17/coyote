@@ -10653,7 +10653,7 @@ mod tests {
         use crate::function::mesh::INTERIM_NOTE_KEEPS_THE_QUESTION_OPEN;
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::RecordingEnvoy;
 
@@ -10690,6 +10690,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
 
@@ -10769,7 +10770,7 @@ mod tests {
     async fn the_next_step_after_a_kind_note_works_as_written_with_no_kind_at_all() {
         use crate::mesh::pending::{
             CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
-            PendingState,
+            PendingState, SentBy,
         };
         use crate::mesh::test_support::RecordingEnvoy;
 
@@ -10805,6 +10806,7 @@ mod tests {
                 state: PendingState::Open,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             })
             .unwrap();
 

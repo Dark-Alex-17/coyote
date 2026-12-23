@@ -56,8 +56,8 @@ use crate::mesh::message::{
 use crate::mesh::notify::NoticeText;
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, access_not_a_question,
-    question_not_an_access_request,
+    PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy,
+    access_not_a_question, question_not_an_access_request,
 };
 use crate::mesh::people::{AliasSource, NAME_TAKEN, Namer, Who, YOU, hash_after, with_hash};
 use crate::mesh::request::RequestError;
@@ -4760,6 +4760,7 @@ mod tests {
                 state,
                 reply: None,
                 kind: CorrelationKind::Ask,
+                sent_by: SentBy::Human,
             },
             reply: None,
         }
@@ -10048,6 +10049,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let named_temp = |ctx: &RequestContext| {
@@ -10196,6 +10198,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         };
                         temp_slot
                             .correlations()
@@ -13420,6 +13423,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     let store = ctx
@@ -13539,6 +13543,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     started
@@ -13682,6 +13687,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     ctx.app
@@ -13879,6 +13885,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     ctx.app
@@ -18515,6 +18522,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         memory.remember_pending_access(
@@ -23312,6 +23320,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     assert_eq!(
@@ -23836,6 +23845,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                     assert_eq!(
@@ -36558,6 +36568,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                 }
@@ -36809,6 +36820,7 @@ mod tests {
                         state: PendingState::Open,
                         reply: None,
                         kind: CorrelationKind::Ask,
+                        sent_by: SentBy::Human,
                     };
                     let row = QuestionRow::outbound(&record, "bob".to_string());
                     let listing = |at: SystemTime| {
@@ -36854,6 +36866,7 @@ mod tests {
                             state: PendingState::Open,
                             reply: None,
                             kind: CorrelationKind::Ask,
+                            sent_by: SentBy::Human,
                         })
                         .unwrap();
                 }
@@ -38844,6 +38857,7 @@ mod tests {
                                     state: PendingState::Open,
                                     reply: None,
                                     kind: CorrelationKind::Ask,
+                                    sent_by: SentBy::Human,
                                 })
                                 .unwrap();
                         };
@@ -39874,6 +39888,7 @@ mod tests {
                             state: crate::mesh::pending::PendingState::Open,
                             reply: None,
                             kind: crate::mesh::pending::CorrelationKind::Message,
+                            sent_by: crate::mesh::pending::SentBy::Human,
                         })
                         .unwrap();
                     PeerMessage::fixture()
@@ -40400,6 +40415,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
 
@@ -40578,6 +40594,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);
@@ -40672,6 +40689,7 @@ mod tests {
                                 state: PendingState::Open,
                                 reply: None,
                                 kind: CorrelationKind::Ask,
+                                sent_by: SentBy::Human,
                             })
                             .unwrap();
                         let envoy = RecordingEnvoy::new(true, true);

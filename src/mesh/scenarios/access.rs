@@ -19,7 +19,9 @@ use crate::mesh::message::{
 use crate::mesh::node::{KnockOptions, MeshSlot};
 use crate::mesh::notify::Source;
 use crate::mesh::peers::{PeerSighting, PeerTable};
-use crate::mesh::pending::{CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState};
+use crate::mesh::pending::{
+    CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState, SentBy,
+};
 use crate::mesh::propagation::PropagationNode;
 use crate::mesh::protocol::MESH_PROTOCOL_VERSION;
 use crate::mesh::request as link;
@@ -1995,6 +1997,7 @@ async fn a_decision_for_an_unreachable_requester_is_stored_with_the_propagation_
             state: PendingState::Open,
             reply: None,
             kind: CorrelationKind::Ask,
+            sent_by: SentBy::Human,
         })
         .unwrap();
     requester.deliver_peer(crate::mesh::message::PeerMessage::new(
