@@ -244,13 +244,16 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 pub(super) fn show_config(ctx: &RequestContext) {
     let node = ctx.app.mesh.get();
     let mut rows = mesh_settings_rows(&ctx.app.config.mesh);
-    rows.push((SESSION_STEERING_ROW.to_string(), session_steering_text(ctx)));
+    // The rows ahead of `reach` mirror the `mesh:` rows of `.info` while the node runs, and the
+    // node-off table ends on `reach`, so the session row moves to stay out of both.
+    let session_row = (SESSION_STEERING_ROW.to_string(), session_steering_text(ctx));
     match node {
         Some(runtime) => {
             rows.push((
                 "reach".to_string(),
                 reach_row_of_states(&runtime.interface_states()),
             ));
+            rows.push(session_row);
             let predecessors = identity::predecessors(&MeshPaths::from_env().identity_path);
             rows.extend(node_fact_rows(
                 &runtime,
@@ -260,6 +263,7 @@ pub(super) fn show_config(ctx: &RequestContext) {
         }
         None => {
             MeshOutput.say(NODE_OFF_LINE);
+            rows.push(session_row);
             rows.push((
                 "reach".to_string(),
                 reach_line(&reach_facts_of_config(&ctx.app.config.mesh)),

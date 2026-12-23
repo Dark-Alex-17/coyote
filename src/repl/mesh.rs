@@ -11949,8 +11949,8 @@ mod tests {
                     let mut expected = settings;
                     expected.extend(
                         [
-                            SESSION_STEERING_ROW,
                             "reach",
+                            SESSION_STEERING_ROW,
                             "user hash",
                             "session hash",
                             "session id",
