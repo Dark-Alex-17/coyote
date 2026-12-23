@@ -742,6 +742,34 @@ mod tests {
 
     #[test]
     #[serial]
+    fn a_core_progress_line_is_collected_and_never_reaches_the_terminal() {
+        let _capture = capture::install();
+        let progress = "Core progress line for the capture test.";
+        let job = core_job(move |_| {
+            Box::pin(async move {
+                crate::mesh::say_progress(progress);
+                Ok(CoreOutcome {
+                    text: NoticeText::from("Done."),
+                    warnings: Vec::new(),
+                })
+            })
+        });
+        let outcome = run_core_job(job, CommandPrefix::Dot);
+        assert_eq!(outcome.error, None);
+        assert!(
+            outcome.captured.contains(progress),
+            "{:?}",
+            outcome.captured
+        );
+        let leaked = capture::lines();
+        assert!(
+            !leaked.iter().any(|(_, line)| line.contains(progress)),
+            "{leaked:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
     fn a_mesh_verb_that_prints_its_usage_reports_usage_on_every_path() {
         on_big_stack(|| async {
             let _guard = TestConfigDirGuard::new("tui-core-verb-usage");
