@@ -775,7 +775,6 @@ write_config() {
       return 0
     fi
     if [[ "$own" -eq 1 ]]; then
-      # The config this script wrote: nothing to merge, so no stanzas to print.
       log "$RNS_CONFIG is the one this script wrote (already there); not touched"
       if [[ "$CONFIG_PUBLIC_DIALS" -gt 0 ]]; then
         local own_nodes="relays"

@@ -177,8 +177,6 @@ class ReferencePeer:
             "instance_id": self.instance_id,
         }
 
-    # Request handlers on the peer destination.
-
     def _link_accepted(self, link):
         # `Link.validate_request` sets `stamp_cost` to the value of the request's stamp.
         self.accepted_links.append({"link_id": link.link_id.hex(), "stamp_cost": link.stamp_cost})
@@ -210,8 +208,6 @@ class ReferencePeer:
         body = data.get("body") if isinstance(data, dict) else None
         message_id = body.get("id") if isinstance(body, dict) else None
         return {"received": True, "id": message_id}
-
-    # Commands.
 
     def cmd_announce(self, args):
         name = args.get("display_name")
