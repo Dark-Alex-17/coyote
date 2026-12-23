@@ -1,14 +1,12 @@
 //! The mesh glossary held to every string a user can read: no production string literal
 //! under `src/mesh`, `src/repl/mesh`, `src/function/mesh` and `src/config/mesh*.rs` spells
-//! a retired term, except the files `ALLOW` justifies and the ones `PENDING` lists until the
-//! wording pass each entry names rewrites them. Log and assert macros are skipped (a
+//! a retired term, except the files `ALLOW` justifies. Log and assert macros are skipped (a
 //! developer reads those), and so is a literal that is one bare token as written, with no
 //! whitespace and no brace, which is a key, a file name or a wire value.
 //!
 //! The terms are plain literals here: this file is test-gated, so no production scan,
 //! this one included, reads it back.
 
-use std::cmp::Ordering;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
@@ -58,21 +56,6 @@ const SKIPPED: &[&str] = &[
     "unreachable",
 ];
 
-const PEOPLE_PASS: &str = "people and access wording pass";
-const MESSAGING_PASS: &str = "messaging, envoy and notifier wording pass";
-const CONFIG_SHOW_PASS: &str = "config show wording pass";
-const TOOL_RESULT_PASS: &str = "tool result wording pass";
-const TOOL_DECLARATION_PASS: &str = "tool declaration wording pass";
-
-/// The wording passes a `PENDING` entry may name as the one that rewrites its file.
-const PENDING_PASSES: &[&str] = &[
-    PEOPLE_PASS,
-    MESSAGING_PASS,
-    CONFIG_SHOW_PASS,
-    TOOL_RESULT_PASS,
-    TOOL_DECLARATION_PASS,
-];
-
 /// `(file, term, why)` for a term a file may spell for good: a wire or JSON key, a config
 /// key, a verb or flag name, a log target, a model-facing machine value, or text the
 /// protocol requires.
@@ -98,12 +81,6 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "the overview names what the mesh runs on, once",
     ),
 ];
-
-/// `(file, term, pass, count)` for a term a file still spells in `count` literals until the
-/// wording pass it names, one of `PENDING_PASSES`, rewrites the file. The counts are exact,
-/// so the list only shrinks: a literal more fails the scan, and so does a literal fewer
-/// until its count is lowered.
-const PENDING: &[(&str, &str, &str, usize)] = &[];
 
 /// The retired terms `text` spells, each once. `text` is rendered, as a help line is: it
 /// has no escapes or placeholders left, and it is never a key, so only its single-token
@@ -337,9 +314,7 @@ fn no_production_mesh_string_spells_a_retired_term() {
             *counted.entry((shown.clone(), term)).or_default() += 1;
             let listed = ALLOW
                 .iter()
-                .map(|&(file, listed, _)| (file, listed))
-                .chain(PENDING.iter().map(|&(file, listed, _, _)| (file, listed)))
-                .any(|(file, listed)| file == shown && listed == term);
+                .any(|&(file, listed, _)| file == shown && listed == term);
             if !listed {
                 hits.push(format!("{shown}:{line}: {term} in {literal:?}"));
             }
@@ -380,52 +355,12 @@ fn no_production_mesh_string_spells_a_retired_term() {
         unused.is_empty(),
         "allowed entries no literal needs: {unused:?}"
     );
-    let miscounted: Vec<String> = PENDING
-        .iter()
-        .filter_map(|&(file, term, _, count)| {
-            let n = found(file, term);
-            match n.cmp(&count) {
-                Ordering::Equal => None,
-                Ordering::Greater => Some(format!(
-                    "{file} {term}: {n} hit(s), PENDING records {count}; reword the new ones"
-                )),
-                Ordering::Less if n == 0 => {
-                    Some(format!("{file} {term}: no hit left; remove the entry"))
-                }
-                Ordering::Less => Some(format!(
-                    "{file} {term}: {n} hit(s), PENDING records {count}; lower the count"
-                )),
-            }
-        })
-        .collect();
-    assert!(
-        miscounted.is_empty(),
-        "pending counts are off:\n{}",
-        miscounted.join("\n")
-    );
 }
 
 #[test]
-fn every_entry_is_listed_once_with_the_reason_its_list_takes() {
-    for (file, term, why, count) in PENDING {
-        assert!(
-            PENDING_PASSES.contains(why),
-            "{file} {term}: {why} is not a wording pass"
-        );
-        assert!(*count > 0, "{file} {term}: a count of 0 is a removed entry");
-    }
-    for (file, term, why) in ALLOW {
-        assert!(
-            !PENDING_PASSES.contains(why),
-            "{file} {term} is pending, not allowed"
-        );
-    }
+fn every_allowed_entry_is_a_retired_term_listed_once() {
     let mut seen = BTreeSet::new();
-    let listed = ALLOW
-        .iter()
-        .map(|(file, term, _)| (file, term))
-        .chain(PENDING.iter().map(|(file, term, _, _)| (file, term)));
-    for (file, term) in listed {
+    for (file, term, _) in ALLOW {
         assert!(
             RETIRED.iter().any(|(label, _, _)| label == term),
             "{file}: {term} is not a retired term"
