@@ -406,6 +406,8 @@ tui_chart_hint: false            # When true, the TUI tells the model it can dra
                                  # line added to your conversation with the model). The REPL and one-shot runs never send it
 tui_command_hints: true          # A command whose output the TUI also shows on a screen of its own ends with a dim tip naming
                                  # the key that opens it, such as Alt+X after `.info todo`. The model never sees the tip
+tui_mesh_card_refresh_minutes: 5 # How often, in minutes, the TUI mesh screen refreshes the status cards of pinned sessions
+                                 # while it is open. 0 turns the refresh off
 tui_composer_markdown: true      # Colors the markdown in your draft as you type it in the TUI composer: `code`, **bold**,
                                  # *italic*, headings, lists, links and ``` code blocks. The marks stay visible, just dimmed. Off when NO_COLOR is set
 auto_expand_thinking: false      # The reasoning a model writes before its reply is folded behind a `Thinking` row in the TUI;

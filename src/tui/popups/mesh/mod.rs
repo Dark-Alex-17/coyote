@@ -10,6 +10,7 @@ mod off;
 mod tabs;
 mod tree;
 mod view;
+pub(crate) use view::online_count;
 
 use super::kit::actions::{ActionList, ActionListView};
 use super::kit::frame::{HintLadder, HubFrame, hub_frame};
@@ -104,7 +105,6 @@ impl State {
         );
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: the tick calls it"))]
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
         tabs::contacts::on_tick(cx)
     }

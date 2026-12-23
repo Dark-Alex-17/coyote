@@ -371,7 +371,6 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
 
 /// The sessions online now, by the same rule as `MeshView::online`, read without
 /// copying the peer table.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: footer count"))]
 pub(crate) fn online_count(slot: &MeshSlot) -> usize {
     let Some(runtime) = slot.get() else {
         return 0;
