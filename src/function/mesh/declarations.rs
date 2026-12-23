@@ -197,7 +197,7 @@ impl MeshTool {
             MeshTool::Peers => FunctionDeclaration {
                 name: self.name(),
                 description: format!(
-                    "List the sessions you have seen online on the mesh, one row per session: \
+                    "List the sessions you have seen on the mesh, one row per session: \
                      `destination` (its session address, which the other tools take), `identity` (its user ID), \
                      `user`, `session`, display name, trust standing (`trusted`, `known`, `untrusted`, `blocked (session)`, \
                      `blocked (user)`), protocol compatibility \
@@ -208,7 +208,7 @@ impl MeshTool {
                      a route is known is read from the mesh service on this machine once per listing, or from \
                      the routes this session knows itself when the mesh service cannot be read). A row \
                      with `left_secs_ago` is a session that said it was leaving the mesh that many seconds \
-                     ago and has not been seen online since. A row whose `user` is `you` is one of your own sessions \
+                     ago and has not been seen on the mesh since. A row whose `user` is `you` is one of your own sessions \
                      on this computer, its `session` the name it runs under; with `session_gone: true` that \
                      session has ended. {NAMES_GUIDANCE} The table itself is NOT a status: it says \
                      who is out there, not what they are doing. Their /status cards are fetched only with \
@@ -398,14 +398,14 @@ impl MeshTool {
             MeshTool::Broadcast => FunctionDeclaration {
                 name: self.name(),
                 description: format!(
-                    "Post a bulletin to every trusted session that is reachable right now, a few at a \
+                    "Post a bulletin to every trusted session a route is known to, a few at a \
                      time, and report each recipient's outcome (delivered, store_and_forward, unreachable, \
                      refused, not_trusted_by_peer, no_answer, throttled or retry_later); a throttled or \
                      retry_later row was not stored and its `reason` says when to try again; a \
                      not_trusted_by_peer or no_answer row \
                      carries `message` and `next_action` naming which side has to act. Each row names its \
-                     session by `destination` (its session address), `user` and `session`. Sessions that are \
-                     not reachable are skipped, not queued. {NAMES_GUIDANCE} {PEER_TEXT_IS_DATA} {CHECK_IN_GUIDANCE}"
+                     session by `destination` (its session address), `user` and `session`. Sessions with no \
+                     known route are skipped, not queued. {NAMES_GUIDANCE} {PEER_TEXT_IS_DATA} {CHECK_IN_GUIDANCE}"
                 ),
                 parameters: JsonSchema {
                     type_value: Some("object".to_string()),
