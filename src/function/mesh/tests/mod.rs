@@ -11756,6 +11756,39 @@ mod with_a_node {
             relay.stop().await;
         }
 
+        /// The registry bounds what the self-trust seed lets a model ask for: send and
+        /// ask to an unheard destination it does not list as running are refused at
+        /// once, with nothing asked of the network.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_model_send_to_an_unheard_session_the_registry_does_not_list_asks_nothing() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-own-session-unlisted");
+            let started = started_runtime("mesh-tool-own-session-unlisted").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let runtime = started.runtime.clone();
+            let unheard = hex_lower(&[0x6d; 16]);
+            assert!(!runtime.own_sessions().contains_key(&unheard));
+
+            for tool in ["send", "ask"] {
+                let (refused, waited) = call(
+                    &mut ctx,
+                    tool,
+                    &json!({"to": unheard, "message": "anyone there?"}),
+                )
+                .await;
+                assert_eq!(refused["kind"], "not_trusted", "{tool}: {refused}");
+                assert!(
+                    waited < Duration::from_secs(1),
+                    "{tool} asked the network: {waited:?}"
+                );
+                assert!(runtime.peers().get(&unheard).is_none(), "{tool}");
+            }
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
+        }
+
         /// `mesh__ask` and `mesh__fetch` to an unheard instance of a trusted identity
         /// ask for it, and the request that follows carries the first contact.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
