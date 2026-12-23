@@ -11711,7 +11711,7 @@ mod with_a_node {
             wait_for_peer(&b, &to_a).await;
             assert_eq!(
                 a.peers().sweep(SystemTime::now() + PEER_TTL),
-                [to_b.clone()]
+                std::slice::from_ref(&to_b)
             );
             assert!(a.peers().get(&to_b).is_none(), "A has no row for B");
             assert!(
