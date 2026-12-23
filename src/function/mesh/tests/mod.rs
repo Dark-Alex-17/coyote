@@ -11779,7 +11779,7 @@ mod with_a_node {
                 "status": "error",
                 "kind": "not_trusted",
                 "message": format!(
-                    "{user} / {session} (session hash {to_a}) is not trusted for messaging. Trust it first with `.mesh access trust session {to_a}`; `.mesh people list` lists the sessions you have heard."
+                    "{user} / {session} (session hash {to_a}) is not trusted for messaging. Trust it first with `.mesh access trust session {to_a}`; `.mesh people list` lists the sessions you have seen."
                 ),
                 "user": user,
                 "session": session,

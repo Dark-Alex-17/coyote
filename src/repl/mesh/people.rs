@@ -1413,7 +1413,7 @@ mod session_hash_once_tests {
                 "Sent 01234567 to Ann / laptop (5e6f7a8b, via direct).",
             ),
             (
-                reply_sent_line("0123456789abcdef", DEST, UNNAMED, "q1", "direct").plain(),
+                reply_sent_line("0123456789abcdef", DEST, UNNAMED, "q1", "via direct").plain(),
                 "Sent 01234567 to ab12cd34 / 5e6f7a8b as a reply to q1 (via direct).",
             ),
             (

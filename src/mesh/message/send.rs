@@ -134,7 +134,7 @@ impl fmt::Display for SendError {
         match self {
             Self::NotTrusted { destination } => write!(
                 f,
-                "Session {destination} is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have heard."
+                "Session {destination} is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have seen."
             ),
             Self::UnknownDestination {
                 destination,
@@ -262,7 +262,7 @@ fn fields_remedy(reason: &str) -> String {
 /// failure, so those two rows serve only a caller that wraps without the remap.
 pub(crate) fn propagation_remedy(err: &PropagationError) -> &'static str {
     const RETRY: &str =
-        "Try again in a minute; `.mesh people list` shows when that session was last heard";
+        "Try again in a minute; `.mesh people list` shows when that session was last seen";
     const ANOTHER_NODE: &str =
         "Try again when another mailbox server is seen; `.mesh people list` lists them";
     match err {

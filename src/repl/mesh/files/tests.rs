@@ -110,7 +110,7 @@ mod request_outcome {
                 now
             )
             .plain(),
-            "Sent 01234567 to bob / review (fedcba98, via store-and-forward)."
+            "Sent 01234567 to bob / review (fedcba98, through a mailbox server)."
         );
         assert_eq!(
             sent_line(

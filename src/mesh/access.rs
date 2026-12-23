@@ -6774,7 +6774,7 @@ mod tests {
         );
         assert_eq!(
             AccessError::Propagation(PropagationError::TransferFailed).to_string(),
-            "That session is unreachable and the access request could not be stored: The transfer to the mailbox server did not complete. Try again in a minute; `.mesh people list` shows when that session was last heard"
+            "That session is unreachable and the access request could not be stored: The transfer to the mailbox server did not complete. Try again in a minute; `.mesh people list` shows when that session was last seen"
         );
     }
 

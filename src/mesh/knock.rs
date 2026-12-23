@@ -1235,7 +1235,7 @@ mod tests {
                 err: PropagationError::TransferFailed,
             }
             .to_string(),
-            "The session is unreachable and the request could not be stored: The transfer to the mailbox server did not complete. Try again in a minute; `.mesh people list` shows when that session was last heard"
+            "The session is unreachable and the request could not be stored: The transfer to the mailbox server did not complete. Try again in a minute; `.mesh people list` shows when that session was last seen"
         );
         assert_eq!(
             KnockError::Propagation {

@@ -5204,7 +5204,7 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
     let sample_needles = [
         INBOX_FROM.to_string(),
         format!(" . {VIA_DIRECT} . "),
-        format!(" . {VIA_STORE_AND_FORWARD} . "),
+        format!(" . via {VIA_STORE_AND_FORWARD} . "),
         INBOX_THREAD.to_string(),
         format!("{INBOX_NEW_MARK}\n"),
         format!("\n  {awaiting}"),
@@ -5709,7 +5709,8 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
         .replacen(&age_text(now, last_seen), "<age>", 1);
     let see_back = ".mesh people list shows when it is seen again.";
     let commands = [
-        "`Sent <id8> to <user> / <session> (<dest8>, via direct|store-and-forward).`".to_string(),
+        "`Sent <id8> to <user> / <session> (<dest8>, via direct|through a mailbox server).`"
+            .to_string(),
         format!(
             "`Sent <id8> to <user> / <session> (<dest8>): <user> / <session>{status}{HELD_FOR_DEPARTED}<user>{HELD_FOR_DEPARTED_END}. {see_back}`"
         ),
@@ -5719,7 +5720,7 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
             held_sentence("<dest8>", left, now)
         ),
         format!(
-            "`Sent <id8> to <user> / <session> (<dest8>) as a reply to <id8> (via store-and-forward). <user> / <session>{status}{HELD_REPLY_FOR_DEPARTED}. {see_back}`"
+            "`Sent <id8> to <user> / <session> (<dest8>) as a reply to <id8> (through a mailbox server). <user> / <session>{status}{HELD_REPLY_FOR_DEPARTED}. {see_back}`"
         ),
     ];
     let mesh = [
@@ -7473,7 +7474,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             " . answering ",
             " . new",
             "direct",
-            "store-and-forward",
+            "mailbox server",
         ]
     );
     assert_eq!(

@@ -542,7 +542,7 @@ fn outbound_refuses_over_long_text_and_bad_fields_and_mints_an_id() {
             .unwrap_or_else(|| panic!("{text:?} does not start with {head:?}"))
             .to_string()
     };
-    let retry = "Try again in a minute; `.mesh people list` shows when that session was last heard";
+    let retry = "Try again in a minute; `.mesh people list` shows when that session was last seen";
     assert_eq!(stored(PropagationError::TransferFailed), retry);
     assert_eq!(stored(PropagationError::VerdictLost { skipped: 3 }), retry);
     assert_eq!(

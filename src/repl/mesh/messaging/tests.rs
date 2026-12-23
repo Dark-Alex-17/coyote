@@ -52,7 +52,7 @@ fn inbox_block_message_renders_header_body_and_thread() {
     assert_eq!(
         text,
         format!(
-            "message . from Ann ({}) . store-and-forward . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
+            "message . from Ann ({}) . via mailbox server . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
             "ab".repeat(4),
             "m1".repeat(4)
         )
@@ -679,7 +679,7 @@ fn inbox_blocks_name_kind_sender_route_time_and_reply_target() {
     assert_eq!(
         blocks[0],
         format!(
-            "bulletin . from Ann ({}) . store-and-forward . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
+            "bulletin . from Ann ({}) . via mailbox server . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
             "ab".repeat(4),
             "m1".repeat(4)
         )
@@ -1980,7 +1980,7 @@ mod dismiss_and_answer_line_tests {
                     DESTINATION,
                     ".bob / .review",
                     ".vault",
-                    "direct",
+                    "via direct",
                 ),
                 "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via direct).",
                 "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via direct).",
@@ -1996,8 +1996,8 @@ mod dismiss_and_answer_line_tests {
                 };
                 (
                     own_reply_sent_line(&held, DESTINATION, ".bob / .review", ".vault", now),
-                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via store-and-forward). .bob / .review left 3h ago; held at the mailbox server, delivered to the session that asked when it syncs. .mesh people list shows when it is seen again.",
-                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via store-and-forward). .bob / .review left 3h ago; held at the mailbox server, delivered to the session that asked when it syncs. /mesh people list shows when it is seen again.",
+                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (through a mailbox server). .bob / .review left 3h ago; held at the mailbox server, delivered to the session that asked when it syncs. .mesh people list shows when it is seen again.",
+                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (through a mailbox server). .bob / .review left 3h ago; held at the mailbox server, delivered to the session that asked when it syncs. /mesh people list shows when it is seen again.",
                 )
             },
         ]

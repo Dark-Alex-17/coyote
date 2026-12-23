@@ -711,11 +711,11 @@ pub(super) fn thread_follow_up_line(
     now: SystemTime,
 ) -> NoticeText {
     let line = NoticeText::from_template(
-        "Sent {sent} to {name}{hash} in thread {thread} (via {via}); its reply lands in that thread, and `.mesh messaging inbox` shows it.",
+        "Sent {sent} to {name}{hash} in thread {thread} ({route}); its reply lands in that thread, and `.mesh messaging inbox` shows it.",
         &[
             ("sent", short(&outcome.id)),
             ("hash", &hash_after(name, destination)),
-            ("via", via_text(outcome.via)),
+            ("route", &route_text(outcome.via)),
         ],
         &[("name", name), ("thread", short(thread))],
     );
@@ -738,7 +738,7 @@ fn own_reply_sent_line(
     id: &str,
     now: SystemTime,
 ) -> NoticeText {
-    let line = reply_sent_line(&outcome.id, destination, name, id, via_text(outcome.via));
+    let line = reply_sent_line(&outcome.id, destination, name, id, &route_text(outcome.via));
     match outcome.departed {
         Some(departed) => line.frame(" ").peer(name).frame(format!(
             "{}{HELD_REPLY_FOR_DEPARTED}. {SEE_WHEN_IT_IS_BACK}",
@@ -760,14 +760,14 @@ pub(super) fn reply_sent_line(
     destination: &str,
     name: &str,
     id: &str,
-    via: &str,
+    route: &str,
 ) -> NoticeText {
     NoticeText::from_template(
-        "Sent {sent} to {name}{hash} as a reply to {id} (via {via}).",
+        "Sent {sent} to {name}{hash} as a reply to {id} ({route}).",
         &[
             ("sent", short(sent)),
             ("hash", &hash_after(name, destination)),
-            ("via", via),
+            ("route", route),
         ],
         &[("name", name), ("id", short(id))],
     )
@@ -1233,7 +1233,7 @@ pub(super) fn sent_line(
         .peer(user)
         .frame(format!("{HELD_FOR_DEPARTED_END}. {SEE_WHEN_IT_IS_BACK}")),
         None => NoticeText::from_template(
-            "Sent {sent} to {name} ({hash}via {via}).",
+            "Sent {sent} to {name} ({hash}{route}).",
             &[
                 ("sent", short(&outcome.id)),
                 (
@@ -1244,7 +1244,7 @@ pub(super) fn sent_line(
                         format!("{}, ", short(destination))
                     },
                 ),
-                ("via", via_text(outcome.via)),
+                ("route", &route_text(outcome.via)),
             ],
             &[("name", name)],
         ),
@@ -2017,7 +2017,10 @@ fn indented_rows(label: &str, text: &str, width: usize) -> Vec<String> {
 /// been shown before ends with ` . new`.
 fn inbox_header(row: &InboxRow) -> String {
     let message = &row.message;
-    let via = via_text(message.via);
+    let via = match message.via {
+        PeerVia::Direct => VIA_DIRECT.to_owned(),
+        PeerVia::StoreAndForward => format!("via {VIA_STORE_AND_FORWARD}"),
+    };
     let time = row.received.format("%H:%M UTC");
     let mut header = match &row.sender {
         InboxSender::Peer(name) => {
@@ -2416,7 +2419,7 @@ pub(super) fn render_broadcast(
     who: impl Fn(&str) -> String,
 ) -> NoticeText {
     if outcome.recipients.is_empty() {
-        return "No trusted session has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have heard.".into();
+        return "No trusted session has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have seen.".into();
     }
     let mut report = NoticeText::default();
     for recipient in &outcome.recipients {

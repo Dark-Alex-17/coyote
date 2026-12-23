@@ -1162,7 +1162,7 @@ mod peer_side_refusal_tests {
         assert_eq!(
             untrusted.to_string(),
             format!(
-                "Session Ann / laptop (abababab) is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have heard."
+                "Session Ann / laptop (abababab) is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have seen."
             )
         );
         let unreachable = quoted_send_failure(
@@ -3474,8 +3474,15 @@ fn via_text(via: PeerVia) -> &'static str {
     }
 }
 
+fn route_text(via: PeerVia) -> String {
+    match via {
+        PeerVia::Direct => format!("via {VIA_DIRECT}"),
+        PeerVia::StoreAndForward => format!("through a {VIA_STORE_AND_FORWARD}"),
+    }
+}
+
 pub(crate) const VIA_DIRECT: &str = "direct";
-pub(crate) const VIA_STORE_AND_FORWARD: &str = "store-and-forward";
+pub(crate) const VIA_STORE_AND_FORWARD: &str = "mailbox server";
 
 /// The progress line before an answer goes out, the session named `who`, its
 /// `<user> / <session>`, quoted as it stands with the short hash after it.
