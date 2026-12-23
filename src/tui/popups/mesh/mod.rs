@@ -30,6 +30,7 @@ use crate::tui::theme::Theme;
 use actions::ActionSpec;
 use dialogs::Modal;
 use ratatui::Frame;
+use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
@@ -68,9 +69,10 @@ const STRIP: [(&str, Tab); 5] = [
     ("Me", Tab::Me),
 ];
 /// The list's width beside the reading pane.
-const LIST_COLUMNS: u16 = 56;
+const LIST_COLUMNS: u16 = 55;
 /// Room for a row's tags and age at its right edge.
 const TAG_COLUMNS: u16 = 18;
+const BORDER: [&str; 6] = ["─", "│", "┌", "┐", "└", "┘"]; // debris-exempt: drawn glyphs
 const CANCEL: &str = "Cancel";
 
 #[derive(Debug)]
@@ -168,7 +170,8 @@ impl State {
                 Column::fixed("", TAG_COLUMNS).right_aligned(),
             ],
             LIST_COLUMNS,
-        );
+        )
+        .compact();
         if let Some(filter) = opts.filter {
             hub.set_query(filter);
         }
@@ -318,6 +321,8 @@ impl State {
     pub(crate) fn pane(&self) -> PopupPane {
         if self.modal.is_some() {
             PopupPane::Dialog
+        } else if self.view.as_ref().is_some_and(|data| !data.view.on) {
+            PopupPane::Page
         } else if self.hub.borrow().filtering() {
             PopupPane::Filter
         } else if self.hub.borrow().detail_open() {
@@ -339,11 +344,11 @@ impl State {
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
         let hints = if on { ON_HINTS } else { OFF_HINTS };
-        let chrome = |body: Rect, buf: &mut _| {
+        let chrome = |body: Rect, buf: &mut Buffer| {
             if body.is_empty() {
                 return None;
             }
-            // The tab strip and its rule span the frame's whole inner row.
+            // The tab strip and the panes span the frame's whole inner row.
             let inner = Rect {
                 x: body.x - 1,
                 width: body.width + 1,
@@ -354,11 +359,7 @@ impl State {
                 off::render(below, buf, theme);
                 return None;
             }
-            Some(Rect {
-                x: below.x + 1,
-                width: below.width.saturating_sub(1),
-                ..below
-            })
+            Some(below)
         };
         let body = hub.render_in(area, buf, theme, hints, chrome, |key| {
             let title = key
@@ -369,6 +370,7 @@ impl State {
             (pane, None)
         });
         drop(hub);
+        accent_border(body, buf, theme);
         if self.menu {
             let height = self.actions.height(body.width).min(body.height);
             ActionListView {
@@ -613,6 +615,41 @@ fn frame_state(view: &MeshView) -> String {
         (_, false) => "off".to_string(),
         (Some(this), true) => format!("on the mesh as {}", tree::printable(&this.name)),
         (None, true) => "on the mesh".to_string(),
+    }
+}
+
+/// Recolours the border lines of the frame around `body` in the accent,
+/// leaving the title, the frame state and the hints drawn over it as they are.
+fn accent_border(body: Rect, buf: &mut Buffer, theme: &Theme) {
+    let Some(accent) = theme.your_turn.fg else {
+        return;
+    };
+    if body.is_empty() {
+        return;
+    }
+    // The frame draws its border one column and one row out from its
+    // inner area, and pads the body one column in from that.
+    let outer = Rect {
+        x: body.x - 2,
+        y: body.y - 1,
+        width: body.width + 3,
+        height: body.height + 2,
+    };
+    let rows = [outer.top(), outer.bottom() - 1];
+    let columns = [outer.left(), outer.right() - 1];
+    let edges = rows
+        .into_iter()
+        .flat_map(|y| (outer.left()..outer.right()).map(move |x| (x, y)))
+        .chain(
+            columns
+                .into_iter()
+                .flat_map(|x| (outer.top()..outer.bottom()).map(move |y| (x, y))),
+        );
+    for (x, y) in edges {
+        let cell = &mut buf[(x, y)];
+        if BORDER.contains(&cell.symbol()) {
+            cell.set_fg(accent);
+        }
     }
 }
 
@@ -1273,6 +1310,51 @@ mod tests {
                 key => panic!("no test presses {key}"),
             }
         }
+    }
+
+    /// The off page reports a pane with no list, so a bare `j` reaches it
+    /// through the real key path and joins, while the Down arrow moves
+    /// nothing and leaves the area open.
+    #[test]
+    fn on_the_off_page_j_joins_through_the_keys_and_down_does_not() {
+        for key in hint_keys(OFF_HINTS) {
+            let mut harness = open_on(120, 36, fixtures::off());
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::Page);
+            match key {
+                "j" => {
+                    let down = harness
+                        .app
+                        .handle_key(KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+                    assert_eq!(down, None);
+                    assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+                    let join = harness
+                        .app
+                        .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+                    assert_eq!(
+                        join,
+                        Some(crate::tui::Command::RunLine(CommandPrefix::canonical(
+                            &command_line(off::JOIN)
+                        )))
+                    );
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn the_area_reports_a_list_pane_once_it_is_on_the_mesh() {
+        assert_eq!(
+            State::new(OpenOpts { filter: None }).pane(),
+            PopupPane::List
+        );
+        assert_eq!(loaded(fixtures::view()).pane(), PopupPane::List);
+        assert_eq!(loaded(fixtures::off()).pane(), PopupPane::Page);
     }
 
     /// The off page's keys, sent as the keys the pop-up is handed.

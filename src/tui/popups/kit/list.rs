@@ -114,6 +114,8 @@ pub(crate) struct FilterList {
     filtering: bool,
     /// Whether a filter lists its matches best first, without the groups.
     ranked: bool,
+    /// Whether the list draws in its compact form: see `compact`.
+    compact: bool,
     selected: Option<String>,
     /// Rows of the last frame drawn, what a page step moves by.
     page: usize,
@@ -128,6 +130,7 @@ impl FilterList {
             query: String::new(),
             filtering: false,
             ranked: false,
+            compact: false,
             selected: None,
             page: 0,
         }
@@ -138,6 +141,25 @@ impl FilterList {
     pub(crate) fn ranked(mut self) -> Self {
         self.ranked = true;
         self
+    }
+
+    /// Draws the selection mark in the accent colour in a one-column
+    /// gutter, and runs the last column to the list's right edge.
+    pub(crate) fn compact(mut self) -> Self {
+        self.compact = true;
+        self
+    }
+
+    fn mark_columns(&self) -> u16 {
+        if self.compact { 1 } else { MARK_COLUMNS }
+    }
+
+    fn mark_style(&self, theme: &Theme) -> Style {
+        if self.compact {
+            theme.your_turn
+        } else {
+            theme.option_highlight
+        }
     }
 
     /// Replaces the rows, keeping the selection on its row if it is still
@@ -298,8 +320,9 @@ impl FilterList {
                 ColumnWidth::Flex => 0,
             })
             .sum();
+        let trailing = u16::from(!self.compact);
         let flex = width
-            .saturating_sub(MARK_COLUMNS + fixed + 1)
+            .saturating_sub(self.mark_columns() + fixed + trailing)
             .max(FLEX_MIN_COLUMNS);
         self.columns
             .iter()
@@ -335,7 +358,7 @@ impl Widget for FilterListView<'_> {
         }
         let widths = list.widths(area.width);
         if list.columns.iter().any(|column| !column.label.is_empty()) {
-            draw_header(buf, take_row(&mut rows), &list.columns, &widths, theme);
+            draw_header(buf, take_row(&mut rows), list, &widths, theme);
         }
         if let Some(footer) = &list.footer
             && rows.height >= 2
@@ -349,11 +372,12 @@ impl Widget for FilterListView<'_> {
         let keys = list.shown_keys();
         let Some(selected) = list.selected_index(&keys) else {
             if !list.query.is_empty() && !rows.is_empty() {
+                let mark = list.mark_columns();
                 buf.set_stringn(
-                    rows.x + MARK_COLUMNS,
+                    rows.x + mark,
                     rows.y,
                     NO_MATCHES,
-                    usize::from(rows.width.saturating_sub(MARK_COLUMNS)),
+                    usize::from(rows.width.saturating_sub(mark)),
                     theme.faded,
                 );
             }
@@ -382,12 +406,12 @@ impl Widget for FilterListView<'_> {
                         };
                         Line::from(Span::styled(cell.content.clone(), style))
                     });
-                    draw_row(buf, line, cells, &list.columns, &widths, selected, theme);
+                    draw_row(buf, line, cells, list, &widths, selected, theme);
                 }
                 ListItem::Styled(row) => {
                     let selected = index == selected_line;
                     let cells = row.cells.iter().cloned();
-                    draw_row(buf, line, cells, &list.columns, &widths, selected, theme);
+                    draw_row(buf, line, cells, list, &widths, selected, theme);
                 }
             }
         }
@@ -444,13 +468,13 @@ fn draw_filter(buf: &mut Buffer, area: Rect, list: &FilterList, theme: &Theme) {
 fn draw_header(
     buf: &mut Buffer,
     area: Rect,
-    columns: &[Column],
+    list: &FilterList,
     widths: &[Option<u16>],
     theme: &Theme,
 ) {
     let style = theme.faded.add_modifier(Modifier::BOLD);
-    let mut x = area.x + MARK_COLUMNS;
-    for (column, width) in columns.iter().zip(widths) {
+    let mut x = area.x + list.mark_columns();
+    for (column, width) in list.columns.iter().zip(widths) {
         let Some(width) = *width else { continue };
         draw_cell(
             buf,
@@ -486,17 +510,17 @@ fn draw_row(
     buf: &mut Buffer,
     area: Rect,
     cells: impl Iterator<Item = Line<'static>>,
-    columns: &[Column],
+    list: &FilterList,
     widths: &[Option<u16>],
     selected: bool,
     theme: &Theme,
 ) {
     if selected {
         buf.set_style(area, theme.selection);
-        buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, theme.option_highlight);
+        buf.set_stringn(area.x, area.y, SELECTED_MARK, 1, list.mark_style(theme));
     }
-    let mut x = area.x + MARK_COLUMNS;
-    for ((cell, column), width) in cells.zip(columns).zip(widths) {
+    let mut x = area.x + list.mark_columns();
+    for ((cell, column), width) in cells.zip(&list.columns).zip(widths) {
         let Some(width) = *width else { continue };
         draw_line_cell(buf, x, area, &cell, width, column.right_aligned);
         x = x.saturating_add(width + 1);
@@ -788,6 +812,58 @@ mod tests {
         assert!(list.on_key(PopupKey::Filter));
         type_text(&mut list, "pea");
         assert_eq!(list.selected_key(), Some("pear"));
+    }
+
+    #[test]
+    fn a_compact_list_has_a_one_column_gutter_and_runs_to_its_right_edge() {
+        let row = |cells: [&str; 2]| {
+            ListItem::Row(ListRow {
+                key: cells[0].to_string(),
+                cells: cells.map(|cell| Span::raw(cell.to_string())).to_vec(),
+                faded: false,
+            })
+        };
+        let columns = || {
+            vec![
+                Column::flex("Name"),
+                Column::fixed("Age", 4).right_aligned(),
+            ]
+        };
+        let theme = Theme::fallback(false);
+        assert_ne!(theme.your_turn.fg, theme.option_highlight.fg);
+        let draw = |list: &mut FilterList| {
+            list.set_items(vec![row(["alpha", "40m"]), row(["beta", "2h"])]);
+            let area = Rect::new(0, 0, 20, 3);
+            let mut buf = Buffer::empty(area);
+            FilterListView {
+                list,
+                theme: &theme,
+            }
+            .render(area, &mut buf);
+            buf
+        };
+
+        let buf = draw(&mut FilterList::new(columns()).compact());
+        assert_eq!(
+            (0..3).map(|y| shown_row(&buf, y)).collect::<Vec<_>>(),
+            [
+                " Name            Age",
+                "▸alpha           40m", // debris-exempt: the cursor glyph is drawn
+                " beta             2h"
+            ]
+        );
+        assert_eq!(Some(buf[(0, 1)].fg), theme.your_turn.fg);
+
+        let buf = draw(&mut FilterList::new(columns()));
+        assert_eq!(
+            (0..3).map(|y| shown_row(&buf, y)).collect::<Vec<_>>(),
+            [
+                "  Name          Age",
+                "▸ alpha         40m", // debris-exempt: the cursor glyph is drawn
+                "  beta           2h"
+            ]
+        );
+        assert_eq!(Some(buf[(0, 1)].fg), theme.option_highlight.fg);
     }
 
     #[test]

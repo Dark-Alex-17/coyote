@@ -53,6 +53,12 @@ impl<D> Hub<D> {
         }
     }
 
+    /// Draws the list in its compact form, as `FilterList::compact` does.
+    pub(crate) fn compact(mut self) -> Self {
+        self.list = self.list.compact();
+        self
+    }
+
     /// Replaces the rows, keeping the selection on its row if it is still
     /// listed. No two rows may share a text key: the typed key of the
     /// selection is looked up by it.

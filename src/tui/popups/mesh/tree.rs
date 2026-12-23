@@ -17,6 +17,8 @@ const STANDINGS: [Standing; 5] = [
     Standing::Untrusted,
     Standing::Blocked,
 ];
+/// The note on a session of the user's other than this one.
+const OTHER_SESSION: &str = "your other session";
 
 /// What a row of the tree stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -67,7 +69,8 @@ pub(super) struct Row {
     lead: Vec<Segment>,
     pub(super) text: String,
     tone: Tone,
-    /// Faded words after the text: a short id, or a group's count.
+    /// Faded words after the text: a short id, a group's count, or what
+    /// marks one of the user's own other sessions.
     note: String,
     /// The text at the row's right edge.
     pub(super) tag: Vec<Segment>,
@@ -295,10 +298,10 @@ fn plain_row(key: RowKey, depth: usize, text: String, note: String, id: &str) ->
 }
 
 fn session_row(session: &Session, standing: Standing, depth: usize, items: &[&Item]) -> Row {
-    let note = if standing == Standing::Me {
-        String::new()
-    } else {
-        session.id.short().to_string()
+    let note = match (standing, session.presence) {
+        (Standing::Me, Presence::ThisSession) => String::new(),
+        (Standing::Me, _) => OTHER_SESSION.to_string(),
+        _ => session.id.short().to_string(),
     };
     let new = items.iter().filter(|item| item.new).count();
     Row {
@@ -551,6 +554,27 @@ mod tests {
             .unwrap();
         assert_eq!(fold(&tree, &mut folds, item), Some(session));
         assert_eq!(unfold(&tree, &mut folds, session), Some(session + 1));
+    }
+
+    #[test]
+    fn only_the_users_other_sessions_carry_a_faded_note_after_the_name() {
+        let tree = build(&fixtures::view(), Tab::Contacts, now());
+        let row = |name: &str| tree.row(tree.position(&RowKey::Session(session_id(name))).unwrap());
+        let other = row("docs-rewrite");
+        assert!(!other.note.is_empty());
+        let segments = other.segments(false);
+        let name = segments
+            .iter()
+            .position(|(text, _)| *text == other.text)
+            .unwrap();
+        assert!(
+            segments[name + 1..].contains(&(other.note.clone(), Tone::Faded)),
+            "{segments:?}"
+        );
+        assert_eq!(row("parser-fix").note, "");
+        let theirs = row("ephemeris");
+        assert_ne!(theirs.note, other.note);
+        assert_eq!(theirs.note, session_id("ephemeris").short());
     }
 
     #[test]
