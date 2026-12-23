@@ -5,7 +5,8 @@
 //! reason back to the peer; the REPL sees the first refusal per identity, per reason, per
 //! window, and a folded count of the rest the next time that peer is heard from after
 //! the window rolls over. The peer's own reply budget on the store-and-forward path is
-//! counted apart from the REPL fold, so a refused reply cannot spend an ask's reply.
+//! counted apart from the REPL fold, so a refused reply cannot spend an ask's reply, and
+//! is kept per refusal window: the hour, and a fixed day beside it.
 
 use crate::config::mesh_config::MeshConfig;
 
@@ -16,6 +17,7 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const PEER_WINDOW: Duration = Duration::from_secs(60 * 60);
+pub(crate) const PEER_DAY_WINDOW: Duration = Duration::from_secs(24 * 60 * 60);
 /// Identities the limiter keeps windows for. Only trusted identities get this far, so the
 /// cap is a backstop against a trust list of thousands, not against an attacker minting
 /// identities. An evicted identity returns with a fresh window.
@@ -65,10 +67,13 @@ pub(crate) enum RefusalReason {
     /// The job carries `in_reply_to`, so answering it would answer a reply. Never sent
     /// to the peer: a reply to a reply is exactly what the guard exists to stop.
     LoopGuard,
+    WorkQueueFull,
+    NoProfile,
+    InvalidParams,
 }
 
 impl RefusalReason {
-    pub(crate) const ALL: [RefusalReason; 7] = [
+    pub(crate) const ALL: [RefusalReason; 10] = [
         RefusalReason::RateLimited,
         RefusalReason::EnvoyBusy,
         RefusalReason::EnvoyStopping,
@@ -76,6 +81,9 @@ impl RefusalReason {
         RefusalReason::TokenCeiling,
         RefusalReason::CostCeiling,
         RefusalReason::LoopGuard,
+        RefusalReason::WorkQueueFull,
+        RefusalReason::NoProfile,
+        RefusalReason::InvalidParams,
     ];
 
     /// Wire and log spelling.
@@ -88,31 +96,65 @@ impl RefusalReason {
             RefusalReason::TokenCeiling => "token_ceiling",
             RefusalReason::CostCeiling => "cost_ceiling",
             RefusalReason::LoopGuard => "loop_guard",
+            RefusalReason::WorkQueueFull => "work_queue_full",
+            RefusalReason::NoProfile => "no_profile",
+            RefusalReason::InvalidParams => "invalid_params",
         }
     }
 
-    /// One sentence for the peer, naming no identifiers.
-    pub(crate) fn peer_text(self) -> &'static str {
-        match self {
-            RefusalReason::RateLimited => {
+    /// One sentence for the peer, naming no identifiers. The window changes only the
+    /// token and cost ceilings' text.
+    pub(crate) fn peer_text(self, window: RefusalWindow) -> &'static str {
+        match (self, window) {
+            (RefusalReason::RateLimited, _) => {
                 "This session has taken as many messages from you as it accepts in an hour; try again when the hour is up."
             }
-            RefusalReason::EnvoyBusy => {
+            (RefusalReason::EnvoyBusy, _) => {
                 "This session's envoy is busy; try again in a couple of minutes."
             }
-            RefusalReason::EnvoyStopping => "No answer: this session is shutting down.",
-            RefusalReason::PeerConcurrency => {
+            (RefusalReason::EnvoyStopping, _) => "No answer: this session is shutting down.",
+            (RefusalReason::PeerConcurrency, _) => {
                 "This session is not taking another message from you until the current one finishes."
             }
-            RefusalReason::TokenCeiling => {
+            (RefusalReason::TokenCeiling, RefusalWindow::Hour) => {
                 "This session has spent as many model tokens on you as it allows in an hour; try again when the hour is up."
             }
-            RefusalReason::CostCeiling => {
+            (RefusalReason::TokenCeiling, RefusalWindow::Day) => {
+                "This session has spent as many model tokens on you as it allows in the last 24 hours; try again when the day is up."
+            }
+            (RefusalReason::CostCeiling, RefusalWindow::Hour) => {
                 "This session has spent as much on you as it allows in an hour; try again when the hour is up."
             }
-            RefusalReason::LoopGuard => "This session does not answer replies.",
+            (RefusalReason::CostCeiling, RefusalWindow::Day) => {
+                "This session has spent as much on you as it allows in the last 24 hours; try again when the day is up."
+            }
+            (RefusalReason::LoopGuard, _) => "This session does not answer replies.",
+            (RefusalReason::WorkQueueFull, _) => {
+                "This session's work queue is full; try again later."
+            }
+            (RefusalReason::NoProfile, _) => "This session does not offer you that profile.",
+            (RefusalReason::InvalidParams, _) => {
+                "This session cannot run that task: its parameters or expiry are not valid for the profile."
+            }
         }
     }
+
+    fn slot(self) -> usize {
+        self as usize
+    }
+}
+
+/// The span a refusal counts against. Not on the wire; it picks the peer text and keeps
+/// the store-and-forward reply claim apart per span.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub(crate) enum RefusalWindow {
+    #[default]
+    Hour,
+    Day,
+}
+
+impl RefusalWindow {
+    pub(crate) const ALL: [RefusalWindow; 2] = [RefusalWindow::Hour, RefusalWindow::Day];
 
     fn slot(self) -> usize {
         self as usize
@@ -123,6 +165,7 @@ impl RefusalReason {
 pub(crate) struct PeerRefusal {
     pub reason: RefusalReason,
     pub retry_after: Duration,
+    pub window: RefusalWindow,
 }
 
 impl PeerRefusal {
@@ -131,6 +174,7 @@ impl PeerRefusal {
         Self {
             reason,
             retry_after: PEER_RETRY_AFTER_CAPACITY,
+            window: RefusalWindow::Hour,
         }
     }
 
@@ -171,13 +215,14 @@ pub(crate) struct WindowView {
 struct IdentityWindow {
     last_seen: Instant,
     started: Instant,
+    day_started: Instant,
     messages: u32,
     tokens: u64,
     cost_usd: f64,
     in_flight: u32,
     surfaced: [bool; RefusalReason::ALL.len()],
     folded: [u32; RefusalReason::ALL.len()],
-    told: [bool; RefusalReason::ALL.len()],
+    told: [[bool; RefusalReason::ALL.len()]; RefusalWindow::ALL.len()],
     pending: Vec<(RefusalReason, u32)>,
 }
 
@@ -186,13 +231,14 @@ impl IdentityWindow {
         Self {
             last_seen: now,
             started: now,
+            day_started: now,
             messages: 0,
             tokens: 0,
             cost_usd: 0.0,
             in_flight: 0,
             surfaced: [false; RefusalReason::ALL.len()],
             folded: [0; RefusalReason::ALL.len()],
-            told: [false; RefusalReason::ALL.len()],
+            told: [[false; RefusalReason::ALL.len()]; RefusalWindow::ALL.len()],
             pending: Vec::new(),
         }
     }
@@ -213,13 +259,27 @@ impl IdentityWindow {
         self.tokens = 0;
         self.cost_usd = 0.0;
         self.surfaced = [false; RefusalReason::ALL.len()];
-        self.told = [false; RefusalReason::ALL.len()];
+        self.told[RefusalWindow::Hour.slot()] = [false; RefusalReason::ALL.len()];
         for reason in RefusalReason::ALL {
             let count = std::mem::take(&mut self.folded[reason.slot()]);
             if count > 0 {
                 self.pending.push((reason, count));
             }
         }
+    }
+
+    fn roll_day(&mut self, now: Instant) {
+        let elapsed = now.saturating_duration_since(self.day_started);
+        if elapsed < PEER_DAY_WINDOW {
+            return;
+        }
+        let days =
+            u32::try_from(elapsed.as_nanos() / PEER_DAY_WINDOW.as_nanos()).unwrap_or(u32::MAX);
+        self.day_started = self
+            .day_started
+            .checked_add(PEER_DAY_WINDOW.saturating_mul(days))
+            .unwrap_or(now);
+        self.told[RefusalWindow::Day.slot()] = [false; RefusalReason::ALL.len()];
     }
 
     fn remaining(&self, now: Instant) -> Duration {
@@ -233,12 +293,14 @@ impl IdentityWindow {
             return Err(PeerRefusal {
                 reason: RefusalReason::TokenCeiling,
                 retry_after: self.remaining(now),
+                window: RefusalWindow::Hour,
             });
         }
         if config.cost_usd_per_hour > 0.0 && self.cost_usd >= config.cost_usd_per_hour {
             return Err(PeerRefusal {
                 reason: RefusalReason::CostCeiling,
                 retry_after: self.remaining(now),
+                window: RefusalWindow::Hour,
             });
         }
         Ok(())
@@ -287,6 +349,7 @@ impl LimitState {
             .entry(identity.to_string())
             .or_insert_with(|| IdentityWindow::new(now));
         window.roll(now);
+        window.roll_day(now);
         window.last_seen = now;
         Some(window)
     }
@@ -365,6 +428,7 @@ impl PeerLimits {
             return Err(PeerRefusal {
                 reason: RefusalReason::RateLimited,
                 retry_after: window.remaining(now),
+                window: RefusalWindow::Hour,
             });
         }
         window.messages = window.messages.saturating_add(1);
@@ -469,22 +533,24 @@ impl PeerLimits {
     }
 
     /// Takes the one typed reply the store-and-forward path owes `identity` for
-    /// `reason` this window: true exactly once per identity, per reason, per window,
-    /// whatever `note_refusal` has surfaced or folded. An identity with no slot is
-    /// always told, since nothing can remember that it was.
+    /// `reason` in the current `window`: true exactly once per identity, per reason, per
+    /// window, where the hour and the day are claimed independently, whatever
+    /// `note_refusal` has surfaced or folded. An identity with no slot is always told,
+    /// since nothing can remember that it was.
     pub(crate) fn claim_peer_reply(
         &self,
         identity: &str,
         reason: RefusalReason,
+        window: RefusalWindow,
         now: Instant,
     ) -> bool {
         let mut state = self.state.lock();
-        let Some(window) = state.entry(identity, now) else {
+        let Some(entry) = state.entry(identity, now) else {
             return true;
         };
-        let slot = reason.slot();
-        let claimed = !window.told[slot];
-        window.told[slot] = true;
+        let told = &mut entry.told[window.slot()][reason.slot()];
+        let claimed = !*told;
+        *told = true;
         claimed
     }
 
@@ -507,6 +573,7 @@ impl PeerLimits {
         let mut state = self.state.lock();
         let window = state.identities.get_mut(identity)?;
         window.roll(now);
+        window.roll_day(now);
         Some(window.view())
     }
 }
@@ -603,8 +670,13 @@ mod tests {
                 "token_ceiling",
                 "cost_ceiling",
                 "loop_guard",
+                "work_queue_full",
+                "no_profile",
+                "invalid_params",
             ]
         );
+        let unique: std::collections::HashSet<&str> = spellings.iter().copied().collect();
+        assert_eq!(unique.len(), spellings.len(), "{spellings:?}");
         assert!(
             RefusalReason::ALL
                 .iter()
@@ -612,14 +684,94 @@ mod tests {
                 .all(|(i, r)| r.slot() == i)
         );
         for reason in RefusalReason::ALL {
-            let text = reason.peer_text();
-            assert!(text.ends_with('.'), "{text}");
-            assert!(text.is_ascii(), "{text}");
+            for window in RefusalWindow::ALL {
+                let text = reason.peer_text(window);
+                assert!(text.ends_with('.'), "{text}");
+                assert!(text.is_ascii(), "{text}");
+            }
         }
         assert_eq!(
-            RefusalReason::PeerConcurrency.peer_text(),
+            RefusalReason::PeerConcurrency.peer_text(RefusalWindow::Hour),
             "This session is not taking another message from you until the current one finishes."
         );
+    }
+
+    #[test]
+    fn the_hourly_texts_of_the_original_reasons_are_pinned() {
+        let pinned = [
+            (
+                RefusalReason::RateLimited,
+                "This session has taken as many messages from you as it accepts in an hour; try again when the hour is up.",
+            ),
+            (
+                RefusalReason::EnvoyBusy,
+                "This session's envoy is busy; try again in a couple of minutes.",
+            ),
+            (
+                RefusalReason::EnvoyStopping,
+                "No answer: this session is shutting down.",
+            ),
+            (
+                RefusalReason::PeerConcurrency,
+                "This session is not taking another message from you until the current one finishes.",
+            ),
+            (
+                RefusalReason::TokenCeiling,
+                "This session has spent as many model tokens on you as it allows in an hour; try again when the hour is up.",
+            ),
+            (
+                RefusalReason::CostCeiling,
+                "This session has spent as much on you as it allows in an hour; try again when the hour is up.",
+            ),
+            (
+                RefusalReason::LoopGuard,
+                "This session does not answer replies.",
+            ),
+        ];
+        for (reason, text) in pinned {
+            assert_eq!(reason.peer_text(RefusalWindow::Hour), text, "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn the_spending_ceilings_speak_of_the_last_24_hours_under_the_day_window() {
+        for reason in [RefusalReason::TokenCeiling, RefusalReason::CostCeiling] {
+            let day = reason.peer_text(RefusalWindow::Day);
+            assert!(day.contains("in the last 24 hours"), "{day}");
+            assert!(!day.contains("an hour"), "{day}");
+            assert!(!day.contains("the hour"), "{day}");
+            assert_ne!(day, reason.peer_text(RefusalWindow::Hour), "{reason:?}");
+        }
+    }
+
+    #[test]
+    fn every_refusal_built_here_counts_against_the_hour() {
+        assert_eq!(RefusalWindow::default(), RefusalWindow::Hour);
+        for reason in RefusalReason::ALL {
+            assert_eq!(PeerRefusal::capacity(reason).window, RefusalWindow::Hour);
+        }
+
+        let limits = limits(PeerLimitConfig {
+            messages_per_hour: 1,
+            concurrency: 0,
+            tokens_per_hour: 10,
+            cost_usd_per_hour: 1.0,
+        });
+        let start = now();
+        limits.admit_message("a", start).unwrap();
+        let rate = refusal_of(limits.admit_message("a", start));
+        assert_eq!(rate.reason, RefusalReason::RateLimited);
+        assert_eq!(rate.window, RefusalWindow::Hour);
+
+        limits.debit("a", 10, None, start);
+        let tokens = refusal_of(limits.try_reserve("a", start));
+        assert_eq!(tokens.reason, RefusalReason::TokenCeiling);
+        assert_eq!(tokens.window, RefusalWindow::Hour);
+
+        limits.debit("b", 1, Some(1.0), start);
+        let cost = refusal_of(limits.try_reserve("b", start));
+        assert_eq!(cost.reason, RefusalReason::CostCeiling);
+        assert_eq!(cost.window, RefusalWindow::Hour);
     }
 
     #[test]
@@ -627,6 +779,7 @@ mod tests {
         let refusal = PeerRefusal {
             reason: RefusalReason::TokenCeiling,
             retry_after: Duration::from_millis(1_500),
+            window: RefusalWindow::Hour,
         };
         assert_eq!(
             refusal.fields().to_string(),
@@ -635,6 +788,7 @@ mod tests {
         let instant = PeerRefusal {
             reason: RefusalReason::RateLimited,
             retry_after: Duration::ZERO,
+            window: RefusalWindow::Hour,
         };
         assert_eq!(
             instant.fields().to_string(),
@@ -643,6 +797,7 @@ mod tests {
         let exact = PeerRefusal {
             reason: RefusalReason::PeerConcurrency,
             retry_after: PEER_RETRY_AFTER_CAPACITY,
+            window: RefusalWindow::Hour,
         };
         assert_eq!(exact.fields()["retry_after_secs"], 120);
     }
@@ -1204,27 +1359,43 @@ mod tests {
     fn claim_peer_reply_is_true_once_per_identity_per_reason_per_window_apart_from_the_fold() {
         let limits = default_limits();
         let start = now();
-        assert!(limits.claim_peer_reply("a", RefusalReason::RateLimited, start));
+        assert!(limits.claim_peer_reply(
+            "a",
+            RefusalReason::RateLimited,
+            RefusalWindow::Hour,
+            start
+        ));
         for n in 1..4 {
             assert!(
                 !limits.claim_peer_reply(
                     "a",
                     RefusalReason::RateLimited,
+                    RefusalWindow::Hour,
                     start + Duration::from_secs(n)
                 ),
                 "claim {n}"
             );
         }
-        assert!(limits.claim_peer_reply("a", RefusalReason::TokenCeiling, start));
-        assert!(limits.claim_peer_reply("b", RefusalReason::RateLimited, start));
+        assert!(limits.claim_peer_reply(
+            "a",
+            RefusalReason::TokenCeiling,
+            RefusalWindow::Hour,
+            start
+        ));
+        assert!(limits.claim_peer_reply(
+            "b",
+            RefusalReason::RateLimited,
+            RefusalWindow::Hour,
+            start
+        ));
 
         assert!(
             limits
                 .note_refusal("a", RefusalReason::EnvoyBusy, start)
                 .surface
         );
-        assert!(limits.claim_peer_reply("a", RefusalReason::EnvoyBusy, start));
-        assert!(limits.claim_peer_reply("c", RefusalReason::EnvoyBusy, start));
+        assert!(limits.claim_peer_reply("a", RefusalReason::EnvoyBusy, RefusalWindow::Hour, start));
+        assert!(limits.claim_peer_reply("c", RefusalReason::EnvoyBusy, RefusalWindow::Hour, start));
         assert!(
             limits
                 .note_refusal("c", RefusalReason::EnvoyBusy, start)
@@ -1232,8 +1403,18 @@ mod tests {
         );
 
         let rolled = start + PEER_WINDOW;
-        assert!(limits.claim_peer_reply("a", RefusalReason::RateLimited, rolled));
-        assert!(!limits.claim_peer_reply("a", RefusalReason::RateLimited, rolled));
+        assert!(limits.claim_peer_reply(
+            "a",
+            RefusalReason::RateLimited,
+            RefusalWindow::Hour,
+            rolled
+        ));
+        assert!(!limits.claim_peer_reply(
+            "a",
+            RefusalReason::RateLimited,
+            RefusalWindow::Hour,
+            rolled
+        ));
         assert_eq!(
             limits.note_refusal("a", RefusalReason::RateLimited, rolled),
             FoldNotice {
@@ -1242,6 +1423,27 @@ mod tests {
             },
             "claims neither surface nor fold"
         );
+    }
+
+    #[test]
+    fn the_hour_and_day_reply_claims_are_independent_and_roll_on_their_own_windows() {
+        let limits = default_limits();
+        let start = now();
+        let claim =
+            |window, at| limits.claim_peer_reply("a", RefusalReason::TokenCeiling, window, at);
+        assert!(claim(RefusalWindow::Hour, start));
+        assert!(claim(RefusalWindow::Day, start));
+        assert!(!claim(RefusalWindow::Hour, start));
+        assert!(!claim(RefusalWindow::Day, start));
+
+        let rolled = start + PEER_WINDOW;
+        assert!(claim(RefusalWindow::Hour, rolled));
+        assert!(!claim(RefusalWindow::Hour, rolled));
+        assert!(!claim(RefusalWindow::Day, rolled));
+
+        let next_day = start + PEER_DAY_WINDOW;
+        assert!(claim(RefusalWindow::Day, next_day));
+        assert!(!claim(RefusalWindow::Day, next_day));
     }
 
     #[test]

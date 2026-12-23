@@ -10,7 +10,7 @@ use crate::mesh::inbox::InboxStaging;
 use crate::mesh::knock::{
     KNOCK_TYPE, KnockIntro, KnockSurface, RecordingSurface as KeyChangeSurface, knock_message,
 };
-use crate::mesh::limits::{PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason};
+use crate::mesh::limits::{PeerLimitConfig, PeerLimits, PeerRefusal, RefusalReason, RefusalWindow};
 #[cfg(unix)]
 use crate::mesh::node::MeshRuntime;
 use crate::mesh::notify::{MESH_EVENTS_DROPPED_EVENT, MESH_NOTIFICATION_QUEUE_CAPACITY};
@@ -2273,6 +2273,7 @@ impl PeerSurface for RecordingSurface {
             return Err(PeerRefusal {
                 reason: RefusalReason::RateLimited,
                 retry_after: Duration::from_secs(1),
+                window: RefusalWindow::Hour,
             });
         }
         Ok(())
