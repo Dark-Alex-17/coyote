@@ -523,6 +523,45 @@ mod tests {
         assert_eq!(collected(&area, &["**"]), vec![(at_limit, 2)]);
     }
 
+    /// Two chains each reach the segment limit, and each one's deepest walkable directory
+    /// holds a file and a too-deep directory full of entries. The entry budget is exactly
+    /// what the walk needs when it never descends past the limit. A walk that descended
+    /// would spend the budget in whichever chain it took first and never reach the other
+    /// chain's file, in either read_dir order.
+    #[test]
+    fn collect_outputs_never_descends_past_the_segment_limit() {
+        const TOO_DEEP_ENTRIES: usize = 20;
+        let tmp = TempDir::new("work-area-collect-descent");
+        let area = area(&tmp);
+        let mut expected = Vec::new();
+        for top in ["a", "b"] {
+            let mut segments = vec![top.to_string()];
+            segments.extend(vec!["d".to_string(); WIRE_PATH_MAX_SEGMENTS - 2]);
+            let deepest_dir = area
+                .session_dir()
+                .join(segments.iter().collect::<PathBuf>());
+            write(&deepest_dir.join("f.txt"), b"at");
+            for n in 0..TOO_DEEP_ENTRIES {
+                write(&deepest_dir.join("deep").join(format!("{n}")), b"x");
+            }
+            segments.push("f.txt".to_string());
+            expected.push((segments, 2));
+        }
+        // The session root lists `a` and `b`; each chain lists one entry per directory
+        // down to its deepest one, which lists `f.txt` and `deep`.
+        let budget = 2 + 2 * WIRE_PATH_MAX_SEGMENTS;
+        let collected: Vec<(Vec<String>, u64)> = area
+            .collect_outputs_within(["**"], CAP, budget)
+            .unwrap()
+            .into_iter()
+            .map(|artifact| {
+                let segments = artifact.path.segments().map(str::to_string).collect();
+                (segments, artifact.bytes)
+            })
+            .collect();
+        assert_eq!(collected, expected);
+    }
+
     #[test]
     fn collect_outputs_sorts_by_path_segments_not_by_creation_order() {
         let tmp = TempDir::new("work-area-collect-sort");
