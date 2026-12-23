@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -75,6 +76,10 @@ pub(crate) struct MeshSlot {
     /// Who in this process closed which filed question, so a close that loses can say
     /// who won.
     closes: SharedCloseLog,
+    /// Ids of filed steers whose sender has not yet been sent the `escalated` reply;
+    /// `open_steers` leaves them out, so the sender hears its steer was filed before
+    /// the model can answer it.
+    unannounced_steers: parking_lot::Mutex<HashSet<String>>,
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
@@ -637,6 +642,82 @@ impl MeshSlot {
     /// mesh is off.
     pub(crate) fn inbound_store(&self) -> Option<Arc<InboundStore>> {
         self.inbound.lock().clone()
+    }
+
+    /// Moves whenever the inbound store files, re-files, removes or prunes a record,
+    /// and when a held-back steer is announced; 0 while the mesh is off. The epoch
+    /// belongs to the store, so it starts again at 0 when the node restarts or re-keys
+    /// onto a new store: a reader compares it only for change.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read when steers are delivered to the model")
+    )]
+    pub(crate) fn steer_epoch(&self) -> u64 {
+        self.inbound_store().map_or(0, |store| store.epoch())
+    }
+
+    /// Holds the steer about to be filed under `id` out of `open_steers` until
+    /// `steer_announced(id)`, which must follow whether or not the filing and the reply
+    /// went through.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called when the envoy files a steer")
+    )]
+    pub(crate) fn steer_announcing(&self, id: &str) {
+        self.unannounced_steers.lock().insert(id.to_string());
+    }
+
+    /// The `escalated` reply for the steer under `id` has been tried: the steer is open
+    /// from here on. Moves the epoch only when `id` was held back.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "called when the envoy has told the sender")
+    )]
+    pub(crate) fn steer_announced(&self, id: &str) {
+        let was_held = self.unannounced_steers.lock().remove(id);
+        if was_held && let Some(store) = self.inbound_store() {
+            store.bump_epoch();
+        }
+    }
+
+    /// The filed steers the model may be shown, newest first: unexpired at `now`,
+    /// announced, and from a sender the steering policy still finds eligible. Whether
+    /// the session can take a steer is the caller's to judge. A store that cannot be
+    /// read shows none.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read when steers are delivered to the model")
+    )]
+    pub(crate) fn open_steers(&self, now: SystemTime) -> Vec<SteerRef> {
+        let Some(store) = self.inbound_store() else {
+            return Vec::new();
+        };
+        let records = match store.list(now) {
+            Ok(records) => records,
+            Err(err) => {
+                warn!(
+                    "Mesh inbound store could not be read for open steers: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
+                return Vec::new();
+            }
+        };
+        // Read after the list: an id is held back before its steer is filed, so a row
+        // the list returned is still held back here until it is announced.
+        let unannounced = self.unannounced_steers.lock().clone();
+        let policy = Policy::load(self);
+        records
+            .into_iter()
+            .filter(|record| !unannounced.contains(&record.id))
+            .filter(|record| {
+                policy.eligibility(&record.peer_identity, &record.peer_destination)
+                    == Eligibility::Eligible
+            })
+            .filter_map(|record| {
+                let handle = record.steer.as_ref()?.handle.clone();
+                Some(SteerRef { handle, record })
+            })
+            .collect()
     }
 
     /// The threads the running instance has sent or received; `None` while the mesh is
