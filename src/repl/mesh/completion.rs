@@ -825,8 +825,8 @@ impl RequestContext {
             return Vec::new();
         };
         let namer = runtime.namer();
-        let mut values: Vec<(String, Option<String>)> = runtime
-            .trust()
+        let store = runtime.trust();
+        let mut values: Vec<(String, Option<String>)> = store
             .steering_records()
             .exclusions
             .into_iter()
@@ -842,7 +842,7 @@ impl RequestContext {
             .session_exclusions()
             .into_iter()
             .map(|destination| {
-                let who = namer.who(None, &destination).to_string();
+                let who = super::access::session_who(self, &store, &destination).to_string();
                 (destination, Some(format!("{who} . this session")))
             })
             .collect();

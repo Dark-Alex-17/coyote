@@ -6247,6 +6247,55 @@ mod tests {
         );
     }
 
+    /// An identity known only through the destination record bound to it has its steering
+    /// records taken by the revoke, in the same write as the destination. The file parser
+    /// refuses that state, so the test builds it in memory.
+    #[test]
+    fn revoking_an_identity_trusted_only_through_its_destination_takes_its_steering_records() {
+        let fx = Fixture::new("trust-steering-destination-only");
+        let excluded = fake_hash(0x77);
+        let peer = steered(&fx, &excluded);
+        let identity = peer.identity_hash.clone();
+        assert!(
+            fx.store
+                .inner
+                .lock()
+                .file
+                .identities
+                .remove(&identity)
+                .is_some()
+        );
+        assert!(
+            fx.store
+                .is_trusted_destination(&identity, &peer.destination_hash)
+        );
+        let all = DroppedDelegations {
+            steering_grant: true,
+            exclusions: 1,
+        };
+
+        let dry = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, true)
+            .unwrap();
+        assert_eq!(dry.removed, vec![peer.destination_hash.clone()]);
+        assert_eq!(dry.delegations, all);
+        assert!(fx.store.steering_grant(&identity).is_some());
+
+        let revoked = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert!(!revoked.was_granting);
+        assert_eq!(revoked.removed, vec![peer.destination_hash.clone()]);
+        assert_eq!(revoked.delegations, all);
+        let reopened = fx.reopen();
+        assert!(!reopened.is_trusted_destination(&identity, &peer.destination_hash));
+        assert_eq!(reopened.steering_grant(&identity), None);
+        assert!(!reopened.is_excluded(&identity, &excluded));
+    }
+
     /// Each sweep of an identity reports the steering records it took, and a revoke's dry
     /// run the ones it would take.
     #[test]
