@@ -2,19 +2,31 @@
 
 use super::frame::{HintLadder, hint_line};
 use crate::tui::help::MARGIN;
+use crate::tui::new_field;
 use crate::tui::notices::cut;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use crate::tui::thread_tree::window_start;
+use crossterm::event::{KeyCode, KeyEvent};
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use ratatui::widgets::{Block, Clear, Widget};
+use ratatui_textarea::TextArea;
+use unicode_width::UnicodeWidthStr;
 
 const SELECTED_MARK: &str = "▸";
 const CUT_MARK: &str = "…"; // debris-exempt: the glyph marks a body cut short
+const RULE: &str = "┄"; // debris-exempt: the glyph draws the preview's rules
+const CURSOR: &str = "▏"; // debris-exempt: the glyph is the typed field's cursor
+const TYPE_LABEL: &str = "Type ";
+/// The blanks between the token and the field typed into.
+const FIELD_GAP: u16 = 3;
 const WIDTH: u16 = 64;
+/// A dialog with a preview section or a typed confirmation, which carry
+/// longer lines.
+const WIDE_WIDTH: u16 = 78;
 /// The borders and a blank inside each of them.
 const CHROME: u16 = 4;
 
@@ -31,12 +43,38 @@ pub(crate) enum DialogAnswer {
     Dismissed,
 }
 
+/// What an action would do, shown under a heading between two rules.
+#[derive(Debug, Clone)]
+struct Preview {
+    heading: String,
+    lines: Vec<String>,
+}
+
+impl Preview {
+    /// A rule, the heading, the lines wrapped `width` columns wide and a
+    /// rule, in at most `room` rows: the lines are cut, the last shown
+    /// ending in a mark, and with no room for the rules and the heading
+    /// the section is left out.
+    fn rows(&self, width: u16, room: usize) -> Vec<Row<'static>> {
+        if room < 3 {
+            return Vec::new();
+        }
+        let mut lines = wrapped(&self.lines, width);
+        cut_to(&mut lines, room - 3, width);
+        let mut rows = vec![Row::Rule, Row::Heading(self.heading.clone())];
+        rows.extend(lines.into_iter().map(Row::Text));
+        rows.push(Row::Rule);
+        rows
+    }
+}
+
 /// A question with its options, the first of them selected. A dialog
 /// with a dangerous option is framed in the error colour.
 #[derive(Debug, Clone)]
 pub(crate) struct Dialog {
     title: String,
     body: Vec<String>,
+    preview: Option<Preview>,
     options: Vec<DialogOption>,
     selected: usize,
     hints: HintLadder<'static>,
@@ -52,10 +90,21 @@ impl Dialog {
         Self {
             title: title.into(),
             body,
+            preview: None,
             options,
             selected: 0,
             hints,
         }
+    }
+
+    /// The dialog with a preview section between its body and its options.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
+    pub(crate) fn preview(mut self, heading: impl Into<String>, lines: Vec<String>) -> Self {
+        self.preview = Some(Preview {
+            heading: heading.into(),
+            lines,
+        });
+        self
     }
 
     pub(crate) fn on_key(&mut self, key: PopupKey) -> Option<DialogAnswer> {
@@ -77,35 +126,19 @@ impl Dialog {
         self.options.iter().any(|option| option.danger)
     }
 
-    /// The body wrapped `width` columns wide, a blank, then a row per
-    /// option, by the option's index, at most `height` rows of them. The
-    /// body is cut before any option is, its last row shown ending in a
-    /// mark, and options that do not fit are windowed to keep the selected
-    /// one shown.
+    /// The body and any preview section `width` columns wide, then a row
+    /// per option, at most `height` rows of them. The body is cut before
+    /// the section and the section before any option, and options that do
+    /// not fit are windowed to keep the selected one shown.
     fn rows(&self, width: u16, height: usize) -> Vec<Row<'_>> {
         let options = self.options.len().min(height);
-        let body_room = height - options;
-        let mut rows: Vec<Row> = self
-            .body
-            .iter()
-            .flat_map(|paragraph| textwrap::wrap(paragraph, usize::from(width.max(1))))
-            .map(|piece| Row::Text(piece.into_owned()))
-            .collect();
-        let separated = !rows.is_empty() && options > 0 && body_room >= 2;
-        let kept = body_room - usize::from(separated);
-        if rows.len() > kept {
-            rows.truncate(kept);
-            if let Some(Row::Text(last)) = rows.last_mut() {
-                let mut marked = cut(last, usize::from(width).saturating_sub(1));
-                if !marked.ends_with(CUT_MARK) {
-                    marked.push_str(CUT_MARK);
-                }
-                *last = marked;
-            }
-        }
-        if separated {
-            rows.push(Row::Text(String::new()));
-        }
+        let mut rows = lead_rows(
+            &self.body,
+            self.preview.as_ref(),
+            options > 0,
+            width,
+            height - options,
+        );
         let first = window_start(self.selected, options);
         rows.extend(
             self.options
@@ -113,15 +146,171 @@ impl Dialog {
                 .enumerate()
                 .skip(first)
                 .take(options)
-                .map(|(index, option)| Row::Option(index, option)),
+                .map(|(index, option)| Row::Option(option, index == self.selected)),
         );
         rows
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TypedAnswer {
+    /// The token, typed exactly.
+    Confirmed(String),
+    Dismissed,
+}
+
+/// A dangerous action confirmed by typing its token: Enter answers only
+/// once the field holds the token exactly. Always framed in the error
+/// colour.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
+#[derive(Debug, Clone)]
+pub(crate) struct TypedConfirm {
+    title: String,
+    body: Vec<String>,
+    preview: Option<Preview>,
+    token: String,
+    /// A faded line under the field, such as the command line that does
+    /// the same.
+    note: Option<String>,
+    input: TextArea<'static>,
+    hints: HintLadder<'static>,
+}
+
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
+impl TypedConfirm {
+    pub(crate) fn new(
+        title: impl Into<String>,
+        body: Vec<String>,
+        token: impl Into<String>,
+        hints: HintLadder<'static>,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            body,
+            preview: None,
+            token: token.into(),
+            note: None,
+            input: new_field(false),
+            hints,
+        }
+    }
+
+    /// The dialog with a preview section between its body and the field.
+    pub(crate) fn preview(mut self, heading: impl Into<String>, lines: Vec<String>) -> Self {
+        self.preview = Some(Preview {
+            heading: heading.into(),
+            lines,
+        });
+        self
+    }
+
+    pub(crate) fn note(mut self, note: impl Into<String>) -> Self {
+        self.note = Some(note.into());
+        self
+    }
+
+    /// Letters may come as actions and a blank as Space; each is typed
+    /// into the field like any other text key.
+    pub(crate) fn on_key(&mut self, key: PopupKey) -> Option<TypedAnswer> {
+        let typed = match key {
+            PopupKey::Enter => {
+                let matches = self.input.lines().join("\n") == self.token;
+                return matches.then(|| TypedAnswer::Confirmed(self.token.clone()));
+            }
+            PopupKey::Esc => return Some(TypedAnswer::Dismissed),
+            PopupKey::Act(c) => KeyEvent::from(KeyCode::Char(c)),
+            PopupKey::Space => KeyEvent::from(KeyCode::Char(' ')),
+            PopupKey::Left => KeyEvent::from(KeyCode::Left),
+            PopupKey::Right => KeyEvent::from(KeyCode::Right),
+            PopupKey::Text(key) => key,
+            _ => return None,
+        };
+        self.input.input(typed);
+        None
+    }
+
+    /// The body and any preview section `width` columns wide, then the
+    /// field's row and the note, at most `height` rows of them. The body
+    /// is cut first, then the section, then the note; the field's row is
+    /// always kept.
+    fn rows(&self, width: u16, height: usize) -> Vec<Row<'_>> {
+        let note = self.note.as_ref().filter(|_| height >= 2);
+        let tail = 1 + usize::from(note.is_some());
+        let mut rows = lead_rows(
+            &self.body,
+            self.preview.as_ref(),
+            true,
+            width,
+            height - tail,
+        );
+        rows.push(Row::Type {
+            token: &self.token,
+            input: &self.input,
+        });
+        rows.extend(note.map(|note| Row::Note(note.clone())));
+        rows
+    }
+}
+
+/// `paragraphs` wrapped `width` columns wide.
+fn wrapped(paragraphs: &[String], width: u16) -> Vec<String> {
+    paragraphs
+        .iter()
+        .flat_map(|paragraph| textwrap::wrap(paragraph, usize::from(width.max(1))))
+        .map(|piece| piece.into_owned())
+        .collect()
+}
+
+/// Keeps at most `room` of `lines`, the last kept ending in a mark when
+/// any are dropped.
+fn cut_to(lines: &mut Vec<String>, room: usize, width: u16) {
+    if lines.len() <= room {
+        return;
+    }
+    lines.truncate(room);
+    if let Some(last) = lines.last_mut() {
+        let mut marked = cut(last, usize::from(width).saturating_sub(1));
+        if !marked.ends_with(CUT_MARK) {
+            marked.push_str(CUT_MARK);
+        }
+        *last = marked;
+    }
+}
+
+/// The body wrapped `width` columns wide, then the preview section, in at
+/// most `room` rows; the body is cut before the section. With no section
+/// shown, a blank parts the body from what `follows` when there is room.
+fn lead_rows(
+    body: &[String],
+    preview: Option<&Preview>,
+    follows: bool,
+    width: u16,
+    room: usize,
+) -> Vec<Row<'static>> {
+    let section = preview.map_or_else(Vec::new, |preview| preview.rows(width, room));
+    let body_room = room - section.len();
+    let mut lines = wrapped(body, width);
+    let separated = section.is_empty() && !lines.is_empty() && follows && body_room >= 2;
+    cut_to(&mut lines, body_room - usize::from(separated), width);
+    let mut rows: Vec<Row> = lines.into_iter().map(Row::Text).collect();
+    rows.extend(section);
+    if separated {
+        rows.push(Row::Text(String::new()));
+    }
+    rows
+}
+
 enum Row<'a> {
     Text(String),
-    Option(usize, &'a DialogOption),
+    Rule,
+    Heading(String),
+    /// An option and whether it is the selected one.
+    Option(&'a DialogOption, bool),
+    Type {
+        token: &'a str,
+        input: &'a TextArea<'static>,
+    },
+    Note(String),
 }
 
 /// The dialog centred in `upper`, the screen above the status line, on a
@@ -133,58 +322,118 @@ pub(crate) struct DialogView<'a> {
 
 impl Widget for DialogView<'_> {
     fn render(self, upper: Rect, buf: &mut Buffer) {
-        let room = upper.inner(MARGIN).intersection(*buf.area());
-        let width = WIDTH.min(room.width.saturating_sub(2));
-        if width <= CHROME || room.height <= CHROME {
-            return;
-        }
         let dialog = self.dialog;
-        let theme = self.theme;
-        let text_width = width - CHROME;
-        let rows = dialog.rows(text_width, usize::from(room.height - CHROME));
-        let height = u16::try_from(rows.len()).unwrap_or(u16::MAX) + CHROME;
-        let area = Rect {
-            x: upper.x + (upper.width - width) / 2,
-            y: room.y
-                + ((room.height - height) / 2)
-                    .max(1)
-                    .min(room.height - height),
-            width,
-            height,
+        let framing = Framing {
+            title: &dialog.title,
+            hints: dialog.hints,
+            danger: dialog.danger(),
+            width: if dialog.preview.is_some() {
+                WIDE_WIDTH
+            } else {
+                WIDTH
+            },
         };
-        let band = Rect {
-            x: area.x - 1,
-            width: area.width + 2,
-            ..area
-        }
-        .intersection(room);
-        Clear.render(band, buf);
-        buf.set_style(band, theme.surface_chrome);
-        let frame_style = if dialog.danger() {
-            theme.thread_failed
-        } else {
-            Style::new()
+        render_frame(upper, buf, self.theme, &framing, |width, height| {
+            dialog.rows(width, height)
+        });
+    }
+}
+
+/// The typed confirmation placed as `DialogView` places a dialog.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
+pub(crate) struct TypedConfirmView<'a> {
+    pub(crate) confirm: &'a TypedConfirm,
+    pub(crate) theme: &'a Theme,
+}
+
+impl Widget for TypedConfirmView<'_> {
+    fn render(self, upper: Rect, buf: &mut Buffer) {
+        let confirm = self.confirm;
+        let framing = Framing {
+            title: &confirm.title,
+            hints: confirm.hints,
+            danger: true,
+            width: WIDE_WIDTH,
         };
-        let block = Block::bordered()
-            .border_style(frame_style)
-            .title(Span::styled(
-                format!(" {} ", dialog.title),
-                theme.heading.patch(frame_style),
-            ))
-            .title_bottom(hint_line(dialog.hints, width, theme));
-        buf.set_style(area, theme.surface_raised);
-        block.render(area, buf);
-        let x = area.x + 2;
-        for (y, row) in (area.y + 2..area.bottom() - 1).zip(&rows) {
-            match row {
-                Row::Text(text) => {
-                    buf.set_stringn(x, y, text, usize::from(text_width), Style::new());
-                }
-                Row::Option(index, option) => {
-                    let line = Rect::new(x, y, text_width, 1);
-                    let selected = *index == dialog.selected;
-                    draw_option(buf, line, option, selected, theme);
-                }
+        render_frame(upper, buf, self.theme, &framing, |width, height| {
+            confirm.rows(width, height)
+        });
+    }
+}
+
+struct Framing<'a> {
+    title: &'a str,
+    hints: HintLadder<'static>,
+    danger: bool,
+    width: u16,
+}
+
+/// Centres a box at most `framing.width` wide in `upper` and draws the
+/// rows `rows` lays out for the text width and the rows that fit.
+fn render_frame<'a>(
+    upper: Rect,
+    buf: &mut Buffer,
+    theme: &Theme,
+    framing: &Framing,
+    rows: impl FnOnce(u16, usize) -> Vec<Row<'a>>,
+) {
+    let room = upper.inner(MARGIN).intersection(*buf.area());
+    let width = framing.width.min(room.width.saturating_sub(2));
+    if width <= CHROME || room.height <= CHROME {
+        return;
+    }
+    let text_width = width - CHROME;
+    let rows = rows(text_width, usize::from(room.height - CHROME));
+    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX) + CHROME;
+    let area = Rect {
+        x: upper.x + (upper.width - width) / 2,
+        y: room.y
+            + ((room.height - height) / 2)
+                .max(1)
+                .min(room.height - height),
+        width,
+        height,
+    };
+    let band = Rect {
+        x: area.x - 1,
+        width: area.width + 2,
+        ..area
+    }
+    .intersection(room);
+    Clear.render(band, buf);
+    buf.set_style(band, theme.surface_chrome);
+    let frame_style = if framing.danger {
+        theme.thread_failed
+    } else {
+        Style::new()
+    };
+    let block = Block::bordered()
+        .border_style(frame_style)
+        .title(Span::styled(
+            format!(" {} ", framing.title),
+            theme.heading.patch(frame_style),
+        ))
+        .title_bottom(hint_line(framing.hints, width, theme));
+    buf.set_style(area, theme.surface_raised);
+    block.render(area, buf);
+    let x = area.x + 2;
+    let room = usize::from(text_width);
+    for (y, row) in (area.y + 2..area.bottom() - 1).zip(&rows) {
+        let line = Rect::new(x, y, text_width, 1);
+        match row {
+            Row::Text(text) => {
+                buf.set_stringn(x, y, text, room, Style::new());
+            }
+            Row::Rule => {
+                buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
+            }
+            Row::Heading(text) => {
+                buf.set_stringn(x, y, cut(text, room), room, theme.heading);
+            }
+            Row::Option(option, selected) => draw_option(buf, line, option, *selected, theme),
+            Row::Type { token, input } => draw_typed(buf, line, token, input, theme),
+            Row::Note(text) => {
+                buf.set_stringn(x, y, cut(text, room), room, theme.faded);
             }
         }
     }
@@ -205,11 +454,43 @@ fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bo
     buf.set_stringn(area.x + 2, area.y, cut(&option.label, room), room, style);
 }
 
+/// `Type <token>`, then the field on its own background to the end of
+/// `area`, the cursor kept in view by dropping text from the left.
+fn draw_typed(buf: &mut Buffer, area: Rect, token: &str, input: &TextArea, theme: &Theme) {
+    let room = |x: u16| usize::from(area.right().saturating_sub(x));
+    let (x, _) = buf.set_stringn(area.x, area.y, TYPE_LABEL, room(area.x), Style::new());
+    let (x, _) = buf.set_stringn(x, area.y, token, room(x), theme.heading);
+    let x = x.saturating_add(FIELD_GAP).min(area.right());
+    let field = Rect::new(x, area.y, area.right() - x, 1);
+    if field.is_empty() {
+        return;
+    }
+    buf.set_style(field, theme.surface_base);
+    let (row, col) = (input.cursor().0, input.cursor().1);
+    let text = input.lines().get(row).map_or("", String::as_str);
+    let split = text
+        .char_indices()
+        .nth(col)
+        .map_or(text.len(), |(at, _)| at);
+    let (mut before, after) = text.split_at(split);
+    while before.width() + CURSOR.width() > room(x) {
+        let mut chars = before.chars();
+        if chars.next().is_none() {
+            break;
+        }
+        before = chars.as_str();
+    }
+    let (x, _) = buf.set_stringn(x, area.y, before, room(x), Style::new());
+    let (x, _) = buf.set_stringn(x, area.y, CURSOR, room(x), theme.option_highlight);
+    buf.set_stringn(x, area.y, after, room(x), Style::new());
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::tui::popups::kit::frame::{HubFrame, hub_frame};
     use crate::tui::popups::kit::list::{Column, FilterList, FilterListView, ListItem, ListRow};
+    use crate::tui::tests::grid::dark_truecolor_theme;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::text::Line;
@@ -228,6 +509,8 @@ mod tests {
         &[MOVE, "Enter open", "? keys", "Esc close"],
     ];
     const DIALOG_HINTS: HintLadder = &[&[CHOOSE, "Enter confirm", "Esc keep"]];
+    const TYPED_HINTS: HintLadder = &[&["Enter purge (when it matches)", "Esc keep"]];
+    const TOKEN: &str = "purge-github-token";
     /// Rows under the pop-up's area: the hint row, the composer and the
     /// status line of the screen it is drawn over.
     const BELOW_UPPER: u16 = 8;
@@ -273,7 +556,79 @@ mod tests {
         )
     }
 
+    fn purge_body() -> Vec<String> {
+        vec![
+            "This removes 'GITHUB_TOKEN' from the local vault for good, with every earlier value kept for it. Nothing brings it back."
+                .to_string(),
+        ]
+    }
+
+    fn purge_preview() -> (&'static str, Vec<String>) {
+        (
+            "What it removes (same as --dry-run):",
+            vec![
+                "- the secret 'GITHUB_TOKEN'".to_string(),
+                "- its history: 3 earlier values".to_string(),
+            ],
+        )
+    }
+
+    fn purge_github_token() -> Dialog {
+        let (heading, lines) = purge_preview();
+        Dialog::new(
+            "Purge 'GITHUB_TOKEN'?",
+            purge_body(),
+            vec![
+                DialogOption {
+                    label: "Keep it".to_string(),
+                    danger: false,
+                },
+                DialogOption {
+                    label: "Purge 'GITHUB_TOKEN'".to_string(),
+                    danger: true,
+                },
+            ],
+            DIALOG_HINTS,
+        )
+        .preview(heading, lines)
+    }
+
+    fn typed_purge() -> TypedConfirm {
+        let (heading, lines) = purge_preview();
+        TypedConfirm::new("Purge 'GITHUB_TOKEN'?", purge_body(), TOKEN, TYPED_HINTS)
+            .preview(heading, lines)
+            .note("Same as /vault purge GITHUB_TOKEN --confirm purge-github-token")
+    }
+
+    fn type_text(confirm: &mut TypedConfirm, text: &str) {
+        for c in text.chars() {
+            assert_eq!(confirm.on_key(PopupKey::Act(c)), None);
+        }
+    }
+
     fn draw(list: &mut FilterList, dialog: &Dialog, width: u16, height: u16) -> String {
+        draw_over(list, width, height, |upper, buf, theme| {
+            DialogView { dialog, theme }.render(upper, buf);
+        })
+    }
+
+    fn draw_typed_over(
+        list: &mut FilterList,
+        confirm: &TypedConfirm,
+        width: u16,
+        height: u16,
+    ) -> String {
+        draw_over(list, width, height, |upper, buf, theme| {
+            TypedConfirmView { confirm, theme }.render(upper, buf);
+        })
+    }
+
+    fn draw_over(
+        list: &mut FilterList,
+        width: u16,
+        height: u16,
+        pop_up: impl FnOnce(Rect, &mut Buffer, &Theme),
+    ) -> String {
         let theme = Theme::fallback(true);
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal
@@ -298,14 +653,36 @@ mod tests {
                     theme: &theme,
                 }
                 .render(list_area, buf);
-                DialogView {
-                    dialog,
-                    theme: &theme,
-                }
-                .render(upper, buf);
+                pop_up(upper, buf, &theme);
             })
             .unwrap();
         terminal.backend().to_string()
+    }
+
+    fn screen_of(buf: &Buffer) -> String {
+        let area = buf.area;
+        (area.top()..area.bottom())
+            .map(|y| {
+                (area.left()..area.right())
+                    .map(|x| buf[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    }
+
+    /// Each row as its text, a rule as `RULE`, a heading after `# `, an
+    /// option after `> `, and the field's row as what is typed in it.
+    fn described(rows: Vec<Row>) -> Vec<String> {
+        rows.into_iter()
+            .map(|row| match row {
+                Row::Text(text) | Row::Note(text) => text,
+                Row::Rule => RULE.to_string(),
+                Row::Heading(text) => format!("# {text}"),
+                Row::Option(option, _) => format!("> {}", option.label),
+                Row::Type { token, input } => format!("Type {token} [{}]", input.lines()[0]),
+            })
+            .collect()
     }
 
     #[test]
@@ -347,7 +724,7 @@ mod tests {
                 .into_iter()
                 .filter_map(|row| match row {
                     Row::Text(text) => Some(text),
-                    Row::Option(..) => None,
+                    _ => None,
                 })
                 .collect()
         };
@@ -371,5 +748,154 @@ mod tests {
         assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(1)));
         assert_eq!(dialog.on_key(PopupKey::Act('y')), None);
         assert_eq!(dialog.on_key(PopupKey::Esc), Some(DialogAnswer::Dismissed));
+    }
+
+    #[test]
+    fn a_preview_sits_over_the_list_between_the_body_and_the_options() {
+        let mut list = vault();
+        let dialog = purge_github_token();
+        insta::assert_snapshot!(
+            "vault_purge_preview_120x36",
+            draw(&mut list, &dialog, 120, 36)
+        );
+        insta::assert_snapshot!(
+            "vault_purge_preview_80x24",
+            draw(&mut list, &dialog, 80, 24)
+        );
+    }
+
+    #[test]
+    fn a_partly_typed_token_sits_over_the_list() {
+        let mut list = vault();
+        let mut confirm = typed_purge();
+        type_text(&mut confirm, "purge-git");
+        insta::assert_snapshot!(
+            "vault_purge_typed_partial_120x36",
+            draw_typed_over(&mut list, &confirm, 120, 36)
+        );
+        insta::assert_snapshot!(
+            "vault_purge_typed_partial_80x24",
+            draw_typed_over(&mut list, &confirm, 80, 24)
+        );
+    }
+
+    #[test]
+    fn the_preview_is_ruled_off_between_the_body_and_the_options() {
+        let mut dialog = purge_github_token();
+        dialog.body = vec!["Gone for good.".to_string()];
+        assert_eq!(
+            described(dialog.rows(60, 20)),
+            [
+                "Gone for good.",
+                RULE,
+                "# What it removes (same as --dry-run):",
+                "- the secret 'GITHUB_TOKEN'",
+                "- its history: 3 earlier values",
+                RULE,
+                "> Keep it",
+                "> Purge 'GITHUB_TOKEN'",
+            ]
+        );
+        let mut confirm = typed_purge();
+        confirm.body = vec!["Gone for good.".to_string()];
+        type_text(&mut confirm, "purge");
+        assert_eq!(
+            described(confirm.rows(60, 20))[5..],
+            [
+                RULE,
+                "Type purge-github-token [purge]",
+                "Same as /vault purge GITHUB_TOKEN --confirm purge-github-token",
+            ]
+        );
+    }
+
+    #[test]
+    fn the_body_is_cut_before_the_preview_and_the_field_is_always_kept() {
+        let mut dialog = purge_github_token();
+        dialog.body = (1..=6).map(|n| format!("Line {n}.")).collect();
+        let cut_second = format!("Line 2.{CUT_MARK}");
+        assert_eq!(
+            described(dialog.rows(60, 9))[..3],
+            ["Line 1.", cut_second.as_str(), RULE]
+        );
+        let mut confirm = typed_purge();
+        confirm.body = vec!["The secret stays gone.".repeat(12)];
+        let area = Rect::new(0, 0, 80, 12);
+        let mut buf = Buffer::empty(area);
+        TypedConfirmView {
+            confirm: &confirm,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        let screen = screen_of(&buf);
+        assert!(screen.contains("Type purge-github-token"), "{screen}");
+        assert!(screen.contains("Same as /vault purge"), "{screen}");
+        assert!(screen.contains(CUT_MARK), "{screen}");
+        assert_eq!(
+            described(confirm.rows(60, 1)),
+            ["Type purge-github-token []"]
+        );
+    }
+
+    #[test]
+    fn enter_confirms_only_the_token_typed_exactly() {
+        let mut confirm = typed_purge();
+        assert_eq!(confirm.on_key(PopupKey::Enter), None);
+        type_text(&mut confirm, "purge-git");
+        assert_eq!(confirm.on_key(PopupKey::Enter), None);
+        let mut wrong_case = typed_purge();
+        type_text(&mut wrong_case, "Purge-GitHub-Token");
+        assert_eq!(wrong_case.on_key(PopupKey::Enter), None);
+        let mut extra = typed_purge();
+        type_text(&mut extra, TOKEN);
+        assert_eq!(extra.on_key(PopupKey::Space), None);
+        assert_eq!(extra.on_key(PopupKey::Enter), None);
+        type_text(&mut confirm, "hub-token");
+        assert_eq!(
+            confirm.on_key(PopupKey::Enter),
+            Some(TypedAnswer::Confirmed(TOKEN.to_string()))
+        );
+    }
+
+    #[test]
+    fn backspace_then_retyping_confirms_and_esc_dismisses() {
+        let mut confirm = typed_purge();
+        type_text(&mut confirm, "purge-github-tokem");
+        assert_eq!(confirm.on_key(PopupKey::Enter), None);
+        let backspace = PopupKey::Text(KeyEvent::from(KeyCode::Backspace));
+        assert_eq!(confirm.on_key(backspace), None);
+        type_text(&mut confirm, "n");
+        assert_eq!(
+            confirm.on_key(PopupKey::Enter),
+            Some(TypedAnswer::Confirmed(TOKEN.to_string()))
+        );
+        assert_eq!(confirm.on_key(PopupKey::Esc), Some(TypedAnswer::Dismissed));
+    }
+
+    #[test]
+    fn a_typed_confirmation_is_framed_as_dangerous_with_its_own_field() {
+        let theme = dark_truecolor_theme();
+        let confirm = typed_purge();
+        let area = Rect::new(0, 0, 120, 28);
+        let mut buf = Buffer::empty(area);
+        TypedConfirmView {
+            confirm: &confirm,
+            theme: &theme,
+        }
+        .render(area, &mut buf);
+        let screen = screen_of(&buf);
+        let (y, _) = (0u16..)
+            .zip(screen.lines())
+            .find(|(_, row)| row.contains("Type purge-github-token"))
+            .expect("the field's row is drawn");
+        let border = (0..area.width)
+            .find(|&x| buf[(x, y)].symbol() == "│")
+            .expect("the frame's left border");
+        assert_eq!(buf[(border, y)].fg, theme.thread_failed.fg.unwrap());
+        let text_x = border + 2;
+        let label = u16::try_from(format!("{TYPE_LABEL}{TOKEN}").len()).unwrap();
+        let field_x = text_x + label + FIELD_GAP;
+        assert_eq!(buf[(field_x, y)].bg, theme.surface_base.bg.unwrap());
+        assert_ne!(buf[(field_x - 1, y)].bg, buf[(field_x, y)].bg);
     }
 }
