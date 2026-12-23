@@ -45,6 +45,10 @@ mod mesh_path {
     pub(super) const ACCESS_UNBLOCK: (&str, &str) = ("access", "unblock");
     pub(super) const ACCESS_FORGET: (&str, &str) = ("access", "forget");
     pub(super) const ACCESS_ASK: (&str, &str) = ("access", "ask");
+    pub(super) const STEERING_GRANT: (&str, &str) = ("steering", "grant");
+    pub(super) const STEERING_REVOKE: (&str, &str) = ("steering", "revoke");
+    pub(super) const STEERING_EXCLUDE: (&str, &str) = ("steering", "exclude");
+    pub(super) const STEERING_INCLUDE: (&str, &str) = ("steering", "include");
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
@@ -78,6 +82,10 @@ mod mesh_path {
         ACCESS_UNBLOCK,
         ACCESS_FORGET,
         ACCESS_ASK,
+        STEERING_GRANT,
+        STEERING_REVOKE,
+        STEERING_EXCLUDE,
+        STEERING_INCLUDE,
         MESSAGING_SEND,
         MESSAGING_BROADCAST,
         MESSAGING_INBOX,
@@ -790,6 +798,58 @@ impl RequestContext {
         blocked_rows(runtime.trust().blocked())
     }
 
+    /// The users `.mesh steering revoke user <TAB>` can take a grant back from, each
+    /// described by name. Empty while the mesh is off.
+    fn mesh_completion_steering_grantees(&self) -> Vec<(String, Option<String>)> {
+        let Some(runtime) = self.app.mesh.get() else {
+            return Vec::new();
+        };
+        let namer = runtime.namer();
+        runtime
+            .trust()
+            .steering_records()
+            .grants
+            .into_keys()
+            .map(|identity| {
+                let who = namer.user(Some(&identity));
+                (identity, Some(who))
+            })
+            .collect()
+    }
+
+    /// The session addresses `.mesh steering include session <TAB>` can lift: those kept
+    /// out in every session of yours, then those kept out in this one only. Empty while
+    /// the mesh is off.
+    fn mesh_completion_exclusions(&self) -> Vec<(String, Option<String>)> {
+        let Some(runtime) = self.app.mesh.get() else {
+            return Vec::new();
+        };
+        let namer = runtime.namer();
+        let mut values: Vec<(String, Option<String>)> = runtime
+            .trust()
+            .steering_records()
+            .exclusions
+            .into_iter()
+            .flat_map(|(identity, excluded)| {
+                let namer = &namer;
+                excluded.into_iter().map(move |destination| {
+                    let who = namer.who(Some(&identity), &destination).to_string();
+                    (destination, Some(format!("{who} . every session of yours")))
+                })
+            })
+            .collect();
+        let here = self
+            .session_exclusions()
+            .into_iter()
+            .map(|destination| {
+                let who = namer.who(None, &destination).to_string();
+                (destination, Some(format!("{who} . this session")))
+            })
+            .collect();
+        push_missing(&mut values, here);
+        values
+    }
+
     /// What the envoy remembers, every instance's store merged, under the running node's
     /// cache directory or, with the mesh off, the configured one: the records outlive
     /// the node and `mesh.envoy_memory.enabled` alike. An unreadable store completes to
@@ -1000,6 +1060,24 @@ impl RequestContext {
                 self.mesh_completion_destinations(DestinationFilter::Denied)
             }
             (mesh_path::ACCESS_UNBLOCK, ["user", _]) => self.mesh_completion_blocked(),
+            (mesh_path::STEERING_GRANT | mesh_path::STEERING_REVOKE, [_]) => {
+                map_completion_values(vec!["user "])
+            }
+            (mesh_path::STEERING_EXCLUDE | mesh_path::STEERING_INCLUDE, [_]) => {
+                map_completion_values(vec!["session "])
+            }
+            (mesh_path::STEERING_GRANT, ["user", _]) => self.mesh_completion_trusted_identities(),
+            (mesh_path::STEERING_GRANT, ["user", _, _]) => {
+                map_completion_values(vec!["--max-per-hour "])
+            }
+            (mesh_path::STEERING_REVOKE, ["user", _]) => self.mesh_completion_steering_grantees(),
+            (mesh_path::STEERING_EXCLUDE, ["session", _]) => {
+                self.mesh_completion_destinations(DestinationFilter::HeardOrKnocked)
+            }
+            (mesh_path::STEERING_EXCLUDE, ["session", _, _]) => {
+                map_completion_values(vec!["--this-session"])
+            }
+            (mesh_path::STEERING_INCLUDE, ["session", _]) => self.mesh_completion_exclusions(),
             (mesh_path::ENVOY_ANSWER, [_]) => {
                 self.mesh_completion_escalated_questions("envoy answer", SystemTime::now())
             }
@@ -3926,6 +4004,63 @@ mod tests {
             "a trusted identity is not blocked"
         );
 
+        fixture.stop().await;
+    }
+
+    /// The steering verbs complete their `user` or `session` word, then their flag; `revoke
+    /// user` offers only the users holding a grant and `include session` only the session
+    /// addresses kept out of steering.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repl_complete_mesh_steering_offers_its_words_grantees_and_exclusions() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-steering").await;
+        let values = |args: &[&str]| -> Vec<String> {
+            fixture
+                .complete(args)
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert_eq!(
+            values(&["steering", ""]),
+            ["grant ", "revoke ", "exclude ", "include ", "list "]
+        );
+        assert_eq!(values(&["steering", "grant", ""]), ["user "]);
+        assert_eq!(values(&["steering", "revoke", ""]), ["user "]);
+        assert_eq!(values(&["steering", "exclude", ""]), ["session "]);
+        assert_eq!(values(&["steering", "include", ""]), ["session "]);
+        assert_eq!(
+            values(&["steering", "grant", "user", "x", ""]),
+            ["--max-per-hour "]
+        );
+        assert_eq!(
+            values(&["steering", "exclude", "session", "x", ""]),
+            ["--this-session"]
+        );
+        assert!(values(&["steering", "grant", "user", ""]).contains(&fixture.trusted_identity));
+        assert!(values(&["steering", "revoke", "user", ""]).is_empty());
+        assert!(values(&["steering", "include", "session", ""]).is_empty());
+
+        let trust = fixture.started.runtime.trust();
+        trust
+            .grant_steering(&fixture.trusted_peer_identity, None, SystemTime::now())
+            .unwrap();
+        assert!(
+            trust
+                .exclude_destination(&fixture.trusted_peer_identity, &fixture.trusted_destination)
+                .unwrap()
+        );
+
+        assert_eq!(
+            values(&["steering", "revoke", "user", ""]),
+            std::slice::from_ref(&fixture.trusted_peer_identity)
+        );
+        assert_eq!(
+            values(&["steering", "include", "session", ""]),
+            std::slice::from_ref(&fixture.trusted_destination)
+        );
         fixture.stop().await;
     }
 

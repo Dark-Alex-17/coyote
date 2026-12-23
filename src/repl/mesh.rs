@@ -8,6 +8,7 @@ mod help;
 mod messaging;
 mod output;
 mod people;
+mod steering;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -17,6 +18,7 @@ pub(crate) use help::*;
 pub(crate) use messaging::*;
 pub(crate) use output::*;
 pub(crate) use people::*;
+use steering::*;
 
 use args::*;
 
@@ -68,10 +70,10 @@ use crate::mesh::shares::{
     quoted_share_write, refused_at_load, shown_refusal, validate_override, validate_pattern,
 };
 use crate::mesh::trust::{
-    BindingConflict, Decision, Forgotten, IdentityStanding, KeyChange, LiveMesh, Rule,
-    SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions,
-    TrustOutcome, TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash, same_hash,
-    trust_label,
+    BindingConflict, Decision, DroppedDelegations, Forgotten, IdentityStanding, KeyChange,
+    LiveMesh, Rule, SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange,
+    TrustOptions, TrustOutcome, TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash,
+    same_hash, trust_label,
 };
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
@@ -148,6 +150,11 @@ enum Verb {
     AccessForget,
     AccessRequests,
     AccessAsk,
+    SteeringGrant,
+    SteeringRevoke,
+    SteeringExclude,
+    SteeringInclude,
+    SteeringList,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -181,6 +188,10 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "access",
         summary: "Decide whom you trust, block or forget, and answer requests to be trusted",
+    },
+    GroupSpec {
+        name: "steering",
+        summary: "Let a user you trust steer your working model, and keep chosen sessions of theirs out",
     },
     GroupSpec {
         name: "messaging",
@@ -391,6 +402,62 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Ask a session to trust you, with an optional intro",
         note: Some(
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "grant",
+        id: Verb::SteeringGrant,
+        usage: ".mesh steering grant user <who> [--max-per-hour N]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Let every session of a user steer your working model, after a warning and your yes",
+        note: Some(
+            "What they propose goes to your working model, which answers and acts on it without asking you; `--max-per-hour 0` sets no limit.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "revoke",
+        id: Verb::SteeringRevoke,
+        usage: ".mesh steering revoke user <who>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Take back a user's steering grant",
+        note: Some("Their session-address exclusions stay, so a later grant starts from them."),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "exclude",
+        id: Verb::SteeringExclude,
+        usage: ".mesh steering exclude session <address> [--this-session]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Refuse steering from one session of a user, in every session of yours or in this one only",
+        note: Some(
+            "The exclusion holds with or without a grant; `--this-session` saves it with this session alone.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "include",
+        id: Verb::SteeringInclude,
+        usage: ".mesh steering include session <address>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Lift the exclusion of a session address, in every session of yours and in this one",
+        note: Some("It says which exclusions it lifted, or that there was none to lift."),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "list",
+        id: Verb::SteeringList,
+        usage: ".mesh steering list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the steering grants and the session addresses kept out of steering",
+        note: Some(
+            "Each grant shows when it was made and its hourly bound; the exclusions show for every session of yours and for this one.",
         ),
     },
     VerbSpec {
@@ -771,6 +838,11 @@ async fn run_verb(
         Verb::AccessForget => forget(ctx, rest),
         Verb::AccessRequests => knocks(ctx),
         Verb::AccessAsk => knock(ctx, &abort_signal, rest).await,
+        Verb::SteeringGrant => steering_grant(ctx, rest),
+        Verb::SteeringRevoke => steering_revoke(ctx, rest),
+        Verb::SteeringExclude => steering_exclude(ctx, rest),
+        Verb::SteeringInclude => steering_include(ctx, rest),
+        Verb::SteeringList => steering_list(ctx, rest),
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -6128,6 +6200,66 @@ mod tests {
             assert_eq!(prompt_script::prompts_asked(), 0);
         }
 
+        /// The arguments a command's usage asks for before its first optional part, a
+        /// placeholder filled with `hash`, so the line gets past the usage to the verb.
+        fn required_arguments(spec: &VerbSpec, hash: &str) -> String {
+            spec.usage
+                .split_whitespace()
+                .skip(3)
+                .take_while(|word| !word.starts_with('[') && *word != "|")
+                .map(|word| if word.starts_with('<') { hash } else { word })
+                .collect::<Vec<_>>()
+                .join(" ")
+        }
+
+        /// No steering verb, of those the group has now or gains later, changes or shows
+        /// a grant while the mesh is off, and none asks first.
+        #[test]
+        #[serial]
+        fn every_steering_verb_is_refused_while_the_mesh_is_off_before_any_prompt() {
+            let _capture = capture::install();
+            let _script = prompt_script::install(&[true; 8]);
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+            ctx.session = Some(Session::default());
+            let h = "ab".repeat(16);
+            let mut verbs = 0;
+            for spec in COMMANDS.iter().filter(|spec| spec.group == "steering") {
+                verbs += 1;
+                let line = format!(
+                    ".mesh steering {} {}",
+                    spec.verb,
+                    required_arguments(spec, &h)
+                );
+                let err = err_of(&mut ctx, line.trim_end());
+                assert!(err.starts_with("Mesh is off"), "{line}: {err}");
+            }
+            assert!(verbs >= 5, "the steering group has {verbs} verbs");
+            assert_eq!(prompt_script::prompts_asked(), 0);
+            assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+        }
+
+        /// A macro runs commands the owner did not type one by one, so no steering verb
+        /// runs inside one, whatever its arguments.
+        #[test]
+        fn every_steering_verb_is_refused_inside_a_macro() {
+            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+            ctx.macro_flag = true;
+            let h = "ab".repeat(16);
+            for spec in COMMANDS.iter().filter(|spec| spec.group == "steering") {
+                let line = format!(
+                    ".mesh steering {} {}",
+                    spec.verb,
+                    required_arguments(spec, &h)
+                );
+                assert_eq!(
+                    err_of(&mut ctx, line.trim_end()),
+                    "Cannot perform this operation because you are in a macro",
+                    "{line}"
+                );
+            }
+        }
+
         /// Both verbs refuse with the same teaching text as every other node verb, before
         /// any prompt and before any progress line, so an unattended `.mesh messaging sync` or
         /// `.mesh access ask` never hangs or claims to be asking a node that is not there.
@@ -7293,15 +7425,15 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "3b1542e7f509514a52b13116532580f59db01db6e72d64e33d0ac94f74cf9a2d",
             ),
             (
                 "--help",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "3b1542e7f509514a52b13116532580f59db01db6e72d64e33d0ac94f74cf9a2d",
             ),
             (
                 "help",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "3b1542e7f509514a52b13116532580f59db01db6e72d64e33d0ac94f74cf9a2d",
             ),
             (
                 "people",
@@ -7334,6 +7466,22 @@ mod tests {
             (
                 "help access",
                 "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+            ),
+            (
+                "steering",
+                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+            ),
+            (
+                "steering help",
+                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+            ),
+            (
+                "steering --help",
+                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+            ),
+            (
+                "help steering",
+                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
             ),
             (
                 "messaging",
@@ -7462,6 +7610,26 @@ mod tests {
             (
                 "access ask --help",
                 "9314918f853154bddd1f73c036bea897e6d29dc0d067d152e982d7ee45772876",
+            ),
+            (
+                "steering grant --help",
+                "d3bbe3decb744e5b65418cc5848fe5d5bbbdb4a2d7e3a8938977b7a61e64dad0",
+            ),
+            (
+                "steering revoke --help",
+                "3e10d92c025444475258c9166dee7adbdf8f66d68e50da3f8e0c45473f69ca9b",
+            ),
+            (
+                "steering exclude --help",
+                "d28b894bff4f9285c2d1739732a36ed47bd7a426d35ab9dd2b1f22b7d39dd6d3",
+            ),
+            (
+                "steering include --help",
+                "f8867dd78a40dc9e1def56c23a09aa4f0dcc892168b13ddad2e7cf9007e380c7",
+            ),
+            (
+                "steering list --help",
+                "e08af00ab481bddaa9e04042e4ccce94ad07edd90061a941d88a4367c15fb173",
             ),
             (
                 "messaging send --help",
@@ -44386,6 +44554,389 @@ mod tests {
                             "the directory behind the link survives"
                         );
                         assert!(outside.path.is_dir());
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+            }
+
+            /// The `.mesh steering` verbs against a running node.
+            mod steering_verbs {
+                use super::*;
+                use std::collections::BTreeSet;
+
+                /// Hears `name`'s user and trusts that session, so the trust list on disk
+                /// knows them; returns the session address and the user ID.
+                fn known_peer(
+                    runtime: &MeshRuntime,
+                    slot: &dyn LiveMesh,
+                    name: &str,
+                ) -> (String, String) {
+                    let now = SystemTime::now();
+                    let (destination, identity) = heard_peer(runtime, name, now);
+                    runtime
+                        .trust()
+                        .trust_destination(slot, &destination, TrustOptions::default(), now)
+                        .unwrap();
+                    (destination, identity)
+                }
+
+                /// The trust list as a restarted node reads it from disk.
+                fn reopened(trust: &TrustStore) -> TrustStore {
+                    let config_dir = trust.path().parent().and_then(Path::parent).unwrap();
+                    TrustStore::open(config_dir).unwrap()
+                }
+
+                /// The warning comes first and the answer is the consent: a no, or no
+                /// prompt to answer, writes nothing; a yes writes the grant, which the list
+                /// shows and a restart keeps.
+                #[test]
+                #[serial]
+                fn grant_warns_then_writes_only_on_a_yes() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-grant");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-grant").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (_, id) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        let before = fs::read(trust.path()).unwrap();
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        for says in [
+                            "A proposal from any session of Tia, whatever model drives it and however it was prompted, is put to the model working for you here",
+                            "acts on it without asking you first",
+                            "Your own instructions to that model are the only limit on what it may agree to.",
+                            "The grant's bound is 6 per hour (your default).",
+                        ] {
+                            assert!(out.contains(says), "{out}");
+                        }
+                        assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        drop(declined);
+
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        assert!(out.contains(GRANT_NEEDS_A_PROMPT), "{out}");
+                        assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+                        assert_eq!(fs::read(trust.path()).unwrap(), before);
+                        assert_eq!(trust.steering_grant(&id), None);
+
+                        let _script = prompt_script::install(&[true]);
+                        let out = out_of(
+                            &mut ctx,
+                            &format!(".mesh steering grant user {id} --max-per-hour 3"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            out.ends_with(&format!(
+                                "Granted Tia steering, bound 3 per hour. .mesh steering revoke user {id} takes it back."
+                            )),
+                            "{out}"
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(
+                            reopened(&trust)
+                                .steering_grant(&id)
+                                .map(|grant| grant.max_per_hour),
+                            Some(Some(3))
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.contains(&format!("  Tia  user ID {id}  granted ")),
+                            "{listed}"
+                        );
+                        assert!(listed.contains("  3 per hour\n"), "{listed}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A user the trust list does not know is refused before the warning, with
+                /// the listing that shows whom you know.
+                #[test]
+                #[serial]
+                fn grant_refuses_a_user_the_trust_list_does_not_know_before_asking() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-unknown");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-unknown").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (_, heard) = heard_peer(&started.runtime, "Uma", SystemTime::now());
+                        let _script = prompt_script::install(&[true, true]);
+                        let printed = stdout_lines().len();
+
+                        let stranger = "cd".repeat(16);
+                        for who in [stranger.as_str(), "Uma"] {
+                            let err =
+                                refusal(&mut ctx, &format!(".mesh steering grant user {who}"))
+                                    .await;
+                            assert!(err.contains("is not on your trust list"), "{err}");
+                            assert!(err.contains(".mesh people list"), "{err}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        assert_eq!(stdout_lines().len(), printed, "{:?}", stdout_lines());
+                        assert_eq!(trust.steering_grant(&heard), None);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// An exclusion for every session of yours is written to the trust list in
+                /// its canonical form and outlives a restart; one for this session only is
+                /// saved with the session and never reaches the list. `include` lifts each
+                /// and says which.
+                #[test]
+                #[serial]
+                fn exclusions_keep_to_their_scope_and_include_lifts_them() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-exclude");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-exclude").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (tia_dest, tia) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        let (uma_dest, uma) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Uma");
+                        ctx.session = Some(Session::default());
+
+                        let unknown = "ef".repeat(16);
+                        let err = refusal(
+                            &mut ctx,
+                            &format!(".mesh steering exclude session {unknown}"),
+                        )
+                        .await;
+                        assert!(err.contains(".mesh people list"), "{err}");
+
+                        let typed =
+                            format!(".mesh steering exclude session {}", tia_dest.to_uppercase());
+                        let out = out_of(&mut ctx, &typed).await.unwrap();
+                        assert!(
+                            out.contains(
+                                "is refused in every session of yours, now and after a restart."
+                            ),
+                            "{out}"
+                        );
+                        assert_eq!(
+                            reopened(&trust).steering_records().exclusions,
+                            BTreeMap::from([(tia.clone(), BTreeSet::from([tia_dest.clone()]))])
+                        );
+                        let again = out_of(&mut ctx, &typed).await.unwrap();
+                        assert!(again.ends_with(NOTHING_CHANGED), "{again}");
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+
+                        let this_session = format!(
+                            ".mesh steering exclude session {} --this-session",
+                            uma_dest.to_uppercase()
+                        );
+                        ctx.session = None;
+                        assert_eq!(refusal(&mut ctx, &this_session).await, NO_SESSION_TO_SAVE);
+
+                        let mut session = Session::default();
+                        session.set_steering(Some(Default::default()));
+                        let mut hand_edited = session.steering().cloned().unwrap();
+                        hand_edited.excluded.insert("not-a-hash".to_string());
+                        session.set_steering(Some(hand_edited.clone()));
+                        ctx.session = Some(session);
+                        let printed = stdout_lines().len();
+                        let err = refusal(&mut ctx, &this_session).await;
+                        assert!(err.contains("not-a-hash"), "{err}");
+                        assert_eq!(stdout_lines().len(), printed, "{:?}", stdout_lines());
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), Some(&hand_edited));
+
+                        ctx.session = Some(Session::default());
+                        let out = out_of(&mut ctx, &this_session).await.unwrap();
+                        assert!(
+                            out.contains("is refused in this session only; the exclusion is saved with the session."),
+                            "{out}"
+                        );
+                        assert_eq!(ctx.session_exclusions(), BTreeSet::from([uma_dest.clone()]));
+                        assert!(!reopened(&trust).is_excluded(&uma, &uma_dest));
+
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        let lines: Vec<&str> = listed.lines().collect();
+                        assert_eq!(lines[..2], ["Steering grants:", "  none"], "{listed}");
+                        assert_eq!(
+                            lines[2], "Kept out of steering in every session of yours:",
+                            "{listed}"
+                        );
+                        assert!(lines[3].ends_with(&format!("  {tia_dest}")), "{listed}");
+                        assert_eq!(
+                            lines[4], "Kept out of steering in this session:",
+                            "{listed}"
+                        );
+                        assert!(lines[5].ends_with(&format!("  {uma_dest}")), "{listed}");
+                        assert_eq!(lines.len(), 6, "{listed}");
+
+                        let out = out_of(
+                            &mut ctx,
+                            &format!(".mesh steering include session {uma_dest}"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            out.ends_with(": the exclusion for this session is lifted."),
+                            "{out}"
+                        );
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+                        let include_tia = format!(".mesh steering include session {tia_dest}");
+                        let out = out_of(&mut ctx, &include_tia).await.unwrap();
+                        assert!(
+                            out.ends_with(": the exclusion for every session of yours is lifted."),
+                            "{out}"
+                        );
+                        assert!(!reopened(&trust).is_excluded(&tia, &tia_dest));
+                        let out = out_of(&mut ctx, &include_tia).await.unwrap();
+                        assert!(out.contains("is not kept out of steering"), "{out}");
+                        assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// Revoking the trust in a session leaves its user's steering grant; only
+                /// `.mesh steering revoke` takes the grant back, and it says what it took and
+                /// what stays.
+                #[test]
+                #[serial]
+                fn steering_is_never_taken_back_silently() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-revoke");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-revoke").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let (dest, tia) =
+                            known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        trust.grant_steering(&tia, None, SystemTime::now()).unwrap();
+                        assert!(trust.exclude_destination(&tia, &dest).unwrap());
+
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh access revoke session {dest} --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(trust.steering_grant(&tia).is_some());
+                        assert!(trust.is_excluded(&tia, &dest));
+
+                        let out = out_of(&mut ctx, &format!(".mesh steering revoke user {tia}"))
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.starts_with("Took back the steering grant of Tia, made "),
+                            "{out}"
+                        );
+                        assert!(
+                            out.ends_with(", bound 6 per hour (your default): no session of theirs steers your working model now. Their 1 session-address exclusion stays for a later grant; .mesh steering list shows them."),
+                            "{out}"
+                        );
+                        assert_eq!(trust.steering_grant(&tia), None);
+                        assert!(trust.is_excluded(&tia, &dest));
+                        let err =
+                            refusal(&mut ctx, &format!(".mesh steering revoke user {tia}")).await;
+                        assert!(
+                            err.contains("holds no steering grant, so there is nothing to revoke"),
+                            "{err}"
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// Revoking, blocking and forgetting a user take their steering records
+                /// with them, and both the dry run or warning and the result name them; a
+                /// user holding nothing but steering records still has them to revoke.
+                #[test]
+                #[serial]
+                fn revoke_block_and_forget_of_a_user_name_the_steering_records_that_go() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-sweeps");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-sweeps").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let trust = started.runtime.trust();
+                        let steered = |name: &str| {
+                            let (dest, id) =
+                                known_peer(&started.runtime, ctx.app.mesh.as_ref(), name);
+                            trust.grant_steering(&id, None, SystemTime::now()).unwrap();
+                            assert!(trust.exclude_destination(&id, &dest).unwrap());
+                            (dest, id)
+                        };
+                        let (tia_dest, tia) = steered("Tia");
+                        let (_, vic) = steered("Vic");
+                        let (_, wes) = steered("Wes");
+                        trust
+                            .untrust_destination(ctx.app.mesh.as_ref(), &tia_dest, false)
+                            .unwrap();
+                        let item = "\n  their steering grant and 1 session-address exclusion\n";
+
+                        let dry = out_of(&mut ctx, &format!(".mesh access revoke user {tia}"))
+                            .await
+                            .unwrap();
+                        assert!(dry.contains(item), "{dry}");
+                        let done = out_of(
+                            &mut ctx,
+                            &format!(
+                                ".mesh access revoke user {tia} --confirm revoke-{}",
+                                short(&tia)
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(
+                            done.starts_with("Revoked Tia: no session of theirs was trusted. Their steering grant and 1 session-address exclusion are gone too. "),
+                            "{done}"
+                        );
+                        assert_eq!(trust.steering_grant(&tia), None);
+
+                        let out = out_of(&mut ctx, &format!(".mesh access block user {vic} --yes"))
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.contains(
+                                " Their steering grant and 1 session-address exclusion go too.\n"
+                            ),
+                            "{out}"
+                        );
+                        assert!(
+                            out.contains("Blocked Vic: every session of theirs is refused. Their steering grant and 1 session-address exclusion are gone too. .mesh access unblock user "),
+                            "{out}"
+                        );
+                        assert_eq!(trust.steering_grant(&vic), None);
+
+                        let dry = out_of(&mut ctx, &format!(".mesh access forget user {wes}"))
+                            .await
+                            .unwrap();
+                        assert!(dry.contains(item), "{dry}");
+                        let done = out_of(
+                            &mut ctx,
+                            &format!(
+                                ".mesh access forget user {wes} --confirm forget-{}",
+                                short(&wes)
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(done.contains(item.trim_end()), "{done}");
+                        assert_eq!(trust.steering_grant(&wes), None);
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
                         started.relay_handle.abort();

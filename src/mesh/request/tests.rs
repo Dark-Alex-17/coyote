@@ -5301,13 +5301,13 @@ mod network {
         );
         let served_on = pair.recorder_a.last().link_id;
 
-        let removed = pair
+        let blocked = pair
             .node_a
             .trust()
             .block_identity(slot.as_ref(), &peer_hex, None, SystemTime::now())
             .unwrap();
         assert!(
-            removed.is_empty(),
+            blocked.removed.is_empty(),
             "identity trust alone has no destinations to remove"
         );
 
