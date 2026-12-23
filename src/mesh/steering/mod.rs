@@ -3,7 +3,7 @@
 mod answer;
 mod eligibility;
 mod handoff;
-mod review;
+pub(crate) mod review;
 mod turn;
 
 use crate::mesh::canonical_hash;

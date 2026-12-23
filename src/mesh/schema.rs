@@ -259,6 +259,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
         &["SharesFile", "AllowEntry", "DenyEntry", "OverrideEntry"],
     ),
     ("grants.rs", &["GrantRecord", "GrantedPath"]),
+    ("steering/review.rs", &["ReviewRecord"]),
     (
         "envoy_sessions.rs",
         &[
@@ -289,6 +290,8 @@ mod tests {
         ("message/wire.rs", "PeerVia"),
         ("message/wire.rs", "Disposition"),
         ("envoy_sessions.rs", "EnvoyRole"),
+        ("steering/review.rs", "AnsweredBy"),
+        ("steering/review.rs", "Disposition"),
     ];
 
     /// The name a `struct`/`enum` line declares, with any generics, tuple body or brace
@@ -497,6 +500,11 @@ mod tests {
                 crate::mesh::envoy_sessions::ENVOY_SESSION_INDEX_VERSION,
                 1,
             ),
+            (
+                "STEER_REVIEW_RECORD_VERSION",
+                crate::mesh::steering::review::STEER_REVIEW_RECORD_VERSION,
+                1,
+            ),
         ];
         for (name, version, pinned) in versions {
             assert_eq!(
@@ -596,6 +604,11 @@ mod tests {
             "PROPAGATION_NODE_TABLE_VERSION",
         ),
         ("shares.rs", "SHARES_STORE", "SHARES_FILE_VERSION"),
+        (
+            "steering/review.rs",
+            "STEER_REVIEW_STORE",
+            "STEER_REVIEW_RECORD_VERSION",
+        ),
         ("trust/file.rs", "TRUST_STORE", "TRUST_FILE_VERSION"),
     ];
 
