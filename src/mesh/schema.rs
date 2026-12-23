@@ -279,6 +279,11 @@ mod tests {
         ("message/wire.rs", "PeerVia"),
         ("message/wire.rs", "Disposition"),
         ("envoy_sessions.rs", "EnvoyRole"),
+        // Card profile descriptors: the spec has unknown keys ignored.
+        ("work/fields.rs", "ProfileDescriptor"),
+        ("work/fields.rs", "ParamDescriptor"),
+        // A fieldless enum, serialized as a bare string.
+        ("work/fields.rs", "ParamType"),
     ];
 
     /// The name a `struct`/`enum` line declares, with any generics, tuple body or brace
