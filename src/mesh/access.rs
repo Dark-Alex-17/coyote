@@ -1144,8 +1144,9 @@ impl AccessSurface for MeshSlot {
             return;
         };
         let destination = destination_hash.to_string();
+        let identity = identity_hash.to_string();
         handle.spawn(async move {
-            if let Err(err) = runtime.send_peer(&destination, &out).await {
+            if let Err(err) = runtime.send_peer_reply(&destination, &identity, &out).await {
                 warn!(
                     "Mesh access {id} from {id8} (instance {dest8}) was granted but the grant could not be sent: {}",
                     redact_hashes(&err.log_text())
@@ -1539,7 +1540,9 @@ impl AccessStore<'_> {
             standing,
             &runtime.part_limits(),
         )?;
-        Ok(runtime.send_peer(&record.peer_destination, &reply).await?)
+        Ok(runtime
+            .send_peer_reply(&record.peer_destination, &record.peer_identity, &reply)
+            .await?)
     }
 
     /// The hook fires here, once the peer has heard the decision, and not before.
@@ -7416,7 +7419,7 @@ mod tests {
 
     /// A's access request reaches B over the link and waits on B's owner, who refuses
     /// it. The refusal goes to A though B holds no row for it: B asks the network for A
-    /// and A's correlation is settled by the reply.
+    /// and the reply lands on A's open correlation.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn the_owners_decision_reaches_an_own_session_the_granter_has_no_row_for() {
@@ -7436,7 +7439,14 @@ mod tests {
         assert_eq!(report.via, PeerVia::Direct);
         assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
         wait_until("A to hear the refusal", || {
-            pair.slot_a.correlations().get(&pending.id).is_none()
+            pair.slot_a
+                .correlations()
+                .get(&pending.id)
+                .and_then(|correlation| correlation.reply)
+                .is_some_and(|reply| {
+                    reply.in_reply_to.as_deref() == Some(pending.id.as_str())
+                        && reply.content == "access denied: 1 path"
+                })
         })
         .await;
         pair.stop().await;
