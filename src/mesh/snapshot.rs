@@ -108,7 +108,8 @@ pub(crate) struct BriefState {
 
 /// The session's steering settings as its context resolved them. `switch_on` is the
 /// session's own switch only: the node opt-in `mesh.steering.enabled` is not folded in.
-/// `session_exclusions` holds canonical identity hashes.
+/// `session_exclusions` holds the canonical destination hashes of the sending sessions
+/// excluded from steering this one.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct SteeringView {
     pub(crate) switch_on: bool,
@@ -132,10 +133,6 @@ pub(crate) struct MeshSnapshot {
     pub(crate) session: Option<String>,
     /// The share root the `/list` and `/fetch` providers serve from.
     pub(crate) cwd: PathBuf,
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "nothing reads the published steering state yet")
-    )]
     pub(crate) steering: SteeringView,
     pub(crate) captured_at: SystemTime,
 }

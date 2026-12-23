@@ -314,6 +314,7 @@ pub(crate) struct MeshRuntime {
     about: Option<String>,
     person_name: Option<String>,
     share_session_name: bool,
+    steering_enabled: bool,
     peer_limits: PeerLimitConfig,
     request_timeouts: RequestTimeouts,
     inline_max_bytes: u64,
@@ -612,6 +613,7 @@ impl MeshRuntime {
             about: config.about.clone(),
             person_name: config.person_name.clone(),
             share_session_name: config.share_session_name,
+            steering_enabled: config.steering.enabled,
             peer_limits: PeerLimitConfig::from(config),
             request_timeouts: RequestTimeouts::from(config),
             inline_max_bytes: config.fetch.inline_max_bytes,
@@ -1086,6 +1088,12 @@ impl MeshRuntime {
     /// the envoy's brief, and nowhere else.
     pub(crate) fn person_name(&self) -> Option<&str> {
         self.person_name.as_deref()
+    }
+
+    /// `mesh.steering.enabled` as it stood when the node started: the node opt-in the
+    /// steering policy reads.
+    pub(crate) fn steering_enabled(&self) -> bool {
+        self.steering_enabled
     }
 
     /// The name the session this node serves goes by, while `mesh.share_session_name` is

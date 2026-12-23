@@ -20821,3 +20821,171 @@ async fn a_refused_rekey_puts_back_the_displaced_grant_store_even_when_its_file_
     assert!(slot.stop().await.unwrap());
     started.relay_handle.abort();
 }
+
+#[cfg(unix)]
+fn steer_record(identity: &str, destination: &str, id: &str, now: SystemTime) -> InboundRecord {
+    use crate::mesh::pending::{SteerMark, SteerProposal};
+    use crate::mesh::steering::SteerHandle;
+
+    InboundRecord {
+        id: id.to_string(),
+        peer_identity: identity.to_string(),
+        peer_destination: destination.to_string(),
+        received_at: Rfc3339::at(now),
+        class: EscalationClass::Proposal,
+        steer: Some(SteerMark {
+            handle: SteerHandle::mint(identity, destination, id).unwrap(),
+            proposal: SteerProposal {
+                title: None,
+                content: "tidy the docs".to_string(),
+                fields: None,
+                parts: Vec::new(),
+                files_withheld: 0,
+            },
+            turn_begun: false,
+        }),
+        ..InboundRecord::fixture()
+    }
+}
+
+#[cfg(unix)]
+fn open_steer_ids(slot: &MeshSlot, now: SystemTime) -> Vec<String> {
+    slot.open_steers(now)
+        .into_iter()
+        .map(|open| open.record.id)
+        .collect()
+}
+
+/// A node opted in to steering, trusting `destination` for `identity` and granting
+/// `identity` steering, installed in a slot with a snapshot published that takes steers.
+#[cfg(unix)]
+async fn steering_node(
+    tag: &str,
+    identity: &str,
+    destination: &str,
+) -> (TestNodeHandle, Arc<MeshSlot>, JoinHandle<()>) {
+    let (addr, relay_handle, _) = loopback_relay().await;
+    let trusted = TrustList::default().destination(destination, identity);
+    let node = TestNode::new(tag)
+        .rnsd_port(addr.port())
+        .adjust(|config| config.steering.enabled = true)
+        .prepare(move |paths| trusted.write(&paths.config_dir))
+        .start()
+        .await;
+    let slot = Arc::new(MeshSlot::default());
+    slot.install(node.runtime.clone()).unwrap();
+    node.runtime
+        .trust()
+        .grant_steering(identity, None, SystemTime::now())
+        .unwrap();
+    let mut snapshot = snapshot_fixture();
+    snapshot.steering.switch_on = true;
+    snapshot.steering.capable = true;
+    slot.publish(snapshot);
+    (node, slot, relay_handle)
+}
+
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer() {
+    use crate::mesh::card::Requester;
+    use crate::mesh::pending::PENDING_TTL;
+    use crate::mesh::steering::SteerHandle;
+
+    let sender = *TransportIdentity::new_from_rand(OsRng).as_identity();
+    let identity = sender.address_hash.to_hex_string();
+    let home = AddressHash::new([0x42; 16]);
+    let destination = home.to_hex_string();
+    let (node, slot, relay_handle) =
+        steering_node("node-steer-open", &identity, &destination).await;
+    let requester = Requester {
+        identity: sender,
+        destination: home,
+    };
+    let caps = |requester: Option<&Requester>| CardSource::view(slot.as_ref(), requester).caps;
+    assert_eq!(caps(Some(&requester)), ["fetch", "steer"]);
+    assert_eq!(caps(None), ["fetch"]);
+
+    let now = SystemTime::now();
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(steer_record(&identity, &destination, "s1", now), now)
+        .unwrap();
+    let question = InboundRecord {
+        id: "q1".to_string(),
+        received_at: Rfc3339::at(now),
+        ..InboundRecord::fixture()
+    };
+    store.upsert(question, now).unwrap();
+    let open = slot.open_steers(now);
+    assert_eq!(open.len(), 1, "a question without a steer is not one");
+    assert_eq!(
+        open[0].handle,
+        SteerHandle::mint(&identity, &destination, "s1").unwrap()
+    );
+    assert_eq!(open[0].record, store.get("s1").unwrap().unwrap());
+    assert!(
+        slot.open_steers(now + PENDING_TTL).is_empty(),
+        "an expired steer is not open"
+    );
+
+    let trust = node.runtime.trust();
+    trust.revoke_steering(&identity).unwrap();
+    assert!(slot.open_steers(now).is_empty());
+    assert_eq!(caps(Some(&requester)), ["fetch"]);
+    trust.grant_steering(&identity, None, now).unwrap();
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    assert!(slot.open_steers(now).is_empty(), "no node, no open steer");
+    relay_handle.abort();
+}
+
+/// A filed steer stays out of `open_steers` until its sender has been told, and the
+/// epoch moves with the filing, the announce, each close and each re-filing.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
+    let identity = hex_lower(&[0x17; 16]);
+    let destination = hex_lower(&[0x43; 16]);
+    let (_node, slot, relay_handle) =
+        steering_node("node-steer-epoch", &identity, &destination).await;
+    let now = SystemTime::now();
+    let store = slot.inbound_store().unwrap();
+
+    let before = slot.steer_epoch();
+    slot.steer_announcing("s1");
+    store
+        .upsert(steer_record(&identity, &destination, "s1", now), now)
+        .unwrap();
+    assert!(slot.steer_epoch() > before);
+    assert!(
+        slot.open_steers(now).is_empty(),
+        "held back until its sender is told"
+    );
+    let before = slot.steer_epoch();
+    slot.steer_announced("s1");
+    assert!(slot.steer_epoch() > before);
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    let before = slot.steer_epoch();
+    let closed = slot.close_inbound("s1", Closer::Model).unwrap();
+    assert!(slot.steer_epoch() > before);
+    assert!(slot.open_steers(now).is_empty());
+    let before = slot.steer_epoch();
+    let err = closed.put_back(&slot, anyhow!("the reply could not be sent"));
+    assert_eq!(err.to_string(), "the reply could not be sent");
+    assert!(slot.steer_epoch() > before);
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    let before = slot.steer_epoch();
+    drop(slot.close_inbound("s1", Closer::Model).unwrap());
+    assert!(
+        slot.steer_epoch() >= before + 2,
+        "the close and the re-filing on drop"
+    );
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    relay_handle.abort();
+}

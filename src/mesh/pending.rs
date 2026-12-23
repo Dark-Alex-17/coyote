@@ -28,6 +28,7 @@ use std::convert::Infallible;
 use std::fs;
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 use tokio::sync::Notify;
 
@@ -749,6 +750,10 @@ pub(crate) struct Adopted {
 /// answer to a question of ours. Same file discipline as `PendingStore`.
 pub(crate) struct InboundStore {
     file: JsonlStore<InboundRecord>,
+    /// Moves with every record this store files, re-files or removes, so a reader of
+    /// the open steers can tell its last look is stale. In memory only: a write made
+    /// by another process does not move it.
+    epoch: AtomicU64,
 }
 
 impl InboundStore {
@@ -758,7 +763,16 @@ impl InboundStore {
                 mesh_cache_dir(cache_dir).join(format!("inbound-{instance_id}.jsonl")),
                 STORE_OPTIONS,
             ),
+            epoch: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn bump_epoch(&self) {
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     #[cfg(test)]
@@ -854,6 +868,7 @@ impl InboundStore {
         };
         records.truncate(INBOUND_MAX_ENTRIES);
         self.file.write_all(records)?;
+        self.bump_epoch();
         Ok(displaced)
     }
 
@@ -887,7 +902,11 @@ impl InboundStore {
 
     /// `true` when a record with `id` was there to remove.
     pub(crate) fn remove(&self, id: &str) -> Result<bool> {
-        self.file.remove(id)
+        let removed = self.file.remove(id)?;
+        if removed {
+            self.bump_epoch();
+        }
+        Ok(removed)
     }
 
     /// Newest first, with expired questions left out; the file is not touched.
@@ -945,6 +964,7 @@ impl InboundStore {
             records.sort_by(|a, b| b.received_at.raw().cmp(a.received_at.raw()));
             records.truncate(INBOUND_MAX_ENTRIES);
             self.file.write_all(&records)?;
+            self.bump_epoch();
             Ok(Adopted { count, displaced })
         })
     }
@@ -2339,6 +2359,40 @@ mod tests {
                 .unwrap()
                 .turn_begun
         );
+    }
+
+    /// Only a write moves the epoch: a refused filing, a remove of nothing and a claim
+    /// leave it where it was.
+    #[test]
+    fn the_epoch_moves_with_each_filing_and_removal() {
+        let tmp = TempDir::new("inbound-epoch");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        assert_eq!(store.epoch(), 0);
+
+        store.upsert(steered("s1", now), now).unwrap();
+        assert_eq!(store.epoch(), 1);
+        store.upsert(steered("s1", now), now).unwrap();
+        assert_eq!(store.epoch(), 2, "a re-filing moves it too");
+        let other_session = InboundRecord {
+            peer_destination: hex_lower(&[0xef; 16]),
+            ..inbound("s1", now)
+        };
+        assert!(store.upsert(other_session, now).is_err());
+        assert!(store.claim_turn("s1").unwrap());
+        assert_eq!(store.epoch(), 2);
+
+        assert!(store.remove("s1").unwrap());
+        assert_eq!(store.epoch(), 3);
+        assert!(!store.remove("s1").unwrap());
+        assert_eq!(store.epoch(), 3);
+
+        let other = InboundStore::new(&tmp.path, "other");
+        other.upsert(steered("s2", now), now).unwrap();
+        assert_eq!(store.adopt_from(&other, now).unwrap().count, 1);
+        assert_eq!(store.epoch(), 4, "adopted rows are filed rows");
+        assert_eq!(store.adopt_from(&other, now).unwrap().count, 0);
+        assert_eq!(store.epoch(), 4);
     }
 
     /// Each claimant opens its own store on the one file, as two processes would.
