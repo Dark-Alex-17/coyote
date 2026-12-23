@@ -87,7 +87,7 @@ pub enum McpScopeArg {
 	),
 	group(
 		ArgGroup::new("ui-mode")
-			.args(["tui", "repl"])
+			.args(["tui", "repl", "worker"])
 			.multiple(false)
 			.conflicts_with_all(["headless", "acp_server", "execute", "file", "macro_name"])
 	),
@@ -199,7 +199,7 @@ pub struct Cli {
             "dangerously_skip_permissions", "agent_variable", "git_host", "filter",
             "install_force", "yes", "force", "transport", "url", "scope", "env", "header", "cwd",
             "client_id", "client_secret", "callback_port", "redirect_host", "mcp_force",
-            "disable_log_colors", "mcp_command", "tui", "repl", "json",
+            "disable_log_colors", "mcp_command", "tui", "repl", "worker", "json",
             "add_client", "runs_daemon", "runs_exec", "runs_child_of",
             "run", "run_group", "run_label", "run_after", "run_delay", "run_stashed",
             "run_immediate", "run_env", "run_cwd", "run_priority", "list_runs", "run_all",
@@ -277,7 +277,7 @@ pub struct Cli {
     /// Queue this invocation as a run instead of executing it
     #[arg(
         long,
-        conflicts_with_all = ["headless", "acp_server", "tui", "repl"],
+        conflicts_with_all = ["headless", "acp_server", "tui", "repl", "worker"],
         help_heading = RUNS_HELP_HEADING
     )]
     pub run: bool,
@@ -667,6 +667,9 @@ pub struct Cli {
     /// Start the plain line-editor REPL instead of the full-screen UI for this interactive run
     #[arg(long, help_heading = "Shell")]
     pub repl: bool,
+    /// Run a headless mesh node with no REPL, UI or envoy until SIGTERM or Ctrl-C; peer messages wait in its inbox. Example: `coyote --worker`
+    #[arg(long, conflicts_with = "text", help_heading = "Mesh")]
+    pub worker: bool,
 
     /// Stdio command for --mcp-add: everything after `--` is passed to the server verbatim
     #[arg(
@@ -1803,5 +1806,47 @@ mod tests {
                 assert_eq!(invocation.forwarded, [flag], "{args:?}");
             }
         }
+    }
+
+    #[test]
+    fn worker_parses_alone() {
+        assert!(parse(&["--worker"]).worker);
+        assert!(!parse(&[]).worker);
+    }
+
+    #[test]
+    fn worker_conflicts_with_every_other_mode_and_names_both_flags() {
+        for (other, named) in [
+            (&["--headless"][..], "--headless"),
+            (&["--acp-server"], "--acp-server"),
+            (&["--macro", "m"], "--macro"),
+            (&["--tui"], "--tui"),
+            (&["--repl"], "--repl"),
+            (&["--run"], "--run"),
+            (&["hello"], "[TEXT]"),
+        ] {
+            let mut args = vec!["coyote", "--worker"];
+            args.extend_from_slice(other);
+            let err = Cli::try_parse_from(&args).unwrap_err();
+            assert_eq!(
+                err.kind(),
+                clap::error::ErrorKind::ArgumentConflict,
+                "{args:?}"
+            );
+            let rendered = err.to_string();
+            assert!(
+                rendered.contains("'--worker'") && rendered.contains(named),
+                "{args:?}: {rendered}"
+            );
+            assert_eq!(err.exit_code(), 2, "{args:?}");
+        }
+    }
+
+    #[test]
+    fn help_lists_worker_with_an_example() {
+        let help = Cli::command().render_help().to_string();
+        let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(words.contains("--worker Run a headless mesh node"), "{help}");
+        assert!(words.contains("Example: `coyote --worker`"), "{help}");
     }
 }

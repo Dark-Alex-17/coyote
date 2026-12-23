@@ -29,6 +29,7 @@ mod testing;
 mod tui;
 mod turn;
 mod vault;
+mod worker;
 
 #[macro_use]
 extern crate log;
@@ -206,12 +207,12 @@ async fn async_main() -> Result<()> {
         return Ok(());
     }
 
-    let text = if cli.acp_server || cli.memory_migrate.is_some() || cli.add_client {
+    let text = if cli.acp_server || cli.worker || cli.memory_migrate.is_some() || cli.add_client {
         None
     } else {
         cli.text()?
     };
-    let working_mode = if !cli.acp_server && text.is_none() && cli.file.is_empty() {
+    let working_mode = if !cli.acp_server && !cli.worker && text.is_none() && cli.file.is_empty() {
         WorkingMode::Repl
     } else {
         WorkingMode::Cmd
@@ -235,6 +236,12 @@ async fn async_main() -> Result<()> {
         if cli.acp_server {
             ACP_SERVER.store(true, Ordering::SeqCst);
         }
+    }
+    // Headless without setting AUTO_CONFIRM: unless the operator opted in with
+    // --dangerously-skip-permissions or AUTO_CONFIRM, a question the worker meets is
+    // refused rather than answered yes on the operator's behalf.
+    if cli.worker {
+        HEADLESS.store(true, Ordering::SeqCst);
     }
 
     if cli.json {
@@ -273,14 +280,14 @@ async fn async_main() -> Result<()> {
     let inspection_only =
         (readout_flag || vault_inspect || mcp_inspect) && cli.agent.is_none() && cli.role.is_none();
 
-    let log_path = setup_logger(cli.acp_server)?;
+    let log_path = setup_logger(cli.acp_server || cli.worker)?;
 
     if run_cli_flag(&cli, inspection_only, mcp_inspect, vault_inspect).await? {
         return Ok(());
     }
 
     let abort_signal = create_abort_signal();
-    let start_mcp_servers = cli.agent.is_none() && cli.role.is_none();
+    let start_mcp_servers = cli.agent.is_none() && cli.role.is_none() && !cli.worker;
     let cfg = Config::load_with_interpolation(info_flag, readout_flag).await?;
     let mut app_config = if readout_flag {
         AppConfig::from_config_lenient(cfg)?
@@ -314,6 +321,16 @@ async fn async_main() -> Result<()> {
         .await?,
     );
     let mut ctx = RequestContext::bootstrap(app_state, working_mode, info_flag)?;
+    if cli.worker {
+        let code = match worker::run_worker(ctx).await {
+            Ok(()) => 0,
+            Err(err) => {
+                render_error(err);
+                1
+            }
+        };
+        config::envoy::exit_process(code);
+    }
     let app_config = Arc::clone(&ctx.app.config);
     if !inspection_only {
         ctx.bootstrap_tools(&app_config, start_mcp_servers, abort_signal.clone())
