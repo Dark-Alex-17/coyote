@@ -6324,6 +6324,7 @@ mod tests {
             (plain(KeyCode::Down), Action::PopupInput(PopupKey::Down)),
             (plain(KeyCode::Up), Action::PopupInput(PopupKey::Up)),
             (plain(KeyCode::Char('q')), Action::PopupClose),
+            (ctrl('c'), Action::PopupClose),
             (plain(KeyCode::Char('?')), Action::ToggleHelp),
             (plain(KeyCode::Esc), Action::PopupInput(PopupKey::Esc)),
         ];

@@ -9,6 +9,8 @@ mod glyphs;
 mod off;
 mod tabs;
 mod tree;
+#[cfg(test)]
+mod usage_tests;
 mod view;
 
 #[cfg(test)]
@@ -974,6 +976,40 @@ mod tests {
         );
         state.on_key(PopupKey::Act('v'), &CX);
         assert_eq!(state.tab, Tab::Inbox);
+    }
+
+    #[test]
+    fn v_keeps_the_strip_on_its_tab_and_tab_moves_on_from_there() {
+        let mut state = loaded(fixtures::view());
+        state.on_key(PopupKey::Act('v'), &CX);
+        assert_eq!(state.tab, Tab::Sent);
+        assert_eq!(STRIP[state.tabs.active()].1, Tab::Inbox);
+        state.on_key(PopupKey::Tab, &CX);
+        assert_eq!(state.tab, STRIP[1].1);
+        assert_eq!(state.tabs.active(), 1);
+    }
+
+    #[test]
+    fn no_action_table_claims_a_key_the_frame_keeps() {
+        let tables = [
+            tabs::inbox::actions(),
+            tabs::sent::actions(),
+            tabs::requests::actions(),
+            tabs::contacts::actions(),
+            tabs::files::actions(),
+            tabs::shares::actions(),
+            tabs::me::actions(),
+            dialogs::answer::actions(),
+            dialogs::compose::actions(),
+            dialogs::confirm::actions(),
+        ];
+        for spec in tables.into_iter().flatten() {
+            assert!(
+                !["h", "l", "v", "c", "j"].contains(&spec.key),
+                "{} is the frame's key",
+                spec.key
+            );
+        }
     }
 
     #[test]
