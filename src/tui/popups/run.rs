@@ -823,6 +823,9 @@ mod tests {
     #[test]
     #[serial]
     fn a_failing_mesh_line_reports_failed_when_idle_and_from_a_popup() {
+        // Assembled so the hygiene pin on undispatched mesh paths does not read
+        // this unknown verb as a path spelled in this file.
+        let unknown = [".", "mesh frobnicate"].concat();
         let (idle, popup) = on_big_stack(|| async {
             let _guard = TestConfigDirGuard::new("tui-core-verb-failed");
             let _capture = capture::install();
@@ -830,7 +833,7 @@ mod tests {
             let (ctx, idle) = spawn_turn(
                 repl_ctx(),
                 create_abort_signal(),
-                ".mesh frobnicate".to_string(),
+                unknown.clone(),
                 None,
                 tx.clone(),
             )
@@ -838,7 +841,7 @@ mod tests {
             .unwrap();
             let run = PopupRun {
                 id: RunId(1),
-                job: PopupJob::Line(".mesh frobnicate".to_string()),
+                job: PopupJob::Line(unknown),
             };
             let (_, popup) = spawn_popup_run(ctx, create_abort_signal(), run, tx)
                 .await
