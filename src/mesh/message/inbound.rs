@@ -3,9 +3,10 @@ use crate::mesh::inbox::InboxStaging;
 use crate::mesh::limits::PeerRefusal;
 use crate::mesh::message::send::{farewell_sent_at, is_farewell};
 use crate::mesh::message::wire::{
-    Arrival, DecodedBody, Disposition, PartLimits, PeerKind, PeerLxmf, PeerMessage, PeerVia,
-    RawPeerMessage, ReceivedBody, decode_peer_lxmf, decode_received_peer_lxmf, from_received_body,
-    kept_fields, received_reply,
+    Arrival, CoreRefusal, DecodeOptions, DecodedBody, Disposition, OutboundPeer, PartLimits,
+    PeerKind, PeerLxmf, PeerMessage, PeerVia, RawPeerMessage, ReceivedBody, decode_peer_lxmf,
+    decode_received_peer_lxmf_with, from_received_body_with, is_cancel_notice, kept_fields,
+    received_reply,
 };
 use crate::mesh::pending::sibling_owner;
 use crate::mesh::propagation_fetch::{Delivery, HoldPolicy, InboundMessage, InboundSink};
@@ -48,6 +49,48 @@ pub(crate) struct Farewell {
     pub via: PeerVia,
 }
 
+/// How a message handed to a `WorkInbox` arrived. `received_at` is this node's clock when
+/// it was taken in, which the intake judges a task's expiry against.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct Origin {
+    pub via: PeerVia,
+    pub received_at: SystemTime,
+}
+
+/// A work inbox's verdict on one routed message. On a link `Silent` leaves it
+/// unacknowledged, `Refuse` answers `InvalidData` and `Acked` acknowledges `ack_id`; any
+/// `followup` is the inbox's to send, never the handler's.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no worker installs a work inbox yet")
+)]
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum IntakeDecision {
+    Silent,
+    Refuse(CoreRefusal),
+    Acked {
+        ack_id: String,
+        followup: Option<Box<OutboundPeer>>,
+    },
+}
+
+/// Takes the tasks and cancel notices a worker receives, once the sender has been
+/// admitted. Runs on a blocking thread on a link and in place on the fetch task.
+pub(crate) trait WorkInbox: Send + Sync {
+    fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision;
+}
+
+/// The work inbox for a message, when there is one and the message is work: a task, or a
+/// cancel notice judged on the fields that survived the caps.
+fn work_inbox_for(
+    inbox: Option<Arc<dyn WorkInbox>>,
+    kind: PeerKind,
+    in_reply_to: Option<&str>,
+    fields: Option<&serde_json::Value>,
+) -> Option<Arc<dyn WorkInbox>> {
+    inbox.filter(|_| kind == PeerKind::Task || is_cancel_notice(kind, in_reply_to, fields))
+}
+
 /// Where inbound peer messages land. Held weakly by the handler and the runtime: the
 /// slot owns the runtime that owns both. `deliver_peer` may write the pending store, so
 /// the request path runs it on a blocking thread; the fetch task calls it in place.
@@ -75,6 +118,12 @@ pub(crate) trait PeerSurface: Send + Sync {
     }
     /// Where an inline file part is written; `None` drops every inline file, counted.
     fn inbox_staging(&self) -> Option<InboxStaging> {
+        None
+    }
+    /// Set only on a worker: a `task` decodes and goes here with any cancel notice,
+    /// instead of to `deliver_peer`. Without one a `task` is refused as an unknown kind,
+    /// uncounted.
+    fn work_inbox(&self) -> Option<Arc<dyn WorkInbox>> {
         None
     }
 }
@@ -106,7 +155,12 @@ impl Handler for PeerMessageHandler {
         let (id8, dest8) = (short(&identity_hex), short(&destination_hex));
         let link = request.link_id.to_hex_string();
         let received = ReceivedBody::received(&request.body, &request.body_bytes);
-        let (mut body, sizes) = match from_received_body(&received) {
+        let surface = self.surface.upgrade();
+        let inbox = surface.as_ref().and_then(|surface| surface.work_inbox());
+        let options = DecodeOptions {
+            accept_tasks: inbox.is_some(),
+        };
+        let (mut body, sizes) = match from_received_body_with(&received, options) {
             Ok(read) => read,
             Err(why) => {
                 debug!(
@@ -116,7 +170,7 @@ impl Handler for PeerMessageHandler {
                 return Reply::Code(RefusalCode::InvalidData);
             }
         };
-        let Some(surface) = self.surface.upgrade() else {
+        let Some(surface) = surface else {
             debug!(
                 "Mesh {} from {id8} (instance {dest8}) on link {link} dropped: the session slot behind the provider is gone",
                 body.kind
@@ -167,6 +221,7 @@ impl Handler for PeerMessageHandler {
         // id is echoed; the alphabet check in `from_received_body` has already bounded it.
         let id = body.id.clone();
         let kind = body.kind;
+        let work = work_inbox_for(inbox, kind, body.in_reply_to.as_deref(), fields.as_ref());
         let raw = RawPeerMessage::arrived(
             Arrival {
                 source_identity: identity_hex.clone(),
@@ -179,7 +234,7 @@ impl Handler for PeerMessageHandler {
         );
         debug!("Mesh {kind} {id} from {id8} (instance {dest8}) received on link {link}");
         // Staging an inline file writes to disk, so the sanitising runs off the request
-        // loop with the delivery.
+        // loop with the delivery. `None` is a plain delivery.
         let delivered = tokio::task::spawn_blocking(move || {
             let message = PeerMessage::new_with_fields(
                 raw,
@@ -188,11 +243,31 @@ impl Handler for PeerMessageHandler {
                 &surface.part_limits(),
                 surface.inbox_staging().as_ref(),
             );
-            surface.deliver_peer(message)
+            match work {
+                Some(inbox) => Some(inbox.route(
+                    message,
+                    Origin {
+                        via: PeerVia::Direct,
+                        received_at,
+                    },
+                )),
+                None => {
+                    surface.deliver_peer(message);
+                    None
+                }
+            }
         })
         .await;
         match delivered {
-            Ok(()) => Reply::Value(received_reply(&id)),
+            Ok(None) => Reply::Value(received_reply(&id)),
+            Ok(Some(IntakeDecision::Silent)) => Reply::Silent,
+            Ok(Some(IntakeDecision::Refuse(refusal))) => {
+                debug!(
+                    "Mesh {kind} {id} from {id8} (instance {dest8}) refused by the work inbox with InvalidData: {refusal:?}"
+                );
+                Reply::Code(RefusalCode::InvalidData)
+            }
+            Ok(Some(IntakeDecision::Acked { ack_id, .. })) => Reply::Value(received_reply(&ack_id)),
             Err(err) => {
                 warn!(
                     "Mesh message {id} from {id8} (instance {dest8}) was not delivered to the session: {}; leaving it unacknowledged so the peer stores it instead",
@@ -228,7 +303,14 @@ impl InboundSink for PeerRouting<'_> {
         let id8 = short(&message.source_identity_hash);
         // The sending instance and the local destination are filled in below, once the
         // signer's identity has been read and the surface found.
-        let (peer, sizes) = decode_received_peer_lxmf(&message);
+        let inbox = self
+            .surface
+            .as_ref()
+            .and_then(|surface| surface.work_inbox());
+        let options = DecodeOptions {
+            accept_tasks: inbox.is_some(),
+        };
+        let (peer, sizes) = decode_received_peer_lxmf_with(&message, options);
         let (name_hash, mut raw) = match peer {
             PeerLxmf::NotAPeer => return self.inner.deliver(message),
             PeerLxmf::Malformed(why) => {
@@ -324,6 +406,7 @@ impl InboundSink for PeerRouting<'_> {
             Ok(()) => surface.inbox_staging(),
             Err(_) => None,
         };
+        let work = work_inbox_for(inbox, kind, raw.in_reply_to.as_deref(), fields.as_ref());
         let peer = PeerMessage::new_with_fields(
             raw,
             fields,
@@ -339,6 +422,20 @@ impl InboundSink for PeerRouting<'_> {
             );
             surface.file_peer(peer);
             return Delivery::Delivered;
+        }
+        if let Some(inbox) = work {
+            debug!(
+                "Propagated {kind} {} from {id8} (instance {dest8}) handed to the work inbox",
+                peer.message_id
+            );
+            let origin = Origin {
+                via: PeerVia::StoreAndForward,
+                received_at: now,
+            };
+            return match inbox.route(peer, origin) {
+                IntakeDecision::Silent => Delivery::Dropped,
+                IntakeDecision::Refuse(_) | IntakeDecision::Acked { .. } => Delivery::Delivered,
+            };
         }
         debug!(
             "Propagated {kind} {} from {id8} (instance {dest8}) received",

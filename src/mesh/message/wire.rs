@@ -54,14 +54,17 @@ pub(crate) enum PeerKind {
     Ask,
     Reply,
     Bulletin,
+    /// Work assigned to a worker; decoded only where `DecodeOptions::accept_tasks` is set.
+    Task,
 }
 
 impl PeerKind {
-    pub(super) const ALL: [PeerKind; 4] = [
+    pub(super) const ALL: [PeerKind; 5] = [
         PeerKind::Message,
         PeerKind::Ask,
         PeerKind::Reply,
         PeerKind::Bulletin,
+        PeerKind::Task,
     ];
 
     pub(super) fn wire_name(self) -> &'static str {
@@ -70,6 +73,7 @@ impl PeerKind {
             Self::Ask => "ask",
             Self::Reply => "reply",
             Self::Bulletin => "bulletin",
+            Self::Task => "task",
         }
     }
 
@@ -83,6 +87,7 @@ impl PeerKind {
             Self::Ask => "asks",
             Self::Reply => "replies",
             Self::Bulletin => "announces",
+            Self::Task => "assigns",
         }
     }
 }
@@ -111,14 +116,19 @@ pub(crate) enum Disposition {
     Escalated,
     Refused,
     BudgetExhausted,
+    /// A worker took the task on; its result follows in a later reply.
+    Accepted,
+    Failed,
 }
 
 impl Disposition {
-    pub(super) const ALL: [Disposition; 4] = [
+    pub(super) const ALL: [Disposition; 6] = [
         Disposition::Answered,
         Disposition::Escalated,
         Disposition::Refused,
         Disposition::BudgetExhausted,
+        Disposition::Accepted,
+        Disposition::Failed,
     ];
 
     pub(crate) fn wire_name(self) -> &'static str {
@@ -127,6 +137,8 @@ impl Disposition {
             Self::Escalated => "escalated",
             Self::Refused => "refused",
             Self::BudgetExhausted => "budget_exhausted",
+            Self::Accepted => "accepted",
+            Self::Failed => "failed",
         }
     }
 
@@ -1371,10 +1383,31 @@ pub(crate) fn is_wire_id(text: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b':' | b'-'))
 }
 
-fn kind_of(body: MapReader<'_>) -> Option<PeerKind> {
+/// What a receiving node is willing to decode beyond the v1 vocabulary. The default is
+/// v1: a `task` reads as an unknown kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DecodeOptions {
+    pub accept_tasks: bool,
+}
+
+fn kind_of(body: MapReader<'_>, options: DecodeOptions) -> Option<PeerKind> {
     body.str_lossy("kind")
         .and_then(Result::ok)
         .and_then(|name| PeerKind::from_wire_name(&name))
+        .filter(|kind| *kind != PeerKind::Task || options.accept_tasks)
+}
+
+/// A plain message asking a worker to stop the task it answers: `in_reply_to` names the
+/// task and `fields.work.cancel` is JSON `true`, nothing looser.
+pub(crate) fn is_cancel_notice(
+    kind: PeerKind,
+    in_reply_to: Option<&str>,
+    fields: Option<&serde_json::Value>,
+) -> bool {
+    kind == PeerKind::Message
+        && in_reply_to.is_some()
+        && fields.and_then(|fields| fields.get("work")?.get("cancel"))
+            == Some(&serde_json::Value::Bool(true))
 }
 
 /// The keys both decoders judge alike: kind, id and in_reply_to.
@@ -1385,7 +1418,8 @@ struct DecodedCore {
 }
 
 /// Why `DecodedCore::decode` refused a body; each route words it in its own text.
-enum CoreRefusal {
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum CoreRefusal {
     Kind,
     /// Absent, not text, or empty.
     IdMissing,
@@ -1395,11 +1429,20 @@ enum CoreRefusal {
     ReplyWithoutInReplyTo,
 }
 
+impl CoreRefusal {
+    /// The refusal for a kind that is absent or not one this node decodes, a `task` on a
+    /// node without a work inbox included.
+    pub(crate) fn unknown_kind() -> Self {
+        Self::Kind
+    }
+}
+
 impl DecodedCore {
     /// Judges kind, then id, then in_reply_to, then that a reply names one, stopping at
-    /// the first failure. A bulletin's in_reply_to is dropped only once it has passed.
-    fn decode(body: MapReader<'_>) -> Result<Self, CoreRefusal> {
-        let kind = kind_of(body).ok_or(CoreRefusal::Kind)?;
+    /// the first failure. A bulletin's or a task's in_reply_to is dropped only once it
+    /// has passed.
+    fn decode(body: MapReader<'_>, options: DecodeOptions) -> Result<Self, CoreRefusal> {
+        let kind = kind_of(body, options).ok_or_else(CoreRefusal::unknown_kind)?;
         let id = body
             .str_lossy("id")
             .and_then(Result::ok)
@@ -1419,7 +1462,8 @@ impl DecodedCore {
         Ok(Self {
             kind,
             id,
-            in_reply_to: in_reply_to.filter(|_| kind != PeerKind::Bulletin),
+            in_reply_to: in_reply_to
+                .filter(|_| !matches!(kind, PeerKind::Bulletin | PeerKind::Task)),
         })
     }
 }
@@ -1524,6 +1568,14 @@ pub(crate) fn from_request_body(body: &Value) -> Result<PeerBody, &'static str> 
 pub(crate) fn from_received_body(
     received: &ReceivedBody<'_>,
 ) -> Result<(PeerBody, WireSizes), &'static str> {
+    from_received_body_with(received, DecodeOptions::default())
+}
+
+/// `from_received_body` with the kinds `options` lets through beyond v1.
+pub(crate) fn from_received_body_with(
+    received: &ReceivedBody<'_>,
+    options: DecodeOptions,
+) -> Result<(PeerBody, WireSizes), &'static str> {
     let raw: &[u8] = &received.bytes;
     let body = MapReader::of(received.value, Dupes::FirstWins).ok_or("the body is not a map")?;
     if body.u64("v").and_then(Result::ok) != Some(PEER_WIRE_VERSION) {
@@ -1533,7 +1585,7 @@ pub(crate) fn from_received_body(
         kind,
         id,
         in_reply_to,
-    } = DecodedCore::decode(body).map_err(|refusal| match refusal {
+    } = DecodedCore::decode(body, options).map_err(|refusal| match refusal {
         CoreRefusal::Kind => "kind is missing or unknown",
         CoreRefusal::IdMissing | CoreRefusal::IdInvalid => {
             "id is missing, blank, too long or outside the id alphabet"
@@ -1652,6 +1704,14 @@ pub(crate) fn decode_peer_lxmf(message: &InboundMessage) -> PeerLxmf {
 /// refuse a stored message back to its sender, so `PeerMessage::new` caps it rather than
 /// dropping the words.
 pub(crate) fn decode_received_peer_lxmf(message: &InboundMessage) -> (PeerLxmf, WireSizes) {
+    decode_received_peer_lxmf_with(message, DecodeOptions::default())
+}
+
+/// `decode_received_peer_lxmf` with the kinds `options` lets through beyond v1.
+pub(crate) fn decode_received_peer_lxmf_with(
+    message: &InboundMessage,
+    options: DecodeOptions,
+) -> (PeerLxmf, WireSizes) {
     let (name_hash, data) = match decode_typed(message, PEER_MESSAGE_TYPE) {
         Typed::NotThisType => return (PeerLxmf::NotAPeer, WireSizes::default()),
         Typed::Malformed(why) => return (PeerLxmf::Malformed(why), WireSizes::default()),
@@ -1669,7 +1729,7 @@ pub(crate) fn decode_received_peer_lxmf(message: &InboundMessage) -> (PeerLxmf, 
         kind,
         id,
         in_reply_to,
-    } = match DecodedCore::decode(data) {
+    } = match DecodedCore::decode(data, options) {
         Ok(core) => core,
         Err(refusal) => {
             let why = match refusal {

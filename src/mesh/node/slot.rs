@@ -1882,7 +1882,7 @@ impl MeshNoteEvent {
         match kind {
             PeerKind::Ask => Self::Ask,
             PeerKind::Bulletin => Self::Bulletin,
-            PeerKind::Message | PeerKind::Reply => Self::Message,
+            PeerKind::Message | PeerKind::Reply | PeerKind::Task => Self::Message,
         }
     }
 }

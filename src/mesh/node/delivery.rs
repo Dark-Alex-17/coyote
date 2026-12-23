@@ -606,16 +606,18 @@ impl ReceivedFacts {
                 via: self.via,
                 presence: None,
             },
-            PeerKind::Message | PeerKind::Ask | PeerKind::Reply => MeshEvent::MessageReceived {
-                kind: self.kind,
-                id: self.id,
-                in_reply_to: self.in_reply_to,
-                identity: self.identity,
-                destination: self.destination,
-                title: self.title,
-                via: self.via,
-                routed,
-            },
+            PeerKind::Message | PeerKind::Ask | PeerKind::Reply | PeerKind::Task => {
+                MeshEvent::MessageReceived {
+                    kind: self.kind,
+                    id: self.id,
+                    in_reply_to: self.in_reply_to,
+                    identity: self.identity,
+                    destination: self.destination,
+                    title: self.title,
+                    via: self.via,
+                    routed,
+                }
+            }
         }
     }
 }
