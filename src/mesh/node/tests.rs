@@ -19,7 +19,7 @@ use crate::mesh::notify::write_lines;
 use crate::mesh::peers::PEER_TTL;
 #[cfg(unix)]
 use crate::mesh::peers::{PEER_TABLE_VERSION, PeerTableFile};
-use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
+use crate::mesh::pending::{EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord};
 use crate::mesh::propagation_fetch::InboundMessage;
 use crate::mesh::request::{
     AdmittedRequest, DEFAULT_LINK_TIMEOUT, Deadline, Handler, NAME_HASH_LEN, PathHash, Reply,
@@ -3648,6 +3648,8 @@ fn inbound_record(id: &str) -> InboundRecord {
         paths: Vec::new(),
         reason: String::new(),
         session_thread: String::new(),
+        class: EscalationClass::Unclassified,
+        steer: None,
     }
 }
 

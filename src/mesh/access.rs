@@ -32,9 +32,9 @@ use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot, Truste
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
-    CorrelationKind, DEFAULT_COLLECT_TIMEOUT, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-    InboundStore, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingState,
-    question_not_an_access_request,
+    CorrelationKind, DEFAULT_COLLECT_TIMEOUT, EscalationClass, INBOUND_RECORD_VERSION, InboundKind,
+    InboundRecord, InboundStore, PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord,
+    PendingState, question_not_an_access_request,
 };
 use crate::mesh::propagation::{OutboundMessage, PropagationError, PropagationOptions};
 use crate::mesh::propagation_fetch::{Delivery, InboundMessage, InboundSink};
@@ -1046,6 +1046,8 @@ impl AccessSurface for MeshSlot {
             paths: request.paths.clone(),
             reason: request.reason.clone(),
             session_thread: String::new(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         };
         // The rule is judged and the record filed under one lock, so a burst of
         // requests from one identity cannot each see the cap unreached and all be filed.
@@ -2328,6 +2330,8 @@ mod tests {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: String::new(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         }
     }
 

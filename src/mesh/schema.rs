@@ -219,7 +219,17 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     ),
     ("people.rs", &["PersonEntry", "SessionNames"]),
     ("knocks.rs", &["KnockRecord"]),
-    ("pending.rs", &["PendingRecord", "InboundRecord"]),
+    (
+        "pending.rs",
+        &[
+            "PendingRecord",
+            "InboundRecord",
+            "EscalationClass",
+            "SteerMark",
+            "SteerProposal",
+            "SteerPart",
+        ],
+    ),
     ("message/wire.rs", &["PeerMessage", "Part"]),
     ("identity.rs", &["Predecessor"]),
     ("peers.rs", &["PeerTableFile", "PeerRecord"]),

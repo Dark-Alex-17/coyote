@@ -36,8 +36,8 @@ use crate::mesh::message::{
 };
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::pending::{
-    INBOUND_ENVOY_QUESTION_MAX_CHARS, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
-    PENDING_QUESTION_MAX_CHARS,
+    EscalationClass, INBOUND_ENVOY_QUESTION_MAX_CHARS, INBOUND_RECORD_VERSION, InboundKind,
+    InboundRecord, PENDING_QUESTION_MAX_CHARS,
 };
 use crate::mesh::{
     CappedText, MeshSlot, Rfc3339, age_text, canonical_hash, capped_peer_text, display_text,
@@ -1245,6 +1245,8 @@ impl EnvoyRunner {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: bound.session_thread.to_string(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         };
         let (wait, displaced) = {
             let mut current = self.current.lock();
@@ -5361,6 +5363,8 @@ mod tests {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: String::new(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         }
     }
 

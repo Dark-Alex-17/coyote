@@ -7,11 +7,15 @@
 
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
 use crate::mesh::jsonl::{JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord};
-use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
+use crate::mesh::message::{
+    Disposition, MAX_PARTS, PEER_CONTENT_MAX_CHARS, PEER_FIELDS_MAX_BYTES, PEER_ID_MAX_CHARS,
+    PEER_TITLE_MAX_CHARS, PeerMessage, emitted_fields_len,
+};
 use crate::mesh::notify::NoticeText;
 use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::sent_threads::instances_holding_thread;
+use crate::mesh::steering::SteerHandle;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{Rfc3339, canonical_hash, mesh_cache_dir};
 use crate::render::QuotingError;
@@ -485,9 +489,9 @@ pub(crate) fn question_not_an_access_request(id: &str) -> anyhow::Error {
 /// One line of `inbound-<instance_id>.jsonl`. Same on-disk discipline as
 /// `PendingRecord`: unknown fields are rejected and any layout change bumps
 /// `INBOUND_RECORD_VERSION`, except a field added with `#[serde(default)]`, which keeps
-/// the version. `kind`, `paths`, `reason` and `session_thread` are such fields: a
-/// version 2 line without them loads as a question with no paths, no reason and no
-/// envoy session.
+/// the version. `kind`, `paths`, `reason`, `session_thread`, `class` and `steer` are
+/// such fields: a version 2 line without them loads as an unclassified question with
+/// no paths, no reason, no envoy session and no steer.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct InboundRecord {
@@ -517,6 +521,11 @@ pub(crate) struct InboundRecord {
     /// late answer lands there. Empty when memory was off or the record predates it.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub session_thread: String,
+    #[serde(default, skip_serializing_if = "EscalationClass::is_unclassified")]
+    pub class: EscalationClass,
+    /// Only on a question filed as a `Proposal`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub steer: Option<SteerMark>,
 }
 
 impl InboundRecord {
@@ -524,6 +533,72 @@ impl InboundRecord {
     pub(crate) fn is_expired(&self, now: SystemTime) -> bool {
         is_stale(&self.received_at, now)
     }
+
+    /// `self` as it overwrites `stored`, the row already filed under its id: steer
+    /// state this filing leaves unset is kept from `stored`, and a turn already begun
+    /// for the same handle stays begun, so a re-filing never hands a steer a second turn.
+    fn carrying_steer_of(mut self, stored: &InboundRecord) -> Self {
+        if self.class.is_unclassified() {
+            self.class = stored.class;
+        }
+        match (&mut self.steer, &stored.steer) {
+            (Some(mark), Some(kept)) if mark.handle == kept.handle => {
+                mark.turn_begun |= kept.turn_begun;
+            }
+            (None, kept) => self.steer = kept.clone(),
+            _ => {}
+        }
+        self
+    }
+}
+
+/// How the envoy filed an escalation. Only a `Proposal` may carry a steer; anything
+/// else, a record from before the field included, never steers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum EscalationClass {
+    #[default]
+    Unclassified,
+    Proposal,
+}
+
+impl EscalationClass {
+    fn is_unclassified(&self) -> bool {
+        *self == Self::Unclassified
+    }
+}
+
+/// A filed steer, kept on disk so a restart neither loses it nor gives it a second turn.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SteerMark {
+    /// Repeats the record's `peer_identity`, `peer_destination` and `id`.
+    pub handle: SteerHandle,
+    pub proposal: SteerProposal,
+    /// Set once, by `InboundStore::claim_turn`.
+    pub turn_begun: bool,
+}
+
+/// The peer message a steer proposes, capped as a peer message is. Files are never
+/// kept, only counted.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct SteerProposal {
+    pub title: Option<String>,
+    pub content: String,
+    pub fields: Option<serde_json::Value>,
+    pub parts: Vec<SteerPart>,
+    /// The file parts the peer's message carried and the proposal left out.
+    #[serde(default)]
+    pub files_withheld: u32,
+}
+
+/// `message::Part` without `File`, so a stored proposal cannot hold one.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub(crate) enum SteerPart {
+    Text { text: String },
+    Data { data: serde_json::Value },
 }
 
 #[cfg(test)]
@@ -543,6 +618,8 @@ impl InboundRecord {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: String::new(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         }
     }
 }
@@ -565,6 +642,8 @@ mod session_thread_serde_tests {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: session_thread.to_string(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         }
     }
 
@@ -645,6 +724,7 @@ impl StoreRecord for InboundRecord {
                 "An inbound question's envoy question is longer than {INBOUND_ENVOY_QUESTION_MAX_CHARS} characters; refusing to store it."
             );
         }
+        validate_steer(self)?;
         validate_kind_shape(self)
     }
 }
@@ -760,7 +840,11 @@ impl InboundStore {
                 record.id
             ),
             Some(pos) => {
-                records[pos] = record;
+                // The merge can pair a stored handle with this filing's sender, so the
+                // record written is judged again.
+                let merged = record.carrying_steer_of(&records[pos]);
+                merged.validate()?;
+                records[pos] = merged;
                 None
             }
             None => {
@@ -776,6 +860,29 @@ impl InboundStore {
     /// The record with `id`, expired or not; the file is not touched.
     pub(crate) fn get(&self, id: &str) -> Result<Option<InboundRecord>> {
         self.file.get(id)
+    }
+
+    /// Marks the turn for the steer filed under `id` begun, under the store's lock;
+    /// `true` only for the call that did, so one steer gets at most one turn. `false`
+    /// when a turn was already claimed, the record carries no steer, or it is gone.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "claimed when a steer turn begins")
+    )]
+    pub(crate) fn claim_turn(&self, id: &str) -> Result<bool> {
+        let claimed = self.file.with_locked_if_exists(|mut records| {
+            let mark = records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .and_then(|record| record.steer.as_mut());
+            match mark {
+                Some(mark) if !mark.turn_begun => mark.turn_begun = true,
+                _ => return Ok(false),
+            }
+            self.file.write_all(&records)?;
+            Ok(true)
+        })?;
+        Ok(claimed.unwrap_or(false))
     }
 
     /// `true` when a record with `id` was there to remove.
@@ -841,6 +948,78 @@ impl InboundStore {
             Ok(Adopted { count, displaced })
         })
     }
+}
+
+/// A steer rides only on a question filed as a proposal, under the handle its own
+/// sender and id mint, and carries no more than a peer message may.
+fn validate_steer(record: &InboundRecord) -> Result<()> {
+    let Some(steer) = &record.steer else {
+        return Ok(());
+    };
+    if record.kind == InboundKind::Access {
+        bail!(
+            "An inbound access request carries a steer, which only a question may; refusing to store it."
+        );
+    }
+    if record.class != EscalationClass::Proposal {
+        bail!(
+            "An inbound question carries a steer but was not filed as a proposal; refusing to store it."
+        );
+    }
+    // The record's hashes are already checked canonical, so comparing the handle's
+    // fields is comparing it with the handle `SteerHandle::mint` makes of them.
+    let handle = &steer.handle;
+    if handle.identity() != record.peer_identity
+        || handle.destination() != record.peer_destination
+        || handle.correlation_id() != record.id
+    {
+        bail!(
+            "An inbound question's steer handle names another sender or message; refusing to store it."
+        );
+    }
+    let proposal = &steer.proposal;
+    if proposal
+        .title
+        .as_ref()
+        .is_some_and(|title| title.chars().count() > PEER_TITLE_MAX_CHARS)
+    {
+        bail!(
+            "An inbound steer's title is longer than {PEER_TITLE_MAX_CHARS} characters; refusing to store it."
+        );
+    }
+    if proposal.content.chars().count() > PEER_CONTENT_MAX_CHARS {
+        bail!(
+            "An inbound steer is longer than {PEER_CONTENT_MAX_CHARS} characters; refusing to store it."
+        );
+    }
+    if proposal
+        .fields
+        .as_ref()
+        .is_some_and(|fields| emitted_fields_len(fields) > PEER_FIELDS_MAX_BYTES)
+    {
+        bail!(
+            "An inbound steer's fields take more than {PEER_FIELDS_MAX_BYTES} bytes; refusing to store it."
+        );
+    }
+    if proposal.parts.len() > MAX_PARTS {
+        bail!(
+            "An inbound steer has {} parts, more than {MAX_PARTS}; refusing to store it.",
+            proposal.parts.len()
+        );
+    }
+    for (index, part) in proposal.parts.iter().enumerate() {
+        let oversize = match part {
+            SteerPart::Text { text } => text.chars().count() > PEER_CONTENT_MAX_CHARS,
+            SteerPart::Data { data } => emitted_fields_len(data) > PEER_FIELDS_MAX_BYTES,
+        };
+        if oversize {
+            bail!(
+                "Part {} of an inbound steer is larger than a message part may be; refusing to store it.",
+                index + 1
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The kind-specific fields have to agree with `kind`: a question carries no paths or
@@ -2001,11 +2180,291 @@ mod tests {
             paths: Vec::new(),
             reason: String::new(),
             session_thread: String::new(),
+            class: EscalationClass::Unclassified,
+            steer: None,
         }
     }
 
     fn inbound_ids(records: &[InboundRecord]) -> Vec<&str> {
         records.iter().map(|record| record.id.as_str()).collect()
+    }
+
+    fn steered(id: &str, received_at: SystemTime) -> InboundRecord {
+        let record = inbound(id, received_at);
+        let handle =
+            SteerHandle::mint(&record.peer_identity, &record.peer_destination, id).unwrap();
+        InboundRecord {
+            class: EscalationClass::Proposal,
+            steer: Some(SteerMark {
+                handle,
+                proposal: SteerProposal {
+                    title: Some("tidy up".to_string()),
+                    content: format!("steer {id}"),
+                    fields: Some(serde_json::json!({"priority": 1})),
+                    parts: vec![
+                        SteerPart::Text {
+                            text: "the detail".to_string(),
+                        },
+                        SteerPart::Data {
+                            data: serde_json::json!(["a", "b"]),
+                        },
+                    ],
+                    files_withheld: 1,
+                },
+                turn_begun: false,
+            }),
+            ..record
+        }
+    }
+
+    fn proposal_of(record: &mut InboundRecord) -> &mut SteerProposal {
+        &mut record.steer.as_mut().unwrap().proposal
+    }
+
+    /// A record with no steer state writes neither key, so its line is the one the
+    /// binary before them wrote, and such a line loads unclassified with no steer.
+    #[test]
+    fn a_line_without_steer_state_loads_unclassified_with_no_steer() {
+        let line = serde_json::to_string(&inbound("p1", t_epoch(1_000))).unwrap();
+        assert!(!line.contains("\"class\""), "{line}");
+        assert!(!line.contains("\"steer\""), "{line}");
+
+        let tmp = TempDir::new("inbound-no-steer-state");
+        let store = InboundStore::new(&tmp.path, "inst");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let old = r#"{"version":2,"id":"p1","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"p1","question":"question p1","envoy_question":"proposal p1","received_at":"1970-01-01T00:16:40Z"}"#;
+        fs::write(store.path(), format!("{old}\n")).unwrap();
+        let loaded = store.get("p1").unwrap().unwrap();
+        assert_eq!(loaded.class, EscalationClass::Unclassified);
+        assert_eq!(loaded.steer, None);
+    }
+
+    #[test]
+    fn a_steer_survives_a_restart() {
+        let tmp = TempDir::new("inbound-steer-restart");
+        let now = t_epoch(1_000);
+        InboundStore::new(&tmp.path, "inst")
+            .upsert(steered("s1", now), now)
+            .unwrap();
+
+        let reopened = InboundStore::new(&tmp.path, "inst");
+        assert_eq!(reopened.get("s1").unwrap(), Some(steered("s1", now)));
+        let line = fs::read_to_string(reopened.path()).unwrap();
+        assert!(line.contains(r#""class":"proposal""#), "{line}");
+    }
+
+    #[test]
+    fn files_withheld_defaults_to_zero_and_a_file_part_does_not_load() {
+        let proposal: SteerProposal =
+            serde_json::from_str(r#"{"title":null,"content":"c","fields":null,"parts":[]}"#)
+                .unwrap();
+        assert_eq!(proposal.files_withheld, 0);
+
+        let file = r#"{"type":"file","name":"a.txt","size":1,"sha256":"00"}"#;
+        assert!(serde_json::from_str::<SteerPart>(file).is_err());
+        let with_file = format!(r#"{{"title":null,"content":"c","fields":null,"parts":[{file}]}}"#);
+        assert!(serde_json::from_str::<SteerProposal>(&with_file).is_err());
+    }
+
+    /// A re-filing that leaves the steer state unset keeps the stored one, and a turn
+    /// begun stays begun through a re-filing under the same handle.
+    #[test]
+    fn an_upsert_carries_the_stored_steer_state_forward() {
+        let tmp = TempDir::new("inbound-steer-carry");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        store.upsert(steered("s1", now), now).unwrap();
+        assert!(store.claim_turn("s1").unwrap());
+
+        let plain = InboundRecord {
+            envoy_question: "again".to_string(),
+            ..inbound("s1", now)
+        };
+        store.upsert(plain, now).unwrap();
+        let kept = store.get("s1").unwrap().unwrap();
+        assert_eq!(kept.envoy_question, "again");
+        assert_eq!(kept.class, EscalationClass::Proposal);
+        let mut begun = steered("s1", now).steer.unwrap();
+        begun.turn_begun = true;
+        assert_eq!(kept.steer, Some(begun.clone()));
+
+        let mut refiled = steered("s1", now);
+        proposal_of(&mut refiled).content = "a revised steer".to_string();
+        store.upsert(refiled, now).unwrap();
+        let mark = store.get("s1").unwrap().unwrap().steer.unwrap();
+        assert!(mark.turn_begun);
+        assert_eq!(mark.proposal.content, "a revised steer");
+    }
+
+    /// The stored handle names the sender it was filed from, so a re-filing from another
+    /// identity that would inherit it is refused and the file is left as it was.
+    #[test]
+    fn a_carried_steer_is_judged_against_the_record_it_lands_in() {
+        let tmp = TempDir::new("inbound-steer-carry-judged");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        store.upsert(steered("s1", now), now).unwrap();
+        let before = fs::read_to_string(store.path()).unwrap();
+
+        let other_identity = InboundRecord {
+            peer_identity: hex_lower(&[0xef; 16]),
+            ..inbound("s1", now)
+        };
+        assert_eq!(
+            store.upsert(other_identity, now).unwrap_err().to_string(),
+            "An inbound question's steer handle names another sender or message; refusing to store it."
+        );
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
+    }
+
+    #[test]
+    fn claim_turn_claims_a_steer_once() {
+        let tmp = TempDir::new("inbound-claim-turn");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        assert!(!store.claim_turn("s1").unwrap(), "no file yet");
+        store.upsert(steered("s1", now), now).unwrap();
+        store.upsert(inbound("q1", now), now).unwrap();
+
+        assert!(store.claim_turn("s1").unwrap());
+        assert!(!store.claim_turn("s1").unwrap());
+        assert!(!store.claim_turn("q1").unwrap(), "no steer to claim");
+        assert!(!store.claim_turn("gone").unwrap());
+        assert!(
+            InboundStore::new(&tmp.path, "inst")
+                .get("s1")
+                .unwrap()
+                .unwrap()
+                .steer
+                .unwrap()
+                .turn_begun
+        );
+    }
+
+    /// Each claimant opens its own store on the one file, as two processes would.
+    #[test]
+    fn concurrent_claims_give_one_turn() {
+        let tmp = TempDir::new("inbound-claim-race");
+        let now = t_epoch(1_000);
+        InboundStore::new(&tmp.path, "inst")
+            .upsert(steered("s1", now), now)
+            .unwrap();
+        let claimants = 8;
+        let barrier = std::sync::Barrier::new(claimants);
+        let claimed = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..claimants)
+                .map(|_| {
+                    scope.spawn(|| {
+                        let store = InboundStore::new(&tmp.path, "inst");
+                        barrier.wait();
+                        store.claim_turn("s1").unwrap()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .map(|handle| handle.join().unwrap())
+                .filter(|claimed| *claimed)
+                .count()
+        });
+        assert_eq!(claimed, 1);
+    }
+
+    #[test]
+    fn upsert_refuses_a_steer_the_record_cannot_carry() {
+        let tmp = TempDir::new("inbound-steer-refuse");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        let oversize_data = serde_json::json!({"k": "x".repeat(PEER_FIELDS_MAX_BYTES)});
+        let with = |change: &dyn Fn(&mut InboundRecord)| {
+            let mut record = steered("s1", now);
+            change(&mut record);
+            record
+        };
+        let other_handle = |identity: &str, destination: &str, id: &str| {
+            with(&|record| {
+                record.steer.as_mut().unwrap().handle =
+                    SteerHandle::mint(identity, destination, id).unwrap();
+            })
+        };
+        let (ab, cd, ef) = (
+            hex_lower(&[0xab; 16]),
+            hex_lower(&[0xcd; 16]),
+            hex_lower(&[0xef; 16]),
+        );
+        let wrong_handle = "An inbound question's steer handle names another sender or message; refusing to store it.";
+        let cases = [
+            (
+                with(&|record| record.class = EscalationClass::Unclassified),
+                "An inbound question carries a steer but was not filed as a proposal; refusing to store it.".to_string(),
+            ),
+            (
+                InboundRecord {
+                    class: EscalationClass::Proposal,
+                    steer: steered("a1", now).steer,
+                    ..access("a1", now)
+                },
+                "An inbound access request carries a steer, which only a question may; refusing to store it.".to_string(),
+            ),
+            (other_handle(&cd, &ab, "s2"), wrong_handle.to_string()),
+            (other_handle(&ef, &ab, "s1"), wrong_handle.to_string()),
+            (other_handle(&cd, &ef, "s1"), wrong_handle.to_string()),
+            (
+                with(&|record| {
+                    proposal_of(record).title = Some("t".repeat(PEER_TITLE_MAX_CHARS + 1));
+                }),
+                format!("An inbound steer's title is longer than {PEER_TITLE_MAX_CHARS} characters; refusing to store it."),
+            ),
+            (
+                with(&|record| {
+                    proposal_of(record).content = "c".repeat(PEER_CONTENT_MAX_CHARS + 1);
+                }),
+                format!("An inbound steer is longer than {PEER_CONTENT_MAX_CHARS} characters; refusing to store it."),
+            ),
+            (
+                with(&|record| proposal_of(record).fields = Some(oversize_data.clone())),
+                format!("An inbound steer's fields take more than {PEER_FIELDS_MAX_BYTES} bytes; refusing to store it."),
+            ),
+            (
+                with(&|record| {
+                    let text = SteerPart::Text { text: "p".to_string() };
+                    proposal_of(record).parts = vec![text; MAX_PARTS + 1];
+                }),
+                format!("An inbound steer has {} parts, more than {MAX_PARTS}; refusing to store it.", MAX_PARTS + 1),
+            ),
+            (
+                with(&|record| {
+                    proposal_of(record).parts[1] = SteerPart::Text {
+                        text: "p".repeat(PEER_CONTENT_MAX_CHARS + 1),
+                    };
+                }),
+                "Part 2 of an inbound steer is larger than a message part may be; refusing to store it.".to_string(),
+            ),
+            (
+                with(&|record| {
+                    proposal_of(record).parts[0] = SteerPart::Data {
+                        data: oversize_data.clone(),
+                    };
+                }),
+                "Part 1 of an inbound steer is larger than a message part may be; refusing to store it.".to_string(),
+            ),
+        ];
+        for (broken, refusal) in cases {
+            assert_eq!(store.upsert(broken, now).unwrap_err().to_string(), refusal);
+        }
+        assert!(!store.path().exists(), "nothing is written");
+
+        let mut at_the_caps = steered("s1", now);
+        let proposal = proposal_of(&mut at_the_caps);
+        proposal.title = Some("t".repeat(PEER_TITLE_MAX_CHARS));
+        proposal.content = "c".repeat(PEER_CONTENT_MAX_CHARS);
+        proposal.parts = vec![
+            SteerPart::Text {
+                text: "p".repeat(PEER_CONTENT_MAX_CHARS),
+            };
+            MAX_PARTS
+        ];
+        store.upsert(at_the_caps, now).unwrap();
     }
 
     #[test]

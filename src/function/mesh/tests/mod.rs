@@ -15,8 +15,8 @@ use crate::mesh::notify::{
     RenderedNotification,
 };
 use crate::mesh::pending::{
-    INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore, PENDING_QUESTION_MAX_CHARS,
-    PENDING_RECORD_VERSION, PendingRecord, PendingStore,
+    EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore,
+    PENDING_QUESTION_MAX_CHARS, PENDING_RECORD_VERSION, PendingRecord, PendingStore,
 };
 use crate::mesh::test_support::TempDir;
 use crate::mesh::trust::{IdentityStanding, Rule, TRUST_LABELS, Verdict, trust_label};
@@ -1164,6 +1164,8 @@ fn a_reply_with_no_thread_inherits_the_answered_messages_and_carries_it_on_the_w
                 paths: Vec::new(),
                 reason: String::new(),
                 session_thread: String::new(),
+                class: EscalationClass::Unclassified,
+                steer: None,
             },
             SystemTime::now(),
         )
@@ -2215,6 +2217,8 @@ fn a_thread_of_a_filed_inbound_record_may_be_continued() {
                 paths: Vec::new(),
                 reason: String::new(),
                 session_thread: String::new(),
+                class: EscalationClass::Unclassified,
+                steer: None,
             },
             SystemTime::now(),
         )
@@ -7868,6 +7872,8 @@ mod with_a_node {
                     paths: Vec::new(),
                     reason: String::new(),
                     session_thread: String::new(),
+                    class: EscalationClass::Unclassified,
+                    steer: None,
                 },
                 SystemTime::now(),
             )
@@ -8170,6 +8176,8 @@ mod with_a_node {
                     paths: Vec::new(),
                     reason: String::new(),
                     session_thread: String::new(),
+                    class: EscalationClass::Unclassified,
+                    steer: None,
                 },
                 SystemTime::now(),
             )
@@ -8814,6 +8822,8 @@ mod with_a_node {
                         paths: Vec::new(),
                         reason: String::new(),
                         session_thread: String::new(),
+                        class: EscalationClass::Unclassified,
+                        steer: None,
                     },
                     SystemTime::now(),
                 )
@@ -8865,6 +8875,8 @@ mod with_a_node {
                         paths: Vec::new(),
                         reason: String::new(),
                         session_thread: String::new(),
+                        class: EscalationClass::Unclassified,
+                        steer: None,
                     },
                     SystemTime::now(),
                 )
