@@ -2124,9 +2124,9 @@ async fn dispatch_repl_line(
                 if ctx.macro_flag {
                     bail!("Cannot perform this operation because you are in a macro")
                 }
-                mesh::run(ctx, abort_signal.clone(), args)
-                    .await
-                    .map_err(MeshVerbError::wrap)?;
+                let ran = mesh::run(ctx, abort_signal.clone(), args).await;
+                mesh::record_verb_outcome(*ran.as_ref().unwrap_or(&mesh::VerbOutcome::Failed));
+                ran.map_err(MeshVerbError::wrap)?;
             }
             ".runs" => {
                 if ctx.macro_flag {

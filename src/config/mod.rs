@@ -26,6 +26,8 @@ pub(crate) mod mesh_config;
 pub(crate) mod mesh_digest;
 pub(crate) mod mesh_envoy;
 pub(crate) mod mesh_hooks;
+pub(crate) mod mesh_host;
+pub(crate) mod mesh_pins;
 pub(crate) mod mesh_snapshot;
 pub(crate) mod notices;
 pub(crate) mod paths;

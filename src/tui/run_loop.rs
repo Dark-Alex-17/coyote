@@ -1,15 +1,15 @@
 use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
 use super::control::{
-    TurnOutcome, spawn_control_request, spawn_detached_run, spawn_exit, spawn_popup_run,
-    spawn_run_now, spawn_turn,
+    TurnOutcome, spawn_control_request, spawn_core_run, spawn_detached_run, spawn_exit,
+    spawn_popup_run, spawn_run_now, spawn_turn,
 };
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
 use super::mesh_host::{MESH_SHUTDOWN_BUDGET, MeshHost};
 use super::pager::session_entries;
 use super::popups::Popup;
-use super::popups::run::{PopupJob, PopupRun, RunId};
+use super::popups::run::{CoreJob, PopupJob, PopupRun, RunId};
 use super::queued::{QueuedLine, carry_over, reconcile_queue, take_user_messages};
 use super::rewind::apply_rewind;
 use super::run_now::{CommandOutput, replay_deferred};
@@ -127,13 +127,13 @@ async fn join(task: &mut Option<Task>) -> Done {
 /// again only when the context comes back: a config reloaded inside a
 /// running turn reaches an action started during that turn as the
 /// earlier app state.
-struct DetachedDeps {
+pub(super) struct DetachedDeps {
     app: Arc<AppState>,
     prompter: Arc<dyn Prompter>,
 }
 
 impl DetachedDeps {
-    fn of(ctx: &RequestContext) -> Self {
+    pub(super) fn of(ctx: &RequestContext) -> Self {
         Self {
             app: Arc::clone(&ctx.app),
             prompter: Arc::clone(&ctx.prompter),
@@ -142,9 +142,9 @@ impl DetachedDeps {
 }
 
 /// A pop-up action running without the context, beside any turn.
-struct DetachedRun {
-    id: RunId,
-    handle: JoinHandle<TurnOutcome>,
+pub(super) struct DetachedRun {
+    pub(super) id: RunId,
+    pub(super) handle: JoinHandle<TurnOutcome>,
 }
 
 async fn join_detached(
@@ -384,6 +384,27 @@ fn start_popup_run(
         origin,
         queue,
     }
+}
+
+/// Starts core `job` for action `id` beside any turn, unless coyote is
+/// exiting. It runs on `deps`, taken again from `ctx` when the context is
+/// idle, and spells its text in that state's prefix.
+pub(super) fn start_core_run(
+    app: &mut App,
+    ctx: Option<&RequestContext>,
+    deps: &mut DetachedDeps,
+    id: RunId,
+    job: CoreJob,
+    quit_requested: bool,
+) -> Option<DetachedRun> {
+    if app.detached_run_refused(id, quit_requested) {
+        return None;
+    }
+    if let Some(ctx) = ctx {
+        *deps = DetachedDeps::of(ctx);
+    }
+    let handle = spawn_core_run(Arc::clone(&deps.app), job, deps.app.config.command_prefix);
+    Some(DetachedRun { id, handle })
 }
 
 /// Hands the live context the settings the snapshot took during the
@@ -1551,6 +1572,21 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                                 tx.clone(),
                             );
                             detached = Some(DetachedRun { id, handle });
+                        }
+                    }
+                    Some(Command::RunPopup(PopupRun {
+                        id,
+                        job: PopupJob::Core(job),
+                    })) => {
+                        if let Some(run) = start_core_run(
+                            app,
+                            ctx.as_ref(),
+                            &mut detached_deps,
+                            id,
+                            job,
+                            quit_requested,
+                        ) {
+                            detached = Some(run);
                         }
                     }
                     Some(Command::RunPopup(run)) => match ctx.take() {
