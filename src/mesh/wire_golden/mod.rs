@@ -37,7 +37,7 @@ use super::request::{
     OriginName, PathHash, Reply, RequestId,
 };
 use super::shares::SHARES_FILE_VERSION;
-use super::snapshot::{BriefState, MeshSnapshot, RepoInfo, TurnState};
+use super::snapshot::{BriefState, MeshSnapshot, RepoInfo, SteeringView, TurnState};
 use super::test_support::TempDir;
 use super::{decode_hex, hex_lower, mesh_config_dir};
 use crate::config::mesh_config::MeshBrief;
@@ -424,6 +424,12 @@ fn snapshot() -> MeshSnapshot {
         },
         session: Some("review".into()),
         cwd: PathBuf::from("/home/u/proj"),
+        steering: SteeringView {
+            switch_on: true,
+            capable: true,
+            autonomous: true,
+            session_exclusions: BTreeSet::from(["ab".repeat(16)]),
+        },
         captured_at: now() - Duration::from_secs(7),
     }
 }

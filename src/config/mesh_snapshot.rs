@@ -1,6 +1,6 @@
 use super::RequestContext;
 use crate::mesh::card::CardSource;
-use crate::mesh::snapshot::{BriefState, MeshSnapshot, RepoInfo, TurnState};
+use crate::mesh::snapshot::{BriefState, MeshSnapshot, RepoInfo, SteeringView, TurnState};
 
 use std::env;
 use std::path::PathBuf;
@@ -31,6 +31,12 @@ impl RequestContext {
             },
             session: self.app.mesh.shared_session(),
             cwd,
+            steering: SteeringView {
+                switch_on: self.steering_switch(),
+                capable: self.steering_capable(),
+                autonomous: self.autonomous_turns().0,
+                session_exclusions: self.session_exclusions(),
+            },
             captured_at: SystemTime::now(),
         }
     }
@@ -46,6 +52,21 @@ impl RequestContext {
         self.current_depth == 0
             && self.self_agent_id.is_none()
             && (!self.macro_flag || self.macro_non_isolated)
+    }
+
+    /// Whether a steer could be handed to this session's model: an interactive top-level
+    /// session whose model calls functions and whose active catalogue declares the mesh
+    /// tools. ACP and headless runs, envoy runs and children are never capable.
+    pub(crate) fn steering_capable(&self) -> bool {
+        let functions = match self.agent.as_ref() {
+            Some(agent) => agent.functions(),
+            None => &self.tool_scope.functions,
+        };
+        self.working_mode.is_repl()
+            && self.owns_mesh_session()
+            && self.app.config.function_calling_support
+            && self.current_model().supports_function_calling()
+            && functions.has_mesh_functions()
     }
 }
 
@@ -103,9 +124,11 @@ fn mesh_progress_point_at(ctx: &RequestContext, now: Instant) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode};
+    use crate::client::{Model, ModelData};
+    use crate::config::{AppState, Session, WorkingMode};
     use crate::mesh::MeshSlot;
     use crate::mesh::brief::Digest;
+    use std::collections::BTreeSet;
     use std::fs;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -237,6 +260,104 @@ mod tests {
         let snap = ctx.app.mesh.snapshot().unwrap();
         assert_eq!(snap.brief.text.as_deref(), Some(live.text.as_str()));
         assert_eq!(snap.brief.digest_generated_at, live.digest_generated_at);
+    }
+
+    fn model(function_calling: bool) -> Model {
+        let mut data = ModelData::new(if function_calling {
+            "with-fc"
+        } else {
+            "without-fc"
+        });
+        data.supports_function_calling = function_calling;
+        Model::from_config("openai", &[data]).remove(0)
+    }
+
+    /// An interactive top-level session on a tool-calling model with the mesh tools
+    /// declared: the one shape that is steering-capable.
+    fn capable_ctx(working_mode: WorkingMode) -> RequestContext {
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), working_mode);
+        ctx.session = Some(Session::default());
+        ctx.role_like_mut().unwrap().set_model(model(true));
+        ctx.tool_scope.functions.append_mesh_functions();
+        ctx
+    }
+
+    #[test]
+    fn steering_capable_needs_every_condition() {
+        assert!(capable_ctx(WorkingMode::Repl).steering_capable());
+
+        type Change = fn(&mut RequestContext);
+        let cases: [(&str, Change); 7] = [
+            ("a headless or ACP run", |ctx| {
+                ctx.working_mode = WorkingMode::Cmd
+            }),
+            ("an envoy run", |ctx| {
+                ctx.current_depth = 1;
+                ctx.self_agent_id = Some("envoy-1".into());
+            }),
+            ("a spawned child", |ctx| {
+                ctx.current_depth = 2;
+                ctx.self_agent_id = Some("child-1".into());
+            }),
+            ("an isolated macro", |ctx| ctx.macro_flag = true),
+            ("a model without function calling", |ctx| {
+                ctx.role_like_mut().unwrap().set_model(model(false))
+            }),
+            ("function_calling_support off", |ctx| {
+                ctx.update_app_config(|app| app.function_calling_support = false)
+            }),
+            ("no mesh tools declared", |ctx| {
+                ctx.tool_scope.functions.remove_mesh_functions()
+            }),
+        ];
+        for (case, change) in cases {
+            let mut ctx = capable_ctx(WorkingMode::Repl);
+            change(&mut ctx);
+            assert!(!ctx.steering_capable(), "{case}");
+        }
+    }
+
+    #[test]
+    fn a_cmd_mode_context_publishes_steering_incapable() {
+        let ctx = capable_ctx(WorkingMode::Cmd);
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+        assert!(!ctx.app.mesh.snapshot().unwrap().steering.capable);
+    }
+
+    #[test]
+    fn switching_to_a_model_without_function_calling_publishes_incapable() {
+        let mut ctx = capable_ctx(WorkingMode::Repl);
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+        assert!(ctx.app.mesh.snapshot().unwrap().steering.capable);
+
+        ctx.role_like_mut().unwrap().set_model(model(false));
+        publish_mesh_snapshot(&ctx, TurnState::idle_now());
+
+        assert!(!ctx.app.mesh.snapshot().unwrap().steering.capable);
+    }
+
+    #[test]
+    fn the_published_steering_view_mirrors_the_session() {
+        let mut ctx = capable_ctx(WorkingMode::Repl);
+        ctx.update_app_config(|app| app.mesh.steering.enabled = false);
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+        assert!(snap.steering.switch_on, "the node opt-in is not folded in");
+        assert!(!snap.steering.autonomous);
+        assert!(snap.steering.session_exclusions.is_empty());
+
+        ctx.update_session_steering(|steering| {
+            steering.switch = Some(false);
+            steering.autonomous = Some(true);
+            steering.excluded.insert("AB".repeat(16));
+        });
+        let snap = ctx.mesh_snapshot(TurnState::idle_now());
+
+        assert!(!snap.steering.switch_on);
+        assert!(snap.steering.autonomous);
+        assert_eq!(
+            snap.steering.session_exclusions,
+            BTreeSet::from(["ab".repeat(16)])
+        );
     }
 
     /// Spawns a thread that takes and holds the context write lock, the way the REPL does

@@ -1054,6 +1054,7 @@ mod tests {
                 "s".repeat(100)
             )),
             cwd: PathBuf::from("/home/u/SECRET-DIR/proj/sub"),
+            steering: crate::mesh::snapshot::SteeringView::default(),
             captured_at: now() - Duration::from_secs(7),
         }
     }

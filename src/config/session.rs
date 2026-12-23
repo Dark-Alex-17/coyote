@@ -948,6 +948,13 @@ impl Session {
         self.steering.as_ref()
     }
 
+    pub fn set_steering(&mut self, value: Option<SessionSteering>) {
+        if self.steering != value {
+            self.steering = value;
+            self.dirty = true;
+        }
+    }
+
     /// The id this session's mesh destination is derived from, minted lazily. Sessions that
     /// never join the mesh and were never forked carry none; `fork` is the other minting path.
     pub fn ensure_mesh_instance_id(&mut self) -> &str {
@@ -2768,6 +2775,25 @@ mod tests {
         assert!(!yaml.contains("switch"), "{yaml}");
         let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reloaded.steering(), session.steering());
+    }
+
+    #[test]
+    fn set_steering_dirties_the_session_only_on_a_change() {
+        let mut session = Session::default();
+        session.set_steering(None);
+        assert!(!session.dirty);
+
+        let steering = SessionSteering {
+            autonomous: Some(true),
+            ..SessionSteering::default()
+        };
+        session.set_steering(Some(steering.clone()));
+        assert!(session.dirty);
+        assert_eq!(session.steering(), Some(&steering));
+
+        session.dirty = false;
+        session.set_steering(Some(steering));
+        assert!(!session.dirty);
     }
 
     #[test]
