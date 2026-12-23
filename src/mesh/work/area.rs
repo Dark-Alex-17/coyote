@@ -319,6 +319,23 @@ mod tests {
     }
 
     #[test]
+    fn a_component_windows_would_misread_is_no_task_id_and_no_param() {
+        let tmp = TempDir::new("work-area-windows-components");
+        let area = area(&tmp);
+        for text in [
+            "C:", "C:x", "t:x", "...", ".", "..", "CON", "nul.txt", "a.", "a ",
+        ] {
+            assert!(WirePath::parse(text).is_err(), "{text:?}");
+            assert_eq!(area.confine(text), Err(InvalidParams), "{text:?}");
+            assert_eq!(
+                area.confine(&format!("out/{text}")),
+                Err(InvalidParams),
+                "{text:?}"
+            );
+        }
+    }
+
+    #[test]
     fn reserved_dirs_are_reserved_in_any_case_and_below() {
         for reserved in RESERVED_DIRS {
             assert!(WorkArea::is_reserved(Path::new(reserved)), "{reserved}");
