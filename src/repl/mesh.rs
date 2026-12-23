@@ -27352,15 +27352,15 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow dlink").await,
-                            "`dlink` is a link to `docs`; share what is under it with `docs/**`, or one file by its path."
+                            "`dlink` is a symlink to `docs`; share what is under it with `docs/**`, or one file by its path."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow dlink/**").await,
-                            "`dlink` is a link to `docs`; name the path through it as `docs/**`."
+                            "`dlink` is a symlink to `docs`; name the path through it as `docs/**`."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny dlink/*.md").await,
-                            "`dlink` is a link to `docs`; name the path through it as `docs/*.md`."
+                            "`dlink` is a symlink to `docs`; name the path through it as `docs/*.md`."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -27399,7 +27399,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`.env` is a link to nothing, so no rule through it can share a file; nothing was written.",
+                                "`.env` is a symlink to nothing, so no rule through it can share a file; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -27412,7 +27412,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`.env` is a link that leaves the share root, so no rule through it can share a file; nothing was written.",
+                                "`.env` is a symlink that leaves the share root, so no rule through it can share a file; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -27440,11 +27440,11 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow readme-link").await,
-                            "`readme-link` is a link to `README.md`; `.mesh files allow README.md` names that file."
+                            "`readme-link` is a symlink to `README.md`; `.mesh files allow README.md` names that file."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny readme-link").await,
-                            "`readme-link` is a link to `README.md`; `.mesh files deny README.md` names that file."
+                            "`readme-link` is a symlink to `README.md`; `.mesh files deny README.md` names that file."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -27897,11 +27897,11 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny s").await,
-                            "`s` is a link to `secrets/id_rsa`, which the built-in deny already holds back; nothing to deny."
+                            "`s` is a symlink to `secrets/id_rsa`, which the built-in deny already holds back; nothing to deny."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny certs/server.pem").await,
-                            "`certs/server.pem` is a link to `docs/a.txt`; `.mesh files deny docs/a.txt` keeps that file back."
+                            "`certs/server.pem` is a symlink to `docs/a.txt`; `.mesh files deny docs/a.txt` keeps that file back."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -27937,7 +27937,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`flink` is a link to the file `docs/a.md`, so nothing is under it; nothing was written.",
+                                "`flink` is a symlink to the file `docs/a.md`, so nothing is under it; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -29046,7 +29046,7 @@ mod tests {
                                     "allow",
                                     "etc/**",
                                     "global",
-                                    "scoped to no user or session (`nobody` is not a user or session hash)"
+                                    "scoped to no user or session (`nobody` is not a user ID or session address)"
                                 ],
                                 ["deny", "secrets/**", "global", ""],
                                 [
@@ -29300,7 +29300,7 @@ mod tests {
                         assert_eq!(
                             footer,
                             [format!(
-                                "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <hash>` to see what one user or session can fetch."
+                                "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <who>` to see what one user or session can fetch."
                             )],
                             "the cap is one plain line under the table: {footer:?}"
                         );
@@ -31713,7 +31713,7 @@ mod tests {
                         assert!(!out.contains('\u{1b}'), "shares: raw escape in: {out:?}");
                         assert!(out.contains("scoped to no user or session"), "{out}");
                         assert!(
-                            out.contains("(`nobody` is not a user or session hash)"),
+                            out.contains("(`nobody` is not a user ID or session address)"),
                             "the text survives, cleaned: {out}"
                         );
 
