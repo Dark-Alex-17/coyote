@@ -169,6 +169,12 @@ impl FilterList {
         Some(keys[index])
     }
 
+    /// Moves the selection to the row `key` names; one not shown leaves
+    /// the selection on the first row shown.
+    pub(crate) fn select(&mut self, key: &str) {
+        self.selected = Some(key.to_string());
+    }
+
     /// Takes the keys it has a use for: moving, and while the filter has
     /// the keys, typing into it. Esc leaves the filter and clears it, so
     /// it is not taken once there is no filter to clear.

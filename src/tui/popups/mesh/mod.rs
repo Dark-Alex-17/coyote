@@ -37,8 +37,10 @@ use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::SystemTime;
-use tree::{RowKey, Segment, Tone, Tree};
-use view::{MeshView, Presence, RequestKind, Standing};
+use tree::{Segment, Tone, Tree};
+
+pub(crate) use tree::RowKey;
+pub(crate) use view::{MeshView, Presence, RequestKind, Standing};
 
 const TITLE: &str = "Mesh";
 const COMMAND: &str = "/mesh";
@@ -150,6 +152,10 @@ pub(crate) struct State {
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
     actions: ActionList,
+    /// A table that stands in for the tab's, so a test drives a
+    /// table-sourced action through the keys.
+    #[cfg(test)]
+    test_actions: Option<&'static [ActionSpec<Option<RowKey>>]>,
 }
 
 impl State {
@@ -177,6 +183,8 @@ impl State {
             menu: false,
             banner: None,
             actions: ActionList::default(),
+            #[cfg(test)]
+            test_actions: None,
         }
     }
 
@@ -201,7 +209,6 @@ impl State {
         if !on {
             return match key {
                 PopupKey::Act('j') => PopupOutcome::Leave(command_line(off::JOIN)),
-                PopupKey::Tab | PopupKey::BackTab => self.switch_tab(key, cx),
                 PopupKey::Esc => PopupOutcome::Close,
                 _ => PopupOutcome::None,
             };
@@ -222,14 +229,16 @@ impl State {
                 PopupOutcome::None
             }
             PopupKey::Act('h') => {
-                if let Some(at) = selected {
-                    fold(&self.tree, &mut self.folds, at);
+                if let Some(parent) = selected.and_then(|at| fold(&self.tree, &mut self.folds, at))
+                {
+                    self.move_to(parent, cx);
                 }
                 PopupOutcome::None
             }
             PopupKey::Act('l') => {
-                if let Some(at) = selected {
-                    unfold(&self.tree, &mut self.folds, at);
+                if let Some(child) = selected.and_then(|at| unfold(&self.tree, &mut self.folds, at))
+                {
+                    self.move_to(child, cx);
                 }
                 PopupOutcome::None
             }
@@ -295,10 +304,7 @@ impl State {
 
     /// Shows the warnings a core job raised as a warn banner on the screen,
     /// where the user is looking, rather than in the transcript under it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1813: the Popup dispatch arm calls it")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: dispatch calls it"))]
     pub(crate) fn on_warnings(&mut self, warnings: Vec<String>) -> Result<(), Vec<String>> {
         if !warnings.is_empty() {
             self.show_banner(Some(Banner {
@@ -354,7 +360,7 @@ impl State {
                 ..below
             })
         };
-        let body = hub.render(area, buf, theme, hints, chrome, |key| {
+        let body = hub.render_in(area, buf, theme, hints, chrome, |key| {
             let title = key
                 .and_then(|key| self.tree.position(key))
                 .map_or(TITLE, |at| self.tree.row(at).text.as_str());
@@ -433,6 +439,11 @@ impl State {
         self.hub.borrow().selected().cloned()
     }
 
+    fn move_to(&mut self, at: usize, cx: &PopupCx) {
+        self.hub.get_mut().select(&self.tree.row(at).key);
+        self.on_context(cx);
+    }
+
     fn selected_asks_you(&self) -> bool {
         let hub = self.hub.borrow();
         let (Some(RowKey::Request(key)), Some(data)) = (hub.selected(), &self.view) else {
@@ -444,6 +455,10 @@ impl State {
     }
 
     fn action_specs(&self) -> &'static [ActionSpec<Option<RowKey>>] {
+        #[cfg(test)]
+        if let (None, Some(specs)) = (&self.modal, self.test_actions) {
+            return specs;
+        }
         match &self.modal {
             Some(open) => open.kind.actions(),
             None => match self.tab {
@@ -832,12 +847,10 @@ mod tests {
         for (width, height) in [(120, 36), (80, 24)] {
             let mut harness = open_on(width, height, fixtures::off());
             insta::assert_snapshot!(format!("mesh_off_{width}x{height}"), harness.draw());
-            if width == 120 {
-                insta::assert_snapshot!(
-                    format!("mesh_off_tokens_{width}x{height}"),
-                    token_screen(&mut harness, width, height)
-                );
-            }
+            insta::assert_snapshot!(
+                format!("mesh_off_tokens_{width}x{height}"),
+                token_screen(&mut harness, width, height)
+            );
         }
     }
 
@@ -1085,6 +1098,284 @@ mod tests {
         assert!(!screen.contains('\u{1b}'), "{screen:?}");
         assert!(!screen.contains('\u{9b}'), "{screen:?}");
         assert!(!screen.contains('\u{7}'), "{screen:?}");
+    }
+
+    fn press_with(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) {
+        harness.app.handle_key(KeyEvent::new(code, modifiers));
+    }
+
+    fn highlighted(state: &mut State) -> Option<RowKey> {
+        draw_state(state);
+        state.hub.get_mut().selected().cloned()
+    }
+
+    fn received(id: &str) -> RowKey {
+        RowKey::Received(view::MessageId::new(id))
+    }
+
+    /// The first word of each hint on any rung of `ladder`: the key it names.
+    fn hint_keys(ladder: HintLadder) -> Vec<&'static str> {
+        let mut keys = Vec::new();
+        for hint in ladder.iter().flat_map(|rung| rung.iter()) {
+            let key = hint.split(' ').next().unwrap_or_default();
+            if !keys.contains(&key) {
+                keys.push(key);
+            }
+        }
+        keys
+    }
+
+    fn with_table(mut state: State, table: &'static [ActionSpec<Option<RowKey>>]) -> State {
+        state.test_actions = Some(table);
+        state.on_context(&CX);
+        state
+    }
+
+    #[test]
+    fn h_on_a_leaf_or_a_folded_row_climbs_to_its_parent() {
+        let mut state = loaded(fixtures::view());
+        let session = RowKey::Session(fixtures::session_id("ephemeris"));
+        select(&mut state, &received("m-ci"));
+        state.on_key(PopupKey::Act('h'), &CX);
+        assert_eq!(highlighted(&mut state), Some(session.clone()));
+        state.on_key(PopupKey::Act('h'), &CX);
+        assert!(state.folds.contains(&session));
+        assert_eq!(highlighted(&mut state), Some(session));
+        state.on_key(PopupKey::Act('h'), &CX);
+        assert!(matches!(
+            highlighted(&mut state),
+            Some(RowKey::User {
+                standing: Standing::Trusted,
+                ..
+            })
+        ));
+    }
+
+    #[test]
+    fn l_on_an_open_group_descends_to_its_first_child() {
+        let mut state = loaded(fixtures::view());
+        let group = RowKey::Group(Standing::Trusted);
+        select(&mut state, &group);
+        state.on_key(PopupKey::Act('h'), &CX);
+        state.on_key(PopupKey::Act('l'), &CX);
+        assert_eq!(highlighted(&mut state), Some(group.clone()));
+        state.on_key(PopupKey::Act('l'), &CX);
+        let at = state.tree.position(&group).unwrap();
+        assert_eq!(
+            highlighted(&mut state),
+            Some(state.tree.row(at + 1).key.clone())
+        );
+        let leaf = received("m-ci");
+        select(&mut state, &leaf);
+        state.on_key(PopupKey::Act('l'), &CX);
+        assert_eq!(highlighted(&mut state), Some(leaf));
+    }
+
+    #[test]
+    fn c_puts_the_highlighted_actions_command_in_the_composer() {
+        let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&RUNS_A_CORE));
+        let expected = (RUNS_A_CORE.command)(&None).map(|line| command_line(&line));
+        match state.on_key(PopupKey::Act('c'), &CX) {
+            PopupOutcome::ToComposer(line) => assert_eq!(Some(line), expected),
+            _ => panic!("c does not fill the composer"),
+        }
+    }
+
+    #[test]
+    fn a_table_action_runs_from_its_key() {
+        let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&RUNS_A_CORE));
+        let key = RUNS_A_CORE.key.chars().next().unwrap();
+        assert!(matches!(
+            state.on_key(PopupKey::Act(key), &CX),
+            PopupOutcome::Run(super::super::run::PopupJob::Core(_))
+        ));
+    }
+
+    #[test]
+    fn page_keys_move_the_highlight_a_page() {
+        let mut state = loaded(fixtures::view());
+        let first = highlighted(&mut state);
+        state.on_key(PopupKey::PageDown, &CX);
+        assert_ne!(highlighted(&mut state), first);
+        state.on_key(PopupKey::PageUp, &CX);
+        assert_eq!(highlighted(&mut state), first);
+    }
+
+    #[test]
+    fn left_right_and_r_leave_a_wide_area_as_it_was() {
+        let mut state = loaded(fixtures::view());
+        let first = highlighted(&mut state);
+        for key in [PopupKey::Left, PopupKey::Right, PopupKey::Act('r')] {
+            assert!(matches!(state.on_key(key, &CX), PopupOutcome::None));
+            assert_eq!(state.tab, Tab::Inbox);
+            assert_eq!(state.pane(), PopupPane::List);
+            assert!(state.modal.is_none());
+            assert_eq!(highlighted(&mut state), first);
+        }
+    }
+
+    #[test]
+    fn back_tab_walks_the_strip_backwards() {
+        let mut state = loaded(fixtures::view());
+        state.on_key(PopupKey::BackTab, &CX);
+        assert_eq!(state.tab, STRIP[STRIP.len() - 1].1);
+        state.on_key(PopupKey::Tab, &CX);
+        assert_eq!(state.tab, Tab::Inbox);
+    }
+
+    #[test]
+    fn alt_m_closes_the_area() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        harness.draw();
+        press_with(&mut harness, KeyCode::Char('m'), KeyModifiers::ALT);
+        assert_eq!(harness.app.top_popup(), None);
+    }
+
+    /// Each key the on-mesh hints name, pressed as the user would.
+    #[test]
+    fn every_key_the_on_hints_name_does_what_it_says() {
+        for key in hint_keys(ON_HINTS) {
+            let mut harness = open_on(120, 36, fixtures::view());
+            harness.draw();
+            let first = state_of(&mut harness).hub.get_mut().selected().cloned();
+            match key {
+                "Tab" => {
+                    press(&mut harness, KeyCode::Tab);
+                    assert_ne!(state_of(&mut harness).tab, Tab::Inbox);
+                }
+                "v" => {
+                    press(&mut harness, KeyCode::Char('v'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Sent);
+                }
+                "Space" => {
+                    press(&mut harness, KeyCode::Char(' '));
+                    assert!(state_of(&mut harness).menu);
+                }
+                "?" => {
+                    press(&mut harness, KeyCode::Char('?'));
+                    assert!(matches!(
+                        harness.app.overlay_kind(),
+                        Some(OverlayKind::Help)
+                    ));
+                }
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                _ if MOVE.starts_with(key) => {
+                    press(&mut harness, KeyCode::Down);
+                    harness.draw();
+                    assert_ne!(
+                        state_of(&mut harness).hub.get_mut().selected().cloned(),
+                        first
+                    );
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    /// The off page's keys, sent as the keys the pop-up is handed.
+    #[test]
+    fn every_key_the_off_hints_name_does_what_it_says() {
+        for key in hint_keys(OFF_HINTS) {
+            let mut state = loaded(fixtures::off());
+            match key {
+                "Esc" => assert!(matches!(
+                    state.on_key(PopupKey::Esc, &CX),
+                    PopupOutcome::Close
+                )),
+                "j" => assert!(matches!(
+                    state.on_key(PopupKey::Act('j'), &CX),
+                    PopupOutcome::Leave(_)
+                )),
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    /// The setup, public nodes and health check keys run nothing and no
+    /// hint or action names them, on the mesh or off it.
+    #[test]
+    fn the_keys_left_for_later_are_inert_on_and_off() {
+        let later = ['S', 'p', 'h'];
+        for ladder in [ON_HINTS, OFF_HINTS] {
+            for key in hint_keys(ladder) {
+                assert!(!later.iter().any(|c| key == c.to_string()), "{key}");
+            }
+        }
+        for view in [fixtures::off(), fixtures::view()] {
+            let mut state = loaded(view);
+            draw_state(&state);
+            for c in later {
+                assert!(
+                    state
+                        .action_specs()
+                        .iter()
+                        .all(|spec| spec.key != c.to_string())
+                );
+                assert!(state.actions.fire(PopupKey::Act(c)).is_none());
+                assert!(matches!(
+                    state.on_key(PopupKey::Act(c), &CX),
+                    PopupOutcome::None
+                ));
+                assert!(state.modal.is_none());
+                assert!(!state.menu);
+            }
+        }
+    }
+
+    #[test]
+    fn tab_switches_nothing_while_the_mesh_is_off() {
+        let mut state = loaded(fixtures::off());
+        for key in [PopupKey::Tab, PopupKey::BackTab] {
+            assert!(matches!(state.on_key(key, &CX), PopupOutcome::None));
+            assert_eq!(state.tab, Tab::Inbox);
+            assert_eq!(state.tabs.active(), 0);
+        }
+    }
+
+    #[test]
+    fn the_confirm_and_answer_dialogs_draw_over_the_frame() {
+        let view = fixtures::view();
+        let question = question_key(&view);
+        let mut harness = open_on(120, 36, view);
+        harness.draw();
+        state_of(&mut harness).run(&LEAVES, &CX);
+        let screen = harness.draw();
+        assert!(screen.contains(&format!(" {TITLE} ")), "{screen}");
+        assert!(screen.contains(Modal::Confirm.title()), "{screen}");
+        assert!(screen.contains(CANCEL), "{screen}");
+        press(&mut harness, KeyCode::Esc);
+        let screen = harness.draw();
+        assert!(!screen.contains(Modal::Confirm.title()), "{screen}");
+
+        select(state_of(&mut harness), &question);
+        press(&mut harness, KeyCode::Enter);
+        let screen = harness.draw();
+        assert_eq!(state_of(&mut harness).pane(), PopupPane::Dialog);
+        assert!(screen.contains(Modal::Answer.title()), "{screen}");
+    }
+
+    #[test]
+    fn on_a_narrow_screen_enter_opens_a_leafs_detail_and_esc_goes_back() {
+        let leaf = received("m-ci");
+        let mut harness = open_on(80, 24, fixtures::view());
+        harness.draw();
+        select(state_of(&mut harness), &leaf);
+        for back in [KeyCode::Esc, KeyCode::Left] {
+            press(&mut harness, KeyCode::Enter);
+            let screen = harness.draw();
+            let state = state_of(&mut harness);
+            assert_eq!(state.pane(), PopupPane::Detail);
+            let at = state.tree.position(&leaf).unwrap();
+            let text: String = state.tree.row(at).text.chars().take(12).collect();
+            assert!(screen.contains(&text), "{screen}");
+            press(&mut harness, back);
+            harness.draw();
+            assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::List);
+        }
     }
 
     /// Every source file under `dir`, with its path from the crate root.

@@ -14,17 +14,11 @@ use ratatui::text::Line;
 use ratatui::widgets::Widget;
 
 pub(crate) enum HubItem<D> {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1824: the Me tab's heading row")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: Me tab headings"))]
     Group(String),
     /// A row known to the caller by `key`; the row's own text key is what
     /// the filter matches and the selection follows across reloads.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "TASK-1824: the Me tab's settings rows")
-    )]
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: Me tab settings"))]
     Row { key: D, row: ListRow },
     /// A `Row` whose cells each carry several styles.
     Styled { key: D, row: StyledRow },
@@ -110,6 +104,16 @@ impl<D> Hub<D> {
             .map(|(_, key)| key)
     }
 
+    /// Highlights the row `key` names, if it is listed.
+    pub(crate) fn select(&mut self, key: &D)
+    where
+        D: PartialEq,
+    {
+        if let Some((text, _)) = self.keys.iter().find(|(_, listed)| listed == key) {
+            self.list.select(text);
+        }
+    }
+
     pub(crate) fn detail_open(&self) -> bool {
         self.fold.detail_open
     }
@@ -132,11 +136,24 @@ impl<D> Hub<D> {
     /// Draws the frame with `hints` in `upper`, the list, and the detail
     /// `detail` builds for the highlighted row's key. The detail is built
     /// after the list is drawn, since drawing the list can move the
-    /// selection. `chrome` draws what the frame holds above the panes,
-    /// such as a tab strip: it is handed the frame's body and gives back
-    /// the rows left for the panes, `None` to draw none. Gives back the
-    /// frame's body.
+    /// selection.
+    #[cfg(test)]
     pub(crate) fn render(
+        &mut self,
+        upper: Rect,
+        buf: &mut Buffer,
+        theme: &Theme,
+        hints: HintLadder,
+        detail: impl FnOnce(Option<&D>) -> (DetailPane, Option<ActionList>),
+    ) {
+        self.render_in(upper, buf, theme, hints, |body, _| Some(body), detail);
+    }
+
+    /// `render`, with `chrome` drawing what the frame holds above the
+    /// panes, such as a tab strip: it is handed the frame's body and gives
+    /// back the rows left for the panes, `None` to draw none. Gives back
+    /// the frame's body.
+    pub(crate) fn render_in(
         &mut self,
         upper: Rect,
         buf: &mut Buffer,
@@ -297,17 +314,10 @@ mod tests {
                     height: height - BELOW_UPPER,
                     ..frame.area()
                 };
-                hub.render(
-                    upper,
-                    frame.buffer_mut(),
-                    &theme,
-                    WIDE_HINTS,
-                    |body, _| Some(body),
-                    |key| {
-                        shown = Some(key.copied());
-                        gemini_detail()
-                    },
-                );
+                hub.render(upper, frame.buffer_mut(), &theme, WIDE_HINTS, |key| {
+                    shown = Some(key.copied());
+                    gemini_detail()
+                });
             })
             .unwrap();
         (terminal.backend().to_string(), shown)
@@ -378,7 +388,7 @@ mod tests {
         assert_eq!(hub.selected(), Some(&2));
         let theme = Theme::fallback(true);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 16));
-        let body = hub.render(
+        let body = hub.render_in(
             buf.area,
             &mut buf,
             &theme,
@@ -406,7 +416,7 @@ mod tests {
         let mut hub = fruit_hub();
         let theme = Theme::fallback(true);
         let mut buf = Buffer::empty(Rect::new(0, 0, 80, 16));
-        hub.render(
+        hub.render_in(
             buf.area,
             &mut buf,
             &theme,
@@ -417,6 +427,17 @@ mod tests {
         let rows = rows_from(&buf, 0);
         assert!(rows.iter().any(|row| row.contains(" Fruit ")));
         assert!(!rows.iter().any(|row| row.contains("apple")));
+    }
+
+    #[test]
+    fn select_highlights_a_listed_row_by_its_key() {
+        let mut hub = fruit_hub();
+        hub.select(&2);
+        assert_eq!(hub.selected(), Some(&2));
+        hub.select(&9);
+        assert_eq!(hub.selected(), Some(&2));
+        hub.select(&1);
+        assert_eq!(hub.selected(), Some(&1));
     }
 
     /// On a narrow screen Enter opens the detail in the list's place and

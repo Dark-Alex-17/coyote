@@ -22,7 +22,12 @@ const STANDINGS: [Standing; 5] = [
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum RowKey {
     Group(Standing),
-    User(UserId),
+    /// A person under one standing; one whose sessions sit at several
+    /// standings has a row under each.
+    User {
+        standing: Standing,
+        id: UserId,
+    },
     Session(SessionId),
     Received(MessageId),
     Request(RequestKey),
@@ -220,11 +225,14 @@ pub(super) fn build(view: &MeshView, tab: Tab, now: SystemTime) -> Tree {
                 1
             } else {
                 group.push(plain_row(
-                    RowKey::User(person.id.clone()),
+                    RowKey::User {
+                        standing,
+                        id: person.id.clone(),
+                    },
                     1,
                     printable(&person.name),
                     person.id.short().to_string(),
-                    person.id.as_str(),
+                    &format!("{} {}", person.id.as_str(), standing_label(standing)),
                 ));
                 2
             };
@@ -325,7 +333,7 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
             id.as_str()
         }
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
-        RowKey::Group(_) | RowKey::User(_) | RowKey::Session(_) => "",
+        RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) => "",
     };
     let kind_tone = if item.tone == Tone::Attention {
         Tone::Attention
@@ -465,6 +473,13 @@ mod tests {
         tree.visible(folds).map(|row| row.key.clone()).collect()
     }
 
+    fn user(standing: Standing, name: &str) -> RowKey {
+        RowKey::User {
+            standing,
+            id: user_id(name),
+        }
+    }
+
     #[test]
     fn the_inbox_groups_items_by_standing_then_user_then_session() {
         let tree = build(&fixtures::view(), Tab::Inbox, now());
@@ -476,7 +491,7 @@ mod tests {
                 RowKey::Session(session_id("docs-rewrite")),
                 RowKey::Received(MessageId::new("m-docs")),
                 RowKey::Group(Standing::Trusted),
-                RowKey::User(user_id("Maki")),
+                user(Standing::Trusted, "Maki"),
                 RowKey::Session(session_id("ephemeris")),
                 RowKey::Request(RequestKey::Inbound(MessageId::new("q3"))),
                 RowKey::Received(MessageId::new("m-ci")),
@@ -506,11 +521,10 @@ mod tests {
             .filter(|key| matches!(key, RowKey::Session(_)))
             .count();
         assert_eq!(sessions, 8);
-        assert!(
-            shown
-                .iter()
-                .all(|key| matches!(key, RowKey::Group(_) | RowKey::User(_) | RowKey::Session(_)))
-        );
+        assert!(shown.iter().all(|key| matches!(
+            key,
+            RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_)
+        )));
         assert_eq!(shown.last(), Some(&RowKey::Session(session_id("0bad5e55"))));
     }
 
@@ -523,7 +537,7 @@ mod tests {
         assert_eq!(fold(&tree, &mut folds, trusted), None);
         let shown = keys(&tree, &folds);
         assert!(shown.contains(&RowKey::Group(Standing::Trusted)));
-        assert!(!shown.contains(&RowKey::User(user_id("Maki"))));
+        assert!(!shown.contains(&user(Standing::Trusted, "Maki")));
         assert!(shown.contains(&RowKey::Group(Standing::Known)));
         assert!(tree.row(trusted).line(true).contains(glyphs::FOLDED));
         assert_eq!(unfold(&tree, &mut folds, trusted), None);
@@ -546,6 +560,22 @@ mod tests {
             let labels: HashSet<&str> = tree.0.iter().map(|row| row.label.as_str()).collect();
             assert_eq!(labels.len(), tree.0.len(), "{tab:?}");
         }
+    }
+
+    #[test]
+    fn a_person_at_two_standings_has_a_row_of_their_own_under_each() {
+        let mut view = fixtures::view();
+        let review = &mut view.people[1].sessions[1];
+        assert_eq!(review.id, session_id("review"));
+        review.standing = Standing::Known;
+        let tree = build(&view, Tab::Contacts, now());
+        let trusted = tree.position(&user(Standing::Trusted, "Maki")).unwrap();
+        let known = tree.position(&user(Standing::Known, "Maki")).unwrap();
+        assert_ne!(tree.row(trusted).label, tree.row(known).label);
+        let keys: HashSet<&RowKey> = tree.0.iter().map(|row| &row.key).collect();
+        let labels: HashSet<&str> = tree.0.iter().map(|row| row.label.as_str()).collect();
+        assert_eq!(keys.len(), tree.0.len());
+        assert_eq!(labels.len(), tree.0.len());
     }
 
     #[test]
