@@ -1741,9 +1741,9 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
             assert_eq!(lines.len(), 1);
             assert!(lines[0].starts_with("cdcdcdcd: "), "{}", lines[0]);
             let became = match (reason, path) {
-                (_, RefusalPath::Link) => "refused on its link",
+                (_, RefusalPath::Link) => "refused on its connection",
                 (RefusalReason::RateLimited, RefusalPath::Filed(PeerVia::StoreAndForward)) => {
-                    "arrived store-and-forward, the sender is told once an hour"
+                    "arrived through a mailbox server, the sender is told once an hour"
                 }
                 (_, RefusalPath::Filed(_)) => "filed in the inbox",
             };
@@ -1764,7 +1764,7 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
             &first
         ),
         [
-            "alice: over the hourly message limit, refused on its link; further rate_limited refusals from this session are folded for the hour"
+            "alice: over the hourly message limit, refused on its connection; further rate_limited refusals from this session are folded for the hour"
         ]
     );
     assert_eq!(
@@ -1775,7 +1775,7 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
             &first
         ),
         [
-            "alice: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour"
+            "alice: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour"
         ]
     );
     assert_eq!(
@@ -1786,7 +1786,7 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
             &first
         ),
         [
-            "alice: already has a message with the envoy, refused on its link; further peer_concurrency refusals from this session are folded for the hour"
+            "alice: already has a message with the envoy, refused on its connection; further peer_concurrency refusals from this session are folded for the hour"
         ]
     );
 }
@@ -1954,7 +1954,7 @@ async fn the_message_provider_throttles_the_third_message_in_an_hour_per_identit
     assert_eq!(
         pushed[0].text.plain(),
         format!(
-            "{a8} / {a_dest8}: over the hourly message limit, refused on its link; further rate_limited refusals from this session are folded for the hour"
+            "{a8} / {a_dest8}: over the hourly message limit, refused on its connection; further rate_limited refusals from this session are folded for the hour"
         )
     );
     assert_eq!(pushed[0].origin, Origin::Peer(a8.to_string()));
@@ -2744,17 +2744,17 @@ fn a_store_and_forward_refusal_is_answered_once_per_identity_per_reason_per_hour
         texts,
         [
             format!(
-                "{} / {}: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
+                "{} / {}: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
                 short(&a),
                 short(&a_instance)
             ),
             format!(
-                "{} / {}: over the hourly message limit, refused on its link; further rate_limited refusals from this session are folded for the hour",
+                "{} / {}: over the hourly message limit, refused on its connection; further rate_limited refusals from this session are folded for the hour",
                 short(&b),
                 short(&b_instance)
             ),
             format!(
-                "{} / {}: over the hourly message limit; arrived store-and-forward, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
+                "{} / {}: over the hourly message limit; arrived through a mailbox server, the sender is told once an hour; further rate_limited refusals from this session are folded for the hour",
                 short(&c),
                 short(&c_instance)
             ),
@@ -7944,7 +7944,7 @@ async fn start_and_stop_log_node_lifecycle_and_fire_the_mesh_hooks() {
     let hash = runtime.destination_hash().await;
     let interface = runtime.interfaces().remove(0);
     assert!(
-        interface.starts_with("local rnsd at 127.0.0.1:"),
+        interface.starts_with("mesh service at 127.0.0.1:"),
         "{interface}"
     );
     let private_hex = runtime.private_key_hex();
@@ -8054,6 +8054,7 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: destination.clone(),
+            heard: false,
         }
     );
     let envs = one_fire(&sink, HookEvent::MeshMessageFailed);
@@ -8086,6 +8087,7 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: "not-a-hash".to_string(),
+            heard: true,
         }
     );
     let envs = one_fire(&sink, HookEvent::MeshMessageFailed);
@@ -8119,12 +8121,33 @@ async fn send_peer_to_an_untrusted_destination_fires_message_failed_without_the_
         err,
         SendError::NotTrusted {
             destination: destination.clone(),
+            heard: false,
         }
     );
     assert!(
         sink.drain().is_empty(),
         "a bulletin's fan-out reports through mesh.bulletin.sent alone"
     );
+    runtime.shutdown().await.unwrap();
+    started.relay_handle.abort();
+}
+
+/// A value that is not a session hash names no session that could be heard, so its
+/// refusal does not say to wait until it has been.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_send_to_a_value_that_is_not_a_hash_gets_no_not_heard_advice() {
+    let started = started_runtime("node-send-not-a-hash").await;
+    let runtime = &started.runtime;
+    let message = OutboundPeer::new(PeerKind::Message, "hello", None, None, None).unwrap();
+
+    let err = runtime
+        .send_peer("not-a-hash", &message)
+        .await
+        .unwrap_err()
+        .to_string();
+
+    assert!(!err.contains("has not been heard"), "{err}");
     runtime.shutdown().await.unwrap();
     started.relay_handle.abort();
 }
@@ -8958,6 +8981,118 @@ mod first_contact_tests {
         pair.stop().await;
     }
 
+    /// An identity trusted for all destinations that A's is not, so the trust list's
+    /// general rule would ask the mesh for any unheard session.
+    const OTHER_IDENTITY: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+
+    async fn reply_to_a(pair: &LateJoiner, proven: &str) -> Result<SendOutcome, SendError> {
+        let message = OutboundPeer::new(PeerKind::Message, "reply", None, None, None).unwrap();
+        pair.b
+            .runtime
+            .send_peer_reply(&pair.to_a, proven, &message)
+            .await
+    }
+
+    fn b_trusts_other_identity(pair: &LateJoiner) {
+        pair.b
+            .runtime
+            .trust()
+            .trust_identity(
+                pair.slot_b.as_ref(),
+                OTHER_IDENTITY,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+    }
+
+    /// A reply to a sender B has no row for asks the mesh for it when the identity its
+    /// message proved is trusted there, and is delivered.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_an_unheard_sender_asks_for_its_proven_identity_and_is_delivered() {
+        let pair = LateJoiner::start("first-contact-reply").await;
+        trust_both_ways(&pair);
+
+        let outcome = reply_to_a(&pair, &pair.identity_of_a()).await;
+
+        assert!(outcome.is_ok(), "the reply reached A: {outcome:?}");
+        assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+        assert_eq!(messages_sent_by_b(&pair).len(), 1);
+        pair.stop().await;
+    }
+
+    /// The proven identity, not the trust list's general rule, decides whether a reply
+    /// may ask for an unheard sender. The relay answers any path request with A's
+    /// announce, so B still lacking A shows none was sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_an_unheard_sender_whose_identity_is_not_trusted_asks_for_nothing() {
+        let pair = LateJoiner::start("first-contact-reply-untrusted").await;
+        b_trusts_other_identity(&pair);
+        assert!(pair.b.runtime.trust().may_be_asked_for(&pair.to_a));
+
+        let outcome = reply_to_a(&pair, &pair.identity_of_a()).await;
+
+        assert_eq!(
+            outcome.err(),
+            Some(SendError::NotTrusted {
+                destination: pair.to_a.clone(),
+                heard: false,
+            })
+        );
+        pair.assert_b_lacks_a().await;
+        assert!(messages_sent_by_b(&pair).is_empty());
+        pair.stop().await;
+    }
+
+    /// A row whose identity is not the one the replied-to message proved is refused,
+    /// though that row's identity is trusted.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_whose_row_belongs_to_another_identity_is_refused() {
+        let pair = LateJoiner::start("first-contact-reply-mismatch").await;
+        trust_both_ways(&pair);
+        b_trusts_other_identity(&pair);
+        pair.b
+            .runtime
+            .peer_asking_if_unheard(&pair.to_a)
+            .await
+            .unwrap();
+
+        let outcome = reply_to_a(&pair, OTHER_IDENTITY).await;
+
+        assert_eq!(
+            outcome.err(),
+            Some(SendError::NotTrusted {
+                destination: pair.to_a.clone(),
+                heard: true,
+            })
+        );
+        assert!(messages_sent_by_b(&pair).is_empty());
+        pair.stop().await;
+    }
+
+    /// Trust is judged when the reply goes, not when the message was admitted: a
+    /// sender untrusted in between gets no reply, and is not asked for.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_reply_to_a_sender_untrusted_since_its_message_was_admitted_is_not_sent() {
+        let pair = LateJoiner::start("first-contact-reply-revoked").await;
+        trust_both_ways(&pair);
+        pair.b
+            .runtime
+            .trust()
+            .untrust_identity(pair.slot_b.as_ref(), &pair.identity_of_a(), false)
+            .unwrap();
+
+        let outcome = reply_to_a(&pair, &pair.identity_of_a()).await;
+
+        assert!(
+            matches!(outcome, Err(SendError::NotTrusted { .. })),
+            "{outcome:?}"
+        );
+        pair.assert_b_lacks_a().await;
+        assert!(messages_sent_by_b(&pair).is_empty());
+        pair.stop().await;
+    }
+
     /// B trusts A's identity for all destinations and A trusts B, so a send from B
     /// is taken as soon as it links. B files A from an answered path request and A
     /// has served B nothing, which admits no background card fetch, so no fetch's
@@ -9016,7 +9151,7 @@ mod first_contact_tests {
         let outcome = pair
             .b
             .runtime
-            .send_peer_foreground(&pair.to_a, &message, first_contact)
+            .send_peer_foreground(&pair.to_a, &message, first_contact, None)
             .await;
         assert!(outcome.is_ok(), "the send reached A: {outcome:?}");
         let sent = messages_sent_by_b(&pair);
@@ -9050,7 +9185,7 @@ mod first_contact_tests {
         let outcome = pair
             .b
             .runtime
-            .send_peer_foreground(&pair.to_a, &message, first_contact)
+            .send_peer_foreground(&pair.to_a, &message, first_contact, None)
             .await
             .expect("the link asked for the expired path and reached A");
         assert_eq!(outcome.via, PeerVia::Direct);
@@ -9955,7 +10090,7 @@ async fn a_lend_whose_send_fails_takes_the_grant_back() {
     let first_contact = false;
 
     let err = runtime
-        .send_peer_lending_reference(&destination, &message, first_contact)
+        .send_peer_lending_reference(&destination, &message, first_contact, None)
         .await
         .unwrap_err()
         .to_string();
@@ -9963,7 +10098,8 @@ async fn a_lend_whose_send_fails_takes_the_grant_back() {
     assert_eq!(
         err,
         SendError::NotTrusted {
-            destination: destination.clone()
+            destination: destination.clone(),
+            heard: false,
         }
         .to_string()
     );
@@ -10159,11 +10295,11 @@ async fn a_propagation_node_is_labelled_by_its_short_hash_and_whether_it_is_conf
     let runtime = &started.runtime;
     assert_eq!(
         runtime.propagation_node_label(pinned),
-        "propagation node 9af2fd91 (configured)"
+        "mailbox server 9af2fd91 (configured)"
     );
     assert_eq!(
         runtime.propagation_node_label(&"ab".repeat(16)),
-        "propagation node abababab"
+        "mailbox server abababab"
     );
     runtime.shutdown().await.unwrap();
 }
@@ -10389,7 +10525,7 @@ async fn a_configured_rnsd_port_joins_the_shared_instance_over_loopback_tcp() {
     let runtime = result.expect("the node joins the shared instance on the configured port");
     assert_eq!(
         runtime.interfaces(),
-        vec![format!("local rnsd at 127.0.0.1:{}", relay.port)]
+        vec![format!("mesh service at 127.0.0.1:{}", relay.port)]
     );
     runtime.shutdown().await.unwrap();
     relay.stop().await;
@@ -10660,12 +10796,12 @@ async fn start_fails_naming_the_unreachable_local_rnsd() {
 
     assert!(
         err.starts_with(&format!(
-            "Local rnsd at 127.0.0.1:{port} is not reachable: "
+            "The mesh service at 127.0.0.1:{port} is not reachable: "
         )),
         "{err}"
     );
     assert!(
-        err.ends_with("This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd."),
+        err.ends_with("This session cannot join the mesh until the mesh service answers there; start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
         "{err}"
     );
     let instance_id = session.mesh_instance_id().unwrap();
@@ -10850,12 +10986,17 @@ async fn start_fails_with_one_next_step_when_the_local_rnsd_is_not_listening() {
         .to_string();
 
     let reason = err
-        .strip_prefix(&format!("Local rnsd at {endpoint} is not reachable: "))
+        .strip_prefix(&format!(
+            "The mesh service at {endpoint} is not reachable: "
+        ))
         .and_then(|rest| rest.split_once(". This session cannot join"))
         .map(|(reason, _)| reason)
         .unwrap_or_else(|| panic!("{err}"));
     assert!(names_nothing_listening(reason, &endpoint), "{err}");
-    assert!(err.ends_with("start rnsd or fix mesh.rnsd."), "{err}");
+    assert!(
+        err.ends_with("start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
+        "{err}"
+    );
     assert!(!err.contains("Nothing is listening on"), "{err}");
     let metrics = tokio::runtime::Handle::current().metrics();
     wait_until("the transport's tasks to exit", || {
@@ -10878,7 +11019,7 @@ async fn a_local_row_follows_the_events_from_connected_to_lost_and_back() {
     install_log_collector();
     let (port, socket) = held_port().await;
     let endpoint = local_endpoint(port);
-    let label = format!("local rnsd at {endpoint}");
+    let label = format!("mesh service at {endpoint}");
     let connected_line = format!("Mesh interface {label} connected");
     let connects_told = || {
         info_snapshot()
@@ -10909,7 +11050,7 @@ async fn a_local_row_follows_the_events_from_connected_to_lost_and_back() {
 
     stub.abort();
     let lost = InterfaceState::Disconnected {
-        reason: "rnsd closed the socket".to_string(),
+        reason: "the mesh service closed the connection".to_string(),
     };
     wait_for_state(&runtime, 0, "the local row to report the drop", |state| {
         *state == lost
@@ -10938,11 +11079,11 @@ async fn a_local_row_follows_the_events_from_connected_to_lost_and_back() {
         told,
         [
             format!(
-                "[mesh:relay] Lost the local rnsd ({endpoint}); redialing every {} s. Other sessions read \"no route\" until it is back.",
+                "[mesh:relay] Lost the mesh service ({endpoint}); redialing every {} s. Other sessions cannot reach this one until it is back.",
                 LOCAL_RECONNECT_WAIT.as_secs()
             ),
             format!(
-                "[mesh:relay] Back on the local rnsd ({endpoint}); this session announced again, and routes return as other sessions announce or when you address one."
+                "[mesh:relay] Back on the mesh service ({endpoint}); this session is online again, and other sessions become reachable as they come online or when you address one."
             ),
         ],
         "the first connect and the redials tell nothing; the loss and the return once each"
@@ -10968,7 +11109,7 @@ async fn a_local_only_node_with_rnsd_listening_is_connected_at_start() {
     install_log_collector();
     let (port, socket) = held_port().await;
     let endpoint = local_endpoint(port);
-    let label = format!("local rnsd at {endpoint}");
+    let label = format!("mesh service at {endpoint}");
     let stub = serve_local_stub(&endpoint, socket).await;
     let TestNodeHandle {
         tmp: _tmp,
@@ -11038,7 +11179,7 @@ async fn a_local_rnsd_that_drops_the_client_at_once_starts_connected_then_reads_
     install_log_collector();
     let (port, socket) = held_port().await;
     let endpoint = local_endpoint(port);
-    let label = format!("local rnsd at {endpoint}");
+    let label = format!("mesh service at {endpoint}");
     let connected_line = format!("Mesh interface {label} connected");
     let connects_told = || {
         info_snapshot()
@@ -11091,11 +11232,11 @@ async fn a_local_rnsd_that_drops_the_client_at_once_starts_connected_then_reads_
         warn_snapshot()
     );
     let lost_told = format!(
-        "[mesh:relay] Lost the local rnsd ({endpoint}); redialing every {} s. Other sessions read \"no route\" until it is back.",
+        "[mesh:relay] Lost the mesh service ({endpoint}); redialing every {} s. Other sessions cannot reach this one until it is back.",
         LOCAL_RECONNECT_WAIT.as_secs()
     );
     let back_told = format!(
-        "[mesh:relay] Back on the local rnsd ({endpoint}); this session announced again, and routes return as other sessions announce or when you address one."
+        "[mesh:relay] Back on the mesh service ({endpoint}); this session is online again, and other sessions become reachable as they come online or when you address one."
     );
     let told: Vec<String> = notifier
         .received()
@@ -11153,7 +11294,10 @@ async fn a_local_rnsd_that_resets_the_stream_reads_lost_with_the_reset() {
         reason: disconnect_sentence(DisconnectReason::Reset),
     };
     assert_eq!(states_of(&runtime)[0].1, lost);
-    assert_ne!(lost.to_string(), "lost, retrying: rnsd closed the socket");
+    assert_ne!(
+        lost.to_string(),
+        "lost, retrying: the mesh service closed the connection"
+    );
     assert!(slot.stop().await.unwrap());
 }
 
@@ -11190,12 +11334,14 @@ async fn a_local_only_start_is_refused_on_the_first_dial_failure_not_the_timeout
         "the refusal waits for the first dial failure, not connect_timeout ({connect_timeout:?}); took {elapsed:?}"
     );
     let reason = err
-        .strip_prefix(&format!("Local rnsd at {endpoint} is not reachable: "))
+        .strip_prefix(&format!(
+            "The mesh service at {endpoint} is not reachable: "
+        ))
         .and_then(|rest| rest.split_once(". This session cannot join"))
         .map(|(reason, _)| reason)
         .unwrap_or_else(|| panic!("{err}"));
     assert!(names_nothing_listening(reason, &endpoint), "{err}");
-    let label = format!("local rnsd at {endpoint}");
+    let label = format!("mesh service at {endpoint}");
     assert!(
         !info_snapshot()
             .iter()
@@ -12371,7 +12517,7 @@ async fn an_rnsd_restart_inside_the_floor_leaves_both_nodes_reachable_within_sec
     rnsd.serve_as_shared_instance().await;
     let port = rnsd.port;
     let back_line = format!(
-        "[mesh:relay] Back on the local rnsd ({});",
+        "[mesh:relay] Back on the mesh service ({});",
         local_endpoint(port)
     );
     let mut announces = rnsd.announces().await;
@@ -12881,15 +13027,15 @@ mod upstream_greeting_tests {
     fn the_upstream_and_network_lines_read_in_full() {
         assert_eq!(
             upstream_line(&reconnected(), &ReconnectGreeting::Announced).unwrap(),
-            "TCPInterface[Team Relay/192.168.0.84:4244] reconnected upstream; announced so other sessions can find this one again"
+            "TCPInterface[Team Relay/192.168.0.84:4244] reconnected upstream; this session showed itself online again so other sessions can find it"
         );
         assert_eq!(
             upstream_line(&moved(), &ReconnectGreeting::Announced).unwrap(),
-            "This host's network changed; announced so other sessions can find this one again"
+            "This host's network changed; this session showed itself online again so other sessions can find it"
         );
         assert_eq!(
             upstream_line(&moved(), &ReconnectGreeting::PastCap).unwrap(),
-            "This host's network changed; this session already sent its 8 greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now"
+            "This host's network changed; this session already sent its 8 greetings for this hour, so it waits for its next heartbeat, within about an hour, to show itself online; .mesh off then .mesh on does it now"
         );
         let failed = upstream_line(
             &reconnected(),
@@ -12898,7 +13044,7 @@ mod upstream_greeting_tests {
         .unwrap();
         assert_eq!(
             failed,
-            "TCPInterface[Team Relay/192.168.0.84:4244] reconnected upstream, but announcing failed; the next heartbeat will announce this session (details in the log)."
+            "TCPInterface[Team Relay/192.168.0.84:4244] reconnected upstream, but showing this session online failed; the next heartbeat will try again (details in the log)."
         );
         assert!(upstream_line(&moved(), &ReconnectGreeting::NodeDoesNotAnnounce).is_none());
         for change in [reconnected(), moved()] {
@@ -12988,8 +13134,7 @@ mod upstream_greeting_tests {
             )
             .await;
 
-            let line =
-                "This host's network changed; announced so other sessions can find this one again";
+            let line = "This host's network changed; this session showed itself online again so other sessions can find it";
             if announce {
                 wait_until("the one greeting line", || {
                     notifier.lines().iter().any(|text| text.ends_with(line))
@@ -13049,8 +13194,7 @@ mod upstream_greeting_tests {
         greet_upstream_change(&runtime, &slot, &mut reconnects, &mut moves, &moved()).await;
         assert_eq!(announces_since(past, &hash8), 0, "past the move budget");
 
-        let moved_line =
-            "This host's network changed; announced so other sessions can find this one again";
+        let moved_line = "This host's network changed; this session showed itself online again so other sessions can find it";
         wait_until("every move line", || {
             notifier
                 .lines()
@@ -13394,7 +13538,7 @@ mod lan_silent_note_tests {
     fn the_note_points_at_the_deployment_page_section() {
         assert_eq!(
             LAN_SILENT_NOTE,
-            "No one heard yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a TCP relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent."
+            "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent."
         );
     }
 }
@@ -13415,7 +13559,7 @@ async fn start_joins_only_the_configured_relay() {
 
     assert_eq!(
         runtime.interfaces(),
-        vec![format!("local rnsd at 127.0.0.1:{}", addr.port())]
+        vec![format!("mesh service at 127.0.0.1:{}", addr.port())]
     );
     let instance_id = runtime.instance_id().await;
     assert_eq!(session.mesh_instance_id(), Some(instance_id.as_str()));
@@ -15191,6 +15335,52 @@ mod own_session_rows_tests {
             runtime.contact(&destination, AskPolicy::HumanTyped).await,
             Err(ContactRefusal::NotTrusted)
         ));
+        runtime.shutdown().await.unwrap();
+    }
+
+    /// A model may ask the network for an unheard session of yours only while the
+    /// registry lists it as running: a gone one's tombstone and an unlisted destination
+    /// are refused as before, and a typed contact is decided as it always was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_asks_for_an_unheard_own_session_only_while_it_runs() {
+        use crate::mesh::AskRefusal;
+
+        let started = started_runtime("node-ask-own-running-session").await;
+        let runtime = &started.runtime;
+        let [running, gone, unlisted] = [0x41, 0x42, 0x43].map(|byte| hex_lower(&[byte; 16]));
+        instances::register(
+            &runtime.cache_dir,
+            &fresh_instance_id(),
+            instances::InstanceRow::started_now(running.clone(), "desk".to_string(), None),
+        );
+        instances::register(
+            &runtime.cache_dir,
+            &fresh_instance_id(),
+            instances::InstanceRow {
+                gone_at: Some(SystemTime::now()),
+                ..instances::InstanceRow::started_now(gone.clone(), "old".to_string(), None)
+            },
+        );
+
+        assert_eq!(runtime.ask_refusal(AskPolicy::ModelCalled, &running), None);
+        for refused in [&gone, &unlisted] {
+            assert_eq!(
+                runtime.ask_refusal(AskPolicy::ModelCalled, refused),
+                Some(AskRefusal::NoGrant),
+                "{refused}"
+            );
+            assert!(matches!(
+                runtime.contact(refused, AskPolicy::ModelCalled).await,
+                Err(ContactRefusal::NotTrusted)
+            ));
+            assert!(runtime.peers().get(refused).is_none());
+        }
+        for destination in [&running, &gone, &unlisted] {
+            assert_eq!(
+                runtime.ask_refusal(AskPolicy::HumanTyped, destination),
+                AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), destination)
+            );
+        }
         runtime.shutdown().await.unwrap();
     }
 }
@@ -17385,11 +17575,11 @@ fn the_announce_timeouts_print_the_announce_stamp_grace() {
     assert_eq!(ANNOUNCE_STAMP_GRACE, Duration::from_secs(30));
     let code = node_module_code();
     let roots: Vec<&Path> = code.iter().map(|(path, _)| path.as_path()).collect();
-    let restart = "\"The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh\"";
+    let restart = "\"The mesh transport did not show session address {} online within {}s; run `.mesh off` and then `.mesh on` to restart the mesh\"";
     for (function, template) in [
         (
             "start",
-            "\"The mesh session's first announce for destination {} was not sent within {}s\"",
+            "\"The mesh session did not show session address {} online within {}s\"",
         ),
         ("announce_now", restart),
         ("announce_on_connect", restart),

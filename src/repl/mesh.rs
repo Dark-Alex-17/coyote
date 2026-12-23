@@ -653,7 +653,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh config rotate-identity [--dry-run|--confirm rotate-<key-short>]",
         flags: &["--dry-run", "--confirm"],
         refused_flags: &["--yes"],
-        summary: "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
+        summary: "Get a new user ID while the mesh is off; everyone who trusted you must trust you again",
         note: Some(
             "Your user ID changes with the key: everyone who trusted you must trust you again, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
         ),
@@ -1153,6 +1153,7 @@ mod peer_side_refusal_tests {
         let untrusted = quoted_send_failure(
             SendError::NotTrusted {
                 destination: destination.clone(),
+                heard: true,
             }
             .into(),
             "Ann / laptop",
@@ -4550,9 +4551,9 @@ mod tests {
     pub(super) const INFO_SNAPSHOT: &str = r#"┌───────────────────┬────────────────────────────┐
 │ key               ┆ value                      │
 ╞═══════════════════╪════════════════════════════╡
-│ user hash         ┆ <user hash>                │
+│ user ID           ┆ <user ID>                  │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ session hash      ┆ <session hash>             │
+│ session address   ┆ <session address>          │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ session id        ┆ <session id>               │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
@@ -4560,7 +4561,7 @@ mod tests {
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ joined            ┆ <age>                      │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
-│ last announce     ┆ <age> (next in <span>)     │
+│ last seen         ┆ <age> (next in <span>)     │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
 │ envoy memory      ┆ 0 conversations, 0 users   │
 ├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤
@@ -5997,7 +5998,7 @@ mod tests {
                 assert!(has_info_row(&out, present), "no {present} row: {out}");
             }
             assert_eq!(info_row(&out, "rnsd.instance"), "default", "{out}");
-            for absent in ["node", "joined", "last announce", "selection", "rnsd"] {
+            for absent in ["node", "joined", "last seen", "selection", "rnsd"] {
                 assert!(
                     !has_info_row(&out, absent),
                     "a {absent} row while off: {out}"
@@ -6028,7 +6029,7 @@ mod tests {
             assert_eq!(lines[0], "mesh: off - .mesh on joins", "{out}");
             assert_eq!(
                 info_row(&out, "reach"),
-                "via rnsd at 127.0.0.1:4242 - rnstatus shows what it reaches",
+                "via the mesh service at 127.0.0.1:4242 - rnstatus shows what it reaches",
                 "{out}"
             );
             assert_eq!(info_row(&out, "rnsd.port"), "4242", "{out}");
@@ -6728,7 +6729,7 @@ mod tests {
                 let mut ctx = fresh();
                 let err = err_of(&mut ctx, ".mesh on");
                 assert!(
-                    err.contains("through the local rnsd at "),
+                    err.contains("through the mesh service at "),
                     "the question is missing: {err}"
                 );
                 assert!(err.contains("--yes"), "{err}");
@@ -7395,19 +7396,19 @@ mod tests {
             ),
             (
                 "config",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "config help",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "config --help",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "help config",
-                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
+                "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
                 "on --help",
@@ -7559,7 +7560,7 @@ mod tests {
             ),
             (
                 "config rotate-identity --help",
-                "12c99fa45adf5c85073665a35ab9cc28c8e206a29ef67f2d83b934ad5a0c03ae",
+                "49a19f246e9d49b459cca8d55e9f4244e7c74442501729ee2b4a4cedceb949fb",
             ),
             (
                 "session",
@@ -7652,13 +7653,13 @@ mod tests {
                 run_async(out_of(&mut ctx, ".mesh config")).unwrap(),
                 [
                     "config: Show your mesh settings and replace your user ID",
-                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────┐",
-                    "│ command                      ┆ what it does                                                                               │",
-                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════════╡",
-                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                                │",
-                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ .mesh config rotate-identity ┆ Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one │",
-                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────────┘",
+                    "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ command                      ┆ what it does                                                                           │",
+                    "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ .mesh config show            ┆ Show the mesh settings and this session's place on the mesh                            │",
+                    "├╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ .mesh config rotate-identity ┆ Get a new user ID while the mesh is off; everyone who trusted you must trust you again │",
+                    "└──────────────────────────────┴────────────────────────────────────────────────────────────────────────────────────────┘",
                     "`.mesh config <command> --help` shows a command's usage.",
                     "",
                     "What the words mean:",
@@ -8409,10 +8410,10 @@ mod tests {
             );
             let out = stdout_lines().join("\n");
             assert!(
-                out.contains(&format!("Rotated your mesh key: {old} -> {now}.")),
+                out.contains(&format!("Rotated your user ID: {old} -> {now}.")),
                 "{out}"
             );
-            assert!(out.contains("Predecessors recorded: 1."), "{out}");
+            assert!(out.contains("Earlier user IDs recorded: 1."), "{out}");
             assert!(out.contains(".mesh on"), "{out}");
             assert!(out.contains("other users must trust it again"), "{out}");
         }
@@ -8464,7 +8465,7 @@ mod tests {
 
             let err = err_of(&mut ctx, ".mesh config rotate-identity");
 
-            assert!(err.contains("No mesh identity"), "{err}");
+            assert!(err.contains("No mesh user ID"), "{err}");
             assert!(err.contains(".mesh on"), "{err}");
             assert!(!guard.path.join("mesh").exists());
         }
@@ -8518,7 +8519,7 @@ mod tests {
                 let out = stdout_lines().join("\n");
                 assert!(
                     out.contains(&format!(
-                        "Trusted the new key {} as \"this node\", so your sessions on this config dir can message each other.",
+                        "Trusted the new user ID {} as \"this node\", so your sessions on this config dir can message each other.",
                         short(&new)
                     )),
                     "{out}"
@@ -8615,7 +8616,7 @@ mod tests {
                 let (dry_run, out) = rotate_twice(&mut ctx, &old);
 
                 assert!(
-                    dry_run.contains("retires the old key's \"this node\" grant"),
+                    dry_run.contains("retires the old user ID's \"this node\" grant"),
                     "{dry_run}"
                 );
                 let new = current();
@@ -8635,7 +8636,7 @@ mod tests {
                 );
                 assert!(
                     out.contains(&format!(
-                        "Retired the old key's \"this node\" grant and trusted the new key {} as \"this node\" in its place",
+                        "Retired the old user ID's \"this node\" grant and trusted the new user ID {} as \"this node\" in its place",
                         short(&new)
                     )),
                     "{out}"
@@ -8659,10 +8660,13 @@ mod tests {
 
                 let (dry_run, out) = rotate_twice(&mut ctx, &old);
 
-                assert!(dry_run.contains("does not trust the new key"), "{dry_run}");
+                assert!(
+                    dry_run.contains("does not trust the new user ID"),
+                    "{dry_run}"
+                );
                 assert!(dry_run.contains(".mesh access trust user"), "{dry_run}");
                 assert!(
-                    dry_run.contains("because the old key holds no \"this node\" grant; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new hash the rotation prints>"),
+                    dry_run.contains("because the old user ID holds no \"this node\" grant; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new user ID the rotation prints>"),
                     "{dry_run}"
                 );
                 let new = current();
@@ -8708,7 +8712,7 @@ mod tests {
                 assert!(out.contains("the trust list could not be read ("), "{out}");
                 assert!(
                     out.contains(&format!(
-                        "so rotating will not move the \"this node\" grant; fix or move {}, and after rotating run .mesh on, then .mesh access trust user <the new hash the rotation prints>",
+                        "so rotating will not move the \"this node\" grant; fix or move {}, and after rotating run .mesh on, then .mesh access trust user <the new user ID the rotation prints>",
                         trust_path.display()
                     )),
                     "{out}"
@@ -8760,12 +8764,12 @@ mod tests {
                 };
                 assert_eq!(
                     rotation_self_trust_preview(blocked_old),
-                    "your own trust list keeps its entries and does not trust the new key, because the old key is blocked on it and so holds no \"this node\" grant to move; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new hash the rotation prints>"
+                    "your own trust list keeps its entries and does not trust the new user ID, because the old user ID is blocked on it and so holds no \"this node\" grant to move; to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new user ID the rotation prints>"
                 );
                 assert_eq!(
                     rotated_self_trust_text(&new, blocked_old),
                     format!(
-                        "The new key abababab is not trusted, because the old key was blocked on your trust list and so held no \"this node\" grant to move. To let your sessions on this config dir message each other, run .mesh on, then .mesh access trust user {new}."
+                        "The new user ID abababab is not trusted, because the old user ID was blocked on your trust list and so held no \"this node\" grant to move. To let your sessions on this config dir message each other, run .mesh on, then .mesh access trust user {new}."
                     )
                 );
                 let never_seeded = SelfTrustRotation {
@@ -8776,11 +8780,11 @@ mod tests {
                 };
                 assert_eq!(
                     rotation_self_trust_preview(never_seeded),
-                    "your own trust list keeps its entries and trusts the new key as \"this node\", so your sessions on this config dir can message each other"
+                    "your own trust list keeps its entries and trusts the new user ID as \"this node\", so your sessions on this config dir can message each other"
                 );
                 assert_eq!(
                     rotated_self_trust_text(&new, never_seeded),
-                    "Trusted the new key abababab as \"this node\", so your sessions on this config dir can message each other."
+                    "Trusted the new user ID abababab as \"this node\", so your sessions on this config dir can message each other."
                 );
                 assert_eq!(
                     rotated_self_trust_text(
@@ -8792,7 +8796,7 @@ mod tests {
                             blocked_new: false,
                         }
                     ),
-                    "Retired the old key's \"this node\" grant; the new key abababab already held a grant for every session, so your sessions on this config dir can message each other."
+                    "Retired the old user ID's \"this node\" grant; the new user ID abababab already held a grant for every session, so your sessions on this config dir can message each other."
                 );
             }
 
@@ -8811,12 +8815,12 @@ mod tests {
                     );
                     assert!(
                         text.contains(&format!(
-                            "new key abababab is blocked on your trust list, so it was not trusted. To let your sessions on this config dir message each other, run .mesh on, then .mesh access unblock user {new} --yes and .mesh access trust user {new}."
+                            "new user ID abababab is blocked on your trust list, so it was not trusted. To let your sessions on this config dir message each other, run .mesh on, then .mesh access unblock user {new} --yes and .mesh access trust user {new}."
                         )),
                         "{text}"
                     );
                     assert_eq!(
-                        text.starts_with("Retired the old key's \"this node\" grant"),
+                        text.starts_with("Retired the old user ID's \"this node\" grant"),
                         retired,
                         "{text}"
                     );
@@ -11296,7 +11300,7 @@ mod tests {
                     );
                     assert_eq!(row("session id"), runtime.current_instance_id(), "{out}");
                     assert_eq!(
-                        row("session hash"),
+                        row("session address"),
                         runtime.current_destination_hash(),
                         "{out}"
                     );
@@ -11311,7 +11315,9 @@ mod tests {
                     assert!(has_info_row(&out, "joined"), "{out}");
                     assert_eq!(
                         row("reach"),
-                        format!("via rnsd at 127.0.0.1:{port} - rnstatus shows what it reaches"),
+                        format!(
+                            "via the mesh service at 127.0.0.1:{port} - rnstatus shows what it reaches"
+                        ),
                         "reach follows the node's own interfaces: {out}"
                     );
                     assert!(!has_info_row(&out, "selection"), "{out}");
@@ -11324,7 +11330,7 @@ mod tests {
                         .into_iter()
                         .map(|row| (row[0].clone(), row[1].clone()))
                         .collect();
-                    let first = rows.iter().position(|(key, _)| key == "user hash").unwrap();
+                    let first = rows.iter().position(|(key, _)| key == "user ID").unwrap();
                     let last = rows
                         .iter()
                         .rposition(|(key, _)| key.starts_with("propagation_nodes"))
@@ -11334,12 +11340,12 @@ mod tests {
                         .iter()
                         .map(|(key, value)| {
                             let value = match key.as_str() {
-                                "user hash" => "<user hash>".to_string(),
-                                "session hash" => "<session hash>".to_string(),
+                                "user ID" => "<user ID>".to_string(),
+                                "session address" => "<session address>".to_string(),
                                 "session id" => "<session id>".to_string(),
                                 "rnsd" => value.replacen(&live_endpoint, "127.0.0.1:37428", 1),
                                 "joined" => "<age>".to_string(),
-                                "last announce" => "<age> (next in <span>)".to_string(),
+                                "last seen" => "<age> (next in <span>)".to_string(),
                                 _ => value.clone(),
                             };
                             (key.clone(), value)
@@ -11405,7 +11411,7 @@ mod tests {
                     let runtime = started.runtime.clone();
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    assert!(!has_info_row(&out, "earlier user hashes"), "{out}");
+                    assert!(!has_info_row(&out, "earlier user IDs"), "{out}");
                     assert!(!has_info_row(&out, "key changes"), "{out}");
 
                     let path = identity::identity_path();
@@ -11428,7 +11434,7 @@ mod tests {
                     );
 
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    let predecessors = info_row(&out, "earlier user hashes");
+                    let predecessors = info_row(&out, "earlier user IDs");
                     assert!(
                         predecessors
                             .starts_with(&format!("1 (latest {} rotated ", short(&retired))),
@@ -11437,13 +11443,13 @@ mod tests {
                     assert!(predecessors.ends_with("s ago)"), "{out}");
                     assert_eq!(
                         info_row(&out, "key changes"),
-                        "1 session(s) announced under another user's key; see .mesh people list",
+                        "1 session(s) came online under another user ID; see .mesh people list",
                         "{out}"
                     );
 
                     fs::write(identity::predecessors_path(&path), "not json\n").unwrap();
                     let out = out_of(&mut ctx, ".mesh config show").await.unwrap();
-                    let row = info_row(&out, "earlier user hashes");
+                    let row = info_row(&out, "earlier user IDs");
                     assert!(row.starts_with("unreadable: "), "{out}");
                     assert!(row.contains(identity::PREDECESSORS_FILE), "{out}");
                     assert!(
@@ -11476,7 +11482,7 @@ mod tests {
                     };
 
                     let rows = node_fact_rows(&runtime, Ok(&[]), now);
-                    for absent in ["earlier user hashes", "key changes", "node", "selection"] {
+                    for absent in ["earlier user IDs", "key changes", "node", "selection"] {
                         assert!(
                             !keys(&rows).iter().any(|key| key == absent),
                             "a {absent} row with nothing to say: {rows:?}"
@@ -11492,7 +11498,7 @@ mod tests {
                     let rows = node_fact_rows(&runtime, Ok(&retired), now);
                     let predecessors = rows
                         .iter()
-                        .find(|(key, _)| key == "earlier user hashes")
+                        .find(|(key, _)| key == "earlier user IDs")
                         .unwrap_or_else(|| panic!("{rows:?}"));
                     assert!(predecessors.1.starts_with("1 ("), "{rows:?}");
                     assert!(predecessors.1.ends_with("rotated 1m ago)"), "{rows:?}");
@@ -11524,7 +11530,7 @@ mod tests {
                     assert!(key_changes.1.starts_with("1 session(s)"), "{rows:?}");
                     assert!(key_changes.1.ends_with("see .mesh people list"), "{rows:?}");
                     assert!(
-                        !keys(&rows).iter().any(|key| key == "earlier user hashes"),
+                        !keys(&rows).iter().any(|key| key == "earlier user IDs"),
                         "{rows:?}"
                     );
 
@@ -11533,7 +11539,7 @@ mod tests {
                 });
             }
 
-            /// A live node's `joined` row is its age in seconds and its `last announce`
+            /// A live node's `joined` row is its age in seconds and its `last seen`
             /// row is the start announce's age with the first heartbeat tick about an
             /// hour away.
             #[test]
@@ -11550,7 +11556,7 @@ mod tests {
 
                     let joined = info_row(&out, "joined");
                     assert!(joined.ends_with("s ago"), "{out}");
-                    let last = info_row(&out, "last announce");
+                    let last = info_row(&out, "last seen");
                     let (age, next) = last
                         .split_once(" (next in ")
                         .unwrap_or_else(|| panic!("{out}"));
@@ -11574,8 +11580,8 @@ mod tests {
             }
 
             /// When both history rows have something to say they sit where the Commands
-            /// page puts them: `earlier user hashes` right after `user hash`, `key
-            /// changes` right after `last announce`, and the whole fact list reads in the
+            /// page puts them: `earlier user IDs` right after `user ID`, `key
+            /// changes` right after `last seen`, and the whole fact list reads in the
             /// fixed order. A predecessor file that cannot be read is reported in the same
             /// slot, never hidden as if nothing had been retired.
             #[test]
@@ -11620,13 +11626,13 @@ mod tests {
                     assert_eq!(
                         keys(&rows),
                         [
-                            "user hash",
-                            "earlier user hashes",
-                            "session hash",
+                            "user ID",
+                            "earlier user IDs",
+                            "session address",
                             "session id",
                             "rnsd",
                             "joined",
-                            "last announce",
+                            "last seen",
                             "key changes",
                             "envoy memory",
                             "propagation_nodes",
@@ -11640,17 +11646,17 @@ mod tests {
                     );
                     assert_eq!(
                         rows[7].1,
-                        "1 session(s) announced under another user's key; see .mesh people list",
+                        "1 session(s) came online under another user ID; see .mesh people list",
                         "{rows:?}"
                     );
 
                     let unreadable = anyhow!("permission denied");
                     let rows = node_fact_rows(&runtime, Err(&unreadable), now);
-                    assert_eq!(rows[0].0, "user hash", "{rows:?}");
+                    assert_eq!(rows[0].0, "user ID", "{rows:?}");
                     assert_eq!(
                         rows[1],
                         (
-                            "earlier user hashes".to_string(),
+                            "earlier user IDs".to_string(),
                             "unreadable: permission denied".to_string()
                         ),
                         "an unreadable predecessor file is reported in its slot: {rows:?}"
@@ -11708,7 +11714,7 @@ mod tests {
                 );
                 let silent = liveness_rows(future, None, false, now);
                 assert_eq!(silent[0].1, "0s ago", "{silent:?}");
-                assert_eq!(silent[1].1, "never (announce is off)", "{silent:?}");
+                assert_eq!(silent[1].1, "never (`announce` is off)", "{silent:?}");
             }
 
             /// The hidden rows, the `node` row and the `selection` row stay out of the
@@ -11735,12 +11741,12 @@ mod tests {
                     expected.extend(
                         [
                             "reach",
-                            "user hash",
-                            "session hash",
+                            "user ID",
+                            "session address",
                             "session id",
                             "rnsd",
                             "joined",
-                            "last announce",
+                            "last seen",
                             "envoy memory",
                             "propagation_nodes",
                         ]
@@ -13139,11 +13145,14 @@ mod tests {
                     assert!(ctx.app.mesh.get().is_none());
                     assert!(
                         err.contains(&format!(
-                            "Local rnsd at 127.0.0.1:{closed} is not reachable: "
+                            "The mesh service at 127.0.0.1:{closed} is not reachable: "
                         )),
                         "{err}"
                     );
-                    assert!(err.ends_with("start rnsd or fix mesh.rnsd."), "{err}");
+                    assert!(
+                        err.ends_with("start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
+                        "{err}"
+                    );
                     assert!(
                         !stderr_lines()
                             .iter()
@@ -27340,15 +27349,15 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow dlink").await,
-                            "`dlink` is a link to `docs`; share what is under it with `docs/**`, or one file by its path."
+                            "`dlink` is a symlink to `docs`; share what is under it with `docs/**`, or one file by its path."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow dlink/**").await,
-                            "`dlink` is a link to `docs`; name the path through it as `docs/**`."
+                            "`dlink` is a symlink to `docs`; name the path through it as `docs/**`."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny dlink/*.md").await,
-                            "`dlink` is a link to `docs`; name the path through it as `docs/*.md`."
+                            "`dlink` is a symlink to `docs`; name the path through it as `docs/*.md`."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -27387,7 +27396,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`.env` is a link to nothing, so no rule through it can share a file; nothing was written.",
+                                "`.env` is a symlink to nothing, so no rule through it can share a file; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -27400,7 +27409,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`.env` is a link that leaves the share root, so no rule through it can share a file; nothing was written.",
+                                "`.env` is a symlink that leaves the share root, so no rule through it can share a file; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -27428,11 +27437,11 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow readme-link").await,
-                            "`readme-link` is a link to `README.md`; `.mesh files allow README.md` names that file."
+                            "`readme-link` is a symlink to `README.md`; `.mesh files allow README.md` names that file."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny readme-link").await,
-                            "`readme-link` is a link to `README.md`; `.mesh files deny README.md` names that file."
+                            "`readme-link` is a symlink to `README.md`; `.mesh files deny README.md` names that file."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -27885,11 +27894,11 @@ mod tests {
 
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny s").await,
-                            "`s` is a link to `secrets/id_rsa`, which the built-in deny already holds back; nothing to deny."
+                            "`s` is a symlink to `secrets/id_rsa`, which the built-in deny already holds back; nothing to deny."
                         );
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files deny certs/server.pem").await,
-                            "`certs/server.pem` is a link to `docs/a.txt`; `.mesh files deny docs/a.txt` keeps that file back."
+                            "`certs/server.pem` is a symlink to `docs/a.txt`; `.mesh files deny docs/a.txt` keeps that file back."
                         );
                         assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                         assert!(fx.entries().is_empty());
@@ -27925,7 +27934,7 @@ mod tests {
                         ] {
                             assert_eq!(
                                 refusal(&mut fx.ctx, line).await,
-                                "`flink` is a link to the file `docs/a.md`, so nothing is under it; nothing was written.",
+                                "`flink` is a symlink to the file `docs/a.md`, so nothing is under it; nothing was written.",
                                 "{line}"
                             );
                         }
@@ -29034,7 +29043,7 @@ mod tests {
                                     "allow",
                                     "etc/**",
                                     "global",
-                                    "scoped to no user or session (`nobody` is not a user or session hash)"
+                                    "scoped to no user or session (`nobody` is not a user ID or session address)"
                                 ],
                                 ["deny", "secrets/**", "global", ""],
                                 [
@@ -29288,7 +29297,7 @@ mod tests {
                         assert_eq!(
                             footer,
                             [format!(
-                                "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <hash>` to see what one user or session can fetch."
+                                "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <who>` to see what one user or session can fetch."
                             )],
                             "the cap is one plain line under the table: {footer:?}"
                         );
@@ -31701,7 +31710,7 @@ mod tests {
                         assert!(!out.contains('\u{1b}'), "shares: raw escape in: {out:?}");
                         assert!(out.contains("scoped to no user or session"), "{out}");
                         assert!(
-                            out.contains("(`nobody` is not a user or session hash)"),
+                            out.contains("(`nobody` is not a user ID or session address)"),
                             "the text survives, cleaned: {out}"
                         );
 

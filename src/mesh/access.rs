@@ -1144,8 +1144,9 @@ impl AccessSurface for MeshSlot {
             return;
         };
         let destination = destination_hash.to_string();
+        let identity = identity_hash.to_string();
         handle.spawn(async move {
-            if let Err(err) = runtime.send_peer(&destination, &out).await {
+            if let Err(err) = runtime.send_peer_reply(&destination, &identity, &out).await {
                 warn!(
                     "Mesh access {id} from {id8} (instance {dest8}) was granted but the grant could not be sent: {}",
                     redact_hashes(&err.log_text())
@@ -1539,7 +1540,9 @@ impl AccessStore<'_> {
             standing,
             &runtime.part_limits(),
         )?;
-        Ok(runtime.send_peer(&record.peer_destination, &reply).await?)
+        Ok(runtime
+            .send_peer_reply(&record.peer_destination, &record.peer_identity, &reply)
+            .await?)
     }
 
     /// The hook fires here, once the peer has heard the decision, and not before.
@@ -2106,6 +2109,11 @@ mod tests {
     use crate::mesh::test_support::{
         AccessScript, PeerStub, ScriptedAccess, TestNode, derived_sighting, loopback_relay,
         wait_until,
+    };
+    #[cfg(unix)]
+    use crate::mesh::test_support::{
+        StartedRuntime, TransportRelay, closed_port, started_runtime_on, started_session_of,
+        wait_for_peer,
     };
     #[cfg(unix)]
     use crate::mesh::trust::TrustOptions;
@@ -7341,6 +7349,123 @@ mod tests {
         );
         installed.stop().await;
         stub.stop().await;
+    }
+
+    /// Two sessions of one user, trusted to each other only by the self-trust seed. The
+    /// granting node B has let its row for the requester A age out while A still holds
+    /// B's, so only the identity A's request proved lets B's decision reach A.
+    #[cfg(unix)]
+    struct OwnSessionUnheardByB {
+        relay: TransportRelay,
+        a: StartedRuntime,
+        b: StartedRuntime,
+        slot_a: Arc<MeshSlot>,
+        slot_b: Arc<MeshSlot>,
+        to_a: String,
+        to_b: String,
+        identity: String,
+    }
+
+    #[cfg(unix)]
+    impl OwnSessionUnheardByB {
+        async fn start(tag: &str) -> Self {
+            use crate::mesh::PEER_TTL;
+
+            let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
+            let a = started_runtime_on(&format!("{tag}-a"), relay.port).await;
+            let b = started_session_of(&format!("{tag}-b"), relay.port, &a, |_| {}).await;
+            let slot_a = Arc::new(MeshSlot::default());
+            slot_a.install(a.runtime.clone()).unwrap();
+            let slot_b = Arc::new(MeshSlot::default());
+            slot_b.install(b.runtime.clone()).unwrap();
+            let to_a = a.runtime.current_destination_hash();
+            let to_b = b.runtime.current_destination_hash();
+            wait_for_peer(&a.runtime, &to_b).await;
+            wait_for_peer(&b.runtime, &to_a).await;
+            let identity = b.runtime.peers().get(&to_a).unwrap().identity_hash;
+            assert_eq!(
+                b.runtime.peers().sweep(SystemTime::now() + PEER_TTL),
+                std::slice::from_ref(&to_a)
+            );
+            Self {
+                relay,
+                a,
+                b,
+                slot_a,
+                slot_b,
+                to_a,
+                to_b,
+                identity,
+            }
+        }
+
+        fn messages_sent_by_b(&self) -> usize {
+            self.b
+                .runtime
+                .requests_made()
+                .iter()
+                .filter(|(path, _)| path == MESSAGE_PATH)
+                .count()
+        }
+
+        async fn stop(self) {
+            assert!(self.slot_b.stop().await.unwrap());
+            assert!(self.slot_a.stop().await.unwrap());
+            self.relay.stop().await;
+            self.a.relay_handle.abort();
+            self.b.relay_handle.abort();
+        }
+    }
+
+    /// A's access request reaches B over the link and waits on B's owner, who refuses
+    /// it. The refusal goes to A though B holds no row for it: B asks the network for A
+    /// and the reply lands on A's open correlation.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_owners_decision_reaches_an_own_session_the_granter_has_no_row_for() {
+        let pair = OwnSessionUnheardByB::start("access-decision-own-unheard").await;
+        let pending = pair
+            .slot_a
+            .request_access(&pair.to_b, &strings(&["src/x.rs"]), "", None)
+            .await
+            .unwrap();
+        assert_eq!(pending.status, AccessOutcome::Pending);
+        assert!(pair.b.runtime.peers().get(&pair.to_a).is_none());
+
+        let report = pair.slot_b.access().refuse(&pending.id).await;
+
+        let report = report.expect("the refusal reached A");
+        assert_eq!(report.peer_destination, pair.to_a);
+        assert_eq!(report.via, PeerVia::Direct);
+        assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+        wait_until("A to hear the refusal", || {
+            pair.slot_a
+                .correlations()
+                .get(&pending.id)
+                .and_then(|correlation| correlation.reply)
+                .is_some_and(|reply| {
+                    reply.in_reply_to.as_deref() == Some(pending.id.as_str())
+                        && reply.content == "access denied: 1 path"
+                })
+        })
+        .await;
+        pair.stop().await;
+    }
+
+    /// A grant given at once for a stored request goes to A though B holds no row for
+    /// it, sent under the identity the stored request was signed by.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_grant_given_at_once_reaches_an_own_session_the_granter_has_no_row_for() {
+        let pair = OwnSessionUnheardByB::start("access-at-once-own-unheard").await;
+        let request = validate_access("a-1", strings(&["src/x.rs"]), "").unwrap();
+
+        pair.slot_b
+            .settle_granted_at_once(&pair.identity, &pair.to_a, &request, f64::NAN);
+
+        wait_until("B to send A the grant", || pair.messages_sent_by_b() == 1).await;
+        assert!(pair.b.runtime.peers().get(&pair.to_a).is_some());
+        pair.stop().await;
     }
 
     /// Unknown keys are ignored on receipt. A body with keys the receiver has never

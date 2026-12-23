@@ -1767,6 +1767,7 @@ fn model_notes_evicting_a_folded_note_counts_every_event_it_held_as_dropped() {
 fn send_error_texts_name_the_remedies() {
     let text = SendError::NotTrusted {
         destination: hash_of("d"),
+        heard: true,
     }
     .to_string();
     assert!(
@@ -1796,6 +1797,24 @@ fn send_error_texts_name_the_remedies() {
         SendError::InvalidFields("too deep")
             .to_string()
             .contains("too deep")
+    );
+}
+
+/// A session with no row in the peer table cannot be trusted by its hash yet, so the
+/// refusal offers the trust command only once the session has been heard.
+#[test]
+fn not_trusted_for_an_unheard_session_offers_trust_once_it_is_heard() {
+    let destination = hash_of("d");
+    let text = SendError::NotTrusted {
+        destination: destination.clone(),
+        heard: false,
+    }
+    .to_string();
+    assert_eq!(
+        text,
+        format!(
+            "Session {destination} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {destination}`."
+        )
     );
 }
 
@@ -1926,6 +1945,14 @@ fn send_error_classes_are_stable_snake_case_tokens() {
         (
             SendError::NotTrusted {
                 destination: destination.clone(),
+                heard: true,
+            },
+            "not_trusted",
+        ),
+        (
+            SendError::NotTrusted {
+                destination: destination.clone(),
+                heard: false,
             },
             "not_trusted",
         ),
@@ -7765,7 +7792,9 @@ async fn a_farewell_leg_to_a_left_peer_is_tried_over_the_link_without_a_path_rea
     };
     let reads = rnsd.path_table_reads();
 
-    let sent = runtime.send_peer_inner(&to, &farewell, options, true).await;
+    let sent = runtime
+        .send_peer_inner(&to, &farewell, options, None, true)
+        .await;
 
     assert_eq!(sent.map(|sent| sent.via), Ok(PeerVia::Direct));
     assert_eq!(stub.seen().len(), 1);

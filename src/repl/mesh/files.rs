@@ -208,7 +208,7 @@ fn request_outcome_line(
                 held_sentence(d8, departed, SystemTime::now())
             ),
             (PeerVia::StoreAndForward, None) => format!(
-                "request {id8} to {d8}: pending; no answer over the link, so a propagation node holds it until {d8} fetches it {decision_arrives}"
+                "request {id8} to {d8}: pending; no answer over the connection, so a mailbox server holds it until {d8} fetches it {decision_arrives}"
             ),
         },
         AccessOutcome::Granted { expires } => {
@@ -529,7 +529,7 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             Some(BuiltinHit::LinkNamedLikeASecret { resolved }) => {
                 let resolved = shown_pattern(&resolved);
                 bail!(
-                    "`{pattern}` is a link to `{resolved}`, which the built-in deny does not name, so there is nothing to lift; `.mesh files allow {resolved}` shares that file."
+                    "`{pattern}` is a symlink to `{resolved}`, which the built-in deny does not name, so there is nothing to lift; `.mesh files allow {resolved}` shares that file."
                 )
             }
             Some(BuiltinHit::UnresolvableLink) => {
@@ -553,7 +553,7 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             Some(BuiltinHit::LinkNamedLikeASecret { resolved }) => {
                 let resolved = shown_pattern(&resolved);
                 bail!(
-                    "`{pattern}` is a link to `{resolved}`, which the built-in deny does not name; `.mesh files allow {resolved}` shares that file."
+                    "`{pattern}` is a symlink to `{resolved}`, which the built-in deny does not name; `.mesh files allow {resolved}` shares that file."
                 )
             }
             Some(BuiltinHit::UnresolvableLink) => {
@@ -1536,7 +1536,7 @@ pub(super) fn render_share_rules(
                             format!("only {}", rule_peer_name(namer, hash, identity_at))
                         }
                         Some(text) => format!(
-                            "scoped to no user or session (`{}` is not a user or session hash)",
+                            "scoped to no user or session (`{}` is not a user ID or session address)",
                             shown_pattern(text)
                         ),
                     };
@@ -1647,7 +1647,7 @@ fn render_effective_shares(
     lines.push(table.to_string());
     if resolved.capped && !all {
         lines.push(format!(
-            "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <hash>` to see what one user or session can fetch."
+            "listing capped at {LIST_PAGE_SIZE} entries; narrow the patterns, or pass `--peer <who>` to see what one user or session can fetch."
         ));
     }
     if all && resolved.capped {
@@ -1818,7 +1818,7 @@ fn refuse_link_in_pattern(
         let rest = &pattern[prefix.len()..];
         if relative.as_os_str().is_empty() {
             bail!(
-                "`{prefix}` is a link to the share root; leave it off the pattern, or name everything with `**`."
+                "`{prefix}` is a symlink to the share root; leave it off the pattern, or name everything with `**`."
             );
         }
         let relative = relative_text(relative);
@@ -1829,28 +1829,28 @@ fn refuse_link_in_pattern(
         if canonical.is_dir() {
             if rest.is_empty() {
                 bail!(
-                    "`{prefix}` is a link to `{resolved}`; {does} `{resolved}/**`, or one file by its path."
+                    "`{prefix}` is a symlink to `{resolved}`; {does} `{resolved}/**`, or one file by its path."
                 );
             }
             bail!(
-                "`{prefix}` is a link to `{resolved}`; name the path through it as `{resolved}{rest}`."
+                "`{prefix}` is a symlink to `{resolved}`; name the path through it as `{resolved}{rest}`."
             );
         }
         if !rest.is_empty() {
             bail!(
-                "`{prefix}` is a link to the file `{resolved}`, so nothing is under it; nothing was written."
+                "`{prefix}` is a symlink to the file `{resolved}`, so nothing is under it; nothing was written."
             );
         }
         match set.builtin_denies(pattern, case_insensitive)? {
             None => bail!(
-                "`{prefix}` is a link to `{resolved}`; `.mesh files {verb} {resolved}` names that file."
+                "`{prefix}` is a symlink to `{resolved}`; `.mesh files {verb} {resolved}` names that file."
             ),
             Some(_) if verb != "deny" => {}
             Some(BuiltinHit::ByText | BuiltinHit::ByResolution { .. }) => bail!(
-                "`{prefix}` is a link to `{resolved}`, which the built-in deny already holds back; nothing to deny."
+                "`{prefix}` is a symlink to `{resolved}`, which the built-in deny already holds back; nothing to deny."
             ),
             Some(BuiltinHit::LinkNamedLikeASecret { .. }) => bail!(
-                "`{prefix}` is a link to `{resolved}`; `.mesh files deny {resolved}` keeps that file back."
+                "`{prefix}` is a symlink to `{resolved}`; `.mesh files deny {resolved}` keeps that file back."
             ),
             Some(BuiltinHit::UnresolvableLink) => bail!(dead_link_sentence(&link, prefix)),
         }
@@ -1863,11 +1863,11 @@ fn refuse_link_in_pattern(
 fn dead_link_sentence(link: &Path, prefix: &str) -> String {
     if link.exists() {
         format!(
-            "`{prefix}` is a link that leaves the share root, so no rule through it can share a file; nothing was written."
+            "`{prefix}` is a symlink that leaves the share root, so no rule through it can share a file; nothing was written."
         )
     } else {
         format!(
-            "`{prefix}` is a link to nothing, so no rule through it can share a file; nothing was written."
+            "`{prefix}` is a symlink to nothing, so no rule through it can share a file; nothing was written."
         )
     }
 }

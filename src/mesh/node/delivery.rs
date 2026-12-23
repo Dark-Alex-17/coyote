@@ -23,7 +23,7 @@ pub(super) async fn register_destination(
         .await
         .map_err(|_| {
             anyhow!(
-                "The mesh transport did not register destination {} in time",
+                "The mesh transport did not register session address {} in time",
                 hash.to_hex_string()
             )
         })?;
@@ -34,12 +34,12 @@ pub(super) async fn register_destination(
             .await
             .is_ok();
         bail!(
-            "The mesh transport registered destination {} but did not attach its announce data in time; {}",
+            "The mesh transport registered session address {} but did not attach the details other sessions see in time; {}",
             hash.to_hex_string(),
             if released {
                 "it was deregistered again"
             } else {
-                "it could not be deregistered either, so the session serves it without announce data"
+                "it could not be deregistered either, so the session serves it without those details"
             }
         );
     }
@@ -365,7 +365,7 @@ impl SendMode for ForegroundLending {
         out: &OutboundPeer,
     ) -> Result<SendOutcome> {
         runtime
-            .send_peer_lending_reference(to, out, self.first_contact)
+            .send_peer_lending_reference(to, out, self.first_contact, None)
             .await
     }
 }
@@ -708,32 +708,38 @@ fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
     use RefusalPath::{Filed, Link};
     match (reason, path) {
         (RefusalReason::RateLimited, Filed(PeerVia::StoreAndForward)) => {
-            "over the hourly message limit; arrived store-and-forward, the sender is told once an hour"
+            "over the hourly message limit; arrived through a mailbox server, the sender is told once an hour"
         }
-        (RefusalReason::RateLimited, Link) => "over the hourly message limit, refused on its link",
+        (RefusalReason::RateLimited, Link) => {
+            "over the hourly message limit, refused on its connection"
+        }
         (RefusalReason::RateLimited, Filed(PeerVia::Direct)) => {
             "over the hourly message limit, filed in the inbox"
         }
-        (RefusalReason::EnvoyBusy, Link) => "the envoy queue is full, refused on its link",
+        (RefusalReason::EnvoyBusy, Link) => "the envoy queue is full, refused on its connection",
         (RefusalReason::EnvoyBusy, Filed(_)) => "the envoy queue is full, filed in the inbox",
-        (RefusalReason::EnvoyStopping, Link) => "the envoy is stopping, refused on its link",
+        (RefusalReason::EnvoyStopping, Link) => "the envoy is stopping, refused on its connection",
         (RefusalReason::EnvoyStopping, Filed(_)) => "the envoy is stopping, filed in the inbox",
         (RefusalReason::PeerConcurrency, Link) => {
-            "already has a message with the envoy, refused on its link"
+            "already has a message with the envoy, refused on its connection"
         }
         (RefusalReason::PeerConcurrency, Filed(_)) => {
             "already has a message with the envoy, filed in the inbox"
         }
-        (RefusalReason::TokenCeiling, Link) => "over its hourly token ceiling, refused on its link",
+        (RefusalReason::TokenCeiling, Link) => {
+            "over its hourly token ceiling, refused on its connection"
+        }
         (RefusalReason::TokenCeiling, Filed(_)) => {
             "over its hourly token ceiling, filed in the inbox"
         }
-        (RefusalReason::CostCeiling, Link) => "over its hourly cost ceiling, refused on its link",
+        (RefusalReason::CostCeiling, Link) => {
+            "over its hourly cost ceiling, refused on its connection"
+        }
         (RefusalReason::CostCeiling, Filed(_)) => {
             "over its hourly cost ceiling, filed in the inbox"
         }
         (RefusalReason::LoopGuard, Link) => {
-            "sent a reply the envoy will not answer, refused on its link"
+            "sent a reply the envoy will not answer, refused on its connection"
         }
         (RefusalReason::LoopGuard, Filed(_)) => {
             "sent a reply the envoy will not answer, filed in the inbox"

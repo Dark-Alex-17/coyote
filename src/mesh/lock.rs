@@ -53,10 +53,10 @@ impl InstanceLock {
                     "This session already has mesh enabled in this Coyote process. Run `.mesh off` first, then `.mesh on` to start it again."
                 ),
                 Some(pid) => bail!(
-                    "This session already has mesh enabled in another Coyote process (pid {pid}). Run `.mesh on --fresh` here to join the mesh with a new ephemeral destination, or turn mesh off in the other process first."
+                    "This session already has mesh enabled in another Coyote process (pid {pid}). Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first."
                 ),
                 None => bail!(
-                    "This session already has mesh enabled in another Coyote process. Run `.mesh on --fresh` here to join the mesh with a new ephemeral destination, or turn mesh off in the other process first."
+                    "This session already has mesh enabled in another Coyote process. Run `.mesh on --fresh` here to join the mesh with a new session address, or turn mesh off in the other process first."
                 ),
             },
             Err(LockFileFailure::Lock(err)) => {

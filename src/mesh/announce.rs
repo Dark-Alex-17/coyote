@@ -89,7 +89,7 @@ impl AnnounceAppData {
         let name = self.display_name.as_deref().unwrap_or_default();
         if name.len() > MAX_DISPLAY_NAME_BYTES {
             bail!(
-                "mesh.display_name is {} bytes, which is over the {MAX_DISPLAY_NAME_BYTES}-byte limit announces carry; shorten it in config.yaml",
+                "mesh.display_name is {} bytes, which is over the {MAX_DISPLAY_NAME_BYTES}-byte limit for the name other sessions see; shorten it in config.yaml",
                 name.len()
             );
         }

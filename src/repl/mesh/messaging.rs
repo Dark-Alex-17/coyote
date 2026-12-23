@@ -524,7 +524,7 @@ pub(super) async fn answer(
                 &runtime.part_limits(),
             )?;
             let outcome = runtime
-                .send_peer_lending_reference(destination, &out, first_contact)
+                .send_peer_lending_reference(destination, &out, first_contact, None)
                 .await
                 .map_err(|err| quoted_send_failure(err, &who))?;
             MeshOutput.say(own_reply_sent_line(
