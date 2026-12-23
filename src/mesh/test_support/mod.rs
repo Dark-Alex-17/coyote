@@ -64,7 +64,7 @@ pub(crate) use super::request::{
 #[cfg(unix)]
 use super::routes::{RouteBook, Routes};
 use super::session_destination_name;
-use super::snapshot::{BriefState, MeshSnapshot, TurnState};
+use super::snapshot::{BriefState, MeshSnapshot, SteeringView, TurnState};
 #[cfg(unix)]
 use super::tcp_client_state::TcpClientState;
 #[cfg(unix)]
@@ -1767,6 +1767,7 @@ pub(crate) fn snapshot_fixture() -> MeshSnapshot {
         },
         session: None,
         cwd: PathBuf::new(),
+        steering: SteeringView::default(),
         captured_at: SystemTime::now(),
     }
 }

@@ -1,6 +1,7 @@
 use crate::config::mesh_config::MeshBrief;
 use crate::config::todo::TodoList;
 
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -105,6 +106,17 @@ pub(crate) struct BriefState {
     pub(crate) digest_generated_at: Option<SystemTime>,
 }
 
+/// The session's steering settings as its context resolved them. `switch_on` is the
+/// session's own switch only: the node opt-in `mesh.steering.enabled` is not folded in.
+/// `session_exclusions` holds canonical identity hashes.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub(crate) struct SteeringView {
+    pub(crate) switch_on: bool,
+    pub(crate) capable: bool,
+    pub(crate) autonomous: bool,
+    pub(crate) session_exclusions: BTreeSet<String>,
+}
+
 /// Plain owned data captured from the session context at a turn boundary. Serving code reads
 /// this instead of the turn's live state, which stays write-locked for the whole turn.
 #[derive(Debug, Clone)]
@@ -120,6 +132,11 @@ pub(crate) struct MeshSnapshot {
     pub(crate) session: Option<String>,
     /// The share root the `/list` and `/fetch` providers serve from.
     pub(crate) cwd: PathBuf,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "nothing reads the published steering state yet")
+    )]
+    pub(crate) steering: SteeringView,
     pub(crate) captured_at: SystemTime,
 }
 

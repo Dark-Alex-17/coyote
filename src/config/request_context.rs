@@ -9,7 +9,7 @@ use super::rag_cache::{RagCache, RagKey};
 use super::run_stats::{RunCallOutcome, RunStats, UsageEntry, record_by_key};
 use super::session::{
     AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession, ForkRekey,
-    INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SteeringSource,
+    INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SessionSteering, SteeringSource,
     SystemPromptSplit, keep_token_budget, labeled_session_names, list_session_names,
     merged_session_names, min_reclaim_tokens, session_scope_dirs, valve_limit,
 };
@@ -57,7 +57,12 @@ use crate::mcp::{
     McpMissingSecrets, McpServersConfig, is_auth_required_error, is_mcp_meta_function,
     mcp_meta_function_names,
 };
-use crate::mesh::MeshSlot;
+use crate::mesh::idle::IdleNotify;
+use crate::mesh::message::PEER_LINE_MAX_CHARS;
+use crate::mesh::notify::{NoticeText, Source};
+use crate::mesh::request::short;
+use crate::mesh::steering::SteerHandle;
+use crate::mesh::{MeshSlot, canonical_hash, capped_peer_text};
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
     PromptRequest, Prompter, human_present,
@@ -304,6 +309,22 @@ pub fn jobs_enabled(agent: Option<&Agent>, app: &AppConfig) -> bool {
 /// the parent's is on.
 pub fn mesh_tools_available(app: &AppConfig, mesh: &MeshSlot) -> bool {
     app.function_calling_support && app.mesh.enabled && mesh.get().is_some()
+}
+
+/// The canonical hashes among `excluded`, and the entries that are not hashes.
+fn canonical_exclusions(excluded: &BTreeSet<String>) -> (BTreeSet<String>, Vec<&str>) {
+    let mut rejected = Vec::new();
+    let hashes = excluded
+        .iter()
+        .filter_map(|entry| {
+            let hash = canonical_hash(entry);
+            if hash.is_none() {
+                rejected.push(entry.as_str());
+            }
+            hash
+        })
+        .collect();
+    (hashes, rejected)
 }
 
 fn check_builtin_session_name(agent: &Agent, name: Option<&str>) -> Result<()> {
@@ -752,6 +773,14 @@ pub(crate) struct Parked {
 #[cfg(test)]
 type SummaryFetch = Arc<dyn Fn(&str) -> String + Send + Sync>;
 
+/// What the owner is told when a peer's steer is handed to the model: who sent it and its
+/// title, never its text or parts.
+pub(crate) struct SteerNotice {
+    /// The sender as the mesh labels it to the owner.
+    pub(crate) peer: String,
+    pub(crate) title: String,
+}
+
 pub struct RequestContext {
     pub app: Arc<AppState>,
 
@@ -875,6 +904,11 @@ pub struct RequestContext {
     /// when the run ends; the first call wins. Only the runner sets one; branches share
     /// it and children start without.
     pub refusal: Option<Arc<parking_lot::Mutex<Option<String>>>>,
+    /// Steers already handed to the model, so no route hands one twice. A branch starts
+    /// with a copy of its parent's set and a spawned child with an empty one.
+    pub(crate) steers_handed: parking_lot::Mutex<HashSet<SteerHandle>>,
+    /// The steer epoch this context last looked for open steers at.
+    pub(crate) steers_seen_epoch: u64,
     /// Usage accumulator for the whole run, shared with every branch fork
     /// and spawned child.
     pub run_stats: Arc<RunStats>,
@@ -989,6 +1023,8 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: None,
             refusal: None,
+            steers_handed: parking_lot::Mutex::default(),
+            steers_seen_epoch: 0,
             run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
@@ -1094,6 +1130,8 @@ impl RequestContext {
             escalation_queue: None,
             run_stats: Arc::new(RunStats::default()),
             refusal: None,
+            steers_handed: parking_lot::Mutex::default(),
+            steers_seen_epoch: 0,
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
             pending_tasks_guardrail_count: 0,
@@ -1230,6 +1268,8 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: self.escalation_queue.clone(),
             refusal: self.refusal.clone(),
+            steers_handed: parking_lot::Mutex::new(self.steers_handed.lock().clone()),
+            steers_seen_epoch: self.steers_seen_epoch,
             run_stats: self.run_stats.clone(),
             notification_queue: self.notification_queue.clone(),
             current_depth: self.current_depth,
@@ -1318,6 +1358,8 @@ impl RequestContext {
             peer_assignment: None,
             escalation_queue: parent.escalation_queue.clone(),
             refusal: None,
+            steers_handed: parking_lot::Mutex::default(),
+            steers_seen_epoch: 0,
             run_stats: parent.run_stats.clone(),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth,
@@ -1982,7 +2024,6 @@ impl RequestContext {
 
     /// Whether this session lets peers steer it. Only a session's own `false` turns it
     /// off; the node opt-in `mesh.steering.enabled` is checked separately.
-    #[cfg_attr(not(test), expect(dead_code))] // until the mesh snapshot publishes the session's steering state
     pub fn steering_switch(&self) -> bool {
         self.session
             .as_ref()
@@ -1991,7 +2032,6 @@ impl RequestContext {
             .unwrap_or(true)
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until the mesh snapshot publishes the session's steering state
     pub fn autonomous_turns(&self) -> (bool, SteeringSource) {
         match self
             .session
@@ -2007,13 +2047,77 @@ impl RequestContext {
         }
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until the mesh snapshot publishes the session's steering state
+    /// Canonical identity hashes only, so they compare the way the trust store's
+    /// exclusions do; a hand-edited entry that is not a hash is left out and logged
+    /// once per session.
     pub fn session_exclusions(&self) -> BTreeSet<String> {
-        self.session
-            .as_ref()
-            .and_then(Session::steering)
-            .map(|steering| steering.excluded.clone())
-            .unwrap_or_default()
+        let Some(session) = self.session.as_ref() else {
+            return BTreeSet::new();
+        };
+        let Some(steering) = session.steering() else {
+            return BTreeSet::new();
+        };
+        let (hashes, rejected) = canonical_exclusions(&steering.excluded);
+        if !rejected.is_empty() && session.first_exclusion_warning() {
+            warn!(
+                "Ignoring the steering exclusions {rejected:?}: they are not 32-hex identity hashes."
+            );
+        }
+        hashes
+    }
+
+    /// The one writer of the session's steering settings. Exclusions are stored as
+    /// canonical hashes, and settings left all unset remove the session's `steering`
+    /// key. `Ok(false)` when there is no session; an error, with the session untouched,
+    /// when `f` leaves an exclusion that is not a hash.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no command edits the session's steering settings yet"
+        )
+    )]
+    pub fn update_session_steering(
+        &mut self,
+        f: impl FnOnce(&mut SessionSteering),
+    ) -> Result<bool> {
+        let Some(session) = self.session.as_mut() else {
+            return Ok(false);
+        };
+        let mut steering = session.steering().cloned().unwrap_or_default();
+        f(&mut steering);
+        let (hashes, rejected) = canonical_exclusions(&steering.excluded);
+        if let Some(entry) = rejected.first() {
+            bail!(
+                "The steering exclusion {entry:?} is not a 32-hex identity hash; nothing was changed."
+            );
+        }
+        steering.excluded = hashes;
+        session.set_steering((steering != SessionSteering::default()).then_some(steering));
+        Ok(true)
+    }
+
+    /// Records that `handle` was put before the model and tells the owner, once per
+    /// handle however many routes hand it over.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no route hands a steer to the model yet")
+    )]
+    pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) {
+        if !self.steers_handed.lock().insert(handle.clone()) {
+            return;
+        }
+        let title = capped_peer_text(&notice.title, PEER_LINE_MAX_CHARS)
+            .map(|title| title.text)
+            .unwrap_or_default();
+        self.app.mesh.push_idle(IdleNotify::from_peer(
+            Source::Message,
+            short(handle.identity()).to_string(),
+            NoticeText::default()
+                .peer(notice.peer)
+                .frame(" steered this session: ")
+                .peer(title),
+        ));
     }
 
     pub fn compression_info(&self, app: &AppConfig) -> Result<CompressionInfo> {
@@ -10126,6 +10230,8 @@ mod tests {
     use crate::mcp::{
         ConnectedServer, McpServer, McpServerFeatures, McpServersConfig, McpTransportType,
     };
+    use crate::mesh::idle::IdleSink;
+    use crate::mesh::test_support::RecordingIdleSink;
     use crate::prompt::{ScriptedPrompter, prompt_events};
     use crate::supervisor::{
         AgentExitStatus, AgentHandle, AgentResult, JobHandle, JobResult, JobState, JobStatus,
@@ -11459,16 +11565,175 @@ mod tests {
     }
 
     #[test]
-    fn session_exclusions_are_the_session_excluded_set() {
+    fn session_exclusions_are_the_canonical_hashes_of_the_excluded_set() {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
         assert!(ctx.session_exclusions().is_empty());
         ctx.session = Some(Session::default());
         assert!(ctx.session_exclusions().is_empty());
-        ctx.session = Some(session_with_steering("  excluded:\n  - a\n  - b\n"));
+        let upper = "AB".repeat(16);
+        let lower = "cd".repeat(16);
+        ctx.session = Some(session_with_steering(&format!(
+            "  excluded:\n  - {upper}\n  - {lower}\n  - not-a-hash\n"
+        )));
         assert_eq!(
             ctx.session_exclusions(),
-            BTreeSet::from(["a".to_string(), "b".to_string()])
+            BTreeSet::from(["ab".repeat(16), lower])
         );
+    }
+
+    #[test]
+    fn a_non_hash_session_exclusion_is_reported_once_per_session() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        let steering = "  excluded:\n  - not-a-hash\n";
+        ctx.session = Some(session_with_steering(steering));
+        assert!(ctx.session_exclusions().is_empty());
+        assert!(ctx.session_exclusions().is_empty());
+        assert!(!ctx.session.as_ref().unwrap().first_exclusion_warning());
+
+        ctx.session = Some(session_with_steering(steering));
+        assert!(ctx.session.as_ref().unwrap().first_exclusion_warning());
+    }
+
+    #[test]
+    fn session_exclusions_spend_no_warning_on_a_clean_session() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering(&format!(
+            "  excluded:\n  - {}\n",
+            "ab".repeat(16)
+        )));
+        ctx.session_exclusions();
+        assert!(ctx.session.as_ref().unwrap().first_exclusion_warning());
+    }
+
+    #[test]
+    fn update_session_steering_without_a_session_changes_nothing() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        let mut called = false;
+        assert!(!ctx.update_session_steering(|_| called = true).unwrap());
+        assert!(!called);
+    }
+
+    #[test]
+    fn update_session_steering_dirties_the_session_only_on_a_change() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(Session::default());
+
+        assert!(ctx.update_session_steering(|_| {}).unwrap());
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+
+        assert!(
+            ctx.update_session_steering(|steering| steering.switch = Some(false))
+                .unwrap()
+        );
+        assert!(ctx.session.as_ref().unwrap().dirty());
+        assert!(!ctx.steering_switch());
+    }
+
+    #[test]
+    fn update_session_steering_to_the_loaded_value_leaves_the_session_clean() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering("  switch: false\n"));
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+
+        assert!(
+            ctx.update_session_steering(|steering| steering.switch = Some(false))
+                .unwrap()
+        );
+
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    fn update_session_steering_stores_canonical_hashes() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(Session::default());
+
+        assert!(
+            ctx.update_session_steering(|steering| {
+                steering.excluded.insert("AB".repeat(16));
+                steering.excluded.insert("cd".repeat(16));
+            })
+            .unwrap()
+        );
+
+        let stored = ctx.session.as_ref().unwrap().steering().unwrap();
+        assert_eq!(
+            stored.excluded,
+            BTreeSet::from(["ab".repeat(16), "cd".repeat(16)])
+        );
+    }
+
+    #[test]
+    fn update_session_steering_refuses_a_non_hash_exclusion_and_changes_nothing() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering(&format!(
+            "  autonomous: true\n  excluded:\n  - {}\n",
+            "ab".repeat(16)
+        )));
+        let before = ctx.session.as_ref().unwrap().steering().cloned();
+        let yaml_before = serde_yaml::to_string(ctx.session.as_ref().unwrap()).unwrap();
+
+        let err = ctx
+            .update_session_steering(|steering| {
+                steering.autonomous = Some(false);
+                steering.excluded.insert("CD".repeat(16));
+                steering.excluded.insert("not\na-hash".into());
+            })
+            .unwrap_err();
+
+        assert!(err.to_string().contains(r#""not\na-hash""#), "{err}");
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.steering().cloned(), before);
+        assert_eq!(serde_yaml::to_string(session).unwrap(), yaml_before);
+        assert!(!session.dirty());
+    }
+
+    #[test]
+    fn update_session_steering_back_to_all_unset_removes_the_steering_key() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering("  autonomous: true\n"));
+
+        assert!(
+            ctx.update_session_steering(|steering| steering.autonomous = None)
+                .unwrap()
+        );
+
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.steering(), None);
+        assert!(session.dirty());
+        let yaml = serde_yaml::to_string(session).unwrap();
+        assert!(!yaml.contains("steering"), "{yaml}");
+    }
+
+    #[test]
+    fn mark_steer_handed_twice_records_the_handle_and_tells_the_owner_once() {
+        let ctx = RequestContext::new(default_app_state(), WorkingMode::Repl);
+        let idle = RecordingIdleSink::new(true);
+        ctx.app
+            .mesh
+            .set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let identity = "ab".repeat(16);
+        let handle = SteerHandle::mint(&identity, &"cd".repeat(16), "m-1").unwrap();
+        let notice = || SteerNotice {
+            peer: "Alex".into(),
+            title: "Review the parser".into(),
+        };
+
+        ctx.mark_steer_handed(&handle, notice());
+        ctx.mark_steer_handed(&handle, notice());
+
+        assert_eq!(*ctx.steers_handed.lock(), HashSet::from([handle]));
+        let notes = idle.notes();
+        assert_eq!(notes.len(), 1);
+        assert_eq!(notes[0].source, Source::Message);
+        assert_eq!(
+            notes[0].origin,
+            crate::mesh::idle::Origin::Peer(identity[..8].to_string())
+        );
+        let text = notes[0].text.plain();
+        assert!(text.contains("Alex"), "{text}");
+        assert!(text.contains("Review the parser"), "{text}");
+        assert!(!text.contains("m-1"), "{text}");
     }
 
     #[test]
