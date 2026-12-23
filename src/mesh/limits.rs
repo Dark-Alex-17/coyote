@@ -16,6 +16,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 pub(crate) const PEER_WINDOW: Duration = Duration::from_secs(60 * 60);
+/// The window the per-identity steer bound counts over, in seconds, for notice text.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "read once escalate checks the steer bound")
+)]
+pub(crate) const STEER_WINDOW_SECS: u64 = PEER_WINDOW.as_secs();
 /// Identities the limiter keeps windows for. Only trusted identities get this far, so the
 /// cap is a backstop against a trust list of thousands, not against an attacker minting
 /// identities. An evicted identity returns with a fresh window.
@@ -166,6 +172,7 @@ pub(crate) struct WindowView {
     pub tokens: u64,
     pub cost_usd: f64,
     pub in_flight: u32,
+    pub steers: u32,
 }
 
 struct IdentityWindow {
@@ -175,6 +182,7 @@ struct IdentityWindow {
     tokens: u64,
     cost_usd: f64,
     in_flight: u32,
+    steers: u32,
     surfaced: [bool; RefusalReason::ALL.len()],
     folded: [u32; RefusalReason::ALL.len()],
     told: [bool; RefusalReason::ALL.len()],
@@ -190,6 +198,7 @@ impl IdentityWindow {
             tokens: 0,
             cost_usd: 0.0,
             in_flight: 0,
+            steers: 0,
             surfaced: [false; RefusalReason::ALL.len()],
             folded: [0; RefusalReason::ALL.len()],
             told: [false; RefusalReason::ALL.len()],
@@ -212,6 +221,7 @@ impl IdentityWindow {
         self.messages = 0;
         self.tokens = 0;
         self.cost_usd = 0.0;
+        self.steers = 0;
         self.surfaced = [false; RefusalReason::ALL.len()];
         self.told = [false; RefusalReason::ALL.len()];
         for reason in RefusalReason::ALL {
@@ -258,6 +268,7 @@ impl IdentityWindow {
             tokens: self.tokens,
             cost_usd: self.cost_usd,
             in_flight: self.in_flight,
+            steers: self.steers,
         }
     }
 }
@@ -486,6 +497,29 @@ impl PeerLimits {
         let claimed = !window.told[slot];
         window.told[slot] = true;
         claimed
+    }
+
+    /// Takes one of the `max` steers `identity` may make this window: true when the
+    /// steer fits. A `max` of 0 is unlimited and never refused. An identity with no
+    /// slot is refused, since nothing could count its steers, and an evicted identity
+    /// comes back with a fresh count, as the other counters do.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "read once escalate checks the steer bound")
+    )]
+    pub(crate) fn claim_steer(&self, identity: &str, max: u32, now: Instant) -> bool {
+        if max == 0 {
+            return true;
+        }
+        let mut state = self.state.lock();
+        let Some(window) = state.entry(identity, now) else {
+            return false;
+        };
+        if window.steers >= max {
+            return false;
+        }
+        window.steers = window.steers.saturating_add(1);
+        true
     }
 
     /// Drains the pending rollover reports without recording anything, for the caller to
@@ -788,6 +822,7 @@ mod tests {
                 tokens: 0,
                 cost_usd: 0.0,
                 in_flight: 0,
+                steers: 0,
             }
         );
 
@@ -1111,6 +1146,7 @@ mod tests {
                 tokens: 4,
                 cost_usd: 0.0,
                 in_flight: 0,
+                steers: 0,
             })
         );
         limits.debit("a", 5, Some(0.25), start);
@@ -1364,6 +1400,7 @@ mod tests {
                 tokens: 10,
                 cost_usd: 0.1,
                 in_flight: 1,
+                steers: 0,
             })
         );
         assert_eq!(
@@ -1373,6 +1410,198 @@ mod tests {
                 tokens: 0,
                 cost_usd: 0.0,
                 in_flight: 1,
+                steers: 0,
+            })
+        );
+    }
+
+    #[test]
+    fn steer_window_secs_is_the_peer_window_in_seconds() {
+        assert_eq!(STEER_WINDOW_SECS, PEER_WINDOW.as_secs());
+        assert_eq!(STEER_WINDOW_SECS, 3600);
+    }
+
+    #[test]
+    fn claim_steer_takes_up_to_max_per_window_and_resets_on_rollover() {
+        let limits = default_limits();
+        let start = now();
+        assert!(limits.claim_steer("a", 2, start));
+        assert!(limits.claim_steer("a", 2, start + Duration::from_secs(1)));
+        for n in 2..5 {
+            assert!(
+                !limits.claim_steer("a", 2, start + Duration::from_secs(n)),
+                "claim {n}"
+            );
+        }
+        assert_eq!(limits.window_of("a", start).unwrap().steers, 2);
+        assert!(limits.claim_steer("b", 2, start));
+
+        let rolled = start + PEER_WINDOW;
+        assert_eq!(limits.window_of("a", rolled).unwrap().steers, 0);
+        assert!(limits.claim_steer("a", 2, rolled));
+        assert!(limits.claim_steer("a", 2, rolled));
+        assert!(!limits.claim_steer("a", 2, rolled));
+    }
+
+    #[test]
+    fn claim_steer_never_refuses_at_zero_and_files_no_window() {
+        let limits = default_limits();
+        let start = now();
+        for n in 0..100 {
+            assert!(limits.claim_steer("a", 0, start), "claim {n}");
+        }
+        assert_eq!(limits.window_of("a", start), None);
+
+        let _held: Vec<Reservation> = (0..PEER_LIMITS_MAX_IDENTITIES)
+            .map(|n| limits.try_reserve(&format!("id-{n}"), start).unwrap())
+            .collect();
+        assert!(limits.claim_steer("newcomer", 0, start));
+    }
+
+    #[test]
+    fn claim_steer_refuses_a_slotless_newcomer_and_never_grows_the_table() {
+        let limits = default_limits();
+        let start = now();
+        let mut held: Vec<Reservation> = (0..PEER_LIMITS_MAX_IDENTITIES)
+            .map(|n| limits.try_reserve(&format!("id-{n}"), start).unwrap())
+            .collect();
+        for n in 1..=3 {
+            let at = start + Duration::from_secs(n);
+            assert!(!limits.claim_steer("newcomer", 5, at), "claim {n}");
+            assert_eq!(limits.window_of("newcomer", at), None, "claim {n}");
+            assert_eq!(
+                limits.state.lock().identities.len(),
+                PEER_LIMITS_MAX_IDENTITIES
+            );
+        }
+
+        drop(held.pop());
+        let at = start + Duration::from_secs(4);
+        assert!(limits.claim_steer("newcomer", 5, at));
+        assert_eq!(limits.window_of("newcomer", at).unwrap().steers, 1);
+    }
+
+    /// Steers count apart from the message, token and cost budgets and from the
+    /// typed-reply claims: an identity that steered past its bound is admitted,
+    /// refused and told exactly as one that never steered.
+    #[test]
+    fn claim_steer_leaves_the_message_and_token_budgets_and_reply_claims_alone() {
+        let config = PeerLimitConfig {
+            messages_per_hour: 3,
+            ..PeerLimitConfig::default()
+        };
+        let steered = limits(config);
+        let plain = limits(config);
+        let start = now();
+        for limits in [&steered, &plain] {
+            assert!(limits.admit_message("a", start).is_ok());
+            assert!(limits.admit_message("a", start).is_ok());
+            limits.debit("a", 40, Some(0.2), start);
+        }
+
+        for n in 0..5 {
+            assert_eq!(steered.claim_steer("a", 2, start), n < 2, "claim {n}");
+        }
+        assert_eq!(
+            steered.window_of("a", start),
+            Some(WindowView {
+                messages: 2,
+                tokens: 40,
+                cost_usd: 0.2,
+                in_flight: 0,
+                steers: 2,
+            })
+        );
+
+        for limits in [&steered, &plain] {
+            assert!(limits.admit_message("a", start).is_ok());
+            assert_eq!(
+                reason_of(limits.admit_message("a", start)),
+                RefusalReason::RateLimited
+            );
+            assert!(limits.claim_peer_reply("a", RefusalReason::RateLimited, start));
+            assert!(!limits.claim_peer_reply("a", RefusalReason::RateLimited, start));
+        }
+        let view = steered.window_of("a", start).unwrap();
+        assert_eq!(
+            (view.messages, view.tokens, view.cost_usd, view.steers),
+            (3, 40, 0.2, 2)
+        );
+        assert!(!steered.claim_steer("a", 2, start));
+    }
+
+    #[test]
+    fn claim_steer_admits_while_every_budget_is_spent_and_leaves_the_refusals_alone() {
+        let limits = limits(PeerLimitConfig {
+            messages_per_hour: 2,
+            tokens_per_hour: 50,
+            cost_usd_per_hour: 0.5,
+            ..PeerLimitConfig::default()
+        });
+        let start = now();
+        assert!(limits.admit_message("a", start).is_ok());
+        assert!(limits.admit_message("a", start).is_ok());
+        limits.debit("a", 50, Some(0.5), start);
+        assert_eq!(
+            reason_of(limits.admit_message("a", start)),
+            RefusalReason::RateLimited
+        );
+        assert_eq!(
+            reason_of(limits.try_reserve("a", start)),
+            RefusalReason::TokenCeiling
+        );
+
+        for n in 0..3 {
+            assert!(limits.claim_steer("a", 3, start), "claim {n}");
+        }
+        assert!(!limits.claim_steer("a", 3, start));
+        assert_eq!(
+            limits.window_of("a", start),
+            Some(WindowView {
+                messages: 2,
+                tokens: 50,
+                cost_usd: 0.5,
+                in_flight: 0,
+                steers: 3,
+            })
+        );
+        assert_eq!(
+            reason_of(limits.admit_message("a", start)),
+            RefusalReason::RateLimited
+        );
+        assert_eq!(
+            reason_of(limits.try_reserve("a", start)),
+            RefusalReason::TokenCeiling
+        );
+    }
+
+    #[test]
+    fn a_steer_exhausted_identity_keeps_its_message_budget_and_its_run() {
+        let limits = limits(PeerLimitConfig {
+            messages_per_hour: 3,
+            ..PeerLimitConfig::default()
+        });
+        let start = now();
+        assert!(limits.claim_steer("a", 2, start));
+        assert!(limits.claim_steer("a", 2, start));
+        assert!(!limits.claim_steer("a", 2, start));
+
+        for n in 0..3 {
+            assert!(limits.admit_message("a", start).is_ok(), "message {n}");
+        }
+        assert_eq!(
+            reason_of(limits.admit_message("a", start)),
+            RefusalReason::RateLimited
+        );
+        let _run = limits.try_reserve("a", start).unwrap();
+        assert_eq!(
+            limits.window_of("a", start),
+            Some(WindowView {
+                messages: 3,
+                tokens: 0,
+                cost_usd: 0.0,
+                in_flight: 1,
+                steers: 2,
             })
         );
     }
