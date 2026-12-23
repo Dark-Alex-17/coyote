@@ -155,6 +155,9 @@ enum Verb {
     SteeringExclude,
     SteeringInclude,
     SteeringList,
+    SteeringOn,
+    SteeringOff,
+    SteeringAutonomous,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -458,6 +461,42 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "List the steering grants and the session addresses kept out of steering",
         note: Some(
             "Each grant shows when it was made and its hourly bound; the exclusions show for every session of yours and for this one.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "on",
+        id: Verb::SteeringOn,
+        usage: ".mesh steering on",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Let the users you granted steer this session again",
+        note: Some(
+            "It is saved with the session; steering still needs mesh.steering.enabled in config.yaml.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "off",
+        id: Verb::SteeringOff,
+        usage: ".mesh steering off",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Refuse every steer in this session, whatever the grants",
+        note: Some(
+            "It is saved with the session and leaves the grants and exclusions as they are; `.mesh steering on` lifts it.",
+        ),
+    },
+    VerbSpec {
+        group: "steering",
+        verb: "autonomous",
+        id: Verb::SteeringAutonomous,
+        usage: ".mesh steering autonomous on|off",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Decide whether a steer may start a turn in this session on its own",
+        note: Some(
+            "It is saved with the session and beats mesh.steering.autonomous_turns for it; `.mesh steering list` shows the value in effect and where it came from.",
         ),
     },
     VerbSpec {
@@ -843,6 +882,9 @@ async fn run_verb(
         Verb::SteeringExclude => steering_exclude(ctx, rest),
         Verb::SteeringInclude => steering_include(ctx, rest),
         Verb::SteeringList => steering_list(ctx, rest),
+        Verb::SteeringOn => steering_set_switch(ctx, rest, true),
+        Verb::SteeringOff => steering_set_switch(ctx, rest, false),
+        Verb::SteeringAutonomous => steering_autonomous(ctx, rest),
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -6102,9 +6144,17 @@ mod tests {
                 "{out}"
             );
             assert_eq!(
-                rows[..rows.len() - 1].to_vec(),
+                rows[..rows.len() - 2].to_vec(),
                 mesh_settings_rows(&ctx.app.config.mesh),
-                "the settings rows precede `reach`: {out}"
+                "the settings rows come first: {out}"
+            );
+            assert_eq!(
+                rows[rows.len() - 2],
+                (
+                    SESSION_STEERING_ROW.to_string(),
+                    "opt-in: off; switch: on; autonomous: off (config)".to_string()
+                ),
+                "the session's steering sits between the settings and `reach`: {out}"
             );
         }
 
@@ -6233,7 +6283,7 @@ mod tests {
                 let err = err_of(&mut ctx, line.trim_end());
                 assert!(err.starts_with("Mesh is off"), "{line}: {err}");
             }
-            assert!(verbs >= 5, "the steering group has {verbs} verbs");
+            assert!(verbs >= 8, "the steering group has {verbs} verbs");
             assert_eq!(prompt_script::prompts_asked(), 0);
             assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
             assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
@@ -7469,19 +7519,19 @@ mod tests {
             ),
             (
                 "steering",
-                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
             ),
             (
                 "steering help",
-                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
             ),
             (
                 "steering --help",
-                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
             ),
             (
                 "help steering",
-                "298af3eb2e3c0caaf33a83f23f671ac5a92472405944c29e480e3d00ecea33ad",
+                "2829feafa78f71a91819c93348677b428b103212615cec5dc5497d84ee7c0c83",
             ),
             (
                 "messaging",
@@ -7630,6 +7680,18 @@ mod tests {
             (
                 "steering list --help",
                 "e08af00ab481bddaa9e04042e4ccce94ad07edd90061a941d88a4367c15fb173",
+            ),
+            (
+                "steering on --help",
+                "9d75e752a246fa2a573521cb8a662eb74aabeb814845c5e2728bbbe7e05003d2",
+            ),
+            (
+                "steering off --help",
+                "91f76fb5dd2d0b74e7677c6ea55e199b25b8817a733b0f070b483f891feb6bdb",
+            ),
+            (
+                "steering autonomous --help",
+                "d20b12ff99a77c881b3656ce456dd724e8821b77caff42b175f7289c47097237",
             ),
             (
                 "messaging send --help",
@@ -11866,7 +11928,7 @@ mod tests {
 
             /// The hidden rows, the `node` row and the `selection` row stay out of the
             /// REPL's own table too, and the rows that remain follow the fixed order with
-            /// `reach` between the settings and `identity`.
+            /// the session's steering, then `reach`, between the settings and `identity`.
             #[test]
             #[serial]
             fn info_table_order_through_the_repl_is_the_fixed_one() {
@@ -11888,6 +11950,7 @@ mod tests {
                     expected.extend(
                         [
                             "reach",
+                            SESSION_STEERING_ROW,
                             "user hash",
                             "session hash",
                             "session id",
@@ -44588,6 +44651,15 @@ mod tests {
                     TrustStore::open(config_dir).unwrap()
                 }
 
+                /// A session as read from a file whose steering exclusions were edited by
+                /// hand to hold one that is not a hash.
+                fn hand_edited_session() -> Session {
+                    serde_yaml::from_str(
+                        "model: provider:test\nmessages: []\nsteering:\n  excluded:\n  - not-a-hash\n",
+                    )
+                    .unwrap()
+                }
+
                 /// The warning comes first and the answer is the consent: a no, or no
                 /// prompt to answer, writes nothing; a yes writes the grant, which the list
                 /// shows and a restart keeps.
@@ -44745,17 +44817,16 @@ mod tests {
                         ctx.session = None;
                         assert_eq!(refusal(&mut ctx, &this_session).await, NO_SESSION_TO_SAVE);
 
-                        let mut session = Session::default();
-                        session.set_steering(Some(Default::default()));
-                        let mut hand_edited = session.steering().cloned().unwrap();
-                        hand_edited.excluded.insert("not-a-hash".to_string());
-                        session.set_steering(Some(hand_edited.clone()));
-                        ctx.session = Some(session);
+                        ctx.session = Some(hand_edited_session());
+                        let hand_edited = ctx.session.as_ref().unwrap().steering().cloned();
                         let printed = stdout_lines().len();
                         let err = refusal(&mut ctx, &this_session).await;
                         assert!(err.contains("not-a-hash"), "{err}");
                         assert_eq!(stdout_lines().len(), printed, "{:?}", stdout_lines());
-                        assert_eq!(ctx.session.as_ref().unwrap().steering(), Some(&hand_edited));
+                        assert_eq!(
+                            ctx.session.as_ref().unwrap().steering().cloned(),
+                            hand_edited
+                        );
 
                         ctx.session = Some(Session::default());
                         let out = out_of(&mut ctx, &this_session).await.unwrap();
@@ -44779,7 +44850,12 @@ mod tests {
                             "{listed}"
                         );
                         assert!(lines[5].ends_with(&format!("  {uma_dest}")), "{listed}");
-                        assert_eq!(lines.len(), 6, "{listed}");
+                        assert_eq!(
+                            lines[6],
+                            "This session: opt-in: off; switch: on; autonomous: off (config)",
+                            "{listed}"
+                        );
+                        assert_eq!(lines.len(), 7, "{listed}");
 
                         let out = out_of(
                             &mut ctx,
@@ -44802,6 +44878,166 @@ mod tests {
                         let out = out_of(&mut ctx, &include_tia).await.unwrap();
                         assert!(out.contains("is not kept out of steering"), "{out}");
                         assert!(out.ends_with(NOTHING_CHANGED), "{out}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// The switch is saved with the session alone and the next published
+                /// snapshot carries it; with no session, or a session whose steering the
+                /// setter refuses, nothing changes and the user is told why.
+                #[test]
+                #[serial]
+                fn the_switch_reaches_the_next_published_snapshot() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-switch");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-switch").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let switch_on = |ctx: &RequestContext| {
+                            ctx.app.mesh.snapshot().unwrap().steering.switch_on
+                        };
+
+                        for line in [".mesh steering off", ".mesh steering on"] {
+                            assert_eq!(refusal(&mut ctx, line).await, NO_SESSION_FOR_SETTING);
+                        }
+                        ctx.session = Some(hand_edited_session());
+                        let hand_edited = ctx.session.as_ref().unwrap().steering().cloned();
+                        let err = refusal(&mut ctx, ".mesh steering off").await;
+                        assert!(err.contains("not-a-hash"), "{err}");
+                        assert_eq!(
+                            ctx.session.as_ref().unwrap().steering().cloned(),
+                            hand_edited
+                        );
+
+                        ctx.session = Some(Session::default());
+                        crate::config::publish_mesh_snapshot(
+                            &ctx,
+                            crate::mesh::snapshot::TurnState::idle_now(),
+                        );
+                        assert!(switch_on(&ctx));
+                        let out = out_of(&mut ctx, ".mesh steering off").await.unwrap();
+                        assert_eq!(
+                            out.trim_end(),
+                            "Steering is off in this session: every steer is refused, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on."
+                        );
+                        assert!(!switch_on(&ctx));
+                        assert!(!ctx.steering_switch());
+                        let again = out_of(&mut ctx, ".mesh steering off").await.unwrap();
+                        assert_eq!(
+                            again.trim_end(),
+                            format!("Steering is off in this session already. {NOTHING_CHANGED}")
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.trim_end().ends_with(
+                                "This session: opt-in: off; switch: off; autonomous: off (config)"
+                            ),
+                            "{listed}"
+                        );
+
+                        let out = out_of(&mut ctx, ".mesh steering on").await.unwrap();
+                        assert!(
+                            out.contains("You have not opted in, so nothing steers it until mesh.steering.enabled is true in config.yaml."),
+                            "{out}"
+                        );
+                        assert!(switch_on(&ctx));
+                        let err = refusal(&mut ctx, ".mesh steering on now").await;
+                        assert!(err.starts_with("Unexpected 'now'."), "{err}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A session without its own autonomous setting follows the config and
+                /// says so; once set, the session's value beats the config, in `list`, in
+                /// `.mesh config show` and in the next published snapshot.
+                #[test]
+                #[serial]
+                fn autonomous_on_in_a_session_beats_the_config() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-autonomous");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-autonomous").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let last_listed =
+                            |listed: String| listed.trim_end().lines().last().unwrap().to_string();
+
+                        assert_eq!(
+                            refusal(&mut ctx, ".mesh steering autonomous on").await,
+                            NO_SESSION_FOR_SETTING
+                        );
+                        ctx.session = Some(hand_edited_session());
+                        let err = refusal(&mut ctx, ".mesh steering autonomous on").await;
+                        assert!(err.contains("not-a-hash"), "{err}");
+                        assert_eq!(
+                            ctx.autonomous_turns().1,
+                            crate::config::SteeringSource::Config
+                        );
+
+                        ctx.session = Some(Session::default());
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert_eq!(
+                            last_listed(listed),
+                            "This session: opt-in: off; switch: on; autonomous: off (config)"
+                        );
+                        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert_eq!(
+                            last_listed(listed),
+                            "This session: opt-in: off; switch: on; autonomous: on (config)"
+                        );
+                        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = false);
+
+                        let out = out_of(&mut ctx, ".mesh steering autonomous on")
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            out.trim_end(),
+                            "Autonomous turns are on in this session: a steer may start a turn on its own. The setting is saved with the session and beats mesh.steering.autonomous_turns; .mesh steering autonomous off changes it."
+                        );
+                        assert!(ctx.app.mesh.snapshot().unwrap().steering.autonomous);
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert_eq!(
+                            last_listed(listed),
+                            "This session: opt-in: off; switch: on; autonomous: on (session)"
+                        );
+                        let shown = out_of(&mut ctx, ".mesh config show").await.unwrap();
+                        assert_eq!(
+                            info_row(&shown, SESSION_STEERING_ROW),
+                            "opt-in: off; switch: on; autonomous: on (session)"
+                        );
+                        assert_eq!(info_row(&shown, "steering.autonomous_turns"), "false");
+                        let again = out_of(&mut ctx, ".mesh steering autonomous on")
+                            .await
+                            .unwrap();
+                        assert_eq!(
+                            again.trim_end(),
+                            format!(
+                                "Autonomous turns are on in this session already. {NOTHING_CHANGED}"
+                            )
+                        );
+
+                        let usage = out_of(&mut ctx, ".mesh steering autonomous").await.unwrap();
+                        assert!(
+                            usage.contains(".mesh steering autonomous on|off"),
+                            "{usage}"
+                        );
+                        for (line, token) in [
+                            (".mesh steering autonomous maybe", "maybe"),
+                            (".mesh steering autonomous on off", "off"),
+                        ] {
+                            let err = refusal(&mut ctx, line).await;
+                            assert!(err.starts_with(&format!("Unexpected '{token}'.")), "{err}");
+                        }
+                        assert_eq!(
+                            ctx.autonomous_turns(),
+                            (true, crate::config::SteeringSource::Session)
+                        );
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
                         started.relay_handle.abort();

@@ -117,8 +117,8 @@ pub use self::run_stats::{RunCallOutcome, RunStats, RunStatsSnapshot, UsageEntry
 pub(crate) use self::session::ExitedSession;
 pub use self::session::{
     ForkRekey, SAVED_SESSION_LINE, Session, SessionInstance, SessionScope, SessionSummary,
-    TURN_INTERRUPTED_TEXT, labeled_session_names, read_session_summary, saved_session_files,
-    session_scope_dirs,
+    SteeringSource, TURN_INTERRUPTED_TEXT, labeled_session_names, read_session_summary,
+    saved_session_files, session_scope_dirs,
 };
 #[allow(unused_imports)]
 pub use self::skill::Skill;

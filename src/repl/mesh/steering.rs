@@ -1,4 +1,5 @@
 use super::*;
+use crate::config::{SteeringSource, refresh_mesh_snapshot};
 use crate::mesh::trust::{SteeringAct, SteeringGrant};
 
 const MAX_PER_HOUR: &str = "--max-per-hour";
@@ -6,6 +7,10 @@ const THIS_SESSION: &str = "--this-session";
 
 pub(super) const GRANT_NEEDS_A_PROMPT: &str = "Standard input is not a terminal, so there is no prompt to answer; steering is granted only at a prompt.";
 pub(super) const NO_SESSION_TO_SAVE: &str = "This REPL runs no session to save the exclusion with, so nothing was changed; leave out --this-session to refuse it in every session of yours.";
+pub(super) const NO_SESSION_FOR_SETTING: &str = "This REPL runs no session to save the setting with, so nothing was changed; start or load one with .session first.";
+/// The `.mesh config show` row of `session_steering_text`, named apart from the
+/// `steering.*` setting rows it sits under.
+pub(super) const SESSION_STEERING_ROW: &str = "steering in this session";
 
 /// A steering verb's target, after the `user` or `session` word its usage puts first, and
 /// the flags it read.
@@ -291,7 +296,8 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
 }
 
 /// The grants, then the session addresses kept out in every session of yours, then the
-/// ones kept out in this session only, each section saying `none` when it is empty.
+/// ones kept out in this session only, each section saying `none` when it is empty, and
+/// last the steering in effect for this session.
 pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     parse_args(rest, &[], "steering", "list")?;
     let store = trust_store(ctx)?;
@@ -338,7 +344,114 @@ pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<
             session_who(ctx, &store, destination)
         ));
     }
+    lines.push(format!("This session: {}", session_steering_text(ctx)));
     out_text(&lines.join("\n"));
+    Ok(())
+}
+
+fn on_off(on: bool) -> &'static str {
+    if on { "on" } else { "off" }
+}
+
+/// The `mesh.steering.enabled` opt-in, this session's switch, and the autonomous-turn
+/// value in effect with where it came from. `list` and `.mesh config show` both print
+/// it, so a session's effective value never shows under a config setting's name.
+pub(super) fn session_steering_text(ctx: &RequestContext) -> String {
+    let (autonomous, source) = ctx.autonomous_turns();
+    let source = match source {
+        SteeringSource::Session => "session",
+        SteeringSource::Config => "config",
+    };
+    format!(
+        "opt-in: {}; switch: {}; autonomous: {} ({source})",
+        on_off(ctx.app.config.mesh.steering.enabled),
+        on_off(ctx.steering_switch()),
+        on_off(autonomous)
+    )
+}
+
+/// Turns steering on or off for this session alone, saved with it; the grants and
+/// exclusions stay as they are.
+pub(super) fn steering_set_switch(
+    ctx: &mut RequestContext,
+    rest: Option<&str>,
+    on: bool,
+) -> Result<()> {
+    live(ctx)?;
+    parse_args(rest, &[], "steering", on_off(on))?;
+    let changed = ctx.steering_switch() != on;
+    let saved = ctx.update_session_steering(|steering| {
+        if changed {
+            steering.switch = Some(on);
+        }
+    })?;
+    if !saved {
+        bail!(NO_SESSION_FOR_SETTING);
+    }
+    if !changed {
+        out_text(&format!(
+            "Steering is {} in this session already. {NOTHING_CHANGED}",
+            on_off(on)
+        ));
+        return Ok(());
+    }
+    refresh_mesh_snapshot(ctx);
+    if !on {
+        out_text(
+            "Steering is off in this session: every steer is refused, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on.",
+        );
+        return Ok(());
+    }
+    let mut line = "Steering is on in this session again: the users you granted may steer it, and the setting is saved with the session.".to_string();
+    if !ctx.app.config.mesh.steering.enabled {
+        line.push_str(
+            " You have not opted in, so nothing steers it until mesh.steering.enabled is true in config.yaml.",
+        );
+    }
+    out_text(&line);
+    Ok(())
+}
+
+/// Saves whether a steer may start a turn in this session on its own, which beats the
+/// `mesh.steering.autonomous_turns` setting for it from then on.
+pub(super) fn steering_autonomous(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
+    live(ctx)?;
+    let mut tokens = split_tokens(rest.unwrap_or("")).into_iter();
+    let on = match tokens.next().as_deref() {
+        None => {
+            MeshOutput.usage("steering", "autonomous");
+            return Ok(());
+        }
+        Some("on") => true,
+        Some("off") => false,
+        Some(other) => return Err(unexpected(other, "steering", "autonomous")),
+    };
+    if let Some(extra) = tokens.next() {
+        return Err(unexpected(&extra, "steering", "autonomous"));
+    }
+    let unchanged = ctx.autonomous_turns() == (on, SteeringSource::Session);
+    let saved = ctx.update_session_steering(|steering| steering.autonomous = Some(on))?;
+    if !saved {
+        bail!(NO_SESSION_FOR_SETTING);
+    }
+    if unchanged {
+        out_text(&format!(
+            "Autonomous turns are {} in this session already. {NOTHING_CHANGED}",
+            on_off(on)
+        ));
+        return Ok(());
+    }
+    refresh_mesh_snapshot(ctx);
+    let what = if on {
+        "a steer may start a turn on its own"
+    } else {
+        "a steer never starts a turn on its own"
+    };
+    out_text(&format!(
+        "Autonomous turns are {} in this session: {what}. The setting is saved with the session and beats mesh.steering.autonomous_turns; .mesh steering autonomous {} changes it.",
+        on_off(on),
+        on_off(!on)
+    ));
     Ok(())
 }
 
