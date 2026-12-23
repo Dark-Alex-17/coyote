@@ -251,18 +251,12 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
         out_text(&nothing_staged(inbox_root));
         return Ok(());
     };
-    let (preview, token) = confirm_parts(purge_inbox_files_confirm(inbox_root, &staged));
+    let (text, token) = confirm_parts(purge_inbox_files_confirm(inbox_root, &staged, dry_run));
     if dry_run {
-        out_path_text(&format!("{}\n{DRY_RUN_NOTHING_CHANGED}", preview.plain()));
+        out_path_text(&format!("{}\n{DRY_RUN_NOTHING_CHANGED}", text.plain()));
         return Ok(());
     }
-    let question = format!(
-        "Remove {} ({}) staged under {}? They are copies other sessions sent; this cannot be undone.",
-        staged.count_text(),
-        human_size(staged.bytes),
-        inbox_root.display()
-    );
-    if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
+    if !confirm_or_flag(ctx.prompter.as_ref(), &text.plain(), "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
@@ -277,9 +271,26 @@ fn nothing_staged(inbox_root: &Path) -> String {
     format!("Nothing is staged under {}.", inbox_root.display())
 }
 
-/// What a purge of `inbox_root` takes, as `--dry-run` lists it, with the token of the
-/// walk the list came from. The staged paths are printed byte for byte.
-pub(crate) fn purge_inbox_files_confirm(inbox_root: &Path, staged: &StagedWalk) -> Confirm {
+/// The question a purge of `inbox_root` asks, or with `dry_run` the list `--dry-run`
+/// prints of what it takes, with the token of the walk either came from. The staged
+/// paths are printed byte for byte.
+pub(crate) fn purge_inbox_files_confirm(
+    inbox_root: &Path,
+    staged: &StagedWalk,
+    dry_run: bool,
+) -> Confirm {
+    let token = staged.token();
+    if !dry_run {
+        return Confirm::Preview {
+            token,
+            text: NoticeText::from(format!(
+                "Remove {} ({}) staged under {}? They are copies other sessions sent; this cannot be undone.",
+                staged.count_text(),
+                human_size(staged.bytes),
+                inbox_root.display()
+            )),
+        };
+    }
     let mut lines = vec![format!(
         "Would remove {} ({}) staged under {}:",
         staged.count_text(),
@@ -300,7 +311,7 @@ pub(crate) fn purge_inbox_files_confirm(inbox_root: &Path, staged: &StagedWalk) 
         ));
     }
     Confirm::Preview {
-        token: staged.token(),
+        token,
         text: NoticeText::default().peer(lines.join("\n")),
     }
 }
@@ -666,7 +677,7 @@ pub(super) async fn answer(
 
 /// Sends `text` as the answer `answering` names, under the question `id`, to the session
 /// `who` names. Each route says where the text goes, and what file travels with it, before
-/// the send.
+/// the send; an attached answer to a question the envoy holds is refused before that.
 pub(super) async fn answer_core(
     cx: &CoreCx<'_>,
     id: &str,
@@ -683,6 +694,9 @@ pub(super) async fn answer_core(
     let first_contact = false;
     let line = match answering {
         Answering::Peer(destination) => {
+            if attachment.is_some() {
+                cx.app.mesh.refuse_held_by_envoy(id)?;
+            }
             MeshOutput.say(sending_notice(who, &destination));
             if let Some(attachment) = &attachment {
                 out_path_text(&attaching_notice(attachment, &destination));
@@ -1166,22 +1180,29 @@ pub(crate) fn dismiss_all_confirm(
 }
 
 /// Dismisses exactly `questions`, the ones the confirmation listed, refusing unless the
-/// consent carries the token of that list; a question filed since it was shown stays
-/// open. A send that fails or a hold the envoy has on the question leaves it filed and
-/// the loop goes on, and the summary names what stayed and why. A question that is gone
-/// by the time its turn comes (swept or closed meanwhile) is reported by the race
-/// sentence but did not stay; any other failure, a put-back that failed included, counts
-/// as stayed.
+/// consent carries the token of that list. The open questions are then read again and
+/// the dismissal is refused while one of them was filed since the list was shown, since
+/// consent was never given for it. A listed question closed since is not a refusal: its
+/// turn reports it. A send that fails or a hold the envoy has on the question leaves it
+/// filed and the loop goes on, and the summary names what stayed and why. A question
+/// that is gone by the time its turn comes (swept or closed meanwhile) is reported by the
+/// race sentence but did not stay; any other failure, a put-back that failed included,
+/// counts as stayed.
 pub(crate) async fn dismiss_all_core(
     cx: &CoreCx<'_>,
     questions: Vec<InboundRecord>,
     silent: bool,
     consent: Consent,
 ) -> Result<CoreOutcome> {
+    let refusal = "This confirmation was given for other questions than these; nothing was dismissed. List them again to see what is open now.";
     if open_questions_token(&questions) != preview_token(consent)? {
-        bail!(
-            "This confirmation was given for other questions than these; nothing was dismissed. List them again to see what is open now."
-        );
+        bail!(refusal);
+    }
+    let filed_since = escalated_questions(cx.app, SystemTime::now())?
+        .iter()
+        .any(|open| !questions.iter().any(|listed| listed.id == open.id));
+    if filed_since {
+        bail!(refusal);
     }
     let count = questions.len();
     if !silent {

@@ -140,8 +140,10 @@ async fn clear_inbox_core_takes_exactly_the_view_the_question_counted() {
 #[cfg(unix)]
 mod live {
     use super::*;
+    use crate::mesh::envoy::EnvoySink;
+    use crate::mesh::pending::{DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION};
     use crate::mesh::test_support::{
-        PeerStub, StartedRuntime, started_runtime, started_runtime_on,
+        PeerStub, RecordingEnvoy, StartedRuntime, started_runtime, started_runtime_on,
     };
     use crate::testing::TestConfigDirGuard;
     use rns_transport::iface::tcp_server::TcpServer;
@@ -200,7 +202,29 @@ mod live {
 
     fn purge_token(root: &Path, instance_id: &str) -> String {
         let staged = staged_for_purge(root, instance_id).unwrap().unwrap();
-        preview_token_of(purge_inbox_files_confirm(root, &staged))
+        preview_token_of(purge_inbox_files_confirm(root, &staged, true))
+    }
+
+    /// Opens a question this session asked `destination`, as `messaging sent` lists it.
+    fn ask(app: &AppState, id: &str, destination: &str, identity: &str) -> Correlation {
+        let now = SystemTime::now();
+        app.mesh
+            .correlations()
+            .open(PendingRecord {
+                version: PENDING_RECORD_VERSION,
+                id: id.to_string(),
+                peer_destination: destination.to_string(),
+                peer_identity: identity.to_string(),
+                thread: id.to_string(),
+                question: "what now".to_string(),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
+                state: PendingState::Open,
+                reply: None,
+                kind: CorrelationKind::Ask,
+            })
+            .unwrap();
+        app.mesh.correlations().get(id).unwrap()
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -225,6 +249,26 @@ mod live {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
+    async fn pending_core_lists_the_asked_questions_instead_of_printing_them() {
+        let _guard = TestConfigDirGuard::new("messaging-core-pending-asked");
+        let (app, started) = app_with_node("messaging-core-pending-asked").await;
+        ask(&app, "asked-1", &"12".repeat(16), &"ef".repeat(16));
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+        };
+
+        let (printed, outcome) =
+            capture_core(pending_core(&cx, PendingList::Asked, Consent::Yes)).await;
+
+        assert_eq!(printed, "");
+        assert!(outcome.unwrap().text.plain().contains("asked-1"));
+        stop(&app, started).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn broadcast_core_returns_its_report_instead_of_printing_it() {
         let _guard = TestConfigDirGuard::new("messaging-core-broadcast");
         let (app, started) = app_with_node("messaging-core-broadcast").await;
@@ -241,20 +285,20 @@ mod live {
         stop(&app, started).await;
     }
 
-    /// A token given for another list is refused and nothing is dismissed. With the
-    /// listed token the core takes exactly what was listed: a question filed since stays
-    /// open.
+    /// A token given for another list is refused, and so is the listed token once a
+    /// question was filed since the list was shown; nothing is dismissed. A listed
+    /// question closed since does not stop the others going.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn dismiss_all_core_takes_exactly_the_listed_questions_and_refuses_another_token() {
+    async fn dismiss_all_core_refuses_once_a_question_was_filed_since_the_list() {
         let _guard = TestConfigDirGuard::new("messaging-core-dismiss-all");
         let (app, started) = app_with_node("messaging-core-dismiss-all").await;
         let (destination, identity) = ("12".repeat(16), "ef".repeat(16));
         file_question(&app, "q1", &destination, &identity);
-        let (only_q1, q1_token) = listed_questions(&app);
         file_question(&app, "q2", &destination, &identity);
-        let (listed, listed_token) = listed_questions(&app);
+        let (before_filed, before_filed_token) = listed_questions(&app);
         file_question(&app, "q3", &destination, &identity);
+        let (all, all_token) = listed_questions(&app);
         let abort = create_abort_signal();
         let cx = CoreCx {
             app: &app,
@@ -262,9 +306,9 @@ mod live {
         };
 
         for (questions, consent) in [
-            (listed.clone(), Consent::Token(q1_token)),
-            (only_q1, Consent::Token(listed_token.clone())),
-            (listed.clone(), token()),
+            (before_filed.clone(), Consent::Token(before_filed_token)),
+            (before_filed, Consent::Token(all_token.clone())),
+            (all.clone(), token()),
         ] {
             let (printed, refused) =
                 capture_core(dismiss_all_core(&cx, questions, true, consent)).await;
@@ -273,17 +317,12 @@ mod live {
         }
         assert_eq!(open_ids(&app), ["q1", "q2", "q3"]);
 
-        let (printed, outcome) = capture_core(dismiss_all_core(
-            &cx,
-            listed,
-            true,
-            Consent::Token(listed_token),
-        ))
-        .await;
+        app.mesh.dismiss_inbound("q3", true).await.unwrap();
+        let (_, outcome) =
+            capture_core(dismiss_all_core(&cx, all, true, Consent::Token(all_token))).await;
 
-        assert_eq!(printed, "");
         assert!(!outcome.unwrap().text.plain().is_empty());
-        assert_eq!(open_ids(&app), ["q3"]);
+        assert!(open_ids(&app).is_empty());
         stop(&app, started).await;
     }
 
@@ -455,5 +494,131 @@ mod live {
         assert!(!printed.contains(&text), "{printed}");
         assert!(open_ids(&fx.app).is_empty());
         fx.stop().await;
+    }
+
+    /// A follow-up to a question this session asked goes as a reply to it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn answer_core_sends_a_follow_up_to_an_own_question_as_its_reply() {
+        let _guard = TestConfigDirGuard::new("messaging-core-follow-up-own");
+        let fx = Stubbed::new("messaging-core-follow-up-own").await;
+        let to = fx.stub.destination_hex();
+        let correlation = ask(&fx.app, "asked-1", &to, &fx.stub.identity_hex());
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &fx.app,
+            abort: &abort,
+        };
+
+        let (printed, outcome) = capture_core(answer_core(
+            &cx,
+            "asked-1",
+            Answering::OwnQuestion(Box::new(correlation)),
+            "Stub",
+            "more",
+            None,
+            Consent::Yes,
+        ))
+        .await;
+
+        let text = outcome.unwrap().text.plain();
+        assert!(!printed.is_empty());
+        assert!(!printed.contains(&text), "{printed}");
+        let seen = fx.stub.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].kind, PeerKind::Reply);
+        assert_eq!(seen[0].in_reply_to.as_deref(), Some("asked-1"));
+        assert_eq!(seen[0].content, "more");
+        fx.stop().await;
+    }
+
+    /// A follow-up to a thread whose reply already closed it goes as a new message into
+    /// that thread.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn answer_core_sends_a_follow_up_to_a_closed_thread_into_that_thread() {
+        let _guard = TestConfigDirGuard::new("messaging-core-follow-up-closed");
+        let fx = Stubbed::new("messaging-core-follow-up-closed").await;
+        let sent = SentThread {
+            thread: "thread-1".to_string(),
+            destination: fx.stub.destination_hex(),
+            identity: fx.stub.identity_hex(),
+            inferred: false,
+        };
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &fx.app,
+            abort: &abort,
+        };
+
+        let (printed, outcome) = capture_core(answer_core(
+            &cx,
+            "thread-1",
+            Answering::ClosedThread(sent),
+            "Stub",
+            "more",
+            None,
+            Consent::Yes,
+        ))
+        .await;
+
+        let text = outcome.unwrap().text.plain();
+        assert!(!printed.is_empty());
+        assert!(!printed.contains(&text), "{printed}");
+        let seen = fx.stub.seen();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(seen[0].kind, PeerKind::Message);
+        assert_eq!(seen[0].thread.as_deref(), Some("thread-1"));
+        assert_eq!(seen[0].content, "more");
+        fx.stop().await;
+    }
+
+    /// An attached answer to a question the envoy holds is refused before any notice is
+    /// printed, and the question stays open.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn answer_core_refuses_an_attached_answer_the_envoy_holds_before_printing() {
+        let _guard = TestConfigDirGuard::new("messaging-core-answer-held");
+        let (app, started) = app_with_node("messaging-core-answer-held").await;
+        let to = "12".repeat(16);
+        file_question(&app, "q1", &to, &"ef".repeat(16));
+        let envoy = RecordingEnvoy::new(true, true);
+        *envoy.held.lock() = Some("q1".to_string());
+        app.mesh.set_envoy(Arc::clone(&envoy) as Arc<dyn EnvoySink>);
+        let bytes = b"notes".to_vec();
+        let attachment = Attachment {
+            part: RawPart::File {
+                name: "notes.txt".to_string(),
+                size: bytes.len() as u64,
+                sha256: Sha256::digest(&bytes).into(),
+                bytes: Some(bytes),
+                reference: None,
+            },
+            name: "notes.txt".to_string(),
+            size: 5,
+            form: AttachForm::Inline,
+        };
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+        };
+
+        let (printed, refused) = capture_core(answer_core(
+            &cx,
+            "q1",
+            Answering::Peer(to),
+            "Ann",
+            "yes",
+            Some(attachment),
+            Consent::Yes,
+        ))
+        .await;
+
+        assert_eq!(printed, "");
+        assert!(refused.is_err());
+        assert_eq!(open_ids(&app), ["q1"]);
+        assert!(envoy.answers.lock().is_empty());
+        stop(&app, started).await;
     }
 }
