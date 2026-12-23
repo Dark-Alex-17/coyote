@@ -50,8 +50,8 @@ use crate::mesh::peers::{
     PeerSighting, PeerTable, PeerTableFile,
 };
 use crate::mesh::pending::{
-    CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord, PENDING_RECORD_VERSION,
-    PendingRecord, PendingState,
+    CorrelationKind, EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
+    PENDING_RECORD_VERSION, PendingRecord, PendingState,
 };
 use crate::mesh::propagation::{
     MAX_ACCEPTED_STAMP_COST, OutboundMessage, PropagationError, PropagationNode,
@@ -4189,6 +4189,8 @@ fn code_vectors() -> Vec<Vector> {
                         paths: Vec::new(),
                         reason: String::new(),
                         session_thread: String::new(),
+                        class: EscalationClass::Unclassified,
+                        steer: None,
                     },
                 )?;
                 refuses_an_unknown_key(

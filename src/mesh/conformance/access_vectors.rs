@@ -31,8 +31,8 @@ use crate::mesh::message::{
 };
 use crate::mesh::node::MeshSlot;
 use crate::mesh::pending::{
-    CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, InboundRecord, InboundStore,
-    PENDING_RECORD_VERSION, PendingRecord, PendingState,
+    CorrelationKind, EscalationClass, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
+    InboundStore, PENDING_RECORD_VERSION, PendingRecord, PendingState,
 };
 use crate::mesh::request::{ACCESS_PATH, DispatchError};
 use crate::mesh::snapshot::MeshSnapshot;
@@ -472,6 +472,8 @@ impl BareSlot {
                     paths: Vec::new(),
                     reason: String::new(),
                     session_thread: String::new(),
+                    class: EscalationClass::Unclassified,
+                    steer: None,
                 },
                 SystemTime::now(),
             )
