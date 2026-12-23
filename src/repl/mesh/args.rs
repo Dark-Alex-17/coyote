@@ -289,8 +289,8 @@ pub(super) struct MutationArgs {
 }
 
 /// The trust verbs take one hash and valued flags, so every token is parsed and a flag may
-/// sit anywhere; `messaging send` differs, honouring `--yes` as the leading word only, because the
-/// rest of its line is free text. The flags read are the verb's `flags` and `refused_flags`.
+/// sit anywhere; `messaging send` differs because the rest of its line is free text. The
+/// flags read are the verb's `flags` and `refused_flags`.
 pub(super) fn parse_mutation_args(rest: &str, group: &str, verb: &str) -> Result<MutationArgs> {
     let spec = verb_spec(group, verb);
     let allowed = |token: &str| {
