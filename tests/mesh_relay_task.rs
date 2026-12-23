@@ -537,7 +537,7 @@ fn a_relay_restart_whose_old_rnsd_keeps_the_port_says_so_and_claims_no_restart()
 
 /// A changed action and a changed trigger are both stored with one full
 /// `Set-ScheduledTask`, the running instance is left alone and the restart pair is
-/// printed. The trigger case is what an action-only compare could not see.
+/// printed.
 #[test]
 fn a_running_task_whose_action_or_trigger_differs_is_rewritten_in_full_and_only_told_how_to_restart()
  {
