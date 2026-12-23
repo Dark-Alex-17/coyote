@@ -4772,15 +4772,12 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 
 /// Every page that quotes the refusal for a peer the table knows but the network could
 /// not route to carries the cause `unreachable_cause` renders, with the number
-/// `PATH_REQUEST_TIMEOUT` holds, followed by the tail its surface appends. The Deployment
-/// and Platform pages tell the restart story as a path request, the Configuration page's
-/// Timers section names the wait and the sweep that skips it, and the three REPL verbs'
-/// pages quote the route line. The `mesh__peers` declaration (checked on every run), the
-/// people list entry, the Timers section, the Relay gotchas and Mesh.md's `mesh__peers`
-/// row say a listing reads rnsd's path table once and asks nothing of the network, with
-/// this session's own paths when rnsd cannot be read; the gotchas say bulletins and card
-/// fetches reach a peer rnsd holds a path to; and no mesh page still says a listing only
-/// reads the paths held.
+/// `PATH_REQUEST_TIMEOUT` holds. The `mesh__peers` declaration, checked on every run, says
+/// whether a route is known is read from the mesh service on this machine once per
+/// listing, or from the routes this session knows itself when that service cannot be
+/// read. The people list entry, the Timers section, the Relay gotchas and Mesh.md's
+/// `mesh__peers` row say the same of rnsd's path table, and no mesh page still says a
+/// listing only reads the paths held.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
     let timeout = PATH_REQUEST_TIMEOUT.as_secs();
@@ -8086,8 +8083,6 @@ mod mesh_docs {
         expected.sort();
         assert_eq!(hits, expected);
 
-        // A CRLF checkout of the same page reads back as the LF text and yields the same hits
-        // at the same line numbers.
         let dir = env::temp_dir().join(format!("probe-wiki-crlf-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let page = dir.join("Mesh-Probe.md");
@@ -8201,8 +8196,6 @@ mod mesh_docs {
 
         for root in roots {
             for terminator in terminators {
-                // A shortened hash is a hit and the hit quotes only the hash, never the
-                // punctuation after it.
                 let short = format!("staged at <cache_dir>/mesh/{root}5e6f7a8b{terminator}\n");
                 assert_eq!(
                     short_peer_directory_hits("page", &short),
@@ -8212,7 +8205,6 @@ mod mesh_docs {
                     ],
                     "root {root:?} + terminator {terminator:?}"
                 );
-                // The full lowercase hash in the same slot is never a hit.
                 let ok = format!("staged at <cache_dir>/mesh/{root}{full}{terminator}\n");
                 assert!(
                     short_peer_directory_hits("page", &ok).is_empty(),
@@ -8220,7 +8212,6 @@ mod mesh_docs {
                     short_peer_directory_hits("page", &ok)
                 );
             }
-            // Upper- and mixed-case full-length hashes are hits under every root spelling.
             for cased in [
                 full.to_uppercase(),
                 format!("{}{}", full[..8].to_uppercase(), &full[8..]),
@@ -8247,8 +8238,6 @@ mod mesh_docs {
             }
         }
 
-        // Two short examples on one line under different root spellings are two hits with the
-        // same line number; a full hash between them is not.
         let mixed = format!(
             "a\n`inbox/<instance id>/5e6f7a8b/x` or `<inbox_dir>/<instance_id>/{full}/y` or <inbox_dir>/<instance id>/9c0d1e2f/z\n"
         );
