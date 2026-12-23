@@ -10,6 +10,7 @@
     )
 )]
 
+use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
 use crate::mesh::{CappedReadError, read_capped_nofollow};
 
@@ -209,34 +210,9 @@ pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
         .join(OUTCOME_FILE_NAME)
 }
 
-/// Whether a peer-derived name is safe to use as a single directory component on every
-/// platform. Windows treats a `:` as a drive or stream separator, strips trailing dots and
-/// spaces, and maps device names such as `CON` or `com1.txt` to devices, so all of those
-/// are refused everywhere rather than only on Windows.
-pub(crate) fn is_safe_path_component(name: &str) -> bool {
-    const DEVICE_NAMES: [&str; 4] = ["CON", "PRN", "AUX", "NUL"];
-    const NUMBERED_DEVICE_PREFIXES: [&str; 2] = ["COM", "LPT"];
-
-    if name.is_empty()
-        || name.contains([':', '/', '\\', '\0'])
-        || name.bytes().all(|b| b == b'.')
-        || name.ends_with(['.', ' '])
-    {
-        return false;
-    }
-    let stem = name.split('.').next().unwrap_or(name);
-    let is_device = DEVICE_NAMES.iter().any(|d| stem.eq_ignore_ascii_case(d))
-        || NUMBERED_DEVICE_PREFIXES.iter().any(|prefix| {
-            stem.len() == prefix.len() + 1
-                && stem.is_char_boundary(prefix.len())
-                && stem[..prefix.len()].eq_ignore_ascii_case(prefix)
-                && matches!(stem.as_bytes()[prefix.len()], b'1'..=b'9')
-        });
-    !is_device
-}
-
-/// A task id in the peer message-id alphabet without `:`, that also passes
-/// [`is_safe_path_component`], because it names a directory under the session directory.
+/// A task id in the peer message-id alphabet without `:`. It names a directory under the
+/// session directory, so it must also be a one-segment wire path: that refuses `.`, `..`,
+/// a trailing dot and Windows device names on every platform.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct WorkerTaskId(String);
 
@@ -246,10 +222,10 @@ impl WorkerTaskId {
             && id
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-            && is_safe_path_component(id);
+            && WirePath::parse(id).is_ok_and(|path| path.segments().count() == 1);
         if !valid {
             bail!(
-                "A worker task id is 1 to {TASK_ID_MAX_BYTES} characters from [0-9A-Za-z_.-], not only dots, not ending in `.`, and not a Windows device name such as CON or COM1; refusing {id:?}."
+                "A worker task id is 1 to {TASK_ID_MAX_BYTES} characters from [0-9A-Za-z_.-], not only dots, not ending in `.`, and not a Windows device name such as CON or COM0; refusing {id:?}."
             );
         }
         Ok(Self(id.to_string()))
@@ -850,15 +826,15 @@ mod tests {
     }
 
     #[test]
-    fn safe_path_components_refuse_names_windows_would_reinterpret() {
+    fn worker_task_ids_refuse_names_windows_would_reinterpret() {
         for refused in [
-            "", "C:", "t:x", "a/b", "a\\b", "a\0b", ".", "..", "...", "a.", "a ", "CON", "con",
-            "Con.txt", "nul", "PRN.json", "aux", "COM1", "com9.log", "LPT1", "lpt9.a.b",
+            "", "C:", "t:x", "a/b", "a\\b", "a\0b", ".", "..", "...", "....", "a.", "a ", "CON",
+            "con", "Con.txt", "nul", "nul.txt", "PRN.json", "aux", "COM0", "COM1", "com9.log",
+            "LPT0", "LPT1", "lpt9.a.b",
         ] {
-            assert!(!is_safe_path_component(refused), "{refused:?}");
+            assert!(WorkerTaskId::parse(refused).is_err(), "{refused:?}");
         }
         for accepted in [
-            "COM0",
             "COM10",
             "LPT",
             "console",
@@ -869,7 +845,7 @@ mod tests {
             "--abc",
             "01J9.task-1_b",
         ] {
-            assert!(is_safe_path_component(accepted), "{accepted:?}");
+            assert!(WorkerTaskId::parse(accepted).is_ok(), "{accepted:?}");
         }
     }
 
@@ -884,7 +860,6 @@ mod tests {
         let long = "a".repeat(64);
         for id in [
             "t1",
-            "COM0",
             "COM10",
             "LPT",
             "console",
@@ -909,7 +884,7 @@ mod tests {
     }
 
     #[test]
-    fn every_short_safe_component_joins_as_one_child() {
+    fn every_short_accepted_task_id_joins_as_one_child() {
         let base = state_dir();
         let alphabet = ['a', '.', ':', '-', '/', '\\', ' ', 'C'];
         let mut names = vec![String::new()];
@@ -929,7 +904,7 @@ mod tests {
         names.sort();
         names.dedup();
         assert_eq!(names.len(), 1 + 8 + 64 + 512);
-        for name in names.iter().filter(|n| is_safe_path_component(n)) {
+        for name in names.iter().filter(|n| WorkerTaskId::parse(n).is_ok()) {
             assert!(joins_as_one_child(&base, name), "{name:?}");
         }
     }
