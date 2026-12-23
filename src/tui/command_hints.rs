@@ -81,7 +81,7 @@ mod tests {
     use crate::tui::tests::Harness;
     use std::sync::Arc;
 
-    const MESH_LINE: &str = ".mesh send bob hello";
+    const MESH_LINE: &str = ".mesh messaging send bob hello";
 
     fn mesh_tip() -> String {
         let keys = keys::composer_keys(&Action::TogglePopup(PopupId::Mesh)).expect("a mesh key");
@@ -172,10 +172,10 @@ mod tests {
     #[test]
     fn a_mesh_verb_matches_under_each_prefix_but_a_bare_mesh_does_not() {
         for (prefix, line) in [
-            (CommandPrefix::Dot, ".mesh ls"),
-            (CommandPrefix::Slash, "/mesh ls"),
-            (CommandPrefix::Both, ".mesh ls"),
-            (CommandPrefix::Both, "/mesh  send bob hi "),
+            (CommandPrefix::Dot, ".mesh status"),
+            (CommandPrefix::Slash, "/mesh status"),
+            (CommandPrefix::Both, ".mesh status"),
+            (CommandPrefix::Both, "/mesh  messaging send bob hi "),
         ] {
             assert_eq!(hint_for(line, prefix), Some(mesh_tip()), "{line}");
         }
@@ -184,8 +184,8 @@ mod tests {
             (CommandPrefix::Dot, "  .mesh  "),
             (CommandPrefix::Slash, "/mesh"),
             (CommandPrefix::Dot, ".meshy x"),
-            (CommandPrefix::Dot, "/mesh ls"),
-            (CommandPrefix::Slash, ".mesh ls"),
+            (CommandPrefix::Dot, "/mesh status"),
+            (CommandPrefix::Slash, ".mesh status"),
         ] {
             assert_eq!(hint_for(line, prefix), None, "{line}");
         }
