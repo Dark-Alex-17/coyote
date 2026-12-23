@@ -400,8 +400,8 @@ pub(super) async fn handle_send(
     // reply over a fast link that beats the acknowledgement then still lands as a reply.
     let mut first_contact = false;
     if runtime.identity_at(&destination).is_none()
-        && AskPolicy::ModelCalled
-            .ask_refusal(&runtime.trust(), &destination)
+        && runtime
+            .ask_refusal(AskPolicy::ModelCalled, &destination)
             .is_none()
     {
         match runtime.peer_asking_if_unheard(&destination).await {

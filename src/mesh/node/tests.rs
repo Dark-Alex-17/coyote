@@ -15309,6 +15309,52 @@ mod own_session_rows_tests {
         ));
         runtime.shutdown().await.unwrap();
     }
+
+    /// A model may ask the network for an unheard session of yours only while the
+    /// registry lists it as running: a gone one's tombstone and an unlisted destination
+    /// are refused as before, and a typed contact is decided as it always was.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_model_asks_for_an_unheard_own_session_only_while_it_runs() {
+        use crate::mesh::AskRefusal;
+
+        let started = started_runtime("node-ask-own-running-session").await;
+        let runtime = &started.runtime;
+        let [running, gone, unlisted] = [0x41, 0x42, 0x43].map(|byte| hex_lower(&[byte; 16]));
+        instances::register(
+            &runtime.cache_dir,
+            &fresh_instance_id(),
+            instances::InstanceRow::started_now(running.clone(), "desk".to_string(), None),
+        );
+        instances::register(
+            &runtime.cache_dir,
+            &fresh_instance_id(),
+            instances::InstanceRow {
+                gone_at: Some(SystemTime::now()),
+                ..instances::InstanceRow::started_now(gone.clone(), "old".to_string(), None)
+            },
+        );
+
+        assert_eq!(runtime.ask_refusal(AskPolicy::ModelCalled, &running), None);
+        for refused in [&gone, &unlisted] {
+            assert_eq!(
+                runtime.ask_refusal(AskPolicy::ModelCalled, refused),
+                Some(AskRefusal::NoGrant),
+                "{refused}"
+            );
+            assert!(matches!(
+                runtime.contact(refused, AskPolicy::ModelCalled).await,
+                Err(ContactRefusal::NotTrusted)
+            ));
+            assert!(runtime.peers().get(refused).is_none());
+        }
+        for destination in [&running, &gone, &unlisted] {
+            assert_eq!(
+                runtime.ask_refusal(AskPolicy::HumanTyped, destination),
+                AskPolicy::HumanTyped.ask_refusal(&runtime.trust(), destination)
+            );
+        }
+        runtime.shutdown().await.unwrap();
+    }
 }
 
 #[cfg(unix)]
