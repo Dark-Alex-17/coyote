@@ -1,0 +1,20 @@
+{
+  "note": "The hidden reviewer session asks planner to move the release once planner has shown no question waiting. planner's envoy is the model here: it escalates with user__input, so the REPL prints the question for the user.",
+  "config": "save_session: false\n",
+  "peer": {
+    "session": "reviewer",
+    "trigger": "Waiting for YOU: none",
+    "send": ".mesh messaging send planner --yes \"Can we move the release to Friday? The docs need two more days.\""
+  },
+  "replies": [
+    {
+      "match": "move the release to Friday",
+      "tool_calls": [
+        {
+          "name": "user__input",
+          "arguments": {"question": "Move the release to Friday so the docs can land?"}
+        }
+      ]
+    }
+  ]
+}

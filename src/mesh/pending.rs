@@ -527,6 +527,27 @@ impl InboundRecord {
 }
 
 #[cfg(test)]
+impl InboundRecord {
+    /// A question record with stable values, for tests to override field by field.
+    pub(crate) fn fixture() -> InboundRecord {
+        InboundRecord {
+            version: INBOUND_RECORD_VERSION,
+            id: "m-1".to_string(),
+            peer_destination: "aa".repeat(16),
+            peer_identity: "bb".repeat(16),
+            thread: "t-1".to_string(),
+            question: "may I?".to_string(),
+            envoy_question: String::new(),
+            received_at: "2026-11-02T00:00:00Z".into(),
+            kind: InboundKind::Question,
+            paths: Vec::new(),
+            reason: String::new(),
+            session_thread: String::new(),
+        }
+    }
+}
+
+#[cfg(test)]
 mod session_thread_serde_tests {
     use super::*;
 

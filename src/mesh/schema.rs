@@ -213,6 +213,8 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
             "DestinationEntry",
             "KeyChanged",
             "OverlayEntry",
+            "DelegationGrant",
+            "DelegationKind",
         ],
     ),
     ("people.rs", &["PersonEntry", "SessionNames"]),

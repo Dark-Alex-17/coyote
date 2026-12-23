@@ -3843,7 +3843,7 @@ mod tests {
     use crate::mesh::knocks::KNOCK_RECORD_VERSION;
     use crate::mesh::message::RecipientReport;
     use crate::mesh::pending::{
-        CorrelationKind, INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION, PendingRecord,
+        CorrelationKind, InboundKind, PENDING_RECORD_VERSION, PendingRecord,
     };
     use crate::mesh::test_support::Compatibility;
     use crate::source_scan;
@@ -4763,7 +4763,6 @@ mod tests {
 
     pub(super) fn inbound(id: &str, envoy_question: &str) -> InboundRecord {
         InboundRecord {
-            version: INBOUND_RECORD_VERSION,
             id: id.to_string(),
             peer_destination: "12".repeat(16),
             peer_identity: "ef".repeat(16),
@@ -4771,10 +4770,7 @@ mod tests {
             question: "may I read the plan?".to_string(),
             envoy_question: envoy_question.to_string(),
             received_at: "2026-09-21T14:13:20Z".into(),
-            kind: InboundKind::Question,
-            paths: Vec::new(),
-            reason: String::new(),
-            session_thread: String::new(),
+            ..InboundRecord::fixture()
         }
     }
 
@@ -8833,7 +8829,6 @@ mod tests {
             use crate::mesh::idle::{IdleNotify, Origin};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
-            use crate::mesh::pending::INBOUND_RECORD_VERSION;
             use crate::mesh::rfc3339_utc;
             use crate::mesh::test_support::{
                 FakeNode, PEER_TTL, PeerSighting, PeerStub, RecordingIdleSink, RecordingSink,
@@ -9648,7 +9643,6 @@ mod tests {
 
             mod own_session_rows_tests {
                 use super::*;
-                use crate::mesh::pending::InboundKind;
 
                 async fn start_as(name: &str, tmp: &TempDir, port: u16) -> Arc<MeshRuntime> {
                     let mut session = Session::default();
@@ -9746,18 +9740,13 @@ mod tests {
                             .expect("install attaches a store")
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "q-1".to_string(),
                                     peer_destination: temp_dest.clone(),
                                     peer_identity: a.fingerprint().to_string(),
                                     thread: "q-1".to_string(),
                                     question: "Which branch?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -10345,18 +10334,13 @@ mod tests {
                                 store
                                     .upsert(
                                         InboundRecord {
-                                            version: INBOUND_RECORD_VERSION,
                                             id: id.to_string(),
                                             peer_destination: destination.clone(),
                                             peer_identity: identity.clone(),
                                             thread: id.to_string(),
                                             question: "Which branch?".to_string(),
-                                            envoy_question: String::new(),
                                             received_at: Rfc3339::at(now),
-                                            kind: InboundKind::Question,
-                                            paths: Vec::new(),
-                                            reason: String::new(),
-                                            session_thread: String::new(),
+                                            ..InboundRecord::fixture()
                                         },
                                         now,
                                     )
@@ -13387,9 +13371,7 @@ mod tests {
             #[test]
             #[serial]
             fn answer_routes_by_store_and_message_is_never_an_alias() {
-                use crate::mesh::pending::{
-                    INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
-                };
+                use crate::mesh::pending::PENDING_RECORD_VERSION;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer");
                 let _capture = capture::install();
@@ -13426,18 +13408,13 @@ mod tests {
                     store
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -13577,7 +13554,7 @@ mod tests {
             #[test]
             #[serial]
             fn grant_and_refuse_name_the_session_by_the_user_the_request_was_filed_under() {
-                use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundRecord};
+                use crate::mesh::pending::InboundRecord;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-grant-refuse-names");
                 let _capture = capture::install();
@@ -13604,18 +13581,16 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: id.to_string(),
                                     peer_destination: peer.clone(),
                                     peer_identity: identity.clone(),
                                     thread: id.to_string(),
                                     question: String::new(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
                                     kind: InboundKind::Access,
                                     paths: vec!["docs/a.md".to_string()],
                                     reason: "need it".to_string(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -13650,9 +13625,7 @@ mod tests {
             #[test]
             #[serial]
             fn answer_prints_the_question_block_and_prompts_when_no_text_is_given() {
-                use crate::mesh::pending::{
-                    INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
-                };
+                use crate::mesh::pending::PENDING_RECORD_VERSION;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-block");
                 let _capture = capture::install();
@@ -13686,7 +13659,6 @@ mod tests {
                         .expect("install attaches a store")
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
@@ -13694,10 +13666,7 @@ mod tests {
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: "Share the plan?".to_string(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -13847,9 +13816,7 @@ mod tests {
             #[serial]
             fn an_empty_quoted_answer_on_the_line_opens_the_prompt_and_never_sends_an_empty_reply()
             {
-                use crate::mesh::pending::{
-                    INBOUND_RECORD_VERSION, InboundKind, PENDING_RECORD_VERSION,
-                };
+                use crate::mesh::pending::PENDING_RECORD_VERSION;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-empty-quoted");
                 let _capture = capture::install();
@@ -13883,7 +13850,6 @@ mod tests {
                         .expect("install attaches a store")
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
@@ -13891,10 +13857,7 @@ mod tests {
                                 question: "may I read the plan?".to_string(),
                                 envoy_question: "Share the plan?".to_string(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -14035,7 +13998,7 @@ mod tests {
             #[test]
             #[serial]
             fn answer_refuses_an_access_id_and_pending_lists_it_without_paths() {
-                use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind};
+                use crate::mesh::pending::InboundKind;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-answer-access");
                 let _capture = capture::install();
@@ -14053,13 +14016,11 @@ mod tests {
                     store
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "acc-1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
                                 thread: "acc-1".to_string(),
                                 question: String::new(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(now),
                                 kind: InboundKind::Access,
                                 paths: vec![
@@ -14067,7 +14028,7 @@ mod tests {
                                     "src/probe-leak-x.rs".to_string(),
                                 ],
                                 reason: "probe-leak-reason".to_string(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -14154,18 +14115,13 @@ mod tests {
                     store
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: "p1".to_string(),
                                 peer_destination: asker_peer.clone(),
                                 peer_identity: "ef".repeat(16),
                                 thread: "p1".to_string(),
                                 question: "may I read the plan?".to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(now),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             now,
                         )
@@ -26716,18 +26672,16 @@ mod tests {
                         .unwrap()
                         .upsert(
                             InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: id.to_string(),
                                 peer_destination: self.stub.destination_hex(),
                                 peer_identity: self.stub.identity_hex(),
                                 thread: id.to_string(),
                                 question: question.to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(received_at),
                                 kind,
                                 paths: paths.iter().map(|path| path.to_string()).collect(),
                                 reason: reason.to_string(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             },
                             received_at,
                         )
@@ -36113,18 +36067,16 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "a-1".to_string(),
                                     peer_destination: b_hex.clone(),
                                     peer_identity: b_identity.clone(),
                                     thread: "a-1".to_string(),
                                     question: String::new(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
                                     kind: InboundKind::Access,
                                     paths: vec!["docs/a.md".to_string()],
                                     reason: "need it".to_string(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -37303,18 +37255,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "s1".to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -37378,18 +37325,13 @@ mod tests {
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let plant = |id: &str| {
                             let record = InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: id.to_string(),
                                 peer_destination: stranger.clone(),
                                 peer_identity: hex_lower(&[0xcd; 16]),
                                 thread: id.to_string(),
                                 question: "x".repeat(PENDING_QUESTION_MAX_CHARS + 1),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(SystemTime::now()),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             };
                             let mut text = fs::read_to_string(store.path()).unwrap_or_default();
                             text.push_str(&serde_json::to_string(&record).unwrap());
@@ -37473,18 +37415,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "s1".to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -37558,18 +37495,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "s1".to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: "s1".to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -37785,7 +37717,6 @@ mod tests {
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let long_ago = SystemTime::now() - Duration::from_secs(8 * 86_400);
                         let stale = |id: &str, kind: InboundKind| InboundRecord {
-                            version: INBOUND_RECORD_VERSION,
                             id: id.to_string(),
                             peer_destination: fx.stub.destination_hex(),
                             peer_identity: fx.stub.identity_hex(),
@@ -37794,15 +37725,13 @@ mod tests {
                                 InboundKind::Question => "still there?".to_string(),
                                 InboundKind::Access => String::new(),
                             },
-                            envoy_question: String::new(),
                             received_at: Rfc3339::at(long_ago),
                             kind,
                             paths: match kind {
                                 InboundKind::Question => Vec::new(),
                                 InboundKind::Access => vec!["src/x.rs".to_string()],
                             },
-                            reason: String::new(),
-                            session_thread: String::new(),
+                            ..InboundRecord::fixture()
                         };
                         // Upserted as of their own time, so the store keeps them.
                         store
@@ -37862,7 +37791,6 @@ mod tests {
                             store
                                 .upsert(
                                     InboundRecord {
-                                        version: INBOUND_RECORD_VERSION,
                                         id: id.to_string(),
                                         peer_destination: fx.stub.destination_hex(),
                                         peer_identity: fx.stub.identity_hex(),
@@ -37871,15 +37799,13 @@ mod tests {
                                             InboundKind::Question => "still there?".to_string(),
                                             InboundKind::Access => String::new(),
                                         },
-                                        envoy_question: String::new(),
                                         received_at: Rfc3339::at(long_ago),
                                         kind,
                                         paths: match kind {
                                             InboundKind::Question => Vec::new(),
                                             InboundKind::Access => vec!["src/x.rs".to_string()],
                                         },
-                                        reason: String::new(),
-                                        session_thread: String::new(),
+                                        ..InboundRecord::fixture()
                                     },
                                     long_ago,
                                 )
@@ -38363,18 +38289,13 @@ mod tests {
                         let store = fx.ctx.app.mesh.inbound_store().unwrap();
                         let question =
                             |id: &str, received_at: SystemTime, text: &str| InboundRecord {
-                                version: INBOUND_RECORD_VERSION,
                                 id: id.to_string(),
                                 peer_destination: fx.stub.destination_hex(),
                                 peer_identity: fx.stub.identity_hex(),
                                 thread: id.to_string(),
                                 question: text.to_string(),
-                                envoy_question: String::new(),
                                 received_at: Rfc3339::at(received_at),
-                                kind: InboundKind::Question,
-                                paths: Vec::new(),
-                                reason: String::new(),
-                                session_thread: String::new(),
+                                ..InboundRecord::fixture()
                             };
                         let now = SystemTime::now();
                         let long_ago = now - Duration::from_secs(8 * 86_400);
@@ -39012,18 +38933,13 @@ mod tests {
                             .unwrap()
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: stayed_id.to_string(),
                                     peer_destination: stranger.clone(),
                                     peer_identity: hex_lower(&[0xcd; 16]),
                                     thread: stayed_id.to_string(),
                                     question: "anyone there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(now),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 now,
                             )
@@ -39349,18 +39265,13 @@ mod tests {
                         store
                             .upsert(
                                 InboundRecord {
-                                    version: INBOUND_RECORD_VERSION,
                                     id: "old-q".to_string(),
                                     peer_destination: fx.stub.destination_hex(),
                                     peer_identity: fx.stub.identity_hex(),
                                     thread: "old-q".to_string(),
                                     question: "still there?".to_string(),
-                                    envoy_question: String::new(),
                                     received_at: Rfc3339::at(long_ago),
-                                    kind: InboundKind::Question,
-                                    paths: Vec::new(),
-                                    reason: String::new(),
-                                    session_thread: String::new(),
+                                    ..InboundRecord::fixture()
                                 },
                                 long_ago,
                             )

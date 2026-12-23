@@ -29,8 +29,12 @@ const HERO: &str = "images/tui/hero.gif";
 /// downloads, and the others show no REPL.
 const NO_TUI_PAGES: [&str; 3] = ["Themes.md", "Shell-Integrations.md", "Clients.md"];
 /// REPL images with no TUI twin by design: Bash-Prompt-Helpers shows one
-/// prompt-modal gif up top for all of its per-helper REPL stills.
-const NO_TUI_IMAGES: [&str; 1] = ["images/tools/prompt-utils-"];
+/// prompt-modal gif up top for all of its per-helper REPL stills, and Mesh
+/// shows an envoy escalation as the REPL line the page describes.
+const NO_TUI_IMAGES: [&str; 2] = [
+    "images/tools/prompt-utils-",
+    "images/mesh/envoy-question.gif",
+];
 
 fn wiki_dir() -> Option<PathBuf> {
     let value = env::var_os(WIKI_DIR)
@@ -194,6 +198,18 @@ fn record_script_help_lists_every_tape_and_exits_zero() {
         stdout.starts_with("Usage: ") && stdout.contains("--wiki <wiki dir>"),
         "record.sh --help prints no usage line: {stdout}"
     );
+    let intro = &stdout[..stdout.find("\nTapes:\n").expect("no Tapes: heading")];
+    for needle in [
+        "mesh--<name>--repl",
+        "rnsd",
+        "\"peer\"",
+        ".mesh messaging send",
+    ] {
+        assert!(
+            intro.contains(needle),
+            "record.sh --help does not say how to record a mesh tape ({needle:?}): {intro}"
+        );
+    }
     let listed: BTreeSet<String> = stdout
         .lines()
         .skip_while(|line| *line != "Tapes:")
@@ -371,6 +387,33 @@ fn leak_scan_passes_a_clean_dump() {
 
 #[cfg(unix)]
 #[test]
+fn leak_scan_passes_escalated_question_ids_and_nothing_shaped_like_them_elsewhere() {
+    let id = "060b660e7eb44f39bbdead37f4b40f2a";
+    let shown = format!(
+        "answer with `.mesh envoy answer {id} \"<text>\"`\n\
+         `.mesh envoy dismiss {id}`\n\
+         1. you / reviewer (97342d75) asked 4s ago . expires in 6d . id {id}\n"
+    );
+    let found = leak_findings(&shown);
+    assert!(
+        found.is_empty(),
+        "an escalated question id was refused: {found:?}"
+    );
+    for dump in [
+        format!("token {id}\n"),
+        format!(".mesh envoy answer {id}aB3\n"),
+        format!(".mesh envoy answer {}\n", id.to_uppercase()),
+    ] {
+        let found = leak_findings(&dump);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as a question id; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
 fn leak_scan_skips_a_user_name_the_fixtures_show_and_says_so() {
     let out = run_leak_scan("model: demo:demo-model\n", "demo");
     let found = String::from_utf8_lossy(&out.stdout);
@@ -431,6 +474,74 @@ fn launcher_passes_only_the_pinned_env_and_demo_dirs() {
             "the launcher's {name} is {value}, outside /tmp/demo"
         );
     }
+}
+
+/// The body of the shell function `name` in record.sh, from its opening line
+/// to the closing brace at the start of a line.
+fn shell_function(script: &str, name: &str) -> String {
+    let start = script
+        .find(&format!("\n{name}() {{\n"))
+        .unwrap_or_else(|| panic!("record.sh has no {name} function"));
+    let body = &script[start + 1..];
+    body[..body.find("\n}\n").expect("unclosed function") + 2].to_string()
+}
+
+/// A mesh tape starts rnsd, a second mock and a second Coyote; each must get
+/// the demo HOME the launcher's processes get, and the rnsd must stay off the
+/// LAN and off any rnsd of the developer's.
+#[test]
+fn mesh_tape_processes_stay_in_the_demo_home_and_off_the_network() {
+    let script = read(demos().join("record.sh"));
+    for name in [
+        "start_mock",
+        "start_rnsd",
+        "start_peer",
+        "write_mesh_config",
+    ] {
+        let body = shell_function(&script, name);
+        assert!(
+            body.contains("env -i ") && body.contains("HOME=\"$demo\""),
+            "record.sh's {name} does not run under env -i with HOME at the demo dir:\n{body}"
+        );
+    }
+    let peer = shell_function(&script, "start_peer");
+    for needle in [
+        "COYOTE_CONFIG_DIR=\"$conf\"",
+        "COYOTE_CACHE_DIR=\"$demo/.cache/coyote\"",
+        "--model peer:demo-model",
+    ] {
+        assert!(
+            peer.contains(needle),
+            "the mesh peer is not started with {needle}:\n{peer}"
+        );
+    }
+    let rnsd = shell_function(&script, "start_rnsd");
+    assert!(
+        rnsd.contains("dir=\"$demo/.reticulum\""),
+        "the tape's rnsd config is not under the demo HOME:\n{rnsd}"
+    );
+    let config =
+        &rnsd[rnsd.find("[reticulum]").expect("no rnsd config")..rnsd.find("\nEOF\n").unwrap()];
+    for needle in [
+        "enable_transport = No",
+        "share_instance = Yes",
+        "shared_instance_port = $rnsd_port",
+    ] {
+        assert!(
+            config.contains(needle),
+            "the rnsd config lacks {needle:?}:\n{config}"
+        );
+    }
+    assert!(
+        config.trim_end().ends_with("[interfaces]"),
+        "the rnsd config names an interface:\n{config}"
+    );
+    let stop = shell_function(&script, "stop_rnsd");
+    assert!(
+        stop.contains("ps -o args= -p \"$rnsd_pid\"")
+            && stop.contains("*\"rnsd --config $demo/.reticulum\""),
+        "stop_rnsd signals the pid without checking it is the tape's rnsd:\n{stop}"
+    );
 }
 
 #[test]
