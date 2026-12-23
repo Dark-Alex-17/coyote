@@ -53,7 +53,9 @@ pub(crate) fn token_grid(buf: &Buffer, theme: &Theme) -> String {
         .join("\n")
 }
 
-fn dark_truecolor_theme() -> Theme {
+/// The theme whose tokens all have distinct colours, so a token grid
+/// tells them apart.
+pub(crate) fn dark_truecolor_theme() -> Theme {
     let options = RenderOptions {
         truecolor: true,
         ..RenderOptions::default()

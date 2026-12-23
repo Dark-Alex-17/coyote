@@ -13,10 +13,7 @@ pub(crate) struct Tabs {
     active: usize,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1811: the mesh frame draws the strip")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: drawn by the mesh"))]
 impl Tabs {
     pub(crate) fn new(count: usize) -> Self {
         Self { count, active: 0 }
@@ -52,10 +49,7 @@ pub(crate) fn badge_text(count: usize) -> Option<String> {
 /// inner row, so the rule runs border to border; the strip keeps the
 /// body's blank first column itself. Tabs past the right edge are cut,
 /// never wrapped.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1811: the mesh frame draws the strip")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: drawn by the mesh"))]
 pub(crate) fn tab_strip(
     area: Rect,
     buf: &mut Buffer,
@@ -115,9 +109,8 @@ pub(crate) fn tab_strip(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::render::RenderOptions;
-    use crate::tui::Renderer;
     use crate::tui::popups::kit::frame::{HintLadder, HubFrame, hub_frame};
+    use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::style::Color;
@@ -138,44 +131,6 @@ mod tests {
     /// Rows under the pop-up's area: the hint row, the composer and the
     /// status line of the screen it is drawn over.
     const BELOW_UPPER: u16 = 8;
-    /// The letter of each of `Theme::tokens`, in its order.
-    const TOKEN_LETTERS: &str = "bRctfSasogrup";
-
-    /// The theme whose tokens all have distinct colours, so a token grid
-    /// tells them apart.
-    fn dark_truecolor_theme() -> Theme {
-        let options = RenderOptions {
-            truecolor: true,
-            ..RenderOptions::default()
-        };
-        let renderer = Renderer::new(options).expect("a plain renderer");
-        Theme::new(renderer.markdown_render(), false, false)
-    }
-
-    /// One row of `buf` per line, each non-blank cell the letter of the
-    /// token its foreground is drawn in, or `?` for none.
-    fn token_grid(buf: &Buffer, theme: &Theme) -> String {
-        let tokens = theme.tokens();
-        let area = buf.area;
-        (area.top()..area.bottom())
-            .map(|y| {
-                (area.left()..area.right())
-                    .map(|x| {
-                        let cell = &buf[(x, y)];
-                        if cell.symbol() == " " {
-                            return ' ';
-                        }
-                        tokens
-                            .iter()
-                            .zip(TOKEN_LETTERS.chars())
-                            .find(|((_, colour), _)| *colour == Some(cell.fg))
-                            .map_or('?', |(_, letter)| letter)
-                    })
-                    .collect::<String>()
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    }
 
     fn draw(active: usize, width: u16, height: u16, theme: &Theme) -> Terminal<TestBackend> {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
