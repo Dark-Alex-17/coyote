@@ -1,0 +1,1871 @@
+//! The worker's profiles compiled from `mesh.worker.profiles`: the steps each runs, the
+//! params a task may pass and the descriptors a card lists. Nothing else reads that config.
+
+use super::fields::{ParamDescriptor, ParamType, ParamViolation, ProfileDescriptor};
+use crate::config::CommandPrefix;
+use crate::config::mesh_config::{
+    self, ParamConfig, ProfileConfig, WORKER_PARAM_NAME_MAX_CHARS, WORKER_PARAM_VALUE_MAX_CHARS,
+    WORKER_PROFILE_NAME_MAX_CHARS, WORKER_RESERVED_PARAM_NAMES, WorkerConfig, WorkerConfigError,
+};
+use crate::mesh::text::display_text;
+use crate::repl::{is_shell_line, parse_command, unfence};
+
+use fancy_regex::{Regex, RegexBuilder};
+use serde_json::{Map, Value};
+use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
+
+/// The commands a profile step may run; the wiki's Mesh-Workers page lists the same.
+pub(crate) const PROFILE_VERBS: [&str; 4] = ["agent", "model", "role", "skill"];
+
+/// Longest value a str param used as a command argument may take.
+const COMMAND_TOKEN_MAX_CHARS: usize = 256;
+const PATTERN_MAX_CHARS: usize = 256;
+const PATTERN_BACKTRACK_LIMIT: usize = 10_000;
+/// A line that any prefix setting would dispatch is read as a command, never as a prompt.
+const PREFIX: CommandPrefix = CommandPrefix::Both;
+const PROMPT: &str = WORKER_RESERVED_PARAM_NAMES[0];
+
+/// One macro line, parsed before anything is substituted into it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Step {
+    /// Sent as text; a value substituted into it is never read as a command.
+    Prompt(Template),
+    Command {
+        verb: &'static str,
+        args: Vec<Slot>,
+    },
+}
+
+/// A prompt line as runs of literal text and placeholders.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Template(pub Vec<Slot>);
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Slot {
+    Literal(String),
+    /// A `{{name}}` placeholder: a declared param or a builtin.
+    Param(String),
+}
+
+/// One declared param as the validator enforces it; `descriptor` is what a card shows.
+#[derive(Debug, Clone)]
+pub(crate) struct ParamSchema {
+    pub descriptor: ParamDescriptor,
+    pattern: Option<Regex>,
+    /// A command step takes the value as an argument, so it must be one plain token.
+    token: bool,
+    path: bool,
+}
+
+impl ParamSchema {
+    fn new(name: &str, config: &ParamConfig, pattern: Option<Regex>, in_command: bool) -> Self {
+        let token = in_command && config.kind == mesh_config::ParamType::Str;
+        Self {
+            descriptor: ParamDescriptor {
+                name: name.to_string(),
+                kind: wire_type(config.kind),
+                required: config.required,
+                max_chars: config.max_chars,
+                values: config.values.clone(),
+                pattern: pattern.is_some() || token || config.path,
+            },
+            pattern,
+            token,
+            path: config.path,
+        }
+    }
+
+    fn check(&self, value: &Value) -> Result<(), ParamFault> {
+        self.descriptor
+            .check(value)
+            .map_err(ParamFault::Violation)?;
+        let Value::String(text) = value else {
+            return Ok(());
+        };
+        if self.token && !is_command_token(text) {
+            return Err(ParamFault::NotAToken);
+        }
+        if self.path && !is_relative_path(text) {
+            return Err(ParamFault::NotARelativePath);
+        }
+        let Some(pattern) = &self.pattern else {
+            return Ok(());
+        };
+        match pattern.is_match(text) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(ParamFault::NoMatch),
+            Err(_) => Err(ParamFault::PatternGaveUp),
+        }
+    }
+}
+
+fn wire_type(kind: mesh_config::ParamType) -> ParamType {
+    match kind {
+        mesh_config::ParamType::Str => ParamType::Str,
+        mesh_config::ParamType::Uint => ParamType::Uint,
+        mesh_config::ParamType::Bool => ParamType::Bool,
+    }
+}
+
+/// `^[A-Za-z0-9_][A-Za-z0-9_.:/@+=-]*$` up to `COMMAND_TOKEN_MAX_CHARS`: never a second
+/// argument, never a leading `.` or `/` that would read as a command, and never a `/`
+/// segment that is empty, `.` or `..`, which a name joined into a path would escape through.
+fn is_command_token(text: &str) -> bool {
+    let mut chars = text.chars();
+    text.chars().count() <= COMMAND_TOKEN_MAX_CHARS
+        && chars
+            .next()
+            .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+        && chars.all(|c| c.is_ascii_alphanumeric() || "_.:/@+=-".contains(c))
+        && text
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+/// A relative path that stays below where it starts. Only the spelling is checked here;
+/// where it may point is judged when the task runs.
+fn is_relative_path(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let drive = bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':';
+    !text.is_empty()
+        && !text.starts_with(['/', '\\'])
+        && !drive
+        && !text.chars().any(char::is_control)
+        && text
+            .split(['/', '\\'])
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+/// Whether a card can show `name` exactly as the owner wrote it.
+fn shows_as_written(name: &str, max_chars: usize) -> bool {
+    display_text(name, max_chars).as_deref() == Some(name)
+}
+
+/// The params a task passed, every one declared and accepted.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ValidatedParams(Map<String, Value>);
+
+impl ValidatedParams {
+    pub(crate) fn get(&self, name: &str) -> Option<&Value> {
+        self.0.get(name)
+    }
+}
+
+/// Why a task's `fields.work.params` were refused; each is sent as `invalid_params`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum InvalidParams {
+    Undeclared { param: String },
+    Missing { param: String },
+    Rejected { param: String, fault: ParamFault },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ParamFault {
+    Violation(ParamViolation),
+    NotAToken,
+    NotARelativePath,
+    NoMatch,
+    /// The pattern hit its backtrack limit before it could decide.
+    PatternGaveUp,
+}
+
+/// A profile compiled for running and describing.
+#[derive(Debug, Clone)]
+pub(crate) struct CompiledProfile {
+    name: String,
+    default: bool,
+    steps: Vec<Step>,
+    params: Vec<ParamSchema>,
+    /// False when a card cannot describe the params exactly, such as an allowed value
+    /// `display_text` would change.
+    expressible: bool,
+}
+
+impl CompiledProfile {
+    pub(crate) fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub(crate) fn steps(&self) -> &[Step] {
+        &self.steps
+    }
+
+    pub(crate) fn params(&self) -> &[ParamSchema] {
+        &self.params
+    }
+
+    /// Refuses an undeclared key, a missing required param and a value the param's schema
+    /// rejects.
+    pub(crate) fn validate(
+        &self,
+        raw: &Map<String, Value>,
+    ) -> Result<ValidatedParams, InvalidParams> {
+        if let Some(key) = raw.keys().find(|key| {
+            !self
+                .params
+                .iter()
+                .any(|schema| &schema.descriptor.name == *key)
+        }) {
+            return Err(InvalidParams::Undeclared { param: key.clone() });
+        }
+        let mut accepted = Map::new();
+        for schema in &self.params {
+            let name = &schema.descriptor.name;
+            match raw.get(name) {
+                None if schema.descriptor.required => {
+                    return Err(InvalidParams::Missing {
+                        param: name.clone(),
+                    });
+                }
+                None => {}
+                Some(value) => {
+                    schema
+                        .check(value)
+                        .map_err(|fault| InvalidParams::Rejected {
+                            param: name.clone(),
+                            fault,
+                        })?;
+                    accepted.insert(name.clone(), value.clone());
+                }
+            }
+        }
+        Ok(ValidatedParams(accepted))
+    }
+
+    pub(crate) fn descriptor(&self) -> ProfileDescriptor {
+        ProfileDescriptor {
+            name: self.name.clone(),
+            default: self.default,
+            params: self.expressible.then(|| {
+                self.params
+                    .iter()
+                    .map(|schema| schema.descriptor.clone())
+                    .collect()
+            }),
+        }
+    }
+
+    fn compile(profile: &ProfileConfig, default: bool) -> Result<Self, Vec<ProfileError>> {
+        let name = &profile.name;
+        let mut errors = Vec::new();
+        if !shows_as_written(name, WORKER_PROFILE_NAME_MAX_CHARS) {
+            errors.push(ProfileError::ProfileNameChanged {
+                profile: name.clone(),
+            });
+        }
+        let mut patterns = Vec::new();
+        for (param, config) in &profile.params {
+            if !shows_as_written(param, WORKER_PARAM_NAME_MAX_CHARS) {
+                errors.push(ProfileError::ParamNameChanged {
+                    profile: name.clone(),
+                    param: param.clone(),
+                });
+            }
+            let pattern = config
+                .pattern
+                .as_deref()
+                .map(|text| compile_pattern(text).map_err(|fault| fault.into_error(name, param)));
+            patterns.push(match pattern {
+                Some(Err(error)) => {
+                    errors.push(error);
+                    None
+                }
+                Some(Ok(regex)) => Some(regex),
+                None => None,
+            });
+        }
+
+        let mut steps = Vec::new();
+        let mut in_command = HashSet::new();
+        let mut after_command = false;
+        for (index, text) in profile.macro_lines.iter().enumerate() {
+            let line = Line { profile, index };
+            match line.parse(text, after_command) {
+                Ok(step) => {
+                    if let Step::Command { args, .. } = &step {
+                        in_command.extend(args.iter().filter_map(|slot| match slot {
+                            Slot::Param(param) => Some(param.clone()),
+                            Slot::Literal(_) => None,
+                        }));
+                    }
+                    steps.push(step);
+                }
+                Err(error) => errors.push(error),
+            }
+            after_command |= parse_command(unfence(text), PREFIX).is_some();
+        }
+        if !errors.is_empty() {
+            return Err(errors);
+        }
+
+        let params = profile
+            .params
+            .iter()
+            .zip(patterns)
+            .map(|((param, config), pattern)| {
+                ParamSchema::new(param, config, pattern, in_command.contains(param))
+            })
+            .collect();
+        let expressible = profile
+            .params
+            .values()
+            .flat_map(|config| config.values.iter().flatten())
+            .all(|value| shows_as_written(value, WORKER_PARAM_VALUE_MAX_CHARS));
+        Ok(Self {
+            name: name.clone(),
+            default,
+            steps,
+            params,
+            expressible,
+        })
+    }
+}
+
+enum PatternFault {
+    TooLong { chars: usize },
+    Invalid { reason: String },
+}
+
+impl PatternFault {
+    fn into_error(self, profile: &str, param: &str) -> ProfileError {
+        let (profile, param) = (profile.to_string(), param.to_string());
+        match self {
+            Self::TooLong { chars } => ProfileError::PatternTooLong {
+                profile,
+                param,
+                chars,
+            },
+            Self::Invalid { reason } => ProfileError::PatternInvalid {
+                profile,
+                param,
+                reason,
+            },
+        }
+    }
+}
+
+fn compile_pattern(text: &str) -> Result<Regex, PatternFault> {
+    let chars = text.chars().count();
+    if chars > PATTERN_MAX_CHARS {
+        return Err(PatternFault::TooLong { chars });
+    }
+    RegexBuilder::new(text)
+        .backtrack_limit(PATTERN_BACKTRACK_LIMIT)
+        .build()
+        .map_err(|error| PatternFault::Invalid {
+            reason: error.to_string(),
+        })
+}
+
+/// One macro line of a profile, for parsing and for naming it in an error.
+struct Line<'a> {
+    profile: &'a ProfileConfig,
+    index: usize,
+}
+
+impl Line<'_> {
+    fn parse(&self, text: &str, after_command: bool) -> Result<Step, ProfileError> {
+        if is_shell_line(text) {
+            return Err(ProfileError::ShellStep {
+                profile: self.profile_name(),
+                line: self.index,
+            });
+        }
+        match parse_command(unfence(text), PREFIX) {
+            Some((head, args)) => self.command(&head, args.unwrap_or(""), after_command),
+            None => self.prompt(text),
+        }
+    }
+
+    fn profile_name(&self) -> String {
+        self.profile.name.clone()
+    }
+
+    fn prompt(&self, text: &str) -> Result<Step, ProfileError> {
+        if text.trim() == format!("{{{{{PROMPT}}}}}") {
+            return Ok(Step::Prompt(Template(vec![Slot::Param(
+                PROMPT.to_string(),
+            )])));
+        }
+        let pieces = self.pieces(text)?;
+        if pieces.contains(&Slot::Param(PROMPT.to_string())) {
+            return Err(self.misplaced_prompt());
+        }
+        Ok(Step::Prompt(Template(pieces)))
+    }
+
+    fn command(&self, head: &str, args: &str, after_command: bool) -> Result<Step, ProfileError> {
+        let named = head.strip_prefix('.').unwrap_or(head);
+        if named.contains("{{") || named.contains("}}") {
+            return Err(ProfileError::PlaceholderInVerb {
+                profile: self.profile_name(),
+                line: self.index,
+            });
+        }
+        let Some(verb) = PROFILE_VERBS.into_iter().find(|verb| *verb == named) else {
+            return Err(ProfileError::VerbNotAllowed {
+                profile: self.profile_name(),
+                line: self.index,
+                verb: named.to_string(),
+            });
+        };
+        let args = args
+            .split_whitespace()
+            .map(|token| self.slot(token))
+            .collect::<Result<Vec<_>, _>>()?;
+        // The REPL reads a first option without `=` as a session name and `model=` as a
+        // raw model pick, so a task never fills an option.
+        if verb == "agent"
+            && let Some(Slot::Param(param)) = args
+                .iter()
+                .skip(1)
+                .find(|slot| matches!(slot, Slot::Param(_)))
+        {
+            return Err(ProfileError::PlaceholderInAgentOption {
+                profile: self.profile_name(),
+                line: self.index,
+                param: param.clone(),
+            });
+        }
+        let fits = match (verb, args.as_slice()) {
+            ("role" | "model", [_]) => true,
+            ("skill", [Slot::Literal(load), _]) => load == "load",
+            ("agent", [_, options @ ..]) => options.iter().all(is_agent_option),
+            _ => false,
+        };
+        if !fits {
+            return Err(ProfileError::CommandShape {
+                profile: self.profile_name(),
+                line: self.index,
+                usage: usage(verb),
+            });
+        }
+        if verb == "agent" && after_command {
+            return Err(ProfileError::AgentNotFirst {
+                profile: self.profile_name(),
+                line: self.index,
+            });
+        }
+        if let ("agent" | "model", Slot::Param(param)) = (verb, &args[0])
+            && self
+                .profile
+                .params
+                .get(param)
+                .is_none_or(|config| config.values.is_none())
+        {
+            return Err(ProfileError::ChoiceWithoutValues {
+                profile: self.profile_name(),
+                line: self.index,
+                verb,
+                param: param.clone(),
+            });
+        }
+        Ok(Step::Command { verb, args })
+    }
+
+    /// A command argument: plain text or exactly one whole placeholder.
+    fn slot(&self, token: &str) -> Result<Slot, ProfileError> {
+        let mut pieces = self.pieces(token)?;
+        let prompt = Slot::Param(PROMPT.to_string());
+        if pieces.contains(&prompt) {
+            return Err(self.misplaced_prompt());
+        }
+        match pieces.pop() {
+            Some(slot) if pieces.is_empty() => Ok(slot),
+            _ => Err(ProfileError::PlaceholderNotWholeToken {
+                profile: self.profile_name(),
+                line: self.index,
+                token: token.to_string(),
+            }),
+        }
+    }
+
+    /// `text` split at its `{{name}}` placeholders. Braces that do not form one, such as
+    /// an unclosed `{{`, a stray `}}` or a name with spaces, are refused.
+    fn pieces(&self, text: &str) -> Result<Vec<Slot>, ProfileError> {
+        let malformed = || ProfileError::MalformedPlaceholder {
+            profile: self.profile_name(),
+            line: self.index,
+        };
+        let mut pieces = Vec::new();
+        let mut rest = text;
+        loop {
+            let open = rest.find("{{");
+            let close = rest.find("}}");
+            if close.is_some_and(|close| open.is_none_or(|open| close < open)) {
+                return Err(malformed());
+            }
+            let Some(open) = open else {
+                if !rest.is_empty() {
+                    pieces.push(Slot::Literal(rest.to_string()));
+                }
+                return Ok(pieces);
+            };
+            if open > 0 {
+                pieces.push(Slot::Literal(rest[..open].to_string()));
+            }
+            let after = &rest[open + 2..];
+            let end = after.find("}}").ok_or_else(malformed)?;
+            let name = &after[..end];
+            if name.is_empty()
+                || name
+                    .chars()
+                    .any(|c| c.is_whitespace() || c == '{' || c == '}')
+            {
+                return Err(malformed());
+            }
+            if !WORKER_RESERVED_PARAM_NAMES.contains(&name)
+                && !self.profile.params.contains_key(name)
+            {
+                return Err(ProfileError::UndeclaredPlaceholder {
+                    profile: self.profile_name(),
+                    line: self.index,
+                    name: name.to_string(),
+                });
+            }
+            pieces.push(Slot::Param(name.to_string()));
+            rest = &after[end + 2..];
+        }
+    }
+
+    fn misplaced_prompt(&self) -> ProfileError {
+        ProfileError::MisplacedPrompt {
+            profile: self.profile_name(),
+            line: self.index,
+        }
+    }
+}
+
+fn is_agent_option(slot: &Slot) -> bool {
+    match slot {
+        Slot::Param(_) => false,
+        Slot::Literal(token) => token
+            .split_once('=')
+            .is_some_and(|(key, _)| !key.is_empty()),
+    }
+}
+
+fn usage(verb: &str) -> &'static str {
+    match verb {
+        "agent" => ".agent <name> [key=value...]",
+        "model" => ".model <name>",
+        "role" => ".role <name>",
+        _ => ".skill load <name>",
+    }
+}
+
+/// Every profile the worker offers, compiled.
+#[derive(Debug, Clone)]
+pub(crate) struct ProfileSet {
+    profiles: Vec<CompiledProfile>,
+}
+
+impl ProfileSet {
+    /// Refuses the config with every error found; bounds are checked first, by
+    /// `WorkerConfig::validate`, and stop the compile on their own.
+    pub(crate) fn compile(config: &WorkerConfig) -> Result<Self, Vec<ProfileError>> {
+        config
+            .validate()
+            .map_err(|error| vec![ProfileError::Config(error)])?;
+        let mut errors = Vec::new();
+        if let Some(name) = &config.default_profile
+            && !config.profiles.iter().any(|profile| &profile.name == name)
+        {
+            errors.push(ProfileError::UnknownDefaultProfile { name: name.clone() });
+        }
+        let mut profiles = Vec::new();
+        for profile in &config.profiles {
+            let default = config.default_profile.as_ref() == Some(&profile.name);
+            match CompiledProfile::compile(profile, default) {
+                Ok(compiled) => profiles.push(compiled),
+                Err(found) => errors.extend(found),
+            }
+        }
+        if errors.is_empty() {
+            Ok(Self { profiles })
+        } else {
+            Err(errors)
+        }
+    }
+
+    pub(crate) fn get(&self, name: &str) -> Option<&CompiledProfile> {
+        self.profiles.iter().find(|profile| profile.name == name)
+    }
+
+    pub(crate) fn descriptors(&self) -> Vec<ProfileDescriptor> {
+        self.profiles
+            .iter()
+            .map(CompiledProfile::descriptor)
+            .collect()
+    }
+}
+
+/// Why `mesh.worker.profiles` was refused at load, naming the profile and key.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ProfileError {
+    Config(WorkerConfigError),
+    UnknownDefaultProfile {
+        name: String,
+    },
+    ProfileNameChanged {
+        profile: String,
+    },
+    ParamNameChanged {
+        profile: String,
+        param: String,
+    },
+    PatternTooLong {
+        profile: String,
+        param: String,
+        chars: usize,
+    },
+    PatternInvalid {
+        profile: String,
+        param: String,
+        reason: String,
+    },
+    ShellStep {
+        profile: String,
+        line: usize,
+    },
+    VerbNotAllowed {
+        profile: String,
+        line: usize,
+        verb: String,
+    },
+    PlaceholderInVerb {
+        profile: String,
+        line: usize,
+    },
+    PlaceholderNotWholeToken {
+        profile: String,
+        line: usize,
+        token: String,
+    },
+    MalformedPlaceholder {
+        profile: String,
+        line: usize,
+    },
+    UndeclaredPlaceholder {
+        profile: String,
+        line: usize,
+        name: String,
+    },
+    MisplacedPrompt {
+        profile: String,
+        line: usize,
+    },
+    CommandShape {
+        profile: String,
+        line: usize,
+        usage: &'static str,
+    },
+    AgentNotFirst {
+        profile: String,
+        line: usize,
+    },
+    PlaceholderInAgentOption {
+        profile: String,
+        line: usize,
+        param: String,
+    },
+    /// A model or agent a task would pick through a param with no `values` list.
+    ChoiceWithoutValues {
+        profile: String,
+        line: usize,
+        verb: &'static str,
+        param: String,
+    },
+}
+
+fn verb_list() -> String {
+    let verbs: Vec<String> = PROFILE_VERBS
+        .iter()
+        .map(|verb| format!(".{verb}"))
+        .collect();
+    verbs.join(", ")
+}
+
+impl fmt::Display for ProfileError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => fmt::Display::fmt(error, f),
+            Self::UnknownDefaultProfile { name } => write!(
+                f,
+                "mesh.worker.default_profile is '{name}', which no profile declares; use a name from mesh.worker.profiles, or unset it"
+            ),
+            Self::ProfileNameChanged { profile } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].name has characters a card cannot show as written; use printable text with no leading or trailing space"
+            ),
+            Self::ParamNameChanged { profile, param } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}] has a name a card cannot show as written; use printable text with no leading or trailing space"
+            ),
+            Self::PatternTooLong {
+                profile,
+                param,
+                chars,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}].pattern is {chars} characters, which is over the cap; use {PATTERN_MAX_CHARS} or fewer"
+            ),
+            Self::PatternInvalid {
+                profile,
+                param,
+                reason,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}].pattern does not compile ({reason}); fix the regex"
+            ),
+            Self::ShellStep { profile, line } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] is a shell command; a profile runs only prompts and {}",
+                verb_list()
+            ),
+            Self::VerbNotAllowed {
+                profile,
+                line,
+                verb,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] runs .{verb}, which a profile may not run; use one of {}, or start a prompt line with something other than . or /",
+                verb_list()
+            ),
+            Self::PlaceholderInVerb { profile, line } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] has a placeholder in its command name; write the command name out"
+            ),
+            Self::PlaceholderNotWholeToken {
+                profile,
+                line,
+                token,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] argument '{token}' mixes a placeholder with other text; make each argument one {{{{name}}}} or plain text"
+            ),
+            Self::MalformedPlaceholder { profile, line } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] has braces that do not form a placeholder; write placeholders as {{{{name}}}} with no spaces"
+            ),
+            Self::UndeclaredPlaceholder {
+                profile,
+                line,
+                name,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] uses {{{{{name}}}}}, which is not a param of this profile; declare it under params, or use {}",
+                WORKER_RESERVED_PARAM_NAMES.join(" or ")
+            ),
+            Self::MisplacedPrompt { profile, line } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] uses {{{{{PROMPT}}}}} inside other text or a command; put it alone on a line of its own"
+            ),
+            Self::CommandShape {
+                profile,
+                line,
+                usage,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] does not have the form {usage}; write it that way"
+            ),
+            Self::AgentNotFirst { profile, line } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] runs .agent after another command; use at most one .agent, as the first command"
+            ),
+            Self::PlaceholderInAgentOption {
+                profile,
+                line,
+                param,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] passes {{{{{param}}}}} as an .agent option, which a task may not set; write each option out as key=value"
+            ),
+            Self::ChoiceWithoutValues {
+                profile,
+                line,
+                verb,
+                param,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] lets a task pick the .{verb} through '{param}', which lists no values; give the param a values list, or write the name out"
+            ),
+        }
+    }
+}
+
+impl Error for ProfileError {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::mesh_config::ParamType as ConfigType;
+    use indexmap::IndexMap;
+    use serde_json::json;
+
+    fn param(kind: ConfigType) -> ParamConfig {
+        ParamConfig {
+            kind,
+            required: false,
+            max_chars: None,
+            values: None,
+            pattern: None,
+            path: false,
+        }
+    }
+
+    fn choice(values: &[&str]) -> ParamConfig {
+        ParamConfig {
+            values: Some(values.iter().map(|value| value.to_string()).collect()),
+            ..param(ConfigType::Str)
+        }
+    }
+
+    fn profile_with(name: &str, lines: &[&str], params: Vec<(&str, ParamConfig)>) -> ProfileConfig {
+        ProfileConfig {
+            name: name.to_string(),
+            macro_lines: lines.iter().map(|line| line.to_string()).collect(),
+            params: params
+                .into_iter()
+                .map(|(name, config)| (name.to_string(), config))
+                .collect::<IndexMap<_, _>>(),
+            run_timeout_secs: None,
+            outputs: Vec::new(),
+            sandbox: true,
+            restartable: false,
+        }
+    }
+
+    /// Profile `p` with a free str `r`, a str `m` with values and a uint `n`.
+    fn profile(lines: &[&str]) -> ProfileConfig {
+        profile_with(
+            "p",
+            lines,
+            vec![
+                ("r", param(ConfigType::Str)),
+                ("m", choice(&["gpt", "claude"])),
+                ("n", param(ConfigType::Uint)),
+            ],
+        )
+    }
+
+    fn worker(profiles: Vec<ProfileConfig>) -> WorkerConfig {
+        WorkerConfig {
+            profiles,
+            ..WorkerConfig::default()
+        }
+    }
+
+    fn compile_one(profile: ProfileConfig) -> CompiledProfile {
+        let set = ProfileSet::compile(&worker(vec![profile])).unwrap();
+        set.profiles.into_iter().next().unwrap()
+    }
+
+    fn errors(config: &WorkerConfig) -> Vec<ProfileError> {
+        ProfileSet::compile(config).unwrap_err()
+    }
+
+    fn params(value: Value) -> Map<String, Value> {
+        value.as_object().unwrap().clone()
+    }
+
+    /// The parts of a refusal's message that point the owner at the offending key.
+    fn named_in_message(error: &ProfileError) -> Vec<String> {
+        use ProfileError as E;
+        use WorkerConfigError as C;
+        let at =
+            |profile: &str, line: &usize| format!("mesh.worker.profiles[{profile}].macro[{line}]");
+        match error {
+            E::Config(C::TooManyProfiles { count }) => {
+                vec![format!("mesh.worker.profiles is {count} entries")]
+            }
+            E::Config(C::DuplicateProfileName { name } | C::ProfileNameLength { name, .. })
+            | E::ProfileNameChanged { profile: name } => {
+                vec![format!("mesh.worker.profiles[{name}].name")]
+            }
+            E::Config(C::EmptyMacro { profile }) => {
+                vec![format!("mesh.worker.profiles[{profile}].macro")]
+            }
+            E::Config(C::TooManyParams { profile, .. }) => {
+                vec![format!("mesh.worker.profiles[{profile}].params is")]
+            }
+            E::Config(
+                C::ParamNameLength { profile, param, .. } | C::ReservedParamName { profile, param },
+            )
+            | E::ParamNameChanged { profile, param } => {
+                vec![format!("mesh.worker.profiles[{profile}].params[{param}] ")]
+            }
+            E::Config(
+                C::EmptyValues { profile, param }
+                | C::TooManyValues { profile, param, .. }
+                | C::ValueLength { profile, param, .. },
+            ) => vec![format!(
+                "mesh.worker.profiles[{profile}].params[{param}].values"
+            )],
+            E::Config(C::StrOnlyKey {
+                profile,
+                param,
+                key,
+                ..
+            }) => vec![format!(
+                "mesh.worker.profiles[{profile}].params[{param}].{key}"
+            )],
+            E::UnknownDefaultProfile { name } => {
+                vec![format!("mesh.worker.default_profile is '{name}'")]
+            }
+            E::PatternTooLong { profile, param, .. } | E::PatternInvalid { profile, param, .. } => {
+                vec![format!(
+                    "mesh.worker.profiles[{profile}].params[{param}].pattern"
+                )]
+            }
+            E::ShellStep { profile, line }
+            | E::PlaceholderInVerb { profile, line }
+            | E::MalformedPlaceholder { profile, line }
+            | E::MisplacedPrompt { profile, line }
+            | E::AgentNotFirst { profile, line } => vec![at(profile, line)],
+            E::CommandShape {
+                profile,
+                line,
+                usage,
+            } => vec![at(profile, line), usage.to_string()],
+            E::VerbNotAllowed {
+                profile,
+                line,
+                verb,
+            } => vec![at(profile, line), format!("runs .{verb},")],
+            E::PlaceholderNotWholeToken {
+                profile,
+                line,
+                token,
+            } => vec![at(profile, line), format!("'{token}'")],
+            E::UndeclaredPlaceholder {
+                profile,
+                line,
+                name: param,
+            }
+            | E::PlaceholderInAgentOption {
+                profile,
+                line,
+                param,
+            } => vec![at(profile, line), format!("{{{{{param}}}}}")],
+            E::ChoiceWithoutValues {
+                profile,
+                line,
+                verb,
+                param,
+            } => vec![at(profile, line), format!(".{verb} through '{param}'")],
+        }
+    }
+
+    fn assert_names_its_key(error: &ProfileError) {
+        let text = error.to_string();
+        for needle in named_in_message(error) {
+            assert!(text.contains(&needle), "{text:?} lacks {needle:?}");
+        }
+        assert!(text.contains("; "), "{text}");
+    }
+
+    #[test]
+    fn each_load_refusal_is_a_typed_error_naming_the_profile_and_key() {
+        let p = || "p".to_string();
+        let mut seventeen = Vec::new();
+        for i in 0..17 {
+            seventeen.push(profile_with(&format!("p{i}"), &["hi"], Vec::new()));
+        }
+        let nine_params: Vec<(&str, ParamConfig)> = ["a", "b", "c", "d", "e", "f", "g", "h", "i"]
+            .into_iter()
+            .map(|name| (name, param(ConfigType::Bool)))
+            .collect();
+        let long_param = "x".repeat(33);
+        let mut config_rows: Vec<(WorkerConfig, WorkerConfigError)> = vec![
+            (
+                worker(seventeen),
+                WorkerConfigError::TooManyProfiles { count: 17 },
+            ),
+            (
+                worker(vec![profile(&["hi"]), profile(&["hi"])]),
+                WorkerConfigError::DuplicateProfileName { name: p() },
+            ),
+            (
+                worker(vec![profile_with(&"x".repeat(33), &["hi"], Vec::new())]),
+                WorkerConfigError::ProfileNameLength {
+                    name: "x".repeat(33),
+                    chars: 33,
+                },
+            ),
+            (
+                worker(vec![profile_with("p", &[], Vec::new())]),
+                WorkerConfigError::EmptyMacro { profile: p() },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![(long_param.as_str(), param(ConfigType::Str))],
+                )]),
+                WorkerConfigError::ParamNameLength {
+                    profile: p(),
+                    param: long_param.clone(),
+                    chars: 33,
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![("", param(ConfigType::Str))],
+                )]),
+                WorkerConfigError::ParamNameLength {
+                    profile: p(),
+                    param: String::new(),
+                    chars: 0,
+                },
+            ),
+            (
+                worker(vec![profile_with("p", &["hi"], nine_params)]),
+                WorkerConfigError::TooManyParams {
+                    profile: p(),
+                    count: 9,
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![("prompt", param(ConfigType::Str))],
+                )]),
+                WorkerConfigError::ReservedParamName {
+                    profile: p(),
+                    param: "prompt".to_string(),
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![("work_dir", param(ConfigType::Str))],
+                )]),
+                WorkerConfigError::ReservedParamName {
+                    profile: p(),
+                    param: "work_dir".to_string(),
+                },
+            ),
+            (
+                worker(vec![profile_with("p", &["hi"], vec![("v", choice(&[]))])]),
+                WorkerConfigError::EmptyValues {
+                    profile: p(),
+                    param: "v".to_string(),
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![("v", choice(&["1", "2", "3", "4", "5", "6", "7", "8", "9"]))],
+                )]),
+                WorkerConfigError::TooManyValues {
+                    profile: p(),
+                    param: "v".to_string(),
+                    count: 9,
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![("v", choice(&[&"v".repeat(33)]))],
+                )]),
+                WorkerConfigError::ValueLength {
+                    profile: p(),
+                    param: "v".to_string(),
+                    value: "v".repeat(33),
+                    chars: 33,
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![(
+                        "u",
+                        ParamConfig {
+                            pattern: Some("^a".to_string()),
+                            ..param(ConfigType::Uint)
+                        },
+                    )],
+                )]),
+                WorkerConfigError::StrOnlyKey {
+                    profile: p(),
+                    param: "u".to_string(),
+                    key: "pattern",
+                    kind: ConfigType::Uint,
+                },
+            ),
+        ];
+        let str_only: [(&'static str, ConfigType, ParamConfig); 3] = [
+            (
+                "max_chars",
+                ConfigType::Uint,
+                ParamConfig {
+                    max_chars: Some(4),
+                    ..param(ConfigType::Uint)
+                },
+            ),
+            (
+                "values",
+                ConfigType::Bool,
+                ParamConfig {
+                    values: Some(vec!["a".to_string()]),
+                    ..param(ConfigType::Bool)
+                },
+            ),
+            (
+                "path",
+                ConfigType::Uint,
+                ParamConfig {
+                    path: true,
+                    ..param(ConfigType::Uint)
+                },
+            ),
+        ];
+        for (key, kind, config) in str_only {
+            config_rows.push((
+                worker(vec![profile_with("p", &["hi"], vec![("u", config)])]),
+                WorkerConfigError::StrOnlyKey {
+                    profile: p(),
+                    param: "u".to_string(),
+                    key,
+                    kind,
+                },
+            ));
+        }
+        for (config, expected) in config_rows {
+            let expected = ProfileError::Config(expected);
+            assert_eq!(errors(&config), std::slice::from_ref(&expected));
+            assert_names_its_key(&expected);
+        }
+
+        let unknown_default = WorkerConfig {
+            default_profile: Some("q".to_string()),
+            ..worker(vec![profile(&["hi"])])
+        };
+        let named = |name: &str, params: Vec<(&str, ParamConfig)>| {
+            worker(vec![profile_with(name, &["hi"], params)])
+        };
+        let with_pattern = |pattern: String| {
+            named(
+                "p",
+                vec![(
+                    "s",
+                    ParamConfig {
+                        pattern: Some(pattern),
+                        ..param(ConfigType::Str)
+                    },
+                )],
+            )
+        };
+        let mut rows: Vec<(WorkerConfig, ProfileError)> = vec![
+            (
+                unknown_default,
+                ProfileError::UnknownDefaultProfile {
+                    name: "q".to_string(),
+                },
+            ),
+            (
+                named(" p", Vec::new()),
+                ProfileError::ProfileNameChanged {
+                    profile: " p".to_string(),
+                },
+            ),
+            (
+                named("p\u{200b}", Vec::new()),
+                ProfileError::ProfileNameChanged {
+                    profile: "p\u{200b}".to_string(),
+                },
+            ),
+            (
+                named("p", vec![("s\u{7}", param(ConfigType::Str))]),
+                ProfileError::ParamNameChanged {
+                    profile: p(),
+                    param: "s\u{7}".to_string(),
+                },
+            ),
+            (
+                with_pattern("a".repeat(PATTERN_MAX_CHARS + 1)),
+                ProfileError::PatternTooLong {
+                    profile: p(),
+                    param: "s".to_string(),
+                    chars: PATTERN_MAX_CHARS + 1,
+                },
+            ),
+        ];
+        let malformed = ProfileError::MalformedPlaceholder {
+            profile: p(),
+            line: 0,
+        };
+        let misplaced = ProfileError::MisplacedPrompt {
+            profile: p(),
+            line: 0,
+        };
+        let step_rows: Vec<(Vec<&str>, ProfileError)> = vec![
+            (
+                vec!["!ls"],
+                ProfileError::ShellStep {
+                    profile: p(),
+                    line: 0,
+                },
+            ),
+            (
+                vec![".{{r}} x"],
+                ProfileError::PlaceholderInVerb {
+                    profile: p(),
+                    line: 0,
+                },
+            ),
+            (vec!["hello {{"], malformed.clone()),
+            (vec!["hello {{ r }}"], malformed.clone()),
+            (vec!["a }} b"], malformed.clone()),
+            (vec![".role {{r"], malformed),
+            (vec!["say {{prompt}}"], misplaced.clone()),
+            (vec![".role {{prompt}}"], misplaced),
+            (
+                vec!["hi", ".role r", ".agent a"],
+                ProfileError::AgentNotFirst {
+                    profile: p(),
+                    line: 2,
+                },
+            ),
+            (
+                vec![".agent a", ".agent b"],
+                ProfileError::AgentNotFirst {
+                    profile: p(),
+                    line: 1,
+                },
+            ),
+        ];
+        for (lines, expected) in step_rows {
+            rows.push((worker(vec![profile(&lines)]), expected));
+        }
+        for verb in ["session", "save", "mesh", "set", "rag", "macro", "x", ""] {
+            rows.push((
+                worker(vec![profile(&[&format!(".{verb} something")])]),
+                ProfileError::VerbNotAllowed {
+                    profile: p(),
+                    line: 0,
+                    verb: verb.to_string(),
+                },
+            ));
+        }
+        for line in ["/mesh status", "::: .mesh status :::", "  .set x 1"] {
+            let verb = if line.contains("set") { "set" } else { "mesh" };
+            rows.push((
+                worker(vec![profile(&[line])]),
+                ProfileError::VerbNotAllowed {
+                    profile: p(),
+                    line: 0,
+                    verb: verb.to_string(),
+                },
+            ));
+        }
+        for token in ["x{{r}}", "{{r}}{{m}}", "{{r}}:x"] {
+            rows.push((
+                worker(vec![profile(&[&format!(".role {token}")])]),
+                ProfileError::PlaceholderNotWholeToken {
+                    profile: p(),
+                    line: 0,
+                    token: token.to_string(),
+                },
+            ));
+        }
+        for line in ["hi {{nope}}", ".role {{nope}}"] {
+            rows.push((
+                worker(vec![profile(&[line])]),
+                ProfileError::UndeclaredPlaceholder {
+                    profile: p(),
+                    line: 0,
+                    name: "nope".to_string(),
+                },
+            ));
+        }
+        for (line, verb) in [
+            (".role", "role"),
+            (".role reviewer be terse", "role"),
+            (".skill review", "skill"),
+            (".skill unload review", "skill"),
+            (".skill load", "skill"),
+            (".model", "model"),
+            (".model a b", "model"),
+            (".agent", "agent"),
+            (".agent coder verbose", "agent"),
+            (".agent coder =x", "agent"),
+        ] {
+            rows.push((
+                worker(vec![profile(&[line])]),
+                ProfileError::CommandShape {
+                    profile: p(),
+                    line: 0,
+                    usage: usage(verb),
+                },
+            ));
+        }
+        for param in ["r", "n", "m", "work_dir"] {
+            rows.push((
+                worker(vec![profile(&[&format!(".agent a {{{{{param}}}}}")])]),
+                ProfileError::PlaceholderInAgentOption {
+                    profile: p(),
+                    line: 0,
+                    param: param.to_string(),
+                },
+            ));
+        }
+        rows.push((
+            worker(vec![profile(&[".agent a x=1 {{m}} y=2"])]),
+            ProfileError::PlaceholderInAgentOption {
+                profile: p(),
+                line: 0,
+                param: "m".to_string(),
+            },
+        ));
+        for (line, verb, param) in [
+            (".model {{r}}", "model", "r"),
+            (".model {{n}}", "model", "n"),
+            (".model {{work_dir}}", "model", "work_dir"),
+            (".agent {{r}}", "agent", "r"),
+        ] {
+            rows.push((
+                worker(vec![profile(&[line])]),
+                ProfileError::ChoiceWithoutValues {
+                    profile: p(),
+                    line: 0,
+                    verb,
+                    param: param.to_string(),
+                },
+            ));
+        }
+
+        for (config, expected) in rows {
+            let found = errors(&config);
+            assert_eq!(
+                found,
+                std::slice::from_ref(&expected),
+                "{:?}",
+                config.profiles
+            );
+            assert_names_its_key(&expected);
+        }
+
+        let invalid = errors(&with_pattern("(".to_string()));
+        assert!(
+            matches!(&invalid[..], [ProfileError::PatternInvalid { profile, param, .. }] if profile == "p" && param == "s"),
+            "{invalid:?}"
+        );
+        assert!(
+            invalid[0]
+                .to_string()
+                .starts_with("mesh.worker.profiles[p].params[s].pattern does not compile")
+        );
+        assert_names_its_key(&invalid[0]);
+    }
+
+    #[test]
+    fn every_step_and_param_error_is_reported_at_once() {
+        let mut bad = profile(&[".mesh status", "ok", "{{nope}}"]);
+        bad.params.insert(
+            "s".to_string(),
+            ParamConfig {
+                pattern: Some("(".to_string()),
+                ..param(ConfigType::Str)
+            },
+        );
+        let config = WorkerConfig {
+            default_profile: Some("q".to_string()),
+            ..worker(vec![bad, profile_with("z", &[".save"], Vec::new())])
+        };
+        let found = errors(&config);
+        assert_eq!(found.len(), 5, "{found:?}");
+        assert_eq!(
+            found[0],
+            ProfileError::UnknownDefaultProfile {
+                name: "q".to_string()
+            }
+        );
+        assert_eq!(
+            found[3],
+            ProfileError::UndeclaredPlaceholder {
+                profile: "p".to_string(),
+                line: 2,
+                name: "nope".to_string()
+            }
+        );
+        assert_eq!(
+            found[4],
+            ProfileError::VerbNotAllowed {
+                profile: "z".to_string(),
+                line: 0,
+                verb: "save".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn steps_are_parsed_before_substitution() {
+        let compiled = compile_one(profile(&[
+            ".agent coder temperature=0",
+            ".model {{m}}",
+            "/role {{r}}",
+            ".skill load {{work_dir}}",
+            "  {{prompt}}  ",
+            "Review {{r}} in {{work_dir}} with {single} braces",
+            "::: .role reviewer :::",
+            "",
+        ]));
+        let lit = |text: &str| Slot::Literal(text.to_string());
+        let var = |name: &str| Slot::Param(name.to_string());
+        assert_eq!(
+            compiled.steps(),
+            [
+                Step::Command {
+                    verb: "agent",
+                    args: vec![lit("coder"), lit("temperature=0")],
+                },
+                Step::Command {
+                    verb: "model",
+                    args: vec![var("m")],
+                },
+                Step::Command {
+                    verb: "role",
+                    args: vec![var("r")],
+                },
+                Step::Command {
+                    verb: "skill",
+                    args: vec![lit("load"), var("work_dir")],
+                },
+                Step::Prompt(Template(vec![var("prompt")])),
+                Step::Prompt(Template(vec![
+                    lit("Review "),
+                    var("r"),
+                    lit(" in "),
+                    var("work_dir"),
+                    lit(" with {single} braces"),
+                ])),
+                Step::Command {
+                    verb: "role",
+                    args: vec![lit("reviewer")],
+                },
+                Step::Prompt(Template(Vec::new())),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_peer_value_never_becomes_a_dot_command() {
+        let compiled = compile_one(profile_with(
+            "p",
+            &["{{q}}", ".role {{r}}"],
+            vec![("q", param(ConfigType::Str)), ("r", param(ConfigType::Str))],
+        ));
+        assert_eq!(
+            compiled.steps()[0],
+            Step::Prompt(Template(vec![Slot::Param("q".to_string())]))
+        );
+        let accepted = compiled
+            .validate(&params(json!({"q": ".mesh status", "r": "reviewer"})))
+            .unwrap();
+        assert_eq!(accepted.get("q"), Some(&json!(".mesh status")));
+        for value in [".mesh", "/mesh", "a b", "-x", "a\nb", ""] {
+            assert_eq!(
+                compiled.validate(&params(json!({ "r": value }))),
+                Err(InvalidParams::Rejected {
+                    param: "r".to_string(),
+                    fault: ParamFault::NotAToken,
+                }),
+                "{value:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_model_is_chosen_only_through_a_str_param_with_values() {
+        let compiled = compile_one(profile(&[".model {{m}}"]));
+        assert!(compiled.validate(&params(json!({"m": "gpt"}))).is_ok());
+        assert_eq!(
+            compiled.validate(&params(json!({"m": "other"}))),
+            Err(InvalidParams::Rejected {
+                param: "m".to_string(),
+                fault: ParamFault::Violation(ParamViolation::NotAllowed),
+            })
+        );
+        compile_one(profile(&[".model openai:gpt-4o"]));
+        for line in [".model {{r}}", ".model {{n}}"] {
+            assert!(matches!(
+                &errors(&worker(vec![profile(&[line])]))[..],
+                [ProfileError::ChoiceWithoutValues { verb: "model", .. }]
+            ));
+        }
+    }
+
+    #[test]
+    fn validate_refuses_undeclared_and_missing_params() {
+        let compiled = compile_one(profile_with(
+            "p",
+            &["{{s}}"],
+            vec![(
+                "s",
+                ParamConfig {
+                    required: true,
+                    ..param(ConfigType::Str)
+                },
+            )],
+        ));
+        assert_eq!(
+            compiled.validate(&params(json!({"s": "x", "extra": 1}))),
+            Err(InvalidParams::Undeclared {
+                param: "extra".to_string()
+            })
+        );
+        assert_eq!(
+            compiled.validate(&params(json!({"prompt": "x", "s": "x"}))),
+            Err(InvalidParams::Undeclared {
+                param: "prompt".to_string()
+            })
+        );
+        assert_eq!(
+            compiled.validate(&Map::new()),
+            Err(InvalidParams::Missing {
+                param: "s".to_string()
+            })
+        );
+        let optional = compile_one(profile(&["hi"]));
+        assert_eq!(optional.validate(&Map::new()).unwrap().get("r"), None);
+    }
+
+    fn one_param(config: ParamConfig, line: &str) -> CompiledProfile {
+        compile_one(profile_with("p", &[line], vec![("x", config)]))
+    }
+
+    fn fault_of(compiled: &CompiledProfile, value: Value) -> Option<ParamFault> {
+        match compiled.validate(&params(json!({ "x": value }))) {
+            Ok(_) => None,
+            Err(InvalidParams::Rejected { fault, .. }) => Some(fault),
+            Err(other) => panic!("{other:?}"),
+        }
+    }
+
+    #[test]
+    fn validate_checks_each_type() {
+        let cases = [
+            (ConfigType::Str, json!("x"), json!(1), ParamType::Str),
+            (ConfigType::Uint, json!(7), json!(-1), ParamType::Uint),
+            (ConfigType::Uint, json!(0), json!(1.5), ParamType::Uint),
+            (
+                ConfigType::Uint,
+                json!(u64::MAX),
+                json!("1"),
+                ParamType::Uint,
+            ),
+            (
+                ConfigType::Bool,
+                json!(true),
+                json!("true"),
+                ParamType::Bool,
+            ),
+        ];
+        for (kind, good, bad, expected) in cases {
+            let compiled = one_param(param(kind), "{{x}}");
+            assert_eq!(fault_of(&compiled, good), None);
+            assert_eq!(
+                fault_of(&compiled, bad),
+                Some(ParamFault::Violation(ParamViolation::WrongType {
+                    expected
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn validate_counts_max_chars_in_unicode_scalar_values() {
+        let compiled = one_param(
+            ParamConfig {
+                max_chars: Some(3),
+                ..param(ConfigType::Str)
+            },
+            "{{x}}",
+        );
+        assert_eq!(fault_of(&compiled, json!("\u{e9}\u{e9}\u{e9}")), None);
+        assert_eq!(
+            fault_of(&compiled, json!("abcd")),
+            Some(ParamFault::Violation(ParamViolation::TooLong {
+                max_chars: 3
+            }))
+        );
+    }
+
+    #[test]
+    fn validate_checks_a_pattern() {
+        let compiled = one_param(
+            ParamConfig {
+                pattern: Some("^[a-z]+$".to_string()),
+                ..param(ConfigType::Str)
+            },
+            "{{x}}",
+        );
+        assert_eq!(fault_of(&compiled, json!("abc")), None);
+        assert_eq!(fault_of(&compiled, json!("ab1")), Some(ParamFault::NoMatch));
+    }
+
+    #[test]
+    fn a_pattern_that_hits_the_backtrack_limit_is_invalid_params() {
+        // A plain `^(a+)+$` runs on the linear regex engine; the lookahead sends the whole
+        // pattern to the backtracking one.
+        let compiled = one_param(
+            ParamConfig {
+                pattern: Some("^(a+)+(?=$)".to_string()),
+                ..param(ConfigType::Str)
+            },
+            "{{x}}",
+        );
+        let catastrophic = format!("{}b", "a".repeat(40));
+        assert_eq!(
+            fault_of(&compiled, json!(catastrophic)),
+            Some(ParamFault::PatternGaveUp)
+        );
+        assert_eq!(fault_of(&compiled, json!("aaaa")), None);
+        assert_eq!(fault_of(&compiled, json!("b")), Some(ParamFault::NoMatch));
+    }
+
+    #[test]
+    fn validate_checks_a_path_by_its_spelling() {
+        let compiled = one_param(
+            ParamConfig {
+                path: true,
+                ..param(ConfigType::Str)
+            },
+            "{{x}}",
+        );
+        for good in ["src/lib.rs", "a", "a b/c", "dir\\file", ".hidden/x"] {
+            assert_eq!(fault_of(&compiled, json!(good)), None, "{good:?}");
+        }
+        for bad in [
+            "",
+            "/etc",
+            "\\x",
+            "\\\\server\\share",
+            "C:x",
+            "c:\\x",
+            "a/../b",
+            "..",
+            "./a",
+            "a//b",
+            "a/",
+            "a\u{7}b",
+        ] {
+            assert_eq!(
+                fault_of(&compiled, json!(bad)),
+                Some(ParamFault::NotARelativePath),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_command_slot_holds_a_str_param_to_one_token() {
+        let compiled = one_param(param(ConfigType::Str), ".role {{x}}");
+        let longest = format!("a{}", "b".repeat(COMMAND_TOKEN_MAX_CHARS - 1));
+        for good in [
+            "reviewer",
+            "openai:gpt-4o",
+            "_a.b/c@d+e=f-g",
+            longest.as_str(),
+        ] {
+            assert_eq!(fault_of(&compiled, json!(good)), None, "{good:?}");
+        }
+        let over = format!("{longest}b");
+        for bad in [
+            ".x",
+            "/x",
+            "-x",
+            "a b",
+            "a\u{e9}",
+            "",
+            "a/../../x",
+            "a/./b",
+            "a/..",
+            "a//b",
+            "a/",
+            over.as_str(),
+        ] {
+            assert_eq!(
+                fault_of(&compiled, json!(bad)),
+                Some(ParamFault::NotAToken),
+                "{bad:?}"
+            );
+        }
+        let uint = one_param(param(ConfigType::Uint), ".role {{x}}");
+        assert_eq!(fault_of(&uint, json!(3)), None);
+        assert!(!uint.params()[0].descriptor.pattern);
+    }
+
+    #[test]
+    fn descriptors_mark_the_default_and_omit_params_they_cannot_express() {
+        let config = WorkerConfig {
+            default_profile: Some("b".to_string()),
+            ..worker(vec![
+                profile_with("a", &["hi"], vec![("v", choice(&["ok", "bad\u{200b}"]))]),
+                profile_with("b", &["hi"], Vec::new()),
+            ])
+        };
+        let set = ProfileSet::compile(&config).unwrap();
+        assert_eq!(
+            set.descriptors(),
+            [
+                ProfileDescriptor {
+                    name: "a".to_string(),
+                    default: false,
+                    params: None,
+                },
+                ProfileDescriptor {
+                    name: "b".to_string(),
+                    default: true,
+                    params: Some(Vec::new()),
+                },
+            ]
+        );
+        assert_eq!(set.get("b").unwrap().name(), "b");
+        assert!(set.get("c").is_none());
+    }
+
+    /// Every combination of the keys a param declaration takes, and whether a command
+    /// step uses it.
+    fn every_param_shape() -> Vec<(ParamConfig, bool)> {
+        let mut shapes = Vec::new();
+        for required in [false, true] {
+            for in_command in [false, true] {
+                for kind in [ConfigType::Uint, ConfigType::Bool] {
+                    shapes.push((
+                        ParamConfig {
+                            required,
+                            ..param(kind)
+                        },
+                        in_command,
+                    ));
+                }
+                for max_chars in [None, Some(4)] {
+                    for values in [None, Some(vec!["ab", "a/b", "\u{e9}\u{e9}", "a b"])] {
+                        for pattern in [None, Some("^a")] {
+                            for path in [false, true] {
+                                shapes.push((
+                                    ParamConfig {
+                                        kind: ConfigType::Str,
+                                        required,
+                                        max_chars,
+                                        values: values.as_ref().map(|values| {
+                                            values.iter().map(|v| v.to_string()).collect()
+                                        }),
+                                        pattern: pattern.map(str::to_string),
+                                        path,
+                                    },
+                                    in_command,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        shapes
+    }
+
+    fn compile_shape(config: &ParamConfig, in_command: bool) -> CompiledProfile {
+        let line = if in_command {
+            ".role {{x}}"
+        } else {
+            "say {{x}}"
+        };
+        one_param(config.clone(), line)
+    }
+
+    #[test]
+    fn every_descriptor_equals_the_schema_the_validator_enforces() {
+        for (config, in_command) in every_param_shape() {
+            let compiled = compile_shape(&config, in_command);
+            let is_str = config.kind == ConfigType::Str;
+            let expected = ParamDescriptor {
+                name: "x".to_string(),
+                kind: wire_type(config.kind),
+                required: config.required,
+                max_chars: config.max_chars,
+                values: config.values.clone(),
+                pattern: is_str && (config.pattern.is_some() || config.path || in_command),
+            };
+            let descriptor = compiled.descriptor();
+            assert_eq!(
+                descriptor.params.as_deref(),
+                Some(std::slice::from_ref(&expected)),
+                "{config:?} in_command={in_command}"
+            );
+            assert_eq!(compiled.params()[0].descriptor, expected);
+            let wire = serde_json::to_value(&descriptor).unwrap();
+            assert_eq!(
+                serde_json::from_value::<ProfileDescriptor>(wire).unwrap(),
+                descriptor
+            );
+        }
+    }
+
+    /// A fixed xorshift stream, so a failure replays.
+    struct Values(u64);
+
+    impl Values {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 << 13;
+            self.0 ^= self.0 >> 7;
+            self.0 ^= self.0 << 17;
+            self.0
+        }
+
+        fn value(&mut self) -> Value {
+            const ALPHABET: [char; 12] = [
+                'a', 'b', '/', '.', ' ', '\u{e9}', '\u{7}', ':', '-', '_', '\\', '1',
+            ];
+            match self.next() % 6 {
+                0 => json!(self.next() % 1000),
+                1 => json!(-((self.next() % 10) as i64) - 1),
+                2 => json!(self.next().is_multiple_of(2)),
+                3 => json!(null),
+                _ => {
+                    let len = self.next() % 7;
+                    let text: String = (0..len)
+                        .map(|_| ALPHABET[(self.next() % ALPHABET.len() as u64) as usize])
+                        .collect();
+                    json!(text)
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn validate_accepting_implies_the_descriptor_check_accepts_and_equals_it_without_a_pattern() {
+        let mut values = Values(0x9e37_79b9_7f4a_7c15);
+        let fixed = [
+            json!("ab"),
+            json!("a/b"),
+            json!("abc"),
+            json!("\u{e9}\u{e9}"),
+        ];
+        for (config, in_command) in every_param_shape() {
+            let compiled = compile_shape(&config, in_command);
+            let descriptor = compiled.descriptor().params.unwrap().remove(0);
+            let generated: Vec<Value> = (0..300).map(|_| values.value()).collect();
+            for value in fixed.iter().chain(&generated) {
+                let validated = compiled.validate(&params(json!({ "x": value }))).is_ok();
+                let checked = descriptor.check(value).is_ok();
+                assert!(!validated || checked, "{config:?} {value}");
+                if !descriptor.pattern {
+                    assert_eq!(validated, checked, "{config:?} {value}");
+                }
+            }
+        }
+    }
+}

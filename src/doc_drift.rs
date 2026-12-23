@@ -74,6 +74,7 @@ use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
     PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
 };
+use crate::mesh::work::profile::PROFILE_VERBS;
 use crate::mesh::{
     CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
     EXPIRED_ACCESS_LEAD, EXPIRED_ACCESS_TAIL, EXPIRED_FROM, EXPIRED_QUESTION_LEAD,
@@ -13805,4 +13806,64 @@ mod mesh_docs {
             );
         }
     }
+}
+
+/// The verbs the bullets under a `Macro commands` heading name: the first word after the
+/// leading `.` of each bullet's first code span, up to the next heading. `None` when the
+/// page has no such heading.
+fn macro_command_verbs(page: &str) -> Option<BTreeSet<String>> {
+    let lines: Vec<(usize, &str, bool)> = markdown_lines(page)
+        .into_iter()
+        .filter(|(_, _, fenced)| !fenced)
+        .collect();
+    let start = lines.iter().position(|(_, line, _)| {
+        heading_level(line).is_some_and(|level| {
+            (2..=4).contains(&level) && line[level..].trim() == "Macro commands"
+        })
+    })?;
+    let mut verbs = BTreeSet::new();
+    for (_, line, _) in &lines[start + 1..] {
+        if heading_level(line).is_some() {
+            break;
+        }
+        let Some(item) = line.trim_start().strip_prefix("- ") else {
+            continue;
+        };
+        let verb = code_spans(item)
+            .first()
+            .and_then(|(_, code)| code.strip_prefix('.'))
+            .and_then(|rest| rest.split_whitespace().next());
+        if let Some(verb) = verb {
+            verbs.insert(verb.to_string());
+        }
+    }
+    Some(verbs)
+}
+
+#[test]
+fn the_workers_page_lists_the_profile_verb_allowlist() {
+    let fixture = "# Mesh workers\n\n### Macro commands\n\n- `.agent <name> [key=value...]` -- picks the agent\n- `.skill load <name>`\n```\n- `.mesh` in a fence\n```\n- `.model <name>`\n- `.role <name>`\n\n## Next\n\n- `.session` is not listed\n";
+    let verbs =
+        |names: &[&str]| -> BTreeSet<String> { names.iter().map(ToString::to_string).collect() };
+    assert_eq!(
+        macro_command_verbs(fixture),
+        Some(verbs(&["agent", "model", "role", "skill"]))
+    );
+    assert_eq!(macro_command_verbs("## Other\n\n- `.agent <name>`\n"), None);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    if !wiki.join(label).is_file() {
+        eprintln!("skipping: {} has no {label} yet", wiki.display());
+        return;
+    }
+    let expected = verbs(&PROFILE_VERBS);
+    let hits = match macro_command_verbs(&wiki_page(&wiki, label)) {
+        None => vec![format!("{label}: no `Macro commands` heading")],
+        Some(found) if found != expected => vec![format!(
+            "{label}: Macro commands lists {found:?}, PROFILE_VERBS is {expected:?}"
+        )],
+        Some(_) => Vec::new(),
+    };
+    report("profile verb lists that differ from PROFILE_VERBS", &hits);
 }
