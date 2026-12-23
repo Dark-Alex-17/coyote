@@ -1,11 +1,15 @@
 use super::paths;
 use crate::mesh::LocalEndpoint;
 use crate::mesh::card::{ABOUT_MAX_CHARS, NAME_MAX_CHARS};
+use crate::mesh::mesh_cache_dir;
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::request::DEFAULT_LINK_TIMEOUT;
 use anyhow::{Result, bail};
+use indexmap::IndexMap;
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -32,6 +36,21 @@ pub const DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY: u64 = 16;
 pub const DEFAULT_ENVOY_MEMORY_MAX_TURNS: u64 = 40;
 pub const DEFAULT_ENVOY_MEMORY_MAX_BYTES: u64 = 65536;
 pub const DEFAULT_ENVOY_MEMORY_TTL_HOURS: u64 = 168;
+pub const DEFAULT_WORKER_MAX_QUEUED_PER_IDENTITY: u32 = 4;
+pub const DEFAULT_WORKER_QUEUE_MAX: u32 = 16;
+pub const DEFAULT_WORKER_MAX_TOKENS_PER_DAY: u64 = 2_000_000;
+pub const DEFAULT_WORKER_MAX_COST_USD_PER_DAY: f64 = 0.0;
+pub const DEFAULT_WORKER_RUN_TIMEOUT_SECS: u64 = 3600;
+pub const DEFAULT_WORKER_ARTIFACT_RETENTION_DAYS: u64 = 7;
+pub const DEFAULT_WORKER_SESSION_TTL_DAYS: u64 = 30;
+pub const WORKER_PROFILES_MAX: usize = 16;
+pub const WORKER_PROFILE_NAME_MAX_CHARS: usize = 32;
+pub const WORKER_PROFILE_PARAMS_MAX: usize = 8;
+pub const WORKER_PARAM_NAME_MAX_CHARS: usize = 32;
+pub const WORKER_PARAM_VALUES_MAX: usize = 8;
+pub const WORKER_PARAM_VALUE_MAX_CHARS: usize = 32;
+/// Param names a profile may not declare.
+pub const WORKER_RESERVED_PARAM_NAMES: [&str; 2] = ["prompt", "work_dir"];
 /// The loopback TCP port rnsd's shared instance listens on where there are no abstract
 /// sockets and `mesh.rnsd.port` is unset.
 pub const DEFAULT_LOCAL_RNSD_PORT: u16 = 37428;
@@ -149,6 +168,8 @@ pub struct MeshConfig {
     pub propagation_nodes: Vec<String>,
     pub fetch: MeshFetch,
     pub envoy_memory: EnvoyMemoryConfig,
+    /// Worker mode: the profiles this node runs as tasks for peers granted work.
+    pub worker: WorkerConfig,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -242,6 +263,365 @@ impl Default for EnvoyMemoryConfig {
     }
 }
 
+/// The `mesh.worker:` block: whether this node runs tasks for peers, and the profiles
+/// those tasks name.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkerConfig {
+    /// Whether `--worker` may start; it refuses to while this is false.
+    pub enabled: bool,
+    /// Where task sessions and artifacts live; unset puts them under the mesh cache dir.
+    pub work_root: Option<PathBuf>,
+    /// The profile a task naming none runs; unset refuses such a task.
+    pub default_profile: Option<String>,
+    /// Tasks one requester identity may have queued; 0 = unlimited.
+    pub max_queued_per_identity: u32,
+    /// Tasks queued across all requesters; 0 = unlimited.
+    pub queue_max: u32,
+    /// Model tokens one requester identity may cost per day; 0 = unlimited.
+    pub max_tokens_per_day: u64,
+    /// USD one requester identity may cost per day; 0 = unlimited.
+    pub max_cost_usd_per_day: f64,
+    /// Seconds a task's run may take before it is stopped; 0 = unlimited.
+    pub run_timeout_secs: u64,
+    /// Days a finished task's artifacts stay fetchable.
+    pub artifact_retention_days: u64,
+    /// Days a task session is kept after its last task.
+    pub session_ttl_days: u64,
+    /// The profiles a task may name, each name used once.
+    pub profiles: Vec<ProfileConfig>,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            work_root: None,
+            default_profile: None,
+            max_queued_per_identity: DEFAULT_WORKER_MAX_QUEUED_PER_IDENTITY,
+            queue_max: DEFAULT_WORKER_QUEUE_MAX,
+            max_tokens_per_day: DEFAULT_WORKER_MAX_TOKENS_PER_DAY,
+            max_cost_usd_per_day: DEFAULT_WORKER_MAX_COST_USD_PER_DAY,
+            run_timeout_secs: DEFAULT_WORKER_RUN_TIMEOUT_SECS,
+            artifact_retention_days: DEFAULT_WORKER_ARTIFACT_RETENTION_DAYS,
+            session_ttl_days: DEFAULT_WORKER_SESSION_TTL_DAYS,
+            profiles: Vec::new(),
+        }
+    }
+}
+
+/// One kind of task the worker runs: a macro and the params a requester may fill in.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ProfileConfig {
+    /// What a task names to run this profile, 1 to 32 characters.
+    pub name: String,
+    /// The macro lines the task runs, in order.
+    #[serde(rename = "macro")]
+    pub macro_lines: Vec<String>,
+    /// The params a requester may pass, keyed by name.
+    #[serde(default)]
+    pub params: IndexMap<String, ParamConfig>,
+    /// Seconds this profile's run may take; unset uses the worker's `run_timeout_secs`.
+    pub run_timeout_secs: Option<u64>,
+    /// Globs, relative to the session dir, naming the files returned as artifacts.
+    #[serde(default)]
+    pub outputs: Vec<String>,
+    /// Whether the run is sandboxed; on unless the owner turns it off.
+    #[serde(default = "default_true")]
+    pub sandbox: bool,
+    /// Whether a run interrupted by a worker restart is run again rather than failed.
+    #[serde(default)]
+    pub restartable: bool,
+}
+
+/// A value a requester passes to a profile.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ParamConfig {
+    /// What kind of value the param takes: `str`, `uint` or `bool`.
+    #[serde(rename = "type")]
+    pub kind: ParamType,
+    /// Whether a task must pass this param.
+    #[serde(default)]
+    pub required: bool,
+    /// Longest value accepted, in Unicode scalar values; `str` only.
+    pub max_chars: Option<u64>,
+    /// The complete set of values accepted; `str` only.
+    pub values: Option<Vec<String>>,
+    /// A regex the value must match; `str` only.
+    pub pattern: Option<String>,
+    /// Whether the value is a path confined to the requester's work area; `str` only.
+    #[serde(default)]
+    pub path: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParamType {
+    Str,
+    Uint,
+    Bool,
+}
+
+impl fmt::Display for ParamType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Str => "str",
+            Self::Uint => "uint",
+            Self::Bool => "bool",
+        })
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// A `mesh.worker` setting out of bounds, naming the profile and param it sits in.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerConfigError {
+    TooManyProfiles {
+        count: usize,
+    },
+    DuplicateProfileName {
+        name: String,
+    },
+    ProfileNameLength {
+        name: String,
+        chars: usize,
+    },
+    EmptyMacro {
+        profile: String,
+    },
+    TooManyParams {
+        profile: String,
+        count: usize,
+    },
+    ParamNameLength {
+        profile: String,
+        param: String,
+        chars: usize,
+    },
+    ReservedParamName {
+        profile: String,
+        param: String,
+    },
+    EmptyValues {
+        profile: String,
+        param: String,
+    },
+    TooManyValues {
+        profile: String,
+        param: String,
+        count: usize,
+    },
+    ValueLength {
+        profile: String,
+        param: String,
+        value: String,
+        chars: usize,
+    },
+    /// A key only a `str` param takes, set on a param of another type.
+    StrOnlyKey {
+        profile: String,
+        param: String,
+        key: &'static str,
+        kind: ParamType,
+    },
+}
+
+impl fmt::Display for WorkerConfigError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::TooManyProfiles { count } => write!(
+                f,
+                "mesh.worker.profiles is {count} entries, which is over the cap; use {WORKER_PROFILES_MAX} or fewer"
+            ),
+            Self::DuplicateProfileName { name } => write!(
+                f,
+                "mesh.worker.profiles[{name}].name is used by more than one profile; use a distinct name for each"
+            ),
+            Self::ProfileNameLength { name, chars } => write!(
+                f,
+                "mesh.worker.profiles[{name}].name is {chars} characters, which is out of range; use 1 to {WORKER_PROFILE_NAME_MAX_CHARS}"
+            ),
+            Self::EmptyMacro { profile } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro is empty; use at least one line"
+            ),
+            Self::TooManyParams { profile, count } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params is {count} entries, which is over the cap; use {WORKER_PROFILE_PARAMS_MAX} or fewer"
+            ),
+            Self::ParamNameLength {
+                profile,
+                param,
+                chars,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}] has a name of {chars} characters, which is out of range; use 1 to {WORKER_PARAM_NAME_MAX_CHARS}"
+            ),
+            Self::ReservedParamName { profile, param } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}] is a reserved name; use a name other than {}",
+                WORKER_RESERVED_PARAM_NAMES.join(" or ")
+            ),
+            Self::EmptyValues { profile, param } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}].values is empty; use 1 to {WORKER_PARAM_VALUES_MAX} entries, or drop values to accept any string"
+            ),
+            Self::TooManyValues {
+                profile,
+                param,
+                count,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}].values is {count} entries, which is over the cap; use {WORKER_PARAM_VALUES_MAX} or fewer"
+            ),
+            Self::ValueLength {
+                profile,
+                param,
+                value,
+                chars,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}].values entry '{value}' is {chars} characters, which is out of range; use 1 to {WORKER_PARAM_VALUE_MAX_CHARS}"
+            ),
+            Self::StrOnlyKey {
+                profile,
+                param,
+                key,
+                kind,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].params[{param}].{key} is set on a {kind} param; use type: str, or drop {key}"
+            ),
+        }
+    }
+}
+
+impl Error for WorkerConfigError {}
+
+impl WorkerConfig {
+    /// `work_root` as configured, or `work` under the mesh cache dir when unset.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the worker entry runs in work_root")
+    )]
+    pub fn work_root(&self) -> PathBuf {
+        self.work_root_in(&paths::cache_dir())
+    }
+
+    /// `work_root` with `cache_dir` standing in for the user's cache dir.
+    pub fn work_root_in(&self, cache_dir: &Path) -> PathBuf {
+        self.work_root
+            .clone()
+            .unwrap_or_else(|| mesh_cache_dir(cache_dir).join("work"))
+    }
+
+    /// Checks types and bounds only; macro steps and `pattern` regexes are compiled later.
+    pub fn validate(&self) -> Result<(), WorkerConfigError> {
+        let count = self.profiles.len();
+        if count > WORKER_PROFILES_MAX {
+            return Err(WorkerConfigError::TooManyProfiles { count });
+        }
+        let mut seen = HashSet::new();
+        for profile in &self.profiles {
+            let name = &profile.name;
+            let chars = name.chars().count();
+            if !(1..=WORKER_PROFILE_NAME_MAX_CHARS).contains(&chars) {
+                return Err(WorkerConfigError::ProfileNameLength {
+                    name: name.clone(),
+                    chars,
+                });
+            }
+            if !seen.insert(name.as_str()) {
+                return Err(WorkerConfigError::DuplicateProfileName { name: name.clone() });
+            }
+            if profile.macro_lines.is_empty() {
+                return Err(WorkerConfigError::EmptyMacro {
+                    profile: name.clone(),
+                });
+            }
+            let count = profile.params.len();
+            if count > WORKER_PROFILE_PARAMS_MAX {
+                return Err(WorkerConfigError::TooManyParams {
+                    profile: name.clone(),
+                    count,
+                });
+            }
+            for (param_name, param) in &profile.params {
+                param.validate(name, param_name)?;
+            }
+        }
+        Ok(())
+    }
+}
+
+impl ParamConfig {
+    fn validate(&self, profile: &str, name: &str) -> Result<(), WorkerConfigError> {
+        let at = || (profile.to_string(), name.to_string());
+        let chars = name.chars().count();
+        if !(1..=WORKER_PARAM_NAME_MAX_CHARS).contains(&chars) {
+            let (profile, param) = at();
+            return Err(WorkerConfigError::ParamNameLength {
+                profile,
+                param,
+                chars,
+            });
+        }
+        if WORKER_RESERVED_PARAM_NAMES.contains(&name) {
+            let (profile, param) = at();
+            return Err(WorkerConfigError::ReservedParamName { profile, param });
+        }
+        if self.kind != ParamType::Str {
+            for (key, set) in [
+                ("max_chars", self.max_chars.is_some()),
+                ("values", self.values.is_some()),
+                ("pattern", self.pattern.is_some()),
+                ("path", self.path),
+            ] {
+                if set {
+                    let (profile, param) = at();
+                    return Err(WorkerConfigError::StrOnlyKey {
+                        profile,
+                        param,
+                        key,
+                        kind: self.kind,
+                    });
+                }
+            }
+        }
+        if let Some(values) = &self.values {
+            let count = values.len();
+            if count == 0 {
+                let (profile, param) = at();
+                return Err(WorkerConfigError::EmptyValues { profile, param });
+            }
+            if count > WORKER_PARAM_VALUES_MAX {
+                let (profile, param) = at();
+                return Err(WorkerConfigError::TooManyValues {
+                    profile,
+                    param,
+                    count,
+                });
+            }
+            for value in values {
+                let chars = value.chars().count();
+                if !(1..=WORKER_PARAM_VALUE_MAX_CHARS).contains(&chars) {
+                    let (profile, param) = at();
+                    return Err(WorkerConfigError::ValueLength {
+                        profile,
+                        param,
+                        value: value.clone(),
+                        chars,
+                    });
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
 impl MeshFetch {
     /// `inbox_dir` as configured, or its sandboxed-home translation when the configured
     /// directory does not exist and the translation does. Repeatable, and logs at debug
@@ -314,6 +694,7 @@ impl Default for MeshConfig {
             propagation_nodes: Vec::new(),
             fetch: MeshFetch::default(),
             envoy_memory: EnvoyMemoryConfig::default(),
+            worker: WorkerConfig::default(),
         }
     }
 }
@@ -475,6 +856,7 @@ impl MeshConfig {
                 "mesh.envoy_memory.prune_unused_after_days is 0, which is out of range; use 1 or more, or null to keep only each session's own pruning"
             );
         }
+        self.worker.validate()?;
         Ok(())
     }
 }
@@ -718,6 +1100,374 @@ mod tests {
         assert!(!cfg.mesh.envoy_memory.enabled);
     }
 
+    #[test]
+    fn worker_defaults_match_documented_values() {
+        let worker = WorkerConfig::default();
+        assert!(!worker.enabled);
+        assert_eq!(worker.work_root, None);
+        assert_eq!(worker.default_profile, None);
+        assert_eq!(worker.max_queued_per_identity, 4);
+        assert_eq!(worker.queue_max, 16);
+        assert_eq!(worker.max_tokens_per_day, 2_000_000);
+        assert_eq!(worker.max_cost_usd_per_day, 0.0);
+        assert_eq!(worker.run_timeout_secs, 3600);
+        assert_eq!(worker.artifact_retention_days, 7);
+        assert_eq!(worker.session_ttl_days, 30);
+        assert!(worker.profiles.is_empty());
+        assert_eq!(MeshConfig::default().worker, worker);
+        let cfg: Config = serde_yaml::from_str("mesh: {enabled: true}\n").unwrap();
+        assert_eq!(cfg.mesh.worker, worker);
+    }
+
+    #[test]
+    fn work_root_is_work_under_the_mesh_cache_dir_unless_set() {
+        let cache = Path::new("/tmp/cache");
+        assert_eq!(
+            WorkerConfig::default().work_root_in(cache),
+            PathBuf::from("/tmp/cache/mesh/work")
+        );
+        let set = WorkerConfig {
+            work_root: Some(PathBuf::from("/srv/work")),
+            ..Default::default()
+        };
+        assert_eq!(set.work_root_in(cache), PathBuf::from("/srv/work"));
+    }
+
+    #[test]
+    #[serial]
+    fn work_root_resolves_under_the_configured_cache_dir() {
+        let cache = TempDir::new("coyote-work-root");
+        let _cache_dir = EnvVarGuard::set(crate::utils::get_env_name("cache_dir"), &cache.path);
+        assert_eq!(
+            WorkerConfig::default().work_root(),
+            cache.path.join("mesh").join("work")
+        );
+    }
+
+    #[test]
+    fn mesh_worker_block_ignores_unknown_keys_at_every_level() {
+        let cfg: Config = serde_yaml::from_str("mesh: {worker: {bogus: 1}}\n").unwrap();
+        assert_eq!(cfg.mesh, MeshConfig::default());
+        let cfg: Config = serde_yaml::from_str(
+            "mesh:\n  worker:\n    profiles:\n      - name: echo\n        macro: [say hi]\n        bogus: 1\n        params:\n          topic: {type: str, bogus: 1}\n",
+        )
+        .unwrap();
+        let profile = &cfg.mesh.worker.profiles[0];
+        assert_eq!(profile.name, "echo");
+        assert_eq!(profile.params["topic"], param(ParamType::Str));
+    }
+
+    #[test]
+    fn mesh_worker_has_no_max_concurrent_key() {
+        let cfg: Config = serde_yaml::from_str("mesh: {worker: {max_concurrent: 3}}\n").unwrap();
+        assert_eq!(cfg.mesh.worker, WorkerConfig::default());
+    }
+
+    #[test]
+    fn a_profile_is_sandboxed_and_not_restartable_by_default() {
+        let cfg: Config = serde_yaml::from_str(
+            "mesh:\n  worker:\n    profiles:\n      - {name: echo, macro: [say hi]}\n",
+        )
+        .unwrap();
+        let profile = &cfg.mesh.worker.profiles[0];
+        assert!(profile.sandbox);
+        assert!(!profile.restartable);
+        assert!(profile.params.is_empty());
+        assert!(profile.outputs.is_empty());
+        assert_eq!(profile.run_timeout_secs, None);
+    }
+
+    #[test]
+    fn a_profile_needs_a_name_and_a_macro_and_a_param_needs_a_type() {
+        for yaml in [
+            "mesh: {worker: {profiles: [{macro: [say hi]}]}}\n",
+            "mesh: {worker: {profiles: [{name: echo}]}}\n",
+            "mesh: {worker: {profiles: [{name: echo, macro: [x], params: {a: {required: true}}}]}}\n",
+            "mesh: {worker: {profiles: [{name: echo, macro: [x], params: {a: {type: text}}}]}}\n",
+        ] {
+            assert!(serde_yaml::from_str::<Config>(yaml).is_err(), "{yaml}");
+        }
+        let cfg: Config = serde_yaml::from_str(
+            "mesh: {worker: {profiles: [{name: echo, macro: [x], params: {n: {type: uint}, b: {type: bool}}}]}}\n",
+        )
+        .unwrap();
+        let params = &cfg.mesh.worker.profiles[0].params;
+        assert_eq!(params["n"].kind, ParamType::Uint);
+        assert_eq!(params["b"].kind, ParamType::Bool);
+    }
+
+    fn profile(name: &str) -> ProfileConfig {
+        ProfileConfig {
+            name: name.to_string(),
+            macro_lines: vec!["say hi".to_string()],
+            params: IndexMap::new(),
+            run_timeout_secs: None,
+            outputs: Vec::new(),
+            sandbox: true,
+            restartable: false,
+        }
+    }
+
+    fn param(kind: ParamType) -> ParamConfig {
+        ParamConfig {
+            kind,
+            required: false,
+            max_chars: None,
+            values: None,
+            pattern: None,
+            path: false,
+        }
+    }
+
+    fn worker(profiles: Vec<ProfileConfig>) -> WorkerConfig {
+        WorkerConfig {
+            profiles,
+            ..Default::default()
+        }
+    }
+
+    fn with_param(name: &str, param: ParamConfig) -> WorkerConfig {
+        let mut echo = profile("echo");
+        echo.params.insert(name.to_string(), param);
+        worker(vec![echo])
+    }
+
+    fn str_values(values: &[&str]) -> ParamConfig {
+        ParamConfig {
+            values: Some(values.iter().map(|value| value.to_string()).collect()),
+            ..param(ParamType::Str)
+        }
+    }
+
+    #[test]
+    fn worker_validate_accepts_profiles_at_every_cap() {
+        let profiles = (0..WORKER_PROFILES_MAX)
+            .map(|i| profile(&format!("p{i}")))
+            .collect();
+        worker(profiles).validate().unwrap();
+        let mut full = profile(&"n".repeat(WORKER_PROFILE_NAME_MAX_CHARS));
+        for i in 0..WORKER_PROFILE_PARAMS_MAX - 1 {
+            full.params.insert(format!("p{i}"), param(ParamType::Uint));
+        }
+        let values: Vec<String> = (0..WORKER_PARAM_VALUES_MAX)
+            .map(|i| format!("{i}").repeat(WORKER_PARAM_VALUE_MAX_CHARS))
+            .collect();
+        full.params.insert(
+            "\u{e9}".repeat(WORKER_PARAM_NAME_MAX_CHARS),
+            ParamConfig {
+                max_chars: Some(10),
+                values: Some(values),
+                pattern: Some("[".to_string()),
+                path: true,
+                required: true,
+                ..param(ParamType::Str)
+            },
+        );
+        worker(vec![full]).validate().unwrap();
+    }
+
+    #[test]
+    fn worker_validate_refuses_more_than_the_profile_cap() {
+        let profiles = (0..=WORKER_PROFILES_MAX)
+            .map(|i| profile(&format!("p{i}")))
+            .collect();
+        assert_eq!(
+            worker(profiles).validate(),
+            Err(WorkerConfigError::TooManyProfiles { count: 17 })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_a_duplicate_profile_name() {
+        assert_eq!(
+            worker(vec![profile("echo"), profile("other"), profile("echo")]).validate(),
+            Err(WorkerConfigError::DuplicateProfileName {
+                name: "echo".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_an_empty_or_overlong_profile_name() {
+        assert_eq!(
+            worker(vec![profile("")]).validate(),
+            Err(WorkerConfigError::ProfileNameLength {
+                name: String::new(),
+                chars: 0
+            })
+        );
+        let long = "\u{e9}".repeat(WORKER_PROFILE_NAME_MAX_CHARS + 1);
+        assert_eq!(
+            worker(vec![profile(&long)]).validate(),
+            Err(WorkerConfigError::ProfileNameLength {
+                name: long,
+                chars: 33
+            })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_an_empty_macro() {
+        let mut echo = profile("echo");
+        echo.macro_lines.clear();
+        assert_eq!(
+            worker(vec![echo]).validate(),
+            Err(WorkerConfigError::EmptyMacro {
+                profile: "echo".to_string()
+            })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_more_than_the_param_cap() {
+        let mut echo = profile("echo");
+        for i in 0..=WORKER_PROFILE_PARAMS_MAX {
+            echo.params.insert(format!("p{i}"), param(ParamType::Bool));
+        }
+        assert_eq!(
+            worker(vec![echo]).validate(),
+            Err(WorkerConfigError::TooManyParams {
+                profile: "echo".to_string(),
+                count: 9
+            })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_an_empty_or_overlong_param_name() {
+        assert_eq!(
+            with_param("", param(ParamType::Str)).validate(),
+            Err(WorkerConfigError::ParamNameLength {
+                profile: "echo".to_string(),
+                param: String::new(),
+                chars: 0
+            })
+        );
+        let long = "p".repeat(WORKER_PARAM_NAME_MAX_CHARS + 1);
+        assert_eq!(
+            with_param(&long, param(ParamType::Str)).validate(),
+            Err(WorkerConfigError::ParamNameLength {
+                profile: "echo".to_string(),
+                param: long,
+                chars: 33
+            })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_a_reserved_param_name() {
+        for name in ["prompt", "work_dir"] {
+            assert_eq!(
+                with_param(name, param(ParamType::Str)).validate(),
+                Err(WorkerConfigError::ReservedParamName {
+                    profile: "echo".to_string(),
+                    param: name.to_string()
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn worker_validate_refuses_bad_values() {
+        let at = || ("echo".to_string(), "mode".to_string());
+        let (profile, param) = at();
+        assert_eq!(
+            with_param("mode", str_values(&[])).validate(),
+            Err(WorkerConfigError::EmptyValues { profile, param })
+        );
+        let nine: Vec<String> = (0..=WORKER_PARAM_VALUES_MAX)
+            .map(|i| i.to_string())
+            .collect();
+        let nine: Vec<&str> = nine.iter().map(String::as_str).collect();
+        let (profile, param) = at();
+        assert_eq!(
+            with_param("mode", str_values(&nine)).validate(),
+            Err(WorkerConfigError::TooManyValues {
+                profile,
+                param,
+                count: 9
+            })
+        );
+        let long = "v".repeat(WORKER_PARAM_VALUE_MAX_CHARS + 1);
+        for (value, chars) in [("", 0), (long.as_str(), 33)] {
+            let (profile, param) = at();
+            assert_eq!(
+                with_param("mode", str_values(&["fast", value])).validate(),
+                Err(WorkerConfigError::ValueLength {
+                    profile,
+                    param,
+                    value: value.to_string(),
+                    chars
+                })
+            );
+        }
+        let (profile, param) = at();
+        assert_eq!(
+            with_param(
+                "mode",
+                ParamConfig {
+                    kind: ParamType::Uint,
+                    ..str_values(&["1"])
+                }
+            )
+            .validate(),
+            Err(WorkerConfigError::StrOnlyKey {
+                profile,
+                param,
+                key: "values",
+                kind: ParamType::Uint
+            })
+        );
+    }
+
+    #[test]
+    fn worker_validate_refuses_a_str_only_key_on_another_type() {
+        for kind in [ParamType::Uint, ParamType::Bool] {
+            let cases = [
+                (
+                    "max_chars",
+                    ParamConfig {
+                        max_chars: Some(4),
+                        ..param(kind)
+                    },
+                ),
+                (
+                    "values",
+                    ParamConfig {
+                        values: Some(vec!["a".to_string()]),
+                        ..param(kind)
+                    },
+                ),
+                (
+                    "pattern",
+                    ParamConfig {
+                        pattern: Some("a+".to_string()),
+                        ..param(kind)
+                    },
+                ),
+                (
+                    "path",
+                    ParamConfig {
+                        path: true,
+                        ..param(kind)
+                    },
+                ),
+            ];
+            for (key, bad) in cases {
+                assert_eq!(
+                    with_param("n", bad).validate(),
+                    Err(WorkerConfigError::StrOnlyKey {
+                        profile: "echo".to_string(),
+                        param: "n".to_string(),
+                        key,
+                        kind
+                    }),
+                    "{key} on {kind}"
+                );
+            }
+        }
+    }
+
     fn info_row(mesh: &MeshConfig, name: &str) -> Option<String> {
         render_mesh_info(mesh).lines().find_map(|line| {
             let (key, value) = line.trim().split_once(' ')?;
@@ -879,6 +1629,47 @@ mod tests {
             ..Default::default()
         };
         mesh.validate(false).unwrap();
+    }
+
+    #[test]
+    fn validate_ignores_worker_bounds_when_disabled() {
+        let profiles = (0..=WORKER_PROFILES_MAX)
+            .map(|i| profile(&format!("p{i}")))
+            .collect();
+        let mesh = MeshConfig {
+            enabled: false,
+            worker: worker(profiles),
+            ..Default::default()
+        };
+        mesh.validate(true).unwrap();
+    }
+
+    #[test]
+    fn validate_refuses_a_bad_profile_while_the_worker_is_off() {
+        let mut echo = profile("echo");
+        echo.macro_lines.clear();
+        let mesh = MeshConfig {
+            enabled: true,
+            worker: worker(vec![echo]),
+            ..Default::default()
+        };
+        assert!(!mesh.worker.enabled);
+        assert_eq!(
+            mesh.validate(true).unwrap_err().to_string(),
+            "mesh.worker.profiles[echo].macro is empty; use at least one line"
+        );
+        let profiles = (0..=WORKER_PROFILES_MAX)
+            .map(|i| profile(&format!("p{i}")))
+            .collect();
+        let mesh = MeshConfig {
+            enabled: true,
+            worker: worker(profiles),
+            ..Default::default()
+        };
+        assert_eq!(
+            mesh.validate(true).unwrap_err().to_string(),
+            "mesh.worker.profiles is 17 entries, which is over the cap; use 16 or fewer"
+        );
     }
 
     #[test]
