@@ -362,7 +362,6 @@ pub(crate) struct CoreOutcome {
 
 /// What the human is asked before a core's change: a yes or no, a dry-run preview to
 /// accept, or a token to type.
-#[expect(dead_code, reason = "TASK-1804: no core asks yet")]
 pub(crate) enum Confirm {
     YesNo(NoticeText),
     Preview { token: String, text: NoticeText },
