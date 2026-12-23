@@ -4663,6 +4663,64 @@ mod tests {
         );
     }
 
+    fn filed(session_thread: &str) -> InboundRecord {
+        InboundRecord {
+            id: "m-2".to_string(),
+            peer_identity: IDENTITY_A.to_string(),
+            peer_destination: DEST_A.to_string(),
+            thread: "t-wire".to_string(),
+            session_thread: session_thread.to_string(),
+            ..InboundRecord::fixture()
+        }
+    }
+
+    #[test]
+    fn a_filed_record_keeps_the_session_thread_it_was_filed_with() {
+        let tmp = TempDir::new("envoy-sessions-filed-session-thread");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(store.filed_thread(&filed("s-1"), t_epoch(1_000)), "s-1");
+    }
+
+    #[test]
+    fn a_filed_record_with_nothing_under_its_id_is_kept_under_its_wire_thread() {
+        let tmp = TempDir::new("envoy-sessions-filed-wire-thread");
+        let store = store(&tmp, &enabled());
+
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "t-wire");
+    }
+
+    #[test]
+    fn a_filed_record_with_a_record_under_its_id_is_kept_under_the_id() {
+        let tmp = TempDir::new("envoy-sessions-filed-own-id");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "m-2");
+    }
+
+    #[test]
+    fn a_filed_record_whose_record_under_its_id_cannot_be_read_is_kept_under_the_id() {
+        let tmp = TempDir::new("envoy-sessions-filed-unreadable");
+        let store = store(&tmp, &enabled());
+        store
+            .save(IDENTITY_A, DEST_A, "m-2", exchange(1), t_epoch(1_000))
+            .unwrap();
+        fs::write(record_path(&store, IDENTITY_A, "m-2"), "{not yaml").unwrap();
+
+        assert!(
+            store
+                .load(IDENTITY_A, DEST_A, "m-2", t_epoch(1_000))
+                .is_err()
+        );
+        assert_eq!(store.filed_thread(&filed(""), t_epoch(1_000)), "m-2");
+    }
+
     /// An index that cannot be read is no fault of one thread, so the warning points
     /// at the whole store instead of forgetting the thread.
     #[test]
