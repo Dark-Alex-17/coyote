@@ -1,8 +1,5 @@
 //! The mesh state the area shows, read from the running mesh into plain data.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1811: the mesh screen's load reads it")
-)]
+#![cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: the frame reads it"))]
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
 use crate::config::{AppConfig, AppState};
@@ -372,10 +369,7 @@ pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
 
 /// The sessions online now, by the same rule as `MeshView::online`, read without
 /// copying the peer table.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1813: the footer reads it")
-)]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: footer count"))]
 pub(crate) fn online_count(slot: &MeshSlot) -> usize {
     let Some(runtime) = slot.get() else {
         return 0;
