@@ -14,10 +14,14 @@ use crate::mesh::work::store::{VersionedDoc, WORK_STORE_VERSION};
 use anyhow::{Result, anyhow, bail};
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
 const NOUN: &str = "work sessions index";
+
+/// A stamp from a clock that ran ahead must not pin a session forever.
+const LAST_USED_FUTURE_SKEW: Duration = Duration::from_secs(300);
 
 /// The index has no bound on identities, so this is a ceiling on a runaway or hostile
 /// file rather than a fit: at a few hundred bytes a record it holds tens of thousands of
@@ -145,11 +149,15 @@ impl WorkSessions {
     pub(crate) fn load(cache_dir: &Path, ttl: Duration) -> Result<Self> {
         let path = work_sessions_path(cache_dir);
         let file = SESSIONS_DOC.load_fail_closed(&path)?.unwrap_or_default();
-        let sessions = file
-            .sessions
-            .into_iter()
-            .map(|record| session_from(record).map_err(|cause| refusal(&path, &cause)))
-            .collect::<Result<_>>()?;
+        let mut seen = HashSet::new();
+        let mut sessions = Vec::with_capacity(file.sessions.len());
+        for record in file.sessions {
+            if !seen.insert(record.key.clone()) {
+                let cause = anyhow!("session {:?} appears more than once", record.key);
+                return Err(refusal(&path, &cause));
+            }
+            sessions.push(session_from(record).map_err(|cause| refusal(&path, &cause))?);
+        }
         Ok(Self {
             path,
             ttl,
@@ -214,14 +222,18 @@ impl WorkSessions {
         }
     }
 
-    /// Drops every session idle for the TTL or longer. A session whose `last_used_at` does
-    /// not parse cannot show it is in use, so it goes too.
+    /// Drops every session idle for the TTL or longer, or stamped later than `now` by more
+    /// than `LAST_USED_FUTURE_SKEW`. A session whose `last_used_at` does not parse cannot
+    /// show it is in use, so it goes too.
     pub(crate) fn evict_expired(&mut self, now: SystemTime) -> Vec<Evicted> {
         let ttl = self.ttl;
         self.evict_where(|session| {
             session
                 .last_used()
-                .is_none_or(|at| now.duration_since(at).unwrap_or_default() >= ttl)
+                .is_none_or(|at| match now.duration_since(at) {
+                    Ok(idle) => idle >= ttl,
+                    Err(ahead) => ahead.duration() > LAST_USED_FUTURE_SKEW,
+                })
         })
     }
 
@@ -428,6 +440,22 @@ mod tests {
     }
 
     #[test]
+    fn a_last_used_at_too_far_in_the_future_is_expired() {
+        let (_tmp, mut sessions) = empty("work-sessions-future-stamp");
+        let skew = LAST_USED_FUTURE_SKEW.as_secs();
+        let ahead = open(&mut sessions, IDENTITY, "ahead", IsolationKind::Box, at(0));
+        let near = open(&mut sessions, IDENTITY, "near", IsolationKind::Box, at(0));
+        assert!(sessions.touch(&ahead.key, at(skew + 1)));
+        assert!(sessions.touch(&near.key, at(skew)));
+
+        let evicted = sessions.evict_expired(at(0));
+
+        assert_eq!(box_names(&evicted), [ahead.key.box_name().as_str()]);
+        assert_eq!(sessions.sessions.len(), 1);
+        assert_eq!(sessions.sessions[0].key, near.key);
+    }
+
+    #[test]
     fn touch_stamps_only_a_held_session() {
         let (_tmp, mut sessions) = empty("work-sessions-touch");
         let opened = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
@@ -546,10 +574,15 @@ mod tests {
         );
     }
 
-    fn record_json(key: &str, box_name: &str, isolation: &str) -> String {
+    fn record_object(key: &str, box_name: &str, isolation: &str) -> String {
         format!(
-            r#"{{"v": 1, "sessions": [{{"key": "{key}", "identity": "{IDENTITY}", "destination": "{DESTINATION}", "thread": "t1", "isolation": "{isolation}", "box_name": "{box_name}", "created_at": "2024-01-01T00:00:00Z", "last_used_at": "2024-01-01T00:00:00Z"}}]}}"#
+            r#"{{"key": "{key}", "identity": "{IDENTITY}", "destination": "{DESTINATION}", "thread": "t1", "isolation": "{isolation}", "box_name": "{box_name}", "created_at": "2024-01-01T00:00:00Z", "last_used_at": "2024-01-01T00:00:00Z"}}"#
         )
+    }
+
+    fn record_json(key: &str, box_name: &str, isolation: &str) -> String {
+        let record = record_object(key, box_name, isolation);
+        format!(r#"{{"v": 1, "sessions": [{record}]}}"#)
     }
 
     #[test]
@@ -561,6 +594,7 @@ mod tests {
             IsolationKind::Box,
         );
         let box_name = key.box_name();
+        let valid = record_object(key.as_str(), box_name.as_str(), "box");
         let local_key = WorkSessionKey::new(
             &hash(IDENTITY),
             &hash(DESTINATION),
@@ -590,6 +624,10 @@ mod tests {
             (
                 "box of the other isolation",
                 record_json(key.as_str(), local_key.box_name().as_str(), "box"),
+            ),
+            (
+                "duplicate key",
+                format!(r#"{{"v": 1, "sessions": [{valid}, {valid}]}}"#),
             ),
         ];
         for (case, content) in cases {
