@@ -10353,7 +10353,7 @@ mod mesh_docs {
             + "\"$sentence ".len();
         let macos = &firewall[macos_at..macos_at + firewall[macos_at..].find('"').unwrap()];
         let ps1 = read(repo_root().join("scripts/mesh-relay.ps1"));
-        let windows_lead = "when one is configured). ";
+        let windows_lead = "when one is set). ";
         let windows_at = ps1
             .find(windows_lead)
             .expect("mesh-relay.ps1 appends the Windows prompt to the sentence")
@@ -13514,8 +13514,8 @@ mod mesh_docs {
         let ps1 = read(repo_root().join("scripts/mesh-relay.ps1"));
         for piece in [
             "return \"Stop-ScheduledTask -TaskName '$TaskName'; Get-CimInstance Win32_Process | Where-Object { `$_.CommandLine -and `$_.CommandLine.Contains('--config `\"$dir`\"') -and `$_.ProcessId -ne `$PID } | ForEach-Object { taskkill.exe /PID `$_.ProcessId /T /F }; Start-ScheduledTask -TaskName '$TaskName'\"",
-            "Diagnostics: '$rnstatus' attaches to the shared instance and lists its interfaces; run it in Windows Terminal",
-            "Ended an rnsd left running on $script:RnsDir by a stopped '$TaskName'",
+            "Diagnostics: '$rnstatus' shows the mesh service and what it is connected to; run it in Windows Terminal",
+            "Ended a mesh service left running on $script:RnsDir by a stopped '$TaskName'",
             "@set `\"PYTHONUTF8=1`\"",
             "is the one this script wrote (already there); not touched",
         ] {
