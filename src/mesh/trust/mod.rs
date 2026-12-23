@@ -2587,7 +2587,7 @@ fn resolve_destination(
     }
     let Some(knock) = mesh.knock(&destination, now) else {
         bail!(
-            "Session {destination} has not been heard and has not asked to be trusted. Run `.mesh people list` to see the sessions you have heard or `.mesh access requests` to see who asked to be trusted, and trust one of those."
+            "Session {destination} has not been seen and has not asked to be trusted. Run `.mesh people list` to see the sessions you have seen or `.mesh access requests` to see who asked to be trusted, and trust one of those."
         );
     };
     if knock.name_hash.is_empty() {
@@ -2628,7 +2628,7 @@ fn verified_identity(record: &PeerRecord) -> Result<AddressHash> {
         destination,
         &record.identity_hash,
         &record.name_hash,
-        "the table of heard sessions",
+        "the table of seen sessions",
     )
 }
 
@@ -4725,7 +4725,7 @@ mod tests {
                     fake_hash(0x3c)
                 ),
                 format!(
-                    "Mesh trust list '{{path}}' binds session {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
+                    "Mesh trust list '{{path}}' binds session {destination} to user {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
                     fake_hash(0x3c)
                 ),
             ),
@@ -13353,7 +13353,7 @@ mod tests {
             assert!(
                 logged
                     .iter()
-                    .any(|line| line.contains(&format!("names of identity {}", short(id)))),
+                    .any(|line| line.contains(&format!("names of user {}", short(id)))),
                 "the collector reached the store's debug line"
             );
             for name in names {

@@ -491,7 +491,7 @@ impl fmt::Display for AccessError {
             ),
             Self::Untrusted => write!(
                 f,
-                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have heard."
+                "The session is not trusted for an access request. Trust it first with `.mesh access trust session <who>`; `.mesh people list` lists the sessions you have seen."
             ),
             Self::UnknownDestination { recently_seen } => write!(
                 f,

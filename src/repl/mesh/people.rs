@@ -2,7 +2,7 @@ use super::*;
 
 pub(super) const STATUS_REFUSAL_TAIL: &str = "Status is only requested from sessions you trust.";
 
-pub(super) const INFO_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not heard; `.mesh access unblock session <who>` lifts the block.";
+pub(super) const INFO_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not seen; `.mesh access unblock session <who>` lifts the block.";
 
 pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
     let runtime = live(ctx)?;
@@ -154,7 +154,7 @@ fn people_subject(
     }
     Err(QuotingError::wrap(
         NoticeText::default().frame("'").peer(token).frame(
-            "' is not a user or session you have heard of, so there is nothing to name yet. `.mesh people list` lists the users and sessions you know.",
+            "' is not a user or session you have seen, so there is nothing to name yet. `.mesh people list` lists the users and sessions you know.",
         ),
     ))
 }
@@ -340,7 +340,7 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
         .map(|(_, destination)| destination)
         .collect();
     if sessions.is_empty() {
-        lines.push("sessions: none heard yet".into());
+        lines.push("sessions: none seen yet".into());
     } else {
         lines.push("sessions:".into());
     }
@@ -349,7 +349,7 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
         let heard = runtime
             .peer_row(destination)
             .map(|peer| format!("last seen {}", age_text(now, peer.last_seen)))
-            .unwrap_or_else(|| "not heard this run".to_string());
+            .unwrap_or_else(|| "not seen this run".to_string());
         lines.push(
             NoticeText::from("  ")
                 .peer(namer.who(Some(identity), destination).to_string())
@@ -535,7 +535,7 @@ pub(crate) const STATUS_PROGRESS_TEMPLATE: &str =
     "Asking {who}{hash} for its status card; Ctrl-C cancels...";
 /// Follows `unreachable_head` and the left-the-mesh hint when `.mesh people status` finds
 /// no route.
-pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.";
+pub(crate) const STATUS_UNREACHABLE_TAIL: &str = "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen.";
 
 /// A status failure as the REPL shows it: a peer-side refusal or silence quoted as
 /// `quoted_peer_side` quotes it, the session named `who`, its `<user> / <session>`
@@ -1227,7 +1227,7 @@ pub(crate) const LEFT_STATE_TAIL: &str = ": it said it was leaving the mesh)";
 pub(super) const ENDED_SESSION_MARK: &str = " (ended)";
 
 /// The `state` of a marked trust record no heard row announces from.
-pub(super) const NOT_HEARD_STATE: &str = "(not heard)";
+pub(super) const NOT_HEARD_STATE: &str = "(not seen)";
 
 /// The standing of a deny-only record: a block with no heard peer to judge is the
 /// `DestinationDenied` verdict whatever the identity's standing.
@@ -1271,7 +1271,7 @@ fn key_change_line(
 ) -> String {
     let trust = match &mark.new_destination {
         Some(destination) => format!(".mesh access trust session {destination}"),
-        None => ".mesh access trust session <its new session once heard>".to_string(),
+        None => ".mesh access trust session <its new session once seen>".to_string(),
     };
     let (standing, old_key) = if mark.denied {
         (

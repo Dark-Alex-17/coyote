@@ -1486,7 +1486,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     // row for the hash, nothing binds it to a user, so what trusts it is known only
     // once it is heard or asks to be trusted.
     let standing = format!(
-        "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
+        "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
     );
     let expected = format!("Unblocked unnamed / cdcdcdcd; {standing}");
     let out = trust_verb(
@@ -2961,7 +2961,7 @@ fn untrust_of_an_instance_under_an_identity_grant_refuses_at_a_cold_prompt_and_b
     // and with the record gone and the peer unheard nothing binds the hash to the user,
     // so the line says the grant covers it once it is heard or asks to be trusted.
     let expected = format!(
-        "Unblocked unnamed / abababab; its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
+        "Unblocked unnamed / abababab; its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
     );
     let out = trust_verb(
         &mut session,
@@ -5177,7 +5177,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
     ] {
         let out = people_command(&mut mine, line);
         check(
-            out.contains("Error: `Maki` is a user with 2 sessions you have heard:")
+            out.contains("Error: `Maki` is a user with 2 sessions you have seen:")
                 && out.contains(&format!("`Maki/{one}`"))
                 && out.contains(&format!("`Maki/{two}`")),
             "a named user with two heard sessions is refused listing both paths",
@@ -5839,7 +5839,7 @@ fn access_help_opens_with_the_guide_and_the_retired_access_spellings_are_refused
     );
     let out = people_command(&mut session, ".mesh access revoke --stale");
     check(
-        out.contains("No trusted session has gone unheard for 30d; nothing to drop."),
+        out.contains("No trusted session has gone unseen for 30d; nothing to drop."),
         "`revoke --stale` with nothing stale",
         &out,
     );

@@ -4821,7 +4821,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         "the link-timeout refusal no longer ends with the left-the-mesh hint: {link_timeout:?}"
     );
     let link_timeout_line = format!(
-        "{link_timeout}. Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later."
+        "{link_timeout}. Try again in a minute; `.mesh people list` shows when that session was last seen. A status request is answered live or not at all; nothing queues it for later."
     );
 
     let status = [
@@ -7333,7 +7333,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             LIST_PROGRESS_TEMPLATE,
         ],
         [
-            "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
+            "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen.",
             "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
             "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
             "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.",

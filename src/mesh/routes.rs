@@ -1309,7 +1309,7 @@ mod rnsd_tests {
         let text = format!("{err}. {}.", crate::mesh::request::request_remedy(&err));
         assert_eq!(
             text,
-            "No mesh connection to Ann / laptop came up within 10 s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last heard."
+            "No mesh connection to Ann / laptop came up within 10 s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last seen."
         );
         assert!(!text.contains("may have left"), "{text}");
     }

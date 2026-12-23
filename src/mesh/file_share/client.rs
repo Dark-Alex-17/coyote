@@ -563,7 +563,7 @@ mod no_answer_tests {
         );
         assert_eq!(
             never_linked.to_string(),
-            "No mesh connection to that session came up within 2.0s. Try again in a minute; `.mesh people list` shows when that session was last heard."
+            "No mesh connection to that session came up within 2.0s. Try again in a minute; `.mesh people list` shows when that session was last seen."
         );
         assert!(slot.stop().await.unwrap());
         stub.stop().await;

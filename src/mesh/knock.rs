@@ -342,7 +342,7 @@ mod knock_error_quoting_tests {
         let slash = shown_as(&direct, CommandPrefix::Slash);
         assert_eq!(
             slash,
-            "Error: The request to be trusted could not be sent: The mesh connection failed: no route to .vault. Try again in a minute; `/mesh people list` shows when that session was last heard"
+            "Error: The request to be trusted could not be sent: The mesh connection failed: no route to .vault. Try again in a minute; `/mesh people list` shows when that session was last seen"
         );
         assert!(slash.contains("no route to .vault"), "{slash}");
         assert!(slash.contains("`/mesh people list`"), "{slash}");

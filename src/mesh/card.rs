@@ -2601,7 +2601,7 @@ mod tests {
         .to_string();
         assert_eq!(
             unopened,
-            "The mesh connection failed: session abababab is not reachable. Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later."
+            "The mesh connection failed: session abababab is not reachable. Try again in a minute; `.mesh people list` shows when that session was last seen. A status request is answered live or not at all; nothing queues it for later."
         );
         let malformed = StatusError::Malformed("`v` is 0".into()).to_string();
         assert!(malformed.contains("status card"), "{malformed}");

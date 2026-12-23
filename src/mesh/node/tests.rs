@@ -6292,7 +6292,7 @@ async fn persist_tables_warns_of_a_failed_peer_table_write_in_the_triggers_words
         persist_tables(&peers, &Arc::new(PropagationNodeTable::new()), trigger).await;
 
         let expected = format!(
-            "{prefix}Mesh table of heard sessions '{}' is version {newer} ",
+            "{prefix}Mesh table of seen sessions '{}' is version {newer} ",
             path.display()
         );
         let warned = warn_snapshot();
@@ -13505,7 +13505,7 @@ async fn stop_waits_on_the_peer_table_lock_without_blocking_a_worker() {
     );
     let held = acquire_mesh_lock(
         &peers_path.with_added_extension("lock"),
-        "mesh table of heard sessions",
+        "mesh table of seen sessions",
         Duration::ZERO,
     )
     .unwrap();

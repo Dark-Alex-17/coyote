@@ -280,7 +280,7 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
         RequestError::LinkActivationTimeout {
             retried_to: Some(_),
             ..
-        } => "`.mesh people list` shows when it was last heard",
+        } => "`.mesh people list` shows when it was last seen",
         RequestError::LateLinkUnanswered { .. } => {
             "Check for a reply (`.mesh messaging inbox`) before you send it again"
         }
@@ -294,7 +294,7 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
         | RequestError::LinkDropped
         | RequestError::LinkNotOpened(_)
         | RequestError::LinkClosed => {
-            "Try again in a minute; `.mesh people list` shows when that session was last heard"
+            "Try again in a minute; `.mesh people list` shows when that session was last seen"
         }
         RequestError::Oversize { .. } => {
             "Shorten the message or send fewer parts so the frame fits the limit, then send it again"
@@ -380,7 +380,7 @@ mod request_error_tests {
 
         assert_eq!(
             format!("{err}. {}.", request_remedy(&err)),
-            "No mesh connection to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last heard."
+            "No mesh connection to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last seen."
         );
     }
 
@@ -420,7 +420,7 @@ mod request_error_tests {
             assert!(!text.contains("trust"), "{text}");
             assert_eq!(
                 request_remedy(&err),
-                "Try again in a minute; `.mesh people list` shows when that session was last heard"
+                "Try again in a minute; `.mesh people list` shows when that session was last seen"
             );
         }
         assert!(!RequestError::Timeout { path, after }.is_retryable_wait());

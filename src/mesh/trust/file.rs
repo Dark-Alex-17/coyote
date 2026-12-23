@@ -16,21 +16,21 @@ pub(super) const TRUST_FILE_HEADER: &str = "\
 # Coyote's mesh trust list. .mesh access trust, revoke, block, unblock and forget edit\n\
 # it; a hand edit is read on the next look.\n\
 # `version`: the file format.\n\
-# `identities`: the identities this session knows. all_destinations: true trusts every session\n\
-#   of that identity; all_destinations: false only means its other sessions may ask to be\n\
+# `identities`: the users this session knows. all_destinations: true trusts every session\n\
+#   of that user; all_destinations: false only means its other sessions may ask to be\n\
 #   trusted.\n\
 # `destinations`: the sessions this session trusts and serves, one per session address.\n\
 # `denied_destinations`: sessions refused by .mesh access block session <session>.\n\
-# `blocked_identities`: identities refused outright by\n\
+# `blocked_identities`: users refused outright by\n\
 #   .mesh access block user <user>.\n\
-# `self_trust_seeded`: true once your own identity got its own grant (or was\n\
+# `self_trust_seeded`: true once your own user ID got its own grant (or was\n\
 #   blocked), so it is never granted again; .mesh access revoke user takes the\n\
 #   grant back.\n\
-# `people`: display names by identity, never read for trust: alias is the name you gave,\n\
+# `people`: display names by user, never read for trust: alias is the name you gave,\n\
 #   advertised the one their status card gave, and sessions holds both per session.\n\
-# Every entry has added_at and note; identities and sessions also have last_seen_at,\n\
-#   a session names its identity, key_changed on a session records the other\n\
-#   identity its name was heard under, and label marks the grant your own identity holds.\n";
+# Every entry has added_at and note; users and sessions also have last_seen_at,\n\
+#   a session's identity names its user, key_changed on a session records the other\n\
+#   user ID its name was seen under, and label marks the grant your own user ID holds.\n";
 /// The trust list is the human's own decisions, so a refusal says what starting fresh costs.
 const TRUST_STORE: Store = Store {
     store: "trust list",
@@ -233,7 +233,7 @@ fn refuse_dangling_identities(path: &Path, file: &TrustFile) -> Result<()> {
     for (destination, entry) in &file.destinations {
         if !file.identities.contains_key(&entry.identity) {
             bail!(
-                "Mesh trust list '{}' binds session {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
+                "Mesh trust list '{}' binds session {destination} to user {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
                 path.display(),
                 entry.identity
             );

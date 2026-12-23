@@ -1253,7 +1253,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Failed to open mesh cache of requests to be trusted lock '{}'",
+                "Failed to open the lock of the mesh cache of requests to be trusted '{}'",
                 lock_path.display()
             )
         );

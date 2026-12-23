@@ -286,7 +286,7 @@ fn an_access_failure_opens_on_the_session_it_names() {
         (
             AccessError::Untrusted,
             Some("The session"),
-            "cdcdcdcd / abababab (session hash abababababababababababababababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have heard.",
+            "cdcdcdcd / abababab (session hash abababababababababababababababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have seen.",
         ),
         (
             AccessError::UnknownDestination {

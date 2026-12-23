@@ -148,22 +148,22 @@ impl fmt::Display for TrustMutation {
                 write!(f, "trust session {}", short(destination))
             }
             Self::TrustIdentity { identity, .. } => {
-                write!(f, "trust identity {}", short(identity))
+                write!(f, "trust user {}", short(identity))
             }
             Self::UntrustDestination { destination, .. } => {
                 write!(f, "untrust session {}", short(destination))
             }
             Self::UntrustIdentity { identity, .. } => {
-                write!(f, "untrust identity {}", short(identity))
+                write!(f, "untrust user {}", short(identity))
             }
             Self::RotateSelf { old, new, .. } => {
-                write!(f, "rotate own identity {} to {}", short(old), short(new))
+                write!(f, "rotate own user ID {} to {}", short(old), short(new))
             }
             Self::ForgetIdentity {
                 identity, removed, ..
             } => write!(
                 f,
-                "forget identity {} (+{} sessions)",
+                "forget user {} (+{} sessions)",
                 short(identity),
                 removed.len()
             ),
@@ -171,12 +171,12 @@ impl fmt::Display for TrustMutation {
                 identity, removed, ..
             } => write!(
                 f,
-                "block identity {} (+{} sessions)",
+                "block user {} (+{} sessions)",
                 short(identity),
                 removed.len()
             ),
             Self::UnblockIdentity { identity } => {
-                write!(f, "unblock identity {}", short(identity))
+                write!(f, "unblock user {}", short(identity))
             }
             Self::Deny { destination, .. } => write!(f, "deny {}", short(destination)),
             Self::Undeny { destination } => write!(f, "undeny {}", short(destination)),
@@ -186,11 +186,11 @@ impl fmt::Display for TrustMutation {
                 seen_identity,
             } => write!(
                 f,
-                "key change marked on {} sessions presented under identity {}",
+                "key change marked on {} sessions presented under user {}",
                 destinations.len(),
                 short(seen_identity)
             ),
-            Self::Names { identity } => write!(f, "names of identity {}", short(identity)),
+            Self::Names { identity } => write!(f, "names of user {}", short(identity)),
         }
     }
 }

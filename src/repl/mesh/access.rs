@@ -1,9 +1,9 @@
 use super::*;
 
 pub(super) const KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked or to a user you blocked; `.mesh access unblock session <who>` or `.mesh access trust session <who>` lifts the one, `.mesh access unblock user <who>` the other.";
-pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not heard; `.mesh access unblock session <who>` lifts the block.";
+pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not seen; `.mesh access unblock session <who>` lifts the block.";
 
-pub(super) const TRUST_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not heard; run `.mesh access unblock session <who>`, then `.mesh access trust session <who>` again.";
+pub(super) const TRUST_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not seen; run `.mesh access unblock session <who>`, then `.mesh access trust session <who>` again.";
 
 const OWN_IDENTITY_TRUSTED: &str =
     "This is you: your other sessions on this config dir can now message this one.";
@@ -265,7 +265,7 @@ pub(super) async fn trust(
             }
             let mut preview = via_session_clause(&namer, &identity, via.as_deref());
             preview.push_str(&format!(
-                "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is heard under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
+                "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is seen under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
             ));
             let refused = store.denied_destinations_of(mesh, &identity)?.len();
             if refused > 0 {
@@ -337,7 +337,7 @@ fn prune(
     }
     if stale.is_empty() {
         out_text(&format!(
-            "No trusted session has gone unheard for {threshold_text}; nothing to drop."
+            "No trusted session has gone unseen for {threshold_text}; nothing to drop."
         ));
         return Ok(());
     }
@@ -354,7 +354,7 @@ fn prune(
     };
     if expected.is_none() {
         let mut lines = vec![format!(
-            "Trusted sessions not heard from in the last {threshold_text}:"
+            "Trusted sessions not seen in the last {threshold_text}:"
         )];
         let mut key_changed = 0;
         for hash in &stale {
@@ -370,7 +370,7 @@ fn prune(
                     if let Some(change) = &record.key_changed {
                         key_changed += 1;
                         who.push_str(&format!(
-                            " key changed: heard under user {} {}",
+                            " key changed: seen under user {} {}",
                             short(&change.seen_identity),
                             age_text(now, change.at)
                         ));
@@ -1114,7 +1114,7 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
             format!("nothing is trusted: .mesh access trust session {destination} trusts it again.")
         }
         ServedBy::Unresolved => format!(
-            "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {destination} does."
+            "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {destination} does."
         ),
     }
 }

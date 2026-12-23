@@ -5513,7 +5513,7 @@ mod with_a_node {
         assert_eq!(
             refused["message"],
             format!(
-                "unnamed / 5a5a5a5a (session hash {unheard}) is not trusted for an access request. Trust it first with `.mesh access trust session {unheard}`; `.mesh people list` lists the sessions you have heard."
+                "unnamed / 5a5a5a5a (session hash {unheard}) is not trusted for an access request. Trust it first with `.mesh access trust session {unheard}`; `.mesh people list` lists the sessions you have seen."
             ),
             "{refused}"
         );

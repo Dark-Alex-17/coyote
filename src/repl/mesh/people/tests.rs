@@ -557,7 +557,7 @@ fn peers_marks_a_record_whose_instance_was_announced_under_another_identity() {
     );
     assert!(
         bob.ends_with(&format!(
-            "then .mesh access trust session <its new session once heard>; otherwise .mesh access block user {seen_identity}; .mesh access unblock session {} lifts the block, .mesh access forget user {} erases the old key, the block on it included",
+            "then .mesh access trust session <its new session once seen>; otherwise .mesh access block user {seen_identity}; .mesh access unblock session {} lifts the block, .mesh access forget user {} erases the old key, the block on it included",
             "ab".repeat(16),
             "cd".repeat(16)
         )),
@@ -668,7 +668,7 @@ fn peers_lists_a_marked_record_after_its_row_aged_out() {
     assert!(marks[1].starts_with("66666666 key changed: "), "{text}");
     assert!(
         marks[1].contains(&format!(
-            "then .mesh access trust session <its new session once heard>; otherwise .mesh access block user {seen_identity}; .mesh access revoke "
+            "then .mesh access trust session <its new session once seen>; otherwise .mesh access block user {seen_identity}; .mesh access revoke "
         )),
         "a mark whose successor is not heard still says what to do: {text}"
     );

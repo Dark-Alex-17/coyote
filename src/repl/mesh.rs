@@ -1266,7 +1266,7 @@ mod peer_side_refusal_tests {
             ),
             (
                 quoted_access_failure(AccessError::Untrusted, &destination, "Ann / laptop"),
-                "Session Ann / laptop (abababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have heard.",
+                "Session Ann / laptop (abababab) is not trusted for an access request. Trust it first with `.mesh access trust session abababababababababababababababab`; `.mesh people list` lists the sessions you have seen.",
             ),
         ];
         for (shown, expected) in cases {
@@ -1290,7 +1290,7 @@ mod peer_side_refusal_tests {
                 None,
                 CommandPrefix::Dot
             ),
-            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+            "Error: Session cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen."
         );
         assert_eq!(
             shown_as(
@@ -1298,7 +1298,7 @@ mod peer_side_refusal_tests {
                 None,
                 CommandPrefix::Dot
             ),
-            "Error: Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard."
+            "Error: Ann / laptop (abababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen."
         );
     }
 
@@ -1868,7 +1868,7 @@ where
     match matches.len() {
         1 => Ok(matches.remove(0)),
         0 => bail!(
-            "{} {token} has not been heard from: no {noun} you know starts with it. Give the whole hash, or check what {}.",
+            "{} {token} has not been seen: no {noun} you know starts with it. Give the whole hash, or check what {}.",
             title_case(noun),
             kind.listing()
         ),
@@ -2544,7 +2544,7 @@ fn describe_name(name: &AddressName, kind: HashKind, names: &[AddressName]) -> N
                 return text;
             }
             match sessions.as_slice() {
-                [] => text.frame(", no session heard yet"),
+                [] => text.frame(", no session seen yet"),
                 heard => {
                     let shorts: Vec<String> =
                         heard.iter().map(|hash| short(hash).to_string()).collect();
@@ -2623,7 +2623,7 @@ fn unpicked_user(name: &str, sessions: &[String], names: &[AddressName]) -> Noti
             };
             text.then(path)
         });
-    head.frame(format!(" with {count} sessions you have heard: "))
+    head.frame(format!(" with {count} sessions you have seen: "))
         .then(listed)
         .frame(". Type the one you mean in its place; `.mesh session name <user>/<session> \"label\"` labels a session.")
 }
@@ -2871,7 +2871,7 @@ mod name_addressing_tests {
         assert_eq!(resolved("bob", HashKind::Identity, &names), MAKI);
         let text = refusal("bob", HashKind::Destination, &names);
         assert!(
-            text.starts_with("`Bob` is a user with 2 sessions you have heard: "),
+            text.starts_with("`Bob` is a user with 2 sessions you have seen: "),
             "{text}"
         );
     }
@@ -2898,7 +2898,7 @@ mod name_addressing_tests {
         ];
         let text = refusal("maki", HashKind::Destination, &names);
         assert!(
-            text.starts_with("`maki` is a user with 2 sessions you have heard: "),
+            text.starts_with("`maki` is a user with 2 sessions you have seen: "),
             "{text}"
         );
         assert!(text.contains("`maki/laptop` (22222222)"), "{text}");
@@ -4388,11 +4388,11 @@ mod tests {
         );
         assert_eq!(
             err("deadbeef", HashKind::Destination),
-            "Session deadbeef has not been heard from: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
+            "Session deadbeef has not been seen: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
         );
         assert_eq!(
             err("deadbeef00", HashKind::Identity),
-            "User deadbeef00 has not been heard from: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
+            "User deadbeef00 has not been seen: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
         );
         assert_eq!(
             err("fedcba9", HashKind::Destination),
@@ -4417,7 +4417,7 @@ mod tests {
             resolve_hash("fedcba98", HashKind::Destination, Vec::new())
                 .unwrap_err()
                 .to_string(),
-            "Session fedcba98 has not been heard from: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists.",
+            "Session fedcba98 has not been seen: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists.",
             "nothing is known while the mesh is off"
         );
     }
@@ -12320,7 +12320,7 @@ mod tests {
                         marker.contains(&format!("then .mesh access trust session {new_dest}; ")),
                         "the marker names the heard successor: {out}"
                     );
-                    assert!(!marker.contains("<its new session once heard>"), "{out}");
+                    assert!(!marker.contains("<its new session once seen>"), "{out}");
 
                     let out = out_of(
                         &mut ctx,
@@ -15149,7 +15149,7 @@ mod tests {
                         .unwrap_or_default();
                     assert!(
                         !err.contains("is not a user or session hash")
-                            && !err.contains("has not been heard"),
+                            && !err.contains("has not been seen"),
                         "{err}"
                     );
 
@@ -15201,7 +15201,7 @@ mod tests {
                         .to_string();
                     assert_eq!(
                         err,
-                        "Session deadbeef has not been heard from: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
+                        "Session deadbeef has not been seen: no session you know starts with it. Give the whole hash, or check what `.mesh people list` lists."
                     );
                     let err = run(&mut ctx, &format!(".mesh access ask {}", &dest8[..7]))
                         .await
@@ -16438,7 +16438,7 @@ mod tests {
                     assert!(out.contains("every session of Tia, now and later"), "{out}");
                     assert!(out.contains("added"), "{out}");
                     assert!(
-                        out.contains("Should Tia ever change keys, you are told when a session is heard under the new one, but nothing is marked"),
+                        out.contains("Should Tia ever change keys, you are told when a session is seen under the new one, but nothing is marked"),
                         "{out}"
                     );
                     assert!(
@@ -16703,7 +16703,7 @@ mod tests {
                     // The mark and the render read the clock separately, so
                     // the age is seconds, not a fixed count of them.
                     let mark = marked_row
-                        .split_once("key changed: heard under user ")
+                        .split_once("key changed: seen under user ")
                         .and_then(|(_, rest)| rest.strip_suffix(marked.as_str()))
                         .map(str::trim_end)
                         .unwrap_or_else(|| panic!("{out}"));
@@ -17882,7 +17882,7 @@ mod tests {
                     .await
                     .unwrap();
                     let standing = format!(
-                        "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {unheard} does."
+                        "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {unheard} does."
                     );
                     assert_eq!(
                         out,
@@ -23085,7 +23085,7 @@ mod tests {
                             "{standing}: {err}"
                         );
                         assert!(
-                            !err.contains("has not been heard"),
+                            !err.contains("has not been seen"),
                             "{standing}: the deny is named, not the missing peer row: {err}"
                         );
                         assert!(err.contains(tail), "{standing}: {err}");
@@ -44823,7 +44823,7 @@ mod tests {
                 let err = err_of(&mut ctx, ".mesh envoy memory forget 00000000 --yes");
                 assert_eq!(
                     err,
-                    "User 00000000 has not been heard from: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
+                    "User 00000000 has not been seen: no user you know starts with it. Give the whole hash, or check what `.mesh access requests` and `.mesh people list` list."
                 );
                 let out = env
                     .run(out_of(
