@@ -92,6 +92,27 @@ impl IdleNotify {
     }
 }
 
+/// How a line is marked when it reaches the notifier. An escalation asks the human to
+/// answer a peer's question, with the command that answers it if any; a log-only line
+/// repeats what another line already said.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum NoticeMark {
+    Plain,
+    Escalation(Option<NoticeText>),
+    LogOnly,
+}
+
+impl NoticeMark {
+    pub(crate) fn apply(self, notification: Notification) -> Notification {
+        match self {
+            Self::Plain => notification,
+            Self::Escalation(None) => notification.escalated(),
+            Self::Escalation(Some(answer)) => notification.escalated().with_next_step(answer),
+            Self::LogOnly => notification.log_only(),
+        }
+    }
+}
+
 /// Where producers push. `push` returns the note when it could not be queued; the driver
 /// counts overflow itself, so the caller decides what, if anything, to do with it.
 /// `request_sync` asks for a propagation fetch at the driver's next chance and is never
@@ -99,6 +120,12 @@ impl IdleNotify {
 /// reads on its next wake; with no driver it waits for the next install.
 pub(crate) trait IdleSink: Send + Sync {
     fn push(&self, note: IdleNotify) -> Result<(), IdleNotify>;
+    /// `push` for a line that keeps `mark` on its way to the notifier. A sink that does
+    /// not deliver to a notifier ignores the mark.
+    fn push_marked(&self, note: IdleNotify, mark: NoticeMark) -> Result<(), IdleNotify> {
+        let _ = mark;
+        self.push(note)
+    }
     fn request_sync(&self);
 }
 

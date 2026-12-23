@@ -142,4 +142,27 @@ mod tests {
         assert!(bypasses_the_driver(&ctx, "left"));
         assert!(ctx.notification_queue.drain().is_empty());
     }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn an_escalation_through_the_driver_keeps_its_mark_and_answer() {
+        let ctx = ctx();
+        let mesh = MeshHost::start(&ctx);
+        let notifier = Arc::new(RecordingSink::default());
+        ctx.app.mesh.set_notifier(Arc::clone(&notifier) as _);
+
+        assert!(
+            ctx.app
+                .mesh
+                .push_idle_escalation(peer_note("asked"), Some("mesh envoy answer q1".into()))
+        );
+        assert!(lands_in(&ctx.notification_queue, "asked").await);
+
+        let received = notifier.received();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].is_escalation());
+        assert!(received[0].next_step(CommandPrefix::Dot).is_some());
+        drop(received);
+        mesh.shutdown(&ctx).await;
+    }
 }
