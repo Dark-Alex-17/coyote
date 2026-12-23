@@ -9,7 +9,7 @@ mod login;
 
 use super::engine::{AddSpec, Engine};
 use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
-use super::paths::RunsPaths;
+use super::paths::{RunsPaths, cache_dir_locator_name};
 use super::records::{self, RunMeta};
 use super::submit::{CapturedEnv, EnvBase, SubmitRequest, capture_env};
 use crate::cli::Cli;
@@ -392,18 +392,24 @@ async fn captured_for(env_base: EnvBase) -> Result<CapturedEnv> {
     })
 }
 
-/// A literal value wins over a captured one of the same name, and a locator
-/// wins over both, so the run's wrapper always finds the runs dir it was
-/// queued in.
+/// A literal value wins over a captured one of the same name. The cache dir
+/// locator wins over both, so the run's wrapper always finds the runs dir it
+/// was queued in; any other locator is only a default a literal value
+/// overrides, so a caller can point the run at its own config dir.
 fn engine_envs(
     captured: BTreeMap<String, String>,
     literal_env: BTreeMap<String, String>,
     locators: BTreeMap<String, String>,
 ) -> HashMap<String, String> {
+    let cache_name = cache_dir_locator_name();
+    let (forced, defaults): (BTreeMap<_, _>, BTreeMap<_, _>) = locators
+        .into_iter()
+        .partition(|(name, _)| *name == cache_name);
     captured
         .into_iter()
+        .chain(defaults)
         .chain(literal_env)
-        .chain(locators)
+        .chain(forced)
         .collect()
 }
 
@@ -695,6 +701,28 @@ mod tests {
             HashMap::from([
                 ("MODE".to_string(), "fast".to_string()),
                 ("PATH".to_string(), "/bin".to_string()),
+            ])
+        );
+    }
+
+    #[test]
+    fn a_literal_config_dir_wins_over_its_locator_but_not_a_literal_cache_dir() {
+        let literal = BTreeMap::from([
+            ("COYOTE_CACHE_DIR".to_string(), "/own-cache".to_string()),
+            ("COYOTE_CONFIG_DIR".to_string(), "/own-config".to_string()),
+        ]);
+        let locators = BTreeMap::from([
+            ("COYOTE_CACHE_DIR".to_string(), "/cache".to_string()),
+            ("COYOTE_CONFIG_DIR".to_string(), "/config".to_string()),
+        ]);
+
+        let envs = engine_envs(CapturedEnv::default().stored, literal, locators);
+
+        assert_eq!(
+            envs,
+            HashMap::from([
+                ("COYOTE_CACHE_DIR".to_string(), "/cache".to_string()),
+                ("COYOTE_CONFIG_DIR".to_string(), "/own-config".to_string()),
             ])
         );
     }

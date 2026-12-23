@@ -16,7 +16,12 @@ const SOCKET_PATH_LIMIT: usize = 100;
 /// The variables naming the cache dir and the config dir, which override
 /// the HOME-derived defaults.
 pub(crate) fn locator_names() -> [String; 2] {
-    [get_env_name("cache_dir"), get_env_name("config_dir")]
+    [cache_dir_locator_name(), get_env_name("config_dir")]
+}
+
+/// The variable naming the cache dir, under which the runs dir lives.
+pub(crate) fn cache_dir_locator_name() -> String {
+    get_env_name("cache_dir")
 }
 
 /// The on-disk layout of the runs queue under `<cache dir>/runs/`.
