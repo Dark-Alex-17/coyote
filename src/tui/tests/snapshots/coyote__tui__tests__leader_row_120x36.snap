@@ -31,7 +31,7 @@ expression: frame
 "                                                                                                                        "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
-"a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel   "
+"a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  e mesh  Alt+O last  Esc  "
 "───────────────────────────────────────────────────────────────────────────────────────────────────────────── your turn "
 " Type a prompt or a .command; Enter sends                                                                               "
 "                                                                                                                        "

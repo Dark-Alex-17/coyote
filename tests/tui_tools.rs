@@ -2435,7 +2435,7 @@ def run(out: str) -> str:
         );
         assert!(
             squeezed(&welcome).contains(&squeezed(
-                "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage"
+                "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage"
             )),
             "the status row does not name the help key and the panel chords:\n{welcome}"
         );
@@ -2466,7 +2466,7 @@ def run(out: str) -> str:
         let typed = repainted_frame_showing(&mut pty, "why? h7k", "the draft is not on screen");
         assert!(
             squeezed(&typed).contains(&squeezed(
-                "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage"
+                "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage"
             )) && !squeezed(&typed).contains(&squeezed("? = keys")),
             "the status row still offers ? over a draft:\n{typed}"
         );

@@ -94,21 +94,21 @@ fn a_drag_over_a_fallback_diagram_copies_its_source() {
     );
 }
 
-/// Alt+M shows every diagram as its source and a second press draws it
+/// Alt+U shows every diagram as its source and a second press draws it
 /// again.
 #[test]
-fn alt_m_toggles_between_the_diagram_and_its_source() {
+fn alt_u_toggles_between_the_diagram_and_its_source() {
     let (mut harness, _) = faked(DRAWN);
     let frame = replied(&mut harness, &reply_with(FLOWCHART_TD));
     assert!(frame.contains("│ Start │"), "{frame}");
     assert!(!frame.contains("flowchart TD"), "{frame}");
 
-    assert_eq!(harness.app.handle_key(alt(KeyCode::Char('m'))), None);
+    assert_eq!(harness.app.handle_key(alt(KeyCode::Char('u'))), None);
     let frame = harness.draw();
     assert!(frame.contains("flowchart TD"), "{frame}");
     assert!(!frame.contains("│ Start │"), "{frame}");
 
-    harness.app.handle_key(alt(KeyCode::Char('m')));
+    harness.app.handle_key(alt(KeyCode::Char('u')));
     let frame = harness.draw();
     assert!(frame.contains("│ Start │"), "{frame}");
     assert!(!frame.contains("flowchart TD"), "{frame}");
@@ -332,7 +332,7 @@ fn a_chart_takes_the_themes_heading_colour() {
     assert_eq!(fg_of(&harness, "api"), light);
 }
 
-/// Alt+M shows a chart as its source, the transcript view shows the
+/// Alt+U shows a chart as its source, the transcript view shows the
 /// source, and a drag over the chart copies its fenced source.
 #[test]
 fn a_chart_shows_and_copies_as_its_source() {
@@ -350,11 +350,11 @@ fn a_chart_shows_and_copies_as_its_source() {
         })
     );
 
-    harness.app.handle_key(alt(KeyCode::Char('m')));
+    harness.app.handle_key(alt(KeyCode::Char('u')));
     let frame = harness.draw();
     assert!(frame.contains("```chart"), "{frame}");
     assert!(frame.contains("type: bar"), "{frame}");
-    harness.app.handle_key(alt(KeyCode::Char('m')));
+    harness.app.handle_key(alt(KeyCode::Char('u')));
 
     harness.app.handle_key(ctrl(KeyCode::Char('t')));
     let frame = harness.draw();
@@ -554,7 +554,7 @@ fn inline_math_is_written_out_in_unicode() {
     );
 }
 
-/// Alt+M shows display and inline math as source, the transcript view
+/// Alt+U shows display and inline math as source, the transcript view
 /// shows the source, and a drag over a drawn formula copies its source.
 #[test]
 fn math_shows_and_copies_as_its_source() {
@@ -572,12 +572,12 @@ fn math_shows_and_copies_as_its_source() {
         })
     );
 
-    harness.app.handle_key(alt(KeyCode::Char('m')));
+    harness.app.handle_key(alt(KeyCode::Char('u')));
     let frame = harness.draw();
     assert!(frame.contains("\\frac{a+b}{c}"), "{frame}");
     assert!(frame.contains("$x^2 + y^2$"), "{frame}");
     assert!(!frame.contains("a + b") && !frame.contains('²'), "{frame}");
-    harness.app.handle_key(alt(KeyCode::Char('m')));
+    harness.app.handle_key(alt(KeyCode::Char('u')));
     let frame = harness.draw();
     assert!(frame.contains("x² + y²"), "{frame}");
 

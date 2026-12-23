@@ -344,7 +344,7 @@ pub(crate) struct Renderer {
     /// row's throbber and elapsed time read. The App sets it each frame.
     pub(super) tick: Tick,
     /// Whether a reply's rich blocks are drawn, or shown as their source;
-    /// Alt+M flips it.
+    /// Alt+U flips it.
     pub(super) rich: bool,
     /// The rows a chart takes unless its spec says otherwise; the App sets
     /// it from the `tui_chart_height` setting.

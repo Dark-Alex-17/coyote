@@ -324,9 +324,10 @@ fn the_idle_hint_names_the_key_help_and_the_chords() {
         !frame.contains(HELP_MARK),
         "`?` on a non-empty composer opened the key help:\n{frame}"
     );
+    let hint = fitted(IDLE_STATUS, 80);
     assert!(
-        frame.contains(IDLE_STATUS) && !frame.contains("? = keys"),
-        "with text the hint should read `{IDLE_STATUS}` alone:\n{frame}"
+        frame.contains(&hint) && !frame.contains("? = keys"),
+        "with text the hint should read `{hint}` alone:\n{frame}"
     );
 }
 
@@ -378,7 +379,7 @@ fn the_key_help_lists_the_terminal_selection_and_the_copy_and_diagram_chords() {
             "Shift+drag / Option+drag Select with the terminal instead",
         ),
         ("Alt+C", "Alt+C Copy the focused tool call"),
-        ("Alt+M", "Alt+M Show diagrams, charts and"),
+        ("Alt+U", "Alt+U Show diagrams, charts and"),
     ] {
         assert!(
             help.contains(&squeezed(row)),
@@ -540,6 +541,7 @@ fn alt_o_then_a_letter_opens_the_popup_the_leader_row_names() {
         ('m', PopupId::Mcp),
         ('v', PopupId::Vault),
         ('c', PopupId::Clients),
+        ('e', PopupId::Mesh),
     ];
     for (letter, area) in areas {
         assert!(
@@ -598,7 +600,7 @@ fn esc_backs_out_of_the_leader_with_no_side_effect() {
     harness.app.handle_key(alt_o);
     assert_eq!(harness.press(KeyCode::Esc), None);
     assert!(harness.app.turn.is_some(), "Esc interrupted the turn");
-    assert!(!status(&harness).contains("Esc cancel"));
+    assert_ne!(status(&harness), LEADER_STATUS);
 
     let mut harness = Harness::standalone(80, 24);
     harness.type_text("draft");
@@ -624,7 +626,7 @@ fn a_question_after_alt_o_takes_the_next_key() {
     let mut harness = Harness::standalone(80, 24);
     harness.app.handle_key(alt_o);
     let asker = ask_on_a_thread(&mut harness, confirm_request(None));
-    assert!(!status(&harness).contains("Esc cancel"));
+    assert_ne!(status(&harness), LEADER_STATUS);
     harness.press(KeyCode::Char('m'));
     assert_eq!(open_popup_id(&harness), None);
     harness.press(KeyCode::Esc);

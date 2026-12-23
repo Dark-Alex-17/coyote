@@ -79,11 +79,11 @@ mod transcript {
     //! - a bookkeeping call (`job__list`) takes one line with no status;
     //! - a mouse click on a folded tool row opens it and a second click folds
     //!   it again;
-    //! - a mermaid fence in a reply is drawn as a box diagram and `Alt+M`
+    //! - a mermaid fence in a reply is drawn as a box diagram and `Alt+U`
     //!   shows its source in its place;
-    //! - a chart fence in a reply is drawn as a bar chart and `Alt+M` shows
+    //! - a chart fence in a reply is drawn as a bar chart and `Alt+U` shows
     //!   its source in its place;
-    //! - display and inline math in a reply are drawn and `Alt+M` shows
+    //! - display and inline math in a reply are drawn and `Alt+U` shows
     //!   their source in their place;
     //! - a narrower terminal re-wraps the cells in place without duplicating
     //!   a row;
@@ -836,10 +836,10 @@ mod transcript {
 
     // ---------------------------------------------------------------------
     // Mouse capture is always on and asks for drags too, so the UI can
-    // select text itself; Alt+M no longer switches it off.
+    // select text itself; Alt+U, the rich view chord, does not switch it off.
     // ---------------------------------------------------------------------
 
-    const ALT_M: &[u8] = b"\x1bm";
+    const ALT_U: &[u8] = b"\x1bu";
 
     #[test]
     fn mouse_capture_stays_on_and_reports_drags() {
@@ -860,12 +860,12 @@ mod transcript {
 
         let at = pty.raw().len();
         pty.read_for(HOTKEY_GAP);
-        pty.send(ALT_M).unwrap();
+        pty.send(ALT_U).unwrap();
         pty.read_for(Duration::from_millis(400));
         let after = String::from_utf8_lossy(&pty.raw()[at..]).into_owned();
         assert!(
             !after.contains("\x1b[?1000l"),
-            "Alt+M switched the mouse reports off: {after:?}"
+            "Alt+U switched the mouse reports off: {after:?}"
         );
         // Whatever the chord left in the composer goes, so Ctrl+D quits
         // rather than deleting.
@@ -875,12 +875,12 @@ mod transcript {
     }
 
     // ---------------------------------------------------------------------
-    // A mermaid fence in a reply is drawn as a box diagram, and Alt+M shows
+    // A mermaid fence in a reply is drawn as a box diagram, and Alt+U shows
     // its source in its place.
     // ---------------------------------------------------------------------
 
     #[test]
-    fn a_mermaid_reply_is_drawn_and_alt_m_shows_its_source() {
+    fn a_mermaid_reply_is_drawn_and_alt_u_shows_its_source() {
         let reply =
             "Flow:\n```mermaid\nflowchart LR\n    A[Start] --> B[Ship]\n```\nmermaid-end-marker";
         let fake = FakeLlm::start(vec![Reply::Text(reply.to_string())]);
@@ -901,28 +901,28 @@ mod transcript {
         );
 
         pty.read_for(HOTKEY_GAP);
-        pty.send(ALT_M).unwrap();
+        pty.send(ALT_U).unwrap();
         pty.read_for(Duration::from_millis(400));
         let source = ctrl_l_repaint(&mut pty);
         assert!(
             source.contains("```mermaid") && source.contains("flowchartLR"),
-            "Alt+M did not show the source:\n{source}"
+            "Alt+U did not show the source:\n{source}"
         );
         assert!(
             !source.contains("│Start│"),
-            "the diagram stayed after Alt+M:\n{source}"
+            "the diagram stayed after Alt+U:\n{source}"
         );
 
         quit(pty);
     }
 
     // ---------------------------------------------------------------------
-    // A chart fence in a reply is drawn as a bar chart, and Alt+M shows its
+    // A chart fence in a reply is drawn as a bar chart, and Alt+U shows its
     // source in its place.
     // ---------------------------------------------------------------------
 
     #[test]
-    fn a_chart_reply_is_drawn_and_alt_m_shows_its_source() {
+    fn a_chart_reply_is_drawn_and_alt_u_shows_its_source() {
         let reply = "Bars:\n```chart\ntype: bar\ntitle: Langs\nbars:\n  - {label: rust, value: 7}\n  \
                      - {label: go, value: 4}\n```\nchart-end-marker";
         let fake = FakeLlm::start(vec![Reply::Text(reply.to_string())]);
@@ -943,28 +943,28 @@ mod transcript {
         );
 
         pty.read_for(HOTKEY_GAP);
-        pty.send(ALT_M).unwrap();
+        pty.send(ALT_U).unwrap();
         pty.read_for(Duration::from_millis(400));
         let source = ctrl_l_repaint(&mut pty);
         assert!(
             source.contains("```chart") && source.contains("type:bar"),
-            "Alt+M did not show the source:\n{source}"
+            "Alt+U did not show the source:\n{source}"
         );
         assert!(
             !source.contains('█'),
-            "the chart stayed after Alt+M:\n{source}"
+            "the chart stayed after Alt+U:\n{source}"
         );
 
         quit(pty);
     }
 
     // ---------------------------------------------------------------------
-    // Display and inline math in a reply are drawn, and Alt+M shows their
+    // Display and inline math in a reply are drawn, and Alt+U shows their
     // source in their place.
     // ---------------------------------------------------------------------
 
     #[test]
-    fn a_math_reply_is_drawn_and_alt_m_shows_its_source() {
+    fn a_math_reply_is_drawn_and_alt_u_shows_its_source() {
         let reply = "Math:\n$$\\frac{a+b}{c}$$\nwhere $x^2$ holds\nmath-end-marker";
         let fake = FakeLlm::start(vec![Reply::Text(reply.to_string())]);
         let (_guard, mut pty) = boot_with_fake("math", &fake);
@@ -984,16 +984,16 @@ mod transcript {
         );
 
         pty.read_for(HOTKEY_GAP);
-        pty.send(ALT_M).unwrap();
+        pty.send(ALT_U).unwrap();
         pty.read_for(Duration::from_millis(400));
         let source = ctrl_l_repaint(&mut pty);
         assert!(
             source.contains("$$\\frac{a+b}{c}$$") && source.contains("$x^2$"),
-            "Alt+M did not show the source:\n{source}"
+            "Alt+U did not show the source:\n{source}"
         );
         assert!(
             !source.contains("x²"),
-            "the math stayed after Alt+M:\n{source}"
+            "the math stayed after Alt+U:\n{source}"
         );
 
         quit(pty);

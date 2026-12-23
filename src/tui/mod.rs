@@ -212,17 +212,16 @@ const LOAD_FAILED_HINT: &str = "r retry  Esc close";
 /// The status row between turns, naming the chords of the panels that
 /// nothing else on screen points to.
 const IDLE_STATUS: &str =
-    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
+    "Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage";
 /// The status row when `?` would open the key help. The key that lists
 /// the rest comes first, so a narrow frame drops the panel chords
 /// before it.
-const IDLE_STATUS_WITH_HELP: &str =
-    "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+O = manage";
+const IDLE_STATUS_WITH_HELP: &str = "? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo  Alt+M = mesh  Alt+O = manage";
 /// The status row after Alt+O: the letter of each area's pop-up.
-const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  Alt+O last  Esc cancel";
-/// The leader row where the full one does not fit. Ten area labels cannot
+const LEADER_STATUS: &str = "a agents  s sessions  o models  r roles  g RAGs  t tools  k skills  m MCP  v vault  c clients  e mesh  Alt+O last  Esc";
+/// The leader row where the full one does not fit. Eleven area labels cannot
 /// share 80 columns with the other entries, so the letters stand alone.
-const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  Alt+O last  Esc cancel";
+const LEADER_STATUS_COMPACT: &str = "a  s  o  r  g  t  k  m  v  c  e  Alt+O last  Esc cancel";
 /// Joins the idle hint, after `THREADS_HINT`, only while a notice is unread.
 const NOTICES_HINT: &str = "Alt+A = notifications";
 const THREADS_HINT: &str = "Alt+S = threads";
@@ -3109,6 +3108,14 @@ impl App {
             Action::DisarmLeader => None,
             Action::OpenPopup(id) => {
                 self.open_popup(id, None);
+                None
+            }
+            Action::TogglePopup(id) => {
+                if self.top_popup() == Some(id) {
+                    self.close_popups();
+                } else {
+                    self.open_popup(id, None);
+                }
                 None
             }
             Action::OpenLastPopup => {
