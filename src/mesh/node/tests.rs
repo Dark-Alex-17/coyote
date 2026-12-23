@@ -20967,6 +20967,9 @@ async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
     slot.steer_announced("s1");
     assert!(slot.steer_epoch() > before);
     assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+    let before = slot.steer_epoch();
+    slot.steer_announced("never-held");
+    assert_eq!(slot.steer_epoch(), before, "an id that was never held back");
 
     let before = slot.steer_epoch();
     let closed = slot.close_inbound("s1", Closer::Model).unwrap();

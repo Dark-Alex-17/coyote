@@ -644,8 +644,10 @@ impl MeshSlot {
         self.inbound.lock().clone()
     }
 
-    /// Moves whenever the inbound store files, re-files or removes a record, and when a
-    /// steer is announced; 0 while the mesh is off.
+    /// Moves whenever the inbound store files, re-files, removes or prunes a record,
+    /// and when a held-back steer is announced; 0 while the mesh is off. The epoch
+    /// belongs to the store, so it starts again at 0 when the node restarts or re-keys
+    /// onto a new store: a reader compares it only for change.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "read when steers are delivered to the model")
@@ -666,14 +668,14 @@ impl MeshSlot {
     }
 
     /// The `escalated` reply for the steer under `id` has been tried: the steer is open
-    /// from here on.
+    /// from here on. Moves the epoch only when `id` was held back.
     #[cfg_attr(
         not(test),
         expect(dead_code, reason = "called when the envoy has told the sender")
     )]
     pub(crate) fn steer_announced(&self, id: &str) {
-        self.unannounced_steers.lock().remove(id);
-        if let Some(store) = self.inbound_store() {
+        let was_held = self.unannounced_steers.lock().remove(id);
+        if was_held && let Some(store) = self.inbound_store() {
             store.bump_epoch();
         }
     }

@@ -750,9 +750,10 @@ pub(crate) struct Adopted {
 /// answer to a question of ours. Same file discipline as `PendingStore`.
 pub(crate) struct InboundStore {
     file: JsonlStore<InboundRecord>,
-    /// Moves with every record this store files, re-files or removes, so a reader of
-    /// the open steers can tell its last look is stale. In memory only: a write made
-    /// by another process does not move it.
+    /// Moves with every record this store files, re-files, removes or prunes, so a
+    /// reader of the open steers can tell its last look is stale. `claim_turn` does
+    /// not move it: a claim changes no open set. In memory only: a write made by
+    /// another process does not move it.
     epoch: AtomicU64,
 }
 
@@ -926,6 +927,7 @@ impl InboundStore {
                 .partition(|record| !record.is_expired(now));
             if !expired.is_empty() {
                 self.file.write_all(&kept)?;
+                self.bump_epoch();
             }
             Ok(expired)
         })?;
@@ -2393,6 +2395,12 @@ mod tests {
         assert_eq!(store.epoch(), 4, "adopted rows are filed rows");
         assert_eq!(store.adopt_from(&other, now).unwrap().count, 0);
         assert_eq!(store.epoch(), 4);
+
+        assert!(store.prune_expired(now).unwrap().is_empty());
+        assert_eq!(store.epoch(), 4, "a prune of nothing leaves it");
+        let pruned = store.prune_expired(now + PENDING_TTL).unwrap();
+        assert_eq!(pruned.len(), 1);
+        assert_eq!(store.epoch(), 5, "a prune that removes rows moves it");
     }
 
     /// Each claimant opens its own store on the one file, as two processes would.
