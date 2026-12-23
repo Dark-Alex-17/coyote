@@ -23,7 +23,9 @@
 //! `src/config/request_context.rs`, the clap flag names in `src/cli/mod.rs`,
 //! the generated kit name in `src/sandbox/mcp_credentials.rs`, the override env
 //! var in `src/config/paths.rs` (through `get_env_name` in `src/utils/mod.rs`
-//! and the binary name in `Cargo.toml`) and the shipped kits under `assets/`.
+//! and the binary name in `Cargo.toml`), the mesh warnings in
+//! `src/sandbox/mesh.rs` and `src/config/mesh_config.rs`, and the shipped kits
+//! under `assets/`.
 //! The literal scraper reads plain `"..."` strings only: a `"` inside a line
 //! comment, a `'"'` char or a raw string in a scraped body would desync it, so
 //! keep those out of the bodies named here.
@@ -822,7 +824,9 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let order = [
         "ensure_sbx_installed()",
         "resolve_kit_path()",
-        "plan_mcp_mixin()",
+        "mesh::plan(",
+        "plan_generated_mixin(",
+        "launch_warnings(",
         "sandbox_exists(",
         "check_composition(",
         "Vault::init(",
@@ -866,6 +870,7 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let page_order = [
         "sbx version",
         &cache_base,
+        "host rnsd",
         "sbx ls",
         "composition checks",
         "before any secret is registered",
@@ -888,6 +893,35 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
             "`coyote --info` prints the cache root as {info_row}"
         )),
         "the steps block names the --info row"
+    );
+}
+
+/// The mesh section quotes the launch warnings as `src/sandbox/mesh.rs` spells
+/// the text around their placeholders.
+#[test]
+fn mesh_section_quotes_the_sandbox_mesh_warnings() {
+    let mesh = src(&["sandbox", "mesh.rs"]);
+    let port_zero = const_str(&src(&["config", "mesh_config.rs"]), "RNSD_PORT_ZERO");
+    let needles = [
+        const_str(&mesh, "ABSTRACT_SOCKET_SKIP_LEAD"),
+        format!("Warning: {port_zero}"),
+        const_str(&mesh, "UNREACHABLE_LEAD"),
+        const_str(&mesh, "UNREACHABLE_FIX"),
+        const_str(&mesh, "UNREACHABLE_TAIL"),
+        const_str(&mesh, "TCP_INSTANCE_FIX"),
+    ]
+    .map(|needle| needle.trim().to_string());
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(PAGE));
+    let mesh_section = flat(&section(&page, "## Mesh inside a sandbox"));
+    let missing: Vec<&String> = needles
+        .iter()
+        .filter(|needle| !mesh_section.contains(needle.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the mesh section does not quote these warning pieces: {missing:#?}"
     );
 }
 
