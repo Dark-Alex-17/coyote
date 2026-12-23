@@ -1,0 +1,31 @@
+---
+source: src/tui/popups/kit/tabs.rs
+expression: "token_grid(terminal.backend().buffer(), &grid_theme)"
+---
+                                                                                                                        
+ t ???? ttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt fffff t 
+ t  fffff oo   tttttttt oo   ffffffff   fffff   ff                                                                    t 
+ tppppppppppppaaaaaaaaaaaaapppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppt 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t                                                                                                                    t 
+ t ??? ffff fff  ??? fffff tttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttttt

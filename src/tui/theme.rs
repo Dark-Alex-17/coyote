@@ -386,7 +386,6 @@ pub(super) struct Theme {
     pub(super) faded: Style,
     /// The thin rules and dividers inside a pop-up's body, quieter than
     /// `rule`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: drawn by the mesh"))]
     pub(super) separator: Style,
     /// The background across every row of a user's line, the composer's
     /// own, so the line reads as typed there.
