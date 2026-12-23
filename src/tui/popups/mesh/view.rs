@@ -379,6 +379,11 @@ pub(crate) fn online_count(slot: &MeshSlot) -> usize {
     runtime.count_peers_matching(|peer| is_online_peer(peer, &own, now))
 }
 
+/// The patterns no share file can open, listed beside the rules.
+pub(crate) fn builtin_denies() -> &'static [&'static str] {
+    builtin_deny_list()
+}
+
 fn presence_of(peer: &PeerRecord, now: SystemTime) -> Presence {
     if peer.left_at.is_some() {
         Presence::Left
@@ -781,7 +786,7 @@ fn envoy_memory_of<E>(stats: Option<Result<(usize, usize), E>>) -> EnvoyMemory {
 
 /// With no share root yet, as before the first turn, only the built-in denies are known.
 fn read_shares(slot: &MeshSlot, config: &AppConfig, people: &[Person]) -> Shares {
-    let builtin_deny = builtin_deny_list();
+    let builtin_deny = builtin_denies();
     let Some((_, locations)) = slot.share_locations(|| config.mesh.fetch.inbox_dir()) else {
         return Shares {
             builtin_deny,
@@ -831,6 +836,9 @@ fn share_with(hash: String, people: &[Person]) -> ShareWith {
     }
     ShareWith::Unknown(hash)
 }
+
+#[cfg(test)]
+mod live_tests;
 
 #[cfg(test)]
 mod tests {

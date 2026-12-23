@@ -4,7 +4,7 @@ use super::view::{
     Activity, Card, Envoy, EnvoyMemory, Me, MeshView, MessageId, MessageKind, Person, Presence,
     Received, Repo, Request, RequestKey, RequestKind, Sent, SentKind, SentState, Session,
     SessionId, ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, ThisSession, Todo,
-    UserId, settings_of,
+    UserId, builtin_denies, settings_of,
 };
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
 use std::path::PathBuf;
@@ -397,9 +397,7 @@ fn shares() -> Shares {
                 },
             ),
         ],
-        builtin_deny: &[
-            ".env", ".env.*", "*.pem", "*.key", "id_*", ".git", ".git/**",
-        ],
+        builtin_deny: builtin_denies(),
         global_file: Some(PathBuf::from("/home/alex/.config/coyote/mesh/shares.yaml")),
         workspace_file: Some(PathBuf::from(
             "/home/alex/src/coyote/.coyote/mesh-shares.yaml",
