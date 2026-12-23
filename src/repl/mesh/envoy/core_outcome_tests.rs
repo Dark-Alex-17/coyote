@@ -104,10 +104,9 @@ async fn the_forget_core_reports_the_forgotten_conversation_and_leaves_the_store
     );
 }
 
-/// With nothing remembered the forget is never run: the reach says so first.
 #[tokio::test]
 #[serial]
-async fn with_nothing_remembered_the_reach_says_so_before_any_forget() {
+async fn with_nothing_remembered_the_forget_core_says_so() {
     let _guard = TestConfigDirGuard::new("envoy-core-forget-nothing");
     let app = AppState::test_default();
     let abort = crate::utils::create_abort_signal();
@@ -118,18 +117,22 @@ async fn with_nothing_remembered_the_reach_says_so_before_any_forget() {
 
     let all = ForgetScope::All;
     let reach = ForgetReach::read(&cx, &all).unwrap();
-    assert_eq!(
-        reach.nothing_text(&all).as_deref(),
-        Some("The envoy remembers nothing.")
-    );
+    let outcome = memory_forget_core(&cx, &all, &reach, Consent::Yes)
+        .await
+        .unwrap();
+    assert_eq!(outcome.text.plain(), "The envoy remembers nothing.");
+    assert!(outcome.warnings.is_empty());
 
     let identity = ForgetScope::Identity(IDENTITY.to_string());
     let reach = ForgetReach::read(&cx, &identity).unwrap();
+    let outcome = memory_forget_core(&cx, &identity, &reach, Consent::Yes)
+        .await
+        .unwrap();
     assert_eq!(
-        reach.nothing_text(&identity),
-        Some(format!(
+        outcome.text.plain(),
+        format!(
             "The envoy remembers nothing of user {}.",
             short(IDENTITY)
-        ))
+        )
     );
 }

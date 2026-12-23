@@ -371,7 +371,8 @@ fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
 }
 
 /// Forgets what `scope` names in every instance's store, then reads the stores back to
-/// report what went against `reach`, naming anything a store refused to let go.
+/// report what went against `reach`, naming anything a store refused to let go. When
+/// `reach` holds nothing it says so and writes nothing.
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
 async fn memory_forget_core(
     cx: &CoreCx<'_>,
@@ -379,6 +380,12 @@ async fn memory_forget_core(
     reach: &ForgetReach,
     _consent: Consent,
 ) -> Result<CoreOutcome> {
+    if let Some(text) = reach.nothing_text(scope) {
+        return Ok(CoreOutcome {
+            text: text.into(),
+            warnings: Vec::new(),
+        });
+    }
     memory_forget_apply(cx, scope, reach)
 }
 
