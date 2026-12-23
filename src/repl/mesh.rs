@@ -816,8 +816,6 @@ fn unknown_command_error(group: &str, verb: &str) -> String {
 pub(crate) const UNKNOWN_COMMAND_LEAD: &str = "Unknown .mesh command '";
 pub(crate) const UNKNOWN_COMMAND_TAIL: &str = "'. Type `.mesh help` for the list.";
 
-/// The key-change mark on `peer`'s trust record, paired with the destination the same
-/// instance derives under the identity that caused the mark.
 /// Whether the list grants `identity` every destination, which makes `.mesh access revoke
 /// <destination>` of one of its instances a refusal; the lines that name what to do with
 /// an old key name `access block` instead then.
@@ -904,8 +902,6 @@ fn session_led(
     ))
 }
 
-/// What follows a session's `<user> / <session>` name: its short hash in parentheses,
-/// unless the name already ends on it, as a session with no name of its own does.
 /// A refusal that opens on `Session <hash>`, opened on the session's `<user> / <session>`
 /// name instead, as `session_led` writes it; `text` as it stands when it opens otherwise.
 fn session_led_or_plain(text: String, who: &str, destination: &str) -> anyhow::Error {
@@ -2132,7 +2128,7 @@ fn resolve_known(
     also_known: impl FnOnce() -> Vec<String>,
 ) -> Result<String> {
     resolve_known_names(ctx, token, kind, also_known).map_err(|err| {
-        // A token that names several is no token that resolves to nobody.
+        // The silent-LAN note is for a token that names nobody, not one that names several.
         if is_ambiguity(&err) {
             return err;
         }
@@ -8885,8 +8881,6 @@ mod tests {
                 )
             }
 
-            /// Puts a heard peer in `runtime`'s peer table, last seen `at`, and returns its
-            /// (destination, identity); nothing is trusted.
             /// Hears a peer announcing `name` and names its user `name`, as the owner would
             /// with `.mesh people name`: the announced name alone names nobody in a human
             /// line. A name another user already has is refused there, so that peer stays
@@ -9293,7 +9287,6 @@ mod tests {
             mod peers_listing_tests {
                 use super::*;
 
-                /// A node that heard nobody, holds no peer on disk and sits on no relay
                 /// Two configured propagation nodes are filed beside a nearer stranger's and
                 /// none of them answers: a typed sync asks each configured node once, prints
                 /// one line per node, never asks the stranger, and fails once both failed.
@@ -11265,7 +11258,7 @@ mod tests {
                         .to_string();
                     assert!(err.contains("unique prefix"), "{err}");
 
-                    // A bare id is a valid form now (the text is prompted for), so an
+                    // A bare id is a valid form (the text is prompted for), so an
                     // unknown one is refused with or without text, before any prompt.
                     for line in [".mesh envoy answer nope \"yes\"", ".mesh envoy answer nope"] {
                         let err = run(&mut ctx, line).await.unwrap_err().to_string();
@@ -11475,7 +11468,7 @@ mod tests {
 
             /// A fresh node has no history to tell: the predecessor and key-change rows
             /// appear only once there is at least one of either, and the `node` and
-            /// `selection` rows are gone for good.
+            /// `selection` rows never appear.
             #[test]
             #[serial]
             fn info_hides_empty_history_rows() {
