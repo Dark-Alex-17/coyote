@@ -1170,7 +1170,9 @@ pub(crate) fn unix_now() -> f64 {
 impl MeshRuntime {
     /// Sends `message` to the trusted instance at `destination_hex`. The link is tried
     /// first; a peer that cannot be reached gets the message held by a propagation node
-    /// until it next fetches.
+    /// until it next fetches. Outside the tests every send says whether it is a first
+    /// contact or a reply, through the variants below.
+    #[cfg(test)]
     pub(crate) async fn send_peer(
         &self,
         destination_hex: &str,

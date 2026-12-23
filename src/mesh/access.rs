@@ -7385,7 +7385,7 @@ mod tests {
             let identity = b.runtime.peers().get(&to_a).unwrap().identity_hash;
             assert_eq!(
                 b.runtime.peers().sweep(SystemTime::now() + PEER_TTL),
-                [to_a.clone()]
+                std::slice::from_ref(&to_a)
             );
             Self {
                 relay,
