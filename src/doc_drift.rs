@@ -23,7 +23,7 @@ use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
     DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS,
-    MeshBrief, MeshConfig, RNSD_PORT_ZERO,
+    MeshBrief, MeshConfig, RNSD_PORT_ZERO, WorkerConfig,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -2171,15 +2171,21 @@ fn yaml_memory_default_hits(label: &str, text: &str, expected: &[(&str, String)]
     hits
 }
 
-/// The `envoy_memory:` block of a config yaml as key to (line, value as a code span,
-/// comment with the comment-only lines wrapped under it).
-fn envoy_memory_yaml(label: &str, text: &str) -> BTreeMap<String, (usize, String, String)> {
+/// The `<block>:` sub-block of a config yaml's `mesh:` as key to (line, value as a code
+/// span, comment with the comment-only lines wrapped under it). Commented-out lines in
+/// the block are skipped.
+fn mesh_sub_block_yaml(
+    label: &str,
+    text: &str,
+    block: &str,
+) -> BTreeMap<String, (usize, String, String)> {
     let lines: Vec<&str> = text.lines().collect();
     let indent = |line: &str| line.len() - line.trim_start().len();
+    let opener = format!("{block}:");
     let start = lines
         .iter()
-        .position(|line| line.trim_start().starts_with("envoy_memory:"))
-        .unwrap_or_else(|| panic!("{label} has no `envoy_memory:` block"));
+        .position(|line| line.trim_start().starts_with(&opener))
+        .unwrap_or_else(|| panic!("{label} has no `{opener}` block"));
     let head = indent(lines[start]);
     let mut entries: BTreeMap<String, (usize, String, String)> = BTreeMap::new();
     for at in (start + 1..lines.len()).take_while(|&at| indent(lines[at]) > head) {
@@ -2994,7 +3000,7 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
     let mut hits = Vec::new();
 
     for label in ["config.example.yaml", "assets/config-template.yaml"] {
-        let entries = envoy_memory_yaml(label, &read(repo_root().join(label)));
+        let entries = mesh_sub_block_yaml(label, &read(repo_root().join(label)), "envoy_memory");
         let documented: BTreeMap<String, (usize, String)> = entries
             .iter()
             .map(|(key, (line, value, _))| (key.clone(), (*line, value.clone())))
@@ -3052,6 +3058,47 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
         }
     }
     report("wiki envoy_memory rows that differ from the code", &hits);
+}
+
+#[test]
+fn every_worker_key_carries_the_code_default_on_every_repo_surface() {
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(WorkerConfig::default()).expect("WorkerConfig serializes")
+    else {
+        panic!("WorkerConfig does not serialize to a map");
+    };
+    let expected: Vec<(String, String)> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), format!("`{value}`")))
+        .collect();
+    let mut hits = Vec::new();
+
+    for label in ["config.example.yaml", "assets/config-template.yaml"] {
+        let entries = mesh_sub_block_yaml(label, &read(repo_root().join(label)), "worker");
+        let documented: BTreeMap<String, (usize, String)> = entries
+            .iter()
+            .map(|(key, (line, value, _))| (key.clone(), (*line, value.clone())))
+            .collect();
+        default_hits(&mut hits, label, &documented, &expected);
+        for (key, value) in &fields {
+            let stated = format!("(default: {value}");
+            if let Some((line, _, comment)) = entries.get(key)
+                && !comment.contains(&stated)
+            {
+                hits.push(format!(
+                    "{label}:{line}: the `{key}` comment does not say {stated:?}"
+                ));
+            }
+        }
+    }
+    let readme = read(repo_root().join("README.md"));
+    default_hits(
+        &mut hits,
+        "README.md",
+        &keyed_defaults(&readme, "mesh.worker."),
+        &expected,
+    );
+    report("repo worker entries that differ from the code", &hits);
 }
 
 #[test]
