@@ -510,6 +510,87 @@ fn create_exec_run_round_trip() -> Result<()> {
     Ok(())
 }
 
+/// A sandbox created on an absolute workspace path must share that directory
+/// with the host both ways while it runs: the host reads what the box writes
+/// there, and the box reads what the host writes after `sbx create`, so the
+/// workspace is a live bind and not a copy taken at create time.
+#[test]
+#[ignore = "needs sbx and Docker on the host; run with --ignored"]
+fn an_absolute_workspace_is_a_live_two_way_bind() -> Result<()> {
+    if let Err(reason) = live_prereqs() {
+        println!("skipping: {reason}");
+        return Ok(());
+    }
+
+    let root = TempRoot::new("bind");
+    // `sbx exec -w` only accepts the workspace spelled as it was created, so
+    // the symlinked temp dir (`/var` on macOS) is resolved up front.
+    let workspace = fs::canonicalize(root.path())?.join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let workspace_str = workspace
+        .to_str()
+        .with_context(|| format!("workspace {} is not UTF-8", workspace.display()))?;
+    let base_kit = shipped_kit("assets/sbx-kit/coyote");
+    let base_kit_str = base_kit
+        .to_str()
+        .with_context(|| format!("kit dir {} is not UTF-8", base_kit.display()))?;
+
+    let name = format!("coyote-live-bind-{}", std::process::id());
+    let _guard = SandboxGuard::new(which::which(super::SBX_BINARY)?, &name);
+    let create = sbx(
+        "create",
+        &["create", "--name", &name, base_kit_str, workspace_str],
+        None,
+    )?;
+    assert!(
+        create.status.success(),
+        "sbx create on an absolute workspace exited with {}",
+        create.status
+    );
+
+    let box_write = sbx(
+        "box writes",
+        &[
+            "exec",
+            "-w",
+            workspace_str,
+            &name,
+            "sh",
+            "-c",
+            "mkdir -p out && printf from-box > out/outcome.json",
+        ],
+        None,
+    )?;
+    assert!(
+        box_write.status.success(),
+        "the in-box write exited with {}",
+        box_write.status
+    );
+    assert_eq!(
+        fs::read_to_string(workspace.join("out").join("outcome.json"))?,
+        "from-box"
+    );
+
+    let host_file = workspace.join("from-host.txt");
+    fs::write(&host_file, "from-host")?;
+    let host_file_str = host_file
+        .to_str()
+        .with_context(|| format!("{} is not UTF-8", host_file.display()))?;
+    let box_read = sbx_exec(
+        "box reads",
+        &name,
+        &format!("cat {}", shell_words::quote(host_file_str)),
+    )?;
+    assert!(
+        box_read.status.success(),
+        "the in-box read exited with {}",
+        box_read.status
+    );
+    assert_eq!(String::from_utf8_lossy(&box_read.stdout), "from-host");
+
+    Ok(())
+}
+
 /// The startup hook runs in the background, so the forward can come up a
 /// moment after `sbx create` or a restart returns.
 fn assert_forward_answers(label: &str, name: &str) -> Result<()> {
