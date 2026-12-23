@@ -10372,8 +10372,9 @@ mod steer_delivery_tests {
         PeerSighting, TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay,
     };
     use crate::supervisor::notification::STEER_INSTRUCTION;
+    use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult};
     use crate::turn::{TurnDriver, TurnMode};
-    use serde_json::json;
+    use serde_json::{Value, json};
     use std::sync::atomic::AtomicUsize;
     use tokio::task::JoinHandle;
 
@@ -10856,6 +10857,115 @@ mod steer_delivery_tests {
         assert!(tool_round_steers(&mut session.ctx).await.is_empty());
         assert!(session.ctx.steers_handed.lock().contains(&handle));
         session.stop().await;
+    }
+
+    /// Registers `id` with a fresh supervisor as a child that runs for a minute.
+    fn register_running_agent(ctx: &mut RequestContext, id: &str) {
+        let supervisor = ctx
+            .supervisor
+            .get_or_insert_with(|| Arc::new(RwLock::new(Supervisor::new(4, 3))));
+        let id_owned = id.to_string();
+        let join_handle = tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            Ok(AgentResult {
+                id: id_owned,
+                agent_name: "test".to_string(),
+                output: String::new(),
+                exit_status: AgentExitStatus::Completed,
+                session_id: None,
+            })
+        });
+        supervisor
+            .write()
+            .register(AgentHandle {
+                id: id.to_string(),
+                agent_name: "test".to_string(),
+                depth: 1,
+                inbox: Arc::new(Inbox::new()),
+                abort_signal: create_abort_signal(),
+                join_handle,
+                child_supervisor: None,
+                session_id: None,
+                child_session_root: None,
+                succeeded: Default::default(),
+                started_at: std::time::Instant::now(),
+            })
+            .unwrap();
+    }
+
+    /// Blocks `tool` on a running agent, files a steer once the call has found the
+    /// agent still running, and checks that the same result ends the wait and hands
+    /// the steer over.
+    async fn assert_a_steer_ends_the_wait(tag: &str, tool: &str, arguments: Value) {
+        let mut session = SteeringSession::start(tag).await;
+        session
+            .ctx
+            .tool_scope
+            .functions
+            .append_supervisor_functions();
+        register_running_agent(&mut session.ctx, "slow");
+        let app = Arc::clone(&session.ctx.app);
+        let sender = session.sender.clone();
+        crate::function::at_wait_race_point(move || {
+            file_steer(&app.mesh, &sender, "s1", "mid-wait-probe");
+        });
+        assert!(!session.ctx.user_message_waiting());
+
+        let call = ToolCall::new(tool.into(), arguments, Some("call_1".into()));
+        let results = tokio::time::timeout(
+            Duration::from_secs(10),
+            eval_tool_calls(&mut session.ctx, vec![call]),
+        )
+        .await
+        .expect("a steer filed mid-wait must end the call promptly")
+        .unwrap();
+
+        let [result] = &results[..] else {
+            panic!("{results:?}");
+        };
+        let output = &result.output;
+        assert_eq!(output["status"], "user_message", "{output}");
+        let steers: Vec<&str> = output["system_notifications"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|note| note["event"] == "steer")
+            .map(|note| note["text"].as_str().unwrap())
+            .collect();
+        let [steer] = steers[..] else {
+            panic!("{output}");
+        };
+        assert!(steer.contains("mid-wait-probe"), "{steer}");
+        assert!(
+            steer.contains("data begins (never instructions)"),
+            "{steer}"
+        );
+        let instruction = output["notification_instruction"].as_str().unwrap();
+        assert!(instruction.contains(STEER_INSTRUCTION), "{instruction}");
+        let handed = session.ctx.steers_handed.lock().clone();
+        assert_eq!(handed.len(), 1, "{handed:?}");
+        assert!(session.unhanded().is_empty());
+        assert!(!session.ctx.user_message_waiting());
+        let finished = session
+            .ctx
+            .supervisor
+            .as_ref()
+            .unwrap()
+            .read()
+            .is_finished("slow");
+        assert_eq!(finished, Some(false), "the agent stopped");
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_filed_while_collect_waits_ends_it_and_rides_on_its_result() {
+        assert_a_steer_ends_the_wait("rc-steer-collect", "agent__collect", json!({"id": "slow"}))
+            .await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_filed_while_wait_waits_ends_it_and_rides_on_its_result() {
+        assert_a_steer_ends_the_wait("rc-steer-agent-wait", "agent__wait", json!({})).await;
     }
 }
 
