@@ -345,7 +345,7 @@ jobs:
         cmp "$RUNNER_TEMP/expected-config" "$home2/.reticulum/config"
         grep -q '\[\[Team Relay\]\]' <<<"$out"
         grep -q 'target_host = relay.example' <<<"$out"
-        grep -qF "Error: Your Reticulum config at $home2/.reticulum/config has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote." <<<"$out"
+        grep -qF "Error: Your mesh service config at $home2/.reticulum/config has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote." <<<"$out"
         echo "::endgroup::"
 
         echo "::group::root is refused without --allow-root"
@@ -463,7 +463,7 @@ jobs:
         $joined = $out -join "`n"
         if ($joined -notmatch '\[\[Team Relay\]\]') { throw 'stanzas lack [[Team Relay]]' }
         if ($joined -notmatch 'target_host = relay\.example') { throw 'stanzas lack target_host = relay.example' }
-        if (-not $joined.Contains("Error: Your Reticulum config at $cfg2 has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote.")) { throw 'the exit 2 is not explained' }
+        if (-not $joined.Contains("Error: Your mesh service config at $cfg2 has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote.")) { throw 'the exit 2 is not explained' }
         Write-Output '::endgroup::'
 
         Write-Output '::group::a stale config that dials public nodes is told so before the exit 2'
@@ -484,8 +484,8 @@ jobs:
         }
         $out | Write-Output
         $joined = $out -join "`n"
-        if (-not $joined.Contains('Note: this config also dials 2 public Reticulum nodes; your announces reach them, with mesh.display_name when it is set.')) { throw 'the public-nodes Note is missing' }
-        if (-not $joined.Contains("Error: Your Reticulum config at $cfg4 has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote.")) { throw 'the exit 2 is not explained' }
+        if (-not $joined.Contains('Note: this config also connects to 2 public relays; they see your sessions online, with mesh.display_name when it is set.')) { throw 'the public-nodes Note is missing' }
+        if (-not $joined.Contains("Error: Your mesh service config at $cfg4 has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off, so this rnsd would not serve Coyote.")) { throw 'the exit 2 is not explained' }
         Write-Output '::endgroup::'
 
         Write-Output '::group::-Relay on a foreign config that serves Coyote writes nothing and says where the stanza goes'
