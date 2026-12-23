@@ -1276,8 +1276,13 @@ impl TrustStore {
         else {
             return;
         };
-        let provable = verify_binding(&destination, identity_hash, name_hash, "the announce")
-            .is_ok_and(|identity| same_hash(&identity.to_hex_string(), &bound));
+        let provable = verify_binding(
+            &destination,
+            identity_hash,
+            name_hash,
+            "the session's latest presence",
+        )
+        .is_ok_and(|identity| same_hash(&identity.to_hex_string(), &bound));
         if !provable {
             return;
         }
@@ -2594,7 +2599,7 @@ fn resolve_destination(
         &destination,
         &knock.identity_hash,
         &knock.name_hash,
-        "the knock cache",
+        "the cache of requests to be trusted",
     )?;
     Ok(ResolvedPeer {
         destination_hash: destination,
@@ -2616,7 +2621,7 @@ fn verified_identity(record: &PeerRecord) -> Result<AddressHash> {
     let destination = &record.destination_hash;
     if record.name_hash.is_empty() {
         bail!(
-            "Session {destination} was recorded before its name hash was kept, so its identity cannot be verified yet. Wait for its next announce and try again."
+            "Session {destination} was recorded before this version kept what proves its user, so its user cannot be verified yet. Wait until it is seen online again and try again."
         );
     }
     verify_binding(
@@ -2636,18 +2641,18 @@ fn verify_binding(
     source: &str,
 ) -> Result<AddressHash> {
     let name_hash = decode_name_hash(name_hash).ok_or_else(|| {
-        anyhow!("The session name hash {source} holds for session {destination} is unreadable; wait until it is heard again.")
+        anyhow!("What {source} holds to prove the user of session {destination} is unreadable; wait until it is seen again.")
     })?;
     let identity = parse_hash(identity_hash).ok_or_else(|| {
-        anyhow!("The user hash {source} holds for session {destination} is unreadable; wait until it is heard again.")
+        anyhow!("The user ID {source} holds for session {destination} is unreadable; wait until it is seen again.")
     })?;
     let claimed = parse_hash(destination).ok_or_else(|| {
-        anyhow!("'{destination}' is not a session hash: expected 32 hex characters.")
+        anyhow!("'{destination}' is not a session address: expected 32 hex characters.")
     })?;
     let expected = destination_address(&name_hash, &identity);
     if !bool::from(expected.as_slice().ct_eq(claimed.as_slice())) {
         bail!(
-            "Session {destination} does not belong to user {} in {source} (that user's key would announce {}); nothing was trusted.",
+            "Session {destination} does not belong to user {} in {source} (that user's session address would be {}); nothing was trusted.",
             identity.to_hex_string(),
             expected.to_hex_string()
         );
@@ -3142,7 +3147,7 @@ mod tests {
             .to_string();
 
         assert!(err.contains("does not belong to user"), "{err}");
-        assert!(err.contains("knock cache"), "{err}");
+        assert!(err.contains("cache of requests to be trusted"), "{err}");
         assert!(fx.store.records().is_empty());
         assert_eq!(fx.file_bytes(), None);
     }
@@ -3227,7 +3232,7 @@ mod tests {
             .unwrap_err()
             .to_string();
 
-        assert!(err.contains("next announce"), "{err}");
+        assert!(err.contains("seen online again"), "{err}");
         assert_eq!(fx.file_bytes(), None);
     }
 
@@ -4583,7 +4588,7 @@ mod tests {
 
         let err = TrustStore::open(&tmp.path).unwrap_err().to_string();
 
-        assert!(err.contains("identity field"), "{err}");
+        assert!(err.contains("`destinations.*.identity`"), "{err}");
     }
 
     #[test]
@@ -4720,7 +4725,7 @@ mod tests {
                     fake_hash(0x3c)
                 ),
                 format!(
-                    "Mesh trust list '{{path}}' binds destination {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
+                    "Mesh trust list '{{path}}' binds session {destination} to identity {} but has no such entry under `identities`. Fix the file, or move it aside to start a fresh trust list.",
                     fake_hash(0x3c)
                 ),
             ),
@@ -9261,7 +9266,10 @@ mod tests {
 
         fs::write(&path, mark(&seen.to_ascii_uppercase())).unwrap();
         let err = TrustStore::open(&tmp.path).unwrap_err().to_string();
-        assert!(err.contains("key_changed.seen_identity field"), "{err}");
+        assert!(
+            err.contains("`destinations.*.key_changed.seen_identity`"),
+            "{err}"
+        );
         assert!(err.contains(&seen.to_ascii_uppercase()), "{err}");
 
         fs::write(&path, format!("{}      rotated: true\n", mark(&seen))).unwrap();
@@ -13128,7 +13136,7 @@ mod tests {
                         "version: {TRUST_FILE_VERSION}\npeople:\n  {}:\n    sessions:\n      {upper}:\n        advertised: temp\n",
                         fake_hash(0x01)
                     ),
-                    "`people (sessions field)`",
+                    "`people.*.sessions`",
                 ),
             ] {
                 fs::write(&path, &text).unwrap();

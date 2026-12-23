@@ -123,16 +123,16 @@ impl PeerRecord {
             return ignored("is not a public key");
         };
         if identity.address_hash.to_hex_string() != self.identity_hash {
-            return ignored("does not derive its identity hash");
+            return ignored("does not derive its user ID");
         }
         let Some(name_hash) = decode_hex(&self.name_hash)
             .and_then(|bytes| <[u8; NAME_HASH_LEN]>::try_from(bytes).ok())
         else {
-            return ignored("cannot be checked without a name hash");
+            return ignored("cannot be checked without the hash of its session name");
         };
         let address_hash = destination_address(&name_hash, &identity.address_hash);
         if address_hash.to_hex_string() != self.destination_hash {
-            return ignored("does not derive its destination hash");
+            return ignored("does not derive its session address");
         }
         Some(DestinationDesc {
             identity,
@@ -935,7 +935,7 @@ mod public_key_tests {
         assert!(garbage.verified_destination().is_none());
 
         let expected = format!(
-            "Mesh peer {} has a stored public key that does not derive its identity hash; it is not used",
+            "Mesh peer {} has a stored public key that does not derive its user ID; it is not used",
             short(&row.destination_hash)
         );
         assert!(

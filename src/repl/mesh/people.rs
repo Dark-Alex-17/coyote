@@ -329,7 +329,7 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
         NoticeText::from("user: ")
             .peer(user)
             .frame(format!(" ({source})")),
-        format!("user hash: {identity}").into(),
+        format!("user ID: {identity}").into(),
     ];
     let store = runtime.trust();
     let standing = store.identity_standing(identity);
@@ -652,7 +652,7 @@ pub(super) fn render_peers(
     prefix: CommandPrefix,
 ) -> NoticeText {
     if rows.is_empty() {
-        return "No users or sessions heard yet. Sessions appear here as their announces arrive."
+        return "No users or sessions seen yet. Sessions appear here as they are seen online."
             .into();
     }
     let heard: Vec<&PeerRecord> = rows
@@ -812,7 +812,7 @@ pub(crate) const PEERS_TABLE_HEADER: [&str; 7] = [
     "hops",
     "last seen",
     "state",
-    "hashes",
+    "user ID / address",
 ];
 /// The singular the people list's count line ends on for one session.
 pub(crate) const SESSION_WORD: &str = "session";
@@ -1195,8 +1195,8 @@ fn row_state(peer: &PeerRecord, successor: Option<&PeerRecord>, now: SystemTime)
 }
 
 pub(crate) const SUPERSEDED_STATE_LEAD: &str = "(superseded by ";
-pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user announced a new session)";
-pub(crate) const STALE_STATE_LEAD: &str = "(stale: no announce for ";
+pub(crate) const SUPERSEDED_STATE_TAIL: &str = ": same user seen on a new session)";
+pub(crate) const STALE_STATE_LEAD: &str = "(stale: not seen for ";
 pub(crate) const STALE_STATE_FORGOTTEN: &str = " heartbeats; forgotten after ";
 pub(crate) const STALE_STATE_TAIL: &str = ")";
 
@@ -1205,7 +1205,7 @@ pub(crate) const STALE_STATE_TAIL: &str = ")";
 /// row has been silent, and yields to `superseded`, which says where the identity went. A
 /// relay that restarted holds no path to a peer until that peer announces again, so the
 /// marker does not claim the peer has left.
-pub(super) const NO_ROUTE_STATE: &str = "(no route: no path or its session ended; a restarted relay has none until the session announces; it may have left; run .mesh people list after its next announce)";
+pub(super) const NO_ROUTE_STATE: &str = "(no route: it is not reachable right now; a restarted relay cannot reach it until the session is seen again, or the session has ended; run .mesh people list again once it is seen online)";
 
 /// The `state` of a heard row whose instance said it was leaving the mesh, `left_at` by
 /// this node's clock. It outranks `no route` and `stale`, being the peer's own word, and
@@ -1309,10 +1309,10 @@ pub(super) fn render_peer_detail(
     trust: &str,
     now: SystemTime,
 ) -> NoticeText {
-    let mut lines = vec![NoticeText::from(format!("session hash: {destination}"))];
+    let mut lines = vec![NoticeText::from(format!("session address: {destination}"))];
     let name_row = |name: Option<&str>| NoticeText::from("name: ").peer(name_label(name));
     if let Some(peer) = peer {
-        lines.push(format!("user hash: {}", peer.identity_hash).into());
+        lines.push(format!("user ID: {}", peer.identity_hash).into());
         lines.push(name_row(peer.display_name.as_deref()));
         lines.push(format!("trust: {trust}").into());
         lines.push(format!("protocol: {}", peer.protocol_version).into());
@@ -1335,7 +1335,7 @@ pub(super) fn render_peer_detail(
     match knock {
         KnockLookup::Knocked(knock) => {
             if peer.is_none() {
-                lines.push(format!("user hash: {}", knock.identity_hash).into());
+                lines.push(format!("user ID: {}", knock.identity_hash).into());
                 lines.push(name_row(knock.display_name.as_deref()));
                 lines.push(
                     format!("trust: {trust} (seen only in its request to be trusted)").into(),

@@ -121,7 +121,7 @@ pub(crate) const ASKING_LEAD: &str = "Asking ";
 pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
 /// Follows `unreachable_head` and the left-the-mesh hint when `.mesh access ask` finds no
 /// route.
-pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.";
+pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.";
 
 /// The line `.mesh access ask` shows before it asks to send, naming the session as
 /// `.mesh messaging send` does. The name and the intro the human typed are quoted as they
@@ -146,7 +146,7 @@ pub(super) fn knock_confirmation(
         ))
         .then(intro_label)
         .frame(format!(
-            "; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}"
+            "; if the session is not reachable the request is held on a mailbox server. {KNOCK_PREVIEW_FIRST_CONTACT}"
         ))
 }
 
@@ -168,7 +168,8 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             ..
-        } => " via store-and-forward; a propagation node holds the request until the session fetches it.".to_string(),
+        } => " through a mailbox server, which holds the request until the session fetches it."
+            .to_string(),
     };
     NoticeText::default()
         .frame(KNOCK_REPORT_LEAD)
@@ -178,7 +179,7 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
 
 pub(crate) const KNOCK_REPORT_LEAD: &str = "Asked ";
 pub(crate) const KNOCK_REPORT_TRUST: &str = " to trust you";
-pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the link, so a propagation node holds the request until the session fetches it. ";
+pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the connection, so a mailbox server holds the request until the session fetches it. ";
 
 pub(super) async fn trust(
     ctx: &RequestContext,

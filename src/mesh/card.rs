@@ -2596,12 +2596,12 @@ mod tests {
             "{transport}"
         );
         let unopened = StatusError::Transport(RequestError::LinkNotOpened(
-            "no known path to destination abababab".to_string(),
+            "session abababab is not reachable".to_string(),
         ))
         .to_string();
         assert_eq!(
             unopened,
-            "The mesh link failed: no known path to destination abababab. Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later."
+            "The mesh connection failed: session abababab is not reachable. Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later."
         );
         let malformed = StatusError::Malformed("`v` is 0".into()).to_string();
         assert!(malformed.contains("status card"), "{malformed}");

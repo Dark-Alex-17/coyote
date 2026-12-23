@@ -1546,12 +1546,12 @@ mod confirmation_quoting_tests {
         assert_eq!(
             knock_confirmation(".session", DESTINATION, "known", ".mesh access trust x")
                 .render(CommandPrefix::Dot),
-            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
+            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
         );
         assert_eq!(
             knock_confirmation(&name_label(None), DESTINATION, "known", "")
                 .render(CommandPrefix::Dot),
-            "This asks (no name) (1a2b3c4d, trust: known) to trust this session of yours, without an intro; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
+            "This asks (no name) (1a2b3c4d, trust: known) to trust this session of yours, without an intro; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
         );
     }
 
@@ -1564,7 +1564,7 @@ mod confirmation_quoting_tests {
         assert_eq!(
             knock_confirmation(".session", DESTINATION, "known", ".mesh access trust x")
                 .render(CommandPrefix::Slash),
-            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `/mesh access trust` on both sides."
+            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `/mesh access trust` on both sides."
         );
     }
 }

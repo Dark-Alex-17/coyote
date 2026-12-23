@@ -293,7 +293,7 @@ fn an_access_failure_opens_on_the_session_it_names() {
                 recently_seen: false,
             },
             Some("The session"),
-            "cdcdcdcd / abababab (session hash abababababababababababababababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+            "cdcdcdcd / abababab (session hash abababababababababababababababab) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Try again in a minute; nothing was queued for it, because a request can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
         ),
         (
             AccessError::Throttled {

@@ -64,8 +64,8 @@ pub(crate) struct KnockRecord {
 }
 
 const KNOCK_STORE: Store = Store {
-    store: "knock cache",
-    record: "knock record",
+    store: "cache of requests to be trusted",
+    record: "record of a request to be trusted",
     version: KNOCK_RECORD_VERSION,
     remedy: Remedy::Cache,
 };
@@ -81,7 +81,7 @@ impl StoreRecord for KnockRecord {
     // Spelled with its path because the schema scan takes every `: Store =` for a
     // literal; this one names the literal above, which the scan does read.
     const NAMES: crate::mesh::schema::Store = KNOCK_STORE;
-    const SERIALIZE_NOUN: &'static str = "knock";
+    const SERIALIZE_NOUN: &'static str = "request to be trusted";
 
     fn stamp(&self) -> (&'static str, &str) {
         ("received_at", self.received_at.raw())
@@ -96,24 +96,28 @@ impl StoreRecord for KnockRecord {
     fn validate(&self) -> Result<()> {
         if self.version != KNOCK_RECORD_VERSION {
             bail!(
-                "A knock record is version {} but this Coyote writes version {KNOCK_RECORD_VERSION}; refusing to cache it.",
+                "A request to be trusted is version {} but this Coyote writes version {KNOCK_RECORD_VERSION}; refusing to cache it.",
                 self.version
             );
         }
         if self.received_at.time().is_none() {
-            bail!("A knock's `received_at` is not an RFC 3339 timestamp; refusing to cache it.");
+            bail!(
+                "The `received_at` of a request to be trusted is not an RFC 3339 timestamp; refusing to cache it."
+            );
         }
         for (field, hash) in [
             ("identity_hash", &self.identity_hash),
             ("destination_hash", &self.destination_hash),
         ] {
             if canonical_hash(hash).as_deref() != Some(hash.as_str()) {
-                bail!("A knock {field} is not 32 lowercase hex characters; refusing to cache it.");
+                bail!(
+                    "The {field} of a request to be trusted is not 32 lowercase hex characters; refusing to cache it."
+                );
             }
         }
         if !self.name_hash.is_empty() && !is_lower_hex(&self.name_hash, NAME_HASH_HEX_LEN) {
             bail!(
-                "A knock name_hash is neither empty nor {NAME_HASH_HEX_LEN} lowercase hex characters; refusing to cache it."
+                "The name_hash of a request to be trusted is neither empty nor {NAME_HASH_HEX_LEN} lowercase hex characters; refusing to cache it."
             );
         }
         if self
@@ -122,14 +126,14 @@ impl StoreRecord for KnockRecord {
             .is_some_and(|name| name.len() > MAX_DISPLAY_NAME_BYTES)
         {
             bail!(
-                "A knock display_name is longer than {MAX_DISPLAY_NAME_BYTES} bytes; refusing to cache it."
+                "The display_name of a request to be trusted is longer than {MAX_DISPLAY_NAME_BYTES} bytes; refusing to cache it."
             );
         }
         if let Some(intro) = &self.intro
             && intro.chars().count() > KNOCK_INTRO_MAX_CHARS
         {
             bail!(
-                "A knock intro is longer than {KNOCK_INTRO_MAX_CHARS} characters; refusing to cache it."
+                "The intro of a request to be trusted is longer than {KNOCK_INTRO_MAX_CHARS} characters; refusing to cache it."
             );
         }
         for (field, text) in [("intro", &self.intro), ("display_name", &self.display_name)] {
@@ -138,7 +142,7 @@ impl StoreRecord for KnockRecord {
                 .is_some_and(|text| text.chars().any(is_control_or_invisible))
             {
                 bail!(
-                    "A knock {field} contains control or invisible characters; refusing to cache it."
+                    "The {field} of a request to be trusted contains control or invisible characters; refusing to cache it."
                 );
             }
         }
@@ -1177,29 +1181,31 @@ mod tests {
                     line.as_object_mut().unwrap().remove("version");
                 },
                 format!(
-                    "Mesh knock cache '{path}' line 1 has no readable `version` field, so its shape is unknown; this Coyote writes version 2. {remedy}"
+                    "Mesh cache of requests to be trusted '{path}' line 1 has no readable `version` field, so its shape is unknown; this Coyote writes version 2. {remedy}"
                 ),
             ),
             (
                 |line| line["version"] = serde_json::json!(3),
                 format!(
-                    "Mesh knock cache '{path}' line 1 is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. {remedy}"
+                    "Mesh cache of requests to be trusted '{path}' line 1 is version 3 but this Coyote writes version 2. A newer Coyote wrote it: upgrade Coyote to read it. {remedy}"
                 ),
             ),
             (
                 |line| line["version"] = serde_json::json!(1),
                 format!(
-                    "Mesh knock cache '{path}' line 1 is version 1 but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. {remedy}"
+                    "Mesh cache of requests to be trusted '{path}' line 1 is version 1 but this Coyote writes version 2. It predates this layout and no migration exists for versions before 2. {remedy}"
                 ),
             ),
             (
                 |line| line["note"] = serde_json::json!("hand edited"),
-                format!("Mesh knock cache '{path}' line 1 is not a knock record. {remedy}"),
+                format!(
+                    "Mesh cache of requests to be trusted '{path}' line 1 is not a record of a request to be trusted. {remedy}"
+                ),
             ),
             (
                 |line| line["received_at"] = serde_json::json!("yesterday"),
                 format!(
-                    "Mesh knock cache '{path}' line 1 has a `received_at` that is not an RFC 3339 timestamp. {remedy}"
+                    "Mesh cache of requests to be trusted '{path}' line 1 has a `received_at` that is not an RFC 3339 timestamp. {remedy}"
                 ),
             ),
         ];
@@ -1217,7 +1223,7 @@ mod tests {
         fs::create_dir(cache.path()).unwrap();
         assert_eq!(
             cache.list(t_epoch(1_000)).unwrap_err().to_string(),
-            format!("Failed to read mesh knock cache '{path}'")
+            format!("Failed to read mesh cache of requests to be trusted '{path}'")
         );
     }
 
@@ -1225,7 +1231,10 @@ mod tests {
     /// "Failed to serialize a mesh {}" is pinned here instead of through a write.
     #[test]
     fn the_serialize_failure_nouns_are_pinned_word_for_word() {
-        assert_eq!(<KnockRecord as StoreRecord>::SERIALIZE_NOUN, "knock");
+        assert_eq!(
+            <KnockRecord as StoreRecord>::SERIALIZE_NOUN,
+            "request to be trusted"
+        );
         assert_eq!(<GrantRecord as StoreRecord>::SERIALIZE_NOUN, "grant");
     }
 
@@ -1244,7 +1253,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Failed to open mesh knock cache lock '{}'",
+                "Failed to open mesh cache of requests to be trusted lock '{}'",
                 lock_path.display()
             )
         );
@@ -1287,15 +1296,15 @@ mod tests {
     }
 
     const APPEND_REFUSALS: [&str; 9] = [
-        "A knock record is version 3 but this Coyote writes version 2; refusing to cache it.",
-        "A knock's `received_at` is not an RFC 3339 timestamp; refusing to cache it.",
-        "A knock identity_hash is not 32 lowercase hex characters; refusing to cache it.",
-        "A knock destination_hash is not 32 lowercase hex characters; refusing to cache it.",
-        "A knock name_hash is neither empty nor 20 lowercase hex characters; refusing to cache it.",
-        "A knock display_name is longer than 64 bytes; refusing to cache it.",
-        "A knock intro is longer than 200 characters; refusing to cache it.",
-        "A knock intro contains control or invisible characters; refusing to cache it.",
-        "A knock display_name contains control or invisible characters; refusing to cache it.",
+        "A request to be trusted is version 3 but this Coyote writes version 2; refusing to cache it.",
+        "The `received_at` of a request to be trusted is not an RFC 3339 timestamp; refusing to cache it.",
+        "The identity_hash of a request to be trusted is not 32 lowercase hex characters; refusing to cache it.",
+        "The destination_hash of a request to be trusted is not 32 lowercase hex characters; refusing to cache it.",
+        "The name_hash of a request to be trusted is neither empty nor 20 lowercase hex characters; refusing to cache it.",
+        "The display_name of a request to be trusted is longer than 64 bytes; refusing to cache it.",
+        "The intro of a request to be trusted is longer than 200 characters; refusing to cache it.",
+        "The intro of a request to be trusted contains control or invisible characters; refusing to cache it.",
+        "The display_name of a request to be trusted contains control or invisible characters; refusing to cache it.",
     ];
 
     /// A refused knock is refused before the lock: it creates no directory, and it does
