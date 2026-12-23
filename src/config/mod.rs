@@ -2529,10 +2529,10 @@ clients:
     }
 
     /// The `collision_protection` comment is one text in the template and the example,
-    /// and the README row says the same: the setting refuses over a record under another
-    /// identity or a peer-table row under one trusted for all destinations, and the three
-    /// places a user reads that cannot drift apart. The template wraps the comment onto
-    /// continuation lines whose `#` sits under the key line's; they are read as one text.
+    /// and it and the README row each name the same refusal in their own words: over a
+    /// record under another user or a people-list row under one trusted for every session. The
+    /// template wraps the comment onto continuation lines whose `#` sits under the key
+    /// line's; they are read as one text.
     #[test]
     fn the_collision_protection_comment_is_one_text_across_readme_template_and_example() {
         const README: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/README.md"));
@@ -2559,12 +2559,15 @@ clients:
         let template = comment_of(CONFIG_TEMPLATE);
         let example = comment_of(CONFIG_EXAMPLE);
         assert_eq!(template, example, "the template and the example disagree");
+        assert!(
+            template.contains(
+                "recorded under another user, or heard in the people list under one trusted \
+                 for every session"
+            ),
+            "the comment lacks the collision clause: {template:?}"
+        );
         let clause = "recorded under another identity, or heard in the peer table under one \
                       trusted for all destinations";
-        assert!(
-            template.contains(clause),
-            "the comment lacks {clause:?}: {template:?}"
-        );
         let row = README
             .lines()
             .find(|line| line.starts_with("| `mesh.collision_protection`"))
