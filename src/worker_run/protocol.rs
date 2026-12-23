@@ -11,6 +11,7 @@
 )]
 
 use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::area::RUN_STATE_DIR;
 use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
 use crate::mesh::{CappedReadError, read_capped_nofollow};
 
@@ -26,7 +27,6 @@ pub(crate) const PROTOCOL_VERSION: u32 = 1;
 
 pub(crate) const OUTCOME_FILE_MAX_BYTES: u64 = 64 * 1024;
 
-const WORK_DIR_NAME: &str = ".coyote-work";
 const OUTCOME_FILE_NAME: &str = "outcome.json";
 
 const TASK_ID_MAX_BYTES: usize = 64;
@@ -205,7 +205,7 @@ impl RunOutcome {
 
 /// Where a task's outcome lives, relative to the session directory.
 pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
-    Path::new(WORK_DIR_NAME)
+    Path::new(RUN_STATE_DIR)
         .join(task.as_str())
         .join(OUTCOME_FILE_NAME)
 }
