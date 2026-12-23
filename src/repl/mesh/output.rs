@@ -342,7 +342,7 @@ pub(crate) async fn capture_core<F: Future>(work: F) -> (String, F::Output) {
 }
 
 /// What a mesh core works with: the app's state, and the abort that ends its waits.
-#[expect(dead_code, reason = "no core reads them yet")]
+#[expect(dead_code, reason = "TASK-1804: no core reads them yet")]
 pub(crate) struct CoreCx<'a> {
     pub(crate) app: &'a AppState,
     pub(crate) abort: &'a AbortSignal,
@@ -350,7 +350,7 @@ pub(crate) struct CoreCx<'a> {
 
 /// How the human agreed to a core's change: a plain yes, or the token a typed
 /// confirmation asked for, which the core checks itself.
-#[expect(dead_code, reason = "no core takes it yet")]
+#[expect(dead_code, reason = "TASK-1804: no core takes it yet")]
 pub(crate) enum Consent {
     Yes,
     Token(String),
@@ -364,7 +364,7 @@ pub(crate) struct CoreOutcome {
 
 /// What the human is asked before a core's change: a yes or no, a dry-run preview to
 /// accept, or a token to type.
-#[expect(dead_code, reason = "no core asks yet")]
+#[expect(dead_code, reason = "TASK-1804: no core asks yet")]
 pub(crate) enum Confirm {
     YesNo(NoticeText),
     Preview(NoticeText),

@@ -84,7 +84,7 @@ impl PopupJob {
 
 /// The job for mesh core `core`. Mesh pop-ups build theirs here rather than as
 /// `Detached`, whose prints would land in the turn's output.
-#[cfg_attr(not(test), expect(dead_code, reason = "no pop-up runs a core yet"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1811: no pop-up runs a core yet"))]
 pub(crate) fn core_job<F>(core: F) -> PopupJob
 where
     F: for<'a> FnOnce(
