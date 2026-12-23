@@ -1585,7 +1585,7 @@ impl App {
         };
         self.popup_tick = match (wanted, self.popup_tick) {
             (Some((id, _)), Some((armed, due))) if armed == id => Some((id, due)),
-            (Some((id, every)), _) => Some((id, self.clock.now() + every)),
+            (Some((id, every)), _) => self.clock.now().checked_add(every).map(|due| (id, due)),
             (None, _) => None,
         };
         self.popup_tick.map(|(_, due)| due)
@@ -1593,7 +1593,7 @@ impl App {
 
     /// Hands the top pop-up its refresh tick once it is due and arms the
     /// next; the outcome is applied as a key's would be. A tick that falls
-    /// while an action runs is skipped, not queued behind it.
+    /// while an action or a turn runs is skipped, not queued behind it.
     pub(crate) fn popup_tick(&mut self) -> Option<Command> {
         self.popup_tick_with(Popup::on_tick)
     }
@@ -1615,8 +1615,8 @@ impl App {
             _ => return None,
         };
         let every = popup.refresh_every(&self.config)?;
-        self.popup_tick = Some((id, now + every));
-        if cx.run_in_flight {
+        self.popup_tick = now.checked_add(every).map(|next| (id, next));
+        if self.popup_tick.is_none() || cx.run_in_flight || cx.turn_running {
             return None;
         }
         let outcome = tick(popup, &cx);

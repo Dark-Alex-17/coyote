@@ -598,4 +598,86 @@ mod tests {
 
         assert_eq!(harness.app.popup_tick_deadline(), None);
     }
+
+    #[test]
+    fn a_tick_while_a_turn_runs_dispatches_nothing_and_rearms() {
+        let mut harness = opened(mesh_area());
+        let now = harness.app.clock.now();
+        harness.app.begin_turn("hi", false);
+        assert!(harness.app.popup_cx().turn_running);
+
+        harness.app.popup_tick = Some((mesh_area(), now));
+        let command = harness
+            .app
+            .popup_tick_with(|_, _| panic!("a tick reached the pop-up while a turn ran"));
+
+        assert!(command.is_none());
+        assert_eq!(
+            harness.app.popup_tick_deadline(),
+            Some(now + Duration::from_secs(5 * 60))
+        );
+    }
+
+    #[test]
+    fn the_longest_refresh_arms_only_when_its_deadline_is_representable() {
+        let mut harness = opened(mesh_area());
+        harness.app.config = Arc::new(AppConfig {
+            tui_mesh_card_refresh_minutes: u32::MAX,
+            ..AppConfig::default()
+        });
+        harness.app.popup_tick = None;
+        let now = harness.app.clock.now();
+        let expected = now.checked_add(Duration::from_secs(u64::from(u32::MAX) * 60));
+
+        assert_eq!(harness.app.popup_tick_deadline(), expected);
+
+        harness.app.popup_tick = Some((mesh_area(), now));
+        let command = harness.app.popup_tick_with(run_line);
+
+        assert_eq!(command.is_some(), expected.is_some());
+        assert_eq!(harness.app.popup_tick_deadline(), expected);
+    }
+
+    #[cfg(unix)]
+    mod live {
+        use super::*;
+        use crate::mesh::test_support::{PeerSighting, TestNode, fake_hash, loopback_relay};
+        use crate::tui::popups::online_count;
+        use std::time::SystemTime;
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_footer_counts_the_sessions_online_while_the_mesh_runs() {
+            let (addr, relay, _) = loopback_relay().await;
+            let node = TestNode::new("footer-online")
+                .rnsd_port(addr.port())
+                .start()
+                .await;
+            let slot = Arc::new(MeshSlot::default());
+            slot.install(node.runtime.clone()).unwrap();
+            let now = SystemTime::now();
+            for destination in [0xa1, 0xb1] {
+                let sighting = PeerSighting {
+                    destination_hash: fake_hash(destination),
+                    identity_hash: fake_hash(destination + 1),
+                    name_hash: String::new(),
+                    public_key: None,
+                    display_name: None,
+                    protocol_version: 1,
+                };
+                node.runtime.peers().observe(sighting, now);
+            }
+
+            let field = mesh_footer_field(&slot).expect("a running mesh has a footer field");
+            let online = online_count(&slot);
+            assert!(online >= 1, "no session online");
+            assert!(field.contains(&online.to_string()), "{field}");
+            let mut harness = Harness::with_control(160, 30);
+            harness.app.mesh = Some(slot.clone());
+            let frame = harness.draw();
+            assert!(frame.contains(&field), "{frame}");
+
+            assert!(slot.stop().await.unwrap());
+            relay.abort();
+        }
+    }
 }
