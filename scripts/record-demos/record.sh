@@ -76,7 +76,8 @@ set -euo pipefail
 # and identity under /tmp/demo/.demo/peer, and its own mock model when the
 # peer object has replies. Both sessions use demo names only. The tape fails
 # when the peer's log lacks its closing done line, and that log is scanned
-# for leaks like screen.log.
+# for leaks like screen.log. The recorder writes both sessions' mesh blocks,
+# so a mesh tape's scenario may not set mesh: in its config.
 
 # Only builtins run before the tool check below, so --help and argument
 # errors work with nothing on PATH.
@@ -126,6 +127,17 @@ EOF
   return "$rc"
 }
 
+# True when the config lines of scenario file $1 set top-level key $2, which
+# write_config would let replace the block written for that key.
+config_sets() {
+  python3 - "$@" << 'EOF'
+import json, re, sys
+with open(sys.argv[1], encoding="utf-8") as f:
+    config = json.load(f).get("config", "")
+sys.exit(0 if re.search(rf"^{re.escape(sys.argv[2])}:", config, re.M) else 1)
+EOF
+}
+
 names=()
 while [[ $# -gt 0 ]]; do
   case "$1" in
@@ -171,6 +183,9 @@ for name in "${names[@]}"; do
   if has_key "$here/scenarios/$name.json" peer; then
     command -v rnsd > /dev/null \
       || die "rnsd is not on PATH for $name; bash scripts/mesh-relay.sh --no-service installs it"
+    if config_sets "$here/scenarios/$name.json" mesh; then
+      die "the scenario of mesh tape $name sets mesh: in its config, which would take its sessions off the demo rnsd; drop it"
+    fi
   fi
 done
 

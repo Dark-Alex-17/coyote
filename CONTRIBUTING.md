@@ -182,7 +182,8 @@ with the peer's display `name` and `session` (both default to `ben`), optional `
 own, in the same shape as the tape's, and its `steps`: `{"send": "<line>"}` waits for the prompt, then types the line
 and Enter; `{"expect": "<regex>", "timeout_s": N}` waits for the regex in what the peer printed, and its named groups
 fill `{name}` in later lines; `{"until": "<line>", "expect": "<regex>", "timeout_s": N}` types the line again every 2
-seconds until its output matches. The filmed session's display name is `ada`. `scripts/record-demos/mesh_peer.py`
+seconds until its output matches. The filmed session's display name is `ada`. The script writes the mesh block of both
+sessions' configs, so a mesh tape's scenario may not set `mesh:` in its own `config`. `scripts/record-demos/mesh_peer.py`
 enters the peer's session and runs `.mesh on --yes` before the first step, runs the steps while vhs films, and keeps
 the peer on the mesh until the tape ends. The peer joins
 before the filmed session, so the filmed session hears it only once the peer announces again: when a tape needs the

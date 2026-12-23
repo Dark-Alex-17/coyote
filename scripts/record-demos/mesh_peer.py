@@ -34,7 +34,10 @@ After the last step the session stays up, so the filmed session keeps seeing
 a live peer, until SIGTERM, which types .exit and waits for Coyote to leave
 the mesh and quit. Only then does the log get its closing done line; a step
 that timed out, a SIGTERM before the steps finished or a Coyote that quit on
-its own exits 1 without it.
+its own exits 1 without it. A step that is not one of these shapes, or whose
+regex does not compile, exits 1 before Coyote starts. record.sh writes the
+mesh block of both sessions' configs, so the scenario may not set mesh: in
+its own config.
 
 The log holds every step and every byte Coyote printed, so record.sh can scan
 it for leaks like screen.log. Coyote runs under an env built here, with HOME,
@@ -74,6 +77,69 @@ stopping = False
 
 class StepFailed(Exception):
     pass
+
+
+class BadScenario(Exception):
+    pass
+
+
+STEP_KEYS = {
+    "send": {"send"},
+    "expect": {"expect", "timeout_s"},
+    "until": {"until", "expect", "timeout_s"},
+}
+
+
+def checked_step(step):
+    """Returns the step with its regex compiled, or raises BadScenario."""
+    if not isinstance(step, dict):
+        raise BadScenario("is not an object")
+    kind = next((kind for kind in ("until", "send", "expect") if kind in step), None)
+    if kind is None:
+        raise BadScenario("has none of send, expect or until")
+    extra = sorted(set(step) - STEP_KEYS[kind])
+    if extra:
+        raise BadScenario(f"{kind} steps do not take {', '.join(extra)}")
+    if kind == "until" and "expect" not in step:
+        raise BadScenario("an until step needs an expect")
+    for key in ("send", "until", "expect"):
+        if key in step and not isinstance(step[key], str):
+            raise BadScenario(f"{key} must be a string")
+    timeout_s = step.get("timeout_s", DEFAULT_TIMEOUT_S)
+    if isinstance(timeout_s, bool) or not isinstance(timeout_s, (int, float)) or timeout_s <= 0:
+        raise BadScenario("timeout_s must be a positive number")
+    checked = dict(step, timeout_s=timeout_s)
+    if "expect" in step:
+        try:
+            checked["expect"] = re.compile(step["expect"])
+        except re.error as err:
+            raise BadScenario(f"expect is not a valid regex: {err}") from None
+    return checked
+
+
+def load_steps(path):
+    """Reads the peer's session and steps, the joining steps first, all checked."""
+    try:
+        with open(path, encoding="utf-8") as f:
+            peer = json.load(f)["peer"]
+    except (OSError, ValueError, KeyError, TypeError) as err:
+        raise BadScenario(f"{path} has no readable peer object: {err!r}") from None
+    session = peer.get("session", "ben") if isinstance(peer, dict) else None
+    steps = peer.get("steps", []) if isinstance(peer, dict) else None
+    if not isinstance(session, str) or not isinstance(steps, list):
+        raise BadScenario(f"{path}: the peer object needs a string session and a list of steps")
+    joining = [
+        {"send": f".session {session}"},
+        {"send": ".mesh on --yes"},
+        {"expect": rf"Joined the mesh as you / {re.escape(session)} \("},
+    ]
+    checked = [checked_step(step) for step in joining]
+    for number, step in enumerate(steps, 1):
+        try:
+            checked.append(checked_step(step))
+        except BadScenario as err:
+            raise BadScenario(f"{path}: peer step {number} {json.dumps(step)}: {err}") from None
+    return checked
 
 
 def write_all(fd, data):
@@ -184,10 +250,10 @@ class Peer:
         self.answered_at_send = self.answered_to
         write_all(self.master, line.encode() + b"\r")
 
-    def expect(self, pattern, timeout_s):
-        """Waits for `pattern` in the text printed since the last match."""
+    def expect(self, regex, timeout_s):
+        """Waits for `regex` in the text printed since the last match."""
+        pattern = regex.pattern
         self.note(f"expect {json.dumps(pattern)}")
-        regex = re.compile(pattern)
         deadline = time.monotonic() + timeout_s
         while True:
             found = regex.search(plain_text(self.raw), self.seen)
@@ -206,7 +272,7 @@ class Peer:
             self.pump(min(0.2, deadline - time.monotonic()))
 
     def run(self, step):
-        timeout_s = step.get("timeout_s", DEFAULT_TIMEOUT_S)
+        timeout_s = step["timeout_s"]
         if "until" in step:
             deadline = time.monotonic() + timeout_s
             while True:
@@ -217,15 +283,13 @@ class Peer:
                     return
                 if time.monotonic() >= deadline:
                     raise StepFailed(
-                        f"{step['until']!r} never printed {step['expect']!r} in {timeout_s}s"
+                        f"{step['until']!r} never printed {step['expect'].pattern!r} in {timeout_s}s"
                     )
         elif "send" in step:
             self.send(step["send"])
-        elif "expect" in step:
-            if not self.expect(step["expect"], timeout_s):
-                raise StepFailed(f"no {step['expect']!r} in {timeout_s}s")
         else:
-            raise StepFailed(f"unknown step {json.dumps(step)}")
+            if not self.expect(step["expect"], timeout_s):
+                raise StepFailed(f"no {step['expect'].pattern!r} in {timeout_s}s")
 
     def quit(self):
         """Types .exit, which leaves the mesh, and waits for Coyote to end."""
@@ -277,14 +341,18 @@ def main():
     parser.add_argument("--log", required=True)
     args = parser.parse_args()
 
-    with open(args.scenario, encoding="utf-8") as f:
-        peer = json.load(f)["peer"]
-    session = peer.get("session", "ben")
-    steps = [
-        {"send": f".session {session}"},
-        {"send": ".mesh on --yes"},
-        {"expect": rf"Joined the mesh as you / {re.escape(session)} \("},
-    ] + peer.get("steps", [])
+    # Unbuffered, so the log is complete even when the recorder kills us.
+    log = open(args.log, "ab", buffering=0)
+
+    def fail(reason):
+        log.write(f"\nmesh_peer: failed: {reason}\n".encode())
+        print(f"mesh_peer: {reason} (see {args.log})", file=sys.stderr)
+        return 1
+
+    try:
+        steps = load_steps(args.scenario)
+    except BadScenario as err:
+        return fail(err)
 
     env = child_env(args.dir)
     # Coyote warns, naming the path, when it joins the mesh from HOME.
@@ -300,8 +368,6 @@ def main():
             os.execve(args.binary, [args.binary, "--repl"], env)
         except Exception:
             os._exit(127)
-    # Unbuffered, so the log is complete even when the recorder kills us.
-    log = open(args.log, "ab", buffering=0)
     peer_session = Peer(pid, master, log)
     try:
         for number, step in enumerate(steps, 1):
@@ -315,11 +381,10 @@ def main():
             if peer_session.exited:
                 raise StepFailed("Coyote quit before the recorder stopped it")
         peer_session.quit()
-    except StepFailed as err:
-        peer_session.note(f"failed: {err}")
-        print(f"mesh_peer: {err} (see {args.log})", file=sys.stderr)
+    # Whatever went wrong, the peer Coyote must not outlive us on the mesh.
+    except Exception as err:
         peer_session.kill()
-        return 1
+        return fail(err if isinstance(err, StepFailed) else f"{type(err).__name__}: {err}")
     finally:
         os.close(master)
     log.write(b"\ndone\n")
