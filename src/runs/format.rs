@@ -129,17 +129,24 @@ pub(crate) fn elapsed_text(record: &RunRecord, now: DateTime<Utc>) -> String {
     }
 }
 
-/// A worker run's marker, requester and task: `worker · alice · task task-7`.
+/// A worker run's marker, requester and task: `worker · <requester> · task <id>`,
+/// with `-` in place of a requester that is empty once stripped.
 pub(crate) fn worker_text(tag: &WorkerRunTag) -> String {
+    let requester = strip_control(&tag.requester_label);
+    let requester = if requester.is_empty() {
+        MISSING
+    } else {
+        requester.as_str()
+    };
     format!(
-        "worker{SEPARATOR}{}{SEPARATOR}task {}",
-        strip_control(&tag.requester_label),
+        "worker{SEPARATOR}{requester}{SEPARATOR}task {}",
         strip_control(&tag.task)
     )
 }
 
 /// The requester label of the newest worker run in `group`, stripped, or
-/// `None` when no run in it carries a worker tag.
+/// `None` when no run in it carries a worker tag or the label strips to
+/// nothing.
 pub(crate) fn group_requester<'a>(
     runs: impl IntoIterator<Item = &'a RunRecord>,
     group: &str,
@@ -149,6 +156,7 @@ pub(crate) fn group_requester<'a>(
         .filter_map(|run| Some((run.created_at, run.worker.as_ref()?)))
         .max_by_key(|(created_at, _)| *created_at)
         .map(|(_, tag)| strip_control(&tag.requester_label))
+        .filter(|label| !label.is_empty())
 }
 
 /// What a run is about: its worker tag, else its label, else the first line
@@ -310,6 +318,14 @@ mod tests {
         );
         assert_eq!(group_requester(&runs, "reviews"), None);
         assert_eq!(group_requester(&runs, "missing"), None);
+    }
+
+    #[test]
+    fn a_requester_that_strips_to_nothing_is_missing() {
+        let runs = [tagged(70, "work-ab12cd34", "\u{1b}\u{7}\u{202E}", 0)];
+
+        assert_eq!(task_text(&runs[0]), "worker · - · task task-7");
+        assert_eq!(group_requester(&runs, "work-ab12cd34"), None);
     }
 
     #[test]

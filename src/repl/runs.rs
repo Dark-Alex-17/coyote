@@ -1702,6 +1702,23 @@ mod tests {
             listed[0].1.starts_with("default (al[31mice)  "),
             "{listed:?}"
         );
+        let groups = printed(paths, false, "groups").await;
+        let text: String = groups.iter().map(|(_, line)| line.as_str()).collect();
+        assert!(text.contains("default (al[31mice)  "), "{text}");
+        assert_eq!(groups, cli_printed(paths, &["--list-run-groups"]).await);
+        for action in [
+            RunsAction::List {
+                group: None,
+                all: false,
+            },
+            RunsAction::Show(RunId(1)),
+        ] {
+            let report = actions::perform(paths, action).await.unwrap();
+            let json = report.json().expect("the report has data");
+
+            assert!(json.contains("\"prompt\":null"), "{json}");
+            assert!(!json.contains("peer task text"), "{json}");
+        }
     }
 
     #[tokio::test]

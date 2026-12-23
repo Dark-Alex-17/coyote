@@ -8,6 +8,7 @@ mod log;
 mod login;
 
 use super::engine::{AddSpec, Engine};
+use super::format::group_requester;
 use super::model::{GroupStatus, GroupSummary, RunId, RunRecord, RunStatus, RunsSnapshot};
 use super::paths::{RunsPaths, cache_dir_locator_name};
 use super::records::{self, RunMeta};
@@ -181,7 +182,8 @@ pub(crate) struct Outcome {
 /// What an action has to show beside its outcomes.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum ReportData {
-    Groups(Vec<GroupSummary>),
+    /// The groups, and the requester label of each group with worker runs.
+    Groups(Vec<GroupSummary>, BTreeMap<String, String>),
     Run(Box<RunRecord>),
     List(list::RunList),
     Show(Box<list::RunDetail>),
@@ -216,7 +218,7 @@ impl ActionReport {
     /// The data as `--json` prints it, on one line.
     pub(crate) fn json(&self) -> Option<String> {
         let json = match self.data.as_ref()? {
-            ReportData::Groups(groups) => groups_json(groups),
+            ReportData::Groups(groups, _) => groups_json(groups),
             ReportData::Run(record) => {
                 serde_json::to_string(record).expect("a run record serialises")
             }
@@ -233,7 +235,9 @@ impl ActionReport {
     /// `width` fits the run list to that many columns; `None` never cuts.
     pub(crate) fn text(&self, colour: bool, width: Option<usize>) -> Option<String> {
         match self.data.as_ref()? {
-            ReportData::Groups(groups) => Some(groups_table(groups, colour)),
+            ReportData::Groups(groups, requesters) => {
+                Some(groups_table(groups, requesters, colour))
+            }
             ReportData::Run(_) => None,
             ReportData::List(runs) => list::list_text(runs, &Local::now(), colour, width),
             ReportData::Show(detail) => Some(list::show_text(detail, &Local::now())),
@@ -257,10 +261,21 @@ pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<Act
         RunsAction::Submit(_) | RunsAction::InstallDaemon | RunsAction::UninstallDaemon => {
             unreachable!("performed above")
         }
-        RunsAction::Groups => Ok(ActionReport {
-            outcomes: Vec::new(),
-            data: Some(ReportData::Groups(engine.groups().await?)),
-        }),
+        RunsAction::Groups => {
+            let groups = engine.groups().await?;
+            let runs = engine.snapshot().await?.runs;
+            let requesters = groups
+                .iter()
+                .filter_map(|group| {
+                    let label = group_requester(&runs, &group.name)?;
+                    Some((group.name.clone(), label))
+                })
+                .collect();
+            Ok(ActionReport {
+                outcomes: Vec::new(),
+                data: Some(ReportData::Groups(groups, requesters)),
+            })
+        }
         RunsAction::List { group, all } => list::list(engine, group, all).await,
         RunsAction::Show(id) => list::show(engine, id).await,
         RunsAction::Log { id, lines } => log::log(engine, id, lines).await,
@@ -484,14 +499,22 @@ fn queued_message(snapshot: &RunsSnapshot, record: &RunRecord) -> String {
 }
 
 /// The groups as a table: left-aligned columns, each as wide as its widest
-/// cell, two spaces apart. With `colour`, the header is dim and the status
+/// cell, two spaces apart. A group in `requesters` shows its requester
+/// label after its name. With `colour`, the header is dim and the status
 /// coloured.
-fn groups_table(groups: &[GroupSummary], colour: bool) -> String {
+fn groups_table(
+    groups: &[GroupSummary],
+    requesters: &BTreeMap<String, String>,
+    colour: bool,
+) -> String {
     let rows: Vec<[String; 6]> = groups
         .iter()
         .map(|group| {
             [
-                group.name.clone(),
+                match requesters.get(&group.name) {
+                    Some(label) => format!("{} ({label})", group.name),
+                    None => group.name.clone(),
+                },
                 group.status.as_str().to_string(),
                 group.parallel.to_string(),
                 group.running.to_string(),
@@ -1073,7 +1096,7 @@ mod tests {
     #[test]
     fn the_table_pads_each_column_to_its_widest_cell() {
         assert_eq!(
-            groups_table(&sample(), false),
+            groups_table(&sample(), &BTreeMap::new(), false),
             "\
 GROUP    STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
 default  paused   1         0        1       0
@@ -1087,7 +1110,7 @@ reviews  running  3         2        1       136"
         let groups = [group("nightly-builds", GroupStatus::Running, [2, 0, 0, 0])];
 
         assert_eq!(
-            groups_table(&groups, false),
+            groups_table(&groups, &BTreeMap::new(), false),
             "\
 GROUP           STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
 nightly-builds  running  2         0        0       0"
@@ -1095,8 +1118,25 @@ nightly-builds  running  2         0        0       0"
     }
 
     #[test]
+    fn a_worker_group_shows_its_requester_after_its_name() {
+        let groups = [
+            group("triage", GroupStatus::Running, [5, 1, 0, 4]),
+            group("work-ab12cd34", GroupStatus::Running, [2, 1, 0, 0]),
+        ];
+        let requesters = BTreeMap::from([("work-ab12cd34".to_string(), "alice".to_string())]);
+
+        assert_eq!(
+            groups_table(&groups, &requesters, false),
+            "\
+GROUP                  STATUS   PARALLEL  RUNNING  QUEUED  FINISHED
+triage                 running  5         1        0       4
+work-ab12cd34 (alice)  running  2         1        0       0"
+        );
+    }
+
+    #[test]
     fn colour_dims_the_header_and_colours_only_the_status() {
-        let table = groups_table(&sample()[..2], true);
+        let table = groups_table(&sample()[..2], &BTreeMap::new(), true);
         let lines: Vec<&str> = table.lines().collect();
 
         let dim = Style::new().dimmed();
@@ -1243,14 +1283,15 @@ nightly-builds  running  2         0        0       0"
 
     #[test]
     fn the_groups_report_prints_the_table_or_the_json() {
+        let requesters = BTreeMap::from([("triage".to_string(), "alice".to_string())]);
         let report = ActionReport {
             outcomes: Vec::new(),
-            data: Some(ReportData::Groups(sample())),
+            data: Some(ReportData::Groups(sample(), requesters.clone())),
         };
 
         assert_eq!(
             report.text(false, None),
-            Some(groups_table(&sample(), false))
+            Some(groups_table(&sample(), &requesters, false))
         );
         assert_eq!(report.json(), Some(groups_json(&sample())));
         assert_eq!(report.exit_code(), 0);

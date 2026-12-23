@@ -302,12 +302,45 @@ fn a_worker_run_shows_its_tag_and_its_group_the_requester() {
     let frame = harness.draw();
     assert!(frame.contains("triage · parallel 5 · running"), "{frame}");
     assert!(!frame.contains("triage ("), "{frame}");
+    assert!(!frame.contains("worker ·"), "{frame}");
     harness.press(KeyCode::Down);
     let frame = harness.draw();
     assert!(
         frame.contains("work-ab12cd34 (alice) · parallel 2 · running"),
         "{frame}"
     );
+}
+
+#[test]
+fn a_worker_group_dialog_names_the_requester() {
+    let mut harness = runs_harness(120, 36, with_worker("alice"));
+    open(&mut harness);
+    harness.press(KeyCode::BackTab);
+    harness.press(KeyCode::Down);
+    harness.press(KeyCode::Down);
+
+    for (key, title) in [
+        (' ', "Group work-ab12cd34 (alice)"),
+        ('d', "Remove group work-ab12cd34 (alice)?"),
+        ('x', "Kill the runs of group work-ab12cd34 (alice)?"),
+    ] {
+        harness.press(KeyCode::Char(key));
+        let frame = harness.draw();
+        assert!(frame.contains(title), "{title:?} in\n{frame}");
+        harness.press(KeyCode::Esc);
+    }
+}
+
+#[test]
+fn the_filter_never_matches_a_worker_run_prompt() {
+    let mut harness = runs_harness(120, 36, with_worker("alice"));
+    open(&mut harness);
+    harness.type_text("/peer task");
+    assert_eq!(harness.app.runs.highlighted(), None);
+    harness.press(KeyCode::Esc);
+
+    harness.type_text("/work:dev");
+    assert_eq!(harness.app.runs.highlighted(), Some(RunId(70)));
 }
 
 #[test]

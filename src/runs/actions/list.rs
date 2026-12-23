@@ -49,6 +49,8 @@ struct Section {
     group: RunGroup,
     /// Over every run of the group, shown or not.
     counts: StageCounts,
+    /// Taken from every run of the group, so it survives the finished cap.
+    requester: Option<String>,
     /// Started runs, then those not started, then finished runs; newest
     /// first within each.
     runs: Vec<RunRecord>,
@@ -142,6 +144,7 @@ fn list_report(snapshot: &RunsSnapshot, group: Option<&str>, all: bool) -> Actio
             Some(Section {
                 group: known.clone(),
                 counts: StageCounts::of(snapshot.runs.iter().filter(|run| run.group == known.name)),
+                requester: group_requester(&snapshot.runs, &known.name),
                 runs,
                 hidden: view.hidden.get(known.name.as_str()).copied().unwrap_or(0),
             })
@@ -290,7 +293,9 @@ fn section_header(section: &Section) -> String {
     .filter(|&(count, _)| count > 0)
     .map(|(count, stage)| format!("{count} {stage}"))
     .collect();
-    let requester = group_requester(&section.runs, &section.group.name)
+    let requester = section
+        .requester
+        .as_ref()
         .map(|label| format!(" ({label})"))
         .unwrap_or_default();
     format!(
@@ -972,6 +977,32 @@ triage  running · parallel 5 · 1 paused
 work-ab12cd34 (alice)  running · parallel 2 · 1 running
   ID  STATUS   TASK                          AGENT   STARTED   TIME
   70  running  worker · alice · task task-7  (none)  13:05:40  0m43s"
+        );
+    }
+
+    #[test]
+    fn a_group_keeps_its_requester_when_its_worker_runs_are_hidden() {
+        let mut runs = vec![RunRecord {
+            status: RunStatus::Success,
+            ended_at: Some(utc(13, 9, 0, 0)),
+            ..worker_run(70, "alice", "task-7")
+        }];
+        runs.extend((71..76).map(|id| RunRecord {
+            ended_at: Some(utc(14, 9, 0, 0)),
+            ..record(id, "work-ab12cd34", RunStatus::Success)
+        }));
+        let snapshot = RunsSnapshot {
+            groups: vec![group("work-ab12cd34", GroupStatus::Running, 2)],
+            runs,
+        };
+        let report = list_report(&snapshot, None, false);
+
+        let text = list_text(run_list(&report), &now(), false, None).unwrap();
+
+        assert_eq!(listed_ids(&report), vec![75, 74, 73, 72, 71]);
+        assert!(
+            text.starts_with("work-ab12cd34 (alice)  running · parallel 2 · 6 finished\n"),
+            "{text}"
         );
     }
 
