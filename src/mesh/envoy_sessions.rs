@@ -15,6 +15,7 @@ use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{
     ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
 };
+use crate::mesh::pending::InboundRecord;
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
@@ -819,6 +820,26 @@ impl EnvoySessions {
                 );
                 fresh()
             }
+        }
+    }
+
+    /// The thread a filed record's session is kept under: the one it was filed with,
+    /// else its wire thread when the store holds nothing under the record's own id,
+    /// else that id. A record under the id that cannot be read still counts as the
+    /// session, so a write there is refused and says so rather than landing in the wire
+    /// thread. The caller checks the record's thread is a wire id first.
+    pub(crate) fn filed_thread<'a>(&self, record: &'a InboundRecord, now: SystemTime) -> &'a str {
+        if !record.session_thread.is_empty() {
+            return &record.session_thread;
+        }
+        match self.load(
+            &record.peer_identity,
+            &record.peer_destination,
+            &record.id,
+            now,
+        ) {
+            Ok(None) => &record.thread,
+            Ok(Some(_)) | Err(_) => &record.id,
         }
     }
 
