@@ -789,6 +789,7 @@ impl Cli {
     /// the first parse: clap names the binary after it in help and errors.
     pub(crate) fn desugar_command_as(self, program: &OsStr) -> Result<Cli, clap::Error> {
         let Some(command) = &self.command else {
+            commands::refuse_queued_worker_run(&self, program)?;
             return Ok(self);
         };
         let flat_args = command.flat_args();
@@ -797,6 +798,7 @@ impl Cli {
         )?;
         if matches!(command, CommandGroup::Runs(_)) {
             commands::refuse_queued_sandbox(&cli, program)?;
+            commands::refuse_queued_worker_run(&cli, program)?;
         }
         cli.desugared_args = Some(flat_args);
 

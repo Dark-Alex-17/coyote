@@ -1,0 +1,214 @@
+//! Black-box coverage of the hidden `--worker-run` flag: the probe prints the protocol
+//! version and touches no state, a malformed worker-run argv fails before clap, the flag
+//! stays out of help and completion, and a queued invocation may not carry it.
+
+mod support;
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+use std::time::{SystemTime, UNIX_EPOCH};
+use std::{env, process};
+
+use support::bin::{Dirs, coyote_command};
+
+const BOX: &str = "coyote-work-0123456789abcdef01234567";
+
+struct Sandbox {
+    root: PathBuf,
+}
+
+impl Sandbox {
+    fn new(label: &str) -> Self {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = env::temp_dir().join(format!(
+            "coyote-worker-run-{label}-{}-{unique}",
+            process::id()
+        ));
+        for dir in ["config", "cache", "home", "tmp"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        Self { root }
+    }
+
+    fn dirs(&self) -> Dirs {
+        Dirs {
+            config: self.root.join("config"),
+            cache: self.root.join("cache"),
+            home: self.root.join("home"),
+            temp: self.root.join("tmp"),
+        }
+    }
+
+    fn command(&self) -> Command {
+        let mut command = coyote_command(&self.dirs());
+        command.env("NO_COLOR", "1").stdin(Stdio::null());
+        command
+    }
+
+    fn run(&self, args: &[&str]) -> Output {
+        self.command().args(args).output().unwrap()
+    }
+
+    fn assert_state_dirs_empty(&self, output: &Output) {
+        let dirs = self.dirs();
+        for dir in [dirs.config, dirs.cache] {
+            assert_eq!(entries(&dir), Vec::<PathBuf>::new(), "{}", describe(output));
+        }
+    }
+}
+
+impl Drop for Sandbox {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+fn entries(dir: &Path) -> Vec<PathBuf> {
+    fs::read_dir(dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect()
+}
+
+fn text(bytes: &[u8]) -> String {
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn describe(output: &Output) -> String {
+    format!(
+        "status {}\nstdout:\n{}\nstderr:\n{}",
+        output.status,
+        text(&output.stdout),
+        text(&output.stderr)
+    )
+}
+
+#[test]
+fn worker_run_probe_prints_the_protocol_version_and_leaves_the_state_dirs_empty() {
+    let sandbox = Sandbox::new("probe");
+    for args in [
+        &["--worker-run=probe"][..],
+        &["--headless", "--runs-child-of", "7", "--worker-run=probe"],
+    ] {
+        let output = sandbox.run(args);
+
+        assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+        assert_eq!(text(&output.stdout), "1\n", "{}", describe(&output));
+        assert_eq!(text(&output.stderr), "", "{}", describe(&output));
+        sandbox.assert_state_dirs_empty(&output);
+    }
+}
+
+#[test]
+fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
+    let sandbox = Sandbox::new("malformed");
+    for (args, reason) in [
+        (
+            &["--worker-run=bogus", "--worker-task", "t1"][..],
+            "launch, exec or probe",
+        ),
+        (&["--worker-run=launch"], "--worker-task <id> is missing"),
+        (&["--worker-run=probe", "--worker-task", "t1"], "takes no other argument"),
+        (&["--worker-run=probe", "hi"], "not a worker-run argument"),
+    ] {
+        let output = sandbox.run(args);
+        let stderr = text(&output.stderr);
+
+        assert!(!output.status.success(), "{args:?}: {}", describe(&output));
+        assert!(stderr.contains(reason), "{args:?}: {}", describe(&output));
+        assert!(!stderr.contains("Usage:"), "{args:?}: {}", describe(&output));
+        sandbox.assert_state_dirs_empty(&output);
+    }
+}
+
+#[test]
+fn worker_run_launch_and_exec_name_the_stage_this_build_cannot_run() {
+    let sandbox = Sandbox::new("stages");
+    for stage in ["launch", "exec"] {
+        let flag = format!("--worker-run={stage}");
+        let output = sandbox.run(&[&flag, "--worker-task", "t1", "--worker-box", BOX]);
+
+        assert!(!output.status.success(), "{}", describe(&output));
+        assert!(
+            text(&output.stderr).contains(&format!("cannot run the {stage} stage")),
+            "{}",
+            describe(&output)
+        );
+        sandbox.assert_state_dirs_empty(&output);
+    }
+}
+
+#[test]
+fn a_misplaced_worker_run_flag_is_refused_rather_than_sent_as_a_prompt() {
+    let sandbox = Sandbox::new("misplaced");
+    let output = sandbox.run(&["hi", "--worker-run=probe"]);
+
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("must be the first argument"),
+        "{}",
+        describe(&output)
+    );
+}
+
+#[test]
+fn worker_run_stays_out_of_help_and_completion() {
+    let sandbox = Sandbox::new("hidden");
+    let mut outputs = vec![sandbox.run(&["--help"])];
+    for shell in ["bash", "zsh", "fish"] {
+        outputs.push(sandbox.run(&["--completions", shell]));
+    }
+    outputs.push(
+        sandbox
+            .command()
+            .env("COMPLETE", "bash")
+            .env("_CLAP_COMPLETE_INDEX", "1")
+            .env_remove("_CLAP_IFS")
+            .args(["--", "coyote", "--worker"])
+            .output()
+            .unwrap(),
+    );
+
+    for output in &outputs {
+        assert_eq!(output.status.code(), Some(0), "{}", describe(output));
+        assert!(!text(&output.stdout).is_empty(), "{}", describe(output));
+        assert!(
+            !text(&output.stdout).contains("--worker-run"),
+            "{}",
+            describe(output)
+        );
+    }
+}
+
+#[test]
+fn a_worker_run_inside_a_queued_invocation_is_a_usage_error_and_queues_nothing() {
+    let sandbox = Sandbox::new("queued");
+    for args in [
+        &[
+            "runs",
+            "submit",
+            "--",
+            "--worker-run=launch",
+            "--worker-task",
+            "t1",
+            "--worker-box",
+            BOX,
+        ][..],
+        &["runs", "submit", "--label", "x", "--", "--worker-run=probe"],
+        &["--run", "--worker-run=launch", "--worker-task", "t1"],
+    ] {
+        let output = sandbox.run(args);
+
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", describe(&output));
+        assert!(
+            text(&output.stderr).contains("a queued run cannot carry --worker-run"),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        sandbox.assert_state_dirs_empty(&output);
+    }
+}

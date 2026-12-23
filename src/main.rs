@@ -143,10 +143,19 @@ async fn async_main() -> Result<()> {
         let code = runs::exec::run_exec().await?;
         process::exit(code);
     }
+    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
+    // Ahead of the completer and the envoy source: a probe must leave the config and
+    // cache dirs untouched.
+    if let Some(worker_run) = worker_run::split_worker_run_args(&raw_args)? {
+        if let Some(id) = worker_run.run_child_of {
+            runs::exec::mark_run_child(id);
+        }
+        println!("{}", worker_run::run(&worker_run.invocation)?);
+        return Ok(());
+    }
     CompleteEnv::with_factory(Cli::command).complete();
     let _envoy_dir = register_envoy_source();
 
-    let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     if let Some(invocation) = sandbox::split_sandbox_args(&raw_args)? {
         setup_logger(true)?;
         let code = sandbox::launch(invocation)?;
@@ -174,6 +183,7 @@ async fn async_main() -> Result<()> {
     if cli.runs_exec {
         bail!("{RUNS_EXEC_FLAG} must be the first argument");
     }
+    reject_misplaced_worker_run(&cli)?;
     if let Some(id) = cli.runs_child_of {
         runs::exec::mark_run_child(id);
     }
@@ -1085,6 +1095,18 @@ fn reject_unsplit_sandbox(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn reject_misplaced_worker_run(cli: &Cli) -> Result<()> {
+    if let Some(arg) = cli
+        .prompt_args()
+        .iter()
+        .find(|arg| worker_run::is_worker_flag(OsStr::new(arg)))
+    {
+        bail!("{arg} is a worker-run argument; --worker-run=<stage> must be the first argument");
+    }
+
+    Ok(())
+}
+
 /// sbx's credential command captures stdout as the bearer token, so nothing
 /// else may be written there.
 async fn print_mcp_oauth_token(server: &str) -> Result<()> {
@@ -1395,6 +1417,28 @@ mod tests {
         let cli = Cli::try_parse_from(["coyote", "hi"]).unwrap();
 
         reject_unsplit_sandbox(&cli).unwrap();
+    }
+
+    #[test]
+    fn a_worker_run_flag_after_the_first_argument_is_refused() {
+        for args in [
+            &["coyote", "hi", "--worker-run=probe"][..],
+            &["coyote", "-a", "r", "--worker-task", "t1"],
+            &["coyote", "--headless", "hi", "--worker-run=launch"],
+        ] {
+            let cli = Cli::try_parse_from(args).unwrap();
+
+            let err = reject_misplaced_worker_run(&cli).unwrap_err().to_string();
+
+            assert!(err.contains("must be the first argument"), "{args:?}: {err}");
+        }
+    }
+
+    #[test]
+    fn worker_run_words_inside_a_prompt_are_not_refused() {
+        let cli = Cli::try_parse_from(["coyote", "mention --worker-run here"]).unwrap();
+
+        reject_misplaced_worker_run(&cli).unwrap();
     }
 
     #[tokio::test]
