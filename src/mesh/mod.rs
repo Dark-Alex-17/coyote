@@ -68,6 +68,7 @@ mod wire_extent;
 #[cfg(test)]
 mod wire_golden;
 pub(crate) mod wire_path;
+pub(crate) mod work;
 
 pub(crate) use announce::{HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT};
 pub(crate) use format::{
