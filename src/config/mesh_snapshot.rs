@@ -345,11 +345,14 @@ mod tests {
         assert!(!snap.steering.autonomous);
         assert!(snap.steering.session_exclusions.is_empty());
 
-        ctx.update_session_steering(|steering| {
-            steering.switch = Some(false);
-            steering.autonomous = Some(true);
-            steering.excluded.insert("AB".repeat(16));
-        });
+        assert!(
+            ctx.update_session_steering(|steering| {
+                steering.switch = Some(false);
+                steering.autonomous = Some(true);
+                steering.excluded.insert("AB".repeat(16));
+            })
+            .unwrap()
+        );
         let snap = ctx.mesh_snapshot(TurnState::idle_now());
 
         assert!(!snap.steering.switch_on);

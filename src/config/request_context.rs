@@ -311,19 +311,20 @@ pub fn mesh_tools_available(app: &AppConfig, mesh: &MeshSlot) -> bool {
     app.function_calling_support && app.mesh.enabled && mesh.get().is_some()
 }
 
-fn canonical_exclusions(excluded: &BTreeSet<String>) -> BTreeSet<String> {
-    excluded
+/// The canonical hashes among `excluded`, and the entries that are not hashes.
+fn canonical_exclusions(excluded: &BTreeSet<String>) -> (BTreeSet<String>, Vec<&str>) {
+    let mut rejected = Vec::new();
+    let hashes = excluded
         .iter()
         .filter_map(|entry| {
             let hash = canonical_hash(entry);
             if hash.is_none() {
-                warn!(
-                    "Ignoring the steering exclusion {entry:?}: it is not a 32-hex identity hash."
-                );
+                rejected.push(entry.as_str());
             }
             hash
         })
-        .collect()
+        .collect();
+    (hashes, rejected)
 }
 
 fn check_builtin_session_name(agent: &Agent, name: Option<&str>) -> Result<()> {
@@ -2047,18 +2048,28 @@ impl RequestContext {
     }
 
     /// Canonical identity hashes only, so they compare the way the trust store's
-    /// exclusions do; a hand-edited entry that is not a hash is logged and left out.
+    /// exclusions do; a hand-edited entry that is not a hash is left out and logged
+    /// once per session.
     pub fn session_exclusions(&self) -> BTreeSet<String> {
-        self.session
-            .as_ref()
-            .and_then(Session::steering)
-            .map(|steering| canonical_exclusions(&steering.excluded))
-            .unwrap_or_default()
+        let Some(session) = self.session.as_ref() else {
+            return BTreeSet::new();
+        };
+        let Some(steering) = session.steering() else {
+            return BTreeSet::new();
+        };
+        let (hashes, rejected) = canonical_exclusions(&steering.excluded);
+        if !rejected.is_empty() && session.first_exclusion_warning() {
+            warn!(
+                "Ignoring the steering exclusions {rejected:?}: they are not 32-hex identity hashes."
+            );
+        }
+        hashes
     }
 
     /// The one writer of the session's steering settings. Exclusions are stored as
-    /// canonical hashes, a non-hash is dropped, and settings left all unset remove the
-    /// session's `steering` key. `false` only when there is no session.
+    /// canonical hashes, and settings left all unset remove the session's `steering`
+    /// key. `Ok(false)` when there is no session; an error, with the session untouched,
+    /// when `f` leaves an exclusion that is not a hash.
     #[cfg_attr(
         not(test),
         expect(
@@ -2066,15 +2077,24 @@ impl RequestContext {
             reason = "no command edits the session's steering settings yet"
         )
     )]
-    pub fn update_session_steering(&mut self, f: impl FnOnce(&mut SessionSteering)) -> bool {
+    pub fn update_session_steering(
+        &mut self,
+        f: impl FnOnce(&mut SessionSteering),
+    ) -> Result<bool> {
         let Some(session) = self.session.as_mut() else {
-            return false;
+            return Ok(false);
         };
         let mut steering = session.steering().cloned().unwrap_or_default();
         f(&mut steering);
-        steering.excluded = canonical_exclusions(&steering.excluded);
+        let (hashes, rejected) = canonical_exclusions(&steering.excluded);
+        if let Some(entry) = rejected.first() {
+            bail!(
+                "The steering exclusion {entry:?} is not a 32-hex identity hash; nothing was changed."
+            );
+        }
+        steering.excluded = hashes;
         session.set_steering((steering != SessionSteering::default()).then_some(steering));
-        true
+        Ok(true)
     }
 
     /// Records that `handle` was put before the model and tells the owner, once per
@@ -11562,10 +11582,34 @@ mod tests {
     }
 
     #[test]
+    fn a_non_hash_session_exclusion_is_reported_once_per_session() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        let steering = "  excluded:\n  - not-a-hash\n";
+        ctx.session = Some(session_with_steering(steering));
+        assert!(ctx.session_exclusions().is_empty());
+        assert!(ctx.session_exclusions().is_empty());
+        assert!(!ctx.session.as_ref().unwrap().first_exclusion_warning());
+
+        ctx.session = Some(session_with_steering(steering));
+        assert!(ctx.session.as_ref().unwrap().first_exclusion_warning());
+    }
+
+    #[test]
+    fn session_exclusions_spend_no_warning_on_a_clean_session() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering(&format!(
+            "  excluded:\n  - {}\n",
+            "ab".repeat(16)
+        )));
+        ctx.session_exclusions();
+        assert!(ctx.session.as_ref().unwrap().first_exclusion_warning());
+    }
+
+    #[test]
     fn update_session_steering_without_a_session_changes_nothing() {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
         let mut called = false;
-        assert!(!ctx.update_session_steering(|_| called = true));
+        assert!(!ctx.update_session_steering(|_| called = true).unwrap());
         assert!(!called);
     }
 
@@ -11574,10 +11618,13 @@ mod tests {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
         ctx.session = Some(Session::default());
 
-        assert!(ctx.update_session_steering(|_| {}));
+        assert!(ctx.update_session_steering(|_| {}).unwrap());
         assert!(!ctx.session.as_ref().unwrap().dirty());
 
-        assert!(ctx.update_session_steering(|steering| steering.switch = Some(false)));
+        assert!(
+            ctx.update_session_steering(|steering| steering.switch = Some(false))
+                .unwrap()
+        );
         assert!(ctx.session.as_ref().unwrap().dirty());
         assert!(!ctx.steering_switch());
     }
@@ -11588,23 +11635,57 @@ mod tests {
         ctx.session = Some(session_with_steering("  switch: false\n"));
         assert!(!ctx.session.as_ref().unwrap().dirty());
 
-        assert!(ctx.update_session_steering(|steering| steering.switch = Some(false)));
+        assert!(
+            ctx.update_session_steering(|steering| steering.switch = Some(false))
+                .unwrap()
+        );
 
         assert!(!ctx.session.as_ref().unwrap().dirty());
     }
 
     #[test]
-    fn update_session_steering_stores_canonical_hashes_and_drops_the_rest() {
+    fn update_session_steering_stores_canonical_hashes() {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
         ctx.session = Some(Session::default());
 
-        assert!(ctx.update_session_steering(|steering| {
-            steering.excluded.insert("AB".repeat(16));
-            steering.excluded.insert("not-a-hash".into());
-        }));
+        assert!(
+            ctx.update_session_steering(|steering| {
+                steering.excluded.insert("AB".repeat(16));
+                steering.excluded.insert("cd".repeat(16));
+            })
+            .unwrap()
+        );
 
         let stored = ctx.session.as_ref().unwrap().steering().unwrap();
-        assert_eq!(stored.excluded, BTreeSet::from(["ab".repeat(16)]));
+        assert_eq!(
+            stored.excluded,
+            BTreeSet::from(["ab".repeat(16), "cd".repeat(16)])
+        );
+    }
+
+    #[test]
+    fn update_session_steering_refuses_a_non_hash_exclusion_and_changes_nothing() {
+        let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
+        ctx.session = Some(session_with_steering(&format!(
+            "  autonomous: true\n  excluded:\n  - {}\n",
+            "ab".repeat(16)
+        )));
+        let before = ctx.session.as_ref().unwrap().steering().cloned();
+        let yaml_before = serde_yaml::to_string(ctx.session.as_ref().unwrap()).unwrap();
+
+        let err = ctx
+            .update_session_steering(|steering| {
+                steering.autonomous = Some(false);
+                steering.excluded.insert("CD".repeat(16));
+                steering.excluded.insert("not\na-hash".into());
+            })
+            .unwrap_err();
+
+        assert!(err.to_string().contains(r#""not\na-hash""#), "{err}");
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.steering().cloned(), before);
+        assert_eq!(serde_yaml::to_string(session).unwrap(), yaml_before);
+        assert!(!session.dirty());
     }
 
     #[test]
@@ -11612,7 +11693,10 @@ mod tests {
         let mut ctx = RequestContext::new(default_app_state(), WorkingMode::Cmd);
         ctx.session = Some(session_with_steering("  autonomous: true\n"));
 
-        assert!(ctx.update_session_steering(|steering| steering.autonomous = None));
+        assert!(
+            ctx.update_session_steering(|steering| steering.autonomous = None)
+                .unwrap()
+        );
 
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.steering(), None);

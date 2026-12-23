@@ -29,7 +29,7 @@ use std::fs::{OpenOptions, read_to_string, remove_file, rename};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 use uuid::Uuid;
 
@@ -474,6 +474,17 @@ pub enum SteeringSource {
     Config,
 }
 
+/// Set at most once, through a shared reference; a clone starts in the state it was
+/// cloned from.
+#[derive(Debug, Default)]
+struct WarnOnce(AtomicBool);
+
+impl Clone for WarnOnce {
+    fn clone(&self) -> Self {
+        Self(AtomicBool::new(self.0.load(Ordering::Relaxed)))
+    }
+}
+
 #[derive(Debug, Clone, Default, Deserialize, Serialize)]
 pub struct Session {
     #[serde(skip)]
@@ -637,6 +648,8 @@ pub struct Session {
     save_session_this_time: bool,
     #[serde(skip)]
     compressing: bool,
+    #[serde(skip)]
+    exclusion_warned: WarnOnce,
     #[serde(skip)]
     autoname: Option<AutoName>,
     #[serde(skip)]
@@ -953,6 +966,12 @@ impl Session {
             self.steering = value;
             self.dirty = true;
         }
+    }
+
+    /// True on the first call only, so a session read many times reports a bad
+    /// steering exclusion once.
+    pub fn first_exclusion_warning(&self) -> bool {
+        !self.exclusion_warned.0.swap(true, Ordering::Relaxed)
     }
 
     /// The id this session's mesh destination is derived from, minted lazily. Sessions that
