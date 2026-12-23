@@ -492,6 +492,11 @@ mod tests {
                 crate::mesh::envoy_sessions::ENVOY_SESSION_INDEX_VERSION,
                 1,
             ),
+            (
+                "WORK_STORE_VERSION",
+                crate::mesh::work::store::WORK_STORE_VERSION,
+                1,
+            ),
         ];
         for (name, version, pinned) in versions {
             assert_eq!(

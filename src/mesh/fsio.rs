@@ -1,7 +1,7 @@
 use crate::mesh::identity;
 use anyhow::{Context, Result, bail};
 use std::fs;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
@@ -67,6 +67,84 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
             Err(err).with_context(|| format!("Failed to read metadata of '{}'", path.display()))
         }
     }
+}
+
+/// Why `read_capped_nofollow` returned no bytes. A missing file is its own case so a
+/// store can load it as empty while refusing every other one.
+#[derive(Debug)]
+pub(crate) enum CappedReadError {
+    NotFound,
+    Symlink,
+    NotAFile,
+    TooLarge { cap: u64 },
+    Io(std::io::Error),
+}
+
+impl std::fmt::Display for CappedReadError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotFound => f.write_str("it does not exist"),
+            Self::Symlink => {
+                f.write_str("it is a symlink; mesh state is read only from regular files")
+            }
+            Self::NotAFile => f.write_str("it is not a regular file"),
+            Self::TooLarge { cap } => write!(f, "it is larger than the {cap}-byte limit"),
+            Self::Io(err) => write!(f, "{err}"),
+        }
+    }
+}
+
+impl std::error::Error for CappedReadError {}
+
+/// The whole of the regular file at `path`, refused rather than truncated past `cap`
+/// bytes, so memory stays bounded by the cap. A symlink at `path` is refused without
+/// being followed. On unix the open is non-blocking, so a FIFO planted at `path` is
+/// refused as not a regular file instead of hanging the open.
+pub(crate) fn read_capped_nofollow(path: &Path, cap: u64) -> Result<Vec<u8>, CappedReadError> {
+    let refused = |err: std::io::Error| {
+        #[cfg(unix)]
+        if err.raw_os_error() == Some(libc::ELOOP) {
+            return CappedReadError::Symlink;
+        }
+        if err.kind() == std::io::ErrorKind::NotFound {
+            CappedReadError::NotFound
+        } else {
+            CappedReadError::Io(err)
+        }
+    };
+    // Outside unix there is no O_NOFOLLOW, so the link is checked before the open; a
+    // link swapped in between the two is followed.
+    #[cfg(not(unix))]
+    if fs::symlink_metadata(path)
+        .map_err(refused)?
+        .file_type()
+        .is_symlink()
+    {
+        return Err(CappedReadError::Symlink);
+    }
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(path).map_err(refused)?;
+    let metadata = file.metadata().map_err(CappedReadError::Io)?;
+    if !metadata.is_file() {
+        return Err(CappedReadError::NotAFile);
+    }
+    if metadata.len() > cap {
+        return Err(CappedReadError::TooLarge { cap });
+    }
+    let mut bytes = Vec::new();
+    file.take(cap.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(CappedReadError::Io)?;
+    if bytes.len() as u64 > cap {
+        return Err(CappedReadError::TooLarge { cap });
+    }
+    Ok(bytes)
 }
 
 /// `dunce::canonicalize`, with the `\\?\` prefix that dunce keeps on a Windows path
@@ -252,6 +330,66 @@ mod tests {
                 .is_symlink()
         );
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 3, "no temp is left");
+    }
+
+    #[test]
+    fn read_capped_nofollow_reads_a_file_of_exactly_the_cap_and_refuses_one_byte_more() {
+        let tmp = TempDir::new("read-capped");
+        let path = tmp.path.join("state.json");
+        fs::write(&path, b"12345").unwrap();
+
+        assert_eq!(read_capped_nofollow(&path, 5).unwrap(), b"12345");
+        assert!(matches!(
+            read_capped_nofollow(&path, 4),
+            Err(CappedReadError::TooLarge { cap: 4 })
+        ));
+    }
+
+    #[test]
+    fn read_capped_nofollow_tells_a_missing_file_from_a_directory() {
+        let tmp = TempDir::new("read-capped-missing");
+
+        assert!(matches!(
+            read_capped_nofollow(&tmp.path.join("missing"), 5),
+            Err(CappedReadError::NotFound)
+        ));
+        // Windows will not open a directory as a file at all, so the refusal is the open's.
+        assert!(matches!(
+            read_capped_nofollow(&tmp.path, 5),
+            Err(CappedReadError::NotAFile | CappedReadError::Io(_))
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_nofollow_refuses_a_symlink_to_a_readable_file() {
+        let tmp = TempDir::new("read-capped-symlink");
+        let target = tmp.path.join("target");
+        fs::write(&target, b"secret").unwrap();
+        let linked = tmp.path.join("linked");
+        std::os::unix::fs::symlink(&target, &linked).unwrap();
+
+        assert!(matches!(
+            read_capped_nofollow(&linked, 100),
+            Err(CappedReadError::Symlink)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_capped_nofollow_refuses_a_fifo_without_waiting_for_a_writer() {
+        let tmp = TempDir::new("read-capped-fifo");
+        let fifo = tmp.path.join("pipe");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        assert!(matches!(
+            read_capped_nofollow(&fifo, 100),
+            Err(CappedReadError::NotAFile)
+        ));
     }
 
     #[test]
