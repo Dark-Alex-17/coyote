@@ -133,18 +133,6 @@ const PENDING: &[(&str, &str, &str, usize)] = &[
         TOOL_DECLARATION_PASS,
         3,
     ),
-    (
-        "src/function/mesh/handlers.rs",
-        "session hash",
-        TOOL_RESULT_PASS,
-        1,
-    ),
-    (
-        "src/function/mesh/results.rs",
-        "session hash",
-        TOOL_RESULT_PASS,
-        1,
-    ),
     ("src/mesh/access.rs", "announce", PEOPLE_PASS, 1),
     ("src/mesh/access.rs", "link", PEOPLE_PASS, 1),
     ("src/mesh/access.rs", "propagation node", PEOPLE_PASS, 4),
