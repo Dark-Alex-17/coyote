@@ -76,7 +76,11 @@ pub(crate) async fn ensure_group(
     if has_group(&engine.snapshot().await?, name) {
         return Ok(());
     }
-    engine.group_add(name, initial_parallel).await
+    match engine.group_add(name, initial_parallel).await {
+        Ok(()) => Ok(()),
+        Err(_) if has_group(&engine.snapshot().await?, name) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 #[cfg_attr(
@@ -214,6 +218,25 @@ mod tests {
         ensure_group(paths, "alice", 5).await.unwrap();
 
         assert_eq!(parallel_of(paths, "alice").await, Some(3));
+    }
+
+    #[tokio::test]
+    async fn overlapping_ensure_group_calls_for_one_new_group_all_succeed() {
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+
+        let results = tokio::join!(
+            ensure_group(paths, "alice", 2),
+            ensure_group(paths, "alice", 2),
+            ensure_group(paths, "alice", 2),
+            ensure_group(paths, "alice", 2),
+        );
+
+        results.0.unwrap();
+        results.1.unwrap();
+        results.2.unwrap();
+        results.3.unwrap();
+        assert_eq!(parallel_of(paths, "alice").await, Some(2));
     }
 
     #[tokio::test]
