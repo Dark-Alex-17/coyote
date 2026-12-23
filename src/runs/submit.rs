@@ -2,7 +2,7 @@
 //! input, and the request that queues it.
 
 use super::model::{RunEnv, RunId};
-use super::records::RunMeta;
+use super::records::{RunMeta, WorkerRunTag};
 use crate::cli::{Cli, RUNS_HELP_HEADING};
 use crate::config::Config;
 use crate::sandbox::SANDBOX_ENV_FLAG;
@@ -17,6 +17,7 @@ use clap::error::ErrorKind;
 use clap::{Arg, Command, CommandFactory, Parser};
 use is_terminal::IsTerminal;
 use path_absolutize::Absolutize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::io::{self, Read};
 use std::iter::Peekable;
@@ -67,6 +68,23 @@ fn filter_env(
     captured
 }
 
+/// Where a run's environment starts before `literal_env` is laid over it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum EnvBase {
+    #[default]
+    Submitter,
+    /// The run does not inherit the submitter's environment; only
+    /// `literal_env` and the deferred entries reach it.
+    Empty,
+}
+
+impl EnvBase {
+    pub(crate) fn is_submitter(&self) -> bool {
+        *self == Self::Submitter
+    }
+}
+
 /// A run to queue, everything but the submitter's environment, which is
 /// captured when the run is queued.
 pub(crate) struct SubmitRequest {
@@ -84,6 +102,7 @@ pub(crate) struct SubmitRequest {
     pub(crate) enqueue_at: Option<DateTime<Local>>,
     pub(crate) stashed: bool,
     pub(crate) start_immediately: bool,
+    pub(crate) env_base: EnvBase,
     /// `--run-env` values given as is. They reach the engine and are never
     /// written to the run's record.
     pub(crate) literal_env: BTreeMap<String, String>,
@@ -91,6 +110,7 @@ pub(crate) struct SubmitRequest {
     /// starts.
     pub(crate) deferred_env: Vec<String>,
     pub(crate) stdin: Option<Vec<u8>>,
+    pub(crate) worker: Option<WorkerRunTag>,
 }
 
 impl SubmitRequest {
@@ -155,9 +175,11 @@ impl SubmitRequest {
             enqueue_at: None,
             stashed: false,
             start_immediately: false,
+            env_base: meta.env_base,
             literal_env: BTreeMap::new(),
             deferred_env: meta.env.deferred.clone(),
             stdin,
+            worker: None,
         }
     }
 
@@ -204,9 +226,11 @@ impl SubmitRequest {
                 .transpose()?,
             stashed: cli.run_stashed,
             start_immediately: cli.run_immediate,
+            env_base: EnvBase::Submitter,
             literal_env,
             deferred_env,
             stdin,
+            worker: None,
         })
     }
 
@@ -225,8 +249,14 @@ impl SubmitRequest {
                 inherited: captured.stored.len(),
                 excluded: captured.excluded_names.clone(),
                 deferred: self.deferred_env.clone(),
+                literal_names: match self.env_base {
+                    EnvBase::Submitter => Vec::new(),
+                    EnvBase::Empty => self.literal_env.keys().cloned().collect(),
+                },
             },
+            env_base: self.env_base,
             submitter_pid: std::process::id(),
+            worker: self.worker.clone(),
         }
     }
 }
@@ -1060,6 +1090,49 @@ mod tests {
         assert_eq!(rebuilt.cwd, cwd());
         assert_eq!(rebuilt.stdin.as_deref(), Some(&b"piped\n"[..]));
         assert_eq!(rebuilt.meta(&captured), meta);
+    }
+
+    #[test]
+    fn a_cli_submit_inherits_the_submitter_env_and_carries_no_worker_tag() {
+        let request = request(&["--run", "hi"], None).unwrap();
+        let rebuilt = SubmitRequest::from_meta(&request.meta(&CapturedEnv::default()), None);
+
+        assert_eq!(request.env_base, EnvBase::Submitter);
+        assert_eq!(request.worker, None);
+        assert_eq!(rebuilt.env_base, EnvBase::Submitter);
+        assert_eq!(rebuilt.worker, None);
+    }
+
+    #[test]
+    fn the_meta_carries_the_worker_tag() {
+        let tag = WorkerRunTag {
+            task: "task-7".to_string(),
+            requester_label: "alice".to_string(),
+        };
+        let request = SubmitRequest {
+            worker: Some(tag.clone()),
+            ..request(&["--run", "hi"], None).unwrap()
+        };
+
+        assert_eq!(request.meta(&CapturedEnv::default()).worker, Some(tag));
+    }
+
+    #[test]
+    fn an_empty_base_meta_names_its_literals_and_a_resubmit_keeps_the_base() {
+        let request = SubmitRequest {
+            env_base: EnvBase::Empty,
+            ..request(&["--run", "--run-env", "MODE=literal-value", "hi"], None).unwrap()
+        };
+
+        let meta = request.meta(&CapturedEnv::default());
+
+        assert_eq!(meta.env_base, EnvBase::Empty);
+        assert_eq!(meta.env.literal_names, strings(&["MODE"]));
+        assert!(!serde_json::to_string(&meta).unwrap().contains("literal-value"));
+        assert_eq!(
+            SubmitRequest::from_meta(&meta, None).env_base,
+            EnvBase::Empty
+        );
     }
 
     #[test]

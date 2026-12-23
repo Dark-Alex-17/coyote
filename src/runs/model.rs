@@ -109,6 +109,11 @@ pub(crate) struct RunEnv {
     /// `NAME=cmd:...` and `NAME=vault:...` specs, resolved when the run
     /// starts.
     pub(crate) deferred: Vec<String>,
+    /// The names of the `--run-env` values given as is, kept only for a run
+    /// that does not inherit the submitter's environment: its wrapper
+    /// passes just these names, and the deferred ones, to the run child.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) literal_names: Vec<String>,
 }
 
 /// What a finished run child spent, from the same stats `--json` reports.

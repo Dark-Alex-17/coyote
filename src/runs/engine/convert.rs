@@ -140,6 +140,7 @@ mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
     use crate::runs::model::{RunEnv, RunUsage};
+    use crate::runs::submit::EnvBase;
     use chrono::{DateTime, Duration, Local, TimeZone};
     use pueue_lib::Group;
     use std::collections::HashMap;
@@ -453,8 +454,11 @@ mod tests {
                     inherited: 23,
                     excluded: vec!["ANTHROPIC_API_KEY".to_string()],
                     deferred: vec!["GH_TOKEN=cmd:gh auth token --user <account>".to_string()],
+                    literal_names: Vec::new(),
                 },
+                env_base: EnvBase::Submitter,
                 submitter_pid: 4242,
+                worker: None,
             },
         )
         .unwrap();

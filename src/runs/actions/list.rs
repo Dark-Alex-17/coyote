@@ -696,6 +696,7 @@ mod tests {
                 inherited: 23,
                 excluded: vec!["ANTHROPIC_API_KEY".to_string()],
                 deferred: vec!["GH_TOKEN=cmd:gh auth token".to_string()],
+                literal_names: Vec::new(),
             },
             usage: Some(RunUsage {
                 turns: 31,

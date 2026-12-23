@@ -8,7 +8,7 @@ use crate::runs::engine::{Engine, RunSignal};
 use crate::runs::format::SEPARATOR;
 use crate::runs::model::{RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
-use crate::runs::records;
+use crate::runs::records::{self, RunMeta};
 use crate::runs::submit::SubmitRequest;
 use anyhow::Result;
 use std::collections::HashSet;
@@ -350,6 +350,9 @@ async fn requeue(paths: &RunsPaths, run: &RunRecord) -> Result<Vec<Outcome>> {
             format!("run {id} has no record to rerun"),
         )]);
     };
+    if let Some(refusal) = worker_run_refusal(id, &meta) {
+        return Ok(vec![refusal]);
+    }
     let request = SubmitRequest {
         group: run.group.clone(),
         ..SubmitRequest::from_meta(&meta, records::read_stdin(paths, id)?)
@@ -364,6 +367,17 @@ async fn requeue(paths: &RunsPaths, run: &RunRecord) -> Result<Vec<Outcome>> {
         )],
         Err(refusals) => refusals,
     })
+}
+
+fn worker_run_refusal(id: RunId, meta: &RunMeta) -> Option<Outcome> {
+    let tag = meta.worker.as_ref()?;
+    Some(refused(
+        id,
+        format!(
+            "run {id} is a worker run (task {}); the worker owns its runs, so it cannot be rerun here",
+            tag.task
+        ),
+    ))
 }
 
 /// Removes runs that are not running or paused, with their records and
@@ -771,8 +785,23 @@ mod tests {
     use super::*;
     #[cfg(unix)]
     use crate::mesh::test_support::TempDir;
+    use crate::runs::actions::tests::record_test_daemon_version;
+    use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::test_support::record;
     use crate::runs::model::{GroupStatus, RunGroup};
+    use crate::runs::records::WorkerRunTag;
+    use crate::testing::TestConfigDirGuard;
+    use serial_test::serial;
+
+    fn worker_meta(task: &str) -> RunMeta {
+        RunMeta {
+            worker: Some(WorkerRunTag {
+                task: task.to_string(),
+                requester_label: "alice".to_string(),
+            }),
+            ..RunMeta::default()
+        }
+    }
 
     #[cfg(unix)]
     #[test]
@@ -876,6 +905,73 @@ mod tests {
             unique(vec![RunId(3), RunId(1), RunId(3), RunId(2), RunId(1)]),
             vec![RunId(3), RunId(1), RunId(2)]
         );
+    }
+
+    #[test]
+    fn a_worker_run_is_refused_a_rerun_and_names_its_task_but_not_its_requester() {
+        let refusal = worker_run_refusal(RunId(7), &worker_meta("task-9")).unwrap();
+
+        assert_eq!(
+            refusal,
+            refused(
+                RunId(7),
+                "run 7 is a worker run (task task-9); the worker owns its runs, so it cannot be rerun here"
+                    .to_string()
+            )
+        );
+        assert!(!refusal.message.contains("alice"), "{}", refusal.message);
+        assert_eq!(worker_run_refusal(RunId(7), &RunMeta::default()), None);
+    }
+
+    /// The default group is paused so the rerun stays queued rather than
+    /// starting the test binary as a run.
+    #[tokio::test]
+    #[serial]
+    async fn a_rerun_refuses_the_worker_run_and_queues_the_other() {
+        let _config = TestConfigDirGuard::new("runs-rerun-worker");
+        let daemon = TestDaemon::start().await;
+        let paths = daemon.paths();
+        let tagged = records::allocate_id(paths).unwrap();
+        let untagged = records::allocate_id(paths).unwrap();
+        for (id, meta) in [
+            (tagged, worker_meta("task-9")),
+            (untagged, RunMeta::default()),
+        ] {
+            records::write_meta(
+                paths,
+                id,
+                &RunMeta {
+                    prompt: Some("hi".to_string()),
+                    cwd: paths.dir().to_path_buf(),
+                    ..meta
+                },
+            )
+            .unwrap();
+            daemon
+                .add_stashed(&[("COYOTE_RUN_ID", &id.to_string())])
+                .await;
+        }
+        let mut engine = Engine::connect(paths).await.unwrap();
+        engine.pause_group("default").await.unwrap();
+        record_test_daemon_version(paths);
+
+        let report = rerun(&mut engine, paths, vec![tagged, untagged])
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcomes.len(), 2, "{report:?}");
+        assert_eq!(report.outcomes[0].id, Some(tagged));
+        assert_eq!(report.outcomes[0].kind, OutcomeKind::Refused);
+        assert_eq!(report.outcomes[1].id, Some(untagged));
+        assert_eq!(report.outcomes[1].kind, OutcomeKind::Ok, "{report:?}");
+        let snapshot = engine.snapshot().await.unwrap();
+        let reruns: Vec<Option<RunId>> = snapshot
+            .runs
+            .iter()
+            .filter(|run| run.id != tagged && run.id != untagged)
+            .map(|run| records::read_meta(paths, run.id).unwrap().unwrap().rerun_of)
+            .collect();
+        assert_eq!(reruns, vec![Some(untagged)]);
     }
 
     #[test]
