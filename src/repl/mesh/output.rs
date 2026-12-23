@@ -198,7 +198,7 @@ pub(crate) struct Pick<'a> {
 /// failing prompter are errors, so the command stops. With no terminal on stdin the
 /// verb's usage is printed and nothing is asked, which keeps a script that leaves the
 /// argument off seeing what it always saw.
-#[cfg_attr( // TASK-1406 removes this when .mesh connect calls it
+#[cfg_attr(
     not(test),
     expect(dead_code, reason = "the first picker verb calls it")
 )]
