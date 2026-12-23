@@ -47,21 +47,10 @@ pub(crate) trait EnvoySink: Send + Sync {
     fn has_room(&self) -> bool {
         true
     }
-    /// Whether a live run took the human answer `text` for `id`. Only the default
-    /// `answer_closed` asks it, for a sink that does not take the token itself.
-    fn answer(&self, _id: &str, _text: &str) -> bool {
-        false
-    }
     /// A human answer `text` for the question `closed` already took out of the store.
     /// A live run holding that question takes the token and sends the answer under it;
     /// `Err` hands the token back untouched, and the caller sends.
-    fn answer_closed(&self, closed: ClosedQuestion, text: &str) -> Result<(), ClosedQuestion> {
-        if !self.answer(&closed.record().id, text) {
-            return Err(closed);
-        }
-        closed.settle();
-        Ok(())
-    }
+    fn answer_closed(&self, closed: ClosedQuestion, text: &str) -> Result<(), ClosedQuestion>;
     /// Whether a live run is holding on the human's answer to `id`. Consumes nothing:
     /// an answer that cannot go through the run (one carrying a file) is refused while
     /// the hold stands, so the run's own lapsed reply never follows it to the peer.

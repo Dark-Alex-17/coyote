@@ -2172,8 +2172,8 @@ async fn a_refused_offer_releases_with_the_held_queue_unlocked() {
             Err(PeerRefusal::capacity(RefusalReason::EnvoyBusy))
         }
 
-        fn answer(&self, _: &str, _: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _: &str) -> bool {
@@ -2259,8 +2259,8 @@ async fn held_count_matches_the_parked_queues_through_park_dispatch_and_file() {
             Ok(())
         }
 
-        fn answer(&self, _: &str, _: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _: &str) -> bool {
@@ -2403,8 +2403,8 @@ impl EnvoySink for PlaceKeepingEnvoy {
         Ok(())
     }
 
-    fn answer(&self, _: &str, _: &str) -> bool {
-        false
+    fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+        Err(closed)
     }
 
     fn holds(&self, _: &str) -> bool {
@@ -2564,8 +2564,8 @@ async fn the_admission_gate_is_held_across_a_parked_messages_move_into_the_queue
             self.waiting.load(Ordering::SeqCst)
         }
 
-        fn answer(&self, _: &str, _: &str) -> bool {
-            false
+        fn answer_closed(&self, closed: ClosedQuestion, _: &str) -> Result<(), ClosedQuestion> {
+            Err(closed)
         }
 
         fn holds(&self, _: &str) -> bool {

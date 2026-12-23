@@ -2366,8 +2366,8 @@ impl EnvoySink for FullEnvoy {
         false
     }
 
-    fn answer(&self, _id: &str, _text: &str) -> bool {
-        false
+    fn answer_closed(&self, closed: ClosedQuestion, _text: &str) -> Result<(), ClosedQuestion> {
+        Err(closed)
     }
 
     fn holds(&self, _id: &str) -> bool {
