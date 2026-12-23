@@ -2647,6 +2647,7 @@ fn a_send_that_may_have_arrived_tells_the_model_not_to_send_it_again_yet() {
 fn send_errors_carry_a_snake_case_kind_and_the_core_text() {
     let err = SendError::NotTrusted {
         destination: hex_lower(&[0xab; 16]),
+        heard: true,
     };
     let value = send_error(&err);
     assert_eq!(value["status"], "error");
@@ -10886,6 +10887,14 @@ mod with_a_node {
                 );
                 let message = result["message"].as_str().unwrap_or_default();
                 assert!(!message.is_empty(), "{tool} {to}: {result}");
+                if to == never_seen && tool != "request_access" {
+                    assert!(
+                        message.contains(
+                            "has not been heard on the mesh yet; once it shows in `.mesh people list`"
+                        ),
+                        "an unheard session is offered the trust verb once heard: {tool} {to}: {result}"
+                    );
+                }
                 if expected == "not_trusted" {
                     assert!(
                         message.contains(".mesh access trust"),
@@ -10901,6 +10910,29 @@ mod with_a_node {
             ctx.app.mesh.correlations().list()
         );
 
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A peer value that is not a session hash names no session that could be heard,
+    /// so the refusal does not tell the model to wait until it has been. The tools turn
+    /// such a value away before the trust gate, so the gate is called directly.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_trust_gate_gives_a_value_that_is_not_a_hash_no_not_heard_advice() {
+        let _guard = TestConfigDirGuard::new("mesh-tool-not-a-hash");
+        let started = started_runtime("mesh-tool-not-a-hash").await;
+        let ctx = plain_ctx();
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+        let Err(refused) = trusted_peer(&started.runtime, "not-a-hash").await else {
+            panic!("a value that is not a hash was let through");
+        };
+
+        assert_eq!(refused["kind"], "not_trusted", "{refused}");
+        let message = refused["message"].as_str().unwrap_or_default();
+        assert!(message.contains("not-a-hash"), "{refused}");
+        assert!(!message.contains("has not been heard"), "{refused}");
         assert!(ctx.app.mesh.stop().await.unwrap());
         started.relay_handle.abort();
     }
@@ -11666,6 +11698,118 @@ mod with_a_node {
             assert!(ctx.app.mesh.stop().await.unwrap());
             slot_a.stop().await.unwrap();
             relay.stop().await;
+        }
+
+        /// Two sessions of yours on one cache dir, trusted to each other only by the
+        /// self-trust seed, where A's row for B has aged out. The registry lists B as
+        /// running, so a model's send from A asks the network for B once and reaches it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn mesh_send_reaches_an_unheard_own_session_the_registry_lists_as_running() {
+            use crate::config::Session;
+            use crate::mesh::test_support::{
+                TempDir, TransportRelay, closed_port, rnsd_config, wait_for_peer,
+            };
+            use crate::mesh::{MeshRuntime, NodeOptions, PEER_TTL};
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-own-session-unheard");
+            let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
+            let tmp = TempDir::new("mesh-tool-own-session-unheard");
+            let start_as = |name: &str| {
+                let mut session = Session::default();
+                session.set_name(name.to_string());
+                let config = rnsd_config(relay.port);
+                let paths = mesh_paths(&tmp);
+                async move {
+                    MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
+                        .await
+                        .unwrap()
+                }
+            };
+            let a = start_as("a").await;
+            let b = start_as("b").await;
+            let to_a = a.current_destination_hash();
+            let to_b = b.current_destination_hash();
+            wait_for_peer(&a, &to_b).await;
+            wait_for_peer(&b, &to_a).await;
+            assert_eq!(
+                a.peers().sweep(SystemTime::now() + PEER_TTL),
+                std::slice::from_ref(&to_b)
+            );
+            assert!(a.peers().get(&to_b).is_none(), "A has no row for B");
+            assert!(
+                a.own_sessions().contains_key(&to_b),
+                "{:?}",
+                a.own_sessions()
+            );
+            let slot_b = Arc::new(MeshSlot::default());
+            slot_b.install(b.clone()).unwrap();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(a.clone()).unwrap();
+
+            let (sent, _) = call(
+                &mut ctx,
+                "send",
+                &json!({"to": to_b, "message": "to my other session"}),
+            )
+            .await;
+            assert_eq!(sent["status"], "sent", "{sent}");
+            assert!(
+                a.peers().get(&to_b).is_some(),
+                "the send's path request filed B's row"
+            );
+            wait_until("B's inbox to hold A's message", || {
+                slot_b.peer_inbox().len() > 0
+            })
+            .await;
+            let (delivered, _) = slot_b.peer_inbox().drain();
+            let messages: Vec<_> = delivered
+                .iter()
+                .filter_map(|envelope| match &envelope.payload {
+                    EnvelopePayload::Peer(message) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(messages.len(), 1, "{delivered:?}");
+            assert_eq!(messages[0].content, "to my other session");
+            assert_eq!(messages[0].source_destination, to_a);
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            slot_b.stop().await.unwrap();
+            relay.stop().await;
+        }
+
+        /// The registry bounds what the self-trust seed lets a model ask for: send and
+        /// ask to an unheard destination it does not list as running are refused at
+        /// once, with nothing asked of the network.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn a_model_send_to_an_unheard_session_the_registry_does_not_list_asks_nothing() {
+            let _guard = TestConfigDirGuard::new("mesh-tool-own-session-unlisted");
+            let started = started_runtime("mesh-tool-own-session-unlisted").await;
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let runtime = started.runtime.clone();
+            let unheard = hex_lower(&[0x6d; 16]);
+            assert!(!runtime.own_sessions().contains_key(&unheard));
+
+            for tool in ["send", "ask"] {
+                let (refused, waited) = call(
+                    &mut ctx,
+                    tool,
+                    &json!({"to": unheard, "message": "anyone there?"}),
+                )
+                .await;
+                assert_eq!(refused["kind"], "not_trusted", "{tool}: {refused}");
+                assert!(
+                    waited < Duration::from_secs(1),
+                    "{tool} asked the network: {waited:?}"
+                );
+                assert!(runtime.peers().get(&unheard).is_none(), "{tool}");
+            }
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            started.relay_handle.abort();
         }
 
         /// `mesh__ask` and `mesh__fetch` to an unheard instance of a trusted identity

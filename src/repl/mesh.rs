@@ -1153,6 +1153,7 @@ mod peer_side_refusal_tests {
         let untrusted = quoted_send_failure(
             SendError::NotTrusted {
                 destination: destination.clone(),
+                heard: true,
             }
             .into(),
             "Ann / laptop",

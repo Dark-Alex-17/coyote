@@ -227,7 +227,8 @@ struct CurrentIds {
 pub(crate) enum AskPolicy {
     /// A model's tool call: the network is asked only when
     /// `TrustStore::may_be_asked_for` allows it, meaning a grant could cover the
-    /// destination, so a model cannot send path requests at will.
+    /// destination, or, through `MeshRuntime::ask_refusal`, when it is one of your own
+    /// running sessions, so a model cannot send path requests at will.
     ModelCalled,
     /// A command the user typed: the network is asked unless the trust list denies the
     /// destination outright, whatever identity answers for it.
@@ -827,9 +828,24 @@ impl MeshRuntime {
         if let Some(record) = self.listed_peer(destination) {
             return Ok(Some(record));
         }
-        match policy.ask_refusal(&self.trust(), destination) {
+        match self.ask_refusal(policy, destination) {
             Some(refusal) => Err(RowRefusal::Unasked(refusal)),
             None => Ok(None),
+        }
+    }
+
+    /// `AskPolicy::ask_refusal`, except that a model may also ask for one of your own
+    /// sessions the registry lists as running: that set is bounded, so the self-trust
+    /// seed still cannot send path requests for arbitrary destinations.
+    pub(crate) fn ask_refusal(&self, policy: AskPolicy, destination: &str) -> Option<AskRefusal> {
+        match policy.ask_refusal(&self.trust(), destination) {
+            Some(AskRefusal::NoGrant)
+                if policy == AskPolicy::ModelCalled
+                    && self.own_sessions().contains_key(destination) =>
+            {
+                None
+            }
+            refusal => refusal,
         }
     }
 
@@ -1137,13 +1153,14 @@ impl MeshRuntime {
     /// attached: a file carried by reference is first lent to the peer as a one-off grant
     /// under the message's id, so the peer may fetch it once within the default TTL. A
     /// send that then fails takes the grant back: the peer never heard of the file. A
-    /// message with no reference part is sent as it is. `first_contact` is passed on to
-    /// `send_peer_foreground`.
+    /// message with no reference part is sent as it is. `first_contact` and
+    /// `proven_identity` are passed on to `send_peer_foreground`.
     pub(crate) async fn send_peer_lending_reference(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
         first_contact: bool,
+        proven_identity: Option<&str>,
     ) -> Result<SendOutcome> {
         let references: Vec<String> = message
             .parts
@@ -1167,7 +1184,7 @@ impl MeshRuntime {
             )?;
         }
         match self
-            .send_peer_foreground(destination_hex, message, first_contact)
+            .send_peer_foreground(destination_hex, message, first_contact, proven_identity)
             .await
         {
             Ok(outcome) => Ok(outcome),

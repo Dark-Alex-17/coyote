@@ -1171,7 +1171,7 @@ mod loopback {
             let sent = live
                 .pair
                 .node_a
-                .send_peer_lending_reference(&live.b_hex, &lending("m-1"), first_contact)
+                .send_peer_lending_reference(&live.b_hex, &lending("m-1"), first_contact, None)
                 .await
                 .unwrap();
 
@@ -1204,7 +1204,7 @@ mod loopback {
             let err = live
                 .pair
                 .node_a
-                .send_peer_lending_reference(&live.b_hex, &lending("m-2"), first_contact)
+                .send_peer_lending_reference(&live.b_hex, &lending("m-2"), first_contact, None)
                 .await
                 .unwrap_err()
                 .to_string();
