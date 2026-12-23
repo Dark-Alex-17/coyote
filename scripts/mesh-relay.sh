@@ -45,14 +45,14 @@ LAUNCHD_UNLOAD_STEPS=$((LAUNCHD_UNLOAD_SECS * 4))
 ETC_RNS_DIR="${COYOTE_MESH_ETC_RETICULUM:-/etc/reticulum}"
 
 usage() {
-  echo "coyote mesh relay setup (Linux/macOS): install rnsd, write its config, run it as a user service"
+  echo "coyote mesh relay setup (Linux/macOS): install rnsd, the mesh service, write its config, and run it as a user service"
   echo
   echo "Options:"
-  echo "  --relay <host:port>     Also dial your team's relay (TCPClientInterface)"
+  echo "  --relay <host:port>     Also connect to your team's relay"
   echo "  --version <X>           rns version to install (default: ${DEFAULT_RNS_SPEC#rns==})"
-  echo "  --bin-dir <dir>         Where the rnsd command goes (default: /usr/local/bin or ~/.local/bin)"
+  echo "  --bin-dir <dir>         Where the mesh service command goes (default: /usr/local/bin or ~/.local/bin)"
   echo "  --no-service            Skip the user service"
-  echo "  --keep-rnsd             Keep an older rnsd that is already installed instead of upgrading it to the pinned version"
+  echo "  --keep-rnsd             Keep an older mesh service that is already installed instead of upgrading it to the pinned version"
   echo "  --dry-run               Print the plan and write nothing"
   echo "  --allow-root            Permit running as root"
   echo "  -h, --help              Show help"
@@ -129,7 +129,7 @@ detect_os() {
 
 refuse_root() {
   if [[ "$(id -u)" -eq 0 && "$ALLOW_ROOT" -eq 0 ]]; then
-    err "running as root is a usage error: rnsd, its config and its service belong to your user. Re-run without sudo, or pass --allow-root."
+    err "running as root is a usage error: the mesh service, its config and its user service belong to your user. Re-run without sudo, or pass --allow-root."
     exit 1
   fi
 }
@@ -142,14 +142,14 @@ resolve_paths() {
   RNS_DIR_SYSTEM=0
   if [[ -f "$ETC_RNS_DIR/config" ]]; then
     RNS_DIR="$ETC_RNS_DIR"
-    RNS_DIR_REASON="rnsd reads $ETC_RNS_DIR because it holds a config"
+    RNS_DIR_REASON="the mesh service reads $ETC_RNS_DIR because it holds a config"
     RNS_DIR_SYSTEM=1
   elif [[ -f "$HOME/.config/reticulum/config" ]]; then
     RNS_DIR="$HOME/.config/reticulum"
-    RNS_DIR_REASON="rnsd reads $HOME/.config/reticulum because it already holds a config"
+    RNS_DIR_REASON="the mesh service reads $HOME/.config/reticulum because it already holds a config"
   else
     RNS_DIR="$HOME/.reticulum"
-    RNS_DIR_REASON="rnsd reads $HOME/.reticulum (no config under $ETC_RNS_DIR or $HOME/.config/reticulum)"
+    RNS_DIR_REASON="the mesh service reads $HOME/.reticulum (no config under $ETC_RNS_DIR or $HOME/.config/reticulum)"
   fi
   RNS_CONFIG="$RNS_DIR/config"
 
@@ -217,7 +217,7 @@ choose_rung() {
     if [[ -n "$PYTHON" ]]; then
       INSTALL_RUNG="venv"
     else
-      err "no way to install rnsd: need uv, pipx, or python3 >= 3.9 (e.g. 'curl -LsSf https://astral.sh/uv/install.sh | sh', or apt/brew install python3)"
+      err "no way to install the mesh service: need uv, pipx, or python3 >= 3.9 (e.g. 'curl -LsSf https://astral.sh/uv/install.sh | sh', or apt/brew install python3)"
       exit 2
     fi
   fi
@@ -324,7 +324,7 @@ inspect_existing_rnsd() {
   EXISTING_VERSION="$(rnsd_version_of "$EXISTING_RNSD")"
   if [[ -z "$EXISTING_VERSION" ]]; then return 0; fi
   if [[ ! "$PIN_VERSION" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
-    log "Version: $RNS_SPEC is not X.Y.Z, so the installed rnsd $EXISTING_VERSION is kept as is"
+    log "Version: $RNS_SPEC is not X.Y.Z, so the installed mesh service $EXISTING_VERSION is kept as is"
     return 0
   fi
   VERSION_VERDICT="$(version_verdict "$EXISTING_VERSION" "$PIN_VERSION")"
@@ -337,13 +337,13 @@ describe_present() {
   case "$VERSION_VERDICT" in
     older)
       if [[ "$KEEP_RNSD" -eq 1 ]]; then
-        echo "reuse $EXISTING_RNSD (already works; rnsd $EXISTING_VERSION kept by --keep-rnsd, the pin is $PIN_VERSION)"
+        echo "reuse $EXISTING_RNSD (already works; mesh service $EXISTING_VERSION kept by --keep-rnsd, the pin is $PIN_VERSION)"
       elif [[ "$RNSD_OWNER" == "unknown" ]]; then
-        echo "reuse $EXISTING_RNSD (already works; rnsd $EXISTING_VERSION is older than the pin $PIN_VERSION and its installer is unknown; upgrade it yourself or pass --keep-rnsd)"
+        echo "reuse $EXISTING_RNSD (already works; mesh service $EXISTING_VERSION is older than the pin $PIN_VERSION and its installer is unknown; upgrade it yourself or pass --keep-rnsd)"
       else
-        echo "upgrade rnsd $EXISTING_VERSION -> $PIN_VERSION via $(upgrade_command)"
+        echo "upgrade the mesh service $EXISTING_VERSION -> $PIN_VERSION via $(upgrade_command)"
       fi;;
-    newer) echo "reuse $EXISTING_RNSD (already works; rnsd $EXISTING_VERSION is newer than the version this script was tested with, $PIN_VERSION)";;
+    newer) echo "reuse $EXISTING_RNSD (already works; mesh service $EXISTING_VERSION is newer than the version this script was tested with, $PIN_VERSION)";;
     *) echo "reuse $EXISTING_RNSD (already works)";;
   esac
 }
@@ -397,19 +397,19 @@ upgrade_or_warn() {
     older)
       if [[ "$KEEP_RNSD" -eq 1 ]]; then return 0; fi
       if [[ "$RNSD_OWNER" == "unknown" ]]; then
-        log "WARNING: rnsd $EXISTING_VERSION at $EXISTING_RNSD is older than the pinned $PIN_VERSION and this script cannot tell what installed it; upgrade it yourself (for example: uv tool install --force --python 3.12 \"$RNS_SPEC\" or pipx install --force \"$RNS_SPEC\") and re-run, or pass --keep-rnsd"
+        log "WARNING: the mesh service $EXISTING_VERSION at $EXISTING_RNSD is older than the pinned $PIN_VERSION and this script cannot tell what installed it; upgrade it yourself (for example: uv tool install --force --python 3.12 \"$RNS_SPEC\" or pipx install --force \"$RNS_SPEC\") and re-run, or pass --keep-rnsd"
         return 0
       fi
-      log "Upgrading rnsd $EXISTING_VERSION -> $PIN_VERSION with $RNSD_OWNER"
+      log "Upgrading the mesh service $EXISTING_VERSION -> $PIN_VERSION with $RNSD_OWNER"
       if ! run_upgrade; then err "$RNSD_OWNER upgrade failed"; exit 2; fi
       after="$(rnsd_version_of "$EXISTING_RNSD")"
       # An empty $after (no X.Y.Z at all) is left to the --version check after install.
       if [[ -n "$after" && "$(version_verdict "$after" "$PIN_VERSION")" == "older" ]]; then
-        log "WARNING: rnsd still reports $after after the upgrade; check that $EXISTING_RNSD is the binary $RNSD_OWNER manages"
+        log "WARNING: the mesh service still reports $after after the upgrade; check that $EXISTING_RNSD is the binary $RNSD_OWNER manages"
       fi
       ;;
     newer)
-      log "WARNING: rnsd $EXISTING_VERSION is newer than the version this script was tested with ($PIN_VERSION); continuing"
+      log "WARNING: the mesh service $EXISTING_VERSION is newer than the version this script was tested with ($PIN_VERSION); continuing"
       ;;
   esac
 }
@@ -418,7 +418,7 @@ install_rnsd() {
   local real="" found=""
   case "$INSTALL_RUNG" in
     present)
-      log "rnsd already installed: $EXISTING_RNSD"
+      log "Mesh service already installed: $EXISTING_RNSD"
       upgrade_or_warn
       link_rnsd "$EXISTING_RNSD"
       ;;
@@ -467,7 +467,7 @@ install_rnsd() {
     err "$RNSD --version failed after install"
     exit 2
   fi
-  log "rnsd ready: $RNSD ($("$RNSD" --version 2>/dev/null | head -n 1))"
+  log "Mesh service ready: $("$RNSD" --version 2>/dev/null | head -n 1) at $RNSD"
 
   case ":$PATH:" in
     *":${BIN_DIR}:"*) ;;
@@ -565,9 +565,9 @@ EOF
 }
 
 firewall_warning() {
-  local sentence="Firewall: AutoInterface listens for LAN peers, and with enable_transport this rnsd forwards traffic for any Reticulum peer on the LAN (and on to the Team Relay when one is configured)."
+  local sentence="Firewall: the mesh service listens for sessions on the local network and forwards traffic for other sessions there (and on to the team relay when one is set)."
   if [[ "$OS" == "darwin" ]]; then
-    log "$sentence macOS will ask whether python/rnsd may accept incoming connections; allow it or discovery of LAN hosts will not work."
+    log "$sentence macOS will ask whether python/rnsd may accept incoming connections; allow it, or sessions on the local network cannot find each other."
   else
     log "$sentence"
   fi
@@ -685,7 +685,7 @@ stop_unless_config_serves_coyote() {
     if [[ -n "$gap" ]]; then gap="$gap and enable_transport is off"; else gap="has enable_transport off"; fi
   fi
   if [[ -z "$gap" ]]; then return 0; fi
-  err "Your Reticulum config at $RNS_CONFIG $gap, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again."
+  err "Your mesh service config at $RNS_CONFIG $gap, so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again."
   exit 2
 }
 
@@ -745,7 +745,7 @@ add_team_relay() {
   local text
   text="$(config_without_team_relay)"$'\n\n'"$(team_relay_text)"
   if [[ "$text" == "$(cat "$RNS_CONFIG")" ]]; then
-    log "$RNS_CONFIG already dials $RELAY_HOST:$RELAY_PORT as its [[Team Relay]]; not touched"
+    log "$RNS_CONFIG already connects to $RELAY_HOST:$RELAY_PORT as its [[Team Relay]]; not touched"
     return 0
   fi
   if [[ "$DRY_RUN" -eq 1 ]]; then
@@ -775,12 +775,11 @@ write_config() {
       return 0
     fi
     if [[ "$own" -eq 1 ]]; then
-      # The config this script wrote: nothing to merge, so no stanzas to print.
       log "$RNS_CONFIG is the one this script wrote (already there); not touched"
       if [[ "$CONFIG_PUBLIC_DIALS" -gt 0 ]]; then
-        local own_nodes="nodes"
-        if [[ "$CONFIG_PUBLIC_DIALS" -eq 1 ]]; then own_nodes="node"; fi
-        log "Note: this config also dials $CONFIG_PUBLIC_DIALS public Reticulum $own_nodes; your announces reach them, with mesh.display_name when it is set."
+        local own_nodes="relays"
+        if [[ "$CONFIG_PUBLIC_DIALS" -eq 1 ]]; then own_nodes="relay"; fi
+        log "Note: this config also connects to $CONFIG_PUBLIC_DIALS public $own_nodes; they see your sessions online, with mesh.display_name when it is set."
       fi
       if config_enables_autointerface; then firewall_warning; fi
       return 0
@@ -791,9 +790,9 @@ write_config() {
     interfaces_text
     echo
     if [[ "$CONFIG_PUBLIC_DIALS" -gt 0 ]]; then
-      local nodes="nodes"
-      if [[ "$CONFIG_PUBLIC_DIALS" -eq 1 ]]; then nodes="node"; fi
-      log "Note: this config also dials $CONFIG_PUBLIC_DIALS public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set."
+      local nodes="relays"
+      if [[ "$CONFIG_PUBLIC_DIALS" -eq 1 ]]; then nodes="relay"; fi
+      log "Note: this config also connects to $CONFIG_PUBLIC_DIALS public $nodes; they see your sessions online, with mesh.display_name when it is set."
     fi
     stop_unless_config_serves_coyote
     if config_enables_autointerface; then firewall_warning; fi
@@ -821,7 +820,7 @@ write_config() {
 }
 
 firewall_pointer_darwin() {
-  log "If macOS asks whether Python may accept incoming connections, allow it, or the LAN interface stays silent (AutoInterface: 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected."
+  log "If macOS asks whether Python may accept incoming connections, allow it, or sessions on the local network cannot find each other (the mesh service logs 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected."
 }
 
 systemd_unit_text() {
@@ -915,7 +914,7 @@ port_open() {
 # log file on macOS; on Linux the journal is the log.
 readiness_diagnostics() {
   local source="$1" reported=""
-  log "The service starts rnsd with --config $RNS_DIR, so it read $RNS_CONFIG"
+  log "The mesh service runs with --config $RNS_DIR, so it read $RNS_CONFIG"
   if [[ "$OS" == "linux" ]]; then
     if ! command -v journalctl >/dev/null 2>&1; then
       log "journalctl is not on PATH; read the service log with: $source"
@@ -931,24 +930,24 @@ readiness_diagnostics() {
     reported="$(grep 'Configuration loaded from' "$source" | tail -n 1 || true)"
   fi
   if [[ -n "$reported" ]]; then
-    log "The daemon reported: $reported"
+    log "The mesh service reported: $reported"
   fi
 }
 
 wait_ready() {
   local waited=0
-  log "Waiting for rnsd on 127.0.0.1:$LISTEN_PORT"
+  log "Waiting for the mesh service on 127.0.0.1:$LISTEN_PORT"
   # Readiness is the relay port this script opens; Coyote itself attaches over the shared instance.
   while [[ "$waited" -lt "$READY_TIMEOUT" ]]; do
     if port_open; then
-      log "rnsd is listening on 127.0.0.1:$LISTEN_PORT"
+      log "The mesh service is listening on 127.0.0.1:$LISTEN_PORT"
       return 0
     fi
     sleep 1
     waited=$((waited + 1))
   done
   readiness_diagnostics "$1"
-  err "rnsd did not open 127.0.0.1:$LISTEN_PORT within ${READY_TIMEOUT}s. Logs: $1"
+  err "the mesh service did not open 127.0.0.1:$LISTEN_PORT within ${READY_TIMEOUT}s. Logs: $1"
   exit 3
 }
 
@@ -1007,7 +1006,7 @@ service_linux() {
       if [[ "$changed" -eq 1 ]]; then
         log "Restarting $SERVICE_NAME so the new unit takes effect..."
       else
-        log "Restarting $SERVICE_NAME so it dials the new [[Team Relay]]..."
+        log "Restarting $SERVICE_NAME so it connects to the new [[Team Relay]]..."
       fi
       if ! systemctl --user restart "$SERVICE_NAME"; then
         err "systemctl --user restart $SERVICE_NAME failed and the service may be stopped; check: systemctl --user status $SERVICE_NAME, then run: systemctl --user restart $SERVICE_NAME"
@@ -1087,18 +1086,18 @@ service_darwin() {
 
   if launchd_loaded; then
     if [[ "$changed" -eq 1 ]]; then
-      log "Restarting the rnsd agent so the new plist takes effect (launchctl bootout, then bootstrap)..."
+      log "Restarting the mesh service agent so the new plist takes effect (launchctl bootout, then bootstrap)..."
       # bootout answers "36: Operation now in progress" while the agent is still exiting; the poll below is the real check.
       launchctl bootout "gui/$(id -u)/$LAUNCHD_LABEL" || true
       wait_launchd_unloaded
       if ! launchctl bootstrap "gui/$(id -u)" "$LAUNCHD_PLIST"; then
-        err "launchctl bootstrap failed and the rnsd agent is not loaded; run: launchctl bootstrap gui/$(id -u) \"$LAUNCHD_PLIST\""
+        err "launchctl bootstrap failed and the mesh service agent is not loaded; run: launchctl bootstrap gui/$(id -u) \"$LAUNCHD_PLIST\""
         exit 3
       fi
       log "Bootstrapped $LAUNCHD_LABEL"
       RNSD_RELOAD="restarted"
     elif [[ "$RELAY_ADDED" -eq 1 ]]; then
-      log "Restarting $LAUNCHD_LABEL so it dials the new [[Team Relay]]..."
+      log "Restarting $LAUNCHD_LABEL so it connects to the new [[Team Relay]]..."
       if ! launchctl kickstart -k "gui/$(id -u)/$LAUNCHD_LABEL"; then
         err "launchctl kickstart -k gui/$(id -u)/$LAUNCHD_LABEL failed; check: launchctl print gui/$(id -u)/$LAUNCHD_LABEL, then run that kickstart again"
         exit 3
@@ -1125,20 +1124,20 @@ print_next_steps() {
     case "$RNSD_RELOAD" in
       restarted) log "Added [[Team Relay]] -> $RELAY_HOST:$RELAY_PORT to $RNS_CONFIG and restarted $(service_label).";;
       started) log "Added [[Team Relay]] -> $RELAY_HOST:$RELAY_PORT to $RNS_CONFIG and started $(service_label).";;
-      *) log "Added [[Team Relay]] -> $RELAY_HOST:$RELAY_PORT to $RNS_CONFIG. Restart rnsd so it dials the relay: $(restart_command)";;
+      *) log "Added [[Team Relay]] -> $RELAY_HOST:$RELAY_PORT to $RNS_CONFIG. Restart the mesh service so it connects to the relay: $(restart_command)";;
     esac
   fi
-  log "Diagnostics: 'rnstatus' attaches to the shared instance and lists its interfaces"
-  log "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port)."
+  log "Diagnostics: 'rnstatus' shows the mesh service and what it is connected to"
+  log "Matching coyote config: nothing to add; Coyote uses this mesh service by default (set mesh.rnsd only for a non-default mesh service or port)."
   if [[ "$RELAY_FOR_HAND_EDIT" -eq 0 ]]; then
     log "Next: start coyote and run \`.mesh on\`"
   elif [[ "$RNS_DIR_SYSTEM" -eq 1 ]]; then
-    log "Next: add the [[Team Relay]] stanza above to $RNS_CONFIG, then restart the rnsd that reads it"
+    log "Next: add the [[Team Relay]] stanza above to $RNS_CONFIG, then restart the mesh service that reads it"
   else
     log "Next: add the [[Team Relay]] stanza above to $RNS_CONFIG, then $(restart_command)"
   fi
   if [[ -n "$RELAY_HOST" ]]; then
-    log "A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes."
+    log "A mailbox server is optional. If your team uses one, add its session address (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the mailbox servers seen, with their addresses."
   fi
 }
 
@@ -1168,7 +1167,7 @@ main() {
   if [[ "$NO_SERVICE" -eq 1 ]]; then
     log "Service: skipped (--no-service)"
   elif [[ "$RNS_DIR_SYSTEM" -eq 1 ]]; then
-    log "Service: skipped; rnsd reads the system config $RNS_CONFIG, run the daemon the way that config's owner intends (a user service here would start a second rnsd on --config $RNS_DIR)"
+    log "Service: skipped; the mesh service reads the system config $RNS_CONFIG, so run it the way that config's owner intends (a user service here would start a second mesh service on --config $RNS_DIR)"
   elif [[ "$OS" == "linux" ]]; then
     log "Service: systemd user unit $SYSTEMD_UNIT"
   else

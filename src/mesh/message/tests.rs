@@ -542,7 +542,7 @@ fn outbound_refuses_over_long_text_and_bad_fields_and_mints_an_id() {
             .unwrap_or_else(|| panic!("{text:?} does not start with {head:?}"))
             .to_string()
     };
-    let retry = "Try again in a minute; `.mesh people list` shows when that session was last heard";
+    let retry = "Try again in a minute; `.mesh people list` shows when that session was last seen";
     assert_eq!(stored(PropagationError::TransferFailed), retry);
     assert_eq!(stored(PropagationError::VerdictLost { skipped: 3 }), retry);
     assert_eq!(
@@ -555,23 +555,23 @@ fn outbound_refuses_over_long_text_and_bad_fields_and_mints_an_id() {
     );
     assert_eq!(
         stored(PropagationError::Oversize { len: 9, max: 8 }),
-        "The limit is the propagation node's; shorten the message or send fewer parts so the envelope fits, then send it again"
+        "The limit is the mailbox server's; shorten the message or send fewer parts so the envelope fits, then send it again"
     );
     assert_eq!(
         stored(PropagationError::StampCostAboveCeiling { cost: 30, max: 26 }),
-        "This Coyote mines no stamp above that ceiling; send it once that session is heard again (`.mesh people list`), when it goes over the link and needs no stamp"
+        "This Coyote mines no stamp above that ceiling; send it once that session is seen again (`.mesh people list`), when it goes over a direct connection and needs no stamp"
     );
     assert_eq!(
         stored(PropagationError::Encode("no key".into())),
-        "The message could not be packed by this Coyote, so the propagation node never saw it; report it"
+        "The message could not be packed by this Coyote, so the mailbox server never saw it; report it"
     );
     assert_eq!(
         stored(PropagationError::RejectedByNode(RefusalCode::InvalidStamp)),
-        "The propagation node refused the stamp; sending it again mines a fresh one"
+        "The mailbox server refused the stamp; sending it again mines a fresh one"
     );
     assert_eq!(
         stored(PropagationError::RejectedByNode(RefusalCode::InvalidData)),
-        "The propagation node could not read the envelope, so sending it again meets the same answer; report it"
+        "The mailbox server could not read the envelope, so sending it again meets the same answer; report it"
     );
     assert_eq!(
         stored(PropagationError::Link(RequestError::Oversize {
@@ -592,11 +592,11 @@ fn outbound_refuses_over_long_text_and_bad_fields_and_mints_an_id() {
         stored(PropagationError::Link(RequestError::Refused(
             RefusalCode::NoAccess
         ))),
-        "Try again when another propagation node is heard; `.mesh people list` lists them"
+        "Try again when another mailbox server is seen; `.mesh people list` lists them"
     );
     assert_eq!(
         stored(PropagationError::RejectedByNode(RefusalCode::NoIdentity)),
-        "Try again when another propagation node is heard; `.mesh people list` lists them"
+        "Try again when another mailbox server is seen; `.mesh people list` lists them"
     );
     // This node stopping, or the user cancelling, is not the node being out of reach:
     // neither names a wait, and `.mesh peers` itself refuses on a stopped node.
@@ -606,7 +606,7 @@ fn outbound_refuses_over_long_text_and_bad_fields_and_mints_an_id() {
     );
     assert_eq!(
         stored(PropagationError::Cancelled),
-        "Cancelled before the propagation node confirmed it, so it may have been stored anyway; send it again only if a second copy is acceptable"
+        "Cancelled before the mailbox server confirmed it, so it may have been stored anyway; send it again only if a second copy is acceptable"
     );
     assert_eq!(
         SendError::NotAcknowledged.to_string(),
@@ -1767,6 +1767,7 @@ fn model_notes_evicting_a_folded_note_counts_every_event_it_held_as_dropped() {
 fn send_error_texts_name_the_remedies() {
     let text = SendError::NotTrusted {
         destination: hash_of("d"),
+        heard: true,
     }
     .to_string();
     assert!(
@@ -1796,6 +1797,24 @@ fn send_error_texts_name_the_remedies() {
         SendError::InvalidFields("too deep")
             .to_string()
             .contains("too deep")
+    );
+}
+
+/// A session with no row in the peer table cannot be trusted by its hash yet, so the
+/// refusal offers the trust command only once the session has been heard.
+#[test]
+fn not_trusted_for_an_unheard_session_offers_trust_once_it_is_heard() {
+    let destination = hash_of("d");
+    let text = SendError::NotTrusted {
+        destination: destination.clone(),
+        heard: false,
+    }
+    .to_string();
+    assert_eq!(
+        text,
+        format!(
+            "Session {destination} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {destination}`."
+        )
     );
 }
 
@@ -1863,13 +1882,13 @@ fn a_refused_and_a_silent_send_show_and_log_their_sentences_word_for_word() {
     assert_eq!(
         silent.to_string(),
         format!(
-            "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+            "no answer from \"Ann / laptop\" (abababab): most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
         )
     );
     assert_eq!(
         silent.log_text(),
         format!(
-            "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+            "no answer from abababab: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
         )
     );
     assert_eq!(refused.class(), "refused");
@@ -1926,6 +1945,14 @@ fn send_error_classes_are_stable_snake_case_tokens() {
         (
             SendError::NotTrusted {
                 destination: destination.clone(),
+                heard: true,
+            },
+            "not_trusted",
+        ),
+        (
+            SendError::NotTrusted {
+                destination: destination.clone(),
+                heard: false,
             },
             "not_trusted",
         ),
@@ -7765,7 +7792,9 @@ async fn a_farewell_leg_to_a_left_peer_is_tried_over_the_link_without_a_path_rea
     };
     let reads = rnsd.path_table_reads();
 
-    let sent = runtime.send_peer_inner(&to, &farewell, options, true).await;
+    let sent = runtime
+        .send_peer_inner(&to, &farewell, options, None, true)
+        .await;
 
     assert_eq!(sent.map(|sent| sent.via), Ok(PeerVia::Direct));
     assert_eq!(stub.seen().len(), 1);

@@ -120,7 +120,7 @@ impl EnvoyDelivery {
     /// that sender's earlier parked messages instead of being refused, and so is one
     /// arriving while any are parked, so they run in the order they were fetched; past
     /// `ENVOY_QUEUE_MAX` parked and waiting in the envoy's queue, across every sender,
-    /// it is refused as before. A message sent directly is offered once and refused
+    /// it is refused. A message sent directly is offered once and refused
     /// when there is no room, since its sender is waiting on the answer. Parks only once
     /// the host watches releases, since nothing else would ever run a parked message.
     /// Nothing is offered while `held` is locked: a refused offer gives its reservation

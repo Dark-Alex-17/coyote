@@ -36,7 +36,6 @@ fail() {
   exit 1
 }
 
-# clone-or-fetch `$2` into `$1` and leave it detached at `$3`.
 pin_checkout() {
   local dest="$1" url="$2" pin="$3"
   if [ ! -d "$dest/.git" ]; then

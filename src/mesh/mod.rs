@@ -62,6 +62,8 @@ mod text;
 mod token_bucket;
 pub(crate) mod trust;
 mod upstream;
+#[cfg(test)]
+pub(crate) mod vocabulary;
 mod wire;
 mod wire_extent;
 #[cfg(test)]
@@ -862,7 +864,6 @@ mod tests {
         }
     }
 
-    /// The redaction violations in one log invocation.
     fn redaction_violations(invocation: &str) -> Vec<String> {
         let mut violations = Vec::new();
         let mut code_so_far = String::new();

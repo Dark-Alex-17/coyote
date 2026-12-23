@@ -53,7 +53,6 @@ pub(crate) trait KeyedRecord: StoreRecord {
 /// How a mutation waits on `<path>.lock` while another process holds it.
 #[derive(Clone, Copy)]
 pub(crate) enum LockWait {
-    /// For as long as it takes.
     Blocking,
 }
 
@@ -205,7 +204,7 @@ impl<R: StoreRecord> JsonlStore<R> {
             Err(LockFileFailure::Open(err)) => {
                 return Err(err).with_context(|| {
                     format!(
-                        "Failed to open mesh {} lock '{}'",
+                        "Failed to open the lock of the mesh {} '{}'",
                         R::NAMES.store,
                         lock_path.display()
                     )
@@ -471,7 +470,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Failed to open mesh pending store lock '{}'",
+                "Failed to open the lock of the mesh pending store '{}'",
                 lock_path.display()
             )
         );

@@ -197,7 +197,7 @@ impl GrantStore {
             );
         }
         let Some(peer) = canonical_hash(peer_destination) else {
-            bail!("A grant names its session by a 32-hex destination hash; refusing to store it.");
+            bail!("A grant names its session by a 32-hex session address; refusing to store it.");
         };
         if paths.is_empty() || paths.len() > GRANT_MAX_PATHS {
             bail!(
@@ -496,7 +496,7 @@ mod tests {
             .grant("req", "bob", &paths(&["docs/a.md"]), None, t_epoch(0))
             .unwrap_err()
             .to_string();
-        assert!(err.contains("32-hex destination hash"), "{err}");
+        assert!(err.contains("32-hex session address"), "{err}");
         let err = store
             .grant("req", &fake_hash(0x2b), &[], None, t_epoch(0))
             .unwrap_err()
@@ -1375,7 +1375,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "Failed to open mesh grant store lock '{}'",
+                "Failed to open the lock of the mesh grant store '{}'",
                 lock_path.display()
             )
         );
@@ -1410,7 +1410,7 @@ mod tests {
 
     const GRANT_REFUSALS: [&str; 5] = [
         "A grant answers an access request by its id, 1 to 64 characters from `[0-9A-Za-z_.:-]`; refusing to store one under any other id.",
-        "A grant names its session by a 32-hex destination hash; refusing to store it.",
+        "A grant names its session by a 32-hex session address; refusing to store it.",
         "A grant covers between 1 and 16 paths, not 0; refusing to store it.",
         "Granted path 2 of 2 is not a wire path",
         "A grant's expiry lies beyond what a timestamp can hold; refusing to store it.",

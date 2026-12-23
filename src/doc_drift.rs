@@ -3301,7 +3301,7 @@ fn the_mesh_page_says_how_tool_results_name_users_and_sessions() {
     for needle in [
         "`user` and `session` are your own words for it",
         "only inside that session's fenced `advertised_names` block",
-        "Arguments always take the full session hash, never a name.",
+        "Arguments always take the full session address, never a name.",
     ] {
         assert!(
             peers.contains(needle),
@@ -3314,7 +3314,7 @@ fn the_mesh_page_says_how_tool_results_name_users_and_sessions() {
             "the result carries it in `advertised_names`, fenced as that session's data (`{ADVERTISED_USER_LABEL}...` and `{ADVERTISED_SESSION_LABEL}...` lines)"
         ),
         "The tools still take the full session hash, never a name.".to_string(),
-        "opens on `<user> / <session> (session hash <hash>)`".to_string(),
+        "opens on `<user> / <session> (session address <hash>)`".to_string(),
     ];
     assert_phrase_fixture(&needles);
 
@@ -4551,7 +4551,7 @@ fn the_on_preview_names_the_local_rnsd_audience() {
     );
     // `phrase_hits` flattens the page, which would drop the indent this line is held to.
     let line = format!(
-        "{AUDIENCE_ROW_INDENT}local rnsd at 127.0.0.1:37428{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}"
+        "{AUDIENCE_ROW_INDENT}the mesh service on this machine at 127.0.0.1:37428{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}"
     );
 
     let Some(wiki) = wiki_dir() else { return };
@@ -4772,21 +4772,18 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
 
 /// Every page that quotes the refusal for a peer the table knows but the network could
 /// not route to carries the cause `unreachable_cause` renders, with the number
-/// `PATH_REQUEST_TIMEOUT` holds, followed by the tail its surface appends. The Deployment
-/// and Platform pages tell the restart story as a path request, the Configuration page's
-/// Timers section names the wait and the sweep that skips it, and the three REPL verbs'
-/// pages quote the route line. The `mesh__peers` declaration (checked on every run), the
-/// people list entry, the Timers section, the Relay gotchas and Mesh.md's `mesh__peers`
-/// row say a listing reads rnsd's path table once and asks nothing of the network, with
-/// this session's own paths when rnsd cannot be read; the gotchas say bulletins and card
-/// fetches reach a peer rnsd holds a path to; and no mesh page still says a listing only
-/// reads the paths held.
+/// `PATH_REQUEST_TIMEOUT` holds. The `mesh__peers` declaration, checked on every run, says
+/// whether a route is known is read from the mesh service on this machine once per
+/// listing, or from the routes this session knows itself when that service cannot be
+/// read. The people list entry, the Timers section, the Relay gotchas and Mesh.md's
+/// `mesh__peers` row say the same of rnsd's path table, and no mesh page still says a
+/// listing only reads the paths held.
 #[test]
 fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_code_waits() {
     let timeout = PATH_REQUEST_TIMEOUT.as_secs();
     let cause = unreachable_cause();
     assert!(
-        cause.starts_with("could not be reached: you asked the network for a route to it"),
+        cause.starts_with("could not be reached: no answer came within"),
         "unreachable_cause no longer opens the way the pages quote it: {cause:?}"
     );
     let named_head = format!("<user> / <session> (<dest8>) {cause}");
@@ -4821,7 +4818,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
         "the link-timeout refusal no longer ends with the left-the-mesh hint: {link_timeout:?}"
     );
     let link_timeout_line = format!(
-        "{link_timeout}. Try again in a minute; `.mesh people list` shows when that session was last heard. A status request is answered live or not at all; nothing queues it for later."
+        "{link_timeout}. Try again in a minute; `.mesh people list` shows when that session was last seen. A status request is answered live or not at all; nothing queues it for later."
     );
 
     let status = [
@@ -4888,7 +4885,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             "the mesh__peers description does not name {key}"
         );
     }
-    let declared = "whether a path is known is read from the local rnsd's path table once per listing, or from this session's own paths when rnsd cannot be read";
+    let declared = "whether a route is known is read from the mesh service on this machine once per listing, or from the routes this session knows itself when the mesh service cannot be read";
     assert!(
         flat(&peers).contains(declared),
         "the mesh__peers description does not say {declared:?}"
@@ -5204,7 +5201,7 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
     let sample_needles = [
         INBOX_FROM.to_string(),
         format!(" . {VIA_DIRECT} . "),
-        format!(" . {VIA_STORE_AND_FORWARD} . "),
+        format!(" . via {VIA_STORE_AND_FORWARD} . "),
         INBOX_THREAD.to_string(),
         format!("{INBOX_NEW_MARK}\n"),
         format!("\n  {awaiting}"),
@@ -5707,9 +5704,10 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
     let unrouted = no_route
         .status(now)
         .replacen(&age_text(now, last_seen), "<age>", 1);
-    let see_back = ".mesh people list shows when it announces again.";
+    let see_back = ".mesh people list shows when it is seen again.";
     let commands = [
-        "`Sent <id8> to <user> / <session> (<dest8>, via direct|store-and-forward).`".to_string(),
+        "`Sent <id8> to <user> / <session> (<dest8>, via direct|through a mailbox server).`"
+            .to_string(),
         format!(
             "`Sent <id8> to <user> / <session> (<dest8>): <user> / <session>{status}{HELD_FOR_DEPARTED}<user>{HELD_FOR_DEPARTED_END}. {see_back}`"
         ),
@@ -5719,7 +5717,7 @@ fn the_pages_quote_the_held_for_a_departed_peer_sentence() {
             held_sentence("<dest8>", left, now)
         ),
         format!(
-            "`Sent <id8> to <user> / <session> (<dest8>) as a reply to <id8> (via store-and-forward). <user> / <session>{status}{HELD_REPLY_FOR_DEPARTED}. {see_back}`"
+            "`Sent <id8> to <user> / <session> (<dest8>) as a reply to <id8> (through a mailbox server). <user> / <session>{status}{HELD_REPLY_FOR_DEPARTED}. {see_back}`"
         ),
     ];
     let mesh = [
@@ -5770,7 +5768,7 @@ fn the_pages_say_a_held_reply_is_left_for_the_session_that_asked() {
     let commands = [
         "(presence, duplicates, discarded, deferred and left-on-the-node counts are added when non-zero".to_string(),
         format!(
-            "`Fetched from propagation node <node8>: N listed, N wanted, N received, N delivered, N duplicates, N discarded, N deferred. N {LEFT_FOR_ANOTHER_SESSION}.`"
+            "`Fetched from mailbox server <node8>: N listed, N wanted, N received, N delivered, N duplicates, N discarded, N deferred. N {LEFT_FOR_ANOTHER_SESSION}.`"
         ),
         format!(
             "`{QUIET_SYNC_LEAD}<node8>: N{QUIET_SYNC_LISTED}N{QUIET_SYNC_PROCESSED}N {LEFT_FOR_ANOTHER_SESSION}.`"
@@ -6753,7 +6751,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
         "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
         "`.mesh config show` lists your whole user hash, session hash and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
-        "`Local rnsd at 127.0.0.1:37428 is not reachable`",
+        "`The mesh service at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
     assert_phrase_fixture(&rung_needles);
@@ -6853,7 +6851,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         [LOCAL_EMPTY_INSTANCE, RNSD_PORT_ZERO],
         [
-            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default",
+            "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default",
             "mesh.rnsd.port 0 is out of range; use 1-65535",
         ]
     );
@@ -6868,7 +6866,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             PRESENCE_TRUST_HINT,
         ],
         [
-            "was heard under the key of user",
+            "was seen under the key of user",
             "is now presented under the key of user",
             "no record carries the session, so nothing is marked",
             "otherwise .mesh access block",
@@ -6914,10 +6912,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             "Unknown .mesh command '",
             "'. Type `.mesh help` for the list.",
-            "Asking the mesh for ",
-            "'s announce; Ctrl-C cancels...",
+            "Looking for ",
+            "; Ctrl-C cancels...",
             "Asking {who}{hash} for its status card; Ctrl-C cancels...",
-            "Asking the nearest propagation node for held messages; Ctrl-C cancels...",
+            "Asking the nearest mailbox server for held messages; Ctrl-C cancels...",
             "Asking ",
             " to trust you; Ctrl-C cancels...",
             " for ",
@@ -6939,7 +6937,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [SYNC_EACH_LEAD, SYNC_EACH_TAIL],
         [
             "Asking each of your ",
-            " configured propagation nodes for held messages; Ctrl-C cancels...",
+            " configured mailbox servers for held messages; Ctrl-C cancels...",
         ]
     );
     assert_eq!(
@@ -6958,7 +6956,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "hops",
             "last seen",
             "state",
-            "hashes"
+            "user ID / address"
         ]
     );
     assert_eq!(
@@ -6975,19 +6973,19 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ],
         [
             "(superseded by ",
-            ": same user announced a new session)",
-            "(stale: no announce for ",
+            ": same user seen on a new session)",
+            "(stale: not seen for ",
             " heartbeats; forgotten after ",
             ")",
             "(left ",
             ": it said it was leaving the mesh)",
-            "key changed: announced under the key of user ",
+            "key changed: seen under the key of user ",
             "session",
         ]
     );
     assert_eq!(
         stale_marker(),
-        "(stale: no announce for 2 heartbeats; forgotten after about 3 h)"
+        "(stale: not seen for 2 heartbeats; forgotten after about 3 h)"
     );
     assert_eq!(INFO_TABLE_HEADER, ["key", "value"]);
     assert_eq!(
@@ -7011,15 +7009,15 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             JOINED_TAIL,
         ],
         [
-            "user hash",
-            "session hash",
+            "user ID",
+            "session address",
             "session id",
             "rnsd",
             "joined",
-            "last announce",
+            "last seen",
             "envoy memory",
             "propagation_nodes",
-            "earlier user hashes",
+            "earlier user IDs",
             "key changes",
             "  ",
             "hourly",
@@ -7083,10 +7081,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             DID_YOU_MEAN_TAIL,
         ],
         [
-            "via rnsd at ",
+            "via the mesh service at ",
             " - rnstatus shows what it reaches",
-            "everyone reachable through this host's rnsd",
-            "never (announce is off)",
+            "everyone reachable through it",
+            "never (`announce` is off)",
             "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.",
             "Silent for ",
             " heartbeats; dropped after ",
@@ -7121,7 +7119,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             DISCONNECTED_WARNING_TAIL,
         ],
         [
-            "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects",
+            "; start the mesh service (`rnsd`), and `.mesh config show` shows when it connects",
             "; the transport keeps redialing it, and `.mesh config show` shows when it connects",
             " has not finished connecting; mesh traffic through it waits until it does",
             "; the transport is redialing it, and `.mesh config show` shows when it reconnects",
@@ -7165,16 +7163,16 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         first_contact_lines(),
         [
-            "Asking the mesh for <dest8>'s announce; Ctrl-C cancels...",
-            "Session <dest8> did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+            "Looking for <dest8>; Ctrl-C cancels...",
+            "Session <dest8> did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
             "<dest8> answered, but not as a Coyote session; check the hash.",
         ]
     );
     assert_eq!(
         list_request_lines(),
         [
-            "Propagation node <node8> did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a propagation node that does not allow this identity refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it last announced",
-            "The link to propagation node <node8> closed before it answered the request for its message list, so the propagation node stopped answering or the way to it broke; .mesh messaging sync tries again, and .mesh config show shows when it last announced",
+            "Mailbox server <node8> did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a mailbox server that does not allow your user ID refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it was last seen",
+            "The connection to mailbox server <node8> closed before it answered the request for its message list, so the mailbox server stopped answering or the way to it broke; .mesh messaging sync tries again, and .mesh config show shows when it was last seen",
         ]
     );
     assert_eq!(
@@ -7184,9 +7182,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             LOCAL_JOIN_FAILURE_TAIL,
         ],
         [
-            "Local rnsd at ",
+            "The mesh service at ",
             " is not reachable: ",
-            ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd.",
+            ". This session cannot join the mesh until the mesh service answers there; start the mesh service (`rnsd`) or fix `mesh.rnsd`.",
         ]
     );
     assert_eq!(
@@ -7226,7 +7224,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ],
         [
             " left 2h ago",
-            " has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard 2h ago)",
+            " has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen 2h ago)",
         ]
     );
     assert_eq!(
@@ -7238,10 +7236,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             HUMAN_DECLINED,
         ],
         [
-            "; held at the propagation node, delivered to any of ",
+            "; held at the mailbox server, delivered to any of ",
             "'s sessions when one syncs",
-            "; held at the propagation node, delivered to the session that asked when it syncs",
-            "left on the propagation node for another session",
+            "; held at the mailbox server, delivered to the session that asked when it syncs",
+            "left on the mailbox server for another of your sessions",
             "the human declined to answer",
         ]
     );
@@ -7289,9 +7287,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         ],
         [
             format!(
-                "Asked <who> to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No propagation node is known yet to hold the request for it."
+                "Asked <who> to trust you; no answer. {KNOCK_IS_NOT_FIRST_CONTACT} No mailbox server is known yet to hold the request for it."
             ),
-            "The session is unreachable and no propagation node is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have heard from.".to_string(),
+            "The session is not reachable and no mailbox server is known yet to hold the request for it. Run `.mesh people list` to see which sessions you have seen.".to_string(),
         ]
     );
     assert_eq!(left_mesh_hint_when(false), "");
@@ -7303,7 +7301,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         unknown.strip_prefix(&unreachable_head("<hash>")),
         Some(
-            " Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard."
+            " Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen."
         )
     );
     let link_timeout = |retried_to: Option<&str>| {
@@ -7318,8 +7316,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     assert_eq!(
         [link_timeout(None), link_timeout(Some("<who>"))],
         [
-            "No mesh link to that session came up within 15.0s",
-            "No mesh link to <who> came up within 15 s. Far sessions (several hops, a public gateway) can take longer; try once more",
+            "No mesh connection to that session came up within 15.0s",
+            "No mesh connection to <who> came up within 15 s. Far sessions (several hops, a public gateway) can take longer; try once more",
         ]
     );
     assert_eq!(
@@ -7333,8 +7331,8 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             LIST_PROGRESS_TEMPLATE,
         ],
         [
-            "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
-            "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.",
+            "A status request is answered live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last seen.",
+            "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.",
             "A fetch runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
             "Try again in a minute; nothing was sent. `.mesh people list` shows when it was last heard.",
             "A listing runs live or not at all, so nothing was queued; try again in a minute. `.mesh people list` shows when it was last heard.",
@@ -7352,7 +7350,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             "Asked ",
             " to trust you",
-            "; no answer over the link, so a propagation node holds the request until the session fetches it. ",
+            "; no answer over the connection, so a mailbox server holds the request until the session fetches it. ",
             "Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides.",
         ]
     );
@@ -7421,11 +7419,11 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             NOTHING_HELD_LEAD,
         ],
         [
-            "Nothing new held for you at propagation node ",
+            "Nothing new held for you at mailbox server ",
             " listed, ",
             " already processed, ",
             "all already processed.",
-            "Nothing held for you at propagation node ",
+            "Nothing held for you at mailbox server ",
         ]
     );
     assert_eq!(
@@ -7473,7 +7471,7 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             " . answering ",
             " . new",
             "direct",
-            "store-and-forward",
+            "mailbox server",
         ]
     );
     assert_eq!(
@@ -7710,10 +7708,10 @@ fn the_messages_the_pages_quote_keep_their_wording() {
         [
             " reconnected upstream",
             "This host's network changed",
-            "; announced so other sessions can find this one again",
+            "; this session showed itself online again so other sessions can find it",
             "; this session already sent its ",
-            " greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now",
-            ", but announcing failed; the next heartbeat will announce this session (details in the log).",
+            " greetings for this hour, so it waits for its next heartbeat, within about an hour, to show itself online; .mesh off then .mesh on does it now",
+            ", but showing this session online failed; the next heartbeat will try again (details in the log).",
         ]
     );
     let destination = "ab".repeat(16);
@@ -8085,8 +8083,6 @@ mod mesh_docs {
         expected.sort();
         assert_eq!(hits, expected);
 
-        // A CRLF checkout of the same page reads back as the LF text and yields the same hits
-        // at the same line numbers.
         let dir = env::temp_dir().join(format!("probe-wiki-crlf-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         let page = dir.join("Mesh-Probe.md");
@@ -8200,8 +8196,6 @@ mod mesh_docs {
 
         for root in roots {
             for terminator in terminators {
-                // A shortened hash is a hit and the hit quotes only the hash, never the
-                // punctuation after it.
                 let short = format!("staged at <cache_dir>/mesh/{root}5e6f7a8b{terminator}\n");
                 assert_eq!(
                     short_peer_directory_hits("page", &short),
@@ -8211,7 +8205,6 @@ mod mesh_docs {
                     ],
                     "root {root:?} + terminator {terminator:?}"
                 );
-                // The full lowercase hash in the same slot is never a hit.
                 let ok = format!("staged at <cache_dir>/mesh/{root}{full}{terminator}\n");
                 assert!(
                     short_peer_directory_hits("page", &ok).is_empty(),
@@ -8219,7 +8212,6 @@ mod mesh_docs {
                     short_peer_directory_hits("page", &ok)
                 );
             }
-            // Upper- and mixed-case full-length hashes are hits under every root spelling.
             for cased in [
                 full.to_uppercase(),
                 format!("{}{}", full[..8].to_uppercase(), &full[8..]),
@@ -8246,8 +8238,6 @@ mod mesh_docs {
             }
         }
 
-        // Two short examples on one line under different root spellings are two hits with the
-        // same line number; a full hash between them is not.
         let mixed = format!(
             "a\n`inbox/<instance id>/5e6f7a8b/x` or `<inbox_dir>/<instance_id>/{full}/y` or <inbox_dir>/<instance id>/9c0d1e2f/z\n"
         );
@@ -8527,7 +8517,7 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("the user-tier Note quotes no {lead:?} line:\n{note}"));
             assert!(
                 line.starts_with(&format!(
-                    "{lead}<user> / <session> (<dest8>) was heard under the key of user <old>"
+                    "{lead}<user> / <session> (<dest8>) was seen under the key of user <old>"
                 )),
                 "the quoted presence line does not name the session as <user> / <session>: {line}"
             );
@@ -9292,7 +9282,7 @@ mod mesh_docs {
         for needle in [
             "instance: null",
             "port: null",
-            "Set, the node dials TCP 127.0.0.1:<port> on every platform",
+            "Set, this session dials TCP 127.0.0.1:<port> on every platform",
         ] {
             assert!(
                 template.contains(needle),
@@ -9682,7 +9672,7 @@ mod mesh_docs {
             (
                 "render_on_preview",
                 "the_on_preview_names_the_local_rnsd_audience",
-                "\"{AUDIENCE_ROW_INDENT}local rnsd at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}\", config.rnsd.endpoint()",
+                "\"{AUDIENCE_ROW_INDENT}the mesh service on this machine at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}\", config.rnsd.endpoint()",
             ),
             (
                 "render_on_preview",
@@ -9752,7 +9742,7 @@ mod mesh_docs {
             (
                 "knock_confirmation",
                 "the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports",
-                "\"; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}\"",
+                "\"; if the session is not reachable the request is held on a mailbox server. {KNOCK_PREVIEW_FIRST_CONTACT}\"",
             ),
             (
                 "list_remote",
@@ -10353,7 +10343,7 @@ mod mesh_docs {
             + "\"$sentence ".len();
         let macos = &firewall[macos_at..macos_at + firewall[macos_at..].find('"').unwrap()];
         let ps1 = read(repo_root().join("scripts/mesh-relay.ps1"));
-        let windows_lead = "when one is configured). ";
+        let windows_lead = "when one is set). ";
         let windows_at = ps1
             .find(windows_lead)
             .expect("mesh-relay.ps1 appends the Windows prompt to the sentence")
@@ -11316,7 +11306,7 @@ mod mesh_docs {
     #[test]
     fn the_held_lines_end_with_the_pointer_doc_drift_quotes() {
         let see_back = const_str("src/repl/mesh.rs", "SEE_WHEN_IT_IS_BACK");
-        assert_eq!(see_back, ".mesh people list shows when it announces again.");
+        assert_eq!(see_back, ".mesh people list shows when it is seen again.");
         let own_reply = fn_body("src/repl/mesh.rs", "own_reply_sent_line");
         assert!(
             own_reply.contains("{HELD_REPLY_FOR_DEPARTED}. {SEE_WHEN_IT_IS_BACK}"),
@@ -11890,14 +11880,23 @@ mod mesh_docs {
             collect.contains("\"asked_by_another_session\""),
             "mesh__collect's refusal kind moved:\n{collect}"
         );
-        for twin in [
-            "README.md",
-            "config.example.yaml",
-            "assets/config-template.yaml",
+        for (twin, key) in [
+            (
+                "README.md",
+                "per (sender identity, sending destination, thread)",
+            ),
+            (
+                "config.example.yaml",
+                "per (sending user, sending session address, thread)",
+            ),
+            (
+                "assets/config-template.yaml",
+                "per (sending user, sending session address, thread)",
+            ),
         ] {
             let text = flat(&read(repo_root().join(twin)));
             assert!(
-                text.contains("per (sender identity, sending destination, thread)"),
+                text.contains(key),
                 "{twin} does not key the envoy memory by the sending destination"
             );
         }
@@ -13411,8 +13410,8 @@ mod mesh_docs {
         let repl = production_source("src/repl/mesh.rs");
         let lan_count = production_source("src/mesh/lan_count.rs");
         for literal in [
-            "\"LAN: 1 host reachable\"",
-            "\"LAN: {hosts} hosts reachable\"",
+            "\"sessions on this network: 1\"",
+            "\"sessions on this network: {hosts}\"",
         ] {
             assert!(
                 repl.contains(literal),
@@ -13505,8 +13504,8 @@ mod mesh_docs {
         let ps1 = read(repo_root().join("scripts/mesh-relay.ps1"));
         for piece in [
             "return \"Stop-ScheduledTask -TaskName '$TaskName'; Get-CimInstance Win32_Process | Where-Object { `$_.CommandLine -and `$_.CommandLine.Contains('--config `\"$dir`\"') -and `$_.ProcessId -ne `$PID } | ForEach-Object { taskkill.exe /PID `$_.ProcessId /T /F }; Start-ScheduledTask -TaskName '$TaskName'\"",
-            "Diagnostics: '$rnstatus' attaches to the shared instance and lists its interfaces; run it in Windows Terminal",
-            "Ended an rnsd left running on $script:RnsDir by a stopped '$TaskName'",
+            "Diagnostics: '$rnstatus' shows the mesh service and what it is connected to; run it in Windows Terminal",
+            "Ended a mesh service left running on $script:RnsDir by a stopped '$TaskName'",
             "@set `\"PYTHONUTF8=1`\"",
             "is the one this script wrote (already there); not touched",
         ] {
@@ -13595,8 +13594,8 @@ mod mesh_docs {
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
         for needle in [
             "it is not stored with a propagation node as well (that would deliver it twice)",
-            "names it as `propagation node <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
-            "`The mesh link failed: no known path to propagation node 9af2fd91 (configured)`",
+            "names it as `mailbox server <hash8>`, with `(configured)` when `mesh.propagation_nodes` lists it, never by its full hash",
+            "`The mesh connection failed: mailbox server 9af2fd91 (configured) is not reachable`",
         ] {
             assert!(
                 commands.contains(needle),
@@ -13791,9 +13790,9 @@ mod mesh_docs {
         for needle in [
             "One network switch that brings several upstreams back is one transition and one line.",
             "The reconnect line shares one limit of four greetings an hour, counted per transition, and the network line has a limit of its own, eight an hour; past them the line ends",
-            "`; this session already sent its 4 greetings for this hour, so it waits for its next heartbeat, within about an hour, to announce; .mesh off then .mesh on announces now`",
+            "`; this session already sent its 4 greetings for this hour, so it waits for its next heartbeat, within about an hour, to show itself online; .mesh off then .mesh on does it now`",
             "(`its 8 greetings` for the network line)",
-            "`, but announcing failed; the next heartbeat will announce this session (details in the log).`",
+            "`, but showing this session online failed; the next heartbeat will try again (details in the log).`",
             "A session with `mesh.announce` off prints nothing for these",
             "(Mesh-Deployment#moving-between-networks)",
         ] {

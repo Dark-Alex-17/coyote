@@ -48,7 +48,6 @@ fail_with_logs() {
   exit 1
 }
 
-# Polls `docker exec <container> bash -c <probe>` once a second for up to 30 s.
 wait_exec() {
   local container="$1" probe="$2" deadline
   deadline=$(( $(date +%s) + 30 ))

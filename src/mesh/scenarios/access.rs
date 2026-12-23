@@ -1036,7 +1036,7 @@ async fn a_stranger_knocking_over_a_link_is_told_the_knock_went_unanswered() {
     assert_eq!(
         err.to_string(),
         format!(
-            "Asked {who} to trust you; no answer. A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session hashes and run `.mesh access trust session <who>` on both sides. No propagation node is known yet to hold the request for it."
+            "Asked {who} to trust you; no answer. A request to be trusted is heard only by a session whose user already knows you (they trusted you, or another session of yours, before); for first contact, exchange session addresses and run `.mesh access trust session <who>` on both sides. No mailbox server is known yet to hold the request for it."
         )
     );
     assert_eq!(pair.responder.adapter.admitted_count(), 0);
@@ -1168,7 +1168,7 @@ async fn an_unreachable_knock_falls_back_to_the_propagation_node() {
     let ghost_hex = ghost_desc.address_hash.to_hex_string();
     let dest8 = &ghost_hex[..8];
     assert_debug_logged(&format!(
-        "Mesh knock to {dest8} could not be delivered over a link (The mesh link failed: no known path to destination {dest8})"
+        "Mesh knock to {dest8} could not be delivered over a link (The mesh connection failed: session {dest8} is not reachable)"
     ));
     let offenders: Vec<String> = debug_snapshot()
         .into_iter()
@@ -2168,8 +2168,6 @@ async fn a_granted_path_is_served_once_and_a_denied_one_never_over_a_live_pair()
     assert_eq!(fires, 1, "only the granted src/x.rs fetch was served");
     pair.stop_node_a().await;
 }
-
-// ---- /access over a live pair ----
 
 /// Re-sending a PENDING access id is `refused { duplicate }` on
 /// the wire (`reason` beside `status`), whatever path set the re-send

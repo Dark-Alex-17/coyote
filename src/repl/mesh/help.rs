@@ -19,7 +19,11 @@ pub(super) fn render_help() -> String {
 }
 
 /// The words of `.mesh help`, one row each.
-const MESH_CONCEPTS: [(&str, &str); 5] = [
+const MESH_CONCEPTS: [(&str, &str); 6] = [
+    (
+        "mesh",
+        "Sessions talking directly to each other over Reticulum, through the mesh service on each machine.",
+    ),
     (
         "user",
         "Someone, or one installation, on the mesh; one user can run several sessions. You are `you`.",
@@ -37,12 +41,11 @@ const MESH_CONCEPTS: [(&str, &str); 5] = [
         "Only sessions you trust can message you, ask your envoy or fetch the files you share; `.mesh access` manages it.",
     ),
     (
-        "propagation node",
+        "mailbox server",
         "Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
     ),
 ];
 
-/// A two-column table of words and what they mean.
 fn concepts_table(rows: &[(String, String)]) -> comfy_table::Table {
     let mut table = mesh_table(&["word", "meaning"]);
     for (word, meaning) in rows {
@@ -121,12 +124,12 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "One text sent to every trusted session at once with `.mesh messaging broadcast`.",
             ),
             (
-                "propagation node",
+                "mailbox server",
                 "Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
             ),
             (
                 "sync counts",
-                "listed: held for you; wanted: asked for; received: handed over; delivered: put in your inbox; presence: farewells picked up, which mark their sender left and never reach the inbox; duplicates: already had; discarded: dropped as unreadable or not allowed; deferred: kept until the sender is known; left on the propagation node: for another of your sessions.",
+                "listed: held for you; wanted: asked for; received: handed over; delivered: put in your inbox; presence: farewells picked up, which mark their sender left and never reach the inbox; duplicates: already had; discarded: dropped as unreadable or not allowed; deferred: kept until the sender is known; left on the mailbox server: for another of your sessions.",
             ),
         ],
         "envoy" => &[
@@ -202,8 +205,8 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "How far your sessions are visible: this network, a relay, or the internet.",
             ),
             (
-                "key",
-                "What every user who trusts you knows you by; rotating it means they trust you again.",
+                "user ID",
+                "What every user who trusts you knows you by; `.mesh config rotate-identity` gives you a new one, and they must trust you again.",
             ),
         ],
         _ => &[],
@@ -214,29 +217,29 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
         .collect()
 }
 
-/// The one paragraph per group that names the protocol words behind its own.
+/// The one paragraph per group that says how its words work underneath.
 fn group_under_the_hood(group: &str) -> &'static str {
     match group {
         "people" => PEOPLE_UNDER_THE_HOOD,
         "access" => ACCESS_UNDER_THE_HOOD,
         "messaging" => {
-            "Under the hood: messages travel over Reticulum as LXMF, addressed to the destination a session announces. A propagation node is an LXMF store-and-forward node; your session identifies itself to the nearest one heard when it joins and on a timer, and `.mesh messaging sync` asks it now."
+            "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now."
         }
         "envoy" => {
-            "Under the hood: the envoy is a built-in agent that answers a trusted destination's questions with read-only tools confined to this session's working directory; its memory is kept per identity under the mesh/ directory."
+            "Under the hood: the envoy is a built-in agent that answers a trusted session's questions with read-only tools confined to this session's working directory; its memory is kept per user under the mesh/ directory."
         }
         "files" => {
-            "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch runs over a Reticulum link to the destination that shares the file, which checks its trust list first."
+            "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch opens a connection to the session that shares the file, which checks its trust list first."
         }
         "config" => {
-            "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination."
+            "Under the hood: your user ID comes from the key under the mesh/ directory, and each session's address is derived from it, so rotating the key changes your user ID and every session address."
         }
         _ => "",
     }
 }
 
 /// What `people help` says about users, sessions and names.
-const PEOPLE_UNDER_THE_HOOD: &str = "Under the hood: a user is a Reticulum identity (one key pair; its hash is the user hash) and a session is a destination, the address one running instance announces (its hash is the session hash). A name is shown in place of a hash and never sent to identify anyone.";
+const PEOPLE_UNDER_THE_HOOD: &str = "Under the hood: each user has one user ID, and each of their running sessions has its own session address; the short forms are their first 8 characters. A name is shown in place of a user ID or address and never sent to identify anyone.";
 
 /// The pointer line a long listing ends with, naming the group help that explains it.
 pub(super) fn help_pointer(group: &str, what: &str) -> String {
@@ -280,19 +283,20 @@ mod help_output_tests {
                 ".mesh status | Show your session's status card or set its objective",
                 ".mesh session | Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
                 ".mesh help | List the mesh commands by group",
-                ".mesh people | See the users and sessions you have heard from, and what one session is doing",
+                ".mesh people | See the users and sessions you have seen on the mesh, and what one session is doing",
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
-                ".mesh config | Show your mesh settings and replace your mesh key",
+                ".mesh config | Show your mesh settings and replace your user ID",
                 "What the words mean:",
                 "word | meaning",
+                "mesh | Sessions talking directly to each other over Reticulum, through the mesh service on each machine.",
                 "user | Someone, or one installation, on the mesh; one user can run several sessions. You are `you`.",
                 "session | One running Coyote session of a user; you reach a user through their sessions.",
                 "envoy | The agent that answers other sessions for yours from your brief, so they do not interrupt you.",
                 "trust | Only sessions you trust can message you, ask your envoy or fetch the files you share; `.mesh access` manages it.",
-                "propagation node | Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
+                "mailbox server | Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
             ]
         );
     }
@@ -302,11 +306,11 @@ mod help_output_tests {
         assert_eq!(
             flat(&render_group_help("people")),
             [
-                "people: See the users and sessions you have heard from, and what one session is doing",
+                "people: See the users and sessions you have seen on the mesh, and what one session is doing",
                 "command | what it does",
-                ".mesh people list | List the users and sessions you have heard, you first",
+                ".mesh people list | List the users and sessions you have seen, you first",
                 ".mesh people name | Give a user the name you call them, or clear it; `.mesh session name` labels one session",
-                ".mesh people info | Show what you know of one user or session, with its hashes",
+                ".mesh people info | Show what you know of one user or session, with its user ID and session address",
                 ".mesh people status | Fetch a trusted session's status card",
                 "`.mesh people <command> --help` shows a command's usage.",
                 "What the words mean:",
@@ -314,7 +318,7 @@ mod help_output_tests {
                 "user | Someone, or one installation, which can run several sessions.",
                 "session | One running session of a user; each row of `.mesh people list` is one.",
                 "you | Your own sessions on this config dir, by session name when it runs on this computer, (ended) once it has stopped.",
-                "names | A user or session shows the name you gave it, else the one it advertised (its own text), else its short hash.",
+                "names | A user or session shows the name you gave it, else the one it advertised (its own text), else its short user ID or short address.",
                 "trusted | This session may message you, ask your envoy and fetch your shared files.",
                 "known | You know its user, but this session is not trusted.",
                 "untrusted | Nothing is known about it.",
@@ -322,11 +326,11 @@ mod help_output_tests {
                 "blocked (user) | You refused its user with `.mesh access block user <who>`.",
                 "stale | Silent for 2+ hourly heartbeats; dropped after about 3 h.",
                 "superseded | This user moved to the session named.",
-                "left | The session said it was leaving the mesh, until it announces again or is heard over a link.",
-                "no route | You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again.",
-                "hashes | <user hash> / <session hash>, shortened; `.mesh people info <who>` shows them whole.",
-                "addressing | Type a user, a session or <user>/<session> in place of a hash, as in `.mesh people status <user>/<session>` or `.mesh messaging send <session> <text>`; `.mesh people name <user> \"name\"` names a user and `.mesh session name <user>/<session> \"label\"` labels one of their sessions.",
-                "Under the hood: a user is a Reticulum identity (one key pair; its hash is the user hash) and a session is a destination, the address one running instance announces (its hash is the session hash). A name is shown in place of a hash and never sent to identify anyone.",
+                "left | The session said it was leaving the mesh; this clears once it is seen online again.",
+                "no route | It is not reachable right now: a relay that restarted cannot reach it until the session is seen again, and a failed connection stays failed until a new one is made; or the session has ended. Wait until it is seen online again and run .mesh people list again.",
+                "user ID / address | <user ID> / <session address>, shortened to 8 characters; `.mesh people info <who>` shows them whole.",
+                "addressing | Type a user, a session or <user>/<session> in place of a user ID or address, as in `.mesh people status <user>/<session>` or `.mesh messaging send <session> <text>`; `.mesh people name <user> \"name\"` names a user and `.mesh session name <user>/<session> \"label\"` labels one of their sessions.",
+                "Under the hood: each user has one user ID, and each of their running sessions has its own session address; the short forms are their first 8 characters. A name is shown in place of a user ID or address and never sent to identify anyone.",
             ]
         );
     }
@@ -343,8 +347,8 @@ mod help_output_tests {
                 "access: Decide whom you trust, block or forget, and answer requests to be trusted",
                 "command | what it does",
                 ".mesh access trust | Let them message you, ask your envoy and fetch your shared files: every session of a user, or one session",
-                ".mesh access revoke | Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately",
-                ".mesh access block | Refuse them and ignore their requests to be trusted; works before you have heard from them",
+                ".mesh access revoke | Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not seen lately",
+                ".mesh access block | Refuse them and ignore their requests to be trusted; works before you have seen them",
                 ".mesh access unblock | Lift a block; it grants nothing",
                 ".mesh access forget | Erase everything you know about them, blocks included; they become a stranger",
                 ".mesh access requests | People asking you to trust them",
@@ -374,9 +378,9 @@ mod help_output_tests {
                 "messaging: Send to people's sessions, read your inbox and follow up on what you asked",
                 "command | what it does",
                 ".mesh messaging send | Send your own text to one session, bypassing the model",
-                ".mesh messaging broadcast | Send a bulletin to every trusted session with a known path",
+                ".mesh messaging broadcast | Send a bulletin to every trusted session that is reachable",
                 ".mesh messaging inbox | Show the messages other sessions sent this one, the new ones marked; `clear` empties the list",
-                ".mesh messaging sync | Fetch now the messages a propagation node holds for this session",
+                ".mesh messaging sync | Fetch now the messages a mailbox server holds for this session",
                 ".mesh messaging sent | List what your sessions sent and asked: open messages and questions, open or answered",
                 ".mesh messaging follow-up | Follow up on a message you sent or a question you asked",
                 "`.mesh messaging <command> --help` shows a command's usage.",
@@ -389,9 +393,9 @@ mod help_output_tests {
                 "escalated | The other session's envoy passed your question to its user.",
                 "answered, awaiting the model | The answer arrived; the model picks it up with mesh__collect.",
                 "bulletin | One text sent to every trusted session at once with `.mesh messaging broadcast`.",
-                "propagation node | Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
-                "sync counts | listed: held for you; wanted: asked for; received: handed over; delivered: put in your inbox; presence: farewells picked up, which mark their sender left and never reach the inbox; duplicates: already had; discarded: dropped as unreadable or not allowed; deferred: kept until the sender is known; left on the propagation node: for another of your sessions.",
-                "Under the hood: messages travel over Reticulum as LXMF, addressed to the destination a session announces. A propagation node is an LXMF store-and-forward node; your session identifies itself to the nearest one heard when it joins and on a timer, and `.mesh messaging sync` asks it now.",
+                "mailbox server | Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
+                "sync counts | listed: held for you; wanted: asked for; received: handed over; delivered: put in your inbox; presence: farewells picked up, which mark their sender left and never reach the inbox; duplicates: already had; discarded: dropped as unreadable or not allowed; deferred: kept until the sender is known; left on the mailbox server: for another of your sessions.",
+                "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now.",
             ]
         );
     }
@@ -417,7 +421,7 @@ mod help_output_tests {
                 "escalated question | A question your envoy could not answer from the brief and passed to you.",
                 "awaiting your answer | An escalated question nobody has answered or dismissed yet; it expires after a while.",
                 "memory | What your envoy remembers of its threads with each user, so a follow-up makes sense.",
-                "Under the hood: the envoy is a built-in agent that answers a trusted destination's questions with read-only tools confined to this session's working directory; its memory is kept per identity under the mesh/ directory.",
+                "Under the hood: the envoy is a built-in agent that answers a trusted session's questions with read-only tools confined to this session's working directory; its memory is kept per user under the mesh/ directory.",
             ]
         );
     }
@@ -452,7 +456,7 @@ mod help_output_tests {
                 "access request | A trusted session asking for files you do not share yet.",
                 "grant | A yes to a request: for a while with --for, or a standing allow rule with --standing.",
                 "staging inbox | Where fetched files land, outside your project, until you move them.",
-                "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch runs over a Reticulum link to the destination that shares the file, which checks its trust list first.",
+                "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch opens a connection to the session that shares the file, which checks its trust list first.",
             ]
         );
     }
@@ -462,17 +466,17 @@ mod help_output_tests {
         assert_eq!(
             flat(&render_group_help("config")),
             [
-                "config: Show your mesh settings and replace your mesh key",
+                "config: Show your mesh settings and replace your user ID",
                 "command | what it does",
                 ".mesh config show | Show the mesh settings and this session's place on the mesh",
-                ".mesh config rotate-identity | Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
+                ".mesh config rotate-identity | Get a new user ID while the mesh is off; everyone who trusted you must trust you again",
                 "`.mesh config <command> --help` shows a command's usage.",
                 "What the words mean:",
                 "word | meaning",
                 "settings | The mesh section of config.yaml; nothing under `.mesh` changes it.",
                 "reach | How far your sessions are visible: this network, a relay, or the internet.",
-                "key | What every user who trusts you knows you by; rotating it means they trust you again.",
-                "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination.",
+                "user ID | What every user who trusts you knows you by; `.mesh config rotate-identity` gives you a new one, and they must trust you again.",
+                "Under the hood: your user ID comes from the key under the mesh/ directory, and each session's address is derived from it, so rotating the key changes your user ID and every session address.",
             ]
         );
     }
@@ -507,11 +511,11 @@ mod help_output_tests {
         );
         assert_eq!(
             render_verb_help("people", "list"),
-            "Usage: .mesh people list\n  List the users and sessions you have heard, you first\n  Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means."
+            "Usage: .mesh people list\n  List the users and sessions you have seen, you first\n  Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means."
         );
         assert_eq!(
             render_verb_help("access", "block"),
-            "Usage: .mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]\n  Refuse them and ignore their requests to be trusted; works before you have heard from them\n  Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing."
+            "Usage: .mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]\n  Refuse them and ignore their requests to be trusted; works before you have seen them\n  Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing."
         );
         assert_eq!(
             render_verb_help("", "help"),
@@ -519,7 +523,7 @@ mod help_output_tests {
         );
         assert_eq!(
             render_verb_help("", "session"),
-            "Usage: .mesh session name <user>/<session> \"label\" | <user>/<session> --clear\n  Give one session the label you call it, or clear it; the user's name is `.mesh people name`\n  The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of the hash. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name."
+            "Usage: .mesh session name <user>/<session> \"label\" | <user>/<session> --clear\n  Give one session the label you call it, or clear it; the user's name is `.mesh people name`\n  The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of its session address. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name."
         );
         assert_eq!(
             render_verb_help("people", "name"),
@@ -580,32 +584,42 @@ mod help_output_tests {
         }
     }
 
-    /// The help lines speak of users, sessions and envoys; the protocol words appear only
-    /// in each group's one under-the-hood paragraph, and the one verb named after the key.
+    /// The help lines speak of users, sessions and envoys, under-the-hood paragraphs
+    /// included: no help spells a protocol word or a retired mesh term, except the one
+    /// verb named after the key and the overview's one mention of Reticulum.
     #[test]
-    fn no_help_line_says_this_node_identity_destination_instance_or_knock() {
+    fn no_help_line_says_a_protocol_word_or_a_retired_term() {
         let mut texts = vec![render_help()];
         for GroupSpec { name: group, .. } in GROUPS {
             let help = render_group_help(group);
-            let (before, hood) = help
+            let (_, hood) = help
                 .split_once("\n\nUnder the hood: ")
                 .unwrap_or_else(|| panic!("{group} has no under-the-hood paragraph: {help}"));
             assert!(
                 !hood.contains('\n'),
                 "{group}: the paragraph is one line: {hood}"
             );
-            texts.push(before.to_string());
+            texts.push(help);
         }
         for VerbSpec { group, verb, .. } in COMMANDS {
             texts.push(render_verb_help(group, verb));
         }
         texts.push(joined_line("review", &"ab".repeat(16), true));
-        for text in texts {
+        let mut reticulum = 0;
+        for text in &texts {
+            reticulum += text.to_ascii_lowercase().matches("reticulum").count();
+            for term in crate::mesh::vocabulary::retired_terms(text) {
+                assert_eq!(term, "reticulum", "{term:?} in a help text: {text}");
+            }
             let text = text.replace("rotate-identity", "").to_ascii_lowercase();
             for word in ["this node", "identity", "destination", "instance", "knock"] {
                 assert!(!text.contains(word), "{word:?} in a help line: {text}");
             }
         }
+        assert_eq!(
+            reticulum, 1,
+            "only the overview names Reticulum, once across every help"
+        );
     }
 
     /// One token of Rust source, as far as `shown_literals` needs to tell them apart.
@@ -735,9 +749,9 @@ mod help_output_tests {
     }
 
     /// The string literals of `source` a user can read, as `(line, text)`: every literal
-    /// outside the `#[cfg(test)]` items, the log macros, the `*_UNDER_THE_HOOD` and
-    /// `group_under_the_hood` paragraphs, the `SELF_TRUST_LABEL` a trust file stores, and
-    /// the keys a `NoticeText::from_template` call names its placeholders by.
+    /// outside the `#[cfg(test)]` items, the log macros, the `SELF_TRUST_LABEL` a trust
+    /// file stores, and the keys a `NoticeText::from_template` call names its placeholders
+    /// by.
     fn shown_literals(source: &str) -> Vec<(usize, String)> {
         let tokens = tokens(source);
         let punct = |at: usize, wanted: char| matches!(tokens.get(at), Some((_, Token::Punct(c))) if *c == wanted);
@@ -793,14 +807,8 @@ mod help_output_tests {
                 at = closing(at + 2);
                 continue;
             }
-            if word(at) == "const"
-                && (word(at + 1).ends_with("_UNDER_THE_HOOD") || word(at + 1) == "SELF_TRUST_LABEL")
-            {
+            if word(at) == "const" && word(at + 1) == "SELF_TRUST_LABEL" {
                 at = next_of(at, &[';']) + 1;
-                continue;
-            }
-            if word(at) == "fn" && word(at + 1) == "group_under_the_hood" {
-                at = closing(next_of(at, &['{']));
                 continue;
             }
             if word(at) == "from_template" && punct(at + 1, '(') {
@@ -929,6 +937,7 @@ mod tests {
             [
                 "7: \"instance\" in \"the \\\"instance\\\" stays\"",
                 "8: \"knock\" in \"It knockedtwice.\"",
+                "11: \"destination\" in \"a session is a destination\"",
             ],
             "the scan misreads its fixture"
         );
@@ -957,8 +966,8 @@ mod tests {
     const USER_MODEL_WORDS: [&str; 4] = ["peer", "owner", "person", "node"];
 
     /// `line: word in literal` for each literal of `source` a user reads that names
-    /// someone on the mesh other than as a user or a session. `propagation node` is the
-    /// one named term kept, as the messaging help explains it (with its config keys),
+    /// someone on the mesh other than as a user or a session. `propagation_node` is a
+    /// config key,
     /// `--peer` is a flag, `not_trusted_by_peer` is an outcome a tool returns, `peer` in
     /// backticks, or quoted as a JSON key (`"peer":`), is the key a tool argument or
     /// result names a session by,
@@ -982,7 +991,6 @@ mod tests {
             .filter_map(|(line, literal)| {
                 let prose = prose_of(&literal)
                     .replace("mesh__peers", "")
-                    .replace("propagation node", "")
                     .replace("propagation_node", "")
                     .replace("--peer", "")
                     .replace("not_trusted_by_peer", "")
@@ -999,14 +1007,13 @@ mod tests {
 
     /// Every help, result and tool line speaks of users, sessions and envoys: no literal
     /// a user or a model reads in the REPL mesh module, in src/mesh, in the mesh tools or
-    /// in the untrusted-content fence markers says peer, owner, person or node outside a
-    /// group's "Under the hood" paragraph.
+    /// in the untrusted-content fence markers says peer, owner, person or node.
     #[test]
     fn no_shown_literal_says_peer_owner_person_or_node() {
         let fixture = r##"
 fn shown() {
     debug!("the peer is quiet");
-    out_text("the propagation node holds it; `--peer <who>` narrows it");
+    out_text("the mailbox server holds it; `--peer <who>` narrows it");
     let row = NoticeText::from_template("to {peer}", &[("peer", d)], &[]);
     out_text("every trusted peer");
     bail!("its owner decides");
@@ -1033,6 +1040,7 @@ const OTHER_LABEL: &str = "this node";
                 "10: \"peer\" in \"Lists `peers` you trust\"",
                 "13: \"peer\" in \"Set COYOTE_MESH_PEER_NAME to name the peer\"",
                 "15: \"peer\" in \"Run mesh__request_access {\\\"peer\\\": \\\"{dest}\\\"} to ask the peer\"",
+                "18: \"node\" in \"a session is a destination on a node\"",
                 "20: \"node\" in \"this node\"",
             ],
             "the scan misreads its fixture"
@@ -1216,11 +1224,11 @@ Which one do I want?
 
 stranger -trust-> trusted -revoke-> known -block-> blocked; forget -> stranger
 
-`user <who>` acts on a user: every session of theirs, now and later. `session <who>` acts on that one session. <who> is a name, <user>/<session>, a session's name, or 8 or more characters of a hash; a session named after `user` stands for its user.";
+`user <who>` acts on a user: every session of theirs, now and later. `session <who>` acts on that one session. <who> is a name, <user>/<session>, a session's name, or 8 or more characters of a user ID or session address; a session named after `user` stands for its user.";
 
-/// The protocol words the access verbs stand for, defined once.
+/// What the access words stand for underneath, defined once.
 const ACCESS_UNDER_THE_HOOD: &str = "\
-Under the hood: a user is an identity (one key; its hash is the user hash) and a session is a destination (the address one running session announces; its hash is the session hash). A request to be trusted is a knock. Known means your trust list, mesh/trust.yaml, still holds a record of the user that grants nothing: every session of theirs is refused, but their requests to be trusted are listed. Blocking a user drops their requests without a word; blocking a session refuses it whatever its user's standing.";
+Under the hood: a user is known by their user ID and a session by its session address. Known means your trust list, mesh/trust.yaml, still holds a record of the user that grants nothing: every session of theirs is refused, but their requests to be trusted are listed. Blocking a user drops their requests without a word; blocking a session refuses it whatever its user's standing.";
 
 fn group_heading(group: &str) -> String {
     let summary = GROUPS
@@ -1264,8 +1272,8 @@ pub(super) fn render_verb_help(group: &str, verb: &str) -> String {
     }
 }
 
-/// The `people help` row that teaches typing a name in place of a hash.
-pub(super) const NAME_ADDRESSING_LINE: &str = "Type a user, a session or <user>/<session> in place of a hash, as in `.mesh people status <user>/<session>` or `.mesh messaging send <session> <text>`; `.mesh people name <user> \"name\"` names a user and `.mesh session name <user>/<session> \"label\"` labels one of their sessions.";
+/// The `people help` row that teaches typing a name in place of a user ID or address.
+pub(super) const NAME_ADDRESSING_LINE: &str = "Type a user, a session or <user>/<session> in place of a user ID or address, as in `.mesh people status <user>/<session>` or `.mesh messaging send <session> <text>`; `.mesh people name <user> \"name\"` names a user and `.mesh session name <user>/<session> \"label\"` labels one of their sessions.";
 
 /// What each word of the `.mesh people list` trust column means, in `TRUST_LABELS` order.
 pub(super) fn trust_concepts() -> [(&'static str, &'static str); 5] {
@@ -1289,7 +1297,7 @@ pub(super) fn trust_concepts() -> [(&'static str, &'static str); 5] {
 }
 
 /// What `people help` explains: who a row is, the trust column, the state markers, the
-/// names and the hashes.
+/// names and the user IDs and addresses.
 pub(super) fn people_concepts() -> Vec<(String, String)> {
     let mut rows: Vec<(String, String)> = [
         (
@@ -1308,7 +1316,7 @@ pub(super) fn people_concepts() -> Vec<(String, String)> {
         ),
         (
             "names",
-            "A user or session shows the name you gave it, else the one it advertised (its own text), else its short hash.".to_string(),
+            "A user or session shows the name you gave it, else the one it advertised (its own text), else its short user ID or short address.".to_string(),
         ),
     ]
     .into_iter()
@@ -1336,15 +1344,15 @@ pub(super) fn people_concepts() -> Vec<(String, String)> {
             ),
             (
                 "left",
-                "The session said it was leaving the mesh, until it announces again or is heard over a link.".to_string(),
+                "The session said it was leaving the mesh; this clears once it is seen online again.".to_string(),
             ),
             (
                 "no route",
-                "You have no path to it (a relay that restarted has none until the session announces again, and a link that failed drops it until a new one is found), or the session has ended; it may have left the mesh, so wait for its next announce and run .mesh people list again.".to_string(),
+                "It is not reachable right now: a relay that restarted cannot reach it until the session is seen again, and a failed connection stays failed until a new one is made; or the session has ended. Wait until it is seen online again and run .mesh people list again.".to_string(),
             ),
             (
-                "hashes",
-                "<user hash> / <session hash>, shortened; `.mesh people info <who>` shows them whole.".to_string(),
+                "user ID / address",
+                "<user ID> / <session address>, shortened to 8 characters; `.mesh people info <who>` shows them whole.".to_string(),
             ),
             ("addressing", NAME_ADDRESSING_LINE.to_string()),
         ]

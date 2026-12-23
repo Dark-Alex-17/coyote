@@ -24,7 +24,6 @@ pub(crate) const UPSTREAM_POLL: Duration = Duration::from_secs(10);
 /// within this of the last one belongs to the same transition.
 pub(crate) const GREETING_DEBOUNCE_SECS: u64 = 30;
 
-/// `GREETING_DEBOUNCE_SECS` as a duration.
 pub(crate) const GREETING_DEBOUNCE: Duration = Duration::from_secs(GREETING_DEBOUNCE_SECS);
 
 /// How often the watch reads while a transition settles.
@@ -305,7 +304,6 @@ impl UpstreamPoll {
         }
     }
 
-    /// Waits for the next tick.
     pub(crate) async fn tick(&mut self) {
         self.ticks.tick().await;
     }
@@ -393,7 +391,6 @@ impl MoveGreeting {
     }
 }
 
-/// What happened to an interface.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum TransitionKind {
     /// An rnsd TCP interface went offline.
@@ -404,7 +401,6 @@ pub(crate) enum TransitionKind {
     AddressesChanged,
 }
 
-/// One transition: the interface, what happened to it and when.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceTransition {
     pub interface: String,
@@ -740,7 +736,6 @@ mod tests {
         );
     }
 
-    /// The record keeps the newest transitions only.
     #[test]
     fn the_record_keeps_the_newest_transitions() {
         let transitions = InterfaceTransitions::default();
@@ -752,7 +747,6 @@ mod tests {
         assert_eq!(kept[0].interface, "if1");
     }
 
-    /// This host's own addresses read, none of them loopback or link-local.
     #[test]
     fn the_host_addresses_leave_out_loopback_and_link_local() {
         let read = host_addresses().expect("this host's addresses can be read");
@@ -778,11 +772,11 @@ mod tests {
     const PN: &str = "TCPInterface[Propagation Node/192.168.0.84:4242]";
     const HUB: &str = "TCPInterface[Public Hub/reticulum.nepamesh.com:4242]";
 
-    /// One network switch, as the hotspot test saw it: the addresses move, then Team
-    /// Relay, the propagation node and the public hub come back one read apart. Each read
-    /// lands within `GREETING_DEBOUNCE` of the last, so it is one transition, settled once
-    /// `GREETING_DEBOUNCE` passes with nothing new and holding every interface once; the
-    /// first sighting alone opens it. A second switch later is a transition of its own.
+    /// One network switch: the addresses move, then Team Relay, the propagation node and
+    /// the public hub come back one read apart. Each read lands within `GREETING_DEBOUNCE`
+    /// of the last, so it is one transition, settled once `GREETING_DEBOUNCE` passes with
+    /// nothing new and holding every interface once; the first sighting alone opens it. A
+    /// second switch later is a transition of its own.
     #[test]
     fn the_changes_of_one_network_switch_settle_into_one_transition() {
         let start = tokio::time::Instant::now();

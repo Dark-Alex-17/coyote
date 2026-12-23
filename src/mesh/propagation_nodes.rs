@@ -41,8 +41,8 @@ pub(crate) const PROPAGATION_NODE_TTL: Duration = Duration::from_secs(4 * 360 * 
 pub(crate) const PROPAGATION_NODE_TABLE_VERSION: u64 = 1;
 
 const PROPAGATION_NODE_TABLE_STORE: Store = Store {
-    store: "propagation node table",
-    record: "propagation node table",
+    store: "mailbox server table",
+    record: "mailbox server table",
     version: PROPAGATION_NODE_TABLE_VERSION,
     remedy: Remedy::Cache,
 };
@@ -54,7 +54,6 @@ pub(crate) const PROPAGATION_NODE_TABLE_FILE: &str = "propagation-nodes.json";
 pub(crate) const CONFIGURED_NODE_ASK_GAP: Duration =
     Duration::from_secs(crate::mesh::announce::PATH_REQUEST_TIMEOUT.as_secs() * 6);
 
-/// `propagation-nodes.json` whole: the version first, then the nodes.
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PropagationNodeFile {
@@ -162,7 +161,7 @@ impl fmt::Display for NodeSelectionError {
         match self {
             Self::NoPropagationNode => write!(
                 f,
-                "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the local rnsd reaches one"
+                "No mailbox server has been seen on the mesh yet, so there is nothing to fetch from. Wait until one is seen, or check that the mesh service on this machine reaches one"
             ),
         }
     }
@@ -213,7 +212,6 @@ impl PropagationNodeTable {
         *self.persist_hook.lock() = Some(Box::new(hook));
     }
 
-    /// `load_pinned` with nothing pinned.
     #[cfg(test)]
     pub(crate) fn load(path: PathBuf, now: SystemTime) -> Result<Self> {
         Self::load_pinned(path, now, &[])
@@ -299,14 +297,14 @@ impl PropagationNodeTable {
         };
         let cost = match trigger {
             PersistTrigger::Timer => {
-                "The next periodic save tries again; until one succeeds, a restart forgets the propagation nodes heard since the last save"
+                "The next periodic save tries again; until one succeeds, a restart forgets the mailbox servers seen since the last save"
             }
             PersistTrigger::Stop => {
-                "The next start will not know the propagation nodes heard since the last save until they announce again"
+                "The next start will not know the mailbox servers seen since the last save until they are seen again"
             }
         };
         warn!(
-            "Could not save the mesh propagation node table to '{}': {}. {cost}. Check that '{}' is writable and has space.",
+            "Could not save the mesh mailbox server table to '{}': {}. {cost}. Check that '{}' is writable and has space.",
             self.path.display(),
             redact_hashes(&format!("{err:#}")),
             self.path.parent().unwrap_or(self.path.as_path()).display()
@@ -319,7 +317,7 @@ impl PropagationNodeTable {
             nodes: self.snapshot().iter().map(StoredNode::of).collect(),
         };
         let json = serde_json::to_vec_pretty(&file)
-            .context("Failed to serialize the mesh propagation node table")?;
+            .context("Failed to serialize the mesh mailbox server table")?;
         write_atomically(&self.path, &json)
     }
 
@@ -476,7 +474,6 @@ impl PropagationNodeTable {
             .collect()
     }
 
-    /// Moves the fetch rotation on to the next pinned node.
     pub(crate) fn advance_fetch_turn(&self) {
         self.fetch_turn.fetch_add(1, Ordering::AcqRel);
     }
@@ -667,14 +664,14 @@ fn set_aside_corrupt(path: &Path, what_happened: String) -> Vec<StoredNode> {
     let aside = path.with_extension("json.corrupt");
     match fs::rename(path, &aside) {
         Ok(()) => warn!(
-            "Mesh propagation node table '{}' {}, so it was moved to '{}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{}' for a bug report or delete it.",
+            "Mesh mailbox server table '{}' {}, so it was moved to '{}' and the mesh starts with no mailbox servers; they re-appear as they are seen. Nothing needs doing; keep '{}' for a bug report or delete it.",
             path.display(),
             redact_hashes(&what_happened),
             aside.display(),
             aside.display()
         ),
         Err(err) => warn!(
-            "Mesh propagation node table '{}' {}, and moving it to '{}' failed: {}. The mesh starts with no propagation nodes and the next save overwrites the file. Move '{}' aside by hand to keep it for a bug report, or remove it.",
+            "Mesh mailbox server table '{}' {}, and moving it to '{}' failed: {}. The mesh starts with no mailbox servers and the next save overwrites the file. Move '{}' aside by hand to keep it for a bug report, or remove it.",
             path.display(),
             redact_hashes(&what_happened),
             aside.display(),
@@ -733,8 +730,6 @@ mod persisted_table_tests {
         );
     }
 
-    /// A node loaded from the file is picked for a fetch and for a post exactly as by the
-    /// table that heard it, and is held until it ages out.
     #[test]
     fn a_node_loaded_from_disk_is_picked_for_fetch_and_post_as_the_heard_one_is() {
         let tmp = TempDir::new("pn-table-loaded-picks");
@@ -837,8 +832,7 @@ mod persisted_table_tests {
         assert_eq!(mode & 0o777, 0o600);
     }
 
-    /// A record whose key does not derive its stored hash is dropped on load; the rest of
-    /// the file still loads.
+    /// The rest of the file still loads.
     #[test]
     fn a_record_whose_key_does_not_derive_its_hash_is_dropped() {
         install_log_collector();
@@ -909,7 +903,7 @@ mod persisted_table_tests {
 
     fn moved_aside_text(what: &str) -> String {
         format!(
-            "Mesh propagation node table '{{path}}' {what}, so it was moved to '{{aside}}' and the mesh starts with no propagation nodes; they re-appear as they announce. Nothing needs doing; keep '{{aside}}' for a bug report or delete it."
+            "Mesh mailbox server table '{{path}}' {what}, so it was moved to '{{aside}}' and the mesh starts with no mailbox servers; they re-appear as they are seen. Nothing needs doing; keep '{{aside}}' for a bug report or delete it."
         )
     }
 
@@ -931,7 +925,7 @@ mod persisted_table_tests {
             (
                 "pn-table-full-unknown-field",
                 b"{\"version\": 1, \"nodes\": [], \"later\": true}",
-                "is not a version-1 propagation node table: unknown field `later`, expected `version` or `nodes` at line 1 column 35".to_string(),
+                "is not a version-1 mailbox server table: unknown field `later`, expected `version` or `nodes` at line 1 column 35".to_string(),
             ),
         ] {
             let tmp = TempDir::new(tag);
@@ -946,7 +940,7 @@ mod persisted_table_tests {
             assert!(!path_in(&tmp).exists(), "the unusable file is moved aside");
             assert_eq!(fs::read(&aside).unwrap(), bytes);
             assert_eq!(
-                warning_naming("Mesh propagation node table", &path_in(&tmp)),
+                warning_naming("Mesh mailbox server table", &path_in(&tmp)),
                 moved_aside_text(&what)
             );
         }
@@ -964,7 +958,7 @@ mod persisted_table_tests {
         assert!(table.snapshot().is_empty());
         assert!(path_in(&tmp).with_extension("json.corrupt").is_dir());
         assert_eq!(
-            warning_naming("Mesh propagation node table", &path_in(&tmp)),
+            warning_naming("Mesh mailbox server table", &path_in(&tmp)),
             moved_aside_text(&format!("could not be read: {cause}"))
         );
     }
@@ -985,9 +979,9 @@ mod persisted_table_tests {
 
         assert!(table.snapshot().is_empty());
         assert_eq!(
-            warning_naming("Mesh propagation node table", &path_in(&tmp)),
+            warning_naming("Mesh mailbox server table", &path_in(&tmp)),
             format!(
-                "Mesh propagation node table '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2, and moving it to '{{aside}}' failed: {cause}. The mesh starts with no propagation nodes and the next save overwrites the file. Move '{{path}}' aside by hand to keep it for a bug report, or remove it."
+                "Mesh mailbox server table '{{path}}' has no readable `version` field, so its shape is unknown; this Coyote writes version 1: key must be a string at line 1 column 2, and moving it to '{{aside}}' failed: {cause}. The mesh starts with no mailbox servers and the next save overwrites the file. Move '{{path}}' aside by hand to keep it for a bug report, or remove it."
             )
         );
     }
@@ -1014,7 +1008,7 @@ mod persisted_table_tests {
             assert_eq!(
                 err,
                 format!(
-                    "Mesh propagation node table '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
+                    "Mesh mailbox server table '{}' is version {found} but this Coyote writes version 1. {cause} It is cache: move the file aside to start fresh.",
                     path_in(&tmp).display()
                 )
             );
@@ -1039,14 +1033,14 @@ mod persisted_table_tests {
         assert_eq!(
             err,
             format!(
-                "Mesh propagation node table '{}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
+                "Mesh mailbox server table '{}' is version 2 but this Coyote writes version 1. A newer Coyote wrote it: upgrade Coyote to read it. It is cache: move the file aside to start fresh.",
                 path_in(&tmp).display()
             )
         );
         assert_eq!(fs::read_to_string(path_in(&tmp)).unwrap(), bytes);
     }
 
-    /// A record whose key is not a key is dropped on load; the rest of the file loads.
+    /// The rest of the file still loads.
     #[test]
     fn a_record_whose_key_is_not_a_key_is_dropped() {
         install_log_collector();
@@ -1136,7 +1130,7 @@ mod persisted_table_tests {
         table.persist_if_dirty_or_warn(PersistTrigger::Stop);
 
         let start = format!(
-            "Could not save the mesh propagation node table to '{}': ",
+            "Could not save the mesh mailbox server table to '{}': ",
             path_in(&tmp).display()
         );
         let check = format!(
@@ -1145,8 +1139,8 @@ mod persisted_table_tests {
         );
         let warns = warn_snapshot();
         for cost in [
-            ". The next periodic save tries again; until one succeeds, a restart forgets the propagation nodes heard since the last save",
-            ". The next start will not know the propagation nodes heard since the last save until they announce again",
+            ". The next periodic save tries again; until one succeeds, a restart forgets the mailbox servers seen since the last save",
+            ". The next start will not know the mailbox servers seen since the last save until they are seen again",
         ] {
             assert!(
                 warns
@@ -1341,14 +1335,11 @@ mod tests {
         let err = select_error(&table);
         assert_eq!(err, NodeSelectionError::NoPropagationNode);
         let text = err.to_string();
-        assert!(
-            text.contains("No LXMF propagation node has announced"),
-            "{text}"
-        );
-        assert!(text.contains("local rnsd"), "{text}");
+        assert!(text.contains("No mailbox server has been seen"), "{text}");
+        assert!(text.contains("mesh service on this machine"), "{text}");
         assert_eq!(
             text,
-            "No LXMF propagation node has announced itself on the mesh yet, so there is nothing to fetch from. Wait for a propagation node's announce, or check that the local rnsd reaches one"
+            "No mailbox server has been seen on the mesh yet, so there is nothing to fetch from. Wait until one is seen, or check that the mesh service on this machine reaches one"
         );
     }
 
@@ -1518,8 +1509,6 @@ mod tests {
         assert!(!table.holds(&coyote.address_hash, aged));
     }
 
-    /// A relay's cached path for a dead pinned node does not keep it filed: its record
-    /// stays aged out, so posts and fetches fall back to a live stranger's node.
     #[test]
     fn a_cached_path_for_a_dead_pinned_node_does_not_block_a_live_stranger() {
         let table = PropagationNodeTable::new();
@@ -1542,9 +1531,7 @@ mod tests {
         assert_eq!(hex(&table.select().unwrap()), hex(&stranger));
     }
 
-    /// A path response refreshes a known node's record and hops but not its `last_seen`,
-    /// so a node heard only through path responses ages out; an unknown node it names is
-    /// filed as heard.
+    /// An unknown node a path response names is filed as heard.
     #[test]
     fn a_path_response_refreshes_a_known_node_without_moving_last_seen() {
         let table = PropagationNodeTable::new();
@@ -1701,10 +1688,6 @@ mod tests {
         );
     }
 
-    /// A pinned node that takes no posts leaves nothing to post to while it is the only
-    /// pinned node filed: a stranger's node is not used in its place.
-    /// Nodes are pinned but none of them is filed, or the one filed aged out: strangers'
-    /// nodes are posted to and fetched from.
     #[test]
     fn with_no_pinned_node_filed_a_strangers_node_is_used() {
         let table = PropagationNodeTable::new();
@@ -1847,8 +1830,6 @@ mod tests {
         assert!(table.holds(&key, aged), "its own announce does");
     }
 
-    /// A configured node that does not answer is asked for at most once per 30 s, six
-    /// path-request waits, and asked for again once that has passed.
     #[test]
     fn a_configured_node_is_asked_for_again_every_thirty_seconds() {
         assert_eq!(CONFIGURED_NODE_ASK_GAP, Duration::from_secs(30));

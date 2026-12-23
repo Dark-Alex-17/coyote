@@ -440,9 +440,8 @@ fn deny_entries_naming_files_inside_the_root_hide_exactly_those_files() {
 }
 
 /// The deny list is compared on normalized names, so a case-insensitive
-/// filesystem (this repo's own mount included) cannot be used to read `.env`
-/// as `.ENV`, and Windows trailing dots or `::$DATA` streams do not help
-/// either.
+/// filesystem cannot be used to read `.env` as `.ENV`, and Windows trailing
+/// dots or `::$DATA` streams do not help either.
 #[test]
 #[serial]
 fn deny_names_hold_under_case_folding_and_windows_name_forms() {

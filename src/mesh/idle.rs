@@ -180,10 +180,9 @@ impl OtherNames {
 /// to one the prompt already shows is counted as a repeat rather than printed again.
 /// Repeats are counted per remembered line: one summary per repeated line, each with its
 /// own count; the line's words are not repeated. The memory holds at most
-/// `IDLE_COALESCE_MAX_DELIVERED_LINES` lines and is
-/// cleared by the flush, which the driver runs within one tick of anything being
-/// remembered; a repeat is therefore only ever folded against a line shown in the last
-/// tick.
+/// `IDLE_COALESCE_MAX_DELIVERED_LINES` lines and is cleared by the flush, which the
+/// driver runs within one tick of anything being remembered; a repeat is therefore only
+/// ever folded against a line shown in the last tick.
 #[derive(Default)]
 pub(crate) struct Coalescer {
     folded: BTreeMap<String, usize>,
@@ -530,7 +529,7 @@ impl SyncSchedule {
 /// How a sync names the held messages it left for another session of this identity,
 /// after their count.
 pub(crate) const LEFT_FOR_ANOTHER_SESSION: &str =
-    "left on the propagation node for another session";
+    "left on the mailbox server for another of your sessions";
 
 /// `synced 3 messages from deadbeef: 2 delivered, 1 duplicate`, naming only the non-zero
 /// outcomes of what the sync received, so a message an earlier sync left for another
@@ -575,9 +574,9 @@ pub(crate) fn sync_ask_suffix(deferred: usize, deferred_after_ask: usize) -> Opt
         return None;
     }
     let (them, arrival) = if deferred_after_ask == 1 {
-        ("it", "the announce arrives")
+        ("it", "the sender is seen")
     } else {
-        ("them", "the announces arrive")
+        ("them", "the senders are seen")
     };
     let share = if deferred_after_ask < deferred {
         format!("for {deferred_after_ask} of {deferred}, ")
@@ -621,7 +620,7 @@ mod synced_ask_line_tests {
         report.deferred_after_ask = 1;
         assert_eq!(
             synced_line(&report),
-            "synced 2 messages from deadbeef: 1 delivered, 1 deferred (the sender is not known yet; asked the mesh for its announce; the next sync delivers it once the announce arrives, or run .mesh messaging sync in a minute)"
+            "synced 2 messages from deadbeef: 1 delivered, 1 deferred (the sender is not known yet; asked the mesh to look for it; the next sync delivers it once the sender is seen, or run .mesh messaging sync in a minute)"
         );
     }
 
@@ -643,17 +642,17 @@ mod synced_ask_line_tests {
         };
         assert_eq!(
             synced_line(&report),
-            "synced 3 messages from deadbeef: 3 deferred (for 1 of 3, the sender is not known yet; asked the mesh for its announce; the next sync delivers it once the announce arrives, or run .mesh messaging sync in a minute)"
+            "synced 3 messages from deadbeef: 3 deferred (for 1 of 3, the sender is not known yet; asked the mesh to look for it; the next sync delivers it once the sender is seen, or run .mesh messaging sync in a minute)"
         );
         report.deferred_after_ask = 2;
         assert_eq!(
             synced_line(&report),
-            "synced 3 messages from deadbeef: 3 deferred (for 2 of 3, the sender is not known yet; asked the mesh for its announce; the next sync delivers them once the announces arrive, or run .mesh messaging sync in a minute)"
+            "synced 3 messages from deadbeef: 3 deferred (for 2 of 3, the sender is not known yet; asked the mesh to look for it; the next sync delivers them once the senders are seen, or run .mesh messaging sync in a minute)"
         );
         report.deferred_after_ask = 3;
         assert_eq!(
             synced_line(&report),
-            "synced 3 messages from deadbeef: 3 deferred (the sender is not known yet; asked the mesh for its announce; the next sync delivers them once the announces arrive, or run .mesh messaging sync in a minute)"
+            "synced 3 messages from deadbeef: 3 deferred (the sender is not known yet; asked the mesh to look for it; the next sync delivers them once the senders are seen, or run .mesh messaging sync in a minute)"
         );
     }
 
@@ -675,7 +674,7 @@ mod synced_ask_line_tests {
         };
         assert_eq!(
             synced_line(&report),
-            "synced 2 messages from deadbeef: 1 delivered, 1 left on the propagation node for another session"
+            "synced 2 messages from deadbeef: 1 delivered, 1 left on the mailbox server for another of your sessions"
         );
         let with_earlier = FetchReport {
             listed: 4,
@@ -684,7 +683,7 @@ mod synced_ask_line_tests {
         };
         assert_eq!(
             synced_line(&with_earlier),
-            "synced 2 messages from deadbeef: 1 delivered, 1 left on the propagation node for another session",
+            "synced 2 messages from deadbeef: 1 delivered, 1 left on the mailbox server for another of your sessions",
             "only what this sync received is counted, not what an earlier one left"
         );
     }
@@ -1416,12 +1415,12 @@ mod tests {
         let now = Instant::now();
         let mut schedule = SyncSchedule::new(300, true);
         let hash = "ab".repeat(16);
-        let failure = format!("no known path to destination {hash}");
+        let failure = format!("session {hash} is not reachable");
         schedule.started(NODE.to_string());
         let line = schedule.finished(&link_failure(&failure), now).unwrap();
         assert_eq!(
             line,
-            "sync from deadbeef failed: The mesh link failed: no known path to destination abababab"
+            "sync from deadbeef failed: The mesh connection failed: session abababab is not reachable"
         );
         assert_eq!(schedule.due_at(), Some(now + Duration::from_secs(300)));
 
@@ -1489,7 +1488,7 @@ mod tests {
         };
         let logged = |node: &str| {
             let marker = format!(
-                "Propagation sync from {0} failed: Propagation node {0} did not answer",
+                "Propagation sync from {0} failed: Mailbox server {0} did not answer",
                 short(node)
             );
             crate::testing::info_snapshot()
@@ -1506,7 +1505,7 @@ mod tests {
             .expect("the first silence is said");
         assert_eq!(
             line,
-            "sync from 5e1e07ce failed: Propagation node 5e1e07ce did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a propagation node that does not allow this identity refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it last announced"
+            "sync from 5e1e07ce failed: Mailbox server 5e1e07ce did not answer the request for its message list within 60 s, so it may be down, busy or out of reach on this path (a mailbox server that does not allow your user ID refuses it rather than staying silent); .mesh messaging sync tries again, and .mesh config show shows when it was last seen"
         );
         assert_eq!(logged(&node), 1);
 
@@ -1546,7 +1545,7 @@ mod tests {
                 .iter()
                 .filter(|line| {
                     line.starts_with(
-                        "Propagation sync from c105edc1 failed: The link to propagation node c105edc1 closed",
+                        "Propagation sync from c105edc1 failed: The connection to mailbox server c105edc1 closed",
                     )
                 })
                 .count()
@@ -1633,7 +1632,7 @@ mod tests {
                 .iter()
                 .filter(|line| {
                     line.starts_with(
-                        "Propagation sync from 11a7e0ff failed: Propagation node 11a7e0ff did not bring a link up",
+                        "Propagation sync from 11a7e0ff failed: Mailbox server 11a7e0ff did not open a connection",
                     )
                 })
                 .count()
@@ -1645,7 +1644,7 @@ mod tests {
         assert_eq!(
             schedule.finished(&no_link, start).as_deref(),
             Some(
-                "sync from 11a7e0ff failed: Propagation node 11a7e0ff did not bring a link up within 10 s; it may be restarting or out of reach. The automatic sync retries every 60 s, or run .mesh messaging sync again; .mesh config show shows when it announces again"
+                "sync from 11a7e0ff failed: Mailbox server 11a7e0ff did not open a connection within 10 s; it may be restarting or out of reach. The automatic sync retries every 60 s, or run .mesh messaging sync again; .mesh config show shows when it is seen again"
             )
         );
         for minute in 1..60 {
