@@ -2338,10 +2338,11 @@ fn shown_id_len(id: &str, ids: &[String]) -> usize {
 /// `-> <name> (<dest8>) <age> . <state> . id <id>` for a question this node asked, with
 /// ` . session left <age>` after the state while its peer has said it left, and
 /// `<name> (<dest8>) asked <age> . expires in <span> . id <id>` for a peer's question or
-/// access request, the id cut to `id_len` characters; the quoted question, the envoy's
-/// framing and the extra rows follow, word-wrapped at `width` and indented under the
-/// entry's text. The envoy's question is kept at the length the store holds, as the
-/// escalation idle line points here for it.
+/// access request, with ` . steer . turn begun` or ` . steer . no turn yet` before the id
+/// on a question filed as a steer, the id cut to `id_len` characters; the quoted
+/// question, the envoy's framing and the extra rows follow, word-wrapped at `width` and
+/// indented under the entry's text. The envoy's question is kept at the length the store
+/// holds, as the escalation idle line points here for it.
 fn pending_entry(
     number: usize,
     row: &QuestionRow,
@@ -2372,8 +2373,13 @@ fn pending_entry(
             .expires_in
             .map(|left| format!("{PENDING_EXPIRES_IN_LEAD}{}", span_text(left)))
             .unwrap_or_default();
+        let steer = match row.steer_turn_begun {
+            Some(true) => PENDING_STEER_TURN_BEGUN,
+            Some(false) => PENDING_STEER_NO_TURN_YET,
+            None => "",
+        };
         NoticeText::from(marker.clone()).then(peer).frame(format!(
-            " {} {age}{expires}{PENDING_ID_LEAD}",
+            " {} {age}{expires}{steer}{PENDING_ID_LEAD}",
             row.when_label
         ))
     };
@@ -2403,6 +2409,8 @@ fn pending_entry(
 
 pub(crate) const PENDING_SESSION_LEFT_LEAD: &str = " . session left ";
 pub(crate) const PENDING_OWN_MARK: &str = "-> ";
+pub(crate) const PENDING_STEER_TURN_BEGUN: &str = " . steer . turn begun";
+pub(crate) const PENDING_STEER_NO_TURN_YET: &str = " . steer . no turn yet";
 
 /// The `.mesh messaging broadcast` report: one row per recipient, named by `who` from its
 /// destination as every other line names a session, then the tally.

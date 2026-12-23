@@ -334,6 +334,7 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("steering", "grant"),
     ("steering", "revoke"),
     ("steering", "list"),
+    ("steering", "log"),
     ("messaging", "send"),
     ("messaging", "broadcast"),
     ("messaging", "inbox"),

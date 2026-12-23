@@ -839,6 +839,57 @@ fn pending_lists_both_directions_or_says_none() {
     );
 }
 
+/// A question filed as a steer says so, and whether its turn has begun, before its id;
+/// a question that is no steer reads as it always has.
+#[test]
+fn pending_marks_a_steer_and_whether_its_turn_began() {
+    use crate::mesh::pending::{EscalationClass, SteerMark, SteerProposal};
+    use crate::mesh::steering::SteerHandle;
+    let now = pending_now();
+    let steer_row = |id: &str, turn_begun: bool| {
+        let record = inbound(id, "");
+        let handle =
+            SteerHandle::mint(&record.peer_identity, &record.peer_destination, id).unwrap();
+        let record = InboundRecord {
+            class: EscalationClass::Proposal,
+            steer: Some(SteerMark {
+                handle,
+                proposal: SteerProposal {
+                    title: None,
+                    content: "may I read the plan?".to_string(),
+                    fields: None,
+                    parts: Vec::new(),
+                    files_withheld: 0,
+                },
+                turn_begun,
+            }),
+            ..record
+        };
+        QuestionRow::inbound(&record, "alice".to_string(), now)
+    };
+    let escalated = [
+        steer_row("p1", false),
+        steer_row("p2", true),
+        escalated_row("p3", ""),
+    ];
+
+    let text = render_pending(PendingList::Escalated, &[], &escalated, &[], now, 80, false).plain();
+
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines[1],
+        "  1. alice (12121212) asked 3m ago . expires in 6d . steer . no turn yet . id p1"
+    );
+    assert_eq!(
+        lines[3],
+        "  2. alice (12121212) asked 3m ago . expires in 6d . steer . turn begun . id p2"
+    );
+    assert_eq!(
+        lines[5],
+        "  3. alice (12121212) asked 3m ago . expires in 6d . id p3"
+    );
+}
+
 #[test]
 fn the_sent_listing_puts_open_messages_in_a_section_of_their_own() {
     let mut message = correlation("m1", PendingState::Open).record;

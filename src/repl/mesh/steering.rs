@@ -1,5 +1,8 @@
 use super::*;
 use crate::config::{SteeringSource, refresh_mesh_snapshot};
+use crate::mesh::capped_peer_text;
+use crate::mesh::message::PEER_LINE_MAX_CHARS;
+use crate::mesh::steering::review::{self, AnsweredBy, ReviewRecord, ReviewStore};
 use crate::mesh::trust::{SteeringAct, SteeringGrant};
 
 const MAX_PER_HOUR: &str = "--max-per-hour";
@@ -347,6 +350,66 @@ pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<
     lines.push(format!("This session: {}", session_steering_text(ctx)));
     out_text(&lines.join("\n"));
     Ok(())
+}
+
+/// The steers this instance settled that the review store still keeps, oldest first.
+pub(super) fn steering_log(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
+    parse_args(rest, &[], "steering", "log")?;
+    let runtime = live(ctx)?;
+    let now = SystemTime::now();
+    let records =
+        ReviewStore::new(runtime.cache_dir(), &runtime.current_instance_id()).list(now)?;
+    MeshOutput.say(review_log_text(&records, &runtime.namer(), now));
+    Ok(())
+}
+
+/// `answered by your model`, `declined by you` and the like.
+fn settled_text(record: &ReviewRecord) -> String {
+    let settled = match record.disposition {
+        review::Disposition::Answered => "answered",
+        review::Disposition::Declined => "declined",
+    };
+    let by = match record.answered_by {
+        AnsweredBy::Owner => "you",
+        AnsweredBy::Model => "your model",
+        AnsweredBy::Envoy => "your envoy",
+    };
+    format!("{settled} by {by}")
+}
+
+/// Each steer as a line naming its sender and when it was settled, then its title, or its
+/// question when it has none, cut for one line, then who settled it and the answer whole.
+/// What the peer wrote and the answer are quoted as they stand.
+fn review_log_text(records: &[ReviewRecord], namer: &Namer, now: SystemTime) -> NoticeText {
+    let mut text = NoticeText::from("Steers settled in the last seven days:");
+    if records.is_empty() {
+        return text.frame("\n  none");
+    }
+    for record in records {
+        let (identity, destination) = (record.handle.identity(), record.handle.destination());
+        let settled_at = parse_rfc3339(&record.answered_at)
+            .map_or_else(|| record.answered_at.clone(), |at| age_text(now, at));
+        text = text
+            .frame("\n  ")
+            .peer(namer.who(Some(identity), destination).to_string())
+            .frame(format!(
+                "  user ID {identity}  session address {destination}  settled {settled_at}"
+            ));
+        let asked = [&record.title, &record.question]
+            .into_iter()
+            .find_map(|words| capped_peer_text(words, PEER_LINE_MAX_CHARS));
+        if let Some(asked) = asked {
+            text = text
+                .frame("\n    \"")
+                .peer(asked.text.replace('"', "'"))
+                .frame("\"");
+        }
+        text = text.frame(format!("\n    {}", settled_text(record)));
+        if let Some(answer) = capped_peer_text(&record.answer, usize::MAX) {
+            text = text.frame(": ").peer(answer.text);
+        }
+    }
+    text
 }
 
 fn on_off(on: bool) -> &'static str {

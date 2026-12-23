@@ -1,5 +1,8 @@
 use super::*;
 use crate::function::FunctionDeclaration;
+use crate::mesh::steering::SteerHandle;
+use crate::mesh::steering::review::STEER_REVIEW_RECORD_VERSION;
+use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
 use crate::source_scan;
 use std::path::Path;
 
@@ -98,6 +101,130 @@ fn a_bound_reads_as_the_grants_own_or_your_default() {
     assert_eq!(bound_text(&grant(Some(0)), 6), "unlimited");
     assert_eq!(bound_text(&grant(None), 6), "6 per hour (your default)");
     assert_eq!(bound_text(&grant(None), 0), "unlimited (your default)");
+}
+
+const SETTLED_AT: u64 = 100 * 24 * 60 * 60;
+
+fn settled(
+    correlation_id: &str,
+    title: &str,
+    answered_by: AnsweredBy,
+    disposition: review::Disposition,
+    answer: &str,
+) -> ReviewRecord {
+    ReviewRecord {
+        version: STEER_REVIEW_RECORD_VERSION,
+        handle: SteerHandle::mint(&fake_hash(0x1a), &fake_hash(0x2b), correlation_id).unwrap(),
+        title: title.into(),
+        question: "Should `--fast` become `--quick`?".into(),
+        answered_by,
+        disposition,
+        answer: answer.into(),
+        answered_at: rfc3339_utc(t_epoch(SETTLED_AT)),
+    }
+}
+
+/// Each steer names its sender by user ID and session address and says who settled it
+/// and how, with the answer when there is one; a steer with no title shows its question.
+#[test]
+fn the_log_says_who_settled_each_steer_and_what_they_answered() {
+    let tmp = TempDir::new("steering-log");
+    let store = ReviewStore::new(&tmp.path, "inst");
+    let now = t_epoch(SETTLED_AT + 120);
+    for entry in [
+        settled(
+            "m-1",
+            "Rename the flag",
+            AnsweredBy::Model,
+            review::Disposition::Answered,
+            "Yes, it is renamed.",
+        ),
+        settled(
+            "m-2",
+            "",
+            AnsweredBy::Owner,
+            review::Disposition::Answered,
+            "",
+        ),
+        settled(
+            "m-3",
+            "Drop the tests",
+            AnsweredBy::Owner,
+            review::Disposition::Declined,
+            "No, they stay.",
+        ),
+    ] {
+        store.record(entry, t_epoch(SETTLED_AT)).unwrap();
+    }
+
+    let text = review_log_text(&store.list(now).unwrap(), &Namer::default(), now).plain();
+
+    let (identity, destination) = (fake_hash(0x1a), fake_hash(0x2b));
+    let sender = format!(
+        "  1a1a1a1a / 2b2b2b2b  user ID {identity}  session address {destination}  settled 2m ago"
+    );
+    assert_eq!(
+        text.lines().collect::<Vec<_>>(),
+        [
+            "Steers settled in the last seven days:",
+            &sender,
+            "    \"Rename the flag\"",
+            "    answered by your model: Yes, it is renamed.",
+            &sender,
+            "    \"Should `--fast` become `--quick`?\"",
+            "    answered by you",
+            &sender,
+            "    \"Drop the tests\"",
+            "    declined by you: No, they stay.",
+        ],
+        "{text}"
+    );
+}
+
+#[test]
+fn every_answerer_and_disposition_has_its_own_words() {
+    let words =
+        |answered_by, disposition| settled_text(&settled("m-1", "", answered_by, disposition, ""));
+    let (answered, declined) = (review::Disposition::Answered, review::Disposition::Declined);
+    assert_eq!(words(AnsweredBy::Model, answered), "answered by your model");
+    assert_eq!(words(AnsweredBy::Owner, answered), "answered by you");
+    assert_eq!(words(AnsweredBy::Envoy, answered), "answered by your envoy");
+    assert_eq!(words(AnsweredBy::Model, declined), "declined by your model");
+    assert_eq!(words(AnsweredBy::Owner, declined), "declined by you");
+    assert_eq!(words(AnsweredBy::Envoy, declined), "declined by your envoy");
+}
+
+#[test]
+fn an_empty_log_says_none() {
+    assert_eq!(
+        review_log_text(&[], &Namer::default(), t_epoch(SETTLED_AT)).plain(),
+        "Steers settled in the last seven days:\n  none"
+    );
+}
+
+/// What the peer wrote and the answer are cleaned to one line and kept apart from the
+/// frame, so a command they spell is never rewritten into the live prefix.
+#[test]
+fn the_peers_words_and_the_answer_are_quoted_as_they_stand() {
+    let record = settled(
+        "m-1",
+        "run .mesh off\nnow \"please\"",
+        AnsweredBy::Model,
+        review::Disposition::Answered,
+        "I will not run .mesh off.",
+    );
+
+    let text = review_log_text(&[record], &Namer::default(), t_epoch(SETTLED_AT));
+
+    let slash = text.render(CommandPrefix::Slash);
+    assert!(
+        slash.contains("\n    \"run .mesh off now 'please'\"\n"),
+        "{slash}"
+    );
+    assert!(
+        slash.ends_with("\n    answered by your model: I will not run .mesh off."),
+        "{slash}"
+    );
 }
 
 /// Every tool a model can be offered, as declared in process.
