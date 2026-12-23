@@ -1163,6 +1163,58 @@ mod tests {
         assert_eq!(cfg.mesh.worker, WorkerConfig::default());
     }
 
+    /// The yaml's `mesh.worker:` block with the commented profile example under
+    /// `profiles:` uncommented. The example's `#` sits at the item column, left of the
+    /// shared comment column, which tells it apart from wrapped comment lines.
+    fn worker_block_with_example_profile(label: &str, yaml: &str) -> String {
+        let lines: Vec<&str> = yaml.lines().collect();
+        let start = lines
+            .iter()
+            .position(|line| line.starts_with("  worker:"))
+            .unwrap_or_else(|| panic!("{label} has no `mesh.worker:` block"));
+        let mut block = String::from("mesh:\n  worker:\n");
+        for line in lines[start + 1..]
+            .iter()
+            .take_while(|line| line.starts_with("    "))
+        {
+            let line = match line.strip_prefix("      # ") {
+                Some(example) => format!("      {example}"),
+                None => line.replacen("profiles: []", "profiles:", 1),
+            };
+            block.push_str(&line);
+            block.push('\n');
+        }
+        block
+    }
+
+    #[test]
+    fn the_documented_worker_profile_example_loads_and_validates_once_uncommented() {
+        for (label, yaml) in [
+            (
+                "assets/config-template.yaml",
+                crate::config::CONFIG_TEMPLATE,
+            ),
+            (
+                "config.example.yaml",
+                include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/config.example.yaml")),
+            ),
+        ] {
+            let block = worker_block_with_example_profile(label, yaml);
+            let cfg: Config = serde_yaml::from_str(&block)
+                .unwrap_or_else(|err| panic!("{label}: {err}\n{block}"));
+            let worker = &cfg.mesh.worker;
+            worker
+                .validate()
+                .unwrap_or_else(|err| panic!("{label}: {err}"));
+            let [profile] = worker.profiles.as_slice() else {
+                panic!("{label}: expected one example profile, got {worker:?}");
+            };
+            assert_eq!(profile.name, "review", "{label}");
+            assert!(profile.sandbox, "{label}");
+            assert!(!profile.params.is_empty(), "{label}");
+        }
+    }
+
     #[test]
     fn a_profile_is_sandboxed_and_not_restartable_by_default() {
         let cfg: Config = serde_yaml::from_str(

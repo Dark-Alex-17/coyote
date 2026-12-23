@@ -392,6 +392,42 @@ mesh:
     prune_unused_after_days: null # Days an instance's whole store may go unused (its envoy neither loading nor saving a thread) before any session that
                                   # joins the mesh deletes it, swept at join and daily even with enabled: false; null keeps only each session's own pruning
                                   # (default: null; must be 1 or more)
+  worker:                        # Worker mode: tasks this node runs for peers granted work, each naming one of the profiles below; read from the global
+                                 # config only
+    enabled: false               # Whether `--worker` may start; it refuses to while this is false (default: false)
+    work_root: null              # Absolute directory where task sessions and artifacts live (default: null = <cache dir>/mesh/work)
+    default_profile: null        # The profile a task that names none runs (default: null = a task naming no profile is refused)
+    max_queued_per_identity: 4   # Tasks one requester identity may have queued (default: 4; 0 = unlimited)
+    queue_max: 16                # Tasks queued across all requesters (default: 16; 0 = unlimited)
+    max_tokens_per_day: 2000000  # Model tokens one requester identity may cost per day (default: 2000000; 0 = unlimited)
+    max_cost_usd_per_day: 0.0    # USD one requester identity may cost per day (default: 0.0; 0 = unlimited)
+    run_timeout_secs: 3600       # Seconds a task's run may take before it is stopped; a profile's own run_timeout_secs takes its place
+                                 # (default: 3600; 0 = unlimited)
+    artifact_retention_days: 7   # Days a finished task's artifacts stay fetchable (default: 7)
+    session_ttl_days: 30         # Days a task session is kept after its last task (default: 30)
+    profiles: []                 # The kinds of task a peer may name, at most 16, each name 1 to 32 characters and used once (default: [] = none);
+                                 # uncomment and adapt the example below
+      # - name: review           # What a task names to run this profile
+      #   macro:                 # Lines run in order, at least one: a prompt, or one of the dot-commands .agent, .model, .role, .skill
+      #     - .agent coder
+      #     - Review the change in the work area and write review.md
+      #   params:                # What a requester may pass, at most 8; names 1 to 32 characters, not prompt or work_dir
+      #     focus:
+      #       type: str          # str, uint or bool
+      #       required: false    # Whether a task must pass it (default: false)
+      #       values: [security, style] # The complete set accepted: 1 to 8 entries, each 1 to 32 characters
+      #       max_chars: 16      # Longest value accepted; max_chars, values, pattern and path are for str params only
+      #     file:
+      #       type: str
+      #       required: true
+      #       path: true         # A path confined to the requester's work area
+      #       pattern: '\.rs$'   # A regex the value must match
+      #     depth: {type: uint}
+      #   outputs: [review.md]   # Globs relative to the session dir naming the files returned as artifacts (default: [])
+      #   run_timeout_secs: 1800 # Optional; takes the place of mesh.worker.run_timeout_secs for this profile
+      #   sandbox: true          # Run the task in the sandbox (default: true). WARNING: sandbox: false runs it on the owner's host with every
+      #                          # tool confirmation automatic
+      #   restartable: false     # Run again, rather than fail, a task a worker restart interrupted (default: false)
 
 # ---- Appearance ----
 highlight: true                  # Controls syntax highlighting
