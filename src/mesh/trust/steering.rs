@@ -2,7 +2,7 @@
     not(test),
     expect(
         dead_code,
-        reason = "no caller until the .mesh steering verbs use this API"
+        reason = "no caller until the steering grant commands use this API"
     )
 )]
 
