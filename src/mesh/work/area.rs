@@ -133,6 +133,8 @@ impl WorkArea {
     /// of `globs`, sorted by path. Symlinks and reserved directories are never entered or
     /// read, and a file over `cap` bytes is skipped. An invalid glob is an error, so a
     /// broken profile is reported instead of silently collecting nothing.
+    /// The walk visits at most `WALK_MAX_ENTRIES` entries and descends no deeper than the
+    /// wire path segment limit.
     /// It runs after the run has stopped, and a caller that opens a returned path again
     /// opens it no-follow.
     pub(crate) fn collect_outputs<'a>(
@@ -140,10 +142,20 @@ impl WorkArea {
         globs: impl IntoIterator<Item = &'a str>,
         cap: u64,
     ) -> Result<Vec<Artifact>> {
+        self.collect_outputs_within(globs, cap, WALK_MAX_ENTRIES)
+    }
+
+    fn collect_outputs_within<'a>(
+        &self,
+        globs: impl IntoIterator<Item = &'a str>,
+        cap: u64,
+        max_entries: usize,
+    ) -> Result<Vec<Artifact>> {
         let globs = compile(globs)?;
         let mut artifacts = Vec::new();
         let mut pending = vec![(self.session_dir.clone(), String::new(), 0usize)];
         let mut visited = 0usize;
+        let mut depth_limit_logged = false;
         'walk: while let Some((dir, prefix, depth)) = pending.pop() {
             if depth > 0
                 && !fs::symlink_metadata(&dir).is_ok_and(|metadata| metadata.file_type().is_dir())
@@ -160,8 +172,8 @@ impl WorkArea {
             };
             for entry in entries {
                 visited += 1;
-                if visited > WALK_MAX_ENTRIES {
-                    debug!("The work area walk stopped after {WALK_MAX_ENTRIES} entries");
+                if visited > max_entries {
+                    warn!("The work area walk stopped after {max_entries} entries");
                     break 'walk;
                 }
                 let Ok(entry) = entry else { continue };
@@ -181,6 +193,12 @@ impl WorkArea {
                 if file_type.is_dir() {
                     if depth + 1 < WIRE_PATH_MAX_SEGMENTS {
                         pending.push((entry.path(), relative, depth + 1));
+                    } else if !depth_limit_logged {
+                        warn!(
+                            "A work area directory was not walked: its entries would exceed \
+                             {WIRE_PATH_MAX_SEGMENTS} path segments"
+                        );
+                        depth_limit_logged = true;
                     }
                 } else if file_type.is_file() && globs.is_match(&relative) {
                     let Ok(path) = WirePath::parse(&relative) else {
@@ -468,6 +486,98 @@ mod tests {
     fn collect_outputs_refuses_an_invalid_glob() {
         let tmp = TempDir::new("work-area-collect-glob");
         assert!(area(&tmp).collect_outputs(["out/["], CAP).is_err());
+    }
+
+    #[test]
+    fn collect_outputs_stops_after_the_entry_limit() {
+        let tmp = TempDir::new("work-area-collect-entries");
+        let area = area(&tmp);
+        let planted: Vec<String> = (0..10).map(|n| format!("f{n}.txt")).collect();
+        for name in &planted {
+            write(&area.session_dir().join(name), b"x");
+        }
+        let artifacts = area.collect_outputs_within(["**"], CAP, 4).unwrap();
+        assert_eq!(artifacts.len(), 4);
+        for artifact in &artifacts {
+            let segments: Vec<&str> = artifact.path.segments().collect();
+            assert_eq!(segments.len(), 1, "{segments:?}");
+            assert!(
+                planted.iter().any(|name| name == segments[0]),
+                "{segments:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn collect_outputs_stops_at_the_wire_path_segment_limit() {
+        let tmp = TempDir::new("work-area-collect-depth");
+        let area = area(&tmp);
+        let mut deepest_dir = area.session_dir().to_path_buf();
+        for _ in 0..WIRE_PATH_MAX_SEGMENTS - 1 {
+            deepest_dir.push("d");
+        }
+        write(&deepest_dir.join("f.txt"), b"at");
+        write(&deepest_dir.join("d").join("g.txt"), b"below");
+        let mut at_limit = vec!["d".to_string(); WIRE_PATH_MAX_SEGMENTS - 1];
+        at_limit.push("f.txt".to_string());
+        assert_eq!(collected(&area, &["**"]), vec![(at_limit, 2)]);
+    }
+
+    #[test]
+    fn collect_outputs_sorts_by_path_segments_not_by_creation_order() {
+        let tmp = TempDir::new("work-area-collect-sort");
+        let area = area(&tmp);
+        let session = area.session_dir();
+        for relative in ["z.txt", "m/b.txt", "a.txt", "m/a.txt", "b/z.txt"] {
+            write(&session.join(relative), b"x");
+        }
+        let paths: Vec<Vec<String>> = collected(&area, &["**"])
+            .into_iter()
+            .map(|(segments, _)| segments)
+            .collect();
+        let expected: Vec<Vec<String>> = [
+            vec!["a.txt"],
+            vec!["b", "z.txt"],
+            vec!["m", "a.txt"],
+            vec!["m", "b.txt"],
+            vec!["z.txt"],
+        ]
+        .into_iter()
+        .map(|segments| segments.into_iter().map(str::to_string).collect())
+        .collect();
+        assert_eq!(paths, expected);
+    }
+
+    #[test]
+    fn collect_outputs_treats_reserved_names_as_reserved_only_at_the_session_root() {
+        let tmp = TempDir::new("work-area-collect-reserved-depth");
+        let area = area(&tmp);
+        let session = area.session_dir();
+        write(&session.join("out").join("inputs").join("x.txt"), b"in");
+        write(&session.join("out").join(".coyote-work").join("x"), b"run");
+        write(&session.join("INPUTS").join("y.txt"), b"y");
+        write(&session.join(".COYOTE-WORK").join("y"), b"y");
+        let long_s = session.join("input\u{17F}");
+        if fs::create_dir(&long_s).is_ok() {
+            write(&long_s.join("y.txt"), b"y");
+        }
+        assert_eq!(
+            collected(&area, &["**"]),
+            vec![
+                (
+                    vec![
+                        "out".to_string(),
+                        ".coyote-work".to_string(),
+                        "x".to_string()
+                    ],
+                    3
+                ),
+                (
+                    vec!["out".to_string(), "inputs".to_string(), "x.txt".to_string()],
+                    2
+                ),
+            ]
+        );
     }
 
     #[test]
