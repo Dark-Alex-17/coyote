@@ -11677,6 +11677,85 @@ mod with_a_node {
             relay.stop().await;
         }
 
+        /// Two sessions of yours on one cache dir, trusted to each other only by the
+        /// self-trust seed, where A's row for B has aged out. The registry lists B as
+        /// running, so a model's send from A asks the network for B once and reaches it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial]
+        async fn mesh_send_reaches_an_unheard_own_session_the_registry_lists_as_running() {
+            use crate::config::Session;
+            use crate::mesh::test_support::{
+                TempDir, TransportRelay, closed_port, rnsd_config, wait_for_peer,
+            };
+            use crate::mesh::{MeshRuntime, NodeOptions, PEER_TTL};
+
+            let _guard = TestConfigDirGuard::new("mesh-tool-own-session-unheard");
+            let relay = TransportRelay::start_on_with_retries(closed_port().await, 0).await;
+            let tmp = TempDir::new("mesh-tool-own-session-unheard");
+            let start_as = |name: &str| {
+                let mut session = Session::default();
+                session.set_name(name.to_string());
+                let config = rnsd_config(relay.port);
+                let paths = mesh_paths(&tmp);
+                async move {
+                    MeshRuntime::start(&config, true, &mut session, paths, NodeOptions::default())
+                        .await
+                        .unwrap()
+                }
+            };
+            let a = start_as("a").await;
+            let b = start_as("b").await;
+            let to_a = a.current_destination_hash();
+            let to_b = b.current_destination_hash();
+            wait_for_peer(&a, &to_b).await;
+            wait_for_peer(&b, &to_a).await;
+            assert_eq!(
+                a.peers().sweep(SystemTime::now() + PEER_TTL),
+                [to_b.clone()]
+            );
+            assert!(a.peers().get(&to_b).is_none(), "A has no row for B");
+            assert!(
+                a.own_sessions().contains_key(&to_b),
+                "{:?}",
+                a.own_sessions()
+            );
+            let slot_b = Arc::new(MeshSlot::default());
+            slot_b.install(b.clone()).unwrap();
+            let mut ctx = plain_ctx();
+            ctx.app.mesh.install(a.clone()).unwrap();
+
+            let (sent, _) = call(
+                &mut ctx,
+                "send",
+                &json!({"to": to_b, "message": "to my other session"}),
+            )
+            .await;
+            assert_eq!(sent["status"], "sent", "{sent}");
+            assert!(
+                a.peers().get(&to_b).is_some(),
+                "the send's path request filed B's row"
+            );
+            wait_until("B's inbox to hold A's message", || {
+                slot_b.peer_inbox().len() > 0
+            })
+            .await;
+            let (delivered, _) = slot_b.peer_inbox().drain();
+            let messages: Vec<_> = delivered
+                .iter()
+                .filter_map(|envelope| match &envelope.payload {
+                    EnvelopePayload::Peer(message) => Some(message),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(messages.len(), 1, "{delivered:?}");
+            assert_eq!(messages[0].content, "to my other session");
+            assert_eq!(messages[0].source_destination, to_a);
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            slot_b.stop().await.unwrap();
+            relay.stop().await;
+        }
+
         /// `mesh__ask` and `mesh__fetch` to an unheard instance of a trusted identity
         /// ask for it, and the request that follows carries the first contact.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
