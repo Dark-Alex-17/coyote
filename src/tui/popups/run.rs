@@ -387,8 +387,9 @@ mod tests {
     use crate::tui::cells::Cell;
     use crate::tui::control::{TurnOutcome, spawn_core_run, spawn_turn, spawn_work};
     use crate::tui::events::{Clock, ManualClock};
+    use crate::tui::popups::{PopupId, PopupOutcome};
     use crate::tui::run_now::{CommandOutput, run_now};
-    use crate::tui::{App, FooterInfo};
+    use crate::tui::{App, Command, FooterInfo};
     use crate::utils::create_abort_signal;
     use anyhow::anyhow;
     use serial_test::serial;
@@ -502,6 +503,21 @@ mod tests {
         hint.clone()
     }
 
+    fn warning_notices(app: &App) -> Vec<&str> {
+        app.transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::Notice {
+                    kind: NoticeKind::ToolWarning,
+                    text,
+                    ..
+                } => Some(text.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
     #[test]
     fn a_core_job_is_not_blocked_by_a_turn_and_finishes_beside_it() {
         let job = core_job(|_| {
@@ -573,21 +589,27 @@ mod tests {
 
         let mut app = app();
         app.finish_popup_run(RunId(1), &outcome);
-        let warnings: Vec<&str> = app
-            .transcript
-            .cells()
-            .iter()
-            .filter_map(|cell| match cell {
-                Cell::Notice {
-                    kind: NoticeKind::ToolWarning,
-                    text,
-                    ..
-                } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect();
+        let warnings = warning_notices(&app);
         assert_eq!(warnings.len(), 1, "{warnings:?}");
         assert!(warnings[0].contains("`/mesh status`"), "{warnings:?}");
+    }
+
+    #[test]
+    fn a_core_warning_the_open_popup_hands_back_lands_in_the_transcript() {
+        let mut app = app();
+        app.control = Some(Arc::new(repl_ctx()));
+        app.open_popup(PopupId::Mcp, None);
+        let Some(Command::RunPopup(PopupRun { id, job })) =
+            app.apply_popup_outcome(PopupOutcome::Run(warning_core()))
+        else {
+            panic!("the open pop-up ran no job");
+        };
+        let outcome = run_core_job(job, CommandPrefix::Dot);
+        app.finish_popup_run(id, &outcome);
+        assert!(app.popup_open(PopupId::Mcp));
+        let warnings = warning_notices(&app);
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("`.mesh status`"), "{warnings:?}");
     }
 
     #[test]

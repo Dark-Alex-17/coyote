@@ -710,6 +710,12 @@ impl App {
         };
         match opener {
             Some(opener) => {
+                if !outcome.warnings.is_empty()
+                    && let Some(popup) = self.open_popup_mut(opener)
+                    && let Err(warnings) = popup.on_warnings(outcome.warnings.clone())
+                {
+                    self.push_warning_notices(&warnings);
+                }
                 self.hand_popup_result(opener, output, error);
                 self.load_popup(opener);
             }
@@ -721,12 +727,7 @@ impl App {
                     self.transcript
                         .push(Cell::notice(NoticeKind::Routing, output));
                 }
-                for warning in &outcome.warnings {
-                    self.transcript.push(Cell::notice(
-                        NoticeKind::ToolWarning,
-                        render::plain_text(warning),
-                    ));
-                }
+                self.push_warning_notices(&outcome.warnings);
                 if let Some(text) = error {
                     self.transcript.push(Cell::Error {
                         text,
@@ -737,6 +738,15 @@ impl App {
         }
         self.popup_context_changed();
         self.schedule_frame();
+    }
+
+    fn push_warning_notices(&mut self, warnings: &[String]) {
+        for warning in warnings {
+            self.transcript.push(Cell::notice(
+                NoticeKind::ToolWarning,
+                render::plain_text(warning),
+            ));
+        }
     }
 
     /// Whether detached action `run` must not start: the user asked to
