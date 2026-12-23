@@ -20,7 +20,7 @@ use crate::mesh::file_share::{
 use crate::mesh::grants::DEFAULT_GRANT_TTL;
 use crate::mesh::idle::IdleNotify;
 #[cfg(test)]
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::PEER_REQUEST_TIMEOUT;
 use crate::mesh::message::{
@@ -2274,7 +2274,7 @@ mod tests {
             assert!(slot.push_idle(IdleNotify {
                 source: note.source,
                 text: note.text,
-                origin: Origin::Peer("1a2b3c4d".into()),
+                origin: NoticeOrigin::Peer("1a2b3c4d".into()),
                 model_note: None,
             }));
 
@@ -2624,7 +2624,7 @@ mod tests {
         assert_eq!(pushed[0].source, Source::Message);
         assert_eq!(
             pushed[0].origin,
-            Origin::Peer(short(&other_asker).to_string()),
+            NoticeOrigin::Peer(short(&other_asker).to_string()),
             "keyed on the asker of the row that went"
         );
         assert!(pushed[0].model_note.is_none());
@@ -2675,7 +2675,7 @@ mod tests {
         let pushed = fixture.idle.notes();
         assert_eq!(
             pushed[0].origin,
-            Origin::Peer(short(&other_asker).to_string()),
+            NoticeOrigin::Peer(short(&other_asker).to_string()),
             "keyed on the asker of the row that went"
         );
     }
@@ -3129,7 +3129,7 @@ mod tests {
         let notes = fixture.idle.notes();
         let note = &notes[0];
         assert_eq!(note.source, Source::Access);
-        assert_eq!(note.origin, Origin::Peer("abababab".to_string()));
+        assert_eq!(note.origin, NoticeOrigin::Peer("abababab".to_string()));
         assert!(note.model_note.is_none());
         assert!(!note.text.plain().ends_with('\n'));
     }

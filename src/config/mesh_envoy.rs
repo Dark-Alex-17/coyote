@@ -25,7 +25,7 @@ use crate::mesh::brief::{Brief, SESSION_LABEL, USER_LABEL};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink, fence_peer_text};
 use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, EnvoySessions, EnvoyTurn};
 use crate::mesh::events::MeshEvent;
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::{IdleNotify, NoticeOrigin};
 use crate::mesh::inbox::inbox_relative;
 use crate::mesh::limits::{PeerRefusal, RefusalReason};
 use crate::mesh::message::{
@@ -1273,7 +1273,7 @@ impl EnvoyRunner {
         app.mesh.push_idle_escalation(
             IdleNotify {
                 source: Source::Message,
-                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: line,
                 model_note: None,
             },
@@ -1338,7 +1338,7 @@ impl EnvoyRunner {
         );
         app.mesh.push_idle(IdleNotify {
             source: Source::Message,
-            origin: Origin::Peer(short(&message.source_identity).to_string()),
+            origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
             text: NoticeText::default()
                 .frame("the envoy could not tell ")
                 .peer(app.mesh.sender(message))
@@ -1450,7 +1450,7 @@ impl EnvoyRunner {
             };
             let line = IdleNotify {
                 source: Source::Message,
-                origin: Origin::Peer(short(&message.source_identity).to_string()),
+                origin: NoticeOrigin::Peer(short(&message.source_identity).to_string()),
                 text: NoticeText::default()
                     .frame("the envoy's reply to ")
                     .peer(app.mesh.sender(&message))
@@ -5185,7 +5185,7 @@ mod tests {
         assert_eq!(pushed[expired_at].source, Source::Message);
         assert_eq!(
             pushed[expired_at].origin,
-            Origin::Peer(short(&hex_lower(&[0xef; 16])).to_string()),
+            NoticeOrigin::Peer(short(&hex_lower(&[0xef; 16])).to_string()),
             "keyed on the expired row's own asker"
         );
         let advertised_at = pushed

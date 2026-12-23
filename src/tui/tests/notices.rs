@@ -8,7 +8,7 @@ use crate::config::notices::{
 use crate::config::{RunNotifications, RunsConfig};
 use crate::hooks::HookEvent;
 use crate::mesh::MeshSlot;
-use crate::mesh::idle::{IdleNotify, Origin};
+use crate::mesh::idle::{IdleNotify, NoticeOrigin};
 use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
 use crate::mesh::notify::{
     NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, Notification, Source,
@@ -69,7 +69,7 @@ fn escalate_through_the_slot(harness: &mut Harness, who: &str, question: &str) {
     slot.push_idle_escalation(
         IdleNotify {
             source: Source::Message,
-            origin: Origin::Peer("abababab".to_string()),
+            origin: NoticeOrigin::Peer("abababab".to_string()),
             text: escalation_line(who, question, "q-1"),
             model_note: None,
         },

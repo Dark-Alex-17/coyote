@@ -20,8 +20,8 @@ mod context_target;
 
 use crate::config::{AppState, CommandPrefix};
 use crate::mesh::idle::{
-    Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, Origin, RateLimiter,
-    SyncSchedule,
+    Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, NoticeMark,
+    NoticeOrigin, RateLimiter, SyncSchedule,
 };
 use crate::mesh::notify::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
@@ -58,7 +58,7 @@ pub(crate) trait ModelNoteTarget: Send + Sync + 'static {
 }
 
 pub(crate) enum IdleEvent {
-    Notify(IdleNotify),
+    Notify(IdleNotify, NoticeMark),
     /// The node joined the slot: fetch what a propagation node holds for it.
     SyncNow,
 }
@@ -99,9 +99,13 @@ impl IdleHandle {
 
 impl IdleSink for IdleHandle {
     fn push(&self, note: IdleNotify) -> Result<(), IdleNotify> {
-        match self.send(IdleEvent::Notify(note)) {
+        self.push_marked(note, NoticeMark::Plain)
+    }
+
+    fn push_marked(&self, note: IdleNotify, mark: NoticeMark) -> Result<(), IdleNotify> {
+        match self.send(IdleEvent::Notify(note, mark)) {
             Ok(()) => Ok(()),
-            Err(IdleEvent::Notify(note)) => Err(note),
+            Err(IdleEvent::Notify(note, _)) => Err(note),
             Err(IdleEvent::SyncNow) => {
                 unreachable!("try_send hands back the event it was given")
             }
@@ -301,7 +305,7 @@ impl DriverLoop {
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
                 event = self.rx.recv() => match event {
-                    Some(IdleEvent::Notify(note)) => self.on_notify(note),
+                    Some(IdleEvent::Notify(note, mark)) => self.on_notify(note, mark),
                     Some(IdleEvent::SyncNow) => self.on_sync_request(),
                     None => break,
                 },
@@ -326,13 +330,14 @@ impl DriverLoop {
         self.sync_task.take()
     }
 
-    /// Local notes always go through, as do peer notes from a source bounded upstream.
-    /// Other peer notes first fold against a line the prompt showed this tick, so the
-    /// same words from the same peer print once with a count rather than again; then
-    /// they spend a token: admitted ones go to the prompt at once and queue their model
-    /// copy; rejected ones are folded into the next summary line and their model copy is
-    /// dropped, since a flood must not reach the transcript any more than the prompt.
-    fn on_notify(&mut self, note: IdleNotify) {
+    /// Local notes always go through, as do escalations, which wait on the human's
+    /// answer, and peer notes from a source bounded upstream. Other peer notes first fold
+    /// against a line the prompt showed this tick, so the same words from the same peer
+    /// print once with a count rather than again; then they spend a token: admitted
+    /// ones go to the prompt at once and queue their model copy; rejected ones are
+    /// folded into the next summary line and their model copy is dropped, since a flood
+    /// must not reach the transcript any more than the prompt.
+    fn on_notify(&mut self, note: IdleNotify, mark: NoticeMark) {
         let IdleNotify {
             source,
             text,
@@ -340,23 +345,25 @@ impl DriverLoop {
             model_note,
         } = note;
         let model_note = model_note.map(|note| *note);
+        let escalation = matches!(mark, NoticeMark::Escalation(_));
+        let notification = mark.apply(Notification::new(source, text));
         match origin {
-            Origin::Local => {
-                self.deliver(Notification::new(source, text), model_note);
+            NoticeOrigin::Local => {
+                self.deliver(notification, model_note);
             }
-            Origin::Peer(peer) => {
-                if exempt_from_folding(source) {
-                    self.deliver(Notification::new(source, text), model_note);
+            NoticeOrigin::Peer(peer) => {
+                if escalation || exempt_from_folding(source) {
+                    self.deliver(notification, model_note);
                     return;
                 }
-                let line = text.plain();
+                let line = notification.text.plain();
                 if self.coalescer.fold_repeat(&peer, source, &line) {
                     return;
                 }
                 let now = tokio::time::Instant::now().into_std();
                 if self.rate_limiter.admit(source, now) {
                     self.coalescer.remember_delivered(&peer, source, &line);
-                    self.deliver(Notification::new(source, text), model_note);
+                    self.deliver(notification, model_note);
                 } else {
                     self.coalescer.fold(&peer);
                 }
@@ -654,7 +661,7 @@ mod tests {
         IdleNotify {
             source: Source::Mesh,
             text: text.into(),
-            origin: Origin::Local,
+            origin: NoticeOrigin::Local,
             model_note: model_note.map(Box::new),
         }
     }
@@ -663,7 +670,7 @@ mod tests {
         IdleNotify {
             source: Source::Message,
             text: text.into(),
-            origin: Origin::Peer(peer.to_string()),
+            origin: NoticeOrigin::Peer(peer.to_string()),
             model_note: model_note.map(Box::new),
         }
     }
@@ -1575,6 +1582,81 @@ mod tests {
             100,
             "every event is either shown or counted"
         );
+        driver.stop().await;
+    }
+
+    /// An escalation waits on the human, so a flood from its peer neither folds nor
+    /// mutes it, while that peer's plain lines are still folded.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn escalations_skip_flood_control_while_plain_lines_from_the_peer_fold() {
+        let ctx = test_ctx(None);
+        let sink = install_sink(&ctx);
+        let driver = start_driver(&ctx);
+        let floods = 40;
+
+        for i in 0..floods {
+            driver
+                .handle()
+                .push(peer_note("deadbeef", &format!("plain {i}"), None))
+                .expect("queued");
+            driver
+                .handle()
+                .push_marked(
+                    peer_note("deadbeef", "asked", None),
+                    NoticeMark::Escalation(Some("mesh envoy answer q1".into())),
+                )
+                .expect("queued");
+        }
+
+        let escalations = || {
+            sink.0
+                .lock()
+                .iter()
+                .filter(|rendered| rendered.is_escalation())
+                .count()
+        };
+        let summarised = || {
+            sink.0
+                .lock()
+                .iter()
+                .any(|rendered| rendered.source() == Source::Mesh)
+        };
+        wait_until("every escalation and the fold summary", || {
+            escalations() == floods && summarised()
+        })
+        .await;
+        let received = sink.0.lock();
+        assert!(
+            received
+                .iter()
+                .filter(|rendered| rendered.is_escalation())
+                .all(|rendered| rendered.next_step(CommandPrefix::Dot).is_some())
+        );
+        let plain = received
+            .iter()
+            .filter(|rendered| rendered.source() == Source::Message && !rendered.is_escalation())
+            .count();
+        assert!(plain < floods, "plain lines fold: {plain} of {floods} shown");
+        drop(received);
+        driver.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_log_only_line_keeps_its_mark_through_the_driver() {
+        let ctx = test_ctx(None);
+        let sink = install_sink(&ctx);
+        let driver = start_driver(&ctx);
+
+        driver
+            .handle()
+            .push_marked(peer_note("deadbeef", "repeated", None), NoticeMark::LogOnly)
+            .expect("queued");
+
+        wait_until("the log-only line", || !sink.0.lock().is_empty()).await;
+        let received = sink.0.lock();
+        assert_eq!(received.len(), 1);
+        assert!(received[0].is_log_only());
+        drop(received);
         driver.stop().await;
     }
 

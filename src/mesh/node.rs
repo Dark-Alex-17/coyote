@@ -125,7 +125,7 @@ use crate::mesh::file_share::{FetchHandler, FetchServing, ListHandler, PeerMemor
 use crate::mesh::grants::GrantStore;
 use crate::mesh::identity::IdentityLock;
 #[cfg(test)]
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::idle::{IdleNotify, IdleSink};
 use crate::mesh::inbox::InboxStaging;
 use crate::mesh::instances::{self, InstanceRow, InstanceSession};

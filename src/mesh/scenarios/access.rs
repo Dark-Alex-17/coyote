@@ -6,7 +6,7 @@ use crate::mesh::decline::PeerDecline;
 use crate::mesh::envoy::EnvoySink;
 use crate::mesh::envoy_sessions::{EnvoyRole, EnvoyTurn, RememberedOf};
 use crate::mesh::events::{MeshHooks, RecordingHookSink};
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::knock::{
     KnockError, KnockFallback, KnockGate, KnockIntro, KnockMessage, KnockOutcome, KnockSurface,
     KnockVia,
@@ -93,7 +93,7 @@ async fn a_knock_over_a_link_lands_as_direct_and_is_surfaced_once() {
     wait_until("node B to surface the knock", || surface.count() == 1).await;
     let (source, origin, text) = surface.only();
     assert_eq!(source, Source::Knock);
-    assert_eq!(origin, Origin::Peer(a_identity[..8].to_string()));
+    assert_eq!(origin, NoticeOrigin::Peer(a_identity[..8].to_string()));
     assert!(
         text.contains(&format!(
             "{} / {} asks you to trust them: \"hi from A\"",
@@ -179,7 +179,10 @@ async fn a_knock_at_a_started_node_surfaces_through_its_installed_slot() {
         let notes = idle.0.lock();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].source, Source::Knock);
-        assert_eq!(notes[0].origin, Origin::Peer(b_identity[..8].to_string()));
+        assert_eq!(
+            notes[0].origin,
+            NoticeOrigin::Peer(b_identity[..8].to_string())
+        );
         assert!(notes[0].model_note.is_none());
         let text = notes[0].text.plain();
         assert!(
