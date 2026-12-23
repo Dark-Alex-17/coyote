@@ -564,6 +564,8 @@ enum Step {
     Input(Option<std::io::Result<crossterm::event::Event>>),
     Msg(Option<UiMsg>),
     Frame,
+    /// The top pop-up's refresh tick is due.
+    Tick,
     /// Boxed: the context rides back inside the join result.
     Work(Box<Done>),
     /// A command that ran beside the turn finished; boxed for the same
@@ -1315,10 +1317,17 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
     let mut held_back: Vec<QueuedLine> = Vec::new();
     let mut stopping = false;
     loop {
+        let tick_due = app.popup_tick_deadline();
         let step = tokio::select! {
             event = stream.as_mut().expect("the event stream is renewed in place").next() => Step::Input(event),
             msg = rx.recv() => Step::Msg(msg),
             _ = app.frames.next_frame() => Step::Frame,
+            _ = async {
+                match tick_due {
+                    Some(due) => tokio::time::sleep_until(due.into()).await,
+                    None => std::future::pending().await,
+                }
+            } => Step::Tick,
             // A turn that ends while a setting typed during it is still
             // being checked, or waits behind another command to be, is
             // joined once the check is in: the line held behind the turn
@@ -1389,8 +1398,11 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     )),
                 };
             }
-            Step::Input(Some(Ok(event))) => {
-                let command = app.handle_input(events::classify(event));
+            step @ (Step::Input(Some(Ok(_))) | Step::Tick) => {
+                let command = match step {
+                    Step::Input(Some(Ok(event))) => app.handle_input(events::classify(event)),
+                    _ => app.popup_tick(),
+                };
                 match command {
                     Some(Command::Submit(line, images)) => {
                         if let Some(ctx) = ctx.take() {

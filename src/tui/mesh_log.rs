@@ -133,13 +133,21 @@ impl Drop for MeshNoticeLog {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::AppConfig;
     use crate::config::mesh_envoy::escalation_line;
     use crate::mesh::message::PENDING_FULL_TEXT_POINTER;
     use crate::mesh::notify::{
         NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, NoticeText, Notification,
     };
     use crate::testing::{info_snapshot, install_log_collector};
+    use crate::tui::control::ControlRequest;
+    use crate::tui::popups::run::PopupJob;
+    use crate::tui::popups::{OpenOpts, Popup, PopupCx, PopupId, PopupOutcome};
+    use crate::tui::tests::Harness;
+    use crate::tui::theme::Theme;
+    use crate::tui::{App, Command, FooterInfo, Overlay, mesh_footer_field};
     use serial_test::serial;
+    use std::time::Duration;
     use tokio::sync::mpsc::unbounded_channel;
 
     #[test]
@@ -403,5 +411,191 @@ mod tests {
         };
         assert_eq!(who, "Mesh");
         assert_eq!(summary, "Mesh");
+    }
+
+    fn mesh_area() -> PopupId {
+        PopupId::from_command("mesh").expect("the mesh area opens on a bare command")
+    }
+
+    fn tools_area() -> PopupId {
+        PopupId::from_command("tool").expect("the tools area opens on a bare command")
+    }
+
+    fn notice(source: NoticeSource) -> UiMsg {
+        UiMsg::MeshNotice {
+            source,
+            who: "Sam".to_string(),
+            summary: "Sam says hi".to_string(),
+            body: "Sam says hi".to_string(),
+            next_step: None,
+        }
+    }
+
+    fn popup_loads(app: &mut App) -> Vec<PopupId> {
+        app.take_control_requests()
+            .into_iter()
+            .filter_map(|request| match request {
+                ControlRequest::LoadPopup { id, .. } => Some(id),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn opened(id: PopupId) -> Harness {
+        let mut harness = Harness::with_control(100, 30);
+        harness.app.open_popup(id, None);
+        assert_eq!(popup_loads(&mut harness.app), vec![id]);
+        harness
+    }
+
+    fn run_line(_: &mut Popup, _: &PopupCx) -> PopupOutcome {
+        PopupOutcome::Run(PopupJob::Line(".info".to_string()))
+    }
+
+    #[test]
+    fn a_mesh_notice_reloads_the_open_pop_up_it_leaves_stale() {
+        let mut harness = opened(mesh_area());
+
+        harness.app.handle_msg(notice(NoticeSource::Message));
+        assert_eq!(popup_loads(&mut harness.app), vec![mesh_area()]);
+
+        harness.app.handle_msg(notice(NoticeSource::Job));
+        assert!(popup_loads(&mut harness.app).is_empty());
+    }
+
+    #[test]
+    fn a_mesh_notice_reloads_a_stale_pop_up_under_another() {
+        let mut harness = opened(mesh_area());
+        harness
+            .app
+            .push_overlay(Overlay::Popup(Box::new(Popup::open(
+                tools_area(),
+                OpenOpts { filter: None },
+            ))));
+
+        harness.app.handle_msg(notice(NoticeSource::Mesh));
+
+        assert_eq!(popup_loads(&mut harness.app), vec![mesh_area()]);
+    }
+
+    #[test]
+    fn a_mesh_notice_leaves_a_pop_up_it_does_not_touch() {
+        let mut harness = opened(tools_area());
+
+        harness.app.handle_msg(notice(NoticeSource::Message));
+
+        assert!(popup_loads(&mut harness.app).is_empty());
+    }
+
+    #[test]
+    fn the_footer_has_no_mesh_field_while_the_mesh_is_off() {
+        let slot = Arc::new(MeshSlot::default());
+        assert_eq!(mesh_footer_field(&slot), None);
+
+        let mut harness = Harness::with_control(100, 30);
+        let without = harness.draw();
+        harness.app.mesh = Some(slot);
+        let with_slot = harness.draw();
+
+        assert_eq!(with_slot, without);
+        assert!(!with_slot.contains("online"), "{with_slot}");
+    }
+
+    #[test]
+    fn the_mesh_field_is_the_first_the_footer_drops() {
+        let footer = FooterInfo {
+            model: "m".to_string(),
+            session: Some("s".to_string()),
+            ..FooterInfo::default()
+        };
+        let theme = Theme::fallback(true);
+        let line = |room: usize| {
+            footer
+                .line(
+                    (1, 2),
+                    Some("runs 3".to_string()),
+                    Some("mesh 4 online".to_string()),
+                    room,
+                    &theme,
+                )
+                .to_string()
+        };
+        let whole = "m . s . agents 1 . jobs 2 . runs 3 . mesh 4 online";
+        let no_mesh = "m . s . agents 1 . jobs 2 . runs 3";
+        let no_runs = "m . s . agents 1 . jobs 2";
+
+        assert_eq!(line(whole.len()), whole);
+        assert_eq!(line(whole.len() - 1), no_mesh);
+        assert_eq!(line(no_mesh.len()), no_mesh);
+        assert_eq!(line(no_mesh.len() - 1), no_runs);
+    }
+
+    #[test]
+    fn only_the_mesh_area_refreshes_and_zero_minutes_turns_it_off() {
+        let mesh = Popup::open(mesh_area(), OpenOpts { filter: None });
+        let tools = Popup::open(tools_area(), OpenOpts { filter: None });
+        let default = AppConfig::default();
+        let off = AppConfig {
+            tui_mesh_card_refresh_minutes: 0,
+            ..AppConfig::default()
+        };
+
+        assert_eq!(
+            mesh.refresh_every(&default),
+            Some(Duration::from_secs(5 * 60))
+        );
+        assert_eq!(mesh.refresh_every(&off), None);
+        assert_eq!(tools.refresh_every(&default), None);
+    }
+
+    #[test]
+    fn a_due_tick_runs_the_job_the_top_pop_up_answers_with() {
+        let mut harness = opened(mesh_area());
+        let opened_at = harness.app.clock.now();
+        let due = harness.app.popup_tick_deadline().expect("the mesh area is armed");
+        assert_eq!(due, opened_at + Duration::from_secs(5 * 60));
+        assert!(harness.app.popup_tick_with(run_line).is_none());
+
+        harness.app.popup_tick = Some((mesh_area(), opened_at));
+        let command = harness.app.popup_tick_with(run_line);
+
+        assert!(
+            matches!(command, Some(Command::RunPopup(_))),
+            "the due tick ran no job"
+        );
+        assert_eq!(
+            harness.app.popup_tick_deadline(),
+            Some(opened_at + Duration::from_secs(5 * 60))
+        );
+    }
+
+    #[test]
+    fn a_tick_while_an_action_runs_dispatches_nothing_and_rearms() {
+        let mut harness = opened(mesh_area());
+        let now = harness.app.clock.now();
+        harness.app.popup_tick = Some((mesh_area(), now));
+        assert!(harness.app.popup_tick_with(run_line).is_some());
+        assert!(harness.app.popup_cx().run_in_flight);
+
+        harness.app.popup_tick = Some((mesh_area(), now));
+        let command = harness
+            .app
+            .popup_tick_with(|_, _| panic!("a tick reached the pop-up while its action ran"));
+
+        assert!(command.is_none());
+        assert_eq!(
+            harness.app.popup_tick_deadline(),
+            Some(now + Duration::from_secs(5 * 60))
+        );
+    }
+
+    #[test]
+    fn closing_the_pop_up_disarms_its_tick() {
+        let mut harness = opened(mesh_area());
+        assert!(harness.app.popup_tick_deadline().is_some());
+
+        harness.app.pop_overlay();
+
+        assert_eq!(harness.app.popup_tick_deadline(), None);
     }
 }

@@ -21,10 +21,12 @@ mod skills;
 mod tools;
 mod vault;
 
+pub(crate) use mesh::online_count;
+
 use super::keys::PopupPane;
 use super::theme::Theme;
-use crate::config::RequestContext;
 use crate::config::notices::NoticeSource;
+use crate::config::{AppConfig, RequestContext};
 use crate::prompt::{PromptAnswer, PromptRequest};
 use crossterm::event::KeyEvent;
 use ratatui::Frame;
@@ -34,6 +36,7 @@ use ratatui::widgets::{Clear, Paragraph};
 #[cfg(test)]
 use std::cell::Cell;
 use std::sync::mpsc;
+use std::time::Duration;
 
 const LOADING: &str = "Loading...";
 const CLOSE_HINT: &str = "Esc close";
@@ -351,11 +354,31 @@ impl Popup {
     }
 
     /// Whether a notice from `source` leaves what this pop-up shows stale.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1813: routing"))]
     pub(crate) fn reloads_on(&self, source: NoticeSource) -> bool {
         match self {
             Popup::Mesh(_) => source.is_mesh(),
             _ => false,
+        }
+    }
+
+    /// How often this pop-up wants `on_tick` while it is on top, or `None`
+    /// when it never does.
+    pub(crate) fn refresh_every(&self, config: &AppConfig) -> Option<Duration> {
+        match self {
+            Popup::Mesh(_) => match config.tui_mesh_card_refresh_minutes {
+                0 => None,
+                minutes => Some(Duration::from_secs(u64::from(minutes) * 60)),
+            },
+            _ => None,
+        }
+    }
+
+    /// Called each time the interval `refresh_every` gave runs out; the
+    /// outcome is applied as a key's would be.
+    pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
+        match self {
+            Popup::Mesh(state) => state.on_tick(cx),
+            _ => PopupOutcome::None,
         }
     }
 
