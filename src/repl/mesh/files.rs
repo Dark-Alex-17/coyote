@@ -927,10 +927,6 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     Ok(())
 }
 
-/// `.mesh files list`: the rules as the two files hold them, or with `--effective` the files
-/// they resolve to under the root with the verdict a fetch of each would get. Inspection
-/// only, so it works while the mesh is off and never prints a file's contents. `--all`
-/// widens `--effective` to every file under the root, whether an allow names it or not.
 /// `.mesh files list`: bare or with `--peer` / `--effective`, your own share rules and
 /// what they share; with a session, the files that session shares with you, asked live.
 pub(super) async fn files_list(
@@ -1137,6 +1133,11 @@ pub(super) fn listed_page(
     ))
 }
 
+/// `.mesh files list` without a session: the rules as the two files hold them, or with
+/// `--effective` the files they resolve to under the root with the verdict a fetch of each
+/// would get. Inspection only, so it works while the mesh is off and never prints a file's
+/// contents. `--all` widens `--effective` to every file under the root, whether an allow
+/// names it or not.
 pub(super) fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
     if args.all && !args.effective {
         bail!("`--all` works with `--effective`: run `.mesh files list --effective --all`.");

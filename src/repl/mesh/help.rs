@@ -46,7 +46,6 @@ const MESH_CONCEPTS: [(&str, &str); 6] = [
     ),
 ];
 
-/// A two-column table of words and what they mean.
 fn concepts_table(rows: &[(String, String)]) -> comfy_table::Table {
     let mut table = mesh_table(&["word", "meaning"]);
     for (word, meaning) in rows {
