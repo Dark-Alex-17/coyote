@@ -6319,7 +6319,7 @@ fn a_peer_that_restarts_is_named_from_its_new_card_with_nothing_typed() {
 
 /// Result lines speak of users and sessions: the refusal a session-less `.mesh on`
 /// prints and the line a set objective prints say neither "this node" nor
-/// "destination" nor "instance"; only a group help's "Under the hood" paragraph does.
+/// "destination" nor "instance".
 #[test]
 fn result_lines_at_a_cold_prompt_say_session_not_this_node_or_destination() {
     const BANNED: [&str; 5] = ["this node", "identity", "destination", "instance", "knock"];
@@ -6367,7 +6367,7 @@ fn result_lines_at_a_cold_prompt_say_session_not_this_node_or_destination() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The words only a group's one "Under the hood" paragraph may say.
+/// The words no help says, its "Under the hood" paragraphs included.
 const HELP_BANNED_WORDS: [&str; 5] = ["this node", "identity", "destination", "instance", "knock"];
 
 /// The groups and the verbs each lists, as the Mesh-Commands wiki table names them.
@@ -6467,27 +6467,12 @@ fn command_word(cell: &str, group: &str) -> String {
         .to_string()
 }
 
-/// `text` with its "Under the hood" paragraph (the line naming it through the next
-/// blank line) cut out, and how many such paragraphs it held.
-fn without_under_the_hood(text: &str) -> (String, usize) {
-    let mut kept = String::new();
-    let mut paragraphs = 0;
-    let mut inside = false;
-    for line in transcript_lines(text) {
-        if line.to_ascii_lowercase().contains("under the hood") {
-            paragraphs += 1;
-            inside = true;
-            continue;
-        }
-        if inside && line.trim().is_empty() {
-            inside = false;
-        }
-        if !inside {
-            kept.push_str(line);
-            kept.push('\n');
-        }
-    }
-    (kept, paragraphs)
+/// How many "Under the hood" paragraphs `text` holds.
+fn under_the_hood_paragraphs(text: &str) -> usize {
+    transcript_lines(text)
+        .iter()
+        .filter(|line| line.to_ascii_lowercase().contains("under the hood"))
+        .count()
 }
 
 /// The banned words `text` says, ignoring `allowed` (a verb's own name).
@@ -6500,8 +6485,8 @@ fn banned_words_in(text: &str, allowed: &str) -> Vec<&'static str> {
 }
 
 /// `.mesh help` at a cold prompt is a table of the groups, one line each,
-/// and a short table of the concepts (users, sessions, envoys, trust, the propagation
-/// node as where messages wait while a session is away), in user and session words.
+/// and a short table of the concepts (users, sessions, envoys, trust, the mailbox
+/// server as where messages wait while a session is away), in user and session words.
 #[test]
 fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
     let relay = SilentRelay::start();
@@ -6535,23 +6520,22 @@ fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
         }
     }
     let lower = out.to_ascii_lowercase();
-    for concept in ["user", "session", "envoy", "trust", "propagation node"] {
+    for concept in ["user", "session", "envoy", "trust", "mailbox server"] {
         if !lower.contains(concept) {
             failures.push(format!("the concepts do not mention {concept:?}"));
         }
     }
-    let propagation = rows
+    let mailbox = rows
         .iter()
         .map(|row| row.join(" ").to_ascii_lowercase())
-        .find(|row| row.contains("propagation node"));
-    match propagation {
+        .find(|row| row.contains("mailbox server"));
+    match mailbox {
         Some(row) if row.contains("wait") => {}
         other => failures.push(format!(
-            "the propagation node row says where messages wait: {other:?}"
+            "the mailbox server row says where messages wait: {other:?}"
         )),
     }
-    let (plain, _) = without_under_the_hood(&out);
-    let banned = banned_words_in(&plain, "rotate-identity");
+    let banned = banned_words_in(&out, "rotate-identity");
     if !banned.is_empty() {
         failures.push(format!("`.mesh help` says {banned:?}"));
     }
@@ -6563,8 +6547,8 @@ fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
 
 /// `.mesh <group>`, `.mesh <group> help`, `.mesh <group> --help` and
 /// `.mesh help <group>` print the same thing: the group's commands as a table, its
-/// concepts, and exactly one "Under the hood" paragraph, the only place the protocol
-/// words appear; `people help` carries the people-list states.
+/// concepts, and exactly one "Under the hood" paragraph, all in user and session
+/// words; `people help` carries the people-list states.
 #[test]
 fn every_group_help_is_one_table_of_its_commands_with_one_under_the_hood_paragraph() {
     let relay = SilentRelay::start();
@@ -6604,17 +6588,15 @@ fn every_group_help_is_one_table_of_its_commands_with_one_under_the_hood_paragra
                 failures.push(format!("`.mesh {group}` lists no {verb} row:\n{base}"));
             }
         }
-        let (plain, paragraphs) = without_under_the_hood(base);
+        let paragraphs = under_the_hood_paragraphs(base);
         if paragraphs != 1 {
             failures.push(format!(
                 "`.mesh {group}` has {paragraphs} Under the hood paragraph(s):\n{base}"
             ));
         }
-        let banned = banned_words_in(&plain, "rotate-identity");
+        let banned = banned_words_in(base, "rotate-identity");
         if !banned.is_empty() {
-            failures.push(format!(
-                "`.mesh {group}` says {banned:?} outside Under the hood:\n{plain}"
-            ));
+            failures.push(format!("`.mesh {group}` says {banned:?}:\n{base}"));
         }
         if group == "people" {
             for state in ["trusted", "known", "blocked (session)", "blocked (user)"] {

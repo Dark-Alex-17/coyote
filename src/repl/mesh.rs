@@ -176,7 +176,7 @@ enum Verb {
 pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "people",
-        summary: "See the users and sessions you have heard from, and what one session is doing",
+        summary: "See the users and sessions you have seen on the mesh, and what one session is doing",
     },
     GroupSpec {
         name: "access",
@@ -196,7 +196,7 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     },
     GroupSpec {
         name: "config",
-        summary: "Show your mesh settings and replace your mesh key",
+        summary: "Show your mesh settings and replace your user ID",
     },
 ];
 
@@ -224,7 +224,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Leave the mesh and drop the mesh__* tools",
         note: Some(
-            "Other sessions stop hearing this one until you join again; nothing you trusted or shared is forgotten.",
+            "Other sessions stop seeing this one online until you join again; nothing you trusted or shared is forgotten.",
         ),
     },
     VerbSpec {
@@ -248,7 +248,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
         note: Some(
-            "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of the hash. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
+            "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of its session address. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
         ),
     },
     VerbSpec {
@@ -270,7 +270,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh people list",
         flags: &[],
         refused_flags: &[],
-        summary: "List the users and sessions you have heard, you first",
+        summary: "List the users and sessions you have seen, you first",
         note: Some(
             "Each row is one session, grouped by user; the trust and state columns say whether it may reach you and whether it is still around. `.mesh people help` says what each word in them means.",
         ),
@@ -294,9 +294,9 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh people info <who>",
         flags: &[],
         refused_flags: &[],
-        summary: "Show what you know of one user or session, with its hashes",
+        summary: "Show what you know of one user or session, with its user ID and session address",
         note: Some(
-            "It works for anyone you have heard of, trusted or not, and shows the whole hashes you can type in place of a name.",
+            "It works for anyone you have seen, trusted or not, and shows the full user ID and session address you can type in place of a name.",
         ),
     },
     VerbSpec {
@@ -330,7 +330,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh access revoke user <who> [--dry-run|--confirm revoke-<user-short>] | session <who> [--yes|--dry-run] | --stale [--older-than 30d] [--dry-run|--confirm prune-<N>]",
         flags: &["--yes", "--dry-run", "--confirm", "--stale", "--older-than"],
         refused_flags: &[],
-        summary: "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately",
+        summary: "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not seen lately",
         note: Some(
             "They are refused from then on, and a request they send shows in `.mesh access requests`; revoking a user prints a token first, which you pass back with --confirm.",
         ),
@@ -342,7 +342,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh access block user <who> [--yes] [--note \"text\"] | session <who> [--yes] [--note \"text\"]",
         flags: &["--yes", "--note"],
         refused_flags: &[],
-        summary: "Refuse them and ignore their requests to be trusted; works before you have heard from them",
+        summary: "Refuse them and ignore their requests to be trusted; works before you have seen them",
         note: Some(
             "Their requests to be trusted are dropped without a word. A blocked session stays refused whatever its user's standing.",
         ),
@@ -410,7 +410,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh messaging broadcast [--yes] \"text\"",
         flags: &[],
         refused_flags: &[],
-        summary: "Send a bulletin to every trusted session with a known path",
+        summary: "Send a bulletin to every trusted session that is reachable",
         note: Some(
             "Each trusted session gets the same text; sessions you have not trusted get nothing. Replies land in your inbox.",
         ),
@@ -434,9 +434,9 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh messaging sync",
         flags: &[],
         refused_flags: &[],
-        summary: "Fetch now the messages a propagation node holds for this session",
+        summary: "Fetch now the messages a mailbox server holds for this session",
         note: Some(
-            "Messages sent while this session was away wait on a propagation node until it is asked. Joining asks once and a timer asks again; this asks now.",
+            "Messages sent while this session was away wait on a mailbox server until it is asked. Joining asks once and a timer asks again; this asks now.",
         ),
     },
     VerbSpec {
@@ -643,7 +643,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Show the mesh settings and this session's place on the mesh",
         note: Some(
-            "It lists every mesh setting, your interfaces and how far you are visible; config.yaml is where they change.",
+            "It lists every mesh setting, the mesh service you connect through and how far you are visible; config.yaml is where they change.",
         ),
     },
     VerbSpec {
@@ -655,7 +655,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &["--yes"],
         summary: "Mint a new mesh key while the mesh is off; everyone who trusted you must trust the new one",
         note: Some(
-            "Everyone who trusted you must trust the new key, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
+            "Your user ID changes with the key: everyone who trusted you must trust you again, and your sessions get new addresses. It prints a token first, which you pass back with --confirm.",
         ),
     },
 ];
@@ -4267,7 +4267,7 @@ mod tests {
     /// takes `user` alone. The command list carries the groups, never a verb.
     #[test]
     fn help_literals_match_in_the_verb_table_and_the_command_list() {
-        const UNTRUST: &str = "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not heard from lately";
+        const UNTRUST: &str = "Take that back; they can ask again and you will see the request. `--stale` drops the trusted sessions not seen lately";
         const FORGET: &str =
             "Erase everything you know about them, blocks included; they become a stranger";
         const UNBLOCK: &str = "Lift a block; it grants nothing";
@@ -7297,111 +7297,111 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
             ),
             (
                 "--help",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
             ),
             (
                 "help",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
             ),
             (
                 "people",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "people help",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "people --help",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "help people",
-                "e67c87050044187427269c20eade64a92296af16fcc963852997329a328bab16",
+                "f84c3b7206078de1b55392177f34ffc75158072843b30c68689b6401405eee55",
             ),
             (
                 "access",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "access help",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "access --help",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "help access",
-                "4fb4060feb3b5817c0151df46481e97bbb5721ca8e0167aaf602b9f347d68c9e",
+                "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
             ),
             (
                 "messaging",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "messaging help",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "messaging --help",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "help messaging",
-                "543fa9b8fb6ff5fe999a5faa8b821a94f385c89e46ead9d0724b026cd2f9b02a",
+                "f8c16ce2106366fc61c93bc80e19e763d253b388ad21f99b30013051e8e06cdd",
             ),
             (
                 "envoy",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "envoy help",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "envoy --help",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "help envoy",
-                "4b6987233738eabab9cb901df7d9603f8a1e6df8b6716b4cec8476b50264697e",
+                "1ba90f40aeb1b5ebb8e319d975f5abce8696a00cbb7b2419d4c296ca3e603caf",
             ),
             (
                 "files",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "files help",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "files --help",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "help files",
-                "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+                "53a6e7ce997bcc0dc90b309bf7350f8f2625b21fca83662c716f45542500ab64",
             ),
             (
                 "config",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
             ),
             (
                 "config help",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
             ),
             (
                 "config --help",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
             ),
             (
                 "help config",
-                "5048f022b08314ba6b580d3b82b09b83e90c977a0840a3e6b2dc2b33836844d1",
+                "e6711e14c6ab0004d403941c2bd009302e6bedc5cc69a38705031da5153837ae",
             ),
             (
                 "on --help",
@@ -7409,7 +7409,7 @@ mod tests {
             ),
             (
                 "off --help",
-                "a12f7ba555305c4867f41208ccea767f0669ea4835bdaa6c9a5b2056129d4eea",
+                "578608bf88a5d105a6aedd8a6b7eacc000f5181a9dc0352a37c85c612197c1e6",
             ),
             (
                 "status --help",
@@ -7417,7 +7417,7 @@ mod tests {
             ),
             (
                 "session --help",
-                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+                "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
             ),
             (
                 "help --help",
@@ -7425,7 +7425,7 @@ mod tests {
             ),
             (
                 "people list --help",
-                "1d0bd24c488c975199bd5042049eb52053c057018e88c8bdd83c94753ea1ad17",
+                "3d0b65660d667d31459dbce58f32ea4082eec441bb7fba2499523a51340de695",
             ),
             (
                 "people name --help",
@@ -7433,7 +7433,7 @@ mod tests {
             ),
             (
                 "people info --help",
-                "9090c120dc258d64cfeedfcc6e4df2aabf5aac1c1aac87bd342676e86fc42419",
+                "c654555ac2f477394d5fc42479dcd9fe41bc1c97d84257a7ce57c916e207406a",
             ),
             (
                 "people status --help",
@@ -7445,11 +7445,11 @@ mod tests {
             ),
             (
                 "access revoke --help",
-                "bb654b26de445bbf6cf6bc17e3e2c22da3b7249190dedcd5cbc77763735d7781",
+                "ab185621a2cb1533af8204c32a6307cdd2d96c07ba493dbeb5684f5399ea9329",
             ),
             (
                 "access block --help",
-                "e94ffc55ec677c1f1b9a5bbddd2f27cfa65406e57a221589a58646f0e76ee0d5",
+                "e1aa97f5613f08786427ef69bb8518c58898f561c8210346d7eb1e36619370f0",
             ),
             (
                 "access unblock --help",
@@ -7473,7 +7473,7 @@ mod tests {
             ),
             (
                 "messaging broadcast --help",
-                "9517180bf8870483d5cabdae94e576f0196c3dbc7b0485c71e0fc55850a238e1",
+                "90d54632df58507afb9e599c6c5a24e3a18300d3cb390c829956dba9e4ff07b5",
             ),
             (
                 "messaging inbox --help",
@@ -7481,7 +7481,7 @@ mod tests {
             ),
             (
                 "messaging sync --help",
-                "8f8f097fa3c4a5486271fb4b5c302280e461aa34639a73fcac0eb7a32bc5d334",
+                "035e2a6e2e92d7e449144d9eac7dbd0b9869a6e364268365cf609a8374fa55fb",
             ),
             (
                 "messaging sent --help",
@@ -7549,19 +7549,19 @@ mod tests {
             ),
             (
                 "config show --help",
-                "6143adfee056d9a1d4586f05fb1ba4bd10c1d978facae1351b1e2ff07fe1f708",
+                "d6d98ed97570fa2bcb5815b7413a2c52365f61795c4558fc7a10fe039248b36c",
             ),
             (
                 "config rotate-identity --help",
-                "311989c7759da47c0a6a6040e0ad304f97899410682c9927b549e5cbaece2622",
+                "12c99fa45adf5c85073665a35ab9cc28c8e206a29ef67f2d83b934ad5a0c03ae",
             ),
             (
                 "session",
-                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+                "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
             ),
             (
                 "session name --help",
-                "06f7622ae00d56e50e129b8ca67bcb4938a42f4d346a84106961870f0cb9b7d4",
+                "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
             ),
             (
                 "bogus",
@@ -7645,7 +7645,7 @@ mod tests {
             assert_eq!(
                 run_async(out_of(&mut ctx, ".mesh config")).unwrap(),
                 [
-                    "config: Show your mesh settings and replace your mesh key",
+                    "config: Show your mesh settings and replace your user ID",
                     "┌──────────────────────────────┬────────────────────────────────────────────────────────────────────────────────────────────┐",
                     "│ command                      ┆ what it does                                                                               │",
                     "╞══════════════════════════════╪════════════════════════════════════════════════════════════════════════════════════════════╡",
@@ -7656,17 +7656,17 @@ mod tests {
                     "`.mesh config <command> --help` shows a command's usage.",
                     "",
                     "What the words mean:",
-                    "┌──────────┬──────────────────────────────────────────────────────────────────────────────────────┐",
-                    "│ word     ┆ meaning                                                                              │",
-                    "╞══════════╪══════════════════════════════════════════════════════════════════════════════════════╡",
-                    "│ settings ┆ The mesh section of config.yaml; nothing under `.mesh` changes it.                   │",
-                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ reach    ┆ How far your sessions are visible: this network, a relay, or the internet.           │",
-                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
-                    "│ key      ┆ What every user who trusts you knows you by; rotating it means they trust you again. │",
-                    "└──────────┴──────────────────────────────────────────────────────────────────────────────────────┘",
+                    "┌──────────┬─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┐",
+                    "│ word     ┆ meaning                                                                                                                         │",
+                    "╞══════════╪═════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════════╡",
+                    "│ settings ┆ The mesh section of config.yaml; nothing under `.mesh` changes it.                                                              │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ reach    ┆ How far your sessions are visible: this network, a relay, or the internet.                                                      │",
+                    "├╌╌╌╌╌╌╌╌╌╌┼╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌╌┤",
+                    "│ user ID  ┆ What every user who trusts you knows you by; `.mesh config rotate-identity` gives you a new one, and they must trust you again. │",
+                    "└──────────┴─────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────┘",
                     "",
-                    "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination.",
+                    "Under the hood: your user ID comes from the key under the mesh/ directory, and each session's address is derived from it, so rotating the key changes your user ID and every session address.",
                 ]
                 .join("\n")
             );
@@ -26311,8 +26311,12 @@ mod tests {
                         assert!(!listed.iter().any(|path| path == absent), "{absent}: {out}");
                     }
                     assert!(
-                        listing.lines().any(|line| line.starts_with("│ .mesh messaging sync ")
-                            && line.contains("Fetch now the messages a propagation node holds for this session")),
+                        listing
+                            .lines()
+                            .any(|line| line.starts_with("│ .mesh messaging sync ")
+                                && line.contains(
+                                    "Fetch now the messages a mailbox server holds for this session"
+                                )),
                         "{listing}"
                     );
                     assert!(
