@@ -8,11 +8,13 @@
 
 use super::SteerHandle;
 use crate::mesh::jsonl::{JsonlStore, LockWait, StoreOptions, StoreRecord};
-use crate::mesh::node::Closer;
+use crate::mesh::node::{Closer, MeshSlot};
+use crate::mesh::pending::InboundRecord;
 use crate::mesh::schema::{Remedy, Store};
-use crate::mesh::{mesh_cache_dir, parse_rfc3339};
+use crate::mesh::{mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc};
 
 use anyhow::{Result, bail};
+use log::warn;
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, SystemTime};
@@ -131,10 +133,6 @@ impl ReviewStore {
 
     /// `new`, then a sweep of what aged out while nothing was running; a missing file
     /// creates nothing.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "opened when a steer is answered")
-    )]
     pub(crate) fn open(cache_dir: &Path, instance_id: &str, now: SystemTime) -> Result<Self> {
         let store = Self::new(cache_dir, instance_id);
         store.prune(now)?;
@@ -148,10 +146,6 @@ impl ReviewStore {
 
     /// Adds `entry`, replacing an earlier entry for the same handle so a steer settled
     /// twice is reviewed once, and sweeps what has aged out in the same write.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "recorded when a steer is answered")
-    )]
     pub(crate) fn record(&self, entry: ReviewRecord, now: SystemTime) -> Result<()> {
         entry.validate()?;
         self.file.with_locked(|mut records| {
@@ -201,6 +195,44 @@ impl ReviewStore {
             record.validate()?;
         }
         self.file.write_all(records)
+    }
+}
+
+/// The one writer of the review store: files the steer `record` carries as settled
+/// `by` with `text`, under the running node's cache dir and instance. Called only once
+/// the reply that settles it was sent; a question that is no steer files nothing. A
+/// write that fails is logged and leaves the sent reply as it is.
+pub(crate) fn note_steer_settled(
+    slot: &MeshSlot,
+    record: &InboundRecord,
+    by: Closer,
+    text: &str,
+    disposition: Disposition,
+) {
+    let Some(steer) = &record.steer else {
+        return;
+    };
+    let Some(runtime) = slot.get() else {
+        return;
+    };
+    let now = SystemTime::now();
+    let entry = ReviewRecord {
+        version: STEER_REVIEW_RECORD_VERSION,
+        handle: steer.handle.clone(),
+        title: steer.proposal.title.clone().unwrap_or_default(),
+        question: steer.proposal.content.clone(),
+        answered_by: by.into(),
+        disposition,
+        answer: text.to_string(),
+        answered_at: rfc3339_utc(now),
+    };
+    let written = ReviewStore::open(runtime.cache_dir(), &runtime.current_instance_id(), now)
+        .and_then(|store| store.record(entry, now));
+    if let Err(err) = written {
+        warn!(
+            "Mesh steer review store could not be written; the settled steer is left out of the log: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
     }
 }
 
@@ -436,5 +468,70 @@ mod tests {
         assert_eq!(AnsweredBy::from(Closer::Owner), AnsweredBy::Owner);
         assert_eq!(AnsweredBy::from(Closer::Model), AnsweredBy::Model);
         assert_eq!(AnsweredBy::from(Closer::Envoy), AnsweredBy::Envoy);
+    }
+
+    /// The entry goes under the running node's cache dir and instance, from the steer the
+    /// record carries; a settled question that is no steer files nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn note_steer_settled_files_the_steer_and_nothing_else() {
+        use crate::mesh::pending::{SteerMark, SteerProposal};
+        use crate::mesh::test_support::started_runtime;
+        use std::sync::Arc;
+
+        let started = started_runtime("steer-review-note").await;
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let steer = InboundRecord {
+            id: "m-1".into(),
+            steer: Some(SteerMark {
+                handle: handle("m-1"),
+                proposal: SteerProposal {
+                    title: Some("Rename the flag".into()),
+                    content: "Should `--fast` become `--quick`?".into(),
+                    fields: None,
+                    parts: Vec::new(),
+                    files_withheld: 0,
+                },
+                turn_begun: false,
+            }),
+            ..InboundRecord::fixture()
+        };
+        let question = InboundRecord {
+            id: "m-2".into(),
+            ..InboundRecord::fixture()
+        };
+
+        note_steer_settled(
+            &slot,
+            &question,
+            Closer::Owner,
+            "yes",
+            Disposition::Answered,
+        );
+        note_steer_settled(
+            &slot,
+            &steer,
+            Closer::Model,
+            "No, scripts depend on it.",
+            Disposition::Declined,
+        );
+
+        let store = ReviewStore::new(
+            started.runtime.cache_dir(),
+            &started.runtime.current_instance_id(),
+        );
+        let listed = store.list(SystemTime::now()).unwrap();
+        assert_eq!(listed.len(), 1, "{listed:?}");
+        assert_eq!(
+            listed[0],
+            ReviewRecord {
+                answered_at: listed[0].answered_at.clone(),
+                ..entry("m-1", 0)
+            }
+        );
+        assert!(parse_rfc3339(&listed[0].answered_at).is_some());
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
     }
 }

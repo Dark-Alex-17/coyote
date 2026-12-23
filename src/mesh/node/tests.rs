@@ -3381,6 +3381,7 @@ async fn is_from_self_marks_the_replies_both_producers_mint_on_a_started_slot() 
         &inbound_record("a-2"),
         "yes, merge it",
         HumanReply::Answered,
+        Closer::Owner,
     );
 
     let (envelopes, _) = slot.peer_inbox().drain();
@@ -5291,6 +5292,7 @@ fn record_human_reply_files_the_reply_with_one_note_and_one_line() {
         &inbound_record("a-1"),
         "yes, merge it",
         HumanReply::Answered,
+        Closer::Owner,
     );
 
     let (envelopes, _) = slot.peer_inbox().drain();
@@ -5320,6 +5322,35 @@ fn record_human_reply_files_the_reply_with_one_note_and_one_line() {
     );
 }
 
+/// The model's answer to a steer is filed like the owner's, but its line says the model
+/// answered and it gets no note telling the model the human did.
+#[test]
+fn record_human_reply_words_a_model_answer_as_the_models_with_no_note() {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+
+    slot.record_human_reply(
+        &inbound_record("a-1"),
+        "yes, merge it",
+        HumanReply::Answered,
+        Closer::Model,
+    );
+
+    let (envelopes, _) = slot.peer_inbox().drain();
+    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
+    assert_eq!(peer_payload(&envelopes[0]).content, "yes, merge it");
+    assert!(slot.take_model_notes().is_empty());
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 1);
+    let record = inbound_record("a-1");
+    let who = slot.who(&record.peer_identity, &record.peer_destination);
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("your model answered {who}: yes, merge it")
+    );
+}
+
 #[test]
 fn record_human_reply_cuts_a_long_answer_and_points_at_the_inbox() {
     let slot = MeshSlot::default();
@@ -5331,7 +5362,12 @@ fn record_human_reply_cuts_a_long_answer_and_points_at_the_inbox() {
         .join(" ");
     assert_eq!(answer.chars().count(), 299);
 
-    slot.record_human_reply(&inbound_record("a-1"), &answer, HumanReply::Answered);
+    slot.record_human_reply(
+        &inbound_record("a-1"),
+        &answer,
+        HumanReply::Answered,
+        Closer::Owner,
+    );
 
     let pushed = idle.notes();
     let kept = (0..32)

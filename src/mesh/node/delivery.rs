@@ -437,10 +437,6 @@ pub(crate) enum Closer {
     /// The person at the keyboard, through `.mesh envoy answer` or `.mesh envoy dismiss`.
     Owner,
     /// The session's model, answering for its user.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no production caller closes as the model yet")
-    )]
     Model,
     /// The envoy run that escalated the question, settling it with its own last words.
     Envoy,

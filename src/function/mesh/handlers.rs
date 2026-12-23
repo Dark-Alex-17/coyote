@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::steering::answer;
 
 /// Command hints in the result's top-level prose (`message`, `next_action`) are written
 /// in the session's prefix; nested values carry peer content and are never touched. Of
@@ -37,6 +38,13 @@ pub async fn handle_mesh_tool(
             prefix,
         ));
     };
+
+    if cmd_name == answer::name() {
+        return Ok(refusal_hints(
+            answer::handle(&ctx.app.mesh, args).await,
+            prefix,
+        ));
+    }
 
     let Some(tool) = MeshTool::from_action(action) else {
         bail!("Unknown mesh action: {action}");
