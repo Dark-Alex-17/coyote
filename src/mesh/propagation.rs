@@ -103,18 +103,18 @@ impl fmt::Display for PropagationNodeError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::NotAPropagationNode => {
-                write!(
-                    f,
-                    "The announced destination is not an LXMF propagation node"
-                )
+                write!(f, "The address seen online is not a mailbox server")
             }
             Self::InvalidAnnounce(reason) => {
-                write!(f, "The propagation node announce is malformed: {reason}")
+                write!(
+                    f,
+                    "What the mailbox server sent when it came online is malformed: {reason}"
+                )
             }
             Self::NegativeStampCost(cost) => {
                 write!(
                     f,
-                    "The propagation node announces a negative stamp cost ({cost})"
+                    "The mailbox server asks for a negative stamp cost ({cost})"
                 )
             }
         }
@@ -174,7 +174,7 @@ impl PropagationNode {
             Ok(rmpv::Value::Array(slots)) => slots,
             _ => {
                 return Err(PropagationNodeError::InvalidAnnounce(
-                    "not a msgpack array".to_string(),
+                    "not an array".to_string(),
                 ));
             }
         };
@@ -240,52 +240,52 @@ impl fmt::Display for PropagationError {
             Self::StampExhausted => write!(f, "No propagation stamp could be found"),
             Self::StampCostAboveCeiling { cost, max } => write!(
                 f,
-                "The propagation node demands stamp cost {cost}, above the {max} this session will mine"
+                "The mailbox server demands stamp cost {cost}, above the {max} this session will mine"
             ),
             Self::Oversize { len, max } => write!(
                 f,
-                "The propagation envelope is {len} bytes, above the propagation node's {max}-byte limit"
+                "The propagation envelope is {len} bytes, above the mailbox server's {max}-byte limit"
             ),
             Self::Encode(reason) => write!(f, "The message could not be packed: {reason}"),
             Self::Link(RequestError::Timeout { after, .. }) => write!(
                 f,
-                "The propagation node did not finish the transfer within {:.1}s",
+                "The mailbox server did not finish the transfer within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::Link(RequestError::LinkActivationTimeout { after, .. }) => write!(
                 f,
-                "No mesh link to the propagation node came up within {:.1}s",
+                "No mesh connection to the mailbox server came up within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::Link(RequestError::LocalTimeout { after, .. }) => write!(
                 f,
-                "Your session could not hand the message to its own link to the propagation node within {:.1}s",
+                "Your session could not hand the message to its own connection to the mailbox server within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::Link(RequestError::IdentifyTimeout { after, .. }) => write!(
                 f,
-                "Your session could not prove who it is to the propagation node within {:.1}s",
+                "Your session could not prove who it is to the mailbox server within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::Link(RequestError::ResponseIncomplete { after, .. }) => write!(
                 f,
-                "The propagation node started to answer, but the answer had not finished arriving within {:.1}s",
+                "The mailbox server started to answer, but the answer had not finished arriving within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::Link(err) => write!(f, "{err}"),
             Self::TransferFailed => {
-                write!(f, "The transfer to the propagation node did not complete")
+                write!(f, "The transfer to the mailbox server did not complete")
             }
             Self::ClosedAfterTransfer => write!(
                 f,
-                "The propagation node closed the link after receiving the message"
+                "The mailbox server closed the connection after receiving the message"
             ),
             Self::VerdictLost { skipped } => write!(
                 f,
-                "The propagation node's answer was lost among {skipped} skipped link events"
+                "The mailbox server's answer was lost among {skipped} skipped connection events"
             ),
             Self::RejectedByNode(code) => {
-                write!(f, "The propagation node rejected the message: {code}")
+                write!(f, "The mailbox server rejected the message: {code}")
             }
         }
     }
@@ -391,7 +391,7 @@ pub(crate) fn lxmf_delivery_hash(identity: &Identity) -> AddressHash {
 pub(crate) fn lxmf_delivery_hash_of(identity_hash: &AddressHash) -> AddressHash {
     let name = DestinationName::new(APP_NAME, DELIVERY_ASPECT);
     let name_hash = <[u8; NAME_HASH_LEN]>::try_from(name.as_name_hash_slice())
-        .expect("a destination name hash is NAME_HASH_LEN bytes");
+        .expect("a delivery name digest is NAME_HASH_LEN bytes");
     destination_address(&name_hash, identity_hash)
 }
 
@@ -416,7 +416,7 @@ pub(crate) fn build_signed_message(
     let source = lxmf_delivery_hash(&to_transport_identity(sender.as_identity()));
     if matches!(&message.fields, Some(fields) if !matches!(fields, rmpv::Value::Map(_))) {
         return Err(PropagationError::Encode(
-            "message fields must be a msgpack map".to_string(),
+            "message fields must be a map".to_string(),
         ));
     }
     let payload = Payload::new(
@@ -784,7 +784,7 @@ fn cancel_outcome(cancelled: Option<Result<bool, RnsError>>) -> (String, CancelR
         Some(Ok(true)) => ("cancel sent".to_string(), CancelResult::Settled),
         Some(Ok(false)) => ("nothing left to cancel".to_string(), CancelResult::Settled),
         Some(Err(RnsError::InvalidArgument)) => {
-            ("link already gone".to_string(), CancelResult::Settled)
+            ("connection already gone".to_string(), CancelResult::Settled)
         }
         Some(Err(err)) => (format!("cancel failed: {err}"), CancelResult::Unsettled),
         None => ("cancel timed out".to_string(), CancelResult::Unsettled),
@@ -1347,7 +1347,7 @@ mod tests {
             },
         ] {
             let text = PropagationError::Link(err).to_string();
-            assert!(text.contains("propagation node"), "{text}");
+            assert!(text.contains("mailbox server"), "{text}");
             assert!(!text.contains("peer"), "{text}");
             assert!(!text.contains(&path), "{text}");
         }
@@ -2360,14 +2360,14 @@ mod tests {
                 ),
                 (
                     PropagationError::StampCostAboveCeiling { cost: 30, max: 26 },
-                    "The propagation node demands stamp cost 30, above the 26 this session will mine",
+                    "The mailbox server demands stamp cost 30, above the 26 this session will mine",
                 ),
                 (
                     PropagationError::Oversize {
                         len: 2048,
                         max: 1000,
                     },
-                    "The propagation envelope is 2048 bytes, above the propagation node's 1000-byte limit",
+                    "The propagation envelope is 2048 bytes, above the mailbox server's 1000-byte limit",
                 ),
                 (
                     PropagationError::Encode("bad fields".to_string()),
@@ -2378,7 +2378,7 @@ mod tests {
                         path: PROPAGATION_PATH_LABEL.to_string(),
                         after: Duration::from_millis(1500),
                     }),
-                    "The propagation node did not finish the transfer within 1.5s",
+                    "The mailbox server did not finish the transfer within 1.5s",
                 ),
                 (
                     PropagationError::Link(RequestError::LinkClosed),
@@ -2386,19 +2386,19 @@ mod tests {
                 ),
                 (
                     PropagationError::TransferFailed,
-                    "The transfer to the propagation node did not complete",
+                    "The transfer to the mailbox server did not complete",
                 ),
                 (
                     PropagationError::ClosedAfterTransfer,
-                    "The propagation node closed the link after receiving the message",
+                    "The mailbox server closed the connection after receiving the message",
                 ),
                 (
                     PropagationError::VerdictLost { skipped: 2 },
-                    "The propagation node's answer was lost among 2 skipped link events",
+                    "The mailbox server's answer was lost among 2 skipped connection events",
                 ),
                 (
                     PropagationError::RejectedByNode(RefusalCode::InvalidStamp),
-                    "The propagation node rejected the message: invalid stamp (0xf5)",
+                    "The mailbox server rejected the message: invalid stamp (0xf5)",
                 ),
             ];
             for (err, sentence) in cases {

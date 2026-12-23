@@ -62,7 +62,7 @@ mod request_outcome {
                 &["docs/a.md".to_string()],
                 CommandPrefix::Dot
             ),
-            "request 01234567 to fedcba98: pending; fedcba98 left 2h ago; held at the propagation node, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; .mesh messaging inbox lists it)"
+            "request 01234567 to fedcba98: pending; fedcba98 left 2h ago; held at the mailbox server, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; .mesh messaging inbox lists it)"
         );
         assert_eq!(
             request_outcome_line(
@@ -73,7 +73,7 @@ mod request_outcome {
                 &["docs/a.md".to_string()],
                 CommandPrefix::Slash
             ),
-            "request 01234567 to fedcba98: pending; fedcba98 has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard 3m ago); held at the propagation node, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; /mesh messaging inbox lists it)"
+            "request 01234567 to fedcba98: pending; fedcba98 has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen 3m ago); held at the mailbox server, delivered to any of fedcba98's sessions when one syncs (the decision arrives as an idle line; /mesh messaging inbox lists it)"
         );
     }
 
@@ -94,11 +94,11 @@ mod request_outcome {
         let line = sent_line(&left, DEST, ".bob / review", ".bob", now);
         assert_eq!(
             line.plain(),
-            "Sent 01234567 to .bob / review (fedcba98): .bob / review left 2h ago; held at the propagation node, delivered to any of .bob's sessions when one syncs. .mesh people list shows when it announces again."
+            "Sent 01234567 to .bob / review (fedcba98): .bob / review left 2h ago; held at the mailbox server, delivered to any of .bob's sessions when one syncs. .mesh people list shows when it is seen again."
         );
         assert_eq!(
             line.render(CommandPrefix::Slash),
-            "Sent 01234567 to .bob / review (fedcba98): .bob / review left 2h ago; held at the propagation node, delivered to any of .bob's sessions when one syncs. /mesh people list shows when it announces again.",
+            "Sent 01234567 to .bob / review (fedcba98): .bob / review left 2h ago; held at the mailbox server, delivered to any of .bob's sessions when one syncs. /mesh people list shows when it is seen again.",
             "the name is quoted as it stands under any prefix; the hint follows it"
         );
         assert_eq!(
@@ -110,7 +110,7 @@ mod request_outcome {
                 now
             )
             .plain(),
-            "Sent 01234567 to bob / review (fedcba98, via store-and-forward)."
+            "Sent 01234567 to bob / review (fedcba98, through a mailbox server)."
         );
         assert_eq!(
             sent_line(
@@ -613,7 +613,7 @@ mod fetch_path_refusal_tests {
             ),
             (
                 fetch_link_dropped_failure(named, "laptop", path, path),
-                "The transfer of `.vault/key` from Ann / laptop (1a2b3c4d) stopped partway: the link to that session dropped. Nothing was kept; run .mesh files fetch laptop .vault/key again once .mesh people list shows it reachable.".to_string(),
+                "The transfer of `.vault/key` from Ann / laptop (1a2b3c4d) stopped partway: the connection to that session dropped. Nothing was kept; run .mesh files fetch laptop .vault/key again once .mesh people list shows it reachable.".to_string(),
             ),
         ];
         for err in [

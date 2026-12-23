@@ -3514,7 +3514,7 @@ fn a_departed_session_reads_its_state_and_the_held_sentence_by_user_and_session(
         json!({
             "state": "left",
             "left_secs_ago": 7200,
-            "message": "Coworker A / abababab left 2h ago; held at the propagation node, delivered to any of Coworker A's sessions when one syncs",
+            "message": "Coworker A / abababab left 2h ago; held at the mailbox server, delivered to any of Coworker A's sessions when one syncs",
         })
     );
     assert_eq!(
@@ -3538,7 +3538,7 @@ fn a_departed_session_reads_its_state_and_the_held_sentence_by_user_and_session(
     assert_eq!(no_route["last_seen_secs_ago"], 60, "{no_route}");
     assert_eq!(
         no_route["message"],
-        "Coworker A / abababab has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard 1m ago); held at the propagation node, delivered to any of Coworker A's sessions when one syncs"
+        "Coworker A / abababab has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen 1m ago); held at the mailbox server, delivered to any of Coworker A's sessions when one syncs"
     );
     let reply = departed_result(
         &who,
@@ -3548,7 +3548,7 @@ fn a_departed_session_reads_its_state_and_the_held_sentence_by_user_and_session(
     );
     assert_eq!(
         reply["message"],
-        "Coworker A / abababab left 2h ago; held at the propagation node, delivered to the session that asked when it syncs",
+        "Coworker A / abababab left 2h ago; held at the mailbox server, delivered to the session that asked when it syncs",
         "a held reply is taken only by the session that asked"
     );
     let yours = Who {
@@ -3562,7 +3562,7 @@ fn a_departed_session_reads_its_state_and_the_held_sentence_by_user_and_session(
             Held::Message,
             now
         )["message"],
-        "you / review left 2h ago; held at the propagation node, delivered to any of your sessions when one syncs"
+        "you / review left 2h ago; held at the mailbox server, delivered to any of your sessions when one syncs"
     );
 }
 
@@ -3782,7 +3782,7 @@ fn a_refused_and_a_silent_peer_build_the_same_fields_word_for_word_from_each_err
         expected(
             "no_answer",
             format!(
-                "{silent_text} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                "{silent_text} Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
             ),
             &silent_action,
             &silent_text
@@ -7165,7 +7165,7 @@ mod with_a_node {
         assert_eq!(
             result["message"],
             format!(
-                "{} / {} (session address {to}) could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. A list or fetch runs live or not at all, so nothing was queued; try again in a minute. mesh__peers shows when it was last heard.",
+                "{} / {} (session address {to}) could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. A list or fetch runs live or not at all, so nothing was queued; try again in a minute. mesh__peers shows when it was last heard.",
                 short(&identity),
                 short(&to)
             ),
@@ -11923,7 +11923,7 @@ mod with_a_node {
                 "status": "error",
                 "kind": "not_trusted",
                 "message": format!(
-                    "{user} / {session} (session address {to_a}) is not trusted for messaging. Trust it first with `.mesh access trust session {to_a}`; `.mesh people list` lists the sessions you have heard."
+                    "{user} / {session} (session address {to_a}) is not trusted for messaging. Trust it first with `.mesh access trust session {to_a}`; `.mesh people list` lists the sessions you have seen."
                 ),
                 "user": user,
                 "session": session,

@@ -1579,7 +1579,7 @@ impl ReceiptFixture {
         if !built.prefix_ok {
             return (
                 BodyOutcome::Discarded(Discard::Undecryptable(
-                    "destination is not ours".to_string(),
+                    "addressed to another session".to_string(),
                 )),
                 Stage::Prefix,
             );

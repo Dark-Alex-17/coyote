@@ -141,7 +141,7 @@ impl fmt::Display for SendError {
                 heard: true,
             } => write!(
                 f,
-                "Session {destination} is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have heard."
+                "Session {destination} is not trusted for messaging. Trust it first with `.mesh access trust session {destination}`; `.mesh people list` lists the sessions you have seen."
             ),
             Self::NotTrusted {
                 destination,
@@ -155,7 +155,7 @@ impl fmt::Display for SendError {
                 recently_seen,
             } => write!(
                 f,
-                "{}{} Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.",
+                "{}{} Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen.",
                 unreachable_head(destination),
                 left_mesh_hint_when(*recently_seen)
             ),
@@ -200,7 +200,7 @@ impl fmt::Display for SendError {
                 DeclineKind::Refused => write!(f, "{d}"),
                 DeclineKind::Silent => write!(
                     f,
-                    "{d} Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard."
+                    "{d} Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen."
                 ),
             },
             Self::Direct(err) => write!(
@@ -220,11 +220,11 @@ impl fmt::Display for SendError {
             ),
             Self::NoPropagationNode => write!(
                 f,
-                "That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard."
+                "That session is unreachable and no mailbox server is known yet to hold the message for it. Run `.mesh people list` to list the sessions you have seen."
             ),
             Self::LeftNoPropagationNode { who, age, .. } => write!(
                 f,
-                "{who} left {age} and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."
+                "{who} left {age} and no mailbox server is known to hold the message, so it was not sent. It is delivered once a mailbox server is seen or that session is back; .mesh people list shows both."
             ),
             Self::Propagation(err) => write!(
                 f,
@@ -276,28 +276,28 @@ fn fields_remedy(reason: &str) -> String {
 /// failure, so those two rows serve only a caller that wraps without the remap.
 pub(crate) fn propagation_remedy(err: &PropagationError) -> &'static str {
     const RETRY: &str =
-        "Try again in a minute; `.mesh people list` shows when that session was last heard";
+        "Try again in a minute; `.mesh people list` shows when that session was last seen";
     const ANOTHER_NODE: &str =
-        "Try again when another propagation node is heard; `.mesh people list` lists them";
+        "Try again when another mailbox server is seen; `.mesh people list` lists them";
     match err {
         PropagationError::Oversize { .. } => {
-            "The limit is the propagation node's; shorten the message or send fewer parts so the envelope fits, then send it again"
+            "The limit is the mailbox server's; shorten the message or send fewer parts so the envelope fits, then send it again"
         }
         PropagationError::StampCostAboveCeiling { .. } => {
-            "This Coyote mines no stamp above that ceiling; send it once that session is heard again (`.mesh people list`), when it goes over the link and needs no stamp"
+            "This Coyote mines no stamp above that ceiling; send it once that session is seen again (`.mesh people list`), when it goes over a direct connection and needs no stamp"
         }
         PropagationError::Encode(_) => {
-            "The message could not be packed by this Coyote, so the propagation node never saw it; report it"
+            "The message could not be packed by this Coyote, so the mailbox server never saw it; report it"
         }
         PropagationError::StampExhausted => {
             "The stamp search gave up, which no attainable cost makes it do; report it"
         }
         PropagationError::ClosedAfterTransfer
         | PropagationError::RejectedByNode(RefusalCode::InvalidStamp) => {
-            "The propagation node refused the stamp; sending it again mines a fresh one"
+            "The mailbox server refused the stamp; sending it again mines a fresh one"
         }
         PropagationError::RejectedByNode(RefusalCode::InvalidKey | RefusalCode::InvalidData) => {
-            "The propagation node could not read the envelope, so sending it again meets the same answer; report it"
+            "The mailbox server could not read the envelope, so sending it again meets the same answer; report it"
         }
         PropagationError::RejectedByNode(code)
         | PropagationError::Link(RequestError::Refused(code))
@@ -316,7 +316,7 @@ pub(crate) fn propagation_remedy(err: &PropagationError) -> &'static str {
             "This session left the mesh before the message was stored; run `.mesh on`, then send it again"
         }
         PropagationError::Cancelled => {
-            "Cancelled before the propagation node confirmed it, so it may have been stored anyway; send it again only if a second copy is acceptable"
+            "Cancelled before the mailbox server confirmed it, so it may have been stored anyway; send it again only if a second copy is acceptable"
         }
         PropagationError::TransferFailed
         | PropagationError::VerdictLost { .. }
@@ -450,7 +450,7 @@ impl Departure {
         match self {
             Self::Left(at) => format!(" left {}", age_text(now, at)),
             Self::NoRoute { last_seen } => format!(
-                " has no route (its last link failed and it has not announced since, and a relay that restarted has no path to it until it announces again; last heard {})",
+                " has no route (its last connection failed and it has not been seen since, and a relay that restarted cannot reach it until it is seen again; last seen {})",
                 age_text(now, last_seen)
             ),
         }
@@ -466,18 +466,18 @@ impl Departure {
 }
 
 /// The words after the peer's status in `held_sentence`, up to the second naming.
-pub(crate) const HELD_FOR_DEPARTED: &str = "; held at the propagation node, delivered to any of ";
+pub(crate) const HELD_FOR_DEPARTED: &str = "; held at the mailbox server, delivered to any of ";
 /// The end of `held_sentence`, after the second naming.
 pub(crate) const HELD_FOR_DEPARTED_END: &str = "'s sessions when one syncs";
 /// The words after the peer's status when a held reply is reported: a held reply is
 /// taken only by the session whose question or thread it answers.
 pub(crate) const HELD_REPLY_FOR_DEPARTED: &str =
-    "; held at the propagation node, delivered to the session that asked when it syncs";
+    "; held at the mailbox server, delivered to the session that asked when it syncs";
 
 /// Why a send or access request to a peer that said it left was not tried over a link,
 /// as the debug log says it.
 pub(crate) const NO_LINK_TRIED_TO_A_LEFT_PEER: &str =
-    "it said it left the mesh and no path to it was heard since, so no link was tried";
+    "it said it left the mesh and has not been seen since, so no connection was tried";
 
 /// What a sender is told when a peer that had gone gets its message held by the
 /// propagation node: `bob left 2h ago; held at the propagation node, delivered to any of
@@ -574,7 +574,7 @@ impl FarewellSkips {
     pub(crate) fn summary(&self, skipped: usize) -> String {
         let named: Vec<(usize, &str)> = [
             (self.no_stored_key, "no stored key"),
-            (self.no_propagation_node, "no propagation node"),
+            (self.no_propagation_node, "no mailbox server"),
             (self.post_failed, "post failed"),
             (self.send_failed, "send failed"),
         ]
@@ -812,14 +812,14 @@ mod farewell_audience_tests {
         let mut skips = FarewellSkips::default();
         assert_eq!(skips.summary(0), "");
         skips.add(FarewellSkip::NoPropagationNode, 1);
-        assert_eq!(skips.summary(1), " (no propagation node)");
-        assert_eq!(skips.summary(3), " (1 no propagation node)");
+        assert_eq!(skips.summary(1), " (no mailbox server)");
+        assert_eq!(skips.summary(3), " (1 no mailbox server)");
         skips.add(FarewellSkip::NoStoredKey, 2);
         skips.add(FarewellSkip::PostFailed, 1);
         skips.add(FarewellSkip::SendFailed, 1);
         assert_eq!(
             skips.summary(5),
-            " (2 no stored key, 1 no propagation node, 1 post failed, 1 send failed)"
+            " (2 no stored key, 1 no mailbox server, 1 post failed, 1 send failed)"
         );
     }
 }
@@ -1987,7 +1987,7 @@ impl FirstContactMiss {
 
 pub(crate) fn unanswered_path_request(destination: &str) -> String {
     format!(
-        "Session {} did not answer within {} s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+        "Session {} did not answer within {} s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
         short(destination),
         PATH_REQUEST_TIMEOUT.as_secs()
     )
@@ -2014,7 +2014,7 @@ mod first_contact_refusal_tests {
         assert_eq!(
             FirstContactMiss::NoAnswer.refusal(&destination),
             format!(
-                "Session 4b4b4b4b did not answer within {} s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+                "Session 4b4b4b4b did not answer within {} s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
                 PATH_REQUEST_TIMEOUT.as_secs()
             )
         );
@@ -2030,7 +2030,7 @@ mod first_contact_refusal_tests {
 /// The cause part of `unreachable_head`, for a refusal that does not name the destination.
 pub(crate) fn unreachable_cause() -> String {
     format!(
-        "could not be reached: you asked the network for a route to it and got no answer within {} s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach.",
+        "could not be reached: no answer came within {} s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach.",
         PATH_REQUEST_TIMEOUT.as_secs()
     )
 }
@@ -2117,7 +2117,7 @@ mod no_answer_tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "no answer from \"{who}\": most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no propagation node is known yet to hold the message for it; `.mesh people list` lists the sessions you have heard.",
+                "no answer from \"{who}\": most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). Nothing was queued, because no mailbox server is known yet to hold the message for it; `.mesh people list` lists the sessions you have seen.",
             )
         );
         assert_eq!(err.class(), "no_answer");

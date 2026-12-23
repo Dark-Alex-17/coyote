@@ -967,8 +967,8 @@ mod tests {
     const USER_MODEL_WORDS: [&str; 4] = ["peer", "owner", "person", "node"];
 
     /// `line: word in literal` for each literal of `source` a user reads that names
-    /// someone on the mesh other than as a user or a session. `propagation node` is the
-    /// one named term kept, as the messaging help explains it (with its config keys),
+    /// someone on the mesh other than as a user or a session. `propagation_node` is a
+    /// config key,
     /// `--peer` is a flag, `not_trusted_by_peer` is an outcome a tool returns, `peer` in
     /// backticks, or quoted as a JSON key (`"peer":`), is the key a tool argument or
     /// result names a session by,
@@ -992,7 +992,6 @@ mod tests {
             .filter_map(|(line, literal)| {
                 let prose = prose_of(&literal)
                     .replace("mesh__peers", "")
-                    .replace("propagation node", "")
                     .replace("propagation_node", "")
                     .replace("--peer", "")
                     .replace("not_trusted_by_peer", "")
@@ -1015,7 +1014,7 @@ mod tests {
         let fixture = r##"
 fn shown() {
     debug!("the peer is quiet");
-    out_text("the propagation node holds it; `--peer <who>` narrows it");
+    out_text("the mailbox server holds it; `--peer <who>` narrows it");
     let row = NoticeText::from_template("to {peer}", &[("peer", d)], &[]);
     out_text("every trusted peer");
     bail!("its owner decides");

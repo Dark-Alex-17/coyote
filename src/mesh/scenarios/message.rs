@@ -1451,7 +1451,7 @@ async fn a_peer_that_said_it_left_with_no_propagation_node_reads_when_it_left() 
     let text = err.to_string();
     let age = text
         .strip_prefix(&format!("{who} left "))
-        .and_then(|rest| rest.strip_suffix(" ago and no propagation node is known to hold the message, so it was not sent. It is delivered once a propagation node is heard or that session is back; .mesh people list shows both."))
+        .and_then(|rest| rest.strip_suffix(" ago and no mailbox server is known to hold the message, so it was not sent. It is delivered once a mailbox server is seen or that session is back; .mesh people list shows both."))
         .unwrap_or_else(|| panic!("{text}"));
     assert!(
         age.ends_with('s') && age[..age.len() - 1].parse::<u64>().is_ok(),

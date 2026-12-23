@@ -8204,7 +8204,7 @@ async fn an_unreachable_destination_is_refused_within_the_path_request_timeout_w
     assert_eq!(
         err.to_string(),
         format!(
-            "Session {destination} could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard."
+            "Session {destination} could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. It may have left the mesh; a session that crashes or loses its network says nothing. Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen."
         )
     );
 
@@ -8245,7 +8245,7 @@ async fn an_unreachable_destination_is_refused_within_the_path_request_timeout_w
     assert_eq!(err, SendError::NoPropagationNode);
     assert_eq!(
         err.to_string(),
-        "That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard."
+        "That session is unreachable and no mailbox server is known yet to hold the message for it. Run `.mesh people list` to list the sessions you have seen."
     );
     assert!(
         waited >= PATH_REQUEST_TIMEOUT && waited < PATH_REQUEST_TIMEOUT + Duration::from_secs(3),
@@ -14182,7 +14182,7 @@ mod persisted_propagation_node_tests {
         assert!(
             logs.iter().any(|line| line.contains("Mesh farewell ")
                 && line.contains(
-                    "delivered to 0, held for 0, skipped 1 (no propagation node) of 1 trusted peer(s)"
+                    "delivered to 0, held for 0, skipped 1 (no mailbox server) of 1 trusted peer(s)"
                 )),
             "the summary names the reason: {logs:#?}"
         );
