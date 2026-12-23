@@ -1809,8 +1809,13 @@ impl HashKind {
         }
     }
 
-    fn article(self) -> &'static str {
-        "a"
+    fn id_noun(self) -> &'static str {
+        match self {
+            HashKind::Destination => "session address",
+            HashKind::Identity => "user ID",
+            HashKind::Peer => "user ID or session address",
+            HashKind::Message => "pending id",
+        }
     }
 
     /// The verbs whose output the user is expected to read the hash off, as a clause
@@ -1851,10 +1856,9 @@ where
     if !is_hash_prefix(token) {
         return Err(QuotingError::wrap(
             NoticeText::default().frame("'").peer(token).frame(format!(
-                "' is not {} {noun} hash: expected {} {noun} hash or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
-                kind.article(),
-                kind.article(),
-                kind.listing()
+                "' is not a {id}: expected a {id} or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
+                kind.listing(),
+                id = kind.id_noun(),
             )),
         ));
     }
@@ -2691,10 +2695,9 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
     if spelled.is_empty() {
         return None;
     }
-    let noun = kind.noun();
-    let article = kind.article();
+    let id = kind.id_noun();
     let mut text = NoticeText::default().frame("'").peer(token).frame(format!(
-        "' is not {article} {noun} hash, and no user or session you know is called that."
+        "' is not a {id}, and no user or session you know is called that."
     ));
     if let Some(closest) = closest_name(token, spelled.iter().map(String::as_str)) {
         text = text
@@ -2720,7 +2723,7 @@ fn unknown_name(token: &str, kind: HashKind, names: &[AddressName]) -> Option<No
         text = text.frame(".");
     }
     Some(text.frame(format!(
-        " A name is spelled whole; otherwise give {article} {noun} hash or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
+        " A name is spelled whole; otherwise give a {id} or a unique prefix of one {} ({HASH_PREFIX_MIN_CHARS} or more characters).",
         kind.listing()
     )))
 }
@@ -2959,7 +2962,10 @@ mod name_addressing_tests {
             quote_status_tail(".info"),
         );
         let text = shown_as(refused, None, CommandPrefix::Slash);
-        assert!(text.contains("'working' is not a session hash"), "{text}");
+        assert!(
+            text.contains("'working' is not a session address"),
+            "{text}"
+        );
         assert!(
             text.contains("no user or session you know is called that"),
             "{text}"
@@ -3000,7 +3006,7 @@ mod name_addressing_tests {
             .plain();
         assert!(
             text.starts_with(
-                "'tmep' is not a session hash, and no user or session you know is called that."
+                "'tmep' is not a session address, and no user or session you know is called that."
             ),
             "{text}"
         );
@@ -4396,20 +4402,20 @@ mod tests {
         );
         assert_eq!(
             err("fedcba9", HashKind::Destination),
-            "'fedcba9' is not a session hash: expected a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+            "'fedcba9' is not a session address: expected a session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
         );
         assert_eq!(
             err("fedcba9x", HashKind::Identity),
-            "'fedcba9x' is not a user hash: expected a user hash or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
+            "'fedcba9x' is not a user ID: expected a user ID or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
         );
         assert_eq!(
             err("bob", HashKind::Peer),
-            "'bob' is not a user or session hash: expected a user or session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+            "'bob' is not a user ID or session address: expected a user ID or session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
         );
         assert_eq!(
             err(&format!("{gamma}0"), HashKind::Destination),
             format!(
-                "'{gamma}0' is not a session hash: expected a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+                "'{gamma}0' is not a session address: expected a session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
             ),
             "33 characters is not a prefix of anything"
         );
@@ -9387,7 +9393,7 @@ mod tests {
                             .await
                             .unwrap_err()
                             .to_string();
-                        assert!(err.contains("'kim' is not a session hash"), "{err}");
+                        assert!(err.contains("'kim' is not a session address"), "{err}");
                         assert!(err.ends_with(&format!("\n{LAN_SILENT_NOTE}")), "{err}");
 
                         heard_peer(&runtime, "Tia", SystemTime::now());
@@ -15148,7 +15154,7 @@ mod tests {
                         .map(|err| err.to_string())
                         .unwrap_or_default();
                     assert!(
-                        !err.contains("is not a user or session hash")
+                        !err.contains("is not a user ID or session address")
                             && !err.contains("has not been seen"),
                         "{err}"
                     );
@@ -15210,7 +15216,7 @@ mod tests {
                     assert_eq!(
                         err,
                         format!(
-                            "'{}' is not a session hash, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters).",
+                            "'{}' is not a session address, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a session address or a unique prefix of one `.mesh people list` lists (8 or more characters).",
                             &dest8[..7]
                         )
                     );
@@ -15220,7 +15226,7 @@ mod tests {
                         .to_string();
                     assert_eq!(
                         err,
-                        "'nothex00' is not a user hash, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a user hash or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
+                        "'nothex00' is not a user ID, and no user or session you know is called that. Users: `Tia`. A name is spelled whole; otherwise give a user ID or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
                     );
 
                     assert!(ctx.app.mesh.stop().await.unwrap());
@@ -15678,7 +15684,7 @@ mod tests {
                         .await
                         .unwrap_err()
                         .to_string();
-                    assert!(err.contains("is not a session hash"), "{err}");
+                    assert!(err.contains("is not a session address"), "{err}");
 
                     let long = "x".repeat(KNOCK_INTRO_MAX_CHARS + 1);
                     let err = run(
@@ -16951,11 +16957,11 @@ mod tests {
                         let err =
                             refusal(&mut ctx, &format!(".mesh access block user nothex{flag}"))
                                 .await;
-                        assert!(err.contains("is not a user hash"), "{err}");
+                        assert!(err.contains("is not a user ID"), "{err}");
                         for verb in ["access revoke session", "access block session"] {
                             let err =
                                 refusal(&mut ctx, &format!(".mesh {verb} nothex{flag}")).await;
-                            assert!(err.contains("is not a session hash"), "{verb}: {err}");
+                            assert!(err.contains("is not a session address"), "{verb}: {err}");
                         }
                     }
                     assert_eq!(prompt_script::prompts_asked(), 0);
@@ -25740,7 +25746,7 @@ mod tests {
                                     .unwrap_err();
                                 let text = command_error_text(&err, live.load());
                                 assert!(
-                                    text.contains("'.vault' is not a session hash"),
+                                    text.contains("'.vault' is not a session address"),
                                     "{prefix} {verb}: {text}"
                                 );
                                 assert!(
@@ -28051,7 +28057,7 @@ mod tests {
                         assert_eq!(
                             refusal(&mut fx.ctx, ".mesh files allow docs/** --peer bob").await,
                             format!(
-                                "'bob' is not a user or session hash: expected a user or session hash or a unique prefix of one `.mesh people list` lists (8 or more characters).\n{}",
+                                "'bob' is not a user ID or session address: expected a user ID or session address or a unique prefix of one `.mesh people list` lists (8 or more characters).\n{}",
                                 crate::mesh::test_support::LAN_SILENT_NOTE
                             )
                         );
@@ -29493,7 +29499,7 @@ mod tests {
                         ),
                         (
                             ".mesh files allow x --peer bob",
-                            "'bob' is not a user or session hash",
+                            "'bob' is not a user ID or session address",
                         ),
                         (".mesh files deny docs/", "`docs/` names a directory"),
                         (".mesh files unshare docs/", "`docs/` names a directory"),
@@ -30214,7 +30220,7 @@ mod tests {
                     publish_root(&ctx, &root.path);
                     let err = err_of(&mut ctx, ".mesh files list --peer bob");
                     assert!(err.contains("'bob'"), "{err}");
-                    assert!(err.contains("user or session hash"), "{err}");
+                    assert!(err.contains("user ID or session address"), "{err}");
                     assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
                 }
 
@@ -43742,7 +43748,7 @@ mod tests {
                             ),
                             (
                                 ".mesh files fetch stub docs/a.md".to_string(),
-                                "'stub' is not a session hash, and no user or session you know is called that. Users: `Uma`. A name is spelled whole; otherwise give a session hash or a unique prefix of one `.mesh people list` lists (8 or more characters)."
+                                "'stub' is not a session address, and no user or session you know is called that. Users: `Uma`. A name is spelled whole; otherwise give a session address or a unique prefix of one `.mesh people list` lists (8 or more characters)."
                                     .to_string(),
                             ),
                             (
@@ -44954,7 +44960,7 @@ mod tests {
                 );
                 assert_eq!(
                     err_of(&mut ctx, ".mesh envoy memory forget nope"),
-                    "'nope' is not a user hash: expected a user hash or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
+                    "'nope' is not a user ID: expected a user ID or a unique prefix of one `.mesh access requests` and `.mesh people list` list (8 or more characters)."
                 );
                 assert_eq!(
                     err_of(
