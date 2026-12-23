@@ -978,6 +978,7 @@ mod tests {
             .into_iter()
             .map(|name| (name, param(ConfigType::Bool)))
             .collect();
+        let long_param = "x".repeat(33);
         let mut config_rows: Vec<(WorkerConfig, WorkerConfigError)> = vec![
             (
                 worker(seventeen),
@@ -992,6 +993,34 @@ mod tests {
                 WorkerConfigError::ProfileNameLength {
                     name: "x".repeat(33),
                     chars: 33,
+                },
+            ),
+            (
+                worker(vec![profile_with("p", &[], Vec::new())]),
+                WorkerConfigError::EmptyMacro { profile: p() },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![(long_param.as_str(), param(ConfigType::Str))],
+                )]),
+                WorkerConfigError::ParamNameLength {
+                    profile: p(),
+                    param: long_param.clone(),
+                    chars: 33,
+                },
+            ),
+            (
+                worker(vec![profile_with(
+                    "p",
+                    &["hi"],
+                    vec![("", param(ConfigType::Str))],
+                )]),
+                WorkerConfigError::ParamNameLength {
+                    profile: p(),
+                    param: String::new(),
+                    chars: 0,
                 },
             ),
             (
