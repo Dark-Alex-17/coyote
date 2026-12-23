@@ -92,48 +92,6 @@ const ALLOW: &[(&str, &str, &str)] = &[(
 /// until its count is lowered.
 const PENDING: &[(&str, &str, &str, usize)] = &[
     (
-        "src/function/mesh/declarations.rs",
-        "announce",
-        TOOL_DECLARATION_PASS,
-        1,
-    ),
-    (
-        "src/function/mesh/declarations.rs",
-        "destination",
-        TOOL_DECLARATION_PASS,
-        1,
-    ),
-    (
-        "src/function/mesh/declarations.rs",
-        "link",
-        TOOL_DECLARATION_PASS,
-        2,
-    ),
-    (
-        "src/function/mesh/declarations.rs",
-        "propagation node",
-        TOOL_DECLARATION_PASS,
-        2,
-    ),
-    (
-        "src/function/mesh/declarations.rs",
-        "rnsd",
-        TOOL_DECLARATION_PASS,
-        1,
-    ),
-    (
-        "src/function/mesh/declarations.rs",
-        "session hash",
-        TOOL_DECLARATION_PASS,
-        12,
-    ),
-    (
-        "src/function/mesh/declarations.rs",
-        "user hash",
-        TOOL_DECLARATION_PASS,
-        3,
-    ),
-    (
         "src/function/mesh/handlers.rs",
         "session hash",
         TOOL_RESULT_PASS,

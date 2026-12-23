@@ -3301,7 +3301,7 @@ fn the_mesh_page_says_how_tool_results_name_users_and_sessions() {
     for needle in [
         "`user` and `session` are your own words for it",
         "only inside that session's fenced `advertised_names` block",
-        "Arguments always take the full session hash, never a name.",
+        "Arguments always take the full session address, never a name.",
     ] {
         assert!(
             peers.contains(needle),
@@ -4888,7 +4888,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             "the mesh__peers description does not name {key}"
         );
     }
-    let declared = "whether a path is known is read from the local rnsd's path table once per listing, or from this session's own paths when rnsd cannot be read";
+    let declared = "whether a route is known is read from the mesh service on this machine once per listing, or from the routes this session knows itself when the mesh service cannot be read";
     assert!(
         flat(&peers).contains(declared),
         "the mesh__peers description does not say {declared:?}"
