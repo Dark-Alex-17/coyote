@@ -5189,9 +5189,9 @@ mod popup_leader {
 
         key(&mut pty, ALT_O);
         key(&mut pty, b"x");
-        let after_other = frame(&mut pty, 36, 120, |f| !f.contains("Esccancel"));
+        let after_other = frame(&mut pty, 36, 120, |f| !f.contains(LEADER_ROW));
         assert!(
-            !after_other.contains("Esccancel") && !after_other.contains(MCP_POPUP),
+            !after_other.contains(LEADER_ROW) && !after_other.contains(MCP_POPUP),
             "a key that names no pop-up left the leader armed or opened one:\n{after_other}"
         );
         assert!(
