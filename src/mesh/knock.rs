@@ -11,7 +11,7 @@ use crate::mesh::bounded_fifo::BoundedFifo;
 use crate::mesh::events::{MeshEvent, MeshHooks};
 use crate::mesh::idle::IdleNotify;
 #[cfg(test)]
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KNOCK_RECORD_VERSION, KnockCache, KnockRecord};
 use crate::mesh::lxmf_typed::{Typed, decode_typed, typed_message};
 use crate::mesh::message::{
@@ -1645,7 +1645,10 @@ mod tests {
         let notes = rig.surface.notes.lock();
         assert_eq!(notes.len(), 2, "one line per instance per session");
         assert_eq!(notes[0].source, Source::Knock);
-        assert_eq!(notes[0].origin, Origin::Peer(identity[..8].to_string()));
+        assert_eq!(
+            notes[0].origin,
+            NoticeOrigin::Peer(identity[..8].to_string())
+        );
         assert!(
             notes[0].model_note.is_none(),
             "knocks are for the human only"
@@ -4056,7 +4059,10 @@ mod tests {
         let notes = rig.surface.notes.lock();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].source, Source::Knock);
-        assert_eq!(notes[0].origin, Origin::Peer(identity[..8].to_string()));
+        assert_eq!(
+            notes[0].origin,
+            NoticeOrigin::Peer(identity[..8].to_string())
+        );
         assert!(
             notes[0].model_note.is_none(),
             "knocks never carry a model note"

@@ -51,8 +51,10 @@ const SILENCE_LOG_PERIOD: Duration = Duration::from_secs(60 * 60);
 /// Who produced an event, which decides whether flood control applies. `Local` events
 /// come from this process (node lifecycle) and are never rate-limited or folded. `Peer`
 /// events carry the peer's 8-hex short hash and go through the bucket and the coalescer.
+/// It names who triggers flood control, unlike `NoticeSource`, which says where a notice
+/// came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) enum Origin {
+pub(crate) enum NoticeOrigin {
     Local,
     Peer(String),
 }
@@ -64,7 +66,7 @@ pub(crate) enum Origin {
 pub(crate) struct IdleNotify {
     pub(crate) source: Source,
     pub(crate) text: NoticeText,
-    pub(crate) origin: Origin,
+    pub(crate) origin: NoticeOrigin,
     pub(crate) model_note: Option<Box<SystemNotification>>,
 }
 
@@ -74,7 +76,7 @@ impl IdleNotify {
         Self {
             source,
             text,
-            origin: Origin::Local,
+            origin: NoticeOrigin::Local,
             model_note: None,
         }
     }
@@ -84,7 +86,7 @@ impl IdleNotify {
         Self {
             source,
             text,
-            origin: Origin::Peer(peer),
+            origin: NoticeOrigin::Peer(peer),
             model_note: None,
         }
     }

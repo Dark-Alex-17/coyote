@@ -2,7 +2,7 @@ use crate::mesh::access::{AccessError, AccessMessage, AccessOutcome, AccessReque
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
 use crate::mesh::decline::PeerDecline;
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
-use crate::mesh::idle::Origin;
+use crate::mesh::idle::NoticeOrigin;
 use crate::mesh::knock::{
     KnockError, KnockFallback, KnockIntro, KnockMessage, KnockOutcome, KnockSurface, KnockVia,
 };
@@ -139,7 +139,10 @@ async fn a_peer_message_over_a_link_lands_in_the_installed_slots_inbox() {
         let lines = idle.0.lock();
         assert_eq!(lines.len(), 1);
         assert_eq!(lines[0].source, Source::Message);
-        assert_eq!(lines[0].origin, Origin::Peer(b_identity[..8].to_string()));
+        assert_eq!(
+            lines[0].origin,
+            NoticeOrigin::Peer(b_identity[..8].to_string())
+        );
         assert_eq!(
             lines[0].text.plain(),
             format!(
@@ -2209,7 +2212,7 @@ async fn a_refused_peer_message_is_never_stored() {
     .await;
     let (source, origin, text) = surface.only();
     assert_eq!(source, Source::Knock);
-    assert_eq!(origin, Origin::Peer(a_identity[..8].to_string()));
+    assert_eq!(origin, NoticeOrigin::Peer(a_identity[..8].to_string()));
     assert!(
         !text.contains("let me in"),
         "the message body never reaches the knock gate: {text}"

@@ -20,8 +20,8 @@ mod context_target;
 
 use crate::config::{AppState, CommandPrefix};
 use crate::mesh::idle::{
-    Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, Origin, RateLimiter,
-    SyncSchedule,
+    Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, NoticeOrigin,
+    RateLimiter, SyncSchedule,
 };
 use crate::mesh::notify::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
@@ -341,10 +341,10 @@ impl DriverLoop {
         } = note;
         let model_note = model_note.map(|note| *note);
         match origin {
-            Origin::Local => {
+            NoticeOrigin::Local => {
                 self.deliver(Notification::new(source, text), model_note);
             }
-            Origin::Peer(peer) => {
+            NoticeOrigin::Peer(peer) => {
                 if exempt_from_folding(source) {
                     self.deliver(Notification::new(source, text), model_note);
                     return;
@@ -654,7 +654,7 @@ mod tests {
         IdleNotify {
             source: Source::Mesh,
             text: text.into(),
-            origin: Origin::Local,
+            origin: NoticeOrigin::Local,
             model_note: model_note.map(Box::new),
         }
     }
@@ -663,7 +663,7 @@ mod tests {
         IdleNotify {
             source: Source::Message,
             text: text.into(),
-            origin: Origin::Peer(peer.to_string()),
+            origin: NoticeOrigin::Peer(peer.to_string()),
             model_note: model_note.map(Box::new),
         }
     }

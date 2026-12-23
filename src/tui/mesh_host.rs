@@ -1,25 +1,23 @@
-//! The mesh around the full-screen UI's turns: what the REPL sets up before its prompt
-//! loop, refreshes after every line and stops on the way out, in the REPL's order.
-//! The REPL's idle-time driver is deliberately not hosted here, so between turns peer
-//! notices reach only the log and no automatic propagation sync runs.
+//! The mesh around the full-screen UI's turns: the shared host the REPL also runs, set
+//! up before the loop, refreshed after every line and stopped on the way out, in the
+//! REPL's order. Its idle-time driver leaves model notes in the session's queue, folds
+//! bursts and runs the automatic propagation sync, as between REPL turns.
 
 use super::control::{late_output, spawn_work};
+use super::idle_target::SessionQueue;
 use super::redirect::FdRedirect;
 use super::render;
 use super::sink::UiMsg;
-use crate::config::mesh_digest::MeshDigestHook;
 use crate::config::mesh_envoy::ENVOY_STOP_GRACE;
-use crate::config::{
-    EnvoyRunner, MeshDigestDriver, MeshHookBridge, RequestContext, install_live_prefix,
-    publish_mesh_snapshot,
-};
+use crate::config::{MeshDigestDriver, RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
-use crate::mesh::events::MeshHookSink;
 use crate::mesh::message::FAREWELL_BUDGET;
 use crate::mesh::snapshot::TurnState;
 use crate::mesh::{MeshSlot, POST_STOP_GRACE, SHUTDOWN_GRACE};
-use crate::render::{MeshVerbError, command_error_text, render_command_error};
+use crate::render::{MeshVerbError, command_error_text};
+use crate::repl::idle::IDLE_STOP_TIMEOUT;
 use crate::repl::mesh::{self, MESH_NEEDS_SESSION};
+use std::ops::Deref;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -34,45 +32,47 @@ pub(super) type JoinNotices = Vec<(NoticeKind, String)>;
 /// join with, so that refusal does not replace the splash.
 const SESSION_NOTE: &str = "The mesh starts with a session; start or resume one with .session to join. (mesh.enabled is on in your config.)";
 
-/// The most `shutdown` waits: the envoy's worker, then the node's farewell to its
-/// peers and its runtime's stop. That stop opens two `SHUTDOWN_GRACE` windows, one for
-/// the task joins and a second for the transport's stop, the client joins and the
-/// handler drain, and the second can run up to `POST_STOP_GRACE` past its deadline
-/// when the transport's stop uses it all. Aborting a digest generation joins at once.
-pub(super) const MESH_SHUTDOWN_BUDGET: Duration = ENVOY_STOP_GRACE
+/// The most `shutdown` waits: the idle driver's propagation fetch, the envoy's worker,
+/// then the node's farewell to its peers and its runtime's stop. That stop opens two
+/// `SHUTDOWN_GRACE` windows, one for the task joins and a second for the transport's
+/// stop, the client joins and the handler drain, and the second can run up to
+/// `POST_STOP_GRACE` past its deadline when the transport's stop uses it all. Aborting a
+/// digest generation joins at once.
+pub(super) const MESH_SHUTDOWN_BUDGET: Duration = IDLE_STOP_TIMEOUT
+    .saturating_add(ENVOY_STOP_GRACE)
     .saturating_add(FAREWELL_BUDGET)
     .saturating_add(SHUTDOWN_GRACE)
     .saturating_add(SHUTDOWN_GRACE)
     .saturating_add(POST_STOP_GRACE);
 
+/// The shared host with what only the full-screen UI needs on top. It derefs to the
+/// shared host so the steps below read the parts they order directly.
 pub(super) struct MeshHost {
+    host: crate::config::mesh_host::MeshHost,
     slot: Arc<MeshSlot>,
-    hooks: Arc<MeshHookBridge>,
-    digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
-    envoy: Arc<EnvoyRunner>,
+    notes: SessionQueue,
     session_note: AtomicBool,
 }
 
+impl Deref for MeshHost {
+    type Target = crate::config::mesh_host::MeshHost;
+
+    fn deref(&self) -> &Self::Target {
+        &self.host
+    }
+}
+
 impl MeshHost {
-    /// The live prefix, the hook bridge, the digest driver as the slot's progress hook,
-    /// and the envoy, attached last.
+    /// The shared host's hooks, then its idle driver delivering into the session's queue,
+    /// then its envoy, attached last.
     pub(super) fn start(ctx: &RequestContext) -> Arc<Self> {
-        install_live_prefix(ctx.app.mesh.command_prefix());
-        let hooks = MeshHookBridge::new(Arc::clone(&ctx.app));
-        ctx.app
-            .mesh
-            .set_hook_sink(Arc::clone(&hooks) as Arc<dyn MeshHookSink>);
-        let digest = Arc::new(parking_lot::Mutex::new(MeshDigestDriver::new()));
-        ctx.app
-            .mesh
-            .set_digest_hook(Arc::clone(&digest) as Arc<dyn MeshDigestHook>);
-        let envoy = EnvoyRunner::start(Arc::clone(&ctx.app));
-        envoy.attach();
+        let notes = SessionQueue::new(ctx);
+        let host =
+            crate::config::mesh_host::MeshHost::install(&ctx.app).start_workers(notes.clone());
         Arc::new(Self {
+            host,
             slot: Arc::clone(&ctx.app.mesh),
-            hooks,
-            digest,
-            envoy,
+            notes,
             session_note: AtomicBool::new(false),
         })
     }
@@ -100,8 +100,8 @@ impl MeshHost {
             };
             publish_mesh_snapshot(&ctx, TurnState::working_now());
             let result = mesh::autostart(&mut ctx).await;
-            host.envoy.refresh(&ctx.app);
-            host.hooks.refresh(&ctx.app);
+            host.refresh(&ctx.app);
+            host.notes.follow(&ctx);
             publish_mesh_snapshot(&ctx, TurnState::idle_now());
             let captured = guard.map(FdRedirect::finish).unwrap_or_default();
             let mut notices = Vec::new();
@@ -140,9 +140,9 @@ impl MeshHost {
     }
 
     /// Runs on the context every line hands back. The envoy and the hook bridge follow an
-    /// app state the line replaced before the digest observes the session. A line that
-    /// exits, or one a quit cut short, gets no boundary refresh: the shutdown would only
-    /// abort what it spawned.
+    /// app state the line replaced, and idle notes the queue of a session it switched to,
+    /// before the digest observes the session. A line that exits, or one a quit cut
+    /// short, gets no boundary refresh: the shutdown would only abort what it spawned.
     pub(super) fn after_line(&self, ctx: &RequestContext, exiting: bool) {
         self.after_line_then(ctx, exiting, |digest| {
             digest.maybe_refresh_at_boundary(ctx);
@@ -172,8 +172,8 @@ impl MeshHost {
         exiting: bool,
         boundary: impl FnOnce(&mut MeshDigestDriver),
     ) {
-        self.envoy.refresh(&ctx.app);
-        self.hooks.refresh(&ctx.app);
+        self.refresh(&ctx.app);
+        self.notes.follow(ctx);
         let mut digest = self.digest.lock();
         digest.observe_session(ctx);
         if !exiting {
@@ -191,20 +191,17 @@ impl MeshHost {
         ctx.app.mesh.clear_digest_hook();
         let digest_shutdown = self.digest.lock().shutdown();
         digest_shutdown.await;
-        self.envoy.stop().await;
-        let mesh = Arc::clone(&ctx.app.mesh);
-        if let Err(err) = mesh.stop().await {
-            render_command_error(MeshVerbError::wrap(err), mesh.command_prefix().load());
+        if let Some(idle) = self.take_idle() {
+            idle.stop().await;
         }
-        // After the node's own `mesh.stopped`, so nothing left in the slot can run hooks
-        // against a session on its way out.
-        mesh.clear_hook_sink();
+        self.stop_envoy_and_node(Arc::clone(&ctx.app.mesh)).await;
     }
 
     /// What can be let go of without waiting when the UI leaves a task holding the
     /// context behind, or loses it to a panic: the slot stops offering progress points,
-    /// envoy runs and hooks, and a digest generation in flight is aborted by its driver's
-    /// drop. A driver the stuck task has locked is left to it.
+    /// envoy runs, idle notes and hooks, a digest generation in flight is aborted by its
+    /// driver's drop, and the idle driver's drop takes down its loop and the fetch it
+    /// owns. A digest driver the stuck task has locked is left to it.
     ///
     /// The node itself is not stopped: its stop has to be awaited, and these paths are
     /// on their way out of the process without waiting on anything, so the node goes
@@ -215,6 +212,7 @@ impl MeshHost {
         if let Some(mut driver) = self.digest.try_lock() {
             drop(std::mem::replace(&mut *driver, MeshDigestDriver::new()));
         }
+        drop(self.take_idle());
         self.slot.clear_hook_sink();
     }
 

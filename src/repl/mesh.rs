@@ -8834,7 +8834,7 @@ mod tests {
             use crate::mesh::events::RecordingHookSink;
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
-            use crate::mesh::idle::{IdleNotify, Origin};
+            use crate::mesh::idle::{IdleNotify, NoticeOrigin};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
@@ -8989,7 +8989,7 @@ mod tests {
                     assert!(ctx.app.mesh.push_idle(IdleNotify {
                         source: Source::Mesh,
                         text: "still routed".into(),
-                        origin: Origin::Local,
+                        origin: NoticeOrigin::Local,
                         model_note: None,
                     }));
                     assert_eq!(idle.texts().as_slice(), ["still routed"]);
@@ -10809,7 +10809,7 @@ mod tests {
                     assert!(ctx.app.mesh.push_idle(IdleNotify {
                         source: Source::Mesh,
                         text: "routed after on".into(),
-                        origin: Origin::Local,
+                        origin: NoticeOrigin::Local,
                         model_note: None,
                     }));
                     assert!(
