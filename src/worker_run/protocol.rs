@@ -207,10 +207,6 @@ impl RunOutcome {
 }
 
 /// Where a task's outcome lives, relative to the session directory.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until the host reads the run outcome")
-)]
 pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
     Path::new(RUN_STATE_DIR)
         .join(task.as_str())
@@ -278,13 +274,6 @@ pub(crate) struct WorkerRunInvocation {
 }
 
 impl WorkerRunInvocation {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until the runs side writes a worker-run argv"
-        )
-    )]
     pub(crate) fn to_argv(&self) -> Vec<OsString> {
         let mut argv = vec![OsString::from(format!(
             "{RUN_FLAG}={}",

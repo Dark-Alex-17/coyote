@@ -150,10 +150,6 @@ fn shows_as_written(name: &str, max_chars: usize) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ValidatedParams(Map<String, Value>);
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until the worker runs tasks")
-)]
 impl ValidatedParams {
     pub(crate) fn get(&self, name: &str) -> Option<&Value> {
         self.0.get(name)
@@ -291,6 +287,10 @@ impl CompiledProfile {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker launches a task")
+    )]
     /// The plan for one run. Every path param the task passed is confined first, so one the
     /// work area refuses fails here with no plan. A value fills one command argument or one
     /// span of prompt text and is never parsed again. A command naming a param the task left

@@ -93,8 +93,8 @@ impl WorkerRunSpec {
     pub(crate) fn submit_request(&self, env: WorkerEnv) -> Result<SubmitRequest> {
         let argv = WorkerRunInvocation {
             stage: WorkerRunStage::Launch,
-            task: self.task.clone(),
-            isolation: self.isolation.clone(),
+            task: Some(self.task.clone()),
+            isolation: Some(self.isolation.clone()),
         }
         .to_argv()
         .into_iter()
@@ -295,7 +295,7 @@ fn removed_task(run: &RunRecord) -> Option<WorkerTaskId> {
     }
     let args: Vec<OsString> = run.argv.iter().map(OsString::from).collect();
     match WorkerRunInvocation::parse(&args) {
-        Ok(invocation) => Some(invocation?.task),
+        Ok(invocation) => invocation?.task,
         Err(error) => {
             let id = run.id;
             warn!("Removed run {id} is not observed, its worker argv is malformed: {error:#}");
