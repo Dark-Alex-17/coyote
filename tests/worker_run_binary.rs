@@ -118,7 +118,7 @@ fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
         let output = sandbox.run(args);
         let stderr = text(&output.stderr);
 
-        assert!(!output.status.success(), "{args:?}: {}", describe(&output));
+        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", describe(&output));
         assert!(stderr.contains(reason), "{args:?}: {}", describe(&output));
         assert!(!stderr.contains("Usage:"), "{args:?}: {}", describe(&output));
         sandbox.assert_state_dirs_empty(&output);
@@ -132,7 +132,7 @@ fn worker_run_launch_and_exec_name_the_stage_this_build_cannot_run() {
         let flag = format!("--worker-run={stage}");
         let output = sandbox.run(&[&flag, "--worker-task", "t1", "--worker-box", BOX]);
 
-        assert!(!output.status.success(), "{}", describe(&output));
+        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
         assert!(
             text(&output.stderr).contains(&format!("cannot run the {stage} stage")),
             "{}",
@@ -147,7 +147,7 @@ fn a_misplaced_worker_run_flag_is_refused_rather_than_sent_as_a_prompt() {
     let sandbox = Sandbox::new("misplaced");
     let output = sandbox.run(&["hi", "--worker-run=probe"]);
 
-    assert!(!output.status.success(), "{}", describe(&output));
+    assert_eq!(output.status.code(), Some(2), "{}", describe(&output));
     assert!(
         text(&output.stderr).contains("must be the first argument"),
         "{}",

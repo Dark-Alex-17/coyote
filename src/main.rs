@@ -146,7 +146,9 @@ async fn async_main() -> Result<()> {
     let raw_args: Vec<OsString> = env::args_os().skip(1).collect();
     // Ahead of the completer and the envoy source: a probe must leave the config and
     // cache dirs untouched.
-    if let Some(worker_run) = worker_run::split_worker_run_args(&raw_args)? {
+    let worker_run =
+        worker_run::split_worker_run_args(&raw_args).unwrap_or_else(|err| exit_usage_error(&err));
+    if let Some(worker_run) = worker_run {
         if let Some(id) = worker_run.run_child_of {
             runs::exec::mark_run_child(id);
         }
@@ -183,7 +185,9 @@ async fn async_main() -> Result<()> {
     if cli.runs_exec {
         bail!("{RUNS_EXEC_FLAG} must be the first argument");
     }
-    reject_misplaced_worker_run(&cli)?;
+    if let Err(err) = reject_misplaced_worker_run(&cli) {
+        exit_usage_error(&err);
+    }
     if let Some(id) = cli.runs_child_of {
         runs::exec::mark_run_child(id);
     }
@@ -1105,6 +1109,14 @@ fn reject_misplaced_worker_run(cli: &Cli) -> Result<()> {
     }
 
     Ok(())
+}
+
+/// Exits 2, the status clap gives a usage error, for argv refused outside clap.
+fn exit_usage_error(err: &anyhow::Error) -> ! {
+    eprintln!("error: {err:#}");
+    let _ = io::stdout().flush();
+    let _ = io::stderr().flush();
+    config::envoy::exit_process(2);
 }
 
 /// sbx's credential command captures stdout as the bearer token, so nothing
