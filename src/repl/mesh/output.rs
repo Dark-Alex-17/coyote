@@ -315,16 +315,6 @@ fn typed_text(answer: PromptAnswer) -> Result<Option<String>> {
     }
 }
 
-/// Whether `pick_one` and `type_one` would ask rather than print the usage, so a caller
-/// can tell an Esc from no terminal once either has returned `None`.
-pub(super) fn can_ask() -> bool {
-    #[cfg(test)]
-    if let Some(forced_tty) = prompt_script::forced_tty() {
-        return forced_tty;
-    }
-    crate::tui::active() || (!cfg!(test) && std::io::stdin().is_terminal())
-}
-
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
     stream_is_tty && !no_color
 }
