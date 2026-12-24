@@ -20,6 +20,7 @@ use crate::config::{
     AgentVariable, AgentVariables, RenderMode, RequestContext, child_sessions_enabled,
 };
 use crate::events::{Event, Origin};
+use crate::function::user_interaction::stop_if_worker_question_denied;
 use crate::hooks::{self, HookEvent, ResolvedHook};
 use crate::supervisor::mailbox::{Inbox, PeerAssignment, PeerRegistry, graph_agent_id};
 use crate::utils::{AbortSignal, TaskCancelGuard, wait_abort_signal, wait_user_interrupt};
@@ -202,6 +203,7 @@ impl GraphExecutor {
                     sorted_frontier(&frontier)
                 );
             }
+            stop_if_worker_question_denied()?;
             if let Some(t) = graph_timeout
                 && start.elapsed() > t
             {

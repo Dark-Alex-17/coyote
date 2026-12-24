@@ -74,9 +74,16 @@ pub static SHOW_TOOL_CALLS: LazyLock<bool> = LazyLock::new(|| {
 pub static HEADLESS: AtomicBool = AtomicBool::new(false);
 pub static ACP_SERVER: AtomicBool = AtomicBool::new(false);
 pub static JSON_OUTPUT: AtomicBool = AtomicBool::new(false);
+/// Set for the in-box exec stage of a worker run: the process keeps off the mesh,
+/// declares no memory, RAG or mesh tools, and no user can answer a question.
+pub static WORKER_RUN_EXEC: AtomicBool = AtomicBool::new(false);
 
 pub fn json_output() -> bool {
     JSON_OUTPUT.load(Ordering::SeqCst)
+}
+
+pub fn worker_run_exec() -> bool {
+    WORKER_RUN_EXEC.load(Ordering::SeqCst)
 }
 
 /// Where a human-facing line goes. Under `--json` stdout carries only the

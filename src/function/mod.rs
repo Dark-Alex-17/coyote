@@ -175,6 +175,14 @@ pub(crate) fn is_builtin_agent(agent_name: Option<&str>) -> bool {
     agent_name.and_then(crate::config::reserved_agent).is_some()
 }
 
+/// The tool families a worker run never declares: the `append_*` calls that add them
+/// do nothing there, and this catches a declaration that came in another way.
+pub(crate) fn is_withheld_from_worker_run(name: &str) -> bool {
+    name.starts_with(MEMORY_FUNCTION_PREFIX)
+        || name.starts_with(RAG_FUNCTION_PREFIX)
+        || is_mesh_tool(name)
+}
+
 /// The envoy's process-environment boundary. Peer-controlled text reaches
 /// the envoy, so its tools must not see the operator's secrets: only the
 /// keys a tool shim needs to run at all survive from the parent env.
@@ -1553,6 +1561,9 @@ impl Functions {
     }
 
     pub fn append_memory_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
         self.declarations
             .extend(memory::memory_function_declarations());
     }
@@ -1579,6 +1590,9 @@ impl Functions {
     }
 
     pub fn append_mesh_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
         self.declarations.extend(mesh::mesh_function_declarations());
     }
 
@@ -1611,6 +1625,9 @@ impl Functions {
     }
 
     pub fn append_rag_query_functions(&mut self) {
+        if worker_run_exec() {
+            return;
+        }
         self.declarations
             .extend(rag_query::rag_query_function_declarations());
     }

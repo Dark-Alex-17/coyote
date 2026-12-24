@@ -5,6 +5,7 @@ use super::types::{ConcurrencyCap, Graph, MapNode, Node, NodeType};
 use super::user_interaction::HeadlessAnswerGuard;
 use super::validator::branch_subgraph;
 use crate::config::{RenderMode, RequestContext};
+use crate::function::user_interaction::stop_if_worker_question_denied;
 use crate::graph::type_name;
 use crate::supervisor::mailbox::{Inbox, PeerAssignment, PeerRegistry, graph_agent_id};
 use crate::utils::TaskCancelGuard;
@@ -301,6 +302,7 @@ async fn run_chain_step(
     if step_ctx.abort_signal.aborted() {
         bail!("aborted");
     }
+    stop_if_worker_question_denied()?;
     let node = step_ctx
         .graph
         .get_node(current)
