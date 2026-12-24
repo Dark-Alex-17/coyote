@@ -2,6 +2,10 @@
 //! `<cache_dir>/mesh/invites.jsonl`. Only the SHA-256 of each token is kept: the code
 //! itself exists only in what `create` returns, so whoever reads the file cannot redeem
 //! an invite from it.
+//!
+//! The cache dir is the user's, not the session's, so every session of the user that
+//! runs with the same cache dir shares this one file: an invite made in one session can
+//! be accepted from another.
 
 use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::invite::{InviteCode, TOKEN_LEN};
@@ -123,6 +127,18 @@ impl StoreRecord for InviteRecord {
             Some("has a `token_sha256` that is not 64 lowercase hex characters")
         } else if self.uses_left == 0 {
             Some("has no uses left")
+        } else if self
+            .label
+            .as_ref()
+            .is_some_and(|label| label.chars().count() > INVITE_LABEL_MAX_CHARS)
+        {
+            Some("has a `label` longer than 80 characters")
+        } else if self
+            .label
+            .as_ref()
+            .is_some_and(|label| label.chars().any(is_control_or_invisible))
+        {
+            Some("has a `label` with control or invisible characters")
         } else {
             None
         }
@@ -169,12 +185,12 @@ pub(crate) struct NewInvite {
 }
 
 /// What the caller of `redeem` decided, with whatever it wants handed back.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "until the accept core redeems an invite")
-)]
 pub(crate) enum Spend<T> {
     Consume(T),
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller of redeem declines a use yet")
+    )]
     Keep(T),
 }
 
@@ -275,17 +291,13 @@ impl InviteStore {
     /// lookup through the write, so a use is checked, acted on and spent once even when
     /// two redeems race. `act` is not called when no open invite matches; when it fails,
     /// nothing is written and its error comes back.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the accept core redeems an invite")
-    )]
     pub(crate) fn redeem<T>(
         &self,
         token: &[u8; TOKEN_LEN],
         now: SystemTime,
         act: impl FnOnce(&InviteRecord) -> Result<Spend<T>>,
     ) -> Result<Redeemed<T>> {
-        self.file.with_locked(|mut records| {
+        let redeemed = self.file.with_locked_if_exists(|mut records| {
             let outcome = match find_open(&records, token, now) {
                 None => Redeemed::NoOpenInvite,
                 Some(index) => match act(&records[index])? {
@@ -303,7 +315,8 @@ impl InviteStore {
                 self.file.write_all(&records)?;
             }
             Ok(outcome)
-        })
+        })?;
+        Ok(redeemed.unwrap_or(Redeemed::NoOpenInvite))
     }
 }
 
@@ -531,14 +544,14 @@ mod tests {
     }
 
     #[test]
-    fn redeeming_on_a_missing_file_finds_no_open_invite() {
-        let (store, _tmp) = store("invites-missing");
+    fn redeeming_on_a_missing_file_finds_no_open_invite_and_touches_nothing() {
+        let (store, tmp) = store("invites-missing");
 
         assert_eq!(
             consume(&store, &[1; TOKEN_LEN], t_epoch(1_000)),
             Redeemed::NoOpenInvite
         );
-        assert!(!store.path().exists());
+        assert!(!tmp.path.join("mesh").exists());
     }
 
     #[test]
@@ -725,7 +738,7 @@ mod tests {
         token_of(&store, invite(1, 600), t_epoch(1_000));
         let path = store.path().display().to_string();
         type Edit = fn(&mut serde_json::Value);
-        let cases: [(Edit, &str); 4] = [
+        let cases: [(Edit, &str); 6] = [
             (
                 |line| line["created"] = serde_json::json!("yesterday"),
                 "has a `created` that is not an RFC 3339 timestamp",
@@ -741,6 +754,14 @@ mod tests {
             (
                 |line| line["uses_left"] = serde_json::json!(0),
                 "has no uses left",
+            ),
+            (
+                |line| line["label"] = serde_json::json!("x".repeat(INVITE_LABEL_MAX_CHARS + 1)),
+                "has a `label` longer than 80 characters",
+            ),
+            (
+                |line| line["label"] = serde_json::json!("Bob\u{200B}"),
+                "has a `label` with control or invisible characters",
             ),
         ];
         for (edit, reason) in cases {

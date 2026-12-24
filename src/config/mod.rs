@@ -39,6 +39,11 @@ mod rag_cache;
 pub(crate) mod remove_client;
 mod request_context;
 pub(crate) mod reserved_agents;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the network find verb is the first caller")
+)]
+pub(crate) mod rns_block;
 mod role;
 mod round_chains;
 mod run_stats;
