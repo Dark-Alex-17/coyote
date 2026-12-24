@@ -1,0 +1,419 @@
+//! The sandbox lifecycle of each work session: `ensure` creates the box and probes it
+//! once, `stop` ends a run and stops the box, `remove` deletes it. A `Local` session has
+//! no box, so none of them runs `sbx` for it.
+
+use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::area::WorkArea;
+use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
+use crate::sandbox::worker_box::{self, KillOutcome, ProbeOutcome};
+
+use anyhow::{Context, Result};
+use log::{debug, warn};
+use std::collections::HashSet;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// Where a running task's in-box process writes its pid, in the task's run state dir.
+const PIDFILE_NAME: &str = "pid";
+
+pub(crate) trait BoxRuntime {
+    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf>;
+    fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome>;
+    fn kill_in_box(&self, name: &WorkerBoxName, pidfile: &Path) -> Result<KillOutcome>;
+    fn stop(&self, name: &WorkerBoxName) -> Result<()>;
+    fn remove(&self, name: &WorkerBoxName) -> Result<()>;
+}
+
+pub(crate) struct SbxRuntime;
+
+impl BoxRuntime for SbxRuntime {
+    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
+        worker_box::prepare(name, workspace)
+    }
+
+    fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome> {
+        worker_box::probe(name, workspace)
+    }
+
+    fn kill_in_box(&self, name: &WorkerBoxName, pidfile: &Path) -> Result<KillOutcome> {
+        worker_box::kill_in_box(name, pidfile)
+    }
+
+    fn stop(&self, name: &WorkerBoxName) -> Result<()> {
+        worker_box::stop(name)
+    }
+
+    fn remove(&self, name: &WorkerBoxName) -> Result<()> {
+        worker_box::remove(name)
+    }
+}
+
+pub(crate) struct Boxes<R: BoxRuntime = SbxRuntime> {
+    runtime: R,
+    /// Boxes whose probe found the run protocol. The lock is never held across an `sbx` call.
+    probed: Mutex<HashSet<WorkerBoxName>>,
+}
+
+impl Default for Boxes {
+    fn default() -> Self {
+        Self::with_runtime(SbxRuntime)
+    }
+}
+
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the worker scheduler runs tasks")
+)]
+impl<R: BoxRuntime> Boxes<R> {
+    fn with_runtime(runtime: R) -> Self {
+        Self {
+            runtime,
+            probed: Mutex::new(HashSet::new()),
+        }
+    }
+
+    /// Returns the workspace every run in the session must use. A box is prepared on
+    /// every call, which recreates one that never finished setup, and probed until a
+    /// probe finds the run protocol; a failed probe names the image or kit it needs.
+    pub(crate) fn ensure(&self, isolation: &Isolation, area: &WorkArea) -> Result<PathBuf> {
+        let name = match isolation {
+            Isolation::Local(dir) => return Ok(dir.clone()),
+            Isolation::Box(name) => name,
+        };
+        let workspace = self.runtime.prepare(name, area.session_dir())?;
+        if self.probed().contains(name) {
+            return Ok(workspace);
+        }
+        let version = self
+            .runtime
+            .probe(name, &workspace)?
+            .ensure_ready()
+            .with_context(|| format!("Worker box '{}' cannot run work", name.as_str()))?;
+        debug!(
+            "Worker box '{}' speaks run protocol {version}",
+            name.as_str()
+        );
+        self.probed().insert(name.clone());
+        Ok(workspace)
+    }
+
+    /// Stopping the box alone is not enough to end `running_task`: killing the `sbx exec`
+    /// client leaves the in-box process running, so it is signalled through its pidfile
+    /// first. The box is stopped even when that signal fails.
+    pub(crate) fn stop(
+        &self,
+        isolation: &Isolation,
+        area: &WorkArea,
+        running_task: Option<&WirePath>,
+    ) -> Result<()> {
+        let Isolation::Box(name) = isolation else {
+            return Ok(());
+        };
+        if let Some(task) = running_task {
+            match pidfile(area, task).and_then(|pidfile| self.runtime.kill_in_box(name, &pidfile)) {
+                Ok(KillOutcome::Signalled) => {}
+                Ok(KillOutcome::NotRunning) => {
+                    debug!("Worker box '{}' had no run to signal", name.as_str());
+                }
+                Err(err) => warn!(
+                    "Could not signal the run in worker box '{}'; stopping the box anyway: {err:#}",
+                    name.as_str()
+                ),
+            }
+        }
+        self.runtime.stop(name)
+    }
+
+    /// The memo is cleared first, so a box whose removal fails is probed again.
+    pub(crate) fn remove(&self, isolation: &Isolation) -> Result<()> {
+        let Isolation::Box(name) = isolation else {
+            return Ok(());
+        };
+        self.probed().remove(name);
+        self.runtime.remove(name)
+    }
+
+    /// A panic elsewhere cannot leave the set half-written, so a poisoned lock is still sound.
+    fn probed(&self) -> MutexGuard<'_, HashSet<WorkerBoxName>> {
+        self.probed.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+/// The box mounts the canonical session dir, the path `prepare` returns, so the in-box
+/// pidfile lies under that spelling rather than the one the area holds.
+fn pidfile(area: &WorkArea, task: &WirePath) -> Result<PathBuf> {
+    let session = area.session_dir();
+    let state = area.outcome_dir(task)?;
+    let relative = state
+        .strip_prefix(session)
+        .context("A task's run state dir lies outside its session dir")?;
+    let canonical = fs::canonicalize(session)
+        .with_context(|| format!("Work session dir {} does not exist", session.display()))?;
+    Ok(canonical.join(relative).join(PIDFILE_NAME))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::test_support::TempDir;
+    use crate::mesh::trust::parse_hash;
+    use crate::mesh::work::area::RUN_STATE_DIR;
+    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::worker_run::protocol::PROTOCOL_VERSION;
+    use std::collections::VecDeque;
+
+    const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
+    const DESTINATION: &str = "00112233445566778899aabbccddeeff";
+    const TASK: &str = "task-1";
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum Call {
+        Prepare(String, PathBuf),
+        Probe(String, PathBuf),
+        Kill(String, PathBuf),
+        Stop(String),
+        Remove(String),
+    }
+
+    #[derive(Default)]
+    struct Fake {
+        calls: Mutex<Vec<Call>>,
+        probes: Mutex<VecDeque<ProbeOutcome>>,
+        kill: Mutex<Option<Result<KillOutcome>>>,
+    }
+
+    impl Fake {
+        fn record(&self, call: Call) {
+            self.calls.lock().unwrap().push(call);
+        }
+    }
+
+    impl BoxRuntime for Fake {
+        fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
+            self.record(Call::Prepare(name.as_str().into(), workspace.into()));
+            Ok(fs::canonicalize(workspace)?)
+        }
+
+        fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome> {
+            self.record(Call::Probe(name.as_str().into(), workspace.into()));
+            Ok(self
+                .probes
+                .lock()
+                .unwrap()
+                .pop_front()
+                .unwrap_or(ProbeOutcome::Ready {
+                    version: PROTOCOL_VERSION,
+                }))
+        }
+
+        fn kill_in_box(&self, name: &WorkerBoxName, pidfile: &Path) -> Result<KillOutcome> {
+            self.record(Call::Kill(name.as_str().into(), pidfile.into()));
+            self.kill
+                .lock()
+                .unwrap()
+                .take()
+                .unwrap_or(Ok(KillOutcome::Signalled))
+        }
+
+        fn stop(&self, name: &WorkerBoxName) -> Result<()> {
+            self.record(Call::Stop(name.as_str().into()));
+            Ok(())
+        }
+
+        fn remove(&self, name: &WorkerBoxName) -> Result<()> {
+            self.record(Call::Remove(name.as_str().into()));
+            Ok(())
+        }
+    }
+
+    struct Session {
+        _tmp: TempDir,
+        area: WorkArea,
+        workspace: PathBuf,
+        isolation: Isolation,
+        boxes: Boxes<Fake>,
+    }
+
+    impl Session {
+        fn new(tag: &str) -> Self {
+            let tmp = TempDir::new(tag);
+            let key = WorkSessionKey::new(
+                &parse_hash(IDENTITY).unwrap(),
+                &parse_hash(DESTINATION).unwrap(),
+                "thread-one",
+                IsolationKind::Box,
+            );
+            let area = WorkArea::new(&tmp.path, &parse_hash(IDENTITY).unwrap(), &key);
+            fs::create_dir_all(area.session_dir()).unwrap();
+            let workspace = fs::canonicalize(area.session_dir()).unwrap();
+            Self {
+                _tmp: tmp,
+                area,
+                workspace,
+                isolation: Isolation::Box(key.box_name()),
+                boxes: Boxes::with_runtime(Fake::default()),
+            }
+        }
+
+        fn name(&self) -> String {
+            match &self.isolation {
+                Isolation::Box(name) => name.as_str().to_string(),
+                Isolation::Local(_) => unreachable!(),
+            }
+        }
+
+        fn ensure(&self) -> Result<PathBuf> {
+            self.boxes.ensure(&self.isolation, &self.area)
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            std::mem::take(&mut *self.boxes.runtime.calls.lock().unwrap())
+        }
+
+        fn prepare(&self) -> Call {
+            Call::Prepare(self.name(), self.area.session_dir().to_path_buf())
+        }
+
+        fn probe(&self) -> Call {
+            Call::Probe(self.name(), self.workspace.clone())
+        }
+    }
+
+    fn task() -> WirePath {
+        WirePath::parse(TASK).unwrap()
+    }
+
+    #[test]
+    fn the_first_ensure_prepares_and_probes_and_later_ones_only_prepare() {
+        let session = Session::new("boxes-ensure-once");
+
+        assert_eq!(session.ensure().unwrap(), session.workspace);
+        assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+
+        assert_eq!(session.ensure().unwrap(), session.workspace);
+        assert_eq!(session.calls(), [session.prepare()]);
+    }
+
+    #[test]
+    fn a_failed_probe_names_the_kit_needed_and_is_probed_again() {
+        let session = Session::new("boxes-ensure-mismatch");
+        session.boxes.runtime.probes.lock().unwrap().extend([
+            ProbeOutcome::LacksRunProtocol { exit_code: 2 },
+            ProbeOutcome::VersionMismatch {
+                expected: PROTOCOL_VERSION,
+                found: PROTOCOL_VERSION + 1,
+            },
+        ]);
+
+        for _ in 0..2 {
+            let err = format!("{:#}", session.ensure().unwrap_err());
+            assert!(err.contains(&session.name()), "{err}");
+            assert!(err.contains("coyote image or kit"), "{err}");
+            assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+        }
+
+        session.ensure().unwrap();
+        assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+        session.ensure().unwrap();
+        assert_eq!(session.calls(), [session.prepare()]);
+    }
+
+    #[test]
+    fn remove_forgets_the_probe_so_the_next_ensure_probes_again() {
+        let session = Session::new("boxes-remove");
+        session.ensure().unwrap();
+        session.calls();
+
+        session.boxes.remove(&session.isolation).unwrap();
+        assert_eq!(session.calls(), [Call::Remove(session.name())]);
+
+        session.ensure().unwrap();
+        assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+    }
+
+    #[test]
+    fn stop_signals_the_running_task_through_its_pidfile_before_stopping() {
+        let session = Session::new("boxes-stop-running");
+
+        session
+            .boxes
+            .stop(&session.isolation, &session.area, Some(&task()))
+            .unwrap();
+
+        let pidfile = session.workspace.join(RUN_STATE_DIR).join(TASK).join("pid");
+        assert_eq!(
+            session.calls(),
+            [
+                Call::Kill(session.name(), pidfile),
+                Call::Stop(session.name())
+            ]
+        );
+    }
+
+    #[test]
+    fn stop_still_stops_when_the_run_is_gone_or_cannot_be_signalled() {
+        let session = Session::new("boxes-stop-kill-fails");
+        let outcomes: [Result<KillOutcome>; 2] = [
+            Ok(KillOutcome::NotRunning),
+            Err(anyhow::anyhow!("exec failed")),
+        ];
+
+        for outcome in outcomes {
+            *session.boxes.runtime.kill.lock().unwrap() = Some(outcome);
+
+            session
+                .boxes
+                .stop(&session.isolation, &session.area, Some(&task()))
+                .unwrap();
+
+            let calls = session.calls();
+            assert!(matches!(calls[0], Call::Kill(..)), "{calls:?}");
+            assert_eq!(calls[1..], [Call::Stop(session.name())]);
+        }
+    }
+
+    #[test]
+    fn stop_still_stops_when_the_task_names_no_pidfile() {
+        let session = Session::new("boxes-stop-nested-task");
+
+        session
+            .boxes
+            .stop(
+                &session.isolation,
+                &session.area,
+                Some(&WirePath::parse("a/b").unwrap()),
+            )
+            .unwrap();
+
+        assert_eq!(session.calls(), [Call::Stop(session.name())]);
+    }
+
+    #[test]
+    fn stop_with_no_running_task_only_stops() {
+        let session = Session::new("boxes-stop-idle");
+
+        session
+            .boxes
+            .stop(&session.isolation, &session.area, None)
+            .unwrap();
+
+        assert_eq!(session.calls(), [Call::Stop(session.name())]);
+    }
+
+    #[test]
+    fn a_local_session_makes_no_runtime_call() {
+        let mut session = Session::new("boxes-local");
+        let dir = session.area.session_dir().to_path_buf();
+        session.isolation = Isolation::Local(dir.clone());
+
+        assert_eq!(session.ensure().unwrap(), dir);
+        session
+            .boxes
+            .stop(&session.isolation, &session.area, Some(&task()))
+            .unwrap();
+        session.boxes.remove(&session.isolation).unwrap();
+
+        assert!(session.calls().is_empty());
+    }
+}

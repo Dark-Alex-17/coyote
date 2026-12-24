@@ -2,14 +2,6 @@
 //! takes a [`WorkerBoxName`], so a box outside the `coyote-work-` namespace cannot be
 //! named here.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker's box lifecycle uses it"
-    )
-)]
-
 use super::mesh::MeshSandboxPlan;
 use super::mixins::{self, DiscoveredKit};
 use super::{
@@ -130,6 +122,13 @@ fn sandbox_plan(kind: IsolationKind) -> Option<(CopyPolicy, MeshSandboxPlan)> {
 }
 
 /// The worker's startup check: unlike the interactive launch, it fails closed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until worker startup checks sbx with it"
+    )
+)]
 pub(crate) fn ensure_sbx_ready() -> Result<()> {
     bail_if_nested()?;
     Sbx::default().ensure_ready()
@@ -146,6 +145,13 @@ pub(crate) fn prepare(name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf>
 /// Runs `coyote <args>` in the box from `cwd` with `stdin` piped in, without a TTY.
 /// There is no deadline here: the caller owns the run's deadline and stops a run with
 /// `kill_in_box` then `stop` from another thread, which makes the `sbx exec` client exit.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the worker run launch execs in the box"
+    )
+)]
 pub(crate) fn exec(
     name: &WorkerBoxName,
     cwd: &Path,
