@@ -1114,6 +1114,7 @@ async fn an_unreachable_peer_message_is_stored_with_the_propagation_node_as_coyo
             in_reply_to: None,
             title: Some("ping".to_string()),
             content: "are you there".to_string(),
+            content_lossy: false,
             fields: Some(serde_json::json!({ "n": 1 })),
             thread: None,
             disposition: None,

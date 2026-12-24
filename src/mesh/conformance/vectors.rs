@@ -865,6 +865,7 @@ fn body() -> PeerBody {
         in_reply_to: None,
         title: None,
         content: "hi".to_string(),
+        content_lossy: false,
         fields: None,
         timestamp: Some(1.5),
         thread: None,
@@ -983,6 +984,7 @@ fn peer_text(
         in_reply_to: in_reply_to.map(str::to_string),
         title: title.map(str::to_string),
         content: content.to_string(),
+        content_lossy: false,
         fields,
         thread: None,
         disposition: (kind == PeerKind::Reply).then_some(Disposition::Answered),
@@ -990,6 +992,13 @@ fn peer_text(
         parts: Vec::new(),
         dropped_parts: 0,
     }))
+}
+
+fn content_lossy(mut expect: PeerLxmf) -> PeerLxmf {
+    if let PeerLxmf::Peer(peer) = &mut expect {
+        peer.content_lossy = true;
+    }
+    expect
 }
 
 fn verdict(decision: Decision, rule: Rule) -> Verdict {
@@ -8270,14 +8279,14 @@ fn message_vectors() -> Vec<Vector> {
                 Some(&[0xff, b't']),
                 Some(&[0xfe, b'h', b'i']),
             ),
-            peer_text(
+            content_lossy(peer_text(
                 PeerKind::Message,
                 "m-1",
                 None,
                 Some("\u{FFFD}t"),
                 "\u{FFFD}hi",
                 None,
-            ),
+            )),
         ),
         lxmf_peer(
             "lxmf-peer-without-title-or-content-is-empty-text",
@@ -8293,14 +8302,14 @@ fn message_vectors() -> Vec<Vector> {
                 Some(b"ping"),
                 Some(&[b'h', b'i', 0xff]),
             ),
-            peer_text(
+            content_lossy(peer_text(
                 PeerKind::Message,
                 "m-1",
                 None,
                 Some("ping"),
                 "hi\u{FFFD}",
                 None,
-            ),
+            )),
         ),
         row(
             "admitted-peer-title-and-content-are-truncated-and-cleaned",
@@ -10727,6 +10736,7 @@ fn lxmf_body() -> LxmfPeer {
         in_reply_to: None,
         title: Some("ping".to_string()),
         content: "hi".to_string(),
+        content_lossy: false,
         fields: None,
         thread: None,
         disposition: None,

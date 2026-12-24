@@ -99,6 +99,8 @@ fn peer_message(kind: PeerKind, content: &str) -> PeerMessage {
         retry_after: None,
         parts: Vec::new(),
         dropped_parts: 0,
+        content_truncated: false,
+        content_lossy: false,
     }
 }
 

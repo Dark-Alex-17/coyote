@@ -684,6 +684,7 @@ fn request_body_round_trips_and_rejects_malformed() {
             in_reply_to: Some("q-1".into()),
             title: Some("Re: question".into()),
             content: "the answer".into(),
+            content_lossy: false,
             fields: message.fields.clone(),
             timestamp: Some(1_700_000_000.5),
             thread: None,
@@ -991,6 +992,7 @@ fn peer_lxmf_round_trips_and_a_knock_is_not_a_peer() {
             in_reply_to: Some("prev".into()),
             title: Some("ping".into()),
             content: "are you there".into(),
+            content_lossy: false,
             fields: Some(serde_json::json!({ "k": ["v"] })),
             thread: None,
             disposition: None,
@@ -1160,6 +1162,7 @@ fn peer_lxmf_round_trips_and_a_knock_is_not_a_peer() {
             in_reply_to: None,
             title: None,
             content: "\u{FFFD}hi".into(),
+            content_lossy: true,
             fields: None,
             thread: None,
             disposition: None,
@@ -1221,6 +1224,7 @@ fn lxmf_peer_gates_run_in_order_and_the_first_repeated_key_wins() {
             in_reply_to: None,
             title: None,
             content: String::new(),
+            content_lossy: false,
             fields: None,
             thread: None,
             disposition: None,
@@ -5129,6 +5133,8 @@ async fn the_link_handler_hands_over_every_field_it_decoded() {
                 text: "aside".into()
             }],
             dropped_parts: 0,
+            content_truncated: false,
+            content_lossy: false,
         }]
     );
 }
@@ -5182,9 +5188,166 @@ fn peer_routing_hands_over_every_field_it_decoded() {
                 text: "aside".into()
             }],
             dropped_parts: 0,
+            content_truncated: false,
+            content_lossy: false,
         }]
     );
     assert!(inner.messages.lock().is_empty());
+}
+
+/// What the fetch path hands the surface for a stored message whose content is `content`.
+fn stored_delivery(content: Vec<u8>) -> PeerMessage {
+    let identity = hash_of("id-stored-content");
+    let origin = OriginName([6u8; NAME_HASH_LEN]);
+    let destination = destination_address(
+        &origin.0,
+        &AddressHash::new_from_hex_string(&identity).unwrap(),
+    )
+    .to_hex_string();
+    let (trust, _tmp) = TrustList::default()
+        .destination(&destination, &identity)
+        .open("peer-routing-stored-content");
+    let surface = Arc::new(RecordingSurface::default());
+    let inner = CountingSink::default();
+    let stored = peer_lxmf_message(&outbound(PeerKind::Message, "hi"), &origin);
+    PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    }
+    .deliver(inbound(stored.fields, None, Some(content), &identity));
+    let delivered = surface.delivered.lock();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    delivered[0].clone()
+}
+
+/// What the link handler hands the surface for a body whose `content` is `content`.
+async fn link_delivery(content: Value) -> PeerMessage {
+    let identity = PrivateIdentity::new_from_rand(OsRng);
+    let origin = OriginName([6u8; NAME_HASH_LEN]);
+    let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+    let surface = Arc::new(RecordingSurface::admitting(1));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+    let body = body_entries(PeerKind::Message, |entries| {
+        set_entry(entries, "content", content)
+    });
+    let request = AdmittedRequest {
+        link_id: LinkId::new_from_rand(OsRng),
+        identity: *identity.as_identity(),
+        destination_hash: AddressHash::new_from_hex_string(&destination).unwrap(),
+        request_id: RequestId::from([1u8; 16]),
+        path_hash: PathHash::of(MESSAGE_PATH),
+        body_bytes: pack(&body),
+        body,
+    };
+    match handler.handle(request).await {
+        Reply::Value(_) | Reply::Settled { .. } => {}
+        Reply::Code(code) => panic!("refused: {code:?}"),
+        Reply::Silent => panic!("not acknowledged"),
+    }
+    let delivered = surface.delivered.lock();
+    assert_eq!(delivered.len(), 1, "{delivered:?}");
+    delivered[0].clone()
+}
+
+/// A stored message is capped rather than refused, and says so; the cap counts the
+/// cleaned text, so escapes and invisibles that clean away never mark it cut.
+#[test]
+fn a_stored_message_over_the_content_cap_is_marked_truncated() {
+    let over = stored_delivery("x".repeat(PEER_CONTENT_MAX_CHARS + 1).into_bytes());
+    assert!(over.content_truncated);
+    assert_eq!(over.content, "x".repeat(PEER_CONTENT_MAX_CHARS));
+
+    let at_cap = stored_delivery("x".repeat(PEER_CONTENT_MAX_CHARS).into_bytes());
+    assert!(!at_cap.content_truncated);
+    assert_eq!(at_cap.content, "x".repeat(PEER_CONTENT_MAX_CHARS));
+
+    let padded = format!(
+        "{}{}",
+        "\u{200B}\u{1b}[0m".repeat(50),
+        "y".repeat(PEER_CONTENT_MAX_CHARS)
+    );
+    let cleaned_under_cap = stored_delivery(padded.into_bytes());
+    assert!(!cleaned_under_cap.content_truncated);
+    assert_eq!(cleaned_under_cap.content, "y".repeat(PEER_CONTENT_MAX_CHARS));
+}
+
+/// Content bytes that are not UTF-8 mark the message lossy on the fetch path; a literal
+/// U+FFFD the sender wrote in valid UTF-8 does not.
+#[test]
+fn stored_content_that_is_not_utf8_is_marked_lossy() {
+    let lossy = stored_delivery(vec![0xff, b'h', b'i']);
+    assert!(lossy.content_lossy);
+    assert_eq!(lossy.content, "\u{FFFD}hi");
+
+    let literal = stored_delivery("\u{FFFD}hi".as_bytes().to_vec());
+    assert!(!literal.content_lossy);
+    assert_eq!(literal.content, "\u{FFFD}hi");
+
+    let plain = stored_delivery(b"hi".to_vec());
+    assert!(!plain.content_lossy);
+    assert!(!plain.content_truncated);
+}
+
+/// The link path marks a `content` str whose bytes are not UTF-8 lossy, and only that.
+#[tokio::test]
+async fn link_content_that_is_not_utf8_is_marked_lossy() {
+    use crate::mesh::test_support::non_utf8_str;
+
+    let lossy = link_delivery(non_utf8_str(&[0xff, b'h', b'i'])).await;
+    assert!(lossy.content_lossy);
+    assert_eq!(lossy.content, "\u{FFFD}hi");
+
+    let literal = link_delivery(Value::from("\u{FFFD}hi")).await;
+    assert!(!literal.content_lossy);
+    assert_eq!(literal.content, "\u{FFFD}hi");
+
+    let plain = link_delivery(Value::from("hi")).await;
+    assert!(!plain.content_lossy);
+    assert!(!plain.content_truncated);
+}
+
+/// Unset flags are left out of the JSON, so a pending record or an inbox payload reads
+/// as it did before they existed, and a record written before them reads with both unset.
+#[test]
+fn content_flags_are_absent_from_json_until_set() {
+    let message = PeerMessage::new(raw("hi"));
+    let json = serde_json::to_value(&message).unwrap();
+    let mut keys: Vec<&str> = json.as_object().unwrap().keys().map(String::as_str).collect();
+    keys.sort_unstable();
+    assert_eq!(
+        keys,
+        [
+            "content",
+            "destination",
+            "dropped_parts",
+            "fields",
+            "in_reply_to",
+            "kind",
+            "message_id",
+            "parts",
+            "source_destination",
+            "source_identity",
+            "thread",
+            "timestamp",
+            "title",
+            "via",
+        ]
+    );
+    let old: PeerMessage = serde_json::from_value(json).unwrap();
+    assert!(!old.content_truncated);
+    assert!(!old.content_lossy);
+    assert_eq!(old, message);
+
+    let flagged = PeerMessage {
+        content_truncated: true,
+        content_lossy: true,
+        ..message
+    };
+    let json = serde_json::to_value(&flagged).unwrap();
+    assert_eq!(json["content_truncated"], serde_json::json!(true));
+    assert_eq!(json["content_lossy"], serde_json::json!(true));
+    assert_eq!(serde_json::from_value::<PeerMessage>(json).unwrap(), flagged);
 }
 
 fn text_part(text: &str) -> RawPart {
@@ -7017,6 +7180,7 @@ fn a_message_at_every_cap_fits_under_both_receiver_bounds_on_both_routes() {
             in_reply_to: Some(in_reply_to.clone()),
             title: Some(title.clone()),
             content: content.clone(),
+            content_lossy: false,
             fields: Some(fields.clone()),
             timestamp: Some(ts),
             thread: Some(thread.clone()),
@@ -7057,6 +7221,7 @@ fn a_message_at_every_cap_fits_under_both_receiver_bounds_on_both_routes() {
             in_reply_to: Some(in_reply_to.clone()),
             title: Some(title.clone()),
             content: content.clone(),
+            content_lossy: false,
             fields: Some(fields.clone()),
             thread: Some(thread.clone()),
             disposition: Some(Disposition::Refused),
