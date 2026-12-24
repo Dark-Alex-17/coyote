@@ -46,6 +46,7 @@ mod propagation;
 mod propagation_fetch;
 mod propagation_nodes;
 mod protocol;
+pub(crate) mod public_nodes;
 pub(crate) mod request;
 mod rfc3339;
 mod route;

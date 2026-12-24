@@ -275,6 +275,11 @@ mod tests {
         ("message/wire.rs", "PeerVia"),
         ("message/wire.rs", "Disposition"),
         ("envoy_sessions.rs", "EnvoyRole"),
+        // The public node directory and its bundled copy take fields from other writers.
+        ("public_nodes.rs", "Directory"),
+        ("public_nodes.rs", "DirectoryRow"),
+        ("public_nodes.rs", "Snapshot"),
+        ("public_nodes.rs", "SnapshotNode"),
     ];
 
     /// The name a `struct`/`enum` line declares, with any generics, tuple body or brace

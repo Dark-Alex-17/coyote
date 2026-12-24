@@ -1,0 +1,544 @@
+{
+  "fetched": "2026-12-23T21:17:00Z",
+  "source": "https://directory.rns.recipes/api/directory/submitted?status=online",
+  "nodes": [
+    {
+      "name": "Washmesh",
+      "kind": "backbone",
+      "host": "reticulum.washmesh.net",
+      "port": 7242
+    },
+    {
+      "name": "UTN Backbone",
+      "kind": "backbone",
+      "host": "rns.utn.lol",
+      "port": 4965
+    },
+    {
+      "name": "wisco.network - tcp",
+      "kind": "tcp",
+      "host": "rns.wisco.network",
+      "port": 4242
+    },
+    {
+      "name": "rns.noderage.org (IPv4 / IPv6)",
+      "kind": "tcp",
+      "host": "rns.noderage.org",
+      "port": 4242
+    },
+    {
+      "name": "us1.rns.walla.world",
+      "kind": "backbone",
+      "host": "us1.rns.walla.world",
+      "port": 4242
+    },
+    {
+      "name": "yc @ runv.club",
+      "kind": "backbone",
+      "host": "runv.club",
+      "port": 4242
+    },
+    {
+      "name": "SWISS RNS",
+      "kind": "tcp",
+      "host": "swiss-rns.cl0ud.ch",
+      "port": 4242
+    },
+    {
+      "name": "Simply Equipped (US Cloud)",
+      "kind": "backbone",
+      "host": "rns.simplyequipped.com",
+      "port": 4242
+    },
+    {
+      "name": "lakakhara's rns",
+      "kind": "backbone",
+      "host": "46.17.104.181",
+      "port": 4242
+    },
+    {
+      "name": "Shut Up And Hack",
+      "kind": "tcp",
+      "host": "suah.dev",
+      "port": 4343
+    },
+    {
+      "name": "CRN - new",
+      "kind": "backbone",
+      "host": "rns.reticulum.world",
+      "port": 6666
+    },
+    {
+      "name": "rns.not-a-number.io",
+      "kind": "backbone",
+      "host": "rns.not-a-number.io",
+      "port": 4242
+    },
+    {
+      "name": "bnZ-NODE01 (Gothenburg SE)",
+      "kind": "backbone",
+      "host": "91.207.113.250",
+      "port": 4242
+    },
+    {
+      "name": "RNS_Transport_US-East",
+      "kind": "tcp",
+      "host": "45.77.109.86",
+      "port": 4965
+    },
+    {
+      "name": "Cryptosquid - Server",
+      "kind": "tcp",
+      "host": "reticulum.thecryptosquid.com",
+      "port": 4242
+    },
+    {
+      "name": "Chromiumsystems Backbone",
+      "kind": "backbone",
+      "host": "reticulum.chromiumsystems.de",
+      "port": 4242
+    },
+    {
+      "name": "meshage.me",
+      "kind": "backbone",
+      "host": "rns.meshage.me",
+      "port": 4242
+    },
+    {
+      "name": "Sierra RNS",
+      "kind": "tcp",
+      "host": "107.172.20.201",
+      "port": 4242
+    },
+    {
+      "name": "SKSLAN Public Gateway",
+      "kind": "tcp",
+      "host": "solarpunk.au",
+      "port": 4242
+    },
+    {
+      "name": "ciXnet Gateway",
+      "kind": "tcp",
+      "host": "gw.cixnet.org",
+      "port": 4242
+    },
+    {
+      "name": "Chromiumsystems Backbone - IT",
+      "kind": "tcp",
+      "host": "itrns.chromiumsystems.de",
+      "port": 4242
+    },
+    {
+      "name": "Typenull",
+      "kind": "backbone",
+      "host": "rns.typenull.net",
+      "port": 4242
+    },
+    {
+      "name": "Burger's Raspberry Pi",
+      "kind": "backbone",
+      "host": "188.169.142.232",
+      "port": 4242
+    },
+    {
+      "name": "One-Big-Network",
+      "kind": "backbone",
+      "host": "rns.one-big.network",
+      "port": 4242
+    },
+    {
+      "name": "Air Barcelona Node",
+      "kind": "tcp",
+      "host": "airbarcelona.strangled.net",
+      "port": 4242
+    },
+    {
+      "name": "jsreed5.org Reticulum Entrypoint",
+      "kind": "backbone",
+      "host": "jsreed5.org",
+      "port": 8256
+    },
+    {
+      "name": "Arborisis Belgium",
+      "kind": "backbone",
+      "host": "rns.arborisis.com",
+      "port": 4242
+    },
+    {
+      "name": "caravan.n.aabizri.xyz",
+      "kind": "backbone",
+      "host": "caravan.n.aabizri.xyz",
+      "port": 4242
+    },
+    {
+      "name": "Quortal TCP Node",
+      "kind": "tcp",
+      "host": "reticulum.qortal.link",
+      "port": 4242
+    },
+    {
+      "name": "MichMesh",
+      "kind": "backbone",
+      "host": "rns.michmesh.net",
+      "port": 7822
+    },
+    {
+      "name": "noDNS1",
+      "kind": "tcp",
+      "host": "202.61.243.41",
+      "port": 4965
+    },
+    {
+      "name": "RNS TCP Node Germany 002",
+      "kind": "tcp",
+      "host": "193.26.158.230",
+      "port": 4965
+    },
+    {
+      "name": "Omsk_First_Hub",
+      "kind": "tcp",
+      "host": "rns.buzag.ru",
+      "port": 4242
+    },
+    {
+      "name": "dismails TCP Interface",
+      "kind": "tcp",
+      "host": "rns.dismail.de",
+      "port": 7822
+    },
+    {
+      "name": "Catz Node (TCP)",
+      "kind": "tcp",
+      "host": "77.37.146.243",
+      "port": 4242
+    },
+    {
+      "name": "Synalysis",
+      "kind": "tcp",
+      "host": "reticulum.synalysis.com",
+      "port": 4242
+    },
+    {
+      "name": "Santino\u2019s Testbed",
+      "kind": "tcp",
+      "host": "66.63.170.233",
+      "port": 4242
+    },
+    {
+      "name": "zer0bitz | IPv4/6",
+      "kind": "backbone",
+      "host": "zer0bitz.ddns.net",
+      "port": 4242
+    },
+    {
+      "name": "vildt.net",
+      "kind": "tcp",
+      "host": "vildt.net",
+      "port": 4242
+    },
+    {
+      "name": "reticulum.me",
+      "kind": "backbone",
+      "host": "reticulum.me",
+      "port": 4242
+    },
+    {
+      "name": "RNS4All",
+      "kind": "backbone",
+      "host": "172.245.119.67",
+      "port": 4242
+    },
+    {
+      "name": "Nexus BackbonePH",
+      "kind": "backbone",
+      "host": "212.227.208.95",
+      "port": 4242
+    },
+    {
+      "name": "RNS Testnet StoppedCold",
+      "kind": "tcp",
+      "host": "rns.stoppedcold.com",
+      "port": 4242
+    },
+    {
+      "name": "rns.h.acked.co.uk",
+      "kind": "backbone",
+      "host": "188.166.83.139",
+      "port": 4242
+    },
+    {
+      "name": "NEPAMesh Public Gateway",
+      "kind": "backbone",
+      "host": "reticulum.nepamesh.com",
+      "port": 4242
+    },
+    {
+      "name": "artyom.ddns.net",
+      "kind": "tcp",
+      "host": "artyom.ddns.net",
+      "port": 4242
+    },
+    {
+      "name": "Rat's Nest",
+      "kind": "tcp",
+      "host": "109.90.64.46",
+      "port": 4242
+    },
+    {
+      "name": "Erix_BG - IT",
+      "kind": "tcp",
+      "host": "reticulumbg.duckdns.org",
+      "port": 4242
+    },
+    {
+      "name": "R-Net TCP",
+      "kind": "tcp",
+      "host": "istanbul.reserve.network",
+      "port": 9034
+    },
+    {
+      "name": "carlos.node",
+      "kind": "tcp",
+      "host": "66.42.101.86",
+      "port": 4242
+    },
+    {
+      "name": "g00n.cloud Hub",
+      "kind": "tcp",
+      "host": "dfw.us.g00n.cloud",
+      "port": 6969
+    },
+    {
+      "name": "SparkN0de",
+      "kind": "tcp",
+      "host": "aspark.uber.space",
+      "port": 44860
+    },
+    {
+      "name": "RMAP",
+      "kind": "tcp",
+      "host": "rmap.world",
+      "port": 4242
+    },
+    {
+      "name": "Birdsnet BR",
+      "kind": "tcp",
+      "host": "rns.birdsnet.com.br",
+      "port": 4242
+    },
+    {
+      "name": "Sosnitz",
+      "kind": "backbone",
+      "host": "193.180.211.195",
+      "port": 4242
+    },
+    {
+      "name": "global.node@ke46138",
+      "kind": "backbone",
+      "host": "ralsei.ru",
+      "port": 4343
+    },
+    {
+      "name": "AT-Vienna-Backbone",
+      "kind": "backbone",
+      "host": "rns.radical.computer",
+      "port": 4242
+    },
+    {
+      "name": "Slivovica",
+      "kind": "backbone",
+      "host": "213.235.65.180",
+      "port": 4440
+    },
+    {
+      "name": "jlamothe",
+      "kind": "backbone",
+      "host": "rns.jlamothe.net",
+      "port": 4242
+    },
+    {
+      "name": "WDGWars Node",
+      "kind": "tcp",
+      "host": "rns.wdgwars.pl",
+      "port": 4242
+    },
+    {
+      "name": "tidepeers Germany",
+      "kind": "tcp",
+      "host": "62.83.97.198",
+      "port": 4242
+    },
+    {
+      "name": "SPAGOnet",
+      "kind": "backbone",
+      "host": "rns.pawgslayers.club",
+      "port": 4242
+    },
+    {
+      "name": "rns.labs",
+      "kind": "backbone",
+      "host": "rns.labs.lgbt",
+      "port": 4242
+    },
+    {
+      "name": "agent0.n.aabizri.xyz",
+      "kind": "backbone",
+      "host": "agent0.n.aabizri.xyz",
+      "port": 4242
+    },
+    {
+      "name": "Quasarke",
+      "kind": "backbone",
+      "host": "rns.quasarke.net",
+      "port": 4965
+    },
+    {
+      "name": "Beleth RNS Hub - Yggdrasil",
+      "kind": "tcp",
+      "host": "202:c6ff:5e33:94ca:512f:b192:36f3:1045",
+      "port": 4343
+    },
+    {
+      "name": "Spaceman-ygg",
+      "kind": "tcp",
+      "host": "201:e73a:61ee:ca68:4bc5:99d5:fd70:ded1",
+      "port": 4343
+    },
+    {
+      "name": "wisco.network - yggdrasil",
+      "kind": "tcp",
+      "host": "203:b028:b702:aec4:4571:cf81:cb7a:8223",
+      "port": 4343
+    },
+    {
+      "name": "Catz Node Ygg",
+      "kind": "backbone",
+      "host": "202:dcd9:981a:4f12:1618:1066:13e2:8610",
+      "port": 4343
+    },
+    {
+      "name": "kemerovo ygg",
+      "kind": "tcp",
+      "host": "203:f54a:ffa2:650d:df9d:1473:5228:94dc",
+      "port": 43434
+    },
+    {
+      "name": "Mike node",
+      "kind": "tcp",
+      "host": "200:186d:b8ad:799b:1146:2f3e:e58a:7478",
+      "port": 4242
+    },
+    {
+      "name": "cea yggdrasil",
+      "kind": "backbone",
+      "host": "200:cea:10:1b1:3c23:3bc:34c1:8c82",
+      "port": 4242
+    },
+    {
+      "name": "Amogus-Yggdrasil-Node",
+      "kind": "backbone",
+      "host": "201:d180:e660:3bf9:e5cf:b8c5:bd4c:24c2",
+      "port": 14003
+    },
+    {
+      "name": "zer0bitz | yggdrasil",
+      "kind": "backbone",
+      "host": "201:3de8:d5da:bc84:85e0:80e:680a:60c8",
+      "port": 4343
+    },
+    {
+      "name": "ZHULONG1 - YGG - Hong Kong Node",
+      "kind": "tcp",
+      "host": "200:50e5:b8a1:35ce:f51:5456:8f1a:69ae",
+      "port": 4243
+    },
+    {
+      "name": "Triplebit_Minneapolis_B-Yggdrasil",
+      "kind": "backbone",
+      "host": "201:1160:3f65:28ea:22b2:efb:a3c0:e012",
+      "port": 9055
+    },
+    {
+      "name": "rothbard_RNS_transport_ZA_ygg",
+      "kind": "tcp",
+      "host": "200:73eb:2e4:14be:aac7:90b3:784b:71a3",
+      "port": 4242
+    },
+    {
+      "name": "Beleth Yggdrasil",
+      "kind": "tcp",
+      "host": "200:3953:999b:282e:e526:bcd2:c329:31a",
+      "port": 4343
+    },
+    {
+      "name": "RNS4All I2P",
+      "kind": "i2p",
+      "host": "sfsj35kymxqxush2nas3upyeciosx2xizs33gks7d4t3o7ewvmcq.b32.i2p"
+    },
+    {
+      "name": "\u212e ecce toronto i2p gateway \u212e",
+      "kind": "i2p",
+      "host": "iifgzpiinws5jx5qpilph2nj4pnmoe3jdx2nbqa7twjukxskydoq.b32.i2p"
+    },
+    {
+      "name": "akku i2p",
+      "kind": "i2p",
+      "host": "j4qvsmifjuq2fqn4wj34xu7swgqjyror4hx3qgl3aj3ggxmg6hrq.b32.i2p"
+    },
+    {
+      "name": "ZHULONG1 - I2P - Hong Kong Node",
+      "kind": "i2p",
+      "host": "ikggyuyzmipveifdirq4cvyn64qpzgk3sukbccjw5wqnkknwlkaa.b32.i2p"
+    },
+    {
+      "name": "zer0bitz | i2p",
+      "kind": "i2p",
+      "host": "gdludub7eejnh3hhdtofakibaxmkivm5zjfl2zdxxd7btt6l4rkq.b32.i2p"
+    },
+    {
+      "name": "QC Backbone PH",
+      "kind": "i2p",
+      "host": "ii2ocupidjezvgrxsapedqjnjdcjrkuyzqqspuwbqqtx6tahqsq.b32.i2p"
+    },
+    {
+      "name": "Kor's Node",
+      "kind": "i2p",
+      "host": "cknv7n3fnwlpq3uxb466c55d3onfj3wl6yfaqfcalbu5zefxizkq.b32.i2p"
+    },
+    {
+      "name": "SparkN0de I2P",
+      "kind": "i2p",
+      "host": "ccrlk4gdxkgrqr633b4msujteaf7gnqw5akxjiek5dhoosfmrdka.b32.i2p"
+    },
+    {
+      "name": "Casbah I2P Relay",
+      "kind": "i2p",
+      "host": "nckymqd5qchedbvjqsrlovgwc5iupasu3jjnt7fwws5vd4l552yq.b32.i2p"
+    },
+    {
+      "name": "CRN - I2P",
+      "kind": "i2p",
+      "host": "ymzsethv7w6wqey6de26szyknvrvucreaqmm2wxd36tiz6nvnoba.b32.i2p"
+    },
+    {
+      "name": "Catz Node",
+      "kind": "i2p",
+      "host": "namcoiawqes3rdrvazab6war2dui2isuuh5alfdds6xtb3febmca.b32.i2p"
+    },
+    {
+      "name": "DsecT",
+      "kind": "i2p",
+      "host": "ohugriah6z7s4tzeqbtaj7r7qcj4dcodudusilq445rh3xv2p3ra.b32.i2p"
+    },
+    {
+      "name": "rothbard_RNS_transport_ZA_i2p",
+      "kind": "i2p",
+      "host": "guuahj7pyb6ksmjv2bqrjg4cs2wou6cor3ivsi6crntqbzsxnbna.b32.i2p"
+    },
+    {
+      "name": "Catz Node I2P",
+      "kind": "i2p",
+      "host": "f77ptezksg4qr4rdike5t2kj3hh2oa7l7qmohqwow6uc6evzjjtq.b32.i2p"
+    }
+  ]
+}
