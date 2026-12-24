@@ -11,13 +11,6 @@ pub(super) fn print_core_outcome(outcome: CoreOutcome) {
     }
 }
 
-/// The words a confirmation shows: the question to answer, or a dry run naming its token.
-pub(super) fn confirm_text(confirm: Confirm) -> NoticeText {
-    match confirm {
-        Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => text,
-    }
-}
-
 pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
     join(
@@ -123,7 +116,7 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
     let shown = shown.join("\n");
     if !confirm_or_flag_showing(
         ctx.prompter.as_ref(),
-        &confirm_text(on_confirm(&config)).plain(),
+        &on_confirm(&config).text().plain(),
         (!shown.is_empty()).then_some(shown.as_str()),
         "--yes",
         yes,
@@ -137,7 +130,7 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
 
 /// Starts the node for the session and puts the mesh__* tools in the catalogs. It writes
 /// the session's instance id and the in-memory `mesh.enabled`, so it needs the context.
-async fn turn_on_core(
+pub(crate) async fn turn_on_core(
     ctx: &mut RequestContext,
     session_name: &str,
     fresh: bool,
@@ -198,7 +191,7 @@ pub(super) async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Re
     if ctx.app.mesh.get().is_some()
         && !confirm_or_flag(
             ctx.prompter.as_ref(),
-            &confirm_text(off_confirm()).plain(),
+            &off_confirm().text().plain(),
             "--yes",
             args.has("--yes"),
         )?
@@ -210,7 +203,7 @@ pub(super) async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Re
     Ok(())
 }
 
-fn off_confirm() -> Confirm {
+pub(crate) fn off_confirm() -> Confirm {
     Confirm::YesNo(NoticeText::from(
         "Turn mesh off? Other sessions lose this one and the mesh__* tools leave the tool catalog.",
     ))
@@ -218,7 +211,10 @@ fn off_confirm() -> Confirm {
 
 /// Stops the node if one runs and turns the mesh off for the rest of the session. It
 /// writes the in-memory `mesh.enabled` and the tool catalogs, so it needs the context.
-async fn turn_off_core(ctx: &mut RequestContext, _consent: Consent) -> Result<CoreOutcome> {
+pub(crate) async fn turn_off_core(
+    ctx: &mut RequestContext,
+    _consent: Consent,
+) -> Result<CoreOutcome> {
     let already_off = ctx.app.mesh.get().is_none();
     if already_off {
         ctx.set_mesh_enabled_for_session(false);
@@ -295,6 +291,7 @@ pub(super) fn show_config(ctx: &RequestContext) {
     print_core_outcome(show_config_apply(&CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     }));
 }
 
@@ -338,6 +335,7 @@ pub(super) async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     let outcome = match classify_status(rest) {
         StatusArg::Own => status_core(&cx, Consent::Yes).await?,
@@ -433,9 +431,10 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     match args.confirm {
-        None => MeshOutput.say(confirm_text(rotate_identity_confirm(&cx)?)),
+        None => MeshOutput.say(rotate_identity_confirm(&cx)?.text().clone()),
         Some(token) => {
             let rotation = rotate_identity_apply(&cx, Consent::Token(token))?;
             MeshOutput.say(rotation.text);
@@ -450,7 +449,7 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
 const ROTATE_NEEDS_TOKEN: &str = "`.mesh config rotate-identity` takes `--confirm rotate-<key-short>` from a dry run, not `--yes`.";
 
 /// The dry run: what rotating replaces, and the token that names the current key.
-fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
+pub(crate) fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
     if cx.app.mesh.get().is_some() {
         bail!(ROTATE_NEEDS_OFF);
     }
@@ -492,7 +491,7 @@ fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
 /// earlier key, or a plain yes, is refused and the key is left as it is. A trust list the
 /// rotation could not update is a warning beside the rotation's own text.
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
-async fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+pub(crate) async fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
     let rotation = rotate_identity_apply(cx, consent)?;
     Ok(CoreOutcome {
         text: rotation.text,
@@ -809,7 +808,7 @@ pub(crate) const BRIEF_AUTO_PREVIEW_ROW: &str = "  brief: what your envoy answer
 pub(crate) const BRIEF_MANUAL_PREVIEW_ROW: &str = "  brief: what your envoy answers trusted sessions from (the card, your note and the todo list); it is never sent as such";
 pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
 
-fn on_confirm(config: &MeshConfig) -> Confirm {
+pub(crate) fn on_confirm(config: &MeshConfig) -> Confirm {
     Confirm::YesNo(NoticeText::from(on_question(config)))
 }
 

@@ -178,7 +178,7 @@ pub(crate) fn spawn_popup_run(
                 }
                 PopupJob::Core(job) => {
                     let prefix = seated.command_prefix();
-                    run_core(&seated.app, &abort, job, prefix).await
+                    run_core(&seated.app, &abort, seated.prompter.as_ref(), job, prefix).await
                 }
                 PopupJob::Line(line) => {
                     let run =
@@ -225,10 +225,16 @@ fn tip_allowed(verb_outcome: Option<VerbOutcome>) -> bool {
 async fn run_core(
     app: &AppState,
     abort: &AbortSignal,
+    prompter: &dyn Prompter,
     job: CoreJob,
     prefix: CommandPrefix,
 ) -> TurnOutcome {
-    let (mut captured, result) = capture_core(job(CoreCx { app, abort })).await;
+    let (mut captured, result) = capture_core(job(CoreCx {
+        app,
+        abort,
+        prompter,
+    }))
+    .await;
     match result {
         Ok(outcome) => {
             captured.push_str(&outcome.text.render(prefix));
@@ -277,15 +283,20 @@ pub(crate) fn spawn_detached_run(
 }
 
 /// Runs mesh core `job` on its own task, beside a turn if one runs, under the
-/// same runtime rule as [`spawn_turn`], with an abort of its own.
+/// same runtime rule as [`spawn_turn`], with an abort of its own. Its
+/// questions go to the pop-up through a [`PopupPrompter`].
 pub(crate) fn spawn_core_run(
     app: Arc<AppState>,
+    prompter: Arc<dyn Prompter>,
+    id: RunId,
     job: CoreJob,
     prefix: CommandPrefix,
+    ui: UnboundedSender<UiMsg>,
 ) -> JoinHandle<TurnOutcome> {
     spawn_work(async move {
         let abort = crate::utils::create_abort_signal();
-        run_core(&app, &abort, job, prefix).await
+        let prompter = PopupPrompter::new(id, ui, prompter);
+        run_core(&app, &abort, &prompter, job, prefix).await
     })
 }
 

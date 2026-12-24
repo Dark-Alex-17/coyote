@@ -396,6 +396,7 @@ pub(super) fn start_core_run(
     id: RunId,
     job: CoreJob,
     quit_requested: bool,
+    ui: UnboundedSender<UiMsg>,
 ) -> Option<DetachedRun> {
     if app.detached_run_refused(id, quit_requested) {
         return None;
@@ -403,7 +404,14 @@ pub(super) fn start_core_run(
     if let Some(ctx) = ctx {
         *deps = DetachedDeps::of(ctx);
     }
-    let handle = spawn_core_run(Arc::clone(&deps.app), job, deps.app.config.command_prefix);
+    let handle = spawn_core_run(
+        Arc::clone(&deps.app),
+        Arc::clone(&deps.prompter),
+        id,
+        job,
+        deps.app.config.command_prefix,
+        ui,
+    );
     Some(DetachedRun { id, handle })
 }
 
@@ -1597,6 +1605,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                             id,
                             job,
                             quit_requested,
+                            tx.clone(),
                         ) {
                             detached = Some(run);
                         }

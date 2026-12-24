@@ -19,6 +19,7 @@ async fn the_rotate_core_refuses_a_wrong_or_stale_token_and_a_plain_yes_and_keep
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let path = identity::identity_path();
     assert!(path.starts_with(&guard.path));

@@ -10,6 +10,7 @@ async fn the_objective_core_sets_the_override_and_clears_it() {
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
 
     let outcome = status_objective_core(&cx, Some("ship the parser"), Consent::Yes)
@@ -43,6 +44,7 @@ async fn config_show_with_the_node_off_says_so_and_returns_the_settings_table() 
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
 
     let (captured, outcome) = capture_core(show_config_core(&cx, Consent::Yes)).await;
@@ -68,6 +70,7 @@ async fn config_show_with_a_node_returns_the_node_rows_and_prints_nothing() {
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
 
     let (captured, outcome) = capture_core(show_config_core(&cx, Consent::Yes)).await;
@@ -119,6 +122,7 @@ async fn a_trust_list_the_rotation_cannot_update_is_a_warning_beside_the_rotatio
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let path = identity::identity_path();
     identity::load_or_mint_identity(&path).unwrap();

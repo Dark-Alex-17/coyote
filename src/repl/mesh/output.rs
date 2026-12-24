@@ -341,10 +341,12 @@ pub(crate) async fn capture_core<F: Future>(work: F) -> (String, F::Output) {
     (std::mem::take(&mut *output.lock()), result)
 }
 
-/// What a mesh core works with: the app's state, and the abort that ends its waits.
+/// What a mesh core works with: the app's state, the abort that ends its waits, and
+/// the prompter its caller asks the human through.
 pub(crate) struct CoreCx<'a> {
     pub(crate) app: &'a AppState,
     pub(crate) abort: &'a AbortSignal,
+    pub(crate) prompter: &'a dyn Prompter,
 }
 
 /// How the human agreed to a core's change: a plain yes, or the token a typed
@@ -366,6 +368,70 @@ pub(crate) enum Confirm {
     YesNo(NoticeText),
     Preview { token: String, text: NoticeText },
     Typed { token: String, text: NoticeText },
+}
+
+impl Confirm {
+    pub(crate) fn text(&self) -> &NoticeText {
+        match self {
+            Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => {
+                text
+            }
+        }
+    }
+
+    /// The consent a yes to this confirmation gives: `typed` is the token the human
+    /// typed, else the confirmation's own token, which a caller that asked yes or no
+    /// about the printed preview passes back.
+    pub(crate) fn consent_for(self, typed: Option<String>) -> Consent {
+        match self {
+            Confirm::YesNo(_) => Consent::Yes,
+            Confirm::Preview { token, .. } | Confirm::Typed { token, .. } => {
+                Consent::Token(typed.unwrap_or(token))
+            }
+        }
+    }
+}
+
+/// Asks `confirm` through `cx.prompter`, a yes or no or the token typed, and runs
+/// `core` with the consent the answer gives. A no, a cancel or an empty token runs
+/// nothing and reports that nothing changed.
+#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: confirm calls it"))]
+pub(crate) async fn confirmed<F, Fut>(
+    cx: &CoreCx<'_>,
+    confirm: Confirm,
+    core: F,
+) -> Result<CoreOutcome>
+where
+    F: FnOnce(Consent) -> Fut,
+    Fut: Future<Output = Result<CoreOutcome>>,
+{
+    let question = confirm.text().render(live_prefix());
+    let req = match confirm {
+        Confirm::YesNo(_) => PromptRequest {
+            default: Some(serde_json::json!(false)),
+            ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
+        },
+        Confirm::Preview { .. } | Confirm::Typed { .. } => {
+            PromptRequest::new(PromptAction::Input, question, Origin::detached())
+        }
+    };
+    let typed = match (&confirm, crate::prompt::ask(cx.prompter, req)?) {
+        (Confirm::YesNo(_), PromptAnswer::Confirmed(true)) => None,
+        (Confirm::Preview { .. } | Confirm::Typed { .. }, PromptAnswer::Text(token))
+            if !token.trim().is_empty() =>
+        {
+            Some(token.trim().to_string())
+        }
+        _ => return Ok(nothing_changed()),
+    };
+    core(confirm.consent_for(typed)).await
+}
+
+fn nothing_changed() -> CoreOutcome {
+    CoreOutcome {
+        text: NOTHING_CHANGED.into(),
+        warnings: Vec::new(),
+    }
 }
 
 #[cfg(test)]

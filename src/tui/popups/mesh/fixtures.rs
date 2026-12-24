@@ -83,6 +83,13 @@ pub(crate) fn view() -> MeshView {
     }
 }
 
+/// `view()` as `edit` leaves it, for a test that needs one thing different.
+pub(crate) fn view_with(edit: impl FnOnce(&mut MeshView)) -> MeshView {
+    let mut view = view();
+    edit(&mut view);
+    view
+}
+
 /// The mesh while it is off.
 pub(crate) fn off() -> MeshView {
     MeshView {

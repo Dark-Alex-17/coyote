@@ -1,10 +1,16 @@
 //! The Contacts tab: the people the user knows, by how far they are trusted.
 
 use super::super::actions::ActionSpec;
-use super::super::tree::RowKey;
+use super::TabSpec;
 use crate::tui::popups::{PopupCx, PopupOutcome};
 
-pub(crate) fn actions() -> &'static [ActionSpec<Option<RowKey>>] {
+pub(super) static SPEC: TabSpec = TabSpec {
+    actions,
+    on_tick,
+    ..TabSpec::EMPTY
+};
+
+pub(crate) fn actions() -> &'static [ActionSpec] {
     &[]
 }
 

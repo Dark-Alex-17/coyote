@@ -1,13 +1,25 @@
 //! The actions a mesh row offers, declared as static tables by the tabs and dialogs.
 
+use super::tree::RowKey;
+use super::view::MeshView;
 use crate::repl::mesh::Verb;
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::actions::Action;
 use crate::tui::popups::run::CoreJob;
+use std::time::SystemTime;
 
-/// One action a row of type `R` offers: what it shows, when it applies and
-/// what it runs.
-pub(crate) struct ActionSpec<R> {
+/// The row an action is asked about, and the view it was read from.
+pub(crate) struct Target<'a> {
+    /// The highlighted row; `None` when the list is empty.
+    pub(crate) key: Option<&'a RowKey>,
+    pub(crate) view: &'a MeshView,
+    /// When the view was read.
+    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1815: Inbox reads it"))]
+    pub(crate) now: SystemTime,
+}
+
+/// One action a row offers: what it shows, when it applies and what it runs.
+pub(crate) struct ActionSpec {
     /// The `.mesh` verb the action runs; `None` for an action only the
     /// screen offers.
     #[expect(dead_code, reason = "TASK-1825: the coverage test reads it")]
@@ -15,20 +27,23 @@ pub(crate) struct ActionSpec<R> {
     pub(crate) key: &'static str,
     pub(crate) label: &'static str,
     /// `Err` carries why the action cannot run on this row here.
-    pub(crate) applies: fn(&R, &PopupCx) -> Result<(), &'static str>,
+    pub(crate) applies: fn(&Target<'_>, &PopupCx) -> Result<(), &'static str>,
     /// The command line the action stands for, as the user would type it.
-    pub(crate) command: fn(&R) -> Option<String>,
+    pub(crate) command: fn(&Target<'_>) -> Option<String>,
     /// The core the action runs; the area wraps it with `run::core_job`, so
     /// no table builds a job of another kind.
-    pub(crate) job: fn(&R) -> Option<CoreJob>,
+    pub(crate) job: fn(&Target<'_>) -> Option<CoreJob>,
     pub(crate) danger: bool,
+    /// The job asks the human itself, through `repl::mesh::confirmed`, so
+    /// the area does not ask first however dangerous the action is.
+    pub(crate) core_confirms: bool,
 }
 
-impl<R> ActionSpec<R> {
-    pub(crate) fn to_action(&self, row: &R, cx: &PopupCx) -> Action {
+impl ActionSpec {
+    pub(crate) fn to_action(&self, target: &Target<'_>, cx: &PopupCx) -> Action {
         Action {
-            command: (self.command)(row),
-            disabled: (self.applies)(row, cx).err().map(str::to_string),
+            command: (self.command)(target),
+            disabled: (self.applies)(target, cx).err().map(str::to_string),
             danger: self.danger,
             ..Action::new(self.key, self.label)
         }
@@ -38,12 +53,13 @@ impl<R> ActionSpec<R> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::tui::popups::mesh::Standing;
 
     struct Row {
         reachable: bool,
     }
 
-    static ACTIONS: &[ActionSpec<Row>] = &[
+    static ACTIONS: &[ActionSpec] = &[
         ActionSpec {
             verb: Some(Verb::MessagingSend),
             key: "s",
@@ -52,13 +68,14 @@ mod tests {
             command: |_| Some(".mesh status".to_string()),
             job: |_| None,
             danger: false,
+            core_confirms: false,
         },
         ActionSpec {
             verb: Some(Verb::AccessRevoke),
             key: "b",
             label: "block",
-            applies: |row, _| {
-                if row.reachable {
+            applies: |target, _| {
+                if target.key.is_some() {
                     Ok(())
                 } else {
                     Err("not reachable")
@@ -67,6 +84,7 @@ mod tests {
             command: |_| Some(".mesh access revoke ab12cd34".to_string()),
             job: |_| None,
             danger: true,
+            core_confirms: false,
         },
         ActionSpec {
             verb: Some(Verb::MessagingSync),
@@ -82,6 +100,7 @@ mod tests {
             command: |_| None,
             job: |_| None,
             danger: false,
+            core_confirms: false,
         },
     ];
 
@@ -93,8 +112,19 @@ mod tests {
         }
     }
 
+    /// A reachable row is one the list highlights; an unreachable one is none.
     fn actions(row: &Row, cx: &PopupCx) -> Vec<Action> {
-        ACTIONS.iter().map(|spec| spec.to_action(row, cx)).collect()
+        let view = MeshView::default();
+        let key = RowKey::Group(Standing::Trusted);
+        let target = Target {
+            key: row.reachable.then_some(&key),
+            view: &view,
+            now: SystemTime::UNIX_EPOCH,
+        };
+        ACTIONS
+            .iter()
+            .map(|spec| spec.to_action(&target, cx))
+            .collect()
     }
 
     #[test]

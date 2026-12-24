@@ -63,14 +63,6 @@ fn say_outcome(outcome: CoreOutcome) {
     }
 }
 
-/// The text a confirmation shows, and the token its consent carries back, if it has one.
-fn confirm_parts(confirm: Confirm) -> (NoticeText, Option<String>) {
-    match confirm {
-        Confirm::YesNo(text) => (text, None),
-        Confirm::Preview { token, text } | Confirm::Typed { token, text } => (text, Some(token)),
-    }
-}
-
 /// Runs a core that never awaits, for an arm the dispatcher calls synchronously.
 fn run_now(core: impl Future<Output = Result<CoreOutcome>>) -> Result<CoreOutcome> {
     core.now_or_never()
@@ -84,6 +76,7 @@ fn with_core_cx<T>(ctx: &RequestContext, core: impl FnOnce(&CoreCx<'_>) -> T) ->
     core(&CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     })
 }
 
@@ -167,8 +160,8 @@ pub(crate) async fn show_inbox_core(cx: &CoreCx<'_>, consent: Consent) -> Result
 fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
     let view = ctx.app.mesh.peer_inbox().human_view();
     if view.shown > 0 {
-        let (question, _) = confirm_parts(clear_inbox_confirm(&view));
-        if !confirm_or_flag(ctx.prompter.as_ref(), &question.plain(), "--yes", yes)? {
+        let question = clear_inbox_confirm(&view).text().plain();
+        if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
             out_text(NOTHING_CHANGED);
             return Ok(());
         }
@@ -251,16 +244,17 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
         out_text(&nothing_staged(inbox_root));
         return Ok(());
     };
-    let (text, token) = confirm_parts(purge_inbox_files_confirm(inbox_root, &staged, dry_run));
+    let confirm = purge_inbox_files_confirm(inbox_root, &staged, dry_run);
+    let text = confirm.text().plain();
     if dry_run {
-        out_path_text(&format!("{}\n{DRY_RUN_NOTHING_CHANGED}", text.plain()));
+        out_path_text(&format!("{text}\n{DRY_RUN_NOTHING_CHANGED}"));
         return Ok(());
     }
-    if !confirm_or_flag(ctx.prompter.as_ref(), &text.plain(), "--yes", yes)? {
+    if !confirm_or_flag(ctx.prompter.as_ref(), &text, "--yes", yes)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    let consent = token.map_or(Consent::Yes, Consent::Token);
+    let consent = confirm.consent_for(None);
     say_outcome(with_core_cx(ctx, |cx| {
         run_now(purge_inbox_files_core(cx, consent))
     })?);
@@ -670,6 +664,7 @@ pub(super) async fn answer(
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(answer_core(&cx, id, answering, &who, &text, attachment, Consent::Yes).await?);
     Ok(())
@@ -1044,6 +1039,7 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(dismiss_one_core(&cx, record, silent, Consent::Yes).await?);
     Ok(())
@@ -1107,15 +1103,18 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         );
         return Ok(());
     }
-    let (rows, token) = confirm_parts(dismiss_all_confirm(&ctx.app, &questions, now));
+    let confirm = dismiss_all_confirm(&ctx.app, &questions, now);
     if dry_run {
         MeshOutput.say(
-            rows.frame("\n")
+            confirm
+                .text()
+                .clone()
+                .frame("\n")
                 .then(NoticeText::from(DRY_RUN_NOTHING_CHANGED)),
         );
         return Ok(());
     }
-    let rows = rows.render(live_prefix());
+    let rows = confirm.text().render(live_prefix());
     out_path_text(&rows);
     let count = questions.len();
     let open_questions = plural(count, "open question", "open questions");
@@ -1132,8 +1131,9 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
-    let consent = token.map_or(Consent::Yes, Consent::Token);
+    let consent = confirm.consent_for(None);
     say_outcome(dismiss_all_core(&cx, questions, silent, consent).await?);
     Ok(())
 }
@@ -1407,8 +1407,7 @@ pub(super) async fn message(
         ),
         attachment.as_ref(),
     );
-    let (preview, _) = confirm_parts(message_confirm(&lines));
-    let preview = preview.render(live_prefix());
+    let preview = message_confirm(&lines).text().render(live_prefix());
     for line in lines {
         MeshOutput.say(line);
     }
@@ -1433,6 +1432,7 @@ pub(super) async fn message(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(message_core(&cx, message, Consent::Yes).await?);
     Ok(())
@@ -1907,8 +1907,7 @@ pub(super) async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Resul
         return Ok(());
     };
     live(ctx)?;
-    let (notice, _) = confirm_parts(broadcast_confirm());
-    let notice = out_text_shown(&notice.plain());
+    let notice = out_text_shown(&broadcast_confirm().text().plain());
     if !confirm_preview_or_flag(
         ctx.prompter.as_ref(),
         &notice,
@@ -1923,6 +1922,7 @@ pub(super) async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Resul
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(broadcast_core(&cx, outgoing.text, Consent::Yes).await?);
     Ok(())
@@ -1959,6 +1959,7 @@ pub(super) async fn sync(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(sync_core(&cx, Consent::Yes).await?);
     Ok(())

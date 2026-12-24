@@ -111,6 +111,15 @@ impl MeshView {
         self.sessions().find(|(_, session)| session.id == *id)
     }
 
+    pub(crate) fn request(&self, key: &RequestKey) -> Option<&Request> {
+        self.requests.iter().find(|request| request.key == *key)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn received(&self, id: &MessageId) -> Option<&Received> {
+        self.received.iter().find(|received| received.id == *id)
+    }
+
     #[cfg(test)]
     fn sessions(&self) -> impl Iterator<Item = (&Person, &Session)> {
         self.people

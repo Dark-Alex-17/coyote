@@ -9,6 +9,7 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(people_list_core(&cx).await?);
     Ok(())
@@ -246,6 +247,7 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(people_name_apply(&cx, &identity, alias.as_deref())?);
     Ok(())
@@ -305,6 +307,7 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(session_name_apply(
         &cx,
@@ -477,6 +480,7 @@ pub(super) async fn info(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(people_info_core(&cx, &subject).await?);
     Ok(())
@@ -600,6 +604,7 @@ pub(super) async fn peer_status(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(people_status_core(&cx, token, &destination).await?);
     Ok(())
