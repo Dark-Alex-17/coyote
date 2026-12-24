@@ -3050,6 +3050,10 @@ fn ctrl_c_wording_names_the_session_split() {
 #[test]
 fn wiki_documents_the_collect_tools_user_message_status() {
     let status = "{\"status\":\"user_message\"}";
+    assert!(
+        wake_status_source().contains("Wake::UserMessage => \"user_message\""),
+        "Wake::status no longer maps Wake::UserMessage to \"user_message\""
+    );
     for (file, page, heading, tool) in [
         ("agents.rs", "Agents.md", None, "`agent__collect`"),
         (
@@ -3061,8 +3065,8 @@ fn wiki_documents_the_collect_tools_user_message_status() {
     ] {
         let collect = fn_body(&src(&["function", file]), "async fn handle_collect(");
         assert!(
-            collect.contains("\"status\": \"user_message\""),
-            "{file} handle_collect no longer returns status \"user_message\""
+            collect.contains("\"status\": wake.status()"),
+            "{file} handle_collect no longer reports the status of the wake that ended it"
         );
         let Some(wiki) = wiki_dir() else { continue };
         let text = read(wiki.join(page));
@@ -3073,6 +3077,13 @@ fn wiki_documents_the_collect_tools_user_message_status() {
             "the {page} {tool} row does not name {status}: {row:?}"
         );
     }
+}
+
+/// `Wake::status`, which spells the status a wait or collect reports when it
+/// hands the turn back early.
+fn wake_status_source() -> String {
+    let wake = fn_body(&src(&["config", "request_context.rs"]), "impl Wake {");
+    fn_body(&wake, "fn status(self)")
 }
 
 /// The text that spells a wait tool's statuses: `handle_wait` itself, plus the
@@ -3121,19 +3132,17 @@ fn wiki_documents_the_wait_tools() {
             "the Background-Jobs.md job__wait result sentence does not list {needle}"
         );
     }
-    for status in [
-        "ready",
-        "timeout",
-        "interrupted",
-        "pending",
-        "user_message",
-        "none",
-    ] {
+    for status in ["ready", "timeout", "interrupted", "pending", "none"] {
         assert!(
             wait_statuses.contains(&format!("\"status\": \"{status}\"")),
             "handle_wait no longer returns status {status:?}"
         );
     }
+    assert!(
+        handle_wait.contains("\"status\": wake.status()")
+            && wake_status_source().contains("Wake::UserMessage => \"user_message\""),
+        "handle_wait no longer returns status \"user_message\" through Wake::status"
+    );
     for outcome in ["success", "failed"] {
         assert!(
             handle_wait.contains(&format!("=> \"{outcome}\"")),
@@ -3303,19 +3312,17 @@ fn wiki_documents_the_wait_tools() {
             "the Agents.md agent__wait result sentence does not say {needle}"
         );
     }
-    for status in [
-        "ready",
-        "timeout",
-        "interrupted",
-        "pending",
-        "user_message",
-        "none",
-    ] {
+    for status in ["ready", "timeout", "interrupted", "pending", "none"] {
         assert!(
             agent_wait_statuses.contains(&format!("\"status\": \"{status}\"")),
             "agents.rs handle_wait no longer returns status {status:?}"
         );
     }
+    assert!(
+        agent_wait.contains("\"status\": wake.status()")
+            && wake_status_source().contains("Wake::UserMessage => \"user_message\""),
+        "agents.rs handle_wait no longer returns status \"user_message\" through Wake::status"
+    );
     for outcome in [
         "=> \"success\"",
         "=> \"failed\"",
