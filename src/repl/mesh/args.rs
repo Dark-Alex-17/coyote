@@ -286,6 +286,11 @@ pub(super) struct MutationArgs {
     pub(super) silent: bool,
     pub(super) prefix: Option<String>,
     pub(super) next: Option<String>,
+    pub(super) user: bool,
+    pub(super) session: bool,
+    pub(super) expires: Option<Duration>,
+    pub(super) uses: Option<u32>,
+    pub(super) label: Option<String>,
 }
 
 /// The trust verbs take one hash and valued flags, so every token is parsed and a flag may
@@ -336,6 +341,11 @@ pub(super) fn parse_mutation_args(rest: &str, group: &str, verb: &str) -> Result
             "--silent" => args.silent = true,
             "--prefix" => args.prefix = Some(value()?),
             "--next" => args.next = Some(value()?),
+            "--user" => args.user = true,
+            "--session" => args.session = true,
+            "--expires" => args.expires = Some(parse_invite_lifetime(&value()?)?),
+            "--uses" => args.uses = Some(parse_invite_uses(&value()?)?),
+            "--label" => args.label = Some(value()?),
             _ => return Err(unexpected(&token, group, verb)),
         }
     }
@@ -392,6 +402,29 @@ fn parse_duration_text(text: &str) -> Result<Duration> {
         .checked_mul(secs_per_unit)
         .map(Duration::from_secs)
         .ok_or_else(teaching)
+}
+
+/// A `parse_duration_text` duration no longer than `INVITE_MAX_LIFETIME`.
+fn parse_invite_lifetime(text: &str) -> Result<Duration> {
+    let lifetime = parse_duration_text(text)?;
+    if lifetime > INVITE_MAX_LIFETIME {
+        bail!(
+            "'{text}' is too long: an invite lasts at most {}.",
+            older_than_text(INVITE_MAX_LIFETIME)
+        );
+    }
+    Ok(lifetime)
+}
+
+fn parse_invite_uses(text: &str) -> Result<u32> {
+    text.parse()
+        .ok()
+        .filter(|uses| (1..=INVITE_MAX_USES).contains(uses))
+        .ok_or_else(|| {
+            anyhow!(
+                "'{text}' is not a number of uses: use a whole number from 1 to {INVITE_MAX_USES}."
+            )
+        })
 }
 
 /// `parse_duration_text` in reverse, in the coarsest unit that divides it.

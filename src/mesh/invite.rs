@@ -316,10 +316,6 @@ impl InviteCode {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh connect command decodes it")
-    )]
     pub(crate) fn decode(text: &str) -> Result<Self, CodeError> {
         let (session_address, token) = decode(CodeKind::Invite, text)?;
         Ok(Self::new(session_address, token))
@@ -333,10 +329,6 @@ impl InviteCode {
         &self.0.session_address
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh connect command reads it")
-    )]
     pub(crate) fn token(&self) -> &[u8; TOKEN_LEN] {
         &self.0.token
     }
@@ -404,8 +396,9 @@ pub(crate) enum AcceptOutcome {
     Refused(AcceptRefusal),
 }
 
-/// Every way a reply code can fail to match an open invite gets the one `NoOpenInvite`,
-/// so the answer does not tell a guesser which case it hit.
+/// Every way a reply code can fail to match an open invite (expired, used up, cancelled
+/// or never made) gets the one `NoOpenInvite`, whose text is byte-identical in each case,
+/// so the words do not tell a guesser which case it hit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AcceptRefusal {
     NoOpenInvite,
@@ -417,7 +410,7 @@ impl fmt::Display for AcceptRefusal {
         match self {
             Self::NoOpenInvite => write!(
                 f,
-                "That reply code does not match an open invite. Invites expire, get used up and can be cancelled."
+                "That reply code does not match an open invite. Invites expire, get used up and can be cancelled; make a new one with `.mesh invite` and send it to them."
             ),
             Self::OwnSession => write!(
                 f,
@@ -430,7 +423,8 @@ impl fmt::Display for AcceptRefusal {
 /// Trusts the session `reply` names, as the invite its token opens is scoped, and spends
 /// one use of that invite. The trust call runs inside the invite store's lock, so two
 /// accepts of a last use cannot both trust; a trust that fails spends nothing and its
-/// error comes back unchanged.
+/// error comes back unchanged. A trust that succeeds stands even when the invite file
+/// cannot then be written: the error comes back and no use is spent.
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "until the mesh invite accept command calls it")
@@ -805,7 +799,7 @@ mod tests {
     }
 
     const OWN_SESSION: [u8; ADDRESS_LEN] = [0xee; ADDRESS_LEN];
-    const NO_OPEN_INVITE: &str = "That reply code does not match an open invite. Invites expire, get used up and can be cancelled.";
+    const NO_OPEN_INVITE: &str = "That reply code does not match an open invite. Invites expire, get used up and can be cancelled; make a new one with `.mesh invite` and send it to them.";
 
     /// The inviting session: its invites, its trust list and the sessions it has seen.
     struct Inviter {
