@@ -134,16 +134,15 @@ impl TrustStore {
             .delegations
             .get(&identity)?
             .iter()
-            .find(|grant| is_steering(grant))
-            .map(|grant| {
-                let DelegationKind::Steering {
+            .find_map(|grant| match grant.kind {
+                DelegationKind::Steering {
                     granted_at,
                     max_per_hour,
-                } = grant.kind;
-                SteeringGrant {
+                } => Some(SteeringGrant {
                     granted_at: granted_at.0,
                     max_per_hour,
-                }
+                }),
+                DelegationKind::Work(_) => None,
             })
     }
 
@@ -158,8 +157,9 @@ impl TrustStore {
     }
 }
 
-/// Drops the identity's steering grant and exclusions, for the forget, block and revoke
-/// of an identity to take them in their own write. Returns whether there were any.
+/// Drops the identity's delegations of every kind and its steering exclusions, for the
+/// forget, block and revoke of an identity to take them in their own write. Returns
+/// whether there were any.
 pub(super) fn drop_steering_of(file: &mut TrustFile, identity: &str) -> bool {
     let granted = file.delegations.remove(identity).is_some();
     let excluded = file.steering_exclusions.remove(identity).is_some();
@@ -171,7 +171,7 @@ fn is_steering(grant: &DelegationGrant) -> bool {
 }
 
 /// An identity record on disk, or a destination record on disk bound to the identity.
-fn known_on_disk(file: &TrustFile, identity: &str) -> bool {
+pub(super) fn known_on_disk(file: &TrustFile, identity: &str) -> bool {
     file.identities.contains_key(identity)
         || file
             .destinations

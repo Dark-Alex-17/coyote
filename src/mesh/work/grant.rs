@@ -2,6 +2,8 @@
 //! within, whether this node accepts work from that identity, and the words an owner is
 //! shown at the moment of granting (spec section 3).
 
+use super::constants::{WORK_PROFILE_MAX_CHARS, WORK_PROFILES_MAX};
+use crate::mesh::trust::{TRUST_TEXT_MAX_CHARS, TrustStore};
 use crate::mesh::{parse_rfc3339, rfc3339_utc};
 
 use serde::de::{self, SeqAccess, Unexpected, Visitor};
@@ -18,9 +20,17 @@ pub(crate) struct WorkGrant {
     pub profiles: ProfileScope,
     #[serde(default)]
     pub overrides: BudgetOverrides,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "capped_label",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub label: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(
+        default,
+        deserialize_with = "capped_note",
+        skip_serializing_if = "Option::is_none"
+    )]
     pub note: Option<String>,
     /// Whole seconds, so a grant compares equal to its reloaded self.
     #[serde(with = "rfc3339_seconds")]
@@ -29,6 +39,10 @@ pub(crate) struct WorkGrant {
 
 impl WorkGrant {
     /// Floors `granted_at` to the second.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until a command grants work")
+    )]
     pub(crate) fn new(
         profiles: ProfileScope,
         overrides: BudgetOverrides,
@@ -53,6 +67,31 @@ impl WorkGrant {
 fn floor_to_second(at: SystemTime) -> SystemTime {
     let secs = at.duration_since(UNIX_EPOCH).unwrap_or_default().as_secs();
     UNIX_EPOCH + Duration::from_secs(secs)
+}
+
+fn capped_label<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    capped_text("label", deserializer)
+}
+
+fn capped_note<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<String>, D::Error> {
+    capped_text("note", deserializer)
+}
+
+/// The cap the trust list puts on every label and note.
+fn capped_text<'de, D: Deserializer<'de>>(
+    field: &str,
+    deserializer: D,
+) -> Result<Option<String>, D::Error> {
+    let text = Option::<String>::deserialize(deserializer)?;
+    if text
+        .as_ref()
+        .is_some_and(|text| text.chars().count() > TRUST_TEXT_MAX_CHARS)
+    {
+        return Err(de::Error::custom(format!(
+            "the {field} is longer than {TRUST_TEXT_MAX_CHARS} characters"
+        )));
+    }
+    Ok(text)
 }
 
 /// RFC 3339 UTC seconds on disk. Parsing happens at load, so a hand-edited value that is
@@ -130,6 +169,16 @@ impl<'de> Deserialize<'de> for ProfileScope {
             fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<ProfileScope, A::Error> {
                 let mut names = Vec::new();
                 while let Some(name) = seq.next_element::<String>()? {
+                    if names.len() == WORK_PROFILES_MAX {
+                        return Err(de::Error::custom(format!(
+                            "a grant names at most {WORK_PROFILES_MAX} profiles"
+                        )));
+                    }
+                    if name.chars().count() > WORK_PROFILE_MAX_CHARS {
+                        return Err(de::Error::custom(format!(
+                            "a profile name is longer than {WORK_PROFILE_MAX_CHARS} characters"
+                        )));
+                    }
                     names.push(name);
                 }
                 Ok(ProfileScope::Named(names))
@@ -195,8 +244,8 @@ impl<'de> Deserialize<'de> for UsdAmount {
 /// Whether this node takes work from an identity. Whether the grant covers the profile a
 /// task names is judged after the task is acknowledged, not here.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) enum Acceptance<'a> {
-    Accept(&'a WorkGrant),
+pub(crate) enum Acceptance {
+    Accept(WorkGrant),
     NotAccepting(Why),
 }
 
@@ -210,6 +259,10 @@ pub(crate) enum Why {
 
 impl Why {
     /// Owner-facing, shown as "inert: <text>".
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the work grants are listed")
+    )]
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::WorkOff => "work is turned off here",
@@ -223,8 +276,8 @@ impl Why {
 pub(crate) fn acceptance(
     enabled: bool,
     destination_trusted: bool,
-    grant: Option<&WorkGrant>,
-) -> Acceptance<'_> {
+    grant: Option<WorkGrant>,
+) -> Acceptance {
     if !enabled {
         return Acceptance::NotAccepting(Why::WorkOff);
     }
@@ -235,6 +288,50 @@ pub(crate) fn acceptance(
         Some(grant) => Acceptance::Accept(grant),
         None => Acceptance::NotAccepting(Why::NoGrant),
     }
+}
+
+/// `acceptance` judged against the trust list as it is on disk now, so a grant another
+/// process wrote counts at once. A later check is not made once an earlier one fails.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the worker admits tasks")
+)]
+pub(crate) fn work_acceptance(
+    store: &TrustStore,
+    identity: &str,
+    destination: &str,
+    enabled: bool,
+) -> Acceptance {
+    let trusted = enabled && store.is_trusted_destination(identity, destination);
+    let grant = if trusted {
+        store.work_grant(identity)
+    } else {
+        None
+    };
+    acceptance(enabled, trusted, grant)
+}
+
+/// Each grant holder, by the name the owner knows them by, beside the profiles its grant
+/// names. An `all` grant names none, so it never holds a profile in use.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until a command edits the worker profiles"
+    )
+)]
+pub(crate) fn granted_profile_names(store: &TrustStore) -> Vec<(String, Vec<String>)> {
+    store
+        .work_grants()
+        .into_iter()
+        .map(|held| {
+            let names = match held.grant.profiles {
+                ProfileScope::All => Vec::new(),
+                ProfileScope::Named(names) => names,
+            };
+            (held.holder, names)
+        })
+        .collect()
 }
 
 /// What a work grant is, shown to the owner at the moment of granting.
@@ -250,6 +347,10 @@ pub(crate) struct GrantWarning {
 }
 
 impl GrantWarning {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until a command grants work")
+    )]
     pub(crate) fn lines(&self) -> Vec<&'static str> {
         let mut lines = vec![WORK_GRANT_WARNING];
         if !self.unsandboxed.is_empty() {
@@ -260,6 +361,10 @@ impl GrantWarning {
 }
 
 /// `profiles` pairs each profile name with whether it is sandboxed.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until a command grants work")
+)]
 pub(crate) fn grant_warning(grant: &WorkGrant, profiles: &[(&str, bool)]) -> GrantWarning {
     GrantWarning {
         unsandboxed: profiles
@@ -273,6 +378,11 @@ pub(crate) fn grant_warning(grant: &WorkGrant, profiles: &[(&str, bool)]) -> Gra
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::Config;
+    use crate::mesh::test_support::{TempDir, fake_hash};
+    use crate::mesh::trust::TRUST_FILE_VERSION;
+    use crate::mesh::work::profile_edit::{self, EditError};
+    use std::fs;
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -332,15 +442,15 @@ mod tests {
         for (trusted, grant) in [
             (false, None),
             (true, None),
-            (false, Some(&held)),
-            (true, Some(&held)),
+            (false, Some(held.clone())),
+            (true, Some(held.clone())),
         ] {
             assert_eq!(
                 acceptance(false, trusted, grant),
                 Acceptance::NotAccepting(Why::WorkOff)
             );
         }
-        for grant in [None, Some(&held)] {
+        for grant in [None, Some(held.clone())] {
             assert_eq!(
                 acceptance(true, false, grant),
                 Acceptance::NotAccepting(Why::DestinationNotTrusted)
@@ -355,10 +465,10 @@ mod tests {
     #[test]
     fn all_checks_passing_accepts_with_the_grant_held() {
         let held = grant(named(&["coding"]));
-        match acceptance(true, true, Some(&held)) {
-            Acceptance::Accept(accepted) => assert!(std::ptr::eq(accepted, &held)),
-            other => panic!("expected Accept, got {other:?}"),
-        }
+        assert_eq!(
+            acceptance(true, true, Some(held.clone())),
+            Acceptance::Accept(held)
+        );
     }
 
     #[test]
@@ -514,5 +624,99 @@ mod tests {
         ] {
             assert!(serde_yaml::from_str::<WorkGrant>(text).is_err(), "{text}");
         }
+    }
+
+    #[test]
+    fn profile_lists_and_names_past_their_caps_are_refused() {
+        let names = |count: usize| {
+            (0..count)
+                .map(|n| format!("p{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let text = |profiles: String| {
+            format!("granted_at: 2023-11-14T22:13:20Z\nprofiles: [{profiles}]\n")
+        };
+        let full = serde_yaml::from_str::<WorkGrant>(&text(names(WORK_PROFILES_MAX))).unwrap();
+        assert!(
+            matches!(full.profiles, ProfileScope::Named(listed) if listed.len() == WORK_PROFILES_MAX)
+        );
+
+        let err = serde_yaml::from_str::<WorkGrant>(&text(names(WORK_PROFILES_MAX + 1)))
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains(&format!("at most {WORK_PROFILES_MAX} profiles")),
+            "{err}"
+        );
+        let long = "x".repeat(WORK_PROFILE_MAX_CHARS + 1);
+        let err = serde_yaml::from_str::<WorkGrant>(&text(long))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("longer than"), "{err}");
+    }
+
+    /// A trust list holding `identities`, each with an owner alias, opened as a store.
+    fn store_knowing(tmp: &TempDir, identities: &[(&str, &str)]) -> TrustStore {
+        let ts = "2023-11-14T22:13:20Z";
+        let mut yaml = format!("version: {TRUST_FILE_VERSION}\nidentities:\n");
+        for (identity, _) in identities {
+            yaml.push_str(&format!(
+                "  {identity}:\n    added_at: {ts}\n    last_seen_at: {ts}\n    note: null\n    all_destinations: false\n"
+            ));
+        }
+        fs::create_dir_all(tmp.path.join("mesh")).unwrap();
+        fs::write(tmp.path.join("mesh").join("trust.yaml"), yaml).unwrap();
+        let store = TrustStore::open(&tmp.path).unwrap();
+        for (identity, alias) in identities {
+            store.set_person_alias(identity, Some(alias), &[]).unwrap();
+        }
+        store
+    }
+
+    #[test]
+    fn granted_profile_names_lists_named_grants_and_drives_the_in_use_refusal() {
+        let tmp = TempDir::new("grant-profile-names");
+        let (alice, bob, carol) = (fake_hash(0x11), fake_hash(0x22), fake_hash(0x33));
+        let store = store_knowing(&tmp, &[(&alice, "alice"), (&bob, "bob"), (&carol, "carol")]);
+        store
+            .set_work_grant(&alice, grant(named(&["coding", "review"])))
+            .unwrap();
+        store
+            .set_work_grant(&bob, grant(ProfileScope::All))
+            .unwrap();
+
+        let names = granted_profile_names(&store);
+
+        assert_eq!(
+            names,
+            [
+                (
+                    "alice".to_string(),
+                    vec!["coding".to_string(), "review".to_string()]
+                ),
+                ("bob".to_string(), Vec::new()),
+            ]
+        );
+
+        let worker = Config::load_from_str(
+            "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: research\n      macro: [\"Research {{r}}\"]\n      params:\n        r: {type: str}\n",
+        )
+        .unwrap()
+        .mesh
+        .worker;
+        let in_use = EditError::ProfileInUse {
+            profile: "coding".to_string(),
+            grants: vec!["alice".to_string()],
+        };
+        assert_eq!(
+            profile_edit::remove(&worker, "coding", &names).unwrap_err(),
+            in_use
+        );
+        assert_eq!(
+            profile_edit::rename(&worker, "coding", "code", &names).unwrap_err(),
+            in_use
+        );
+        assert!(profile_edit::remove(&worker, "research", &names).is_ok());
     }
 }

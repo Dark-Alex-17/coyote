@@ -1,6 +1,7 @@
 use super::SELF_TRUST_LABEL;
 use crate::mesh::people::{self, PersonEntry, Slot};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
+use crate::mesh::work::grant::WorkGrant;
 use crate::mesh::{canonical_hash, parse_rfc3339, rfc3339_utc};
 
 use anyhow::{Result, anyhow, bail};
@@ -28,7 +29,8 @@ pub(super) const TRUST_FILE_HEADER: &str = "\
 # people: display names by identity, never read for trust: alias is the name you gave,\n\
 #   advertised the one their status card gave, and sessions holds both per destination.\n\
 # delegations: what you let each identity do beyond being served, by kind: steering\n\
-#   has granted_at and max_per_hour.\n\
+#   has granted_at and max_per_hour; work has profiles (all or a list), overrides,\n\
+#   label, note and granted_at.\n\
 # steering_exclusions: by identity, your own destinations its steering may not reach.\n\
 # Every entry has added_at and note; identities and destinations also have last_seen_at,\n\
 #   a destination names its identity, key_changed on a destination records the other\n\
@@ -89,8 +91,8 @@ pub(super) struct TrustFile {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) people: BTreeMap<String, PersonEntry>,
     /// Owner-only, like `people`: written by the owner's own verbs and never learned from
-    /// a peer. Forget, block and revoke of an identity drop its entry here and in
-    /// `steering_exclusions` in the same write.
+    /// a peer. Forget, block and revoke of an identity drop its entry here, grants of
+    /// every kind, and in `steering_exclusions` in the same write.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(super) delegations: BTreeMap<String, Vec<DelegationGrant>>,
     /// Destination hashes by identity hash. Kept apart from `delegations` so revoking a
@@ -180,6 +182,9 @@ pub(super) enum DelegationKind {
         granted_at: Stamp,
         max_per_hour: Option<u32>,
     },
+    /// The tag is consumed before the grant is read, so the grant's own
+    /// `deny_unknown_fields` never sees `kind`.
+    Work(WorkGrant),
 }
 
 /// Refuses in place, setting nothing aside, a list it cannot read at this version or with an entry to fix.
@@ -337,6 +342,9 @@ pub(super) fn migrate_labels(file: &mut TrustFile) {
 mod tests {
     use super::*;
     use crate::mesh::test_support::{fake_hash, t_epoch};
+    use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
+    use crate::mesh::work::constants::{WORK_PROFILE_MAX_CHARS, WORK_PROFILES_MAX};
+    use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, UsdAmount};
 
     #[test]
     fn the_trust_file_header_is_ascii_comment_lines() {
@@ -373,6 +381,8 @@ mod tests {
             "sessions",
             "granted_at",
             "max_per_hour",
+            "profiles",
+            "overrides",
         ] {
             assert!(TRUST_FILE_HEADER.contains(key), "the header names {key}");
         }
@@ -422,8 +432,113 @@ mod tests {
         let err = format!("{:#}", parse_trust_file(path, &unknown).unwrap_err());
         assert!(err.contains("scope"), "{err}");
 
-        let kind = with_delegations("{kind: work, granted_at: '1970-01-01T00:50:00Z'}");
-        assert!(parse_trust_file(path, &kind).is_err());
+        let work = with_delegations("{kind: work, granted_at: '1970-01-01T00:50:00Z'}");
+        let parsed = parse_trust_file(path, &work).unwrap();
+        assert!(matches!(
+            parsed.delegations[&fake_hash(0x11)][..],
+            [DelegationGrant {
+                kind: DelegationKind::Work(_)
+            }]
+        ));
+
+        let unknown_work = with_delegations(
+            "{kind: work, granted_at: '1970-01-01T00:50:00Z', profiles: all, colour: red}",
+        );
+        let err = format!("{:#}", parse_trust_file(path, &unknown_work).unwrap_err());
+        assert!(err.contains("colour"), "{err}");
+    }
+
+    fn work_grant(profiles: ProfileScope) -> WorkGrant {
+        WorkGrant::new(
+            profiles,
+            BudgetOverrides {
+                concurrency: Some(2),
+                max_cost_usd_per_day: UsdAmount::new(1.5),
+                ..BudgetOverrides::default()
+            },
+            Some("laptop".to_string()),
+            Some("for the release".to_string()),
+            t_epoch(4_000),
+        )
+    }
+
+    #[test]
+    fn a_work_grant_beside_a_steering_grant_round_trips_byte_for_byte() {
+        let path = Path::new("trust.yaml");
+        let mut file = TrustFile::default();
+        file.delegations.insert(
+            fake_hash(0x11),
+            vec![
+                DelegationGrant {
+                    kind: DelegationKind::Steering {
+                        granted_at: Stamp::new(t_epoch(3_000)),
+                        max_per_hour: None,
+                    },
+                },
+                DelegationGrant {
+                    kind: DelegationKind::Work(work_grant(ProfileScope::Named(vec![
+                        "coding".to_string(),
+                        "review".to_string(),
+                    ]))),
+                },
+            ],
+        );
+        file.delegations.insert(
+            fake_hash(0x22),
+            vec![DelegationGrant {
+                kind: DelegationKind::Work(work_grant(ProfileScope::All)),
+            }],
+        );
+        let yaml = serde_yaml::to_string(&file).unwrap();
+
+        assert!(yaml.contains("kind: work"), "{yaml}");
+        assert!(yaml.contains("profiles: all"), "{yaml}");
+        let reloaded = parse_trust_file(path, &yaml).unwrap();
+        assert_eq!(reloaded, file);
+        assert_eq!(serde_yaml::to_string(&reloaded).unwrap(), yaml);
+    }
+
+    #[test]
+    fn a_work_grant_over_its_caps_is_refused_at_load() {
+        let path = Path::new("trust.yaml");
+        let names = |count: usize| {
+            (0..count)
+                .map(|n| format!("p{n}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        let at_caps = with_delegations(&format!(
+            "{{kind: work, granted_at: '1970-01-01T00:50:00Z', profiles: [{}, {}], note: {}}}",
+            names(WORK_PROFILES_MAX - 1),
+            "x".repeat(WORK_PROFILE_MAX_CHARS),
+            "n".repeat(TRUST_TEXT_MAX_CHARS)
+        ));
+        parse_trust_file(path, &at_caps).unwrap();
+
+        for (grant, says) in [
+            (
+                format!("profiles: [{}]", names(WORK_PROFILES_MAX + 1)),
+                "at most",
+            ),
+            (
+                format!("profiles: [{}]", "x".repeat(WORK_PROFILE_MAX_CHARS + 1)),
+                "longer than",
+            ),
+            (
+                format!("label: {}", "l".repeat(TRUST_TEXT_MAX_CHARS + 1)),
+                "label",
+            ),
+            (
+                format!("note: {}", "n".repeat(TRUST_TEXT_MAX_CHARS + 1)),
+                "note",
+            ),
+        ] {
+            let text = with_delegations(&format!(
+                "{{kind: work, granted_at: '1970-01-01T00:50:00Z', {grant}}}"
+            ));
+            let err = format!("{:#}", parse_trust_file(path, &text).unwrap_err());
+            assert!(err.contains(says), "{err}");
+        }
     }
 
     #[test]
