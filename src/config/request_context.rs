@@ -11712,7 +11712,7 @@ mod steer_delivery_tests {
         session.stop().await;
     }
 
-    /// An autonomous opening and a tool round's hand-off each fire `mesh.steer.handed`
+    /// An autonomous opening and a tool round's carried steer each fire `mesh.steer.handed`
     /// once, on commit and not before, and a second commit of the same input fires
     /// nothing. The fire names the steer by its sender and message id, never its text.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
