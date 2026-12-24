@@ -165,15 +165,23 @@ kit. The first `--sandbox` run builds the box from the kit, which takes a couple
 host side from the same checkout (`cargo run --`, as above) so both ends speak the same protocol.
 
 `coyote --version` cannot tell a dev build from a release: both print the crate version. To check which build the
-box runs, ask its coyote for the run protocol version it speaks, which must equal the host's:
+box runs, compare the binary hashes; the two must match:
+
+```shell
+shasum -a 256 target/sbx-dev-kit/kit/coyote/coyote
+sbx exec coyote-dev sha256sum /home/agent/.cargo/bin/coyote
+```
+
+To check that the box speaks the host's run protocol, ask its coyote for the protocol version. A build that has the
+`--worker-run` entry point prints its run protocol version, which must equal the host's; a build that predates it
+does not answer the probe, which means the box lacks the run protocol:
 
 ```shell
 sbx exec coyote-dev coyote --worker-run=probe --worker-task probe --worker-local /tmp
 ```
 
-Comparing the sha256 of `target/sbx-dev-kit/kit/coyote/coyote` with that of `/home/agent/.cargo/bin/coyote` in the box
-works too. Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the
-release CI publishes an image that carries it.
+Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the release CI
+publishes an image that carries it.
 
 ### Recording the docs media
 The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
