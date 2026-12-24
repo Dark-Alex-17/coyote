@@ -1533,6 +1533,12 @@ impl MeshRuntime {
         self.knock_gate.cache().prune(now)
     }
 
+    /// Drops the cached knocks of session `destination` of `identity`, returning how many
+    /// went. Unlike `forget_knocks_from`, the identity's rate-limit state stays.
+    pub(crate) fn remove_knocks(&self, identity: &str, destination: &str) -> anyhow::Result<usize> {
+        self.knock_gate.cache().remove(identity, destination)
+    }
+
     /// Where peer messages fetched from a propagation node land. Held weakly: the slot
     /// owns the runtime.
     pub(crate) fn attach_peer_surface(&self, surface: Weak<dyn PeerSurface>) {

@@ -18,7 +18,129 @@ pub(super) fn knocks(ctx: &RequestContext) -> Result<()> {
     let records = runtime.pending_knocks(now)?;
     let dropped = runtime.dropped_knocks(Instant::now());
     MeshOutput.say(render_knocks(&runtime.namer(), &records, now, &dropped));
+    if records.is_empty() || !can_ask() {
+        return Ok(());
+    }
+    walk_knocks(ctx, &runtime, &records, now)
+}
+
+const KNOCK_TRUST: &str = "Trust this session";
+const KNOCK_DECLINE: &str = "Decline";
+const KNOCK_BLOCK: &str = "Block this session";
+const KNOCK_SKIP: &str = "Skip";
+
+/// Asks once about each session in `records`, newest first. The pick is the consent, so
+/// nothing asks again; Esc ends the walk and Ctrl-C stops the command. A trust or block
+/// runs before the session's requests leave the cache, because trusting a session not in
+/// the peer table takes its cached request as the proof of its user.
+fn walk_knocks(
+    ctx: &RequestContext,
+    runtime: &MeshRuntime,
+    records: &[KnockRecord],
+    now: SystemTime,
+) -> Result<()> {
+    let store = runtime.trust();
+    let namer = runtime.namer();
+    for (knock, count) in knock_sessions(records) {
+        let identity = &knock.identity_hash;
+        let destination = &knock.destination_hash;
+        let who = namer.who(Some(identity), destination);
+        let question = knock_question(&who, knock, count, now);
+        let pick = Pick {
+            group: "access",
+            verb: "requests",
+            question: &question,
+            options: [KNOCK_TRUST, KNOCK_DECLINE, KNOCK_BLOCK, KNOCK_SKIP]
+                .map(str::to_string)
+                .to_vec(),
+            help: Some(knock_help(&who, knock)),
+        };
+        let Some(choice) = pick_one(ctx.prompter.as_ref(), pick)? else {
+            return Ok(());
+        };
+        match choice.as_str() {
+            KNOCK_TRUST => {
+                refuse_own_session(runtime, destination)?;
+                trust_session(ctx, &store, destination, now)?;
+                warn_unless_removed(runtime.remove_knocks(identity, destination), &who);
+            }
+            KNOCK_BLOCK => {
+                block_session(ctx, &store, &namer, destination, None, now)?;
+                warn_unless_removed(runtime.remove_knocks(identity, destination), &who);
+            }
+            KNOCK_DECLINE => {
+                runtime.remove_knocks(identity, destination)?;
+                reset_knock_surfacing(ctx, identity);
+                let requests = if count == 1 {
+                    "the request to be trusted".to_string()
+                } else {
+                    format!("the {count} requests to be trusted")
+                };
+                out_text(&format!(
+                    "Declined {requests} from {who}; it can ask again."
+                ));
+            }
+            _ => {}
+        }
+    }
     Ok(())
+}
+
+/// Each session in `records` with how many requests it left, in first-seen order, so
+/// with `records` newest first each session carries its newest request.
+fn knock_sessions(records: &[KnockRecord]) -> Vec<(&KnockRecord, usize)> {
+    let mut sessions: Vec<(&KnockRecord, usize)> = Vec::new();
+    for record in records {
+        let seen = sessions.iter_mut().find(|(newest, _)| {
+            newest.identity_hash == record.identity_hash
+                && newest.destination_hash == record.destination_hash
+        });
+        match seen {
+            Some((_, count)) => *count += 1,
+            None => sessions.push((record, 1)),
+        }
+    }
+    sessions
+}
+
+fn knock_question(who: &Who, knock: &KnockRecord, count: usize, now: SystemTime) -> String {
+    let age = knock
+        .received_at
+        .time()
+        .map(|then| age_text(now, then))
+        .unwrap_or_else(|| "unknown".to_string());
+    let name = name_label(knock.display_name.as_deref());
+    if count == 1 {
+        format!("Request to be trusted from {who} ({name}, {age})")
+    } else {
+        format!("{count} requests to be trusted from {who} ({name}, newest {age})")
+    }
+}
+
+/// The full-screen UI shows the table only once the command returns, so each question
+/// carries the intro and what each answer does.
+fn knock_help(who: &Who, knock: &KnockRecord) -> String {
+    let intro = match peer_line(knock.intro.as_deref(), KNOCK_INTRO_MAX_CHARS) {
+        Some(intro) => format!("Intro: \"{intro}\""),
+        None => "No intro.".to_string(),
+    };
+    [
+        intro,
+        trust_session_disclosure(who),
+        block_session_disclosure(who, true),
+        "Decline drops the request and lets the session ask again; Skip leaves it listed; Esc stops asking.".to_string(),
+    ]
+    .join("\n")
+}
+
+/// The trust or block stands either way, so a cache that could not be rewritten is a
+/// warning rather than an error.
+fn warn_unless_removed(removed: Result<usize>, who: &Who) {
+    if let Err(err) = removed {
+        err_text(&format!(
+            "The request to be trusted from {who} could not be taken off the list, so it may still be listed: {err:#}."
+        ));
+    }
 }
 
 /// Unlike the other one-peer verbs, a request to be trusted is not gated on you trusting
@@ -217,9 +339,7 @@ pub(super) async fn trust(
                 record.tier == Tier::Destination && record.hash == destination && record.denied
             });
             let who = session_who(ctx, &store, &destination);
-            let mut preview = format!(
-                "This trusts {who}: that session can message you, ask your envoy and fetch the files you share."
-            );
+            let mut preview = trust_session_disclosure(&who);
             if refused {
                 preview.push_str(" This also lifts the block on it.");
             }
@@ -229,22 +349,7 @@ pub(super) async fn trust(
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let outcome =
-                store.trust_destination(mesh, &destination, TrustOptions::default(), now)?;
-            reset_knock_surfacing(ctx, &outcome.identity_hash);
-            fetch_cards_after_grant(ctx, &outcome.identity_hash, Some(&outcome.destination_hash));
-            let namer = trust_namer(ctx, &store);
-            let mut lines = vec![trusted_destination_line(&store, &namer, &outcome)];
-            if outcome.deny_lifted {
-                lines.push("The block on this session is lifted.".to_string());
-            }
-            lines.extend(
-                outcome
-                    .superseded
-                    .iter()
-                    .map(|old| superseded_line(old, grants_all(&store, &old.bound_identity))),
-            );
-            out_text(&lines.join("\n"));
+            trust_session(ctx, &store, &destination, now)?;
         }
         TrustArg::Identity { target, yes } => {
             let (identity, via) = user_target(ctx, &target)?;
@@ -293,6 +398,38 @@ pub(super) async fn trust(
             out_text(&lines.join("\n"));
         }
     }
+    Ok(())
+}
+
+fn trust_session_disclosure(who: &Who) -> String {
+    format!(
+        "This trusts {who}: that session can message you, ask your envoy and fetch the files you share."
+    )
+}
+
+/// Trusts the session at `destination` once the owner has agreed, and reports it.
+fn trust_session(
+    ctx: &RequestContext,
+    store: &TrustStore,
+    destination: &str,
+    now: SystemTime,
+) -> Result<()> {
+    let outcome =
+        store.trust_destination(&*ctx.app.mesh, destination, TrustOptions::default(), now)?;
+    reset_knock_surfacing(ctx, &outcome.identity_hash);
+    fetch_cards_after_grant(ctx, &outcome.identity_hash, Some(&outcome.destination_hash));
+    let namer = trust_namer(ctx, store);
+    let mut lines = vec![trusted_destination_line(store, &namer, &outcome)];
+    if outcome.deny_lifted {
+        lines.push("The block on this session is lifted.".to_string());
+    }
+    lines.extend(
+        outcome
+            .superseded
+            .iter()
+            .map(|old| superseded_line(old, grants_all(store, &old.bound_identity))),
+    );
+    out_text(&lines.join("\n"));
     Ok(())
 }
 
@@ -890,13 +1027,8 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let user_clause = preview.identity.as_ref().map_or_else(String::new, |_| {
-                format!("; {} is otherwise unchanged", who.user)
-            });
-            let disclosure = format!(
-                "This blocks {who}: it is refused and its requests to be trusted are ignored, and any trust you gave it goes{user_clause}."
-            );
-            let disclosure = out_text_shown(&disclosure);
+            let disclosure =
+                out_text_shown(&block_session_disclosure(&who, preview.identity.is_some()));
             if !confirm_preview_or_flag(
                 ctx.prompter.as_ref(),
                 &disclosure,
@@ -907,21 +1039,7 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 out_text(NOTHING_CHANGED);
                 return Ok(());
             }
-            let outcome = store.deny_destination(mesh, &destination, note, now, false)?;
-            if let Some(identity) = &outcome.identity {
-                reset_knock_surfacing(ctx, identity);
-            }
-            let who = namer.who(outcome.identity.as_deref(), &destination);
-            let user_clause = outcome.identity.as_ref().map_or_else(String::new, |_| {
-                format!(" ({} otherwise unchanged)", who.user)
-            });
-            let mut lines = vec![format!(
-                "Blocked {who}: it is refused and its requests to be trusted are ignored{user_clause}. .mesh access unblock session {destination} lifts it."
-            )];
-            if outcome.record_removed {
-                lines.push("The trust you gave it is gone.".to_string());
-            }
-            out_text(&lines.join("\n"));
+            block_session(ctx, &store, &namer, &destination, note, now)?;
         }
         BlockArg::Identity { target, yes, note } => {
             let (identity, via) = user_target(ctx, &target)?;
@@ -937,6 +1055,44 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+fn block_session_disclosure(who: &Who, user_known: bool) -> String {
+    let user_clause = if user_known {
+        format!("; {} is otherwise unchanged", who.user)
+    } else {
+        String::new()
+    };
+    format!(
+        "This blocks {who}: it is refused and its requests to be trusted are ignored, and any trust you gave it goes{user_clause}."
+    )
+}
+
+/// Blocks the session at `destination` once the owner has agreed, and reports it.
+fn block_session(
+    ctx: &RequestContext,
+    store: &TrustStore,
+    namer: &Namer,
+    destination: &str,
+    note: Option<String>,
+    now: SystemTime,
+) -> Result<()> {
+    let outcome = store.deny_destination(ctx.app.mesh.as_ref(), destination, note, now, false)?;
+    if let Some(identity) = &outcome.identity {
+        reset_knock_surfacing(ctx, identity);
+    }
+    let who = namer.who(outcome.identity.as_deref(), destination);
+    let user_clause = outcome.identity.as_ref().map_or_else(String::new, |_| {
+        format!(" ({} otherwise unchanged)", who.user)
+    });
+    let mut lines = vec![format!(
+        "Blocked {who}: it is refused and its requests to be trusted are ignored{user_clause}. .mesh access unblock session {destination} lifts it."
+    )];
+    if outcome.record_removed {
+        lines.push("The trust you gave it is gone.".to_string());
+    }
+    out_text(&lines.join("\n"));
     Ok(())
 }
 
