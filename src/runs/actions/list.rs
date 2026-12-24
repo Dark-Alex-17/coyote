@@ -962,7 +962,7 @@ re[2Jviews  running · parallel 2 · 1 running, 1 queued
                     Some("triage"),
                     (Some(utc(15, 12, 58, 2)), None),
                 ),
-                worker_run(70, "alice", "task-7"),
+                worker_run(70, "alice", "t7"),
             ],
         };
         let report = list_report(&snapshot, None, false);
@@ -971,12 +971,12 @@ re[2Jviews  running · parallel 2 · 1 running, 1 queued
             list_text(run_list(&report), &now(), false, None).unwrap(),
             "\
 triage  running · parallel 5 · 1 paused
-  ID  STATUS   TASK                          AGENT   STARTED   TIME
-  55  paused   triage bug 4821               triage  12:58:02  8m21s
+  ID  STATUS   TASK                      AGENT   STARTED   TIME
+  55  paused   triage bug 4821           triage  12:58:02  8m21s
 
 work-ab12cd34 (alice)  running · parallel 2 · 1 running
-  ID  STATUS   TASK                          AGENT   STARTED   TIME
-  70  running  worker · alice · task task-7  (none)  13:05:40  0m43s"
+  ID  STATUS   TASK                      AGENT   STARTED   TIME
+  70  running  worker · alice · task t7  (none)  13:05:40  0m43s"
         );
     }
 
@@ -985,7 +985,7 @@ work-ab12cd34 (alice)  running · parallel 2 · 1 running
         let mut runs = vec![RunRecord {
             status: RunStatus::Success,
             ended_at: Some(utc(13, 9, 0, 0)),
-            ..worker_run(70, "alice", "task-7")
+            ..worker_run(70, "alice", "t7")
         }];
         runs.extend((71..76).map(|id| RunRecord {
             ended_at: Some(utc(14, 9, 0, 0)),
@@ -1133,7 +1133,7 @@ Run 7  queued
     fn show_marks_a_worker_run_and_never_prints_its_prompt() {
         let run = RunRecord {
             prompt: Some("peer task text".to_string()),
-            ..worker_run(70, "alice", "task-7")
+            ..worker_run(70, "alice", "t7")
         };
 
         assert_eq!(
@@ -1142,7 +1142,7 @@ Run 7  queued
 Run 70  running
   group      work-ab12cd34
   label      work:dev 7f3a9c01
-  worker     worker · alice · task task-7
+  worker     worker · alice · task t7
   agent      -                    model  -
   cwd        /work
   created    2026-12-13 18:00:00   started  Dec 15 13:05   ended  -   took  0m43s
@@ -1150,7 +1150,7 @@ Run 70  running
   usage      -
   env        0 inherited
   log        /logs/70.log
-  command    coyote --worker-run=launch --worker-task task-7"
+  command    coyote --worker-run=launch --worker-task t7"
         );
     }
 
@@ -1158,7 +1158,7 @@ Run 70  running
     fn a_worker_run_json_leaves_the_tag_out() {
         let snapshot = RunsSnapshot {
             groups: vec![group("work-ab12cd34", GroupStatus::Running, 2)],
-            runs: vec![worker_run(70, "alice", "task-7")],
+            runs: vec![worker_run(70, "alice", "t7")],
         };
 
         let json = show_report(&snapshot, RunId(70)).json().unwrap();

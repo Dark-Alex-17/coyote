@@ -278,7 +278,7 @@ mod tests {
             prompt: Some("peer task text".to_string()),
             created_at: Utc.with_ymd_and_hms(2026, 12, 13, 18, minute, 0).unwrap(),
             worker: Some(WorkerRunTag {
-                task: "task-7".to_string(),
+                task: "t7".to_string(),
                 requester_label: requester_label.to_string(),
             }),
             ..record(id, group, RunStatus::Running)
@@ -289,7 +289,7 @@ mod tests {
     fn a_worker_run_is_its_tag_and_never_its_label_or_prompt() {
         let run = tagged(70, "work-ab12cd34", "alice", 0);
 
-        assert_eq!(task_text(&run), "worker · alice · task task-7");
+        assert_eq!(task_text(&run), "worker · alice · task t7");
     }
 
     #[test]
@@ -324,7 +324,7 @@ mod tests {
     fn a_requester_that_strips_to_nothing_is_missing() {
         let runs = [tagged(70, "work-ab12cd34", "\u{1b}\u{7}\u{202E}", 0)];
 
-        assert_eq!(task_text(&runs[0]), "worker · - · task task-7");
+        assert_eq!(task_text(&runs[0]), "worker · - · task t7");
         assert_eq!(group_requester(&runs, "work-ab12cd34"), None);
     }
 
