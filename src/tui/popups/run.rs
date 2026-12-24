@@ -377,9 +377,9 @@ mod tests {
     use super::*;
     use crate::config::{AppConfig, CommandPrefix, WorkingMode};
     use crate::events::NoticeKind;
-    use crate::prompt::PromptMemory;
+    use crate::prompt::{PromptMemory, ScriptedPrompter};
     use crate::render::MeshVerbError;
-    use crate::repl::mesh::{self, VerbOutcome, capture, out_text};
+    use crate::repl::mesh::{self, Confirm, VerbOutcome, capture, out_text};
     use crate::repl::run_repl_command_with_prefix;
     use crate::testing::TestConfigDirGuard;
     use crate::tui::cells::Cell;
@@ -396,6 +396,7 @@ mod tests {
     use anyhow::anyhow;
     use serial_test::serial;
     use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use tokio::sync::mpsc::unbounded_channel;
 
     const TIP_LINE: &str = ".info todo";
@@ -453,10 +454,73 @@ mod tests {
             panic!("core_job built another kind of job");
         };
         on_big_stack(move || async move {
-            spawn_core_run(Arc::new(AppState::test_default()), job, prefix)
-                .await
-                .expect("the core run finishes")
+            let (ui, _questions) = unbounded_channel();
+            spawn_core_run(
+                Arc::new(AppState::test_default()),
+                Arc::new(ScriptedPrompter::refusing()),
+                RunId(1),
+                job,
+                prefix,
+                ui,
+            )
+            .await
+            .expect("the core run finishes")
         })
+    }
+
+    /// A core that asks a yes or no through `confirmed` and sets `ran` only
+    /// when the answer lets it run.
+    fn asking_core(ran: Arc<AtomicBool>) -> PopupJob {
+        core_job(move |cx| {
+            Box::pin(async move {
+                mesh::confirmed(&cx, Confirm::YesNo("Go?".into()), |_| async move {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(CoreOutcome {
+                        text: "ran".into(),
+                        warnings: Vec::new(),
+                    })
+                })
+                .await
+            })
+        })
+    }
+
+    /// Waits for the question run `id` sends to the pop-up and answers it.
+    async fn answer_popup_question(
+        questions: &mut tokio::sync::mpsc::UnboundedReceiver<UiMsg>,
+        id: RunId,
+        answer: bool,
+    ) {
+        let Some(UiMsg::PopupPrompt { run, req, reply }) = questions.recv().await else {
+            panic!("the core asked the pop-up nothing");
+        };
+        assert_eq!(run, id);
+        assert_eq!(req.action, PromptAction::Confirm);
+        reply.send(PromptAnswer::Confirmed(answer)).unwrap();
+    }
+
+    /// Runs `asking_core` through `spawn_core_run`, answers its question with
+    /// `answer`, and returns the outcome and whether the core ran.
+    fn answer_core_question(answer: bool) -> (TurnOutcome, bool) {
+        let ran = Arc::new(AtomicBool::new(false));
+        let PopupJob::Core(job) = asking_core(Arc::clone(&ran)) else {
+            panic!("core_job built another kind of job");
+        };
+        let id = RunId(7);
+        let outcome = on_big_stack(move || async move {
+            let (ui, mut questions) = unbounded_channel();
+            let handle = spawn_core_run(
+                Arc::new(AppState::test_default()),
+                Arc::new(ScriptedPrompter::refusing()),
+                id,
+                job,
+                CommandPrefix::Dot,
+                ui,
+            );
+            answer_popup_question(&mut questions, id, answer).await;
+            handle.await.expect("the core run finishes")
+        });
+        (outcome, ran.load(Ordering::SeqCst))
     }
 
     fn failing_core() -> PopupJob {
@@ -549,10 +613,17 @@ mod tests {
             let turn = spawn_work(async move {
                 let _ = released.await;
             });
-            let outcome =
-                spawn_core_run(Arc::new(AppState::test_default()), job, CommandPrefix::Dot)
-                    .await
-                    .expect("the core run finishes");
+            let (ui, _questions) = unbounded_channel();
+            let outcome = spawn_core_run(
+                Arc::new(AppState::test_default()),
+                Arc::new(ScriptedPrompter::refusing()),
+                RunId(1),
+                job,
+                CommandPrefix::Dot,
+                ui,
+            )
+            .await
+            .expect("the core run finishes");
             assert!(!turn.is_finished(), "the turn ended before the core did");
             release.send(()).unwrap();
             turn.await.unwrap();
@@ -571,6 +642,23 @@ mod tests {
         assert!(dot.contains("`.mesh status`"), "{dot}");
         assert!(slash.contains("`/mesh status`"), "{slash}");
         assert!(!slash.contains("`.mesh status`"), "{slash}");
+    }
+
+    #[test]
+    fn a_yes_to_a_core_question_from_the_popup_runs_the_core() {
+        let (outcome, ran) = answer_core_question(true);
+        assert_eq!(outcome.error, None);
+        assert!(ran, "the core did not run on a yes");
+        assert_eq!(outcome.captured, "ran");
+    }
+
+    #[test]
+    fn a_no_to_a_core_question_from_the_popup_runs_nothing() {
+        let (outcome, ran) = answer_core_question(false);
+        assert_eq!(outcome.error, None);
+        assert!(!ran, "the core ran on a no");
+        assert!(!outcome.captured.is_empty());
+        assert_ne!(outcome.captured, "ran");
     }
 
     #[test]
@@ -620,8 +708,9 @@ mod tests {
         };
         let mut deps = DetachedDeps::of(&RequestContext::new(Arc::new(slash), WorkingMode::Repl));
         let idle: Option<RequestContext> = None;
+        let (ui, _questions) = unbounded_channel();
 
-        let run = start_core_run(&mut app, idle.as_ref(), &mut deps, id, job, false)
+        let run = start_core_run(&mut app, idle.as_ref(), &mut deps, id, job, false, ui)
             .expect("the core run started");
         assert_eq!(run.id, id);
         assert!(idle.is_none());
@@ -633,6 +722,31 @@ mod tests {
         app.finish_popup_run(id, &outcome);
         assert!(app.popup_run.is_none());
         assert!(!app.popup_run_detached);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+    async fn a_core_run_the_frame_starts_asks_the_popup_under_its_run_id() {
+        let mut app = app();
+        app.control = Some(Arc::new(repl_ctx()));
+        app.open_popup(PopupId::Mcp, None);
+        let ran = Arc::new(AtomicBool::new(false));
+        let Some(Command::RunPopup(PopupRun {
+            id,
+            job: PopupJob::Core(job),
+        })) = app.apply_popup_outcome(PopupOutcome::Run(asking_core(Arc::clone(&ran))))
+        else {
+            panic!("the core job did not start");
+        };
+        let mut deps = DetachedDeps::of(&repl_ctx());
+        let (ui, mut questions) = unbounded_channel();
+
+        let run = start_core_run(&mut app, None, &mut deps, id, job, false, ui)
+            .expect("the core run started");
+        answer_popup_question(&mut questions, id, true).await;
+
+        let outcome = run.handle.await.expect("the core run finishes");
+        assert_eq!(outcome.error, None);
+        assert!(ran.load(Ordering::SeqCst), "the core did not run on a yes");
     }
 
     #[test]

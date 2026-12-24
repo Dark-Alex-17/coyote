@@ -19,7 +19,7 @@ use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
 use crate::config::{AppState, CommandPrefix, RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
-use crate::prompt::{HeadlessPrompter, Prompter};
+use crate::prompt::Prompter;
 use crate::repl::mesh::{CoreCx, VerbOutcome, capture_core, with_verb_outcome};
 use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command_with_prefix};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
@@ -283,16 +283,20 @@ pub(crate) fn spawn_detached_run(
 }
 
 /// Runs mesh core `job` on its own task, beside a turn if one runs, under the
-/// same runtime rule as [`spawn_turn`], with an abort of its own. No human is
-/// seated for it, so a core that asks is refused.
+/// same runtime rule as [`spawn_turn`], with an abort of its own. Its
+/// questions go to the pop-up through a [`PopupPrompter`].
 pub(crate) fn spawn_core_run(
     app: Arc<AppState>,
+    prompter: Arc<dyn Prompter>,
+    id: RunId,
     job: CoreJob,
     prefix: CommandPrefix,
+    ui: UnboundedSender<UiMsg>,
 ) -> JoinHandle<TurnOutcome> {
     spawn_work(async move {
         let abort = crate::utils::create_abort_signal();
-        run_core(&app, &abort, &HeadlessPrompter, job, prefix).await
+        let prompter = PopupPrompter::new(id, ui, prompter);
+        run_core(&app, &abort, &prompter, job, prefix).await
     })
 }
 
