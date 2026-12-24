@@ -88,6 +88,7 @@ pub(crate) use fsio::{
 };
 pub(crate) use instances::InstanceSession;
 pub(crate) use lan_count::ReadEffort;
+pub(crate) use lan_count::{RnsdLocator, RnsdSettings, parse_settings};
 #[cfg(test)]
 pub(crate) use node::MESH_PROGRESS_MIN_INTERVAL;
 #[cfg(test)]
