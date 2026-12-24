@@ -707,21 +707,10 @@ impl ProfileSet {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker runs tasks")
-    )]
     pub(crate) fn get(&self, name: &str) -> Option<&CompiledProfile> {
         self.profiles.iter().find(|profile| profile.name == name)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until the worker card lists its profiles"
-        )
-    )]
     pub(crate) fn descriptors(&self) -> Vec<ProfileDescriptor> {
         self.profiles
             .iter()
