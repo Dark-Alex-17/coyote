@@ -17,7 +17,7 @@ use crate::mesh::{parse_rfc3339, rfc3339_utc};
 
 use anyhow::{Context, Result, anyhow, bail};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
@@ -35,6 +35,14 @@ const MAX_BODY_BYTES: u64 = 1024 * 1024;
 const MAX_NAME_CHARS: usize = 64;
 
 const MAX_NETWORK_NAME_CHARS: usize = 64;
+
+/// Host names common system host files map to a loopback address.
+const LOCAL_NAMES: &[&str] = &[
+    "localhost",
+    "localhost.localdomain",
+    "ip6-localhost",
+    "ip6-loopback",
+];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListSource {
@@ -388,11 +396,12 @@ struct Node {
 fn clean(raw: Vec<RawNode>) -> Vec<Node> {
     let mut addresses = HashSet::new();
     let mut names = HashSet::new();
+    let mut next_numbers = HashMap::new();
     raw.into_iter()
         .filter_map(cleaned)
         .filter(|node| addresses.insert((node.host.clone(), node.port)))
         .map(|node| Node {
-            name: unique_name(&node.name, &mut names),
+            name: unique_name(&node.name, &mut names, &mut next_numbers),
             ..node
         })
         .collect()
@@ -490,7 +499,7 @@ fn config_value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
 
 /// `raw` lowercased, without IPv6 brackets or a trailing dot, an IPv6 literal in its
 /// canonical form and an IPv4-mapped one as plain IPv4; `None` when it holds anything but
-/// name or address characters.
+/// name or address characters, or a name has an empty label.
 fn normalized_host(raw: &str) -> Option<String> {
     let host = raw.trim();
     let host = host
@@ -509,6 +518,9 @@ fn normalized_host(raw: &str) -> Option<String> {
             None => ip.to_string(),
         });
     }
+    if host.split('.').any(str::is_empty) {
+        return None;
+    }
     Some(host)
 }
 
@@ -516,12 +528,12 @@ fn normalized_host(raw: &str) -> Option<String> {
 /// public internet, I2P or Yggdrasil.
 fn network_of(host: &str) -> Option<Network> {
     match host.parse::<IpAddr>() {
-        Ok(IpAddr::V4(ip)) => is_public_v4(ip).then_some(Network::Clearnet),
+        Ok(ip) if !is_public_ip(ip) => None,
         Ok(IpAddr::V6(ip)) if is_yggdrasil(ip) => Some(Network::Yggdrasil),
-        Ok(IpAddr::V6(ip)) => is_public_v6(ip).then_some(Network::Clearnet),
+        Ok(_) => Some(Network::Clearnet),
         Err(_) if ends_in_a_number(host) => None,
         Err(_) => {
-            let local = host == "localhost"
+            let local = LOCAL_NAMES.contains(&host)
                 || [".onion", ".local", ".localhost", ".internal"]
                     .iter()
                     .any(|suffix| host.ends_with(suffix));
@@ -541,6 +553,17 @@ fn network_of(host: &str) -> Option<Network> {
 fn ends_in_a_number(host: &str) -> bool {
     let last = host.rsplit('.').next().unwrap_or_default();
     last.starts_with("0x") || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
+}
+
+/// Whether traffic to `ip` leaves for the public internet or Yggdrasil, counting the IPv4
+/// address an IPv4-mapped, NAT64, 6to4 or Teredo address carries. Yggdrasil addresses
+/// (0200::/7) count as reachable because the list offers them, so a check made again
+/// before writing an entry keeps the Yggdrasil nodes the list showed.
+pub(crate) fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => is_public_v4(ip),
+        IpAddr::V6(ip) => is_yggdrasil(ip) || is_public_v6(ip),
+    }
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -616,11 +639,16 @@ fn cleaned_name(raw: &str) -> Option<String> {
                     | '"'
                     | '\''
                     | '#'
+                    | '\u{ad}'
+                    | '\u{34f}'
+                    | '\u{61c}'
+                    | '\u{180e}'
                     | '\u{200b}'..='\u{200f}'
                     | '\u{202a}'..='\u{202e}'
                     | '\u{2060}'..='\u{2064}'
                     | '\u{2066}'..='\u{2069}'
                     | '\u{feff}'
+                    | '\u{e0000}'..='\u{e007f}'
             ) && (c.is_whitespace() || !c.is_control())
         })
         .collect();
@@ -630,16 +658,28 @@ fn cleaned_name(raw: &str) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-fn unique_name(name: &str, taken: &mut HashSet<String>) -> String {
-    let mut candidate = name.to_string();
-    let mut number = 1;
-    while !taken.insert(candidate.to_lowercase()) {
-        number += 1;
-        let suffix = format!(" {number}");
-        let base: String = name.chars().take(MAX_NAME_CHARS - suffix.len()).collect();
-        candidate = format!("{}{suffix}", base.trim_end());
+/// `name`, or when its lowercase form is in `taken`, the next free `name N`. `next_numbers`
+/// remembers the number to try next for each lowercased name, so many duplicates of one
+/// name do not each count up from 2 again.
+fn unique_name(
+    name: &str,
+    taken: &mut HashSet<String>,
+    next_numbers: &mut HashMap<String, usize>,
+) -> String {
+    let key = name.to_lowercase();
+    if taken.insert(key.clone()) {
+        return name.to_string();
     }
-    candidate
+    let number = next_numbers.entry(key).or_insert(2);
+    loop {
+        let suffix = format!(" {number}");
+        *number += 1;
+        let base: String = name.chars().take(MAX_NAME_CHARS - suffix.len()).collect();
+        let candidate = format!("{}{suffix}", base.trim_end());
+        if taken.insert(candidate.to_lowercase()) {
+            return candidate;
+        }
+    }
 }
 
 /// The mesh service runs BackboneInterface only on Linux, so elsewhere a backbone node is
@@ -878,18 +918,65 @@ mod tests {
         let long = "n".repeat(100);
         assert_eq!(cleaned_name(&long).unwrap().chars().count(), MAX_NAME_CHARS);
         let mut taken = HashSet::new();
+        let mut next = HashMap::new();
         let capped = cleaned_name(&long).unwrap();
-        assert_eq!(unique_name(&capped, &mut taken), capped);
-        let second = unique_name(&capped, &mut taken);
+        assert_eq!(unique_name(&capped, &mut taken, &mut next), capped);
+        let second = unique_name(&capped, &mut taken, &mut next);
         assert_eq!(second.chars().count(), MAX_NAME_CHARS);
         assert!(second.ends_with(" 2"));
     }
 
     #[test]
+    fn many_duplicate_names_are_numbered_in_order() {
+        let mut taken = HashSet::new();
+        let mut next = HashMap::new();
+        let numbered: Vec<String> = (0..500)
+            .map(|_| unique_name("x", &mut taken, &mut next))
+            .collect();
+        assert_eq!(numbered[0], "x");
+        assert_eq!(numbered[1], "x 2");
+        assert_eq!(numbered[499], "x 500");
+        assert!(
+            numbered[1..]
+                .iter()
+                .zip(2..)
+                .all(|(name, number)| *name == format!("x {number}"))
+        );
+    }
+
+    #[test]
+    fn a_numbered_name_already_taken_is_skipped() {
+        let mut taken = HashSet::new();
+        let mut next = HashMap::new();
+        let numbered: Vec<String> = ["x", "X 2", "x", "x", "x 2"]
+            .iter()
+            .map(|name| unique_name(name, &mut taken, &mut next))
+            .collect();
+        assert_eq!(numbered, ["x", "X 2", "x 3", "x 4", "x 2 2"]);
+    }
+
+    #[test]
     fn names_lose_format_characters_quotes_and_hashes() {
         for c in [
-            '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2060}', '\u{2064}', '\u{2066}',
-            '\u{2069}', '\u{feff}', '"', '\'', '#',
+            '\u{200b}',
+            '\u{200f}',
+            '\u{202a}',
+            '\u{202e}',
+            '\u{2060}',
+            '\u{2064}',
+            '\u{2066}',
+            '\u{2069}',
+            '\u{feff}',
+            '\u{61c}',
+            '\u{ad}',
+            '\u{34f}',
+            '\u{180e}',
+            '\u{e0000}',
+            '\u{e0041}',
+            '\u{e007f}',
+            '"',
+            '\'',
+            '#',
         ] {
             assert_eq!(
                 cleaned_name(&format!("a{c}b")),
@@ -984,6 +1071,13 @@ mod tests {
             "2001:0:4136:e378:8000:63bf:f5ff:fffe",
             "2001:0:a00:1:8000:63bf:f7f7:f7f7",
             "localhost",
+            "localhost.localdomain",
+            "ip6-localhost",
+            "ip6-loopback",
+            "127.1..",
+            "localhost..",
+            "x.onion..",
+            "a..b",
             "box.local",
             "box.localhost",
             "box.internal",
@@ -1015,6 +1109,30 @@ mod tests {
             assert_eq!(nodes.len(), 1, "{host} was dropped");
             assert_eq!(nodes[0].host, shown);
             assert_eq!(nodes[0].network, Network::Clearnet);
+        }
+    }
+
+    #[test]
+    fn only_addresses_reachable_from_outside_count_as_public() {
+        for ip in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "::1",
+            "fd00::1",
+            "::ffff:192.168.1.1",
+            "64:ff9b::a00:1",
+            "2002:a00:1::1",
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} counted as public");
+        }
+        for ip in [
+            "8.8.8.8",
+            "2a01:4f8::1",
+            "::ffff:8.8.8.8",
+            "202:c6ff:5e33:94ca:512f:b192:36f3:1045",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip} counted as private");
         }
     }
 
