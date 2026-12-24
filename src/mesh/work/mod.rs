@@ -21,12 +21,13 @@ pub(crate) mod isolation;
 pub(crate) mod profile;
 #[cfg_attr(
     not(test),
+    expect(dead_code, reason = "no caller until the worker admits tasks")
+)]
+pub(crate) mod queue;
+#[cfg_attr(
+    not(test),
     expect(dead_code, reason = "no caller until the worker accepts tasks")
 )]
 pub(crate) mod sessions;
 pub(crate) mod store;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the task lifecycle is not wired in yet")
-)]
 pub(crate) mod task;

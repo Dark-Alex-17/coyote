@@ -27,6 +27,10 @@ pub(crate) struct TaskRecord {
 }
 
 impl TaskRecord {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker admits tasks")
+    )]
     pub(crate) fn admit(
         id: String,
         requester: String,
@@ -50,6 +54,21 @@ impl TaskRecord {
 
     pub(crate) fn state(&self) -> &TaskState {
         &self.state
+    }
+
+    /// The reply a restart still owes: `Some` only for `Terminal` with `sent: false`, under
+    /// the reply id the task was first given, so the receiver dedups the resend.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker resends replies")
+    )]
+    pub(crate) fn pending_reply(&self) -> Option<TerminalReply> {
+        match &self.state {
+            TaskState::Terminal { reply, sent: false } => {
+                Some(TerminalReply::new(&self.id, reply.clone()))
+            }
+            _ => None,
+        }
     }
 
     /// Moves the task to the state `event` leads to, or refuses an event its state does
@@ -164,6 +183,10 @@ impl TaskState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the worker drives tasks")
+)]
 pub(crate) enum TaskEvent {
     Accept {
         session: SessionFlag,
@@ -202,6 +225,13 @@ impl TaskEvent {
 /// What `TaskRecord::apply` changed. `reply` is `Some` exactly when the task entered
 /// `Terminal` from another state.
 #[derive(Debug)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no observer reads transitions until the worker runs"
+    )
+)]
 pub(crate) struct Transition {
     pub from: TaskState,
     pub to: TaskState,
@@ -230,6 +260,10 @@ impl std::error::Error for IllegalTransition {}
 
 /// What happened to a task, as observers are told it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no observer reports work events yet")
+)]
 pub(crate) enum WorkEvent {
     /// `TaskRecord::admit`, not `apply`, puts a task here.
     Admitted,
@@ -275,6 +309,10 @@ pub(crate) enum TerminalOutcome {
 }
 
 impl TerminalOutcome {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker sends replies")
+    )]
     pub(crate) fn disposition(&self) -> Disposition {
         match self {
             Self::Answered {} => Disposition::Answered,
@@ -286,6 +324,10 @@ impl TerminalOutcome {
 
     /// The refusal the reply tells the peer, `None` for an answer or a failure. A plain
     /// refusal has no wait that cures it, so its wait is the capacity one.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker sends replies")
+    )]
     pub(crate) fn peer_refusal(&self) -> Option<PeerRefusal> {
         match *self {
             Self::Answered {} | Self::Failed(_) => None,
@@ -356,14 +398,26 @@ impl TerminalReply {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker sends replies")
+    )]
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker sends replies")
+    )]
     pub(crate) fn reply_id(&self) -> &str {
         &self.reply_id
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker sends replies")
+    )]
     pub(crate) fn outcome(&self) -> &TerminalOutcome {
         &self.outcome
     }
@@ -377,22 +431,6 @@ fn terminal_reply_id(task_id: &str) -> String {
         .chain_update(b"terminal")
         .finalize();
     hex_lower(&digest[..16])
-}
-
-/// The tasks the worker holds at one moment.
-#[derive(Debug, Clone)]
-pub(crate) struct QueueSnapshot {
-    records: Vec<TaskRecord>,
-}
-
-impl QueueSnapshot {
-    pub(crate) fn new(records: Vec<TaskRecord>) -> Self {
-        Self { records }
-    }
-
-    pub(crate) fn records(&self) -> &[TaskRecord] {
-        &self.records
-    }
 }
 
 /// The value in `all` whose wire spelling is the string read; any other string is an
@@ -1012,15 +1050,6 @@ mod tests {
         assert_eq!(
             err.to_string(),
             "a task in state `tombstone` cannot take `mark_sent`"
-        );
-    }
-
-    #[test]
-    fn a_snapshot_holds_the_records_it_was_given() {
-        let records = vec![record(), in_state(TaskState::Tombstone { until: 5 })];
-        assert_eq!(
-            QueueSnapshot::new(records.clone()).records(),
-            records.as_slice()
         );
     }
 }
