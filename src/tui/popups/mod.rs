@@ -295,7 +295,7 @@ pub(crate) enum Popup {
     Rags(rags::State),
     Sessions(sessions::State),
     Agents(agents::State),
-    Mesh(mesh::State),
+    Mesh(Box<mesh::State>),
     SignIn(sign_in::State),
     McpAdd(mcp_add::State),
     ClientAdd(client_add::State),
@@ -315,7 +315,7 @@ impl Popup {
             PopupId::Rags => Popup::Rags(rags::State::new(opts)),
             PopupId::Sessions => Popup::Sessions(sessions::State::new(opts)),
             PopupId::Agents => Popup::Agents(agents::State::new(opts)),
-            PopupId::Mesh => Popup::Mesh(mesh::State::new(opts)),
+            PopupId::Mesh => Popup::Mesh(Box::new(mesh::State::new(opts))),
             PopupId::SignIn => Popup::SignIn(sign_in::State::new(opts)),
             PopupId::McpAdd => Popup::McpAdd(mcp_add::State::new(opts)),
             PopupId::ClientAdd => Popup::ClientAdd(client_add::State::new(opts)),
@@ -510,6 +510,7 @@ impl Popup {
         match self {
             Popup::ClientAdd(state) => state.take_question(req, reply),
             Popup::Rags(state) => state.take_question(req, reply),
+            Popup::Mesh(state) => state.take_question(req, reply),
             _ => Err((req, reply)),
         }
     }

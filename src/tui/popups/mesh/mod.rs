@@ -30,6 +30,7 @@ use super::kit::tabs::{Tabs, tab_strip};
 use super::run::{core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
+use crate::prompt::{PromptAnswer, PromptRequest};
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::theme::Theme;
@@ -43,6 +44,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::mpsc;
 use std::time::SystemTime;
 use tabs::TabSpec;
 use tree::{Segment, Tone, Tree};
@@ -154,6 +156,11 @@ pub(crate) struct State {
     tabs: Tabs,
     tab: Tab,
     modal: Option<OpenModal>,
+    /// The core's confirmation the open dialog asks, which its closing answers.
+    asked: Option<dialogs::confirm::Asked>,
+    /// The command line of the core action the frame started last, which the
+    /// confirmation its core asks names as doing the same.
+    run_line: Option<String>,
     tree: Tree,
     folds: HashSet<RowKey>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
@@ -194,6 +201,8 @@ impl State {
             tabs: Tabs::new(STRIP.len()),
             tab: Tab::Inbox,
             modal: None,
+            asked: None,
+            run_line: None,
             tree: Tree::default(),
             folds: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
@@ -412,6 +421,30 @@ impl State {
         STATUS_HINT
     }
 
+    /// Asks a confirmation the running core sends as a dialog over the
+    /// mesh, while no other dialog is open; any other question is handed
+    /// back.
+    pub(crate) fn take_question(
+        &mut self,
+        req: Box<PromptRequest>,
+        reply: mpsc::Sender<PromptAnswer>,
+    ) -> Result<(), (Box<PromptRequest>, mpsc::Sender<PromptAnswer>)> {
+        let on = self.view.as_ref().is_some_and(|data| data.view.on);
+        let asked = (on && self.modal.is_none())
+            .then(|| dialogs::confirm::ask(&req, self.run_line.as_deref()))
+            .flatten();
+        let Some((open, ask)) = asked else {
+            return Err((req, reply));
+        };
+        self.menu = false;
+        self.modal = Some(open);
+        self.asked = Some(dialogs::confirm::Asked::new(ask, reply));
+        // The confirm dialog offers no actions, and with no context to hand
+        // `on_context` this is the list it would build.
+        self.actions = ActionList::default();
+        Ok(())
+    }
+
     fn hub_rows(&self, theme: &Theme) -> Vec<HubItem<RowKey>> {
         self.tree
             .visible(&self.folds)
@@ -533,6 +566,7 @@ impl State {
         let target = data.target(key.as_ref());
         let command = (spec.command)(&target);
         let outcome = if let Some(core) = (spec.job)(&target) {
+            self.run_line = command.as_deref().map(command_line);
             PopupOutcome::Run(core_job(core))
         } else if let Some(line) = &command {
             PopupOutcome::Leave(line.clone())
@@ -593,6 +627,10 @@ impl State {
             return PopupOutcome::None;
         };
         self.on_context(cx);
+        if let Some(asked) = self.asked.take() {
+            asked.answer(&answer);
+            return PopupOutcome::None;
+        }
         let actions = (open.kind.spec().actions)();
         match (answer, open.on_yes) {
             (Answer::Chose(i), _) if i < actions.len() => self.run(&actions[i], cx),

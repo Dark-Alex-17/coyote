@@ -98,7 +98,6 @@ impl Dialog {
     }
 
     /// The dialog with a preview section between its body and its options.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
     pub(crate) fn preview(mut self, heading: impl Into<String>, lines: Vec<String>) -> Self {
         self.preview = Some(Preview {
             heading: heading.into(),
@@ -175,7 +174,6 @@ pub(crate) struct TypedConfirm {
     hints: HintLadder<'static>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
 impl TypedConfirm {
     pub(crate) fn new(
         title: impl Into<String>,

@@ -390,6 +390,29 @@ impl Confirm {
             }
         }
     }
+
+    /// The question this confirmation asks: a yes or no defaulting to no, or the
+    /// token as the one answer accepted, which a preview's Enter accepts as is.
+    pub(crate) fn prompt_request(&self) -> PromptRequest {
+        let question = self.text().render(live_prefix());
+        match self {
+            Confirm::YesNo(_) => PromptRequest {
+                default: Some(serde_json::json!(false)),
+                ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
+            },
+            Confirm::Preview { token, .. } => PromptRequest {
+                options: vec![token.clone()],
+                closed: true,
+                default: Some(serde_json::json!(token)),
+                ..PromptRequest::new(PromptAction::Input, question, Origin::detached())
+            },
+            Confirm::Typed { token, .. } => PromptRequest {
+                options: vec![token.clone()],
+                closed: true,
+                ..PromptRequest::new(PromptAction::Input, question, Origin::detached())
+            },
+        }
+    }
 }
 
 /// Asks `confirm` through `cx.prompter`, a yes or no or the token typed, and runs
@@ -405,16 +428,7 @@ where
     F: FnOnce(Consent) -> Fut,
     Fut: Future<Output = Result<CoreOutcome>>,
 {
-    let question = confirm.text().render(live_prefix());
-    let req = match confirm {
-        Confirm::YesNo(_) => PromptRequest {
-            default: Some(serde_json::json!(false)),
-            ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
-        },
-        Confirm::Preview { .. } | Confirm::Typed { .. } => {
-            PromptRequest::new(PromptAction::Input, question, Origin::detached())
-        }
-    };
+    let req = confirm.prompt_request();
     let typed = match (&confirm, crate::prompt::ask(cx.prompter, req)?) {
         (Confirm::YesNo(_), PromptAnswer::Confirmed(true)) => None,
         (Confirm::Preview { .. } | Confirm::Typed { .. }, PromptAnswer::Text(token))
