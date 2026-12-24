@@ -2381,7 +2381,7 @@ fn steer_turn_at_break(
 ) -> Option<SteerTurn> {
     let now = SystemTime::now();
     if !draft.is_empty() {
-        deferred.defer_unhanded(ctx, now);
+        deferred.defer_claimable(ctx, now);
         return None;
     }
     begin_steer_turn(ctx, now)
@@ -16362,28 +16362,39 @@ mod steer_turn_tests {
         }
 
         fn file_steer(&self, id: &str, content: &str) -> SteerHandle {
+            self.file_steer_marked(id, content, |_| {})
+        }
+
+        fn file_steer_marked(
+            &self,
+            id: &str,
+            content: &str,
+            adjust: impl FnOnce(&mut SteerMark),
+        ) -> SteerHandle {
             let now = SystemTime::now();
             let (identity, destination) = (&self.identity, &self.destination);
             let handle = SteerHandle::mint(identity, destination, id).unwrap();
+            let mut mark = SteerMark {
+                handle: handle.clone(),
+                proposal: SteerProposal {
+                    title: None,
+                    content: content.to_string(),
+                    fields: None,
+                    parts: Vec::new(),
+                    files_withheld: 0,
+                },
+                turn_begun: false,
+                delivered: false,
+                opening_failed: false,
+            };
+            adjust(&mut mark);
             let record = InboundRecord {
                 id: id.to_string(),
                 peer_identity: identity.clone(),
                 peer_destination: destination.clone(),
                 received_at: Rfc3339::at(now),
                 class: EscalationClass::Proposal,
-                steer: Some(SteerMark {
-                    handle: handle.clone(),
-                    proposal: SteerProposal {
-                        title: None,
-                        content: content.to_string(),
-                        fields: None,
-                        parts: Vec::new(),
-                        files_withheld: 0,
-                    },
-                    turn_begun: false,
-                    delivered: false,
-                    opening_failed: false,
-                }),
+                steer: Some(mark),
                 ..InboundRecord::fixture()
             };
             let store = self.mesh.inbound_store().unwrap();
@@ -16611,6 +16622,36 @@ mod steer_turn_tests {
         assert!(
             raised_within(&flag, POLLS).await,
             "the owner's next turn lets the held-back steers break again"
+        );
+
+        driver.stop().await;
+        steering.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_no_turn_can_claim_never_breaks_past_a_held_back_one() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-unclaimable").await;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", "held-probe");
+        let deferred = DeferredSteers::default();
+        assert!(steer_turn_at_break(&ctx, "half a line", &deferred).is_none());
+        steering.file_steer_marked("s2", "failed-probe", |mark| {
+            mark.turn_begun = true;
+            mark.opening_failed = true;
+        });
+        let now = SystemTime::now();
+        assert_eq!(
+            ctx.unhanded_steers(now).len(),
+            2,
+            "a steer whose opening failed still waits for another route"
+        );
+        assert!(steer_turn_ready(&ctx, now), "the held-back steer is ready");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let (driver, flag) = watch(&ctx, &deferred);
+
+        assert!(
+            !raised_within(&flag, POLLS).await,
+            "a steer already claimed raised the flag"
         );
 
         driver.stop().await;

@@ -589,6 +589,14 @@ mod tests {
                 "{dispatch} is not followed by {idle} inside the bracket"
             );
         }
+        let steer_dispatch =
+            only_repl_line(&["TurnStart::Steer(turn) => run_steer_", "turn("].concat());
+        let steer_runs = call_sites(&repl_lines, &["run_steer_", "turn("].concat());
+        assert_eq!(
+            steer_runs,
+            [steer_dispatch],
+            "a steer turn runs outside the bracket"
+        );
 
         // Outer turn boundaries: each brackets its turn with working before and idle after.
         // The join at start-up counts as one, in the REPL and in the full-screen UI.

@@ -23,7 +23,7 @@
 
 mod context_target;
 
-use crate::config::{AppState, CommandPrefix, RequestContext, steer_turn_ready};
+use crate::config::{AppState, CommandPrefix, RequestContext, claimable_steers, steer_turn_ready};
 use crate::mesh::idle::{
     Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, Origin, RateLimiter,
     SyncSchedule,
@@ -140,12 +140,8 @@ pub(crate) struct DeferredSteers(Arc<Mutex<HashSet<SteerHandle>>>);
 
 impl DeferredSteers {
     /// Holds back every steer that could open a turn now, until the owner's next turn.
-    pub(crate) fn defer_unhanded(&self, ctx: &RequestContext, now: SystemTime) {
-        let handles: Vec<SteerHandle> = ctx
-            .unhanded_steers(now)
-            .into_iter()
-            .map(|steer| steer.handle)
-            .collect();
+    pub(crate) fn defer_claimable(&self, ctx: &RequestContext, now: SystemTime) {
+        let handles = claimable_steers(ctx, now);
         self.0.lock().extend(handles);
     }
 
@@ -154,16 +150,16 @@ impl DeferredSteers {
     }
 
     /// Whether some steer that could open a turn now was not held back. A steer filed
-    /// after the draft held the others back is one.
-    fn any_undeferred(&self, ctx: &RequestContext, now: SystemTime) -> bool {
+    /// after the draft held the others back is one. With nothing held back,
+    /// `steer_turn_ready` answers, stopping at the first claimable steer; either way
+    /// the steers are derived once.
+    fn any_ready_undeferred(&self, ctx: &RequestContext, now: SystemTime) -> bool {
         if self.0.lock().is_empty() {
-            return true;
+            return steer_turn_ready(ctx, now);
         }
-        let candidates = ctx.unhanded_steers(now);
+        let claimable = claimable_steers(ctx, now);
         let deferred = self.0.lock();
-        candidates
-            .iter()
-            .any(|steer| !deferred.contains(&steer.handle))
+        claimable.iter().any(|handle| !deferred.contains(handle))
     }
 }
 
@@ -198,7 +194,7 @@ impl SteerWatch {
             return;
         };
         let now = SystemTime::now();
-        if steer_turn_ready(&ctx, now) && self.deferred.any_undeferred(&ctx, now) {
+        if self.deferred.any_ready_undeferred(&ctx, now) {
             self.flag.store(true, Ordering::Release);
         }
     }
