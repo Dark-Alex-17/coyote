@@ -48,7 +48,7 @@ const HINTS: HintLadder = &[
     &["Tab next tab", "Enter read", "Space actions", "Esc close"],
 ];
 const RECEIVED_FOOTER: &[&str] = &["Enter focus to scroll", "d details"];
-const QUESTION_FOOTER: &[&str] = &["Enter answer", "d details", "c command to composer"];
+const QUESTION_FOOTER: &[&str] = &["c command to composer"];
 const DETAILS: &str = "Details (d shows addresses and delivery facts)";
 /// The body rows a pane needs before it shows the facts under From; a
 /// shorter one leaves them out so the said text starts on screen.
@@ -119,13 +119,10 @@ fn read_mark() -> CoreJob {
     Box::new(|cx| Box::pin(async move { show_inbox_core(&cx, Consent::Yes).await }))
 }
 
-/// Enter reads a message, moving the read mark while anything is new, and
-/// opens the answer to a question.
+/// Enter reads a message, moving the read mark while anything is new. A
+/// question is read in the pane; the Requests tab is where Enter answers it.
 fn on_enter(target: &Target<'_>) -> Option<Enter> {
-    if unread(target).is_ok() {
-        return Some(Enter::Run(read_mark()));
-    }
-    requests::on_enter(target)
+    unread(target).ok().map(|()| Enter::Run(read_mark()))
 }
 
 /// The questions waiting on the user sit in the inbox too, though the view
@@ -450,6 +447,7 @@ mod tests {
     use super::super::super::{fixtures, tone_style};
     use super::*;
     use crate::repl::mesh::COMMANDS;
+    use crate::tui::keys::PopupPane;
     use crate::tui::popups::kit::detail::DetailView;
     use crate::tui::popups::run::PopupJob;
     use crate::tui::popups::{PopupKey, PopupOutcome};
@@ -487,9 +485,6 @@ mod tests {
     #[test]
     fn the_reading_pane_snapshots() {
         const ENTER: &[KeyCode] = &[KeyCode::Enter];
-        // Enter on a question opens its answer dialog; Esc puts the dialog
-        // away and leaves the list the keys.
-        const ENTER_ESC: &[KeyCode] = &[KeyCode::Enter, KeyCode::Esc];
         let ci_words = fixtures::view_with(|view| {
             let ci = view
                 .received
@@ -517,8 +512,8 @@ mod tests {
                 "inbox_needs_you",
                 fixtures::view(),
                 needs_you(),
-                ENTER_ESC,
-                ENTER_ESC,
+                ENTER,
+                ENTER,
             ),
         ] {
             let mut harness = open_on(120, 36, view.clone());
@@ -805,6 +800,30 @@ mod tests {
         press(&mut harness, KeyCode::Enter);
         let screen = harness.draw();
         assert!(screen.contains("Are you touching"), "{screen}");
+    }
+
+    /// In the Inbox a question is read, not answered: Enter gives the pane
+    /// the keys, and the footer's `c` still fills the composer from there.
+    #[test]
+    fn enter_on_a_question_reads_it_in_the_pane() {
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut harness = open_on(width, height, fixtures::view());
+            select(state_of(&mut harness), &needs_you());
+            press(&mut harness, KeyCode::Enter);
+            let screen = harness.draw();
+            let state = state_of(&mut harness);
+            assert!(state.modal.is_none(), "{width}x{height}");
+            assert_eq!(state.pane(), PopupPane::Detail, "{width}x{height}");
+            assert!(screen.contains("Should I rebase"), "{screen}");
+            assert!(screen.contains("Esc back to the list"), "{screen}");
+            assert!(
+                matches!(
+                    state.on_key(PopupKey::Act('c'), &CX),
+                    PopupOutcome::ToComposer(_)
+                ),
+                "{width}x{height}"
+            );
+        }
     }
 
     #[test]

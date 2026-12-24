@@ -1168,6 +1168,8 @@ mod tests {
         let view = fixtures::view();
         let question = question_key(&view);
         let mut state = loaded(view);
+        state.on_key(PopupKey::Tab, &CX);
+        assert_eq!(state.tab, Tab::Requests);
         select(&mut state, &question);
         state.on_key(PopupKey::Enter, &CX);
         assert_eq!(
@@ -1903,6 +1905,8 @@ mod tests {
         let screen = harness.draw();
         assert!(!screen.contains(Modal::Confirm.title()), "{screen}");
 
+        press(&mut harness, KeyCode::Tab);
+        assert_eq!(state_of(&mut harness).tab, Tab::Requests);
         select(state_of(&mut harness), &question);
         press(&mut harness, KeyCode::Enter);
         let screen = harness.draw();
