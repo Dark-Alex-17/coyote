@@ -3570,8 +3570,12 @@ pub(crate) const JOINED_TAIL: &str = "; .mesh help shows the commands and what t
 pub(crate) const WARNING_LEAD: &str = "WARNING: ";
 
 fn name_label(name: Option<&str>) -> String {
+    shown_name(name).unwrap_or_else(|| "(no name)".to_string())
+}
+
+/// A session's advertised name as it may be shown, or `None` when it has none to show.
+fn shown_name(name: Option<&str>) -> Option<String> {
     name.and_then(|name| display_text(name, DISPLAY_NAME_MAX_CHARS))
-        .unwrap_or_else(|| "(no name)".to_string())
 }
 
 /// How the pending lists name one of your own sessions.

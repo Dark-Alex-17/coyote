@@ -53,7 +53,11 @@ fn walk_knocks(
             options: [KNOCK_TRUST, KNOCK_DECLINE, KNOCK_BLOCK, KNOCK_SKIP]
                 .map(str::to_string)
                 .to_vec(),
-            help: Some(knock_help(&who, knock)),
+            help: Some(knock_help(
+                &who,
+                knock,
+                session_blocked(&store, destination),
+            )),
         };
         let Some(choice) = pick_one(ctx.prompter.as_ref(), pick)? else {
             return Ok(());
@@ -103,13 +107,14 @@ fn knock_sessions(records: &[KnockRecord]) -> Vec<(&KnockRecord, usize)> {
     sessions
 }
 
+/// A nameless session reads `(no name, <age>)`, the words the table's name column uses.
 fn knock_question(who: &Who, knock: &KnockRecord, count: usize, now: SystemTime) -> String {
     let age = knock
         .received_at
         .time()
         .map(|then| age_text(now, then))
         .unwrap_or_else(|| "unknown".to_string());
-    let name = name_label(knock.display_name.as_deref());
+    let name = shown_name(knock.display_name.as_deref()).unwrap_or_else(|| "no name".to_string());
     if count == 1 {
         format!("Request to be trusted from {who} ({name}, {age})")
     } else {
@@ -118,15 +123,16 @@ fn knock_question(who: &Who, knock: &KnockRecord, count: usize, now: SystemTime)
 }
 
 /// The full-screen UI shows the table only once the command returns, so each question
-/// carries the intro and what each answer does.
-fn knock_help(who: &Who, knock: &KnockRecord) -> String {
+/// carries the intro and what each answer does. `blocked` is whether the session is
+/// blocked now, which trusting it would lift.
+fn knock_help(who: &Who, knock: &KnockRecord, blocked: bool) -> String {
     let intro = match peer_line(knock.intro.as_deref(), KNOCK_INTRO_MAX_CHARS) {
         Some(intro) => format!("Intro: \"{intro}\""),
         None => "No intro.".to_string(),
     };
     [
         intro,
-        trust_session_disclosure(who),
+        trust_session_disclosure(who, blocked),
         block_session_disclosure(who, true),
         "Decline drops the request and lets the session ask again; Skip leaves it listed; Esc stops asking.".to_string(),
     ]
@@ -335,14 +341,8 @@ pub(super) async fn trust(
                     return Ok(());
                 }
             }
-            let refused = store.records().iter().any(|record| {
-                record.tier == Tier::Destination && record.hash == destination && record.denied
-            });
             let who = session_who(ctx, &store, &destination);
-            let mut preview = trust_session_disclosure(&who);
-            if refused {
-                preview.push_str(" This also lifts the block on it.");
-            }
+            let preview = trust_session_disclosure(&who, session_blocked(&store, &destination));
             let preview = out_text_shown(&preview);
             let question = format!("Trust {who}?");
             if !confirm_preview_or_flag(ctx.prompter.as_ref(), &preview, &question, "--yes", yes)? {
@@ -401,10 +401,22 @@ pub(super) async fn trust(
     Ok(())
 }
 
-fn trust_session_disclosure(who: &Who) -> String {
-    format!(
+/// Whether the session at `destination` itself is blocked, as opposed to its user.
+fn session_blocked(store: &TrustStore, destination: &str) -> bool {
+    store.records().iter().any(|record| {
+        record.tier == Tier::Destination && record.hash == destination && record.denied
+    })
+}
+
+/// What trusting the session does, ending with the lifted block when `blocked`.
+fn trust_session_disclosure(who: &Who, blocked: bool) -> String {
+    let mut disclosure = format!(
         "This trusts {who}: that session can message you, ask your envoy and fetch the files you share."
-    )
+    );
+    if blocked {
+        disclosure.push_str(" This also lifts the block on it.");
+    }
+    disclosure
 }
 
 /// Trusts the session at `destination` once the owner has agreed, and reports it.
