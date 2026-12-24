@@ -802,7 +802,7 @@ fn steer_notice(mesh: &MeshSlot, record: &InboundRecord) -> SteerNotice {
 /// must, with its identity, be allowed and derive that destination. Eligibility only
 /// asks the trust list, which a rotated or colliding identity can still pass. Anything
 /// that cannot be proven holds the steer back until it can.
-fn steer_origin_holds(mesh: &MeshSlot, record: &InboundRecord, now: SystemTime) -> bool {
+pub(crate) fn steer_origin_holds(mesh: &MeshSlot, record: &InboundRecord, now: SystemTime) -> bool {
     let Some(runtime) = mesh.get() else {
         return false;
     };
@@ -2201,7 +2201,7 @@ impl RequestContext {
     /// mark a steer handed only in its own copy, so steers wait for the root.
     /// Callers that settle the steer epoch check it first, so a withheld look never
     /// hides the epoch's move from the root's next wait.
-    fn steers_withheld(&self) -> bool {
+    pub(crate) fn steers_withheld(&self) -> bool {
         self.in_graph_llm_node || self.forked_branch
     }
 
