@@ -788,7 +788,7 @@ async fn run_verb(
         Verb::FilesAllow => allow(ctx, rest),
         Verb::FilesDeny => deny(ctx, rest),
         Verb::FilesUnshare => unshare(ctx, rest),
-        Verb::FilesRequests => pending(ctx, PendingList::Access),
+        Verb::FilesRequests => files::requests(ctx).await,
         Verb::FilesGrant => grant(ctx, rest).await,
         Verb::FilesRefuse => refuse(ctx, rest).await,
         Verb::FilesRequest => request(ctx, &abort_signal, rest).await,
@@ -35064,7 +35064,7 @@ mod tests {
                     fn the_pending_listing_spells_its_hints_in_the_prefix() {
                         let _guard = TestConfigDirGuard::new("repl-mesh-pending-prefix");
                         let _capture = capture::install();
-                        let _script = prompt_script::install(&[]);
+                        let _script = prompt_script::install_non_interactive();
                         run_async(async {
                             let mut fx = PeerFixture::new("repl-mesh-pending-prefix").await;
                             let _prefix = live_prefix_override::install(
@@ -35251,6 +35251,231 @@ mod tests {
                             "{out}"
                         );
                         assert!(fx.pending_ids().is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// Picking Grant once in the requests walk does what `.mesh files grant <id>`
+                /// does and prints the same lines after the listing; the question and its
+                /// help carry the request and what each answer does.
+                #[test]
+                #[serial]
+                fn requests_walk_grant_once_grants_as_the_typed_verb_does() {
+                    let guard = TestConfigDirGuard::new("repl-mesh-requests-grant-once");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Grant once".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-grant-once").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs", "docs/y.md"]);
+                        let global = mesh_config_dir(&fx.started.tmp.path.join("config"))
+                            .join("shares.yaml");
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        let grants = fx.grants();
+                        assert_eq!(grants.len(), 1, "{grants:?}");
+                        assert_eq!(grants[0].id, "a-1");
+                        let uses: Vec<(&str, u32)> = grants[0]
+                            .paths
+                            .iter()
+                            .map(|path| (path.path.as_str(), path.uses))
+                            .collect();
+                        assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
+                        assert!(out.starts_with("Access requests (1)"), "{out}");
+                        let tail = [
+                            "Paths asked for: `src/x.rs`, `docs/y.md`.".to_string(),
+                            sending(&fx),
+                            String::new(),
+                            format!(
+                                "Granted a-1: 2 paths for {} until {}, each fetchable once (via direct).",
+                                fx.dest(),
+                                grants[0].expires
+                            ),
+                        ]
+                        .join("\n");
+                        assert!(out.ends_with(&tail), "{out}");
+                        assert!(fx.heard().starts_with("access granted:"));
+                        assert!(fx.pending_ids().is_empty());
+                        assert!(!global.exists());
+                        assert!(!mesh_config_dir(&guard.path).join("shares.yaml").exists());
+
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        let requests = prompt_script::requests();
+                        let question = &requests[0].question;
+                        let lead = format!("Access request from {} for 2 paths (", fx.who());
+                        assert!(
+                            question.starts_with(&lead) && question.ends_with(" ago)"),
+                            "{question}"
+                        );
+                        assert_eq!(
+                            requests[0].options,
+                            ["Grant once", "Grant standing", "Refuse", "Skip"]
+                        );
+                        assert_eq!(
+                            requests[0].help.as_deref(),
+                            Some(
+                                format!(
+                                    "Paths asked for: `src/x.rs`, `docs/y.md`.\n\
+                                     Reason: \"need it\"\n\
+                                     Grant once lets them fetch each path once in the next 15 minutes.\n\
+                                     Grant standing adds an allow rule for these paths for user {} to {}; it lasts until you unshare it.\n\
+                                     Refuse tells them no, and nothing is shared.\n\
+                                     Skip leaves it listed; Esc stops asking.",
+                                    short(&fx.stub.identity_hex()),
+                                    global.display()
+                                )
+                                .as_str()
+                            )
+                        );
+                        let text = format!(
+                            "{question} {}",
+                            requests[0].help.clone().unwrap_or_default()
+                        )
+                        .to_lowercase();
+                        for word in ["knock", "link", "path request", "announce", "heard"] {
+                            assert!(!text.contains(word), "{word}: {text}");
+                        }
+                        fx.stop().await;
+                    });
+                }
+
+                /// Picking Grant standing writes the allow rules `--standing` writes and prints
+                /// its lines.
+                #[test]
+                #[serial]
+                fn requests_walk_grant_standing_writes_as_the_typed_verb_does() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-grant-standing");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Grant standing".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-grant-standing").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs", "docs/y.md"]);
+                        let global = mesh_config_dir(&fx.started.tmp.path.join("config"))
+                            .join("shares.yaml");
+                        let (_, locations) = share_locations(&fx.ctx).unwrap();
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        let identity = fx.stub.identity_hex();
+                        let tail = [
+                            format!(
+                                "Will write to {}: allow `src/x.rs`, `docs/y.md` for user {}.",
+                                global.display(),
+                                short(&identity)
+                            ),
+                            sending(&fx),
+                            String::new(),
+                            format!(
+                                "Granted a-1: 2 paths for {}, standing; written to {} (via direct).",
+                                fx.dest(),
+                                global.display()
+                            ),
+                        ]
+                        .join("\n");
+                        assert!(out.ends_with(&tail), "{out}");
+                        assert!(!locations.workspace.exists());
+                        let entries = ShareSet::load_quietly(locations).0.entries();
+                        let allow = |pattern: &str| RawEntry {
+                            layer: Layer::Global,
+                            kind: RawKind::Allow {
+                                pattern: pattern.to_string(),
+                                peer: Some(identity.clone()),
+                            },
+                        };
+                        assert_eq!(entries, [allow("src/x.rs"), allow("docs/y.md")]);
+                        assert!(fx.grants().is_empty());
+                        assert_eq!(fx.heard(), "access granted: 2 paths, standing");
+                        assert!(fx.pending_ids().is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        fx.stop().await;
+                    });
+                }
+
+                /// Picking Refuse tells the peer no as `.mesh files refuse <id>` does.
+                #[test]
+                #[serial]
+                fn requests_walk_refuse_refuses_as_the_typed_verb_does() {
+                    let guard = TestConfigDirGuard::new("repl-mesh-requests-refuse");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Refuse".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-refuse").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs"]);
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        let tail = [
+                            sending(&fx),
+                            String::new(),
+                            format!("Refused a-1: 1 path for {} (via direct).", fx.dest()),
+                        ]
+                        .join("\n");
+                        assert!(out.ends_with(&tail), "{out}");
+                        assert_eq!(fx.heard(), "access denied: 1 path");
+                        assert!(fx.grants().is_empty());
+                        assert!(!mesh_config_dir(&guard.path).join("shares.yaml").exists());
+                        assert!(fx.pending_ids().is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        fx.stop().await;
+                    });
+                }
+
+                /// Skip leaves a request listed and Esc ends the walk at the next one.
+                #[test]
+                #[serial]
+                fn requests_walk_skip_keeps_the_request_and_esc_stops() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-skip");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[
+                        PromptAnswer::Selected("Skip".to_string()),
+                        PromptAnswer::Cancelled,
+                    ]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-skip").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs"]);
+                        fx.file("a-2", InboundKind::Access, &["docs/y.md"]);
+
+                        out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        assert_eq!(prompt_script::prompts_asked(), 2);
+                        assert!(fx.grants().is_empty());
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        let mut ids = fx.pending_ids();
+                        ids.sort();
+                        assert_eq!(ids, ["a-1", "a-2"]);
+                        fx.stop().await;
+                    });
+                }
+
+                /// With no terminal to ask on, `.mesh files requests` prints the listing alone
+                /// and asks nothing.
+                #[test]
+                #[serial]
+                fn requests_walk_asks_nothing_without_a_terminal() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-quiet");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_non_interactive();
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-quiet").await;
+                        let received_at = SystemTime::now() - Duration::from_secs(2 * 3_600);
+                        fx.file_at("a-1", InboundKind::Access, &["src/x.rs"], received_at);
+                        let before = stdout_lines().len();
+                        pending(&fx.ctx, PendingList::Access).unwrap();
+                        let listing = stdout_lines()[before..].join("\n");
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        assert_eq!(out, listing);
+                        assert!(out.starts_with("Access requests (1)"), "{out}");
+                        assert!(!out.contains("Usage"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        assert_eq!(fx.pending_ids(), ["a-1"]);
                         fx.stop().await;
                     });
                 }
@@ -39016,7 +39241,7 @@ mod tests {
                 fn grant_and_refuse_still_refuse_an_expired_request_the_sweep_could_not_take_out() {
                     let _guard = TestConfigDirGuard::new("repl-mesh-expired-unsweepable");
                     let _capture = capture::install();
-                    let _script = prompt_script::install(&[]);
+                    let _script = prompt_script::install_non_interactive();
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-unsweepable").await;
                         let idle = Arc::new(RecordingIdleSink::default());

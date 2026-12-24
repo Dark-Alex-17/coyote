@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::access::ACCESS_REASON_MAX_CHARS;
 
 pub(super) const FETCH_REFUSAL_TAIL: &str = "Nothing is fetched from a session you do not trust.";
 pub(super) const LIST_REFUSAL_TAIL: &str = "No listing is asked of a session you do not trust.";
@@ -1189,6 +1190,110 @@ pub(super) fn shares(ctx: &RequestContext, args: &MutationArgs) -> Result<()> {
     Ok(())
 }
 
+pub(super) async fn requests(ctx: &RequestContext) -> Result<()> {
+    pending(ctx, PendingList::Access)?;
+    if !can_ask() {
+        return Ok(());
+    }
+    let runtime = live(ctx)?;
+    let now = SystemTime::now();
+    let records: Vec<InboundRecord> = ctx
+        .app
+        .mesh
+        .inbound_store()
+        .map(|store| store.list(now))
+        .transpose()?
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|record| record.kind == InboundKind::Access)
+        .collect();
+    walk_requests(ctx, &runtime, &records, now).await
+}
+
+const REQUEST_GRANT_ONCE: &str = "Grant once";
+const REQUEST_GRANT_STANDING: &str = "Grant standing";
+const REQUEST_REFUSE: &str = "Refuse";
+const REQUEST_SKIP: &str = "Skip";
+
+/// Asks once about each access request in `records`, in the order the listing printed
+/// them. The pick is the consent, as the typed verbs ask nothing either; Esc ends the
+/// walk, and Ctrl-C or a failed grant or refusal stops the command.
+async fn walk_requests(
+    ctx: &RequestContext,
+    runtime: &MeshRuntime,
+    records: &[InboundRecord],
+    now: SystemTime,
+) -> Result<()> {
+    let namer = runtime.namer();
+    for record in records {
+        let who = namer.who(Some(&record.peer_identity), &record.peer_destination);
+        let question = request_question(&who, record, now);
+        let pick = Pick {
+            group: "files",
+            verb: "requests",
+            question: &question,
+            options: [
+                REQUEST_GRANT_ONCE,
+                REQUEST_GRANT_STANDING,
+                REQUEST_REFUSE,
+                REQUEST_SKIP,
+            ]
+            .map(str::to_string)
+            .to_vec(),
+            help: Some(request_help(ctx, record)?),
+        };
+        let Some(choice) = pick_one(ctx.prompter.as_ref(), pick)? else {
+            return Ok(());
+        };
+        match choice.as_str() {
+            REQUEST_GRANT_ONCE => grant_request(ctx, runtime, record, None, None).await?,
+            REQUEST_GRANT_STANDING => {
+                grant_request(ctx, runtime, record, Some(WriteScope::Auto), None).await?;
+            }
+            REQUEST_REFUSE => refuse_request(ctx, record).await?,
+            _ => {}
+        }
+    }
+    Ok(())
+}
+
+fn request_question(who: &Who, record: &InboundRecord, now: SystemTime) -> String {
+    let age = record
+        .received_at
+        .time()
+        .map(|then| age_text(now, then))
+        .unwrap_or_else(|| "unknown".to_string());
+    let paths = plural(record.paths.len(), "path", "paths");
+    format!("Access request from {who} for {paths} ({age})")
+}
+
+/// The full-screen UI shows the listing only once the command returns, so each question
+/// carries the paths, the reason and what each answer does. The share file named is the
+/// one a typed `--standing` would write to.
+fn request_help(ctx: &RequestContext, record: &InboundRecord) -> Result<String> {
+    let (_, set) = loaded_for_writing(ctx)?;
+    let share_file = ShareTarget::of(&set, WriteScope::Auto).written_to();
+    let reason = match peer_line(Some(&record.reason), ACCESS_REASON_MAX_CHARS) {
+        Some(reason) => format!("Reason: \"{reason}\""),
+        None => "No reason.".to_string(),
+    };
+    Ok([
+        format!("Paths asked for: {}.", listed_paths(&record.paths)),
+        reason,
+        format!(
+            "Grant once lets them fetch each path once in the next {} minutes.",
+            DEFAULT_GRANT_TTL.as_secs() / 60
+        ),
+        format!(
+            "Grant standing adds an allow rule for these paths for user {} to {share_file}; it lasts until you unshare it.",
+            short(&record.peer_identity)
+        ),
+        "Refuse tells them no, and nothing is shared.".to_string(),
+        "Skip leaves it listed; Esc stops asking.".to_string(),
+    ]
+    .join("\n"))
+}
+
 /// `.mesh files grant <id>`: lets the peer behind an access request read what it asked for,
 /// once through a short grant or with `--standing` through an allow rule per path in the
 /// share list. The id is the first token whatever it starts with, since a wire id may
@@ -1223,11 +1328,29 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
     let now = SystemTime::now();
     ctx.app.mesh.sweep_expired_pending(now);
     let record = open_access_request(ctx, id, now)?;
+    grant_request(
+        ctx,
+        &runtime,
+        &record,
+        args.standing.then_some(scope),
+        args.for_,
+    )
+    .await
+}
+
+/// What `.mesh files grant` does once the request is found: `standing` names the share
+/// file an allow rule goes to, and `ttl` bounds a one-off grant otherwise.
+async fn grant_request(
+    ctx: &RequestContext,
+    runtime: &MeshRuntime,
+    record: &InboundRecord,
+    standing: Option<WriteScope>,
+    ttl: Option<Duration>,
+) -> Result<()> {
     let id = &record.id;
-    refuse_unservable(ctx, &runtime, id, &record)?;
-    let target = args
-        .standing
-        .then(|| loaded_for_writing(ctx).map(|(_, set)| ShareTarget::of(&set, scope)))
+    refuse_unservable(ctx, runtime, id, record)?;
+    let target = standing
+        .map(|scope| loaded_for_writing(ctx).map(|(_, set)| ShareTarget::of(&set, scope)))
         .transpose()?;
     let kind = match &target {
         Some(target) => {
@@ -1246,7 +1369,7 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
                 "Paths asked for: {}.",
                 listed_paths(&record.paths)
             ));
-            GrantKind::OneOff { ttl: args.for_ }
+            GrantKind::OneOff { ttl }
         }
     };
     MeshOutput.say(sending_notice(
@@ -1292,6 +1415,10 @@ pub(super) async fn refuse(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     let now = SystemTime::now();
     ctx.app.mesh.sweep_expired_pending(now);
     let record = open_access_request(ctx, id, now)?;
+    refuse_request(ctx, &record).await
+}
+
+async fn refuse_request(ctx: &RequestContext, record: &InboundRecord) -> Result<()> {
     let id = &record.id;
     MeshOutput.say(sending_notice(
         &ctx.app
