@@ -68,8 +68,9 @@ impl Preview {
     }
 }
 
-/// A question with its options, the first of them selected. A dialog
-/// with a dangerous option is framed in the error colour.
+/// A question with its options, the first of them selected unless the
+/// dialog says otherwise. A dialog with a dangerous option is framed in
+/// the error colour.
 #[derive(Debug, Clone)]
 pub(crate) struct Dialog {
     title: String,
@@ -98,12 +99,18 @@ impl Dialog {
     }
 
     /// The dialog with a preview section between its body and its options.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
     pub(crate) fn preview(mut self, heading: impl Into<String>, lines: Vec<String>) -> Self {
         self.preview = Some(Preview {
             heading: heading.into(),
             lines,
         });
+        self
+    }
+
+    /// The dialog opening with the option at `index` selected, or the last
+    /// one when `index` is past the end.
+    pub(crate) fn selected(mut self, index: usize) -> Self {
+        self.selected = index.min(self.options.len().saturating_sub(1));
         self
     }
 
@@ -175,7 +182,6 @@ pub(crate) struct TypedConfirm {
     hints: HintLadder<'static>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
 impl TypedConfirm {
     pub(crate) fn new(
         title: impl Into<String>,
@@ -746,6 +752,16 @@ mod tests {
         assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(1)));
         assert_eq!(dialog.on_key(PopupKey::Act('y')), None);
         assert_eq!(dialog.on_key(PopupKey::Esc), Some(DialogAnswer::Dismissed));
+    }
+
+    #[test]
+    fn a_dialog_opens_on_the_option_it_selects_clamped_to_the_last() {
+        let mut dialog = delete_docs_token().selected(1);
+        assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(1)));
+        let mut dialog = delete_docs_token().selected(7);
+        assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(1)));
+        assert_eq!(dialog.on_key(PopupKey::Up), None);
+        assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(0)));
     }
 
     #[test]

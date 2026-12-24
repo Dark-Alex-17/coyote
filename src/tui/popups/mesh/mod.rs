@@ -30,6 +30,7 @@ use super::kit::tabs::{Tabs, tab_strip};
 use super::run::{core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
+use crate::prompt::{PromptAnswer, PromptRequest};
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
@@ -44,6 +45,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::{Clear, Widget};
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::mpsc;
 use std::time::SystemTime;
 use tabs::{Enter, TabSpec};
 use tree::{Segment, Tone, Tree};
@@ -168,6 +170,12 @@ pub(crate) struct State {
     tabs: Tabs,
     tab: Tab,
     modal: Option<Box<OpenModal>>,
+    /// The core's confirmation the open dialog asks, which its closing answers.
+    asked: Option<dialogs::confirm::Asked>,
+    /// The command line of the core action the frame started last, which the
+    /// confirmation its core asks names as doing the same. Kept only until
+    /// that confirmation is asked or the action's result returns.
+    run_line: Option<String>,
     tree: Tree,
     folds: HashSet<RowKey>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
@@ -211,6 +219,8 @@ impl State {
             tabs: Tabs::new(STRIP.len()),
             tab: Tab::Inbox,
             modal: None,
+            asked: None,
+            run_line: None,
             tree: Tree::default(),
             folds: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
@@ -361,6 +371,7 @@ impl State {
 
     /// A result that printed nothing and failed with nothing shows no banner.
     pub(crate) fn on_result(&mut self, result: RunResult) {
+        self.run_line = None;
         self.show_banner(result_banner(&result));
     }
 
@@ -377,8 +388,13 @@ impl State {
     }
 
     pub(crate) fn pane(&self) -> PopupPane {
-        if self.modal.is_some() {
-            PopupPane::Dialog
+        if let Some(open) = &self.modal {
+            // A token is typed into a field, so its letters are text, not keys.
+            if matches!(open.body, Body::Typed(_)) {
+                PopupPane::Form
+            } else {
+                PopupPane::Dialog
+            }
         } else if self.view.as_ref().is_some_and(|data| !data.view.on) {
             PopupPane::Page
         } else if self.hub.borrow().filtering() {
@@ -492,6 +508,31 @@ impl State {
 
     pub(crate) fn hint(&self, _width: u16) -> &'static str {
         STATUS_HINT
+    }
+
+    /// Asks a confirmation the running core sends as a dialog over the
+    /// mesh, while no other dialog is open; any other question is handed
+    /// back.
+    pub(crate) fn take_question(
+        &mut self,
+        req: Box<PromptRequest>,
+        reply: mpsc::Sender<PromptAnswer>,
+    ) -> Result<(), (Box<PromptRequest>, mpsc::Sender<PromptAnswer>)> {
+        let on = self.view.as_ref().is_some_and(|data| data.view.on);
+        let asked = (on && self.modal.is_none())
+            .then(|| dialogs::confirm::ask(&req, self.run_line.as_deref()))
+            .flatten();
+        let Some((open, ask)) = asked else {
+            return Err((req, reply));
+        };
+        self.run_line = None;
+        self.menu = false;
+        self.modal = Some(Box::new(open));
+        self.asked = Some(dialogs::confirm::Asked::new(ask, reply));
+        // The confirm dialog offers no actions, and with no context to hand
+        // `on_context` this is the list it would build.
+        self.actions = ActionList::default();
+        Ok(())
     }
 
     fn hub_rows(&self, theme: &Theme) -> Vec<HubItem<RowKey>> {
@@ -636,6 +677,7 @@ impl State {
         let target = data.target(key.as_ref());
         let command = (spec.command)(&target);
         let outcome = if let Some(core) = (spec.job)(&target) {
+            self.run_line = command.as_deref().map(command_line);
             PopupOutcome::Run(core_job(core))
         } else if let Some(line) = &command {
             PopupOutcome::Leave(line.clone())
@@ -696,6 +738,10 @@ impl State {
             return PopupOutcome::None;
         };
         self.on_context(cx);
+        if let Some(asked) = self.asked.take() {
+            asked.answer(&answer);
+            return PopupOutcome::None;
+        }
         let actions = (open.kind.spec().actions)();
         match (answer, open.on_yes) {
             (Answer::Chose(i), _) if i < actions.len() => self.run(&actions[i], cx),
@@ -1234,10 +1280,22 @@ mod tests {
             state.modal.as_ref().map(|open| open.kind),
             Some(Modal::Confirm)
         );
+        state.on_key(PopupKey::Up, &CX);
         match state.on_key(PopupKey::Enter, &CX) {
             PopupOutcome::Leave(line) => assert_eq!(line, ".mesh off"),
             _ => panic!("yes does not run the action"),
         }
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn a_dangerous_action_runs_nothing_on_an_enter_straight_after_it_asks() {
+        let mut state = loaded(fixtures::view());
+        assert!(matches!(state.run(&LEAVES, &CX), PopupOutcome::None));
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &CX),
+            PopupOutcome::None
+        ));
         assert!(state.modal.is_none());
     }
 
@@ -1301,7 +1359,7 @@ mod tests {
     }
 
     /// The first word of each hint on any rung of `ladder`: the key it names.
-    fn hint_keys(ladder: HintLadder) -> Vec<&'static str> {
+    pub(super) fn hint_keys(ladder: HintLadder) -> Vec<&'static str> {
         let mut keys = Vec::new();
         for hint in ladder.iter().flat_map(|rung| rung.iter()) {
             let key = hint.split(' ').next().unwrap_or_default();
@@ -1536,7 +1594,7 @@ mod tests {
             },
             &CX,
         );
-        assert_eq!(state.pane(), PopupPane::Dialog);
+        assert_eq!(state.pane(), PopupPane::Form);
         for c in "forg".chars() {
             state.on_key(PopupKey::Act(c), &CX);
         }

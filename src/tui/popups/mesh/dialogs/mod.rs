@@ -55,7 +55,6 @@ pub(super) struct OpenModal {
 /// a form to fill.
 pub(super) enum Body {
     Choice(Dialog),
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: confirm opens it"))]
     Typed(Box<TypedConfirm>),
     #[expect(dead_code, reason = "TASK-1818: the compose dialog opens it")]
     Form(Box<FormState>),
@@ -66,7 +65,6 @@ pub(super) enum Answer {
     /// The option at this index.
     Chose(usize),
     /// The token, typed exactly.
-    #[expect(dead_code, reason = "TASK-1821: the confirm dialog reads the token")]
     Typed(String),
     /// The form, once every required field is filled.
     #[expect(dead_code, reason = "TASK-1818: the compose dialog reads the form")]
