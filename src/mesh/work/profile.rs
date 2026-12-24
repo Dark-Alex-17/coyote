@@ -1,6 +1,7 @@
 //! The worker's profiles compiled from `mesh.worker.profiles`: the steps each runs, the
 //! params a task may pass and the descriptors a card lists. Nothing else reads that config.
 
+use super::area::WorkArea;
 use super::fields::{ParamDescriptor, ParamType, ParamViolation, ProfileDescriptor};
 use crate::config::CommandPrefix;
 use crate::config::mesh_config::{
@@ -9,10 +10,11 @@ use crate::config::mesh_config::{
 };
 use crate::mesh::text::display_text;
 use crate::repl::{is_shell_line, parse_command, unfence};
+use crate::worker_run::protocol::{self, InteractionPolicy, PROTOCOL_VERSION, RunPlan};
 
 use fancy_regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
@@ -26,6 +28,7 @@ const PATTERN_BACKTRACK_LIMIT: usize = 10_000;
 /// A line that any prefix setting would dispatch is read as a command, never as a prompt.
 const PREFIX: CommandPrefix = CommandPrefix::Both;
 const PROMPT: &str = WORKER_RESERVED_PARAM_NAMES[0];
+const WORK_DIR: &str = WORKER_RESERVED_PARAM_NAMES[1];
 
 /// One macro line, parsed before anything is substituted into it.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -169,6 +172,27 @@ pub(crate) enum ParamFault {
     NoMatch,
     /// The pattern hit its backtrack limit before it could decide.
     PatternGaveUp,
+    /// `WorkArea::confine` refused a path param.
+    OutsideWorkArea,
+}
+
+/// What a run fills in beside the task's params.
+pub(crate) struct Builtins<'a> {
+    pub prompt: &'a str,
+    /// The session dir as the run sees it.
+    pub work_dir: &'a str,
+    pub area: &'a WorkArea,
+    /// Only `RunPlan::session` carries it: the executor owns the session, so no step names it.
+    pub session: String,
+    pub expires_at_secs: Option<u64>,
+}
+
+/// A validated value is a str, a uint or a bool, and JSON spells the last two as plain text.
+fn value_text(value: &Value) -> String {
+    match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    }
 }
 
 /// A profile compiled for running and describing.
@@ -245,6 +269,68 @@ impl CompiledProfile {
                     .collect()
             }),
         }
+    }
+
+    /// The plan for one run. Every path param the task passed is confined first, so one the
+    /// work area refuses fails here with no plan. A value fills one command argument or one
+    /// span of prompt text and is never parsed again. A command naming a param the task left
+    /// out is dropped, so the run keeps its default; in a prompt that param is empty text.
+    pub(crate) fn render(
+        &self,
+        params: &ValidatedParams,
+        builtins: &Builtins,
+    ) -> Result<RunPlan, InvalidParams> {
+        let mut confined = HashMap::new();
+        for schema in self.params.iter().filter(|schema| schema.path) {
+            let name = &schema.descriptor.name;
+            if let Some(Value::String(text)) = params.get(name) {
+                let wire = builtins
+                    .area
+                    .confine(text)
+                    .map_err(|_| InvalidParams::Rejected {
+                        param: name.clone(),
+                        fault: ParamFault::OutsideWorkArea,
+                    })?;
+                confined.insert(name.as_str(), wire.segments().collect::<Vec<_>>().join("/"));
+            }
+        }
+        let text = |slot: &Slot| match slot {
+            Slot::Literal(text) => Some(text.clone()),
+            Slot::Param(name) if name == PROMPT => Some(builtins.prompt.to_string()),
+            Slot::Param(name) if name == WORK_DIR => Some(builtins.work_dir.to_string()),
+            Slot::Param(name) => confined
+                .get(name.as_str())
+                .cloned()
+                .or_else(|| params.get(name).map(value_text)),
+        };
+        let steps = self
+            .steps
+            .iter()
+            .filter_map(|step| match step {
+                Step::Prompt(Template(slots)) => Some(protocol::Step::Prompt {
+                    text: slots
+                        .iter()
+                        .map(|slot| text(slot).unwrap_or_default())
+                        .collect(),
+                }),
+                Step::Command { verb, args } => args
+                    .iter()
+                    .map(text)
+                    .collect::<Option<Vec<_>>>()
+                    .map(|args| protocol::Step::Command {
+                        verb: verb.to_string(),
+                        args,
+                    }),
+            })
+            .collect();
+        Ok(RunPlan {
+            v: PROTOCOL_VERSION,
+            profile: self.name.clone(),
+            steps,
+            session: builtins.session.clone(),
+            interaction: InteractionPolicy::Deny,
+            expires_at_secs: builtins.expires_at_secs,
+        })
     }
 
     fn compile(profile: &ProfileConfig, default: bool) -> Result<Self, Vec<ProfileError>> {
@@ -448,19 +534,30 @@ impl Line<'_> {
                 line: self.index,
             });
         }
-        if let ("agent" | "model", Slot::Param(param)) = (verb, &args[0])
-            && self
+        if let ("agent" | "model" | "role", [Slot::Param(param), ..])
+        | ("skill", [_, Slot::Param(param)]) = (verb, args.as_slice())
+        {
+            // `work_dir` is a builtin and never in `params`, so it gets its own error first.
+            if param == WORK_DIR && matches!(verb, "role" | "skill") {
+                return Err(ProfileError::WorkDirInName {
+                    profile: self.profile_name(),
+                    line: self.index,
+                    verb,
+                });
+            }
+            if self
                 .profile
                 .params
                 .get(param)
                 .is_none_or(|config| config.values.is_none())
-        {
-            return Err(ProfileError::ChoiceWithoutValues {
-                profile: self.profile_name(),
-                line: self.index,
-                verb,
-                param: param.clone(),
-            });
+            {
+                return Err(ProfileError::ChoiceWithoutValues {
+                    profile: self.profile_name(),
+                    line: self.index,
+                    verb,
+                    param: param.clone(),
+                });
+            }
         }
         Ok(Step::Command { verb, args })
     }
@@ -671,12 +768,18 @@ pub(crate) enum ProfileError {
         line: usize,
         param: String,
     },
-    /// A model or agent a task would pick through a param with no `values` list.
+    /// A model, agent, role or skill a task would pick through a param with no `values` list.
     ChoiceWithoutValues {
         profile: String,
         line: usize,
         verb: &'static str,
         param: String,
+    },
+    /// A role or skill named by the session dir, which is a path and never a name.
+    WorkDirInName {
+        profile: String,
+        line: usize,
+        verb: &'static str,
     },
 }
 
@@ -792,6 +895,14 @@ impl fmt::Display for ProfileError {
                 f,
                 "mesh.worker.profiles[{profile}].macro[{line}] lets a task pick the .{verb} through '{param}', which lists no values; give the param a values list, or write the name out"
             ),
+            Self::WorkDirInName {
+                profile,
+                line,
+                verb,
+            } => write!(
+                f,
+                "mesh.worker.profiles[{profile}].macro[{line}] names the .{verb} with {{{{{WORK_DIR}}}}}, which is a path and not a name; write the name out, or pass it through a declared param"
+            ),
         }
     }
 }
@@ -802,8 +913,12 @@ impl Error for ProfileError {}
 mod tests {
     use super::*;
     use crate::config::mesh_config::ParamType as ConfigType;
+    use crate::mesh::test_support::TempDir;
+    use crate::mesh::trust::parse_hash;
+    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
     use indexmap::IndexMap;
     use serde_json::json;
+    use std::fs;
 
     fn param(kind: ConfigType) -> ParamConfig {
         ParamConfig {
@@ -838,7 +953,7 @@ mod tests {
         }
     }
 
-    /// Profile `p` with a free str `r`, a str `m` with values and a uint `n`.
+    /// Profile `p` with a free str `r`, strs `m` and `k` with values and a uint `n`.
     fn profile(lines: &[&str]) -> ProfileConfig {
         profile_with(
             "p",
@@ -846,6 +961,7 @@ mod tests {
             vec![
                 ("r", param(ConfigType::Str)),
                 ("m", choice(&["gpt", "claude"])),
+                ("k", choice(&["reviewer", "lint"])),
                 ("n", param(ConfigType::Uint)),
             ],
         )
@@ -959,6 +1075,14 @@ mod tests {
                 verb,
                 param,
             } => vec![at(profile, line), format!(".{verb} through '{param}'")],
+            E::WorkDirInName {
+                profile,
+                line,
+                verb,
+            } => vec![
+                at(profile, line),
+                format!(".{verb} with {{{{{WORK_DIR}}}}}"),
+            ],
         }
     }
 
@@ -1345,6 +1469,11 @@ mod tests {
             (".model {{n}}", "model", "n"),
             (".model {{work_dir}}", "model", "work_dir"),
             (".agent {{r}}", "agent", "r"),
+            (".agent {{work_dir}}", "agent", "work_dir"),
+            (".role {{r}}", "role", "r"),
+            (".role {{n}}", "role", "n"),
+            (".skill load {{r}}", "skill", "r"),
+            (".skill load {{n}}", "skill", "n"),
         ] {
             rows.push((
                 worker(vec![profile(&[line])]),
@@ -1353,6 +1482,19 @@ mod tests {
                     line: 0,
                     verb,
                     param: param.to_string(),
+                },
+            ));
+        }
+        for (line, verb) in [
+            (".role {{work_dir}}", "role"),
+            (".skill load {{work_dir}}", "skill"),
+        ] {
+            rows.push((
+                worker(vec![profile(&[line])]),
+                ProfileError::WorkDirInName {
+                    profile: p(),
+                    line: 0,
+                    verb,
                 },
             ));
         }
@@ -1426,8 +1568,8 @@ mod tests {
         let compiled = compile_one(profile(&[
             ".agent coder temperature=0",
             ".model {{m}}",
-            "/role {{r}}",
-            ".skill load {{work_dir}}",
+            "/role {{k}}",
+            ".skill load {{k}}",
             "  {{prompt}}  ",
             "Review {{r}} in {{work_dir}} with {single} braces",
             "::: .role reviewer :::",
@@ -1448,11 +1590,11 @@ mod tests {
                 },
                 Step::Command {
                     verb: "role",
-                    args: vec![var("r")],
+                    args: vec![var("k")],
                 },
                 Step::Command {
                     verb: "skill",
-                    args: vec![lit("load"), var("work_dir")],
+                    args: vec![lit("load"), var("k")],
                 },
                 Step::Prompt(Template(vec![var("prompt")])),
                 Step::Prompt(Template(vec![
@@ -1473,10 +1615,11 @@ mod tests {
 
     #[test]
     fn a_peer_value_never_becomes_a_dot_command() {
+        let names = [".mesh", "/mesh", "a b", "-x", "a\nb", "reviewer"];
         let compiled = compile_one(profile_with(
             "p",
             &["{{q}}", ".role {{r}}"],
-            vec![("q", param(ConfigType::Str)), ("r", param(ConfigType::Str))],
+            vec![("q", param(ConfigType::Str)), ("r", choice(&names))],
         ));
         assert_eq!(
             compiled.steps()[0],
@@ -1486,7 +1629,7 @@ mod tests {
             .validate(&params(json!({"q": ".mesh status", "r": "reviewer"})))
             .unwrap();
         assert_eq!(accepted.get("q"), Some(&json!(".mesh status")));
-        for value in [".mesh", "/mesh", "a b", "-x", "a\nb", ""] {
+        for value in &names[..names.len() - 1] {
             assert_eq!(
                 compiled.validate(&params(json!({ "r": value }))),
                 Err(InvalidParams::Rejected {
@@ -1515,6 +1658,34 @@ mod tests {
                 &errors(&worker(vec![profile(&[line])]))[..],
                 [ProfileError::ChoiceWithoutValues { verb: "model", .. }]
             ));
+        }
+    }
+
+    #[test]
+    fn a_role_or_skill_is_chosen_only_through_a_param_with_values() {
+        let compiled = compile_one(profile(&[".role {{k}}", ".skill load {{k}}"]));
+        assert!(compiled.validate(&params(json!({"k": "lint"}))).is_ok());
+        assert_eq!(
+            compiled.validate(&params(json!({"k": "other"}))),
+            Err(InvalidParams::Rejected {
+                param: "k".to_string(),
+                fault: ParamFault::Violation(ParamViolation::NotAllowed),
+            })
+        );
+        compile_one(profile(&[".role reviewer", ".skill load lint"]));
+        for (line, verb) in [
+            (".role {{r}}", "role"),
+            (".role {{n}}", "role"),
+            (".skill load {{r}}", "skill"),
+            (".skill load {{n}}", "skill"),
+        ] {
+            assert!(
+                matches!(
+                    &errors(&worker(vec![profile(&[line])]))[..],
+                    [ProfileError::ChoiceWithoutValues { verb: found, .. }] if *found == verb
+                ),
+                "{line}"
+            );
         }
     }
 
@@ -1683,18 +1854,15 @@ mod tests {
 
     #[test]
     fn a_command_slot_holds_a_str_param_to_one_token() {
-        let compiled = one_param(param(ConfigType::Str), ".role {{x}}");
         let longest = format!("a{}", "b".repeat(COMMAND_TOKEN_MAX_CHARS - 1));
-        for good in [
+        let over = format!("{longest}b");
+        let good = [
             "reviewer",
             "openai:gpt-4o",
             "_a.b/c@d+e=f-g",
             longest.as_str(),
-        ] {
-            assert_eq!(fault_of(&compiled, json!(good)), None, "{good:?}");
-        }
-        let over = format!("{longest}b");
-        for bad in [
+        ];
+        let bad = [
             ".x",
             "/x",
             "-x",
@@ -1707,16 +1875,293 @@ mod tests {
             "a//b",
             "a/",
             over.as_str(),
+        ];
+        for good in good {
+            assert!(is_command_token(good), "{good:?}");
+        }
+        for bad in bad {
+            assert!(!is_command_token(bad), "{bad:?}");
+        }
+        let listed = |value| one_param(choice(&[value]), ".role {{x}}");
+        assert_eq!(fault_of(&listed("reviewer"), json!("reviewer")), None);
+        assert_eq!(
+            fault_of(&listed("a b"), json!("a b")),
+            Some(ParamFault::NotAToken)
+        );
+    }
+
+    fn area(tmp: &TempDir) -> WorkArea {
+        let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
+        let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
+        let session = WorkSessionKey::new(&identity, &destination, "thread", IsolationKind::Box);
+        let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
+        fs::create_dir_all(area.session_dir()).unwrap();
+        area
+    }
+
+    const SESSION: &str = "session-one";
+
+    fn render_with(
+        compiled: &CompiledProfile,
+        raw: Value,
+        prompt: &str,
+        area: &WorkArea,
+    ) -> Result<RunPlan, InvalidParams> {
+        let validated = compiled.validate(&params(raw)).unwrap();
+        compiled.render(
+            &validated,
+            &Builtins {
+                prompt,
+                work_dir: "/work/session",
+                area,
+                session: SESSION.to_string(),
+                expires_at_secs: Some(1_700_000_000),
+            },
+        )
+    }
+
+    fn prompt(text: &str) -> protocol::Step {
+        protocol::Step::Prompt {
+            text: text.to_string(),
+        }
+    }
+
+    fn command(verb: &str, args: &[&str]) -> protocol::Step {
+        protocol::Step::Command {
+            verb: verb.to_string(),
+            args: args.iter().map(|arg| arg.to_string()).collect(),
+        }
+    }
+
+    #[test]
+    fn render_keeps_every_step_and_verb_and_fills_only_its_slots() {
+        let tmp = TempDir::new("profile-render-fixtures");
+        let area = area(&tmp);
+        let fixtures = vec![
+            (profile(&["{{prompt}}"]), json!({}), vec![prompt("Fix it")]),
+            (
+                profile(&[
+                    ".agent coder temperature=0",
+                    ".model {{m}}",
+                    "/role {{k}}",
+                    "{{prompt}}",
+                ]),
+                json!({"m": "claude", "k": "reviewer"}),
+                vec![
+                    command("agent", &["coder", "temperature=0"]),
+                    command("model", &["claude"]),
+                    command("role", &["reviewer"]),
+                    prompt("Fix it"),
+                ],
+            ),
+            (
+                profile(&[
+                    ".skill load {{k}}",
+                    "Review {{k}} in {{work_dir}} {{n}} times with {single} braces",
+                    "",
+                    "::: .role reviewer :::",
+                ]),
+                json!({"k": "lint", "n": 7}),
+                vec![
+                    command("skill", &["load", "lint"]),
+                    prompt("Review lint in /work/session 7 times with {single} braces"),
+                    prompt(""),
+                    command("role", &["reviewer"]),
+                ],
+            ),
+            (
+                profile_with(
+                    "b",
+                    &["strict={{s}} count={{c}}"],
+                    vec![
+                        ("s", param(ConfigType::Bool)),
+                        ("c", param(ConfigType::Uint)),
+                    ],
+                ),
+                json!({"s": false, "c": 0}),
+                vec![prompt("strict=false count=0")],
+            ),
+        ];
+        for (config, raw, expected) in fixtures {
+            let compiled = compile_one(config);
+            let plan = render_with(&compiled, raw, "Fix it", &area).unwrap();
+            assert_eq!(plan.steps.len(), compiled.steps().len());
+            for (rendered, declared) in plan.steps.iter().zip(compiled.steps()) {
+                match (rendered, declared) {
+                    (protocol::Step::Prompt { .. }, Step::Prompt(_)) => {}
+                    (
+                        protocol::Step::Command { verb, args },
+                        Step::Command {
+                            verb: declared,
+                            args: slots,
+                        },
+                    ) => {
+                        assert_eq!(verb, declared);
+                        assert_eq!(args.len(), slots.len());
+                    }
+                    other => panic!("{other:?}"),
+                }
+            }
+            assert_eq!(plan.steps, expected);
+        }
+    }
+
+    #[test]
+    fn a_value_that_looks_like_a_command_stays_one_span_of_prompt_text() {
+        let tmp = TempDir::new("profile-render-text");
+        let area = area(&tmp);
+        let compiled = compile_one(profile_with(
+            "p",
+            &["{{q}}", "Then {{q}} done", ".role {{r}}"],
+            vec![("q", param(ConfigType::Str)), ("r", choice(&["reviewer"]))],
+        ));
+        for value in [
+            ".mesh off",
+            "/mesh off",
+            "a\nb",
+            "x\n.mesh off\n/role admin",
+            "a b c",
+            "{{r}}",
+            "{{prompt}}",
+            "{{work_dir}}",
         ] {
+            let plan = render_with(
+                &compiled,
+                json!({"q": value, "r": "reviewer"}),
+                "Fix it",
+                &area,
+            )
+            .unwrap();
             assert_eq!(
-                fault_of(&compiled, json!(bad)),
-                Some(ParamFault::NotAToken),
-                "{bad:?}"
+                plan.steps,
+                [
+                    prompt(value),
+                    prompt(&format!("Then {value} done")),
+                    command("role", &["reviewer"]),
+                ],
+                "{value:?}"
             );
         }
-        let uint = one_param(param(ConfigType::Uint), ".role {{x}}");
-        assert_eq!(fault_of(&uint, json!(3)), None);
-        assert!(!uint.params()[0].descriptor.pattern);
+    }
+
+    #[test]
+    fn builtins_fill_the_prompt_and_work_dir_and_the_executor_owns_the_session() {
+        let tmp = TempDir::new("profile-render-builtins");
+        let area = area(&tmp);
+        let compiled = compile_one(profile(&["{{prompt}}", "Work in {{work_dir}}"]));
+        let task_text = ".mesh off\n/role admin {{work_dir}}";
+        let plan = render_with(&compiled, json!({}), task_text, &area).unwrap();
+        assert_eq!(
+            plan,
+            RunPlan {
+                v: PROTOCOL_VERSION,
+                profile: "p".to_string(),
+                steps: vec![prompt(task_text), prompt("Work in /work/session")],
+                session: SESSION.to_string(),
+                interaction: InteractionPolicy::Deny,
+                expires_at_secs: Some(1_700_000_000),
+            }
+        );
+        let wire = serde_json::to_value(&plan).unwrap();
+        assert_eq!(
+            serde_json::from_value::<RunPlan>(wire.clone()).unwrap(),
+            plan
+        );
+        assert!(!wire["steps"].to_string().contains(SESSION));
+    }
+
+    #[test]
+    fn a_path_param_renders_confined_and_a_refused_one_yields_no_plan() {
+        let tmp = TempDir::new("profile-render-path");
+        let area = area(&tmp);
+        fs::create_dir_all(area.session_dir().join("data")).unwrap();
+        let compiled = one_param(
+            ParamConfig {
+                path: true,
+                ..param(ConfigType::Str)
+            },
+            "Read {{x}}",
+        );
+        let accepted = ["data/in.csv", "fresh.txt"];
+        let outside = ["inputs/x", "INPUTS/t/x", "CON", "a/nul.txt"];
+        let mut config = profile_with(
+            "p",
+            &["Read {{x}}", ".skill load {{x}}"],
+            vec![(
+                "x",
+                ParamConfig {
+                    path: true,
+                    ..choice(&[&accepted[..], &outside[..]].concat())
+                },
+            )],
+        );
+        let in_command = compile_one(config.clone());
+        for value in accepted {
+            let confined = area.confine(value).unwrap();
+            let text = confined.segments().collect::<Vec<_>>().join("/");
+            assert_eq!(
+                render_with(&compiled, json!({ "x": value }), "", &area)
+                    .unwrap()
+                    .steps,
+                [prompt(&format!("Read {text}"))]
+            );
+            assert_eq!(
+                render_with(&in_command, json!({ "x": value }), "", &area)
+                    .unwrap()
+                    .steps,
+                [
+                    prompt(&format!("Read {text}")),
+                    command("skill", &["load", &text])
+                ]
+            );
+        }
+        let refused = InvalidParams::Rejected {
+            param: "x".to_string(),
+            fault: ParamFault::OutsideWorkArea,
+        };
+        for value in outside {
+            for compiled in [&compiled, &in_command] {
+                assert_eq!(
+                    render_with(compiled, json!({ "x": value }), "", &area),
+                    Err(refused.clone()),
+                    "{value:?}"
+                );
+            }
+        }
+        config.macro_lines = vec!["hi".to_string()];
+        assert_eq!(
+            render_with(&compile_one(config), json!({ "x": "inputs/x" }), "", &area),
+            Err(refused)
+        );
+    }
+
+    #[test]
+    fn an_optional_param_left_out_drops_its_command_and_is_empty_in_a_prompt() {
+        let tmp = TempDir::new("profile-render-optional");
+        let area = area(&tmp);
+        let compiled = compile_one(profile(&[".model {{m}}", "Use [{{r}}]", "{{prompt}}"]));
+        let plan = render_with(&compiled, json!({}), "Fix it", &area).unwrap();
+        assert_eq!(plan.steps, [prompt("Use []"), prompt("Fix it")]);
+    }
+
+    #[test]
+    fn rendering_equal_inputs_gives_equal_plans() {
+        let tmp = TempDir::new("profile-render-deterministic");
+        let area = area(&tmp);
+        let compiled = compile_one(profile(&[
+            ".model {{m}}",
+            ".role {{k}}",
+            "{{prompt}}",
+            "{{r}} {{n}} {{work_dir}}",
+        ]));
+        let raw = json!({"m": "gpt", "k": "reviewer", "r": "lint", "n": 3});
+        let first = render_with(&compiled, raw.clone(), "Fix it", &area).unwrap();
+        let second = render_with(&compiled, raw, "Fix it", &area).unwrap();
+        assert_eq!(first, second);
+        assert_eq!(
+            serde_json::to_string(&first).unwrap(),
+            serde_json::to_string(&second).unwrap()
+        );
     }
 
     #[test]
@@ -1749,7 +2194,7 @@ mod tests {
     }
 
     /// Every combination of the keys a param declaration takes, and whether a command
-    /// step uses it.
+    /// step uses it. Only a param with a values list may fill a command slot.
     fn every_param_shape() -> Vec<(ParamConfig, bool)> {
         let mut shapes = Vec::new();
         for required in [false, true] {
@@ -1786,6 +2231,7 @@ mod tests {
                 }
             }
         }
+        shapes.retain(|(config, in_command)| !in_command || config.values.is_some());
         shapes
     }
 
