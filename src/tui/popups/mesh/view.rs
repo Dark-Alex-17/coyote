@@ -853,6 +853,17 @@ fn share_with(hash: String, people: &[Person]) -> ShareWith {
     ShareWith::Unknown(hash)
 }
 
+/// Delivers a direct message with id `id` to `app`'s peer inbox, unread by
+/// the user and by the model, for tabs' tests that need a real inbox.
+#[cfg(test)]
+pub(crate) fn deliver_test_message(app: &AppState, id: &str) {
+    app.mesh.peer_inbox().deliver(
+        PeerMessage::fixture()
+            .with_content(format!("content of {id}"))
+            .with_message_id(id.repeat(16)),
+    );
+}
+
 #[cfg(test)]
 mod live_tests;
 

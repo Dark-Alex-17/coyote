@@ -8,25 +8,38 @@ pub(super) mod requests;
 pub(super) mod sent;
 pub(super) mod shares;
 
-use super::Tab;
 use super::actions::{ActionSpec, Target};
 use super::dialogs::OpenModal;
-use super::tree::{Item, RowKey, Tree};
+use super::tree::{Item, Tone, Tree};
 use super::view::MeshView;
+use super::{ON_HINTS, Tab};
 use crate::tui::popups::kit::detail::DetailPane;
+use crate::tui::popups::kit::frame::HintLadder;
+use crate::tui::popups::run::CoreJob;
 use crate::tui::popups::{PopupCx, PopupOutcome};
+use ratatui::style::Style;
 use std::time::SystemTime;
 
 /// What the frame asks a tab for, one static per tab.
 pub(super) struct TabSpec {
     pub(super) actions: fn() -> &'static [ActionSpec],
     pub(super) rows: Rows,
-    /// The reading pane for a row, read against the time the view was read;
-    /// `None` shows the row's text alone.
-    pub(super) detail: fn(&MeshView, &RowKey, SystemTime) -> Option<DetailPane>,
-    /// The dialog Enter opens on a row with nothing to fold.
-    pub(super) on_enter: fn(&Target<'_>) -> Option<OpenModal>,
+    /// The frame's hint row while the list has the keys.
+    pub(super) hints: HintLadder<'static>,
+    /// The reading pane for the highlighted row, its pieces coloured by the
+    /// style the area gives each `Tone`; `None` shows the row's text alone.
+    pub(super) detail: fn(&Target<'_>, &dyn Fn(Tone) -> Style) -> Option<DetailPane>,
+    /// What Enter does on a row with nothing to fold, besides giving the
+    /// reading pane the keys.
+    pub(super) on_enter: fn(&Target<'_>) -> Option<Enter>,
     pub(super) on_tick: fn(&PopupCx) -> PopupOutcome,
+}
+
+pub(super) enum Enter {
+    /// Opens a dialog over the tab.
+    Modal(OpenModal),
+    /// Runs a core, as a table action's job runs.
+    Run(CoreJob),
 }
 
 /// How a tab builds its tree.
@@ -50,7 +63,8 @@ impl TabSpec {
             items: |_| Vec::new(),
             only_with_items: false,
         },
-        detail: |_, _, _| None,
+        hints: ON_HINTS,
+        detail: |_, _| None,
         on_enter: |_| None,
         on_tick: |_| PopupOutcome::None,
     };
