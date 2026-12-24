@@ -297,6 +297,28 @@ pub(crate) async fn perform(paths: &RunsPaths, action: RunsAction) -> Result<Act
     }
 }
 
+/// Every run and group as the daemon sees them now, starting it when it is down.
+pub(crate) async fn snapshot(paths: &RunsPaths) -> Result<RunsSnapshot> {
+    Engine::connect_or_start(paths).await?.snapshot().await
+}
+
+/// The environment the daemon holds for run `id`, as its wrapper will receive it.
+#[cfg(test)]
+pub(crate) async fn task_envs(paths: &RunsPaths, id: RunId) -> Result<HashMap<String, String>> {
+    Engine::connect(paths).await?.task_envs(id).await
+}
+
+/// Queues `command` as run `spec.run_id` with no record or submit checks, for tests
+/// that need a real child without the coyote wrapper.
+#[cfg(test)]
+pub(crate) async fn add_command(paths: &RunsPaths, spec: AddSpec, command: &str) -> Result<()> {
+    Engine::connect(paths)
+        .await?
+        .add_with_command(spec, command)
+        .await
+        .map(drop)
+}
+
 async fn submit(paths: &RunsPaths, request: SubmitRequest) -> Result<ActionReport> {
     let report = match queue_run(paths, request, None).await? {
         Ok((record, snapshot)) => ActionReport {

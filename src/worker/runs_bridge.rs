@@ -10,8 +10,7 @@
 use crate::hooks::HookEvent;
 use crate::mesh::request::short;
 use crate::mesh::work::isolation::Isolation;
-use crate::runs::actions::{ActionReport, OutcomeKind, RunsAction, groups, perform};
-use crate::runs::engine::Engine;
+use crate::runs::actions::{self, ActionReport, OutcomeKind, RunsAction, groups, perform};
 use crate::runs::model::{RunId, RunRecord, RunStatus, RunsSnapshot};
 use crate::runs::paths::RunsPaths;
 use crate::runs::records::{self, WorkerRunTag};
@@ -215,7 +214,7 @@ fn messages(report: &ActionReport) -> String {
 }
 
 pub(crate) async fn snapshot(paths: &RunsPaths) -> Result<RunsSnapshot> {
-    Engine::connect_or_start(paths).await?.snapshot().await
+    actions::snapshot(paths).await
 }
 
 #[derive(Debug)]
@@ -397,12 +396,23 @@ mod tests {
     /// test binary as its wrapper.
     async fn submit_paused(paths: &RunsPaths, root: &Path) -> RunId {
         ensure_group(paths, &identity(), 1).await.unwrap();
-        Engine::connect(paths)
-            .await
-            .unwrap()
-            .pause_group(&requester_group(&identity()))
-            .await
-            .unwrap();
+        let paused = perform(
+            paths,
+            RunsAction::Pause {
+                ids: Vec::new(),
+                group: Some(requester_group(&identity())),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            paused
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.kind == OutcomeKind::Ok),
+            "{:?}",
+            messages(&paused)
+        );
         let env = worker_env(&dirs(root), &[]).unwrap();
         submit(paths, &spec(&root.join("session")), env)
             .await
@@ -585,12 +595,7 @@ mod tests {
             records::read_stdin(paths, id).unwrap(),
             Some(spec(&root.path).plan.to_json().unwrap())
         );
-        let envs = Engine::connect(paths)
-            .await
-            .unwrap()
-            .task_envs(id)
-            .await
-            .unwrap();
+        let envs = actions::task_envs(paths, id).await.unwrap();
         let cache = display(paths.dir().parent().unwrap());
         assert_eq!(
             envs,
@@ -817,12 +822,7 @@ mod tests {
             dependencies: Vec::new(),
             cwd: session.path.clone(),
         };
-        Engine::connect(paths)
-            .await
-            .unwrap()
-            .add_with_command(spec, "sleep 30")
-            .await
-            .unwrap();
+        actions::add_command(paths, spec, "sleep 30").await.unwrap();
         let running = wait_for(paths, RunStatus::Running).await;
 
         kill(paths, RunId(1)).await.unwrap();
