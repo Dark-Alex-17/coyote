@@ -552,7 +552,10 @@ mod tests {
     fn a_due_tick_runs_the_job_the_top_pop_up_answers_with() {
         let mut harness = opened(mesh_area());
         let opened_at = harness.app.clock.now();
-        let due = harness.app.popup_tick_deadline().expect("the mesh area is armed");
+        let due = harness
+            .app
+            .popup_tick_deadline()
+            .expect("the mesh area is armed");
         assert_eq!(due, opened_at + Duration::from_secs(5 * 60));
         assert!(harness.app.popup_tick_with(run_line).is_none());
 

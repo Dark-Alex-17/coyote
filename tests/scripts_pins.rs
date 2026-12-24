@@ -2546,10 +2546,7 @@ fn mesh_peer_refuses_a_malformed_step_before_starting_coyote() {
             r#"[{"expect": "x", "timeout_s": 0}]"#,
             "timeout_s must be a positive number",
         ),
-        (
-            r#"[{"sleep_s": 1}]"#,
-            "has none of send, expect or until",
-        ),
+        (r#"[{"sleep_s": 1}]"#, "has none of send, expect or until"),
     ] {
         let (dir, child) = spawn_mesh_peer(steps);
         let out = child.wait_with_output().expect("wait for mesh_peer.py");

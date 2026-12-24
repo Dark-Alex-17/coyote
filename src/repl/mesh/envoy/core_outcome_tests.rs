@@ -130,9 +130,6 @@ async fn with_nothing_remembered_the_forget_core_says_so() {
         .unwrap();
     assert_eq!(
         outcome.text.plain(),
-        format!(
-            "The envoy remembers nothing of user {}.",
-            short(IDENTITY)
-        )
+        format!("The envoy remembers nothing of user {}.", short(IDENTITY))
     );
 }

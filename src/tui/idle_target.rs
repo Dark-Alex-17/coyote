@@ -158,11 +158,12 @@ mod tests {
         );
         assert!(lands_in(&ctx.notification_queue, "asked").await);
 
-        let received = notifier.received();
-        assert_eq!(received.len(), 1);
-        assert!(received[0].is_escalation());
-        assert!(received[0].next_step(CommandPrefix::Dot).is_some());
-        drop(received);
+        {
+            let received = notifier.received();
+            assert_eq!(received.len(), 1);
+            assert!(received[0].is_escalation());
+            assert!(received[0].next_step(CommandPrefix::Dot).is_some());
+        }
         mesh.shutdown(&ctx).await;
     }
 }

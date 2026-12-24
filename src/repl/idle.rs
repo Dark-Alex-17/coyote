@@ -83,15 +83,6 @@ impl IdleHandle {
         }
     }
 
-    fn send(&self, event: IdleEvent) -> Result<(), IdleEvent> {
-        self.tx.try_send(event).map_err(|err| {
-            if matches!(err, TrySendError::Full(_)) {
-                self.overflow.fetch_add(1, Ordering::AcqRel);
-            }
-            err.into_inner()
-        })
-    }
-
     pub(crate) fn overflow(&self) -> usize {
         self.overflow.load(Ordering::Acquire)
     }
@@ -103,13 +94,19 @@ impl IdleSink for IdleHandle {
     }
 
     fn push_marked(&self, note: IdleNotify, mark: NoticeMark) -> Result<(), IdleNotify> {
-        match self.send(IdleEvent::Notify(note, mark)) {
-            Ok(()) => Ok(()),
-            Err(IdleEvent::Notify(note, _)) => Err(note),
-            Err(IdleEvent::SyncNow) => {
-                unreachable!("try_send hands back the event it was given")
-            }
-        }
+        self.tx
+            .try_send(IdleEvent::Notify(note, mark))
+            .map_err(|err| {
+                if matches!(err, TrySendError::Full(_)) {
+                    self.overflow.fetch_add(1, Ordering::AcqRel);
+                }
+                match err.into_inner() {
+                    IdleEvent::Notify(note, _) => note,
+                    IdleEvent::SyncNow => {
+                        unreachable!("try_send hands back the event it was given")
+                    }
+                }
+            })
     }
 
     fn request_sync(&self) {
@@ -1625,19 +1622,25 @@ mod tests {
             escalations() == floods && summarised()
         })
         .await;
-        let received = sink.0.lock();
-        assert!(
-            received
+        {
+            let received = sink.0.lock();
+            assert!(
+                received
+                    .iter()
+                    .filter(|rendered| rendered.is_escalation())
+                    .all(|rendered| rendered.next_step(CommandPrefix::Dot).is_some())
+            );
+            let plain = received
                 .iter()
-                .filter(|rendered| rendered.is_escalation())
-                .all(|rendered| rendered.next_step(CommandPrefix::Dot).is_some())
-        );
-        let plain = received
-            .iter()
-            .filter(|rendered| rendered.source() == Source::Message && !rendered.is_escalation())
-            .count();
-        assert!(plain < floods, "plain lines fold: {plain} of {floods} shown");
-        drop(received);
+                .filter(|rendered| {
+                    rendered.source() == Source::Message && !rendered.is_escalation()
+                })
+                .count();
+            assert!(
+                plain < floods,
+                "plain lines fold: {plain} of {floods} shown"
+            );
+        }
         driver.stop().await;
     }
 
@@ -1653,10 +1656,11 @@ mod tests {
             .expect("queued");
 
         wait_until("the log-only line", || !sink.0.lock().is_empty()).await;
-        let received = sink.0.lock();
-        assert_eq!(received.len(), 1);
-        assert!(received[0].is_log_only());
-        drop(received);
+        {
+            let received = sink.0.lock();
+            assert_eq!(received.len(), 1);
+            assert!(received[0].is_log_only());
+        }
         driver.stop().await;
     }
 

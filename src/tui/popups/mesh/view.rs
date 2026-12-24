@@ -726,7 +726,7 @@ fn requests_of(
         kind: RequestKind::Contact { intro: knock.intro },
     });
     let mut requests: Vec<Request> = inbound.chain(knocks).collect();
-    requests.sort_by(|a, b| b.at.cmp(&a.at));
+    requests.sort_by_key(|request| std::cmp::Reverse(request.at));
     requests
 }
 

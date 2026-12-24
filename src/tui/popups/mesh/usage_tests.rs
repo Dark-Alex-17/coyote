@@ -1,4 +1,4 @@
-//! Usage-pattern probes of the mesh area, written from the screen's
+//! Tests of the mesh area as a user meets it, written from the screen's
 //! promises (its drawn layout and hint rows) and driven through the real
 //! key path the way a user reaches the screen.
 
@@ -191,10 +191,8 @@ fn poisoned() -> MeshView {
         for session in &mut person.sessions {
             bad(&mut session.name);
             if let Some(card) = &mut session.card {
-                for field in [&mut card.objective, &mut card.about] {
-                    if let Some(text) = field {
-                        bad(text);
-                    }
+                for text in [&mut card.objective, &mut card.about].into_iter().flatten() {
+                    bad(text);
                 }
                 if let Some(repo) = &mut card.repo {
                     bad(&mut repo.name);
