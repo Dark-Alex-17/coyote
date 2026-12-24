@@ -35,6 +35,7 @@ pub(crate) mod message;
 mod node;
 pub(crate) mod notify;
 mod ordered_snapshot;
+pub(crate) mod overview;
 mod peer_facts;
 mod peers;
 pub(crate) mod pending;
