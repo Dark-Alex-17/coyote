@@ -56,7 +56,18 @@ pub(super) fn run(run: &TaskRun) -> Result<String> {
         },
     };
     let outcome = launch(run, &session_dir, &inner, io::stdin().lock(), now)?;
-    if let Err(err) = write_child_usage(&host_usage(&outcome.usage)) {
+    settle(&outcome, write_child_usage)
+}
+
+/// Records the outcome's usage with `write_usage`, then maps its status to the stage's
+/// stdout line or error. The usage, and so the token debit the runs surfaces show, is
+/// advisory: it is what the inner stage reported in its outcome, which nothing on the
+/// host can check.
+fn settle(
+    outcome: &RunOutcome,
+    write_usage: impl FnOnce(&model::RunUsage) -> Result<()>,
+) -> Result<String> {
+    if let Err(err) = write_usage(&host_usage(&outcome.usage)) {
         error!("{err:#}");
     }
     match outcome.status {
@@ -328,6 +339,9 @@ fn host_usage(usage: &RunUsage) -> model::RunUsage {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::trust::parse_hash;
+    use crate::mesh::work::area::WorkArea;
+    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
     use std::collections::BTreeMap;
     use std::ffi::OsStr;
 
@@ -363,6 +377,18 @@ mod tests {
                 .collect();
             assert_eq!(argv, expected);
         }
+    }
+
+    #[test]
+    fn the_outcome_dir_is_the_work_area_outcome_dir() {
+        let identity = parse_hash("0123456789abcdef0123456789abcdef").unwrap();
+        let destination = parse_hash("00112233445566778899aabbccddeeff").unwrap();
+        let session = WorkSessionKey::new(&identity, &destination, "thread", IsolationKind::Box);
+        let area = WorkArea::new(Path::new("/work"), &identity, &session);
+        assert_eq!(
+            outcome_dir(area.session_dir(), &task()),
+            area.outcome_dir(&task())
+        );
     }
 
     #[test]
@@ -452,6 +478,7 @@ mod tests {
     mod spawned {
         use super::*;
         use crate::mesh::test_support::TempDir;
+        use crate::runs::exec::write_usage_for;
         use crate::runs::model::RunId;
         use crate::runs::paths::RunsPaths;
         use crate::runs::records;
@@ -633,7 +660,8 @@ mod tests {
             );
 
             let paths = RunsPaths::under(&fixture.tmp.path);
-            records::write_usage(&paths, RunId(7), &host_usage(&outcome.usage)).unwrap();
+            let line = settle(&outcome, |usage| write_usage_for(&paths, RunId(7), usage)).unwrap();
+            assert_eq!(line, "answered");
             assert_eq!(
                 records::read_usage(&paths, RunId(7)).unwrap(),
                 Some(model::RunUsage {
@@ -794,6 +822,74 @@ mod tests {
             assert_eq!(outcome.status, RunOutcomeStatus::Failed);
             assert_eq!(outcome.content, InvalidParams.to_string());
             assert!(!marker.exists());
+        }
+
+        #[test]
+        fn an_outcome_dir_swapped_for_a_link_during_the_run_is_not_read() {
+            let fixture = Fixture::new("launch-swapped");
+            let outside = fixture.path("outside");
+            let outside_task = outside.join("t1");
+            fs::create_dir_all(&outside_task).unwrap();
+            let planted = answered().to_json().unwrap();
+            fs::write(outside_task.join("outcome.json"), &planted).unwrap();
+            let state_dir = fixture.session.join(RUN_STATE_DIR);
+            for (case, swapped, target) in [
+                ("task dir", fixture.task_dir(), &outside_task),
+                ("run state dir", state_dir.clone(), &outside),
+            ] {
+                let exe = fixture.stub(&format!(
+                    "cat > /dev/null\nrm -rf {swapped}\nln -s {target} {swapped}",
+                    swapped = quoted(&swapped),
+                    target = quoted(target),
+                ));
+
+                let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
+
+                assert_unread_by_local(&outcome, case);
+                assert!(is_real_dir(&state_dir), "{case}");
+                assert!(is_real_dir(&fixture.task_dir()), "{case}");
+                assert_eq!(fixture.on_disk(), outcome, "{case}");
+                assert_eq!(
+                    fs::read(outside_task.join("outcome.json")).unwrap(),
+                    planted,
+                    "{case}"
+                );
+            }
+        }
+
+        /// The outcome dir is new for each run, so an outcome in it can only come from the
+        /// inner stage, whatever its exit code.
+        #[test]
+        fn an_answered_outcome_stands_when_the_inner_stage_then_exits_non_zero() {
+            let fixture = Fixture::new("launch-exit");
+            let source = fixture.path("answer.json");
+            fs::write(&source, answered().to_json().unwrap()).unwrap();
+            let exe = fixture.stub(&format!(
+                "cat > /dev/null\ncp {} {}\nexit 3",
+                quoted(&source),
+                quoted(&fixture.outcome_file())
+            ));
+
+            let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
+
+            assert_eq!(outcome, answered());
+        }
+
+        #[test]
+        fn a_failed_outcome_is_an_error_after_its_usage_is_written() {
+            let tmp = TempDir::new("launch-settle-failed");
+            let paths = RunsPaths::under(&tmp.path);
+
+            let err = settle(&failed("no".to_string()), |usage| {
+                write_usage_for(&paths, RunId(7), usage)
+            })
+            .unwrap_err();
+
+            assert_eq!(err.to_string(), "The worker run failed; its outcome says why.");
+            assert_eq!(
+                records::read_usage(&paths, RunId(7)).unwrap(),
+                Some(model::RunUsage::default())
+            );
         }
     }
 }

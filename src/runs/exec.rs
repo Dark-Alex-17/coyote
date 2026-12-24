@@ -68,7 +68,11 @@ pub(crate) fn write_child_usage(usage: &RunUsage) -> Result<()> {
     let Some(&id) = RUN_CHILD_OF.get() else {
         return Ok(());
     };
-    records::write_usage(&RunsPaths::resolve(), id, usage)
+    write_usage_for(&RunsPaths::resolve(), id, usage)
+}
+
+pub(crate) fn write_usage_for(paths: &RunsPaths, id: RunId, usage: &RunUsage) -> Result<()> {
+    records::write_usage(paths, id, usage)
         .with_context(|| format!("Failed to write the usage of run {id}"))
 }
 

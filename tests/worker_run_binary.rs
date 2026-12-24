@@ -6,7 +6,7 @@
 mod support;
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -65,7 +65,11 @@ impl Sandbox {
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        // A child that fails before reading all of stdin closes the pipe; its own
+        // output is the failure worth reporting.
+        if let Err(err) = child.stdin.take().unwrap().write_all(stdin) {
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        }
         child.wait_with_output().unwrap()
     }
 

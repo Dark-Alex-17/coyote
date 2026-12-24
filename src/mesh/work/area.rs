@@ -140,7 +140,7 @@ impl WorkArea {
             .is_some_and(is_reserved_name)
     }
 
-    /// `confine_in` this area's session dir.
+    /// Confines `param` within this area's session dir; see `confine_in`.
     pub(crate) fn confine(&self, param: &str) -> Result<WirePath, InvalidParams> {
         confine_in(&self.session_dir, param)
     }
