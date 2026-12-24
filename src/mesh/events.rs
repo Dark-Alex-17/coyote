@@ -9,10 +9,12 @@ use crate::hooks::HookEvent;
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::knock::KnockVia;
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
+use crate::mesh::limits::RefusalReason;
 use crate::mesh::message::{BulletinTally, PEER_TITLE_MAX_CHARS, PeerKind, PeerVia};
 use crate::mesh::peers::PeerChange;
 use crate::mesh::protocol::Compatibility;
 use crate::mesh::trust::{RevokeReason, Tier, TrustGranted, TrustObserver, TrustRevoked};
+use crate::mesh::work::fields::{FailureReason, SessionFlag};
 use crate::mesh::{canonical_hash, display_text};
 
 use arc_swap::ArcSwapOption;
@@ -186,6 +188,62 @@ pub(crate) enum MeshEvent {
         access_id: String,
         decision: AccessDecision,
     },
+    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    TaskReceived {
+        id: String,
+        identity: String,
+        destination: String,
+        expires_at_secs: Option<u64>,
+        queue_depth: usize,
+    },
+    /// `profile` is always the owner-configured profile name the task matched, never the
+    /// string the peer asked for.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    TaskAccepted {
+        id: String,
+        identity: String,
+        destination: String,
+        profile: String,
+        session: SessionFlag,
+        queue_depth: usize,
+    },
+    /// `profile` is `None` when no configured profile matched.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    TaskRefused {
+        id: String,
+        identity: String,
+        destination: String,
+        profile: Option<String>,
+        reason: RefusalReason,
+    },
+    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    TaskStarted {
+        id: String,
+        identity: String,
+        destination: String,
+        profile: String,
+        session: SessionFlag,
+    },
+    /// `failure` is `None` when the task answered.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    TaskFinished {
+        id: String,
+        identity: String,
+        destination: String,
+        profile: String,
+        failure: Option<FailureReason>,
+        duration_ms: u64,
+        tokens: u64,
+    },
+    /// `duration_ms` is `None` when the task was cancelled before it started.
+    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    TaskCancelled {
+        id: String,
+        identity: String,
+        destination: String,
+        profile: String,
+        duration_ms: Option<u64>,
+    },
 }
 
 const INSTANCE_ID: &str = "COYOTE_MESH_INSTANCE_ID";
@@ -224,6 +282,16 @@ const HASH_PREFIX: &str = "COYOTE_MESH_HASH_PREFIX";
 const ACCESS_ID: &str = "COYOTE_MESH_ACCESS_ID";
 const PATH_COUNT: &str = "COYOTE_MESH_PATH_COUNT";
 const DECISION: &str = "COYOTE_MESH_DECISION";
+const TASK_ID: &str = "COYOTE_MESH_TASK_ID";
+const TASK_PROFILE: &str = "COYOTE_MESH_TASK_PROFILE";
+const TASK_SESSION: &str = "COYOTE_MESH_TASK_SESSION";
+const TASK_EXPIRES_AT_SECS: &str = "COYOTE_MESH_TASK_EXPIRES_AT_SECS";
+const QUEUE_DEPTH: &str = "COYOTE_MESH_QUEUE_DEPTH";
+const TASK_REFUSAL: &str = "COYOTE_MESH_TASK_REFUSAL";
+const TASK_OUTCOME: &str = "COYOTE_MESH_TASK_OUTCOME";
+const TASK_FAILURE: &str = "COYOTE_MESH_TASK_FAILURE";
+const TASK_DURATION_MS: &str = "COYOTE_MESH_TASK_DURATION_MS";
+const TASK_TOKENS: &str = "COYOTE_MESH_TASK_TOKENS";
 
 const ERROR_MAX_CHARS: usize = 512;
 
@@ -323,6 +391,70 @@ pub(crate) const MESH_HOOK_ENVS: &[(HookEvent, &[&str])] = &[
         HookEvent::MeshAccessDecided,
         &[PEER_IDENTITY, PEER_DESTINATION, ACCESS_ID, DECISION],
     ),
+    (
+        HookEvent::MeshTaskReceived,
+        &[
+            TASK_ID,
+            PEER_IDENTITY,
+            PEER_DESTINATION,
+            TASK_EXPIRES_AT_SECS,
+            QUEUE_DEPTH,
+        ],
+    ),
+    (
+        HookEvent::MeshTaskAccepted,
+        &[
+            TASK_ID,
+            PEER_IDENTITY,
+            PEER_DESTINATION,
+            TASK_PROFILE,
+            TASK_SESSION,
+            QUEUE_DEPTH,
+        ],
+    ),
+    (
+        HookEvent::MeshTaskRefused,
+        &[
+            TASK_ID,
+            PEER_IDENTITY,
+            PEER_DESTINATION,
+            TASK_PROFILE,
+            TASK_REFUSAL,
+        ],
+    ),
+    (
+        HookEvent::MeshTaskStarted,
+        &[
+            TASK_ID,
+            PEER_IDENTITY,
+            PEER_DESTINATION,
+            TASK_PROFILE,
+            TASK_SESSION,
+        ],
+    ),
+    (
+        HookEvent::MeshTaskFinished,
+        &[
+            TASK_ID,
+            PEER_IDENTITY,
+            PEER_DESTINATION,
+            TASK_PROFILE,
+            TASK_OUTCOME,
+            TASK_FAILURE,
+            TASK_DURATION_MS,
+            TASK_TOKENS,
+        ],
+    ),
+    (
+        HookEvent::MeshTaskCancelled,
+        &[
+            TASK_ID,
+            PEER_IDENTITY,
+            PEER_DESTINATION,
+            TASK_PROFILE,
+            TASK_DURATION_MS,
+        ],
+    ),
 ];
 
 fn allowed_envs(event: HookEvent) -> &'static [&'static str] {
@@ -363,6 +495,12 @@ fn push_opt(envs: &mut Vec<(&'static str, String)>, key: &'static str, value: Op
     }
 }
 
+fn push_task(envs: &mut Vec<(&'static str, String)>, id: &str, identity: &str, destination: &str) {
+    envs.push((TASK_ID, id.to_string()));
+    envs.push((PEER_IDENTITY, identity.to_string()));
+    envs.push((PEER_DESTINATION, destination.to_string()));
+}
+
 impl MeshEvent {
     pub(crate) fn hook_event(&self) -> HookEvent {
         match self {
@@ -381,6 +519,12 @@ impl MeshEvent {
             Self::FetchServed { .. } => HookEvent::MeshFetchServed,
             Self::AccessRequested { .. } => HookEvent::MeshAccessRequested,
             Self::AccessDecided { .. } => HookEvent::MeshAccessDecided,
+            Self::TaskReceived { .. } => HookEvent::MeshTaskReceived,
+            Self::TaskAccepted { .. } => HookEvent::MeshTaskAccepted,
+            Self::TaskRefused { .. } => HookEvent::MeshTaskRefused,
+            Self::TaskStarted { .. } => HookEvent::MeshTaskStarted,
+            Self::TaskFinished { .. } => HookEvent::MeshTaskFinished,
+            Self::TaskCancelled { .. } => HookEvent::MeshTaskCancelled,
         }
     }
 
@@ -585,6 +729,96 @@ impl MeshEvent {
                 envs.push((ACCESS_ID, access_id.clone()));
                 envs.push((DECISION, decision.wire_name().to_string()));
             }
+            Self::TaskReceived {
+                id,
+                identity,
+                destination,
+                expires_at_secs,
+                queue_depth,
+            } => {
+                push_task(&mut envs, id, identity, destination);
+                push_opt(
+                    &mut envs,
+                    TASK_EXPIRES_AT_SECS,
+                    expires_at_secs.map(|secs| secs.to_string()),
+                );
+                envs.push((QUEUE_DEPTH, queue_depth.to_string()));
+            }
+            Self::TaskAccepted {
+                id,
+                identity,
+                destination,
+                profile,
+                session,
+                queue_depth,
+            } => {
+                push_task(&mut envs, id, identity, destination);
+                envs.push((TASK_PROFILE, profile.clone()));
+                envs.push((TASK_SESSION, session.as_str().to_string()));
+                envs.push((QUEUE_DEPTH, queue_depth.to_string()));
+            }
+            Self::TaskRefused {
+                id,
+                identity,
+                destination,
+                profile,
+                reason,
+            } => {
+                push_task(&mut envs, id, identity, destination);
+                push_opt(&mut envs, TASK_PROFILE, profile.clone());
+                envs.push((TASK_REFUSAL, reason.as_str().to_string()));
+            }
+            Self::TaskStarted {
+                id,
+                identity,
+                destination,
+                profile,
+                session,
+            } => {
+                push_task(&mut envs, id, identity, destination);
+                envs.push((TASK_PROFILE, profile.clone()));
+                envs.push((TASK_SESSION, session.as_str().to_string()));
+            }
+            Self::TaskFinished {
+                id,
+                identity,
+                destination,
+                profile,
+                failure,
+                duration_ms,
+                tokens,
+            } => {
+                push_task(&mut envs, id, identity, destination);
+                envs.push((TASK_PROFILE, profile.clone()));
+                let outcome = if failure.is_some() {
+                    "failed"
+                } else {
+                    "answered"
+                };
+                envs.push((TASK_OUTCOME, outcome.to_string()));
+                push_opt(
+                    &mut envs,
+                    TASK_FAILURE,
+                    failure.map(|failure| failure.as_str().to_string()),
+                );
+                envs.push((TASK_DURATION_MS, duration_ms.to_string()));
+                envs.push((TASK_TOKENS, tokens.to_string()));
+            }
+            Self::TaskCancelled {
+                id,
+                identity,
+                destination,
+                profile,
+                duration_ms,
+            } => {
+                push_task(&mut envs, id, identity, destination);
+                envs.push((TASK_PROFILE, profile.clone()));
+                push_opt(
+                    &mut envs,
+                    TASK_DURATION_MS,
+                    duration_ms.map(|ms| ms.to_string()),
+                );
+            }
         }
         envs
     }
@@ -784,6 +1018,51 @@ mod tests {
                 access_id: "a-1".to_string(),
                 decision: AccessDecision::Granted,
             },
+            MeshEvent::TaskReceived {
+                id: "t-1".to_string(),
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                expires_at_secs: Some(1_700_000_000),
+                queue_depth: 2,
+            },
+            MeshEvent::TaskAccepted {
+                id: "t-1".to_string(),
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                profile: "review".to_string(),
+                session: SessionFlag::Resumed,
+                queue_depth: 1,
+            },
+            MeshEvent::TaskRefused {
+                id: "t-2".to_string(),
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                profile: Some("review".to_string()),
+                reason: RefusalReason::WorkQueueFull,
+            },
+            MeshEvent::TaskStarted {
+                id: "t-1".to_string(),
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                profile: "review".to_string(),
+                session: SessionFlag::Fresh,
+            },
+            MeshEvent::TaskFinished {
+                id: "t-1".to_string(),
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                profile: "review".to_string(),
+                failure: Some(FailureReason::RunTimeout),
+                duration_ms: 1_500,
+                tokens: 900,
+            },
+            MeshEvent::TaskCancelled {
+                id: "t-3".to_string(),
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                profile: "review".to_string(),
+                duration_ms: Some(250),
+            },
         ]
     }
 
@@ -796,7 +1075,7 @@ mod tests {
         let identity = PrivateIdentity::from_private_key_bytes(&[9u8; 64]).unwrap();
         let fixtures = fixtures(&identity);
         assert_eq!(fixtures.len(), MESH_HOOK_ENVS.len());
-        assert_eq!(fixtures.len(), 15);
+        assert_eq!(fixtures.len(), 21);
 
         let mut seen = BTreeSet::new();
         for event in &fixtures {
@@ -856,6 +1135,143 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn task_events_set_exactly_their_keys_and_none_names_task_content() {
+        let identity = PrivateIdentity::from_private_key_bytes(&[9u8; 64]).unwrap();
+        let common = [
+            "COYOTE_MESH_TASK_ID",
+            "COYOTE_MESH_PEER_IDENTITY",
+            "COYOTE_MESH_PEER_DESTINATION",
+        ];
+        let expected: [(&str, &[&str]); 6] = [
+            (
+                "mesh.task.received",
+                &[
+                    "COYOTE_MESH_TASK_EXPIRES_AT_SECS",
+                    "COYOTE_MESH_QUEUE_DEPTH",
+                ],
+            ),
+            (
+                "mesh.task.accepted",
+                &[
+                    "COYOTE_MESH_TASK_PROFILE",
+                    "COYOTE_MESH_TASK_SESSION",
+                    "COYOTE_MESH_QUEUE_DEPTH",
+                ],
+            ),
+            (
+                "mesh.task.refused",
+                &["COYOTE_MESH_TASK_PROFILE", "COYOTE_MESH_TASK_REFUSAL"],
+            ),
+            (
+                "mesh.task.started",
+                &["COYOTE_MESH_TASK_PROFILE", "COYOTE_MESH_TASK_SESSION"],
+            ),
+            (
+                "mesh.task.finished",
+                &[
+                    "COYOTE_MESH_TASK_PROFILE",
+                    "COYOTE_MESH_TASK_OUTCOME",
+                    "COYOTE_MESH_TASK_FAILURE",
+                    "COYOTE_MESH_TASK_DURATION_MS",
+                    "COYOTE_MESH_TASK_TOKENS",
+                ],
+            ),
+            (
+                "mesh.task.cancelled",
+                &["COYOTE_MESH_TASK_PROFILE", "COYOTE_MESH_TASK_DURATION_MS"],
+            ),
+        ];
+        let task_rows: Vec<_> = MESH_HOOK_ENVS
+            .iter()
+            .filter(|(event, _)| event.as_str().starts_with("mesh.task."))
+            .collect();
+        assert_eq!(task_rows.len(), expected.len());
+        for (name, own) in expected {
+            let (event, row) = task_rows
+                .iter()
+                .find(|(event, _)| event.as_str() == name)
+                .unwrap_or_else(|| panic!("{name} has no allow-list row"));
+            let want: BTreeSet<&str> = common.iter().chain(own).copied().collect();
+            let got: BTreeSet<&str> = row.iter().copied().collect();
+            assert_eq!(got, want, "{name}");
+            let fixture = fixtures(&identity)
+                .into_iter()
+                .find(|fixture| fixture.hook_event() == *event)
+                .unwrap();
+            assert_eq!(keys(&fixture.envs()), want, "{name}");
+            for key in row.iter() {
+                for banned in [
+                    "CONTENT", "PARAM", "PATH", "ARTIFACT", "PROGRESS", "TITLE", "TEXT", "OUTPUT",
+                ] {
+                    assert!(!key.contains(banned), "{name} sets {key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn task_events_omit_unset_options() {
+        let envs = MeshEvent::TaskReceived {
+            id: "t-1".to_string(),
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            expires_at_secs: None,
+            queue_depth: 0,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, TASK_EXPIRES_AT_SECS), None);
+        assert_eq!(env_value(&envs, QUEUE_DEPTH), Some("0"));
+
+        let envs = MeshEvent::TaskRefused {
+            id: "t-2".to_string(),
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            profile: None,
+            reason: RefusalReason::NoProfile,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, TASK_PROFILE), None);
+        assert_eq!(env_value(&envs, TASK_REFUSAL), Some("no_profile"));
+
+        let envs = MeshEvent::TaskFinished {
+            id: "t-1".to_string(),
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            profile: "review".to_string(),
+            failure: None,
+            duration_ms: 10,
+            tokens: 20,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, TASK_OUTCOME), Some("answered"));
+        assert_eq!(env_value(&envs, TASK_FAILURE), None);
+
+        let envs = MeshEvent::TaskFinished {
+            id: "t-1".to_string(),
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            profile: "review".to_string(),
+            failure: Some(FailureReason::Cancelled),
+            duration_ms: 10,
+            tokens: 20,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, TASK_OUTCOME), Some("failed"));
+        assert_eq!(env_value(&envs, TASK_FAILURE), Some("cancelled"));
+
+        let envs = MeshEvent::TaskCancelled {
+            id: "t-3".to_string(),
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            profile: "review".to_string(),
+            duration_ms: None,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, TASK_DURATION_MS), None);
+        assert_eq!(env_value(&envs, TASK_PROFILE), Some("review"));
     }
 
     #[test]
