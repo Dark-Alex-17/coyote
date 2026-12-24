@@ -366,6 +366,7 @@ pub(crate) struct MeshRuntime {
     /// `rekey` moves it to the fork's id and destination and `shutdown` removes it.
     instance_row: parking_lot::Mutex<InstanceRow>,
     pub(super) peers: Arc<PeerTable>,
+    pub(super) last_failures: LastFailures,
     propagation_nodes: Arc<PropagationNodeTable>,
     pub(super) configured_propagation_nodes: Arc<ConfiguredPropagationNodes>,
     pub(super) trust: Arc<TrustStore>,
@@ -649,6 +650,7 @@ impl MeshRuntime {
             }),
             instance_row: parking_lot::Mutex::new(instance_row),
             peers,
+            last_failures: LastFailures::default(),
             propagation_nodes,
             configured_propagation_nodes: Arc::new(ConfiguredPropagationNodes::new(
                 config.propagation_node_addresses(),
@@ -1037,6 +1039,12 @@ impl MeshRuntime {
     /// When the background card fetch last asked each session, and which refused it.
     pub(crate) fn card_cadence(&self) -> &CardCadence {
         &self.card_cadence
+    }
+
+    /// How the last direct request to `destination` in this run failed; `None` when none
+    /// has, or the latest was answered.
+    pub(crate) fn last_failure(&self, destination: &str) -> Option<LastFailure> {
+        self.last_failures.get(destination)
     }
 
     /// Where a file fetched from a peer is staged: under the directory
@@ -1842,8 +1850,10 @@ impl MeshRuntime {
             () = self.cancel.cancelled() => Err(RequestError::Shutdown),
             outcome = request => outcome,
         };
+        let now = SystemTime::now();
         note_version_refusal(&self.peers, &dest_hex, path, sent, &outcome);
-        note_recently_seen(&self.peers, &dest_hex, outcome, SystemTime::now())
+        self.last_failures.note(&dest_hex, &outcome, now);
+        note_recently_seen(&self.peers, &dest_hex, outcome, now)
     }
 
     /// `body` in the envelope naming the instance this node speaks for right now, read per

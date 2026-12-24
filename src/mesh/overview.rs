@@ -1,20 +1,19 @@
 //! What bare `.mesh` shows: whether this session is on the mesh, who it is, how it is
 //! connected, what waits on the user and the one command to run next. Typed data only;
 //! the REPL and the TUI render it.
-#![cfg_attr(
-    any(not(test), not(unix)),
-    expect(dead_code, reason = "the overview renderer is the first caller")
-)]
 
 use crate::mesh::peers::PeerRecord;
 use crate::mesh::pending::InboundKind;
 use crate::mesh::trust::{Decision, TrustStore};
-use crate::mesh::{DialAdvice, DialFailure, InterfaceState, InterfaceStatus, MeshSlot, ReadEffort};
+use crate::mesh::{
+    DialAdvice, DialFailure, InterfaceState, InterfaceStatus, MeshSlot, ReadEffort, redact_hashes,
+};
 
-use anyhow::Result;
+use log::warn;
 use std::time::SystemTime;
 
-/// A count of `None` is not known (the mesh is off), unlike `Some(0)`.
+/// A count of `None` is not known (the mesh is off, or its store could not be read),
+/// unlike `Some(0)`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Overview {
     pub(crate) joined: Joined,
@@ -37,9 +36,7 @@ pub(crate) enum Joined {
 pub(crate) struct You {
     pub(crate) user_id: String,
     pub(crate) session_address: String,
-    pub(crate) instance_id: String,
     pub(crate) display_name: Option<String>,
-    pub(crate) person_name: Option<String>,
 }
 
 /// The first interface, as `.mesh status` reads it.
@@ -54,8 +51,8 @@ pub(crate) struct Connection {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PendingRequests {
-    pub(crate) trust: usize,
-    pub(crate) files: usize,
+    pub(crate) trust: Option<usize>,
+    pub(crate) files: Option<usize>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -96,8 +93,8 @@ impl NextStep {
 pub(crate) struct Gathered {
     pub(crate) live: Option<Live>,
     pub(crate) unread: usize,
-    pub(crate) questions: usize,
-    pub(crate) file_requests: usize,
+    pub(crate) questions: Option<usize>,
+    pub(crate) file_requests: Option<usize>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -105,44 +102,54 @@ pub(crate) struct Live {
     pub(crate) you: You,
     pub(crate) interface: Option<InterfaceStatus>,
     pub(crate) lan_sessions: Option<u64>,
-    pub(crate) trust_requests: usize,
+    pub(crate) trust_requests: Option<usize>,
     pub(crate) trusted_online: usize,
 }
 
-pub(crate) async fn overview(slot: &MeshSlot) -> Result<Overview> {
-    Ok(build(gather(slot, SystemTime::now()).await?))
+pub(crate) async fn overview(slot: &MeshSlot) -> Overview {
+    build(gather(slot, SystemTime::now()).await)
 }
 
-/// Reads only; nothing is swept or written. With the mesh off no store is opened.
-pub(crate) async fn gather(slot: &MeshSlot, now: SystemTime) -> Result<Gathered> {
+/// Reads only; nothing is swept or written. With the mesh off no store is opened. A store
+/// that cannot be read leaves its counts unknown, with a warning, and the rest stands.
+pub(crate) async fn gather(slot: &MeshSlot, now: SystemTime) -> Gathered {
     let unread = slot.peer_inbox().human_view().unseen;
     let Some(runtime) = slot.get() else {
-        return Ok(Gathered {
+        return Gathered {
             live: None,
             unread,
-            questions: 0,
-            file_requests: 0,
-        });
+            questions: None,
+            file_requests: None,
+        };
     };
     let inbound = match slot.inbound_store() {
-        Some(store) => store.list(now)?,
-        None => Vec::new(),
+        Some(store) => store
+            .list(now)
+            .inspect_err(|err| unreadable("inbound store", err))
+            .ok(),
+        None => Some(Vec::new()),
     };
-    let of_kind = |kind| inbound.iter().filter(|record| record.kind == kind).count();
+    let of_kind = |kind| {
+        inbound
+            .as_ref()
+            .map(|records| records.iter().filter(|record| record.kind == kind).count())
+    };
     let questions = of_kind(InboundKind::Question);
     let file_requests = of_kind(InboundKind::Access);
     let you = You {
         user_id: runtime.fingerprint().to_string(),
         session_address: runtime.current_destination_hash(),
-        instance_id: runtime.current_instance_id(),
         display_name: runtime.display_name().map(str::to_string),
-        person_name: runtime.person_name().map(str::to_string),
     };
-    let trust_requests = runtime.pending_knocks(now)?.len();
+    let trust_requests = runtime
+        .pending_knocks(now)
+        .inspect_err(|err| unreadable("cache of requests to be trusted", err))
+        .ok()
+        .map(|requests| requests.len());
     let trusted_online = trusted_online(&runtime.listed_peers(), &runtime.trust(), now);
     let interface = runtime.interface_states().into_iter().next();
     let lan_sessions = runtime.lan_reading(ReadEffort::Quick).await.hosts();
-    Ok(Gathered {
+    Gathered {
         live: Some(Live {
             you,
             interface,
@@ -153,7 +160,14 @@ pub(crate) async fn gather(slot: &MeshSlot, now: SystemTime) -> Result<Gathered>
         unread,
         questions,
         file_requests,
-    })
+    }
+}
+
+fn unreadable(store: &str, err: &anyhow::Error) {
+    warn!(
+        "Mesh overview could not read the {store}, so its counts are not known: {}",
+        redact_hashes(&format!("{err:#}"))
+    );
 }
 
 pub(crate) fn build(gathered: Gathered) -> Overview {
@@ -186,13 +200,14 @@ pub(crate) fn build(gathered: Gathered) -> Overview {
             }
         )
     });
+    let waiting = |count: Option<usize>| count.is_some_and(|count| count > 0);
     let next = if service_down {
         Some(NextStep::StartMeshService)
-    } else if questions > 0 {
+    } else if waiting(questions) {
         Some(NextStep::AnswerQuestions)
-    } else if live.trust_requests > 0 {
+    } else if waiting(live.trust_requests) {
         Some(NextStep::ReviewTrustRequests)
-    } else if file_requests > 0 {
+    } else if waiting(file_requests) {
         Some(NextStep::ReviewFileRequests)
     } else if unread > 0 {
         Some(NextStep::ReadInbox)
@@ -215,7 +230,7 @@ pub(crate) fn build(gathered: Gathered) -> Overview {
             trust: live.trust_requests,
             files: file_requests,
         }),
-        escalations: Some(questions),
+        escalations: questions,
         next,
     }
 }
@@ -248,9 +263,7 @@ mod tests {
         You {
             user_id: "ab".repeat(16),
             session_address: "cd".repeat(16),
-            instance_id: "ef".repeat(8),
             display_name: Some("Ada".to_string()),
-            person_name: None,
         }
     }
 
@@ -267,7 +280,7 @@ mod tests {
             you: you(),
             interface: Some(interface(state)),
             lan_sessions: Some(3),
-            trust_requests: 0,
+            trust_requests: Some(0),
             trusted_online: 0,
         }
     }
@@ -276,8 +289,8 @@ mod tests {
         Gathered {
             live: Some(live),
             unread: 0,
-            questions: 0,
-            file_requests: 0,
+            questions: Some(0),
+            file_requests: Some(0),
         }
     }
 
@@ -295,8 +308,8 @@ mod tests {
         let overview = build(Gathered {
             live: None,
             unread: 2,
-            questions: 0,
-            file_requests: 0,
+            questions: None,
+            file_requests: None,
         });
         assert_eq!(
             overview,
@@ -329,7 +342,10 @@ mod tests {
                 }),
                 trusted_online: Some(0),
                 unread: 0,
-                pending_requests: Some(PendingRequests { trust: 0, files: 0 }),
+                pending_requests: Some(PendingRequests {
+                    trust: Some(0),
+                    files: Some(0),
+                }),
                 escalations: Some(0),
                 next: None,
             }
@@ -340,12 +356,12 @@ mod tests {
     fn the_next_step_is_the_first_that_applies() {
         let busy = |state: InterfaceState| Gathered {
             live: Some(Live {
-                trust_requests: 1,
+                trust_requests: Some(1),
                 ..live(state)
             }),
             unread: 1,
-            questions: 1,
-            file_requests: 1,
+            questions: Some(1),
+            file_requests: Some(1),
         };
         assert_eq!(
             build(Gathered {
@@ -365,14 +381,14 @@ mod tests {
         );
         assert_eq!(
             build(Gathered {
-                questions: 0,
+                questions: Some(0),
                 ..busy(InterfaceState::Connected)
             })
             .next,
             Some(NextStep::ReviewTrustRequests)
         );
         let files_and_unread = Gathered {
-            file_requests: 1,
+            file_requests: Some(1),
             unread: 1,
             ..on(live(InterfaceState::Connected))
         };
@@ -382,12 +398,63 @@ mod tests {
         );
         assert_eq!(
             build(Gathered {
-                file_requests: 0,
+                file_requests: Some(0),
                 ..files_and_unread
             })
             .next,
             Some(NextStep::ReadInbox)
         );
+    }
+
+    #[test]
+    fn an_unknown_count_stays_unknown_and_is_passed_over_for_the_next_step() {
+        let overview = build(Gathered {
+            live: Some(Live {
+                trust_requests: Some(1),
+                ..live(InterfaceState::Connected)
+            }),
+            unread: 1,
+            questions: None,
+            file_requests: None,
+        });
+        assert_eq!(overview.escalations, None);
+        assert_eq!(
+            overview.pending_requests,
+            Some(PendingRequests {
+                trust: Some(1),
+                files: None,
+            })
+        );
+        assert_eq!(overview.next, Some(NextStep::ReviewTrustRequests));
+
+        let overview = build(Gathered {
+            live: Some(Live {
+                trust_requests: None,
+                ..live(InterfaceState::Connected)
+            }),
+            unread: 1,
+            questions: Some(0),
+            file_requests: Some(2),
+        });
+        assert_eq!(
+            overview.pending_requests,
+            Some(PendingRequests {
+                trust: None,
+                files: Some(2),
+            })
+        );
+        assert_eq!(overview.next, Some(NextStep::ReviewFileRequests));
+
+        let overview = build(Gathered {
+            live: Some(Live {
+                trust_requests: None,
+                ..live(InterfaceState::Connected)
+            }),
+            unread: 1,
+            questions: None,
+            file_requests: None,
+        });
+        assert_eq!(overview.next, Some(NextStep::ReadInbox));
     }
 
     #[test]
@@ -505,14 +572,14 @@ mod tests {
     #[tokio::test]
     async fn gathering_with_the_mesh_off_reads_nothing_live() {
         let slot = MeshSlot::default();
-        let gathered = gather(&slot, SystemTime::now()).await.unwrap();
+        let gathered = gather(&slot, SystemTime::now()).await;
         assert_eq!(
             gathered,
             Gathered {
                 live: None,
                 unread: 0,
-                questions: 0,
-                file_requests: 0,
+                questions: None,
+                file_requests: None,
             }
         );
         assert_eq!(build(gathered).next, Some(NextStep::JoinMesh));
@@ -525,7 +592,7 @@ mod tests {
 
         let pair = NodePair::start("overview-on").await;
         let (slot, _idle) = installed_slot(&pair);
-        let overview = overview(&slot).await.unwrap();
+        let overview = overview(&slot).await;
         assert_eq!(overview.joined, Joined::On);
         assert_eq!(
             overview.you.as_ref().map(|you| you.user_id.as_str()),
@@ -538,8 +605,127 @@ mod tests {
         assert_eq!(overview.escalations, Some(0));
         assert_eq!(
             overview.pending_requests,
-            Some(PendingRequests { trust: 0, files: 0 })
+            Some(PendingRequests {
+                trust: Some(0),
+                files: Some(0),
+            })
         );
+        pair.stop_node_a().await;
+    }
+
+    #[cfg(unix)] // NodePair needs unix sockets
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn questions_file_requests_and_trust_requests_are_counted_from_their_stores() {
+        use crate::mesh::Rfc3339;
+        use crate::mesh::knocks::{KNOCK_RECORD_VERSION, KnockRecord};
+        use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundRecord};
+        use crate::mesh::test_support::{NodePair, installed_slot};
+
+        let pair = NodePair::start("overview-counts").await;
+        let (slot, _idle) = installed_slot(&pair);
+        let now = SystemTime::now();
+        let asker = announced("asker");
+        let question = |id: &str| InboundRecord {
+            version: INBOUND_RECORD_VERSION,
+            id: id.to_string(),
+            peer_destination: asker.destination_hash.clone(),
+            peer_identity: asker.identity_hash.clone(),
+            thread: id.to_string(),
+            question: "may I?".to_string(),
+            envoy_question: String::new(),
+            received_at: Rfc3339::at(now),
+            kind: InboundKind::Question,
+            paths: Vec::new(),
+            reason: String::new(),
+            session_thread: String::new(),
+        };
+        let inbound = slot.inbound_store().unwrap();
+        for record in [
+            question("q-1"),
+            question("q-2"),
+            InboundRecord {
+                kind: InboundKind::Access,
+                question: String::new(),
+                paths: vec!["src/x.rs".to_string()],
+                ..question("a-1")
+            },
+        ] {
+            inbound.upsert(record, now).unwrap();
+        }
+        let knocks = pair.node_a.knock_gate();
+        for aspect in ["bea", "cy", "dee"] {
+            let knocker = announced(aspect);
+            let record = KnockRecord {
+                version: KNOCK_RECORD_VERSION,
+                received_at: Rfc3339::at(now),
+                identity_hash: knocker.identity_hash,
+                destination_hash: knocker.destination_hash,
+                name_hash: knocker.name_hash,
+                display_name: Some(aspect.to_string()),
+                intro: None,
+                hops: 0,
+            };
+            knocks.cache().append(record, now).unwrap();
+        }
+
+        let overview = overview(&slot).await;
+        assert_eq!(overview.escalations, Some(2));
+        assert_eq!(
+            overview.pending_requests,
+            Some(PendingRequests {
+                trust: Some(3),
+                files: Some(1),
+            })
+        );
+        assert_eq!(overview.next, Some(NextStep::AnswerQuestions));
+        pair.stop_node_a().await;
+    }
+
+    #[cfg(unix)] // NodePair needs unix sockets
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unreadable_store_leaves_only_its_own_counts_unknown() {
+        use crate::mesh::test_support::{NodePair, installed_slot};
+        use crate::testing::{install_log_collector, warn_snapshot};
+
+        install_log_collector();
+        let pair = NodePair::start("overview-unreadable").await;
+        let (slot, _idle) = installed_slot(&pair);
+        let corrupt = |path: &std::path::Path| {
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, "not a record\n").unwrap();
+        };
+
+        corrupt(slot.inbound_store().unwrap().path());
+        let shown = overview(&slot).await;
+        assert_eq!(shown.joined, Joined::On);
+        assert_eq!(shown.escalations, None);
+        assert_eq!(
+            shown.pending_requests,
+            Some(PendingRequests {
+                trust: Some(0),
+                files: None,
+            })
+        );
+
+        corrupt(pair.node_a.knock_gate().cache().path());
+        let shown = overview(&slot).await;
+        assert_eq!(
+            shown.pending_requests,
+            Some(PendingRequests {
+                trust: None,
+                files: None,
+            })
+        );
+        assert_eq!(shown.next, None);
+        let warnings = warn_snapshot();
+        for store in ["inbound store", "cache of requests to be trusted"] {
+            let lead =
+                format!("Mesh overview could not read the {store}, so its counts are not known: ");
+            assert!(
+                warnings.iter().any(|line| line.starts_with(&lead)),
+                "{store}: {warnings:?}"
+            );
+        }
         pair.stop_node_a().await;
     }
 }

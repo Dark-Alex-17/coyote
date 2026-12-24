@@ -15,6 +15,9 @@ pub(super) async fn sweep_peers(runtime: Weak<MeshRuntime>, cancel: Cancellation
         cancel,
         |runtime| async move {
             sweep_peers_once(&runtime.peers, &runtime.card_cadence, SystemTime::now());
+            runtime
+                .last_failures
+                .prune(|destination| runtime.peers.get(destination).is_some());
         },
     )
     .await;
