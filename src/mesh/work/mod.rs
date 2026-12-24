@@ -3,6 +3,11 @@
     expect(dead_code, reason = "the worker does not lay out work areas yet")
 )]
 pub(crate) mod area;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the status card carries work")
+)]
+pub(crate) mod card;
 pub(crate) mod constants;
 pub(crate) mod fields;
 #[cfg_attr(
