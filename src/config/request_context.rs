@@ -58,6 +58,7 @@ use crate::mcp::{
     McpMissingSecrets, McpServersConfig, is_auth_required_error, is_mcp_meta_function,
     mcp_meta_function_names,
 };
+use crate::mesh::events::MeshEvent;
 use crate::mesh::idle::IdleNotify;
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::request::short;
@@ -2180,10 +2181,10 @@ impl RequestContext {
 
     /// Records that `handle` was put before the model, saves its steer delivered so no
     /// route hands it over again after a restart, and tells the owner, once per handle
-    /// however many routes hand it over.
-    pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) {
+    /// however many routes hand it over. True only the first time.
+    pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) -> bool {
         if !self.steers_handed.lock().insert(handle.clone()) {
-            return;
+            return false;
         }
         self.app.mesh.mark_steer_delivered(handle);
         self.app.mesh.push_idle(IdleNotify::from_peer(
@@ -2194,6 +2195,7 @@ impl RequestContext {
                 .frame(" steered this session: ")
                 .peer(notice.title),
         ));
+        true
     }
 
     /// A graph node's model or a branch is not the session's model, and a branch would
@@ -2301,7 +2303,13 @@ impl RequestContext {
         for (handle, notice) in input.pending_steers() {
             // Handed before it leaves the in-flight set, so no look at the unhanded
             // steers falls between the two and offers it again.
-            self.mark_steer_handed(handle, notice.clone());
+            if self.mark_steer_handed(handle, notice.clone()) {
+                self.app.mesh.hooks().fire(MeshEvent::SteerHanded {
+                    identity: handle.identity().to_string(),
+                    destination: handle.destination().to_string(),
+                    id: handle.correlation_id().to_string(),
+                });
+            }
             let mut attached = self.steers_attached.lock();
             attached.in_flight.remove(handle);
             attached.openings.remove(handle);
@@ -11324,6 +11332,10 @@ mod steer_delivery_tests {
             idle
         }
 
+        fn record_hooks(&self) -> Arc<crate::mesh::events::RecordingHookSink> {
+            crate::mesh::events::RecordingHookSink::attach(&self.ctx.app.mesh.hooks())
+        }
+
         /// Seats a session, on the same function-calling model, on the context.
         fn seat_session(&mut self) {
             let mut seated = Session::default();
@@ -11387,6 +11399,18 @@ mod steer_delivery_tests {
             .collect()
     }
 
+    /// The `mesh.steer.handed` fires recorded so far, other mesh events left out.
+    fn handed_fires(
+        hooks: &crate::mesh::events::RecordingHookSink,
+    ) -> Vec<Vec<(&'static str, String)>> {
+        hooks
+            .snapshot()
+            .into_iter()
+            .filter(|(event, _)| *event == crate::hooks::HookEvent::MeshSteerHanded)
+            .map(|(_, envs)| envs)
+            .collect()
+    }
+
     async fn drive(
         ctx: &mut RequestContext,
         input: Input,
@@ -11408,6 +11432,7 @@ mod steer_delivery_tests {
     async fn a_failed_request_hands_over_no_steer_from_its_preamble() {
         let mut session = SteeringSession::start("rc-steer-fail-preamble").await;
         let idle = session.record_owner_notices();
+        let hooks = session.record_hooks();
         let handle = session.file_steer("s1", "fail-preamble-probe");
         let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
@@ -11425,6 +11450,7 @@ mod steer_delivery_tests {
         };
         assert!(request.contains("fail-preamble-probe"), "{request}");
         session.assert_unhanded(&idle, "s1", &handle);
+        assert!(handed_fires(&hooks).is_empty(), "{:?}", hooks.snapshot());
         let mut next = Input::from_str(&session.ctx, "again", None).unwrap();
         session.ctx.apply_steering(&mut next);
         assert!(sent(&next).contains("fail-preamble-probe"), "offered again");
@@ -11516,6 +11542,7 @@ mod steer_delivery_tests {
     {
         let mut session = SteeringSession::start("rc-steer-fail-turn").await;
         let idle = session.record_owner_notices();
+        let hooks = session.record_hooks();
         session
             .ctx
             .update_app_config(|app| app.mesh.steering.autonomous_turns = true);
@@ -11540,6 +11567,7 @@ mod steer_delivery_tests {
         assert!(!request.contains(STEER_HANDOFF_PREAMBLE), "{request}");
         session.assert_unhanded(&idle, "s1", &handle);
         assert!(session.opening_failed("s1"));
+        assert!(handed_fires(&hooks).is_empty(), "{:?}", hooks.snapshot());
         assert!(
             !crate::config::steer_turn_ready(&session.ctx, SystemTime::now()),
             "no second autonomous turn"
@@ -11554,6 +11582,7 @@ mod steer_delivery_tests {
         session.ctx.commit_steer_handoffs(&next);
         assert!(session.delivered("s1"));
         assert_eq!(steered_lines(&idle).len(), 1);
+        assert_eq!(handed_fires(&hooks).len(), 1, "{:?}", hooks.snapshot());
         session.stop().await;
     }
 
@@ -11640,6 +11669,7 @@ mod steer_delivery_tests {
     async fn a_compression_retry_resends_the_steer_and_hands_it_over_once() {
         let mut session = SteeringSession::start("rc-steer-retry").await;
         let idle = session.record_owner_notices();
+        let hooks = session.record_hooks();
         session.ctx.update_app_config(|app| {
             app.dry_run = true;
             app.compression_keep_last = 1;
@@ -11678,6 +11708,61 @@ mod steer_delivery_tests {
         assert!(session.ctx.steers_handed.lock().contains(&handle));
         assert!(session.delivered("s1"));
         assert_eq!(steered_lines(&idle).len(), 1);
+        assert_eq!(handed_fires(&hooks).len(), 1, "{:?}", hooks.snapshot());
+        session.stop().await;
+    }
+
+    /// An autonomous opening and a tool round's carried steer each fire `mesh.steer.handed`
+    /// once, on commit and not before, and a second commit of the same input fires
+    /// nothing. The fire names the steer by its sender and message id, never its text.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn each_route_fires_steer_handed_once_on_commit_without_the_steer_text() {
+        use crate::mesh::events::env_value;
+
+        let mut session = SteeringSession::start("rc-steer-handed-hook").await;
+        let hooks = session.record_hooks();
+        session
+            .ctx
+            .update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+        let assert_fired = |id: &str| {
+            let fired = handed_fires(&hooks);
+            let [envs] = &fired[..] else {
+                panic!("{fired:?}");
+            };
+            assert_eq!(
+                env_value(envs, "COYOTE_MESH_PEER_IDENTITY"),
+                Some(session.sender.identity.to_lowercase().as_str())
+            );
+            assert_eq!(
+                env_value(envs, "COYOTE_MESH_PEER_DESTINATION"),
+                Some(session.sender.destination.to_lowercase().as_str())
+            );
+            assert_eq!(env_value(envs, "COYOTE_MESH_MESSAGE_ID"), Some(id));
+            for (key, value) in envs {
+                assert!(!value.contains("handed-hook-probe"), "{key}={value}");
+                assert!(!value.contains("Title of"), "{key}={value}");
+            }
+            hooks.drain();
+        };
+
+        session.file_steer("s1", "handed-hook-probe one");
+        let turn = crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).unwrap();
+        let opening = turn.into_input(&session.ctx).unwrap();
+        assert!(handed_fires(&hooks).is_empty(), "attached is not handed");
+        session.ctx.commit_steer_handoffs(&opening);
+        assert_fired("s1");
+        session.ctx.commit_steer_handoffs(&opening);
+        assert!(handed_fires(&hooks).is_empty(), "a second commit");
+
+        session.file_steer("s2", "handed-hook-probe two");
+        assert_eq!(session.ctx.hand_over_steers(SystemTime::now()).len(), 1);
+        let mut input = Input::from_str(&session.ctx, "next", None).unwrap();
+        session.ctx.carry_steer_handoffs(&mut input);
+        assert!(handed_fires(&hooks).is_empty(), "carried is not handed");
+        session.ctx.commit_steer_handoffs(&input);
+        assert_fired("s2");
+        session.ctx.commit_steer_handoffs(&input);
+        assert!(handed_fires(&hooks).is_empty(), "a second commit");
         session.stop().await;
     }
 
@@ -13283,8 +13368,8 @@ mod tests {
             title: "Review the parser".into(),
         };
 
-        ctx.mark_steer_handed(&handle, notice());
-        ctx.mark_steer_handed(&handle, notice());
+        assert!(ctx.mark_steer_handed(&handle, notice()));
+        assert!(!ctx.mark_steer_handed(&handle, notice()));
 
         assert_eq!(*ctx.steers_handed.lock(), HashSet::from([handle]));
         let notes = idle.notes();

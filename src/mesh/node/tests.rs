@@ -4444,6 +4444,154 @@ async fn dismiss_inbound_keeps_the_record_when_the_send_fails() {
     started.relay_handle.abort();
 }
 
+#[cfg(unix)]
+const STEER_PROBES: [&str; 3] = ["title-probe", "content-probe", "answer-probe"];
+
+#[cfg(unix)]
+fn probed_steer(identity: &str, destination: &str, id: &str) -> InboundRecord {
+    let mut record = steer_record(identity, destination, id, SystemTime::now());
+    let proposal = &mut record.steer.as_mut().unwrap().proposal;
+    proposal.title = Some(STEER_PROBES[0].to_string());
+    proposal.content = STEER_PROBES[1].to_string();
+    record
+}
+
+#[cfg(unix)]
+fn assert_no_steer_text(fired: &[(HookEvent, Vec<(&'static str, String)>)]) {
+    for (event, envs) in fired {
+        for (key, value) in envs {
+            for probe in STEER_PROBES.iter().chain([&HUMAN_DECLINED]) {
+                assert!(!value.contains(probe), "{event:?} {key}={value}");
+            }
+        }
+    }
+}
+
+/// The owner's answer and the owner's decline each settle a steer through
+/// `send_human_reply` and fire `mesh.steer.answered` once, closed by `user`; a
+/// second settle of the same steer finds it closed and fires nothing more.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_s_sent_answer_or_decline_fires_steer_answered_once() {
+    use crate::mesh::trust::TrustOptions;
+
+    let stub = PeerStub::listen("node-steer-answered-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+    let started = started_runtime_on("node-steer-answered", stub.port()).await;
+    let runtime = started.runtime.clone();
+    let slot = Arc::new(MeshSlot::default());
+    let sink = RecordingHookSink::attach(&slot.hooks());
+    slot.install(runtime.clone()).unwrap();
+    stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+    stub.announce(Some("Stub")).await;
+    let to = stub.destination_hex();
+    let identity = stub.identity_hex();
+    let peers = runtime.peers();
+    stub.wait_to_be_filed(&peers, &to).await;
+    runtime
+        .trust()
+        .trust_destination(
+            slot.as_ref(),
+            &to,
+            TrustOptions::default(),
+            SystemTime::now(),
+        )
+        .unwrap();
+    stub.wait_until_reachable(&runtime).await;
+    let store = slot.inbound_store().unwrap();
+    store
+        .upsert(
+            probed_steer(&identity, &to, "s-answered"),
+            SystemTime::now(),
+        )
+        .unwrap();
+    store
+        .upsert(
+            probed_steer(&identity, &to, "s-declined"),
+            SystemTime::now(),
+        )
+        .unwrap();
+    sink.drain();
+
+    slot.answer_inbound("s-answered", STEER_PROBES[2])
+        .await
+        .unwrap();
+    slot.dismiss_inbound("s-declined", false).await.unwrap();
+
+    let fired = sink.drain();
+    let answered = fires_of(&fired, HookEvent::MeshSteerAnswered);
+    assert_eq!(answered.len(), 2, "{fired:?}");
+    for (envs, id) in answered.into_iter().zip(["s-answered", "s-declined"]) {
+        assert_eq!(env_value(envs, "COYOTE_MESH_CLOSER"), Some("user"));
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_IDENTITY"),
+            Some(identity.as_str())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_DESTINATION"),
+            Some(to.as_str())
+        );
+        assert_eq!(env_value(envs, "COYOTE_MESH_MESSAGE_ID"), Some(id));
+    }
+    assert_no_steer_text(&fired);
+    assert_eq!(stub.seen().len(), 2);
+
+    let err = slot
+        .answer_inbound("s-answered", STEER_PROBES[2])
+        .await
+        .unwrap_err();
+    assert!(err.downcast_ref::<AlreadyClosed>().is_some(), "{err}");
+    let err = slot.dismiss_inbound("s-declined", false).await.unwrap_err();
+    assert!(err.downcast_ref::<AlreadyClosed>().is_some(), "{err}");
+
+    let fired = sink.drain();
+    assert!(
+        fires_of(&fired, HookEvent::MeshSteerAnswered).is_empty(),
+        "{fired:?}"
+    );
+    assert_eq!(stub.seen().len(), 2, "nothing more reaches the peer");
+    assert!(slot.stop().await.unwrap());
+    stub.stop().await;
+}
+
+/// An owner's answer or decline to a steer that cannot reach the peer puts the
+/// steer back and fires no `mesh.steer.answered`.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn an_owner_s_unsent_answer_or_decline_fires_no_steer_answered() {
+    let started = started_runtime("node-steer-unsent").await;
+    let slot = Arc::new(MeshSlot::default());
+    let sink = RecordingHookSink::attach(&slot.hooks());
+    slot.install(started.runtime.clone()).unwrap();
+    let store = slot.inbound_store().unwrap();
+    let stranger = inbound_record("unused");
+    let record = probed_steer(
+        &stranger.peer_identity,
+        &stranger.peer_destination,
+        "s-stranded",
+    );
+    store.upsert(record.clone(), SystemTime::now()).unwrap();
+    sink.drain();
+
+    slot.answer_inbound("s-stranded", STEER_PROBES[2])
+        .await
+        .unwrap_err();
+    slot.dismiss_inbound("s-stranded", false).await.unwrap_err();
+
+    let fired = sink.drain();
+    assert!(
+        fires_of(&fired, HookEvent::MeshSteerAnswered).is_empty(),
+        "{fired:?}"
+    );
+    assert_no_steer_text(&fired);
+    assert_eq!(
+        store.get("s-stranded").unwrap(),
+        Some(record),
+        "the steer is put back"
+    );
+    assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
 /// A dismissal reports through the hooks exactly as an answer does: one
 /// `mesh.message.sent` for the refused reply (kind `reply`, the id the peer
 /// received), no event of its own, and nothing when the `--silent` form removes

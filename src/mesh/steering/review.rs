@@ -7,6 +7,7 @@
 //! does, and the file is cache, so the remedy is to move it aside.
 
 use super::SteerHandle;
+use crate::mesh::events::MeshEvent;
 use crate::mesh::jsonl::{JsonlStore, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::node::{Closer, MeshSlot};
 use crate::mesh::pending::InboundRecord;
@@ -201,7 +202,9 @@ impl ReviewStore {
 /// The one writer of the review store: files the steer `record` carries as settled
 /// `by` with `text`, under the running node's cache dir and instance. Called only once
 /// the reply that settles it was sent; a question that is no steer files nothing. A
-/// write that fails is logged and leaves the sent reply as it is.
+/// write that fails is logged and leaves the sent reply as it is. Fires
+/// `mesh.steer.answered` for every steer, whether or not the write lands, since the
+/// reply already settled it.
 pub(crate) fn note_steer_settled(
     slot: &MeshSlot,
     record: &InboundRecord,
@@ -212,6 +215,12 @@ pub(crate) fn note_steer_settled(
     let Some(steer) = &record.steer else {
         return;
     };
+    slot.hooks().fire(MeshEvent::SteerAnswered {
+        identity: steer.handle.identity().to_string(),
+        destination: steer.handle.destination().to_string(),
+        id: steer.handle.correlation_id().to_string(),
+        closer: by,
+    });
     let Some(runtime) = slot.get() else {
         return;
     };
@@ -535,5 +544,70 @@ mod tests {
         assert!(parse_rfc3339(&listed[0].answered_at).is_some());
         assert!(slot.stop().await.unwrap());
         started.relay_handle.abort();
+    }
+
+    /// Fires with no node running, so with nowhere to write the review either.
+    #[test]
+    fn note_steer_settled_fires_answered_for_a_steer_without_its_text() {
+        use crate::hooks::HookEvent;
+        use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
+        use crate::mesh::pending::{SteerMark, SteerProposal};
+
+        let slot = MeshSlot::default();
+        let hooks = RecordingHookSink::attach(&slot.hooks());
+        let steer = InboundRecord {
+            id: "m-1".into(),
+            steer: Some(SteerMark {
+                handle: handle("m-1"),
+                proposal: SteerProposal {
+                    title: Some("title-probe".into()),
+                    content: "content-probe".into(),
+                    fields: None,
+                    parts: Vec::new(),
+                    files_withheld: 0,
+                },
+                turn_begun: false,
+                delivered: false,
+                opening_failed: false,
+            }),
+            ..InboundRecord::fixture()
+        };
+        let question = InboundRecord {
+            id: "m-2".into(),
+            ..InboundRecord::fixture()
+        };
+
+        note_steer_settled(
+            &slot,
+            &question,
+            Closer::Owner,
+            "answer-probe",
+            Disposition::Answered,
+        );
+        assert!(hooks.snapshot().is_empty(), "a question that is no steer");
+        note_steer_settled(
+            &slot,
+            &steer,
+            Closer::Envoy,
+            "answer-probe",
+            Disposition::Answered,
+        );
+
+        let envs = one_fire(&hooks, HookEvent::MeshSteerAnswered);
+        assert_eq!(
+            env_value(&envs, "COYOTE_MESH_PEER_IDENTITY"),
+            Some(fake_hash(0x1a).to_lowercase().as_str())
+        );
+        assert_eq!(
+            env_value(&envs, "COYOTE_MESH_PEER_DESTINATION"),
+            Some(fake_hash(0x2b).to_lowercase().as_str())
+        );
+        assert_eq!(env_value(&envs, "COYOTE_MESH_MESSAGE_ID"), Some("m-1"));
+        assert_eq!(env_value(&envs, "COYOTE_MESH_CLOSER"), Some("envoy"));
+        for (key, value) in &envs {
+            for probe in ["title-probe", "content-probe", "answer-probe"] {
+                assert!(!value.contains(probe), "{key}={value}");
+            }
+        }
     }
 }

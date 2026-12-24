@@ -1371,6 +1371,12 @@ impl EnvoyRunner {
                 text: over_steer_bound_line(&who, &message.source_identity, max),
                 model_note: None,
             });
+            app.mesh.hooks().fire(MeshEvent::SteerOverBound {
+                identity: message.source_identity.clone(),
+                destination: message.source_destination.clone(),
+                id: message.message_id.clone(),
+                max,
+            });
         }
         let held = wait.is_some();
         if let Some(wait) = wait {
@@ -5701,10 +5707,13 @@ mod tests {
     #[serial]
     async fn over_a_live_link_a_proposal_over_the_steer_bound_is_escalated_plainly_and_the_owner_told()
      {
+        use crate::mesh::events::{RecordingHookSink, env_value};
+
         let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-bound");
         let app = test_app();
         let link = steering_link("envoy-steer-bound", &app, Some(1)).await;
         let idle = RecordingIdleSink::attach(&app);
+        let hooks = RecordingHookSink::attach(&app.mesh.hooks());
         let runner = idle_runner(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
         let identity = link.stub.identity_hex();
@@ -5741,6 +5750,33 @@ mod tests {
         );
         assert!(!notices[0].contains("secret"), "{}", notices[0]);
         assert!(!notices[0].contains("tidy"), "{}", notices[0]);
+        let fired: Vec<_> = hooks
+            .snapshot()
+            .into_iter()
+            .filter(|(event, _)| *event == HookEvent::MeshSteerOverBound)
+            .map(|(_, envs)| envs)
+            .collect();
+        let [envs] = &fired[..] else {
+            panic!("{fired:?}");
+        };
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_IDENTITY"),
+            Some(identity.as_str())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_DESTINATION"),
+            Some(message.source_destination.as_str())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_MESSAGE_ID"),
+            Some("live-bound")
+        );
+        assert_eq!(env_value(envs, "COYOTE_MESH_MAX"), Some("1"));
+        for (key, value) in envs {
+            for probe in ["secret", "tidy", "May I"] {
+                assert!(!value.contains(probe), "{key}={value}");
+            }
+        }
 
         runner.stop().await;
         link.close(&app).await;
@@ -6009,8 +6045,49 @@ mod tests {
         source.remove_dir();
     }
 
+    #[cfg(unix)]
+    const STEER_PROBES: [&str; 3] = ["content-probe", "answer-probe", "title-probe"];
+
+    #[cfg(unix)]
+    fn assert_steer_fires_carry_no_text(hooks: &crate::mesh::events::RecordingHookSink) {
+        let steer_events = [
+            HookEvent::MeshSteerHanded,
+            HookEvent::MeshSteerAnswered,
+            HookEvent::MeshSteerOverBound,
+        ];
+        for (event, envs) in hooks.snapshot() {
+            if !steer_events.contains(&event) {
+                continue;
+            }
+            for (key, value) in envs {
+                for probe in STEER_PROBES {
+                    assert!(!value.contains(probe), "{event:?} {key}={value}");
+                }
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    fn titled_steer_ask(link: &LiveLink, id: &str) -> PeerMessage {
+        let mut message = link.ask(id, STEER_PROBES[0]);
+        message.title = Some(STEER_PROBES[2].into());
+        message
+    }
+
+    #[cfg(unix)]
+    fn steer_answered_fires(
+        hooks: &crate::mesh::events::RecordingHookSink,
+    ) -> Vec<Vec<(&'static str, String)>> {
+        hooks
+            .snapshot()
+            .into_iter()
+            .filter(|(event, _)| *event == HookEvent::MeshSteerAnswered)
+            .map(|(_, envs)| envs)
+            .collect()
+    }
+
     /// The owner's answer to a held steer that cannot reach the peer leaves the steer
-    /// open and logs nothing.
+    /// open, logs nothing and fires no `mesh.steer.answered`.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
@@ -6021,6 +6098,7 @@ mod tests {
         let link = steering_link("envoy-steer-unsent", &app, None).await;
         publish_steering(&app, TurnState::idle_now(), true);
         let idle = RecordingIdleSink::attach(&app);
+        let hooks = crate::mesh::events::RecordingHookSink::attach(&app.mesh.hooks());
         let store = app.mesh.inbound_store().expect("install opens the store");
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app),
@@ -6028,7 +6106,7 @@ mod tests {
         );
         runner.attach();
         let id = "live-steer-unsent";
-        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        app.mesh.deliver_peer(titled_steer_ask(&link, id));
         wait_until("the run to hold the steer", || runner.holds(id)).await;
         app.mesh
             .get()
@@ -6037,7 +6115,7 @@ mod tests {
             .untrust_destination(app.mesh.as_ref(), &link.to, false)
             .unwrap();
 
-        assert!(hand_answer(&runner, id, "yes"));
+        assert!(hand_answer(&runner, id, STEER_PROBES[1]));
         wait_until("the unsent reply to be reported", || {
             idle.has("could not be sent")
         })
@@ -6046,20 +6124,27 @@ mod tests {
 
         assert!(store.get(id).unwrap().unwrap().steer.is_some());
         assert_eq!(review_records(&app), []);
+        let fired = steer_answered_fires(&hooks);
+        assert!(fired.is_empty(), "{fired:?}");
+        assert_steer_fires_carry_no_text(&hooks);
 
         link.close(&app).await;
         source.remove_dir();
     }
 
     /// The answer handed to a held steer and sent to the peer is logged once, under the
-    /// steer's handle and as answered by whoever closed it.
+    /// steer's handle and as answered by whoever closed it, and fires
+    /// `mesh.steer.answered` once naming that closer.
     #[cfg(unix)]
-    async fn a_sent_held_steer_answer_is_logged(tag: &str, by: Closer) {
+    async fn a_sent_held_steer_answer_is_logged(tag: &str, by: Closer, closer: &str) {
+        use crate::mesh::events::env_value;
+
         let _cfg = TestConfigDirGuard::new(tag);
         let (source, _source) = stub_envoy_source();
         let app = app_holding_for(30);
         let link = steering_link(tag, &app, None).await;
         publish_steering(&app, TurnState::idle_now(), true);
+        let hooks = crate::mesh::events::RecordingHookSink::attach(&app.mesh.hooks());
         let store = app.mesh.inbound_store().expect("install opens the store");
         let runner = EnvoyRunner::start_with(
             Arc::clone(&app),
@@ -6067,12 +6152,14 @@ mod tests {
         );
         runner.attach();
         let id = "live-steer-sent";
-        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        app.mesh.deliver_peer(titled_steer_ask(&link, id));
         wait_until("the run to hold the steer", || runner.holds(id)).await;
-        let handle = store.get(id).unwrap().unwrap().steer.unwrap().handle;
+        let steer = store.get(id).unwrap().unwrap().steer.unwrap();
+        assert_eq!(steer.proposal.title.as_deref(), Some(STEER_PROBES[2]));
+        let handle = steer.handle;
 
         let closed = app.mesh.close_inbound(id, by).unwrap();
-        assert!(runner.answer_closed(closed, "yes, tidy it").is_ok());
+        assert!(runner.answer_closed(closed, STEER_PROBES[1]).is_ok());
         wait_until("the steer to be logged", || {
             !review_records(&app).is_empty()
         })
@@ -6081,7 +6168,7 @@ mod tests {
 
         let heard = link.heard_for(id);
         assert!(
-            heard.iter().any(|m| m.content == "yes, tidy it"),
+            heard.iter().any(|m| m.content == STEER_PROBES[1]),
             "{heard:?}"
         );
         let records = review_records(&app);
@@ -6089,7 +6176,22 @@ mod tests {
         assert_eq!(records[0].handle, handle);
         assert_eq!(records[0].answered_by, review::AnsweredBy::from(by));
         assert_eq!(records[0].disposition, review::Disposition::Answered);
-        assert_eq!(records[0].answer, "yes, tidy it");
+        assert_eq!(records[0].answer, STEER_PROBES[1]);
+        let fired = steer_answered_fires(&hooks);
+        let [envs] = &fired[..] else {
+            panic!("{fired:?}");
+        };
+        assert_eq!(env_value(envs, "COYOTE_MESH_CLOSER"), Some(closer));
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_IDENTITY"),
+            Some(handle.identity())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_DESTINATION"),
+            Some(handle.destination())
+        );
+        assert_eq!(env_value(envs, "COYOTE_MESH_MESSAGE_ID"), Some(id));
+        assert_steer_fires_carry_no_text(&hooks);
 
         link.close(&app).await;
         source.remove_dir();
@@ -6099,14 +6201,21 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn over_a_live_link_the_owner_s_sent_answer_to_a_held_steer_is_logged() {
-        a_sent_held_steer_answer_is_logged("envoy-steer-sent-owner", Closer::Owner).await;
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-owner", Closer::Owner, "user").await;
     }
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn over_a_live_link_the_model_s_sent_answer_to_a_held_steer_is_logged() {
-        a_sent_held_steer_answer_is_logged("envoy-steer-sent-model", Closer::Model).await;
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-model", Closer::Model, "model").await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_an_envoy_closed_sent_answer_to_a_held_steer_is_logged() {
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-envoy", Closer::Envoy, "envoy").await;
     }
 
     /// A steer is held for only while an answer could come inside the hold: never while
