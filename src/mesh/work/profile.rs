@@ -147,6 +147,10 @@ fn shows_as_written(name: &str, max_chars: usize) -> bool {
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ValidatedParams(Map<String, Value>);
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the worker runs tasks")
+)]
 impl ValidatedParams {
     pub(crate) fn get(&self, name: &str) -> Option<&Value> {
         self.0.get(name)
@@ -184,20 +188,36 @@ pub(crate) struct CompiledProfile {
 }
 
 impl CompiledProfile {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker runs tasks")
+    )]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker runs tasks")
+    )]
     pub(crate) fn steps(&self) -> &[Step] {
         &self.steps
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker runs tasks")
+    )]
     pub(crate) fn params(&self) -> &[ParamSchema] {
         &self.params
     }
 
     /// Refuses an undeclared key, a missing required param and a value the param's schema
     /// rejects.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker validates task params")
+    )]
     pub(crate) fn validate(
         &self,
         raw: &Map<String, Value>,
@@ -590,10 +610,21 @@ impl ProfileSet {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker runs tasks")
+    )]
     pub(crate) fn get(&self, name: &str) -> Option<&CompiledProfile> {
         self.profiles.iter().find(|profile| profile.name == name)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until the worker card lists its profiles"
+        )
+    )]
     pub(crate) fn descriptors(&self) -> Vec<ProfileDescriptor> {
         self.profiles
             .iter()

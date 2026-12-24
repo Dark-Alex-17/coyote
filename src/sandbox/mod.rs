@@ -229,7 +229,7 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
     exec_coyote(&name, &forwarded)
 }
 
-fn ensure_sbx_installed() -> Result<()> {
+pub(crate) fn ensure_sbx_installed() -> Result<()> {
     which(SBX_BINARY).map_err(|_| {
         anyhow!(
             "`sbx` binary not found in PATH.\n\n\
@@ -284,7 +284,7 @@ fn check_sbx_version(parsed: Option<(u64, u64, u64)>) -> Result<()> {
     Ok(())
 }
 
-fn bail_if_nested() -> Result<()> {
+pub(crate) fn bail_if_nested() -> Result<()> {
     if env::var_os(SANDBOX_ENV_FLAG).is_some() {
         bail!("Refusing to nest sandboxes: ${SANDBOX_ENV_FLAG} is set, already inside one");
     }

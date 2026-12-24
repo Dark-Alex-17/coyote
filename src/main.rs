@@ -253,8 +253,8 @@ async fn async_main() -> Result<()> {
         }
     }
     // Headless without setting AUTO_CONFIRM: unless the operator opted in with
-    // --dangerously-skip-permissions or AUTO_CONFIRM, a question the worker meets is
-    // refused rather than answered yes on the operator's behalf.
+    // AUTO_CONFIRM, a question the worker meets is refused rather than answered yes on
+    // the operator's behalf.
     if cli.worker {
         HEADLESS.store(true, Ordering::SeqCst);
     }
