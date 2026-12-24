@@ -3,7 +3,7 @@
 //! the REPL and the TUI render it.
 #![cfg_attr(
     any(not(test), not(unix)),
-    expect(dead_code, reason = "bare .mesh rendering is the first caller")
+    expect(dead_code, reason = "the overview renderer is the first caller")
 )]
 
 use crate::mesh::peers::PeerRecord;
