@@ -363,7 +363,6 @@ impl FormState {
 
     /// Applies a key as `handle` does, except Ctrl+S, which asks to save.
     /// The form checks nothing on it; the caller validates with `submit`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1818: compose uses it"))]
     pub(crate) fn on_key(&mut self, key: PopupKey) -> FormEvent {
         match key {
             PopupKey::Text(event)

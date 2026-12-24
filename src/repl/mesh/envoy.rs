@@ -7,6 +7,7 @@ pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> 
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     let outcome = match classify_brief(rest) {
         BriefArg::Show => brief_apply(&cx),
@@ -211,6 +212,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     let reach = ForgetReach::read(&cx, &args.scope)?;
     if let Some(text) = reach.nothing_text(&args.scope) {
@@ -224,7 +226,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let shown = reach.shown_text().map(|text| out_text_shown(&text));
     if !confirm_or_flag_showing(
         ctx.prompter.as_ref(),
-        &confirm_text(memory_forget_confirm(&reach)).plain(),
+        &memory_forget_confirm(&reach).text().plain(),
         shown.as_deref(),
         "--yes",
         args.yes,
@@ -246,7 +248,7 @@ fn memory_cache_dir(app: &AppState) -> PathBuf {
 /// What a forget of a scope reaches, read from every instance's store before anything
 /// is asked. The forget reports against it, so what the human agreed to is what the
 /// result counts.
-struct ForgetReach {
+pub(crate) struct ForgetReach {
     preview: ForgetPreview,
     subject: String,
     note: Option<String>,
@@ -363,7 +365,7 @@ impl ForgetReach {
     }
 }
 
-fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
+pub(crate) fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
     Confirm::YesNo(NoticeText::from(format!(
         "Forget {}? This cannot be undone.",
         reach.subject
@@ -374,7 +376,7 @@ fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
 /// report what went against `reach`, naming anything a store refused to let go. When
 /// `reach` holds nothing it says so and writes nothing.
 #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
-async fn memory_forget_core(
+pub(crate) async fn memory_forget_core(
     cx: &CoreCx<'_>,
     scope: &ForgetScope,
     reach: &ForgetReach,

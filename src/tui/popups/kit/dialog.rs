@@ -162,7 +162,6 @@ pub(crate) enum TypedAnswer {
 /// A dangerous action confirmed by typing its token: Enter answers only
 /// once the field holds the token exactly. Always framed in the error
 /// colour.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
 #[derive(Debug, Clone)]
 pub(crate) struct TypedConfirm {
     title: String,
@@ -340,7 +339,6 @@ impl Widget for DialogView<'_> {
 }
 
 /// The typed confirmation placed as `DialogView` places a dialog.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: no caller yet"))]
 pub(crate) struct TypedConfirmView<'a> {
     pub(crate) confirm: &'a TypedConfirm,
     pub(crate) theme: &'a Theme,

@@ -8,6 +8,8 @@ mod fixtures;
 mod glyphs;
 mod off;
 mod tabs;
+#[cfg(test)]
+mod test_support;
 mod tree;
 #[cfg(test)]
 mod usage_tests;
@@ -19,7 +21,8 @@ pub(crate) use view::say_progress;
 
 use super::kit::actions::{ActionList, ActionListView, command_line};
 use super::kit::detail::{Banner, BannerKind, DetailPane};
-use super::kit::dialog::{Dialog, DialogAnswer, DialogOption, DialogView};
+use super::kit::dialog::{DialogAnswer, DialogView, TypedAnswer, TypedConfirmView};
+use super::kit::form::{FormEvent, FormState, FormView};
 use super::kit::frame::HintLadder;
 use super::kit::hub::{Hub, HubItem};
 use super::kit::list::{Column, StyledRow};
@@ -30,21 +33,22 @@ use crate::config::RequestContext;
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::theme::Theme;
-use actions::ActionSpec;
-use dialogs::Modal;
+use actions::{ActionSpec, Target};
+use dialogs::{Answer, Body, Modal, OpenModal};
 use ratatui::Frame;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::Widget;
+use ratatui::widgets::{Clear, Widget};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::SystemTime;
+use tabs::TabSpec;
 use tree::{Segment, Tone, Tree};
 
 pub(crate) use tree::RowKey;
-pub(crate) use view::{MeshView, Presence, RequestKind, Standing};
+pub(crate) use view::{MeshView, Presence, Standing};
 
 const TITLE: &str = "Mesh";
 const COMMAND: &str = "/mesh";
@@ -95,6 +99,16 @@ impl Default for Data {
     }
 }
 
+impl Data {
+    fn target<'a>(&'a self, key: Option<&'a RowKey>) -> Target<'a> {
+        Target {
+            key,
+            view: &self.view,
+            now: self.read_at,
+        }
+    }
+}
+
 #[derive(Debug, Default)]
 pub(crate) struct Detail {}
 
@@ -134,13 +148,6 @@ impl Tab {
     }
 }
 
-/// The dialog open over the tab and the outcome confirming it releases.
-struct OpenModal {
-    kind: Modal,
-    dialog: Dialog,
-    on_yes: Option<PopupOutcome>,
-}
-
 pub(crate) struct State {
     /// What the last load read; `None` until the first one lands.
     view: Option<Data>,
@@ -160,7 +167,11 @@ pub(crate) struct State {
     /// A table that stands in for the tab's, so a test drives a
     /// table-sourced action through the keys.
     #[cfg(test)]
-    test_actions: Option<&'static [ActionSpec<Option<RowKey>>]>,
+    test_actions: Option<&'static [ActionSpec]>,
+    /// A spec that stands in for one tab's, so a test sees what the frame
+    /// asks that tab for.
+    #[cfg(test)]
+    test_spec: Option<(Tab, &'static TabSpec)>,
 }
 
 impl State {
@@ -191,6 +202,8 @@ impl State {
             actions: ActionList::default(),
             #[cfg(test)]
             test_actions: None,
+            #[cfg(test)]
+            test_spec: None,
         }
     }
 
@@ -254,52 +267,44 @@ impl State {
                 }
                 PopupOutcome::None
             }
-            PopupKey::Enter if self.selected_asks_you() => {
-                self.open_modal(Modal::Answer, Vec::new(), None, cx);
-                PopupOutcome::None
-            }
+            PopupKey::Enter => match self.on_enter() {
+                Some(open) => {
+                    self.show_modal(open, cx);
+                    PopupOutcome::None
+                }
+                None => self.list_key(key, cx),
+            },
             PopupKey::Act('v') => {
                 self.tab = self.tab.other_view();
                 self.rebuild();
                 self.on_context(cx);
                 PopupOutcome::None
             }
-            PopupKey::Act('c') => {
-                let row = self.selected_key();
-                self.action_specs()
-                    .iter()
-                    .filter(|spec| (spec.applies)(&row, cx).is_ok())
-                    .find_map(|spec| (spec.command)(&row))
-                    .map_or(PopupOutcome::None, |line| {
-                        PopupOutcome::ToComposer(command_line(&line))
-                    })
-            }
+            PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
+                PopupOutcome::ToComposer(command_line(&line))
+            }),
             PopupKey::Act(c) => self.fire(c, cx),
-            key => {
-                if self.hub.get_mut().on_key(key, cx.width) {
-                    self.on_context(cx);
-                    PopupOutcome::None
-                } else if key == PopupKey::Esc {
-                    PopupOutcome::Close
-                } else {
-                    PopupOutcome::None
-                }
-            }
+            key => self.list_key(key, cx),
         }
     }
 
     pub(crate) fn on_context(&mut self, cx: &PopupCx) {
-        let row = self.selected_key();
-        self.actions = ActionList::new(
-            self.action_specs()
-                .iter()
-                .map(|spec| spec.to_action(&row, cx))
-                .collect(),
-        );
+        let key = self.selected_key();
+        let actions = match &self.view {
+            Some(data) => {
+                let target = data.target(key.as_ref());
+                self.action_specs()
+                    .iter()
+                    .map(|spec| spec.to_action(&target, cx))
+                    .collect()
+            }
+            None => Vec::new(),
+        };
+        self.actions = ActionList::new(actions);
     }
 
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
-        tabs::contacts::on_tick(cx)
+        (self.spec().on_tick)(cx)
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
@@ -363,10 +368,14 @@ impl State {
             Some(below)
         };
         let body = hub.render_in(area, buf, theme, hints, chrome, |key| {
-            let title = key
-                .and_then(|key| self.tree.position(key))
-                .map_or(TITLE, |at| self.tree.row(at).text.as_str());
-            let mut pane = DetailPane::new(title);
+            let mut pane = key
+                .and_then(|key| (self.spec().detail)(&data.view, key, data.read_at))
+                .unwrap_or_else(|| {
+                    let title = key
+                        .and_then(|key| self.tree.position(key))
+                        .map_or(TITLE, |at| self.tree.row(at).text.as_str());
+                    DetailPane::new(title)
+                });
             pane.set_banner(self.banner.clone());
             (pane, None)
         });
@@ -388,11 +397,14 @@ impl State {
             );
         }
         if let Some(open) = &self.modal {
-            DialogView {
-                dialog: &open.dialog,
-                theme,
+            match &open.body {
+                Body::Choice(dialog) => DialogView { dialog, theme }.render(area, buf),
+                Body::Typed(confirm) => TypedConfirmView { confirm, theme }.render(area, buf),
+                Body::Form(state) => {
+                    Clear.render(body, buf);
+                    FormView { state, theme }.render(body, buf);
+                }
             }
-            .render(area, buf);
         }
     }
 
@@ -418,7 +430,7 @@ impl State {
 
     fn rebuild(&mut self) {
         if let Some(data) = &self.view {
-            self.tree = tree::build(&data.view, self.tab, data.read_at);
+            self.tree = tree::build(&data.view, self.spec(), data.read_at);
         }
     }
 
@@ -447,32 +459,54 @@ impl State {
         self.on_context(cx);
     }
 
-    fn selected_asks_you(&self) -> bool {
-        let hub = self.hub.borrow();
-        let (Some(RowKey::Request(key)), Some(data)) = (hub.selected(), &self.view) else {
-            return false;
-        };
-        data.view.requests.iter().any(|request| {
-            request.key == *key && matches!(request.kind, RequestKind::Question { .. })
-        })
+    /// A key the list takes: a move, the filter or the reading pane; Esc
+    /// the list has no use for closes the area.
+    fn list_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
+        if self.hub.get_mut().on_key(key, cx.width) {
+            self.on_context(cx);
+            PopupOutcome::None
+        } else if key == PopupKey::Esc {
+            PopupOutcome::Close
+        } else {
+            PopupOutcome::None
+        }
     }
 
-    fn action_specs(&self) -> &'static [ActionSpec<Option<RowKey>>] {
+    fn spec(&self) -> &'static TabSpec {
+        #[cfg(test)]
+        if let Some((tab, spec)) = self.test_spec
+            && tab == self.tab
+        {
+            return spec;
+        }
+        tabs::spec(self.tab)
+    }
+
+    fn on_enter(&self) -> Option<OpenModal> {
+        let key = self.selected_key();
+        let data = self.view.as_ref()?;
+        (self.spec().on_enter)(&data.target(key.as_ref()))
+    }
+
+    /// The command line of the first action in force that applies to the
+    /// highlighted row.
+    fn first_command(&self, cx: &PopupCx) -> Option<String> {
+        let key = self.selected_key();
+        let target = self.view.as_ref()?.target(key.as_ref());
+        self.action_specs()
+            .iter()
+            .filter(|spec| (spec.applies)(&target, cx).is_ok())
+            .find_map(|spec| (spec.command)(&target))
+    }
+
+    fn action_specs(&self) -> &'static [ActionSpec] {
         #[cfg(test)]
         if let (None, Some(specs)) = (&self.modal, self.test_actions) {
             return specs;
         }
         match &self.modal {
-            Some(open) => open.kind.actions(),
-            None => match self.tab {
-                Tab::Inbox => tabs::inbox::actions(),
-                Tab::Sent => tabs::sent::actions(),
-                Tab::Requests => tabs::requests::actions(),
-                Tab::Contacts => tabs::contacts::actions(),
-                Tab::Files => tabs::files::actions(),
-                Tab::Shares => tabs::shares::actions(),
-                Tab::Me => tabs::me::actions(),
-            },
+            Some(open) => (open.kind.spec().actions)(),
+            None => (self.spec().actions)(),
         }
     }
 
@@ -489,24 +523,25 @@ impl State {
     }
 
     /// What `spec` does: its core as the one kind of job a mesh action runs,
-    /// else its command line, asked about first when it cannot be undone.
-    fn run(&mut self, spec: &'static ActionSpec<Option<RowKey>>, cx: &PopupCx) -> PopupOutcome {
-        let row = self.selected_key();
-        let outcome = if let Some(core) = (spec.job)(&row) {
+    /// else its command line, asked about first when it cannot be undone
+    /// and its core does not ask itself.
+    fn run(&mut self, spec: &'static ActionSpec, cx: &PopupCx) -> PopupOutcome {
+        let key = self.selected_key();
+        let Some(data) = &self.view else {
+            return PopupOutcome::None;
+        };
+        let target = data.target(key.as_ref());
+        let command = (spec.command)(&target);
+        let outcome = if let Some(core) = (spec.job)(&target) {
             PopupOutcome::Run(core_job(core))
-        } else if let Some(line) = (spec.command)(&row) {
-            PopupOutcome::Leave(line)
+        } else if let Some(line) = &command {
+            PopupOutcome::Leave(line.clone())
         } else {
             return PopupOutcome::None;
         };
-        if spec.danger {
-            let body = (spec.command)(&row).map(|line| command_line(&line));
-            self.open_modal(
-                Modal::Confirm,
-                body.into_iter().collect(),
-                Some(outcome),
-                cx,
-            );
+        if spec.danger && !spec.core_confirms {
+            let line = command.map(|line| command_line(&line));
+            self.show_modal(dialogs::confirm::open(line, outcome), cx);
             return PopupOutcome::None;
         }
         if matches!(outcome, PopupOutcome::Run(_)) {
@@ -515,71 +550,67 @@ impl State {
         outcome
     }
 
-    fn open_modal(
-        &mut self,
-        kind: Modal,
-        body: Vec<String>,
-        on_yes: Option<PopupOutcome>,
-        cx: &PopupCx,
-    ) {
-        let options = match kind {
-            Modal::Confirm => vec![
-                DialogOption {
-                    label: kind.title().to_string(),
-                    danger: true,
-                },
-                DialogOption {
-                    label: CANCEL.to_string(),
-                    danger: false,
-                },
-            ],
-            Modal::Answer | Modal::Compose => kind
-                .actions()
-                .iter()
-                .map(|spec| DialogOption {
-                    label: spec.label.to_string(),
-                    danger: spec.danger,
-                })
-                .collect(),
-        };
+    fn show_modal(&mut self, open: OpenModal, cx: &PopupCx) {
         self.menu = false;
-        self.modal = Some(OpenModal {
-            kind,
-            dialog: Dialog::new(kind.title(), body, options, DIALOG_HINTS),
-            on_yes,
-        });
+        self.modal = Some(open);
         self.on_context(cx);
     }
 
+    /// Routes `key` to the open dialog's body. A letter the options take no
+    /// note of fires the dialog's action of that key.
     fn modal_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         let Some(open) = self.modal.as_mut() else {
             return PopupOutcome::None;
         };
-        let Some(answer) = open.dialog.on_key(key) else {
-            return match key {
-                PopupKey::Act(c) => self.fire(c, cx),
-                _ => PopupOutcome::None,
-            };
+        let answer = match &mut open.body {
+            Body::Choice(dialog) => match dialog.on_key(key) {
+                Some(DialogAnswer::Chose(i)) => Answer::Chose(i),
+                Some(DialogAnswer::Dismissed) => Answer::Dismissed,
+                None => {
+                    return match key {
+                        PopupKey::Act(c) => self.fire(c, cx),
+                        _ => PopupOutcome::None,
+                    };
+                }
+            },
+            Body::Typed(confirm) => match confirm.on_key(key) {
+                Some(TypedAnswer::Confirmed(token)) => Answer::Typed(token),
+                Some(TypedAnswer::Dismissed) => Answer::Dismissed,
+                None => return PopupOutcome::None,
+            },
+            Body::Form(form) => match form.on_key(key) {
+                FormEvent::Submit if form.submit() => Answer::Submitted(std::mem::replace(
+                    form,
+                    Box::new(FormState::new(Vec::new())),
+                )),
+                FormEvent::Unused if key == PopupKey::Esc => Answer::Dismissed,
+                FormEvent::Submit | FormEvent::Taken | FormEvent::Unused => {
+                    return PopupOutcome::None;
+                }
+            },
         };
         let Some(open) = self.modal.take() else {
             return PopupOutcome::None;
         };
         self.on_context(cx);
-        match (answer, open.kind) {
-            (DialogAnswer::Chose(0), Modal::Confirm) => {
-                let outcome = open.on_yes.unwrap_or(PopupOutcome::None);
+        let actions = (open.kind.spec().actions)();
+        match (answer, open.on_yes) {
+            (Answer::Chose(i), _) if i < actions.len() => self.run(&actions[i], cx),
+            (Answer::Chose(0) | Answer::Typed(_), Some(outcome)) => {
                 if matches!(outcome, PopupOutcome::Run(_)) {
                     self.show_banner(None);
                 }
                 outcome
             }
-            (DialogAnswer::Chose(i), kind @ (Modal::Answer | Modal::Compose)) => {
-                match kind.actions().get(i) {
-                    Some(spec) => self.run(spec, cx),
-                    None => PopupOutcome::None,
-                }
-            }
-            _ => PopupOutcome::None,
+            (answer, _) => self.answered(open.kind, answer),
+        }
+    }
+
+    fn answered(&self, kind: Modal, answer: Answer) -> PopupOutcome {
+        let key = self.selected_key();
+        match &self.view {
+            Some(data) => (kind.spec().on_answer)(answer, &data.target(key.as_ref())),
+            None => PopupOutcome::None,
         }
     }
 
@@ -691,12 +722,15 @@ fn tone_style(tone: Tone, theme: &Theme) -> Style {
 
 #[cfg(test)]
 mod tests {
+    use super::super::kit::dialog::TypedConfirm;
     use super::super::{Popup, PopupData, PopupId};
+    use super::tabs::Rows;
+    use super::test_support::{CX, draw_state, loaded, open_on, press, select, state_of};
+    use super::view::RequestKind;
     use super::*;
     use crate::config::{AppConfig, AppState, CommandPrefix, WorkingMode};
     use crate::repl::mesh::CoreOutcome;
     use crate::tui::FooterInfo;
-    use crate::tui::cells::Cell;
     use crate::tui::keys::OverlayKind;
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
@@ -718,12 +752,6 @@ mod tests {
             WorkingMode::Repl,
         )));
         harness
-    }
-
-    fn press(harness: &mut Harness, code: KeyCode) {
-        harness
-            .app
-            .handle_key(KeyEvent::new(code, KeyModifiers::NONE));
     }
 
     #[test]
@@ -780,59 +808,6 @@ mod tests {
         assert!(matches!(outcome, PopupOutcome::None));
     }
 
-    const CX: PopupCx = PopupCx {
-        width: 120,
-        turn_running: false,
-        run_in_flight: false,
-    };
-
-    /// A reply the area is drawn over, as the screen would hold one.
-    const BEHIND: &str = "I'll pin the seed and the clock the parser tests read.\n\n\
-        **Plan**\n\
-        - Seed the fuzz inputs from a fixed value\n\
-        - Read the time through the test clock\n\
-        \x20 - in the parser helpers\n\
-        \x20 - and in the lexer helpers\n\n\
-        Running the suite now.";
-
-    fn loaded(view: MeshView) -> State {
-        let mut state = State::new(OpenOpts { filter: None });
-        state.set_data(Data {
-            view: Box::new(view),
-            read_at: fixtures::now(),
-        });
-        state.on_context(&CX);
-        state
-    }
-
-    fn open_on(width: u16, height: u16, view: MeshView) -> Harness {
-        let mut harness = Harness::with_control(width, height);
-        harness
-            .app
-            .transcript
-            .push(Cell::user("make the parser tests deterministic"));
-        harness
-            .app
-            .transcript
-            .push(Cell::assistant(BEHIND.to_string(), true));
-        harness.app.open_popup(PopupId::Mesh, None);
-        let Some(popup @ Popup::Mesh(_)) = harness.app.open_popup_mut(PopupId::Mesh) else {
-            panic!("the mesh area is not open");
-        };
-        popup.set_data(PopupData::Mesh(Data {
-            view: Box::new(view),
-            read_at: fixtures::now(),
-        }));
-        harness
-    }
-
-    fn state_of(harness: &mut Harness) -> &mut State {
-        match harness.app.open_popup_mut(PopupId::Mesh) {
-            Some(Popup::Mesh(state)) => state,
-            _ => panic!("the mesh area is not open"),
-        }
-    }
-
     /// The whole terminal as a grid of colour tokens, drawn in the theme
     /// whose tokens are all told apart.
     fn token_screen(harness: &mut Harness, width: u16, height: u16) -> String {
@@ -842,26 +817,6 @@ mod tests {
         let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
         terminal.draw(|frame| harness.app.render(frame)).unwrap();
         token_grid(terminal.backend().buffer(), &theme)
-    }
-
-    /// Draws `state` alone, which hands the hub the rows as they now stand.
-    fn draw_state(state: &State) {
-        let mut terminal = Terminal::new(TestBackend::new(120, 36)).unwrap();
-        terminal
-            .draw(|frame| state.render(frame, frame.area(), &Theme::fallback(true)))
-            .unwrap();
-    }
-
-    /// Moves the highlight down to the row `key` names.
-    fn select(state: &mut State, key: &RowKey) {
-        for _ in 0..state.tree.visible(&state.folds).count() {
-            draw_state(state);
-            if state.hub.get_mut().selected() == Some(key) {
-                return;
-            }
-            state.on_key(PopupKey::Down, &CX);
-        }
-        assert_eq!(state.hub.get_mut().selected(), Some(key));
     }
 
     fn question_key(view: &MeshView) -> RowKey {
@@ -1072,7 +1027,7 @@ mod tests {
         assert!(state.modal.is_none());
     }
 
-    static RUNS_A_CORE: ActionSpec<Option<RowKey>> = ActionSpec {
+    static RUNS_A_CORE: ActionSpec = ActionSpec {
         verb: None,
         key: "x",
         label: "run",
@@ -1089,9 +1044,10 @@ mod tests {
             }))
         },
         danger: false,
+        core_confirms: false,
     };
 
-    static LEAVES: ActionSpec<Option<RowKey>> = ActionSpec {
+    static LEAVES: ActionSpec = ActionSpec {
         verb: None,
         key: "o",
         label: "leave",
@@ -1099,6 +1055,7 @@ mod tests {
         command: |_| Some(".mesh off".to_string()),
         job: |_| None,
         danger: true,
+        core_confirms: false,
     };
 
     #[test]
@@ -1197,7 +1154,7 @@ mod tests {
         keys
     }
 
-    fn with_table(mut state: State, table: &'static [ActionSpec<Option<RowKey>>]) -> State {
+    fn with_table(mut state: State, table: &'static [ActionSpec]) -> State {
         state.test_actions = Some(table);
         state.on_context(&CX);
         state
@@ -1246,7 +1203,13 @@ mod tests {
     #[test]
     fn c_puts_the_highlighted_actions_command_in_the_composer() {
         let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&RUNS_A_CORE));
-        let expected = (RUNS_A_CORE.command)(&None).map(|line| command_line(&line));
+        let view = fixtures::view();
+        let none = Target {
+            key: None,
+            view: &view,
+            now: fixtures::now(),
+        };
+        let expected = (RUNS_A_CORE.command)(&none).map(|line| command_line(&line));
         match state.on_key(PopupKey::Act('c'), &CX) {
             PopupOutcome::ToComposer(line) => assert_eq!(Some(line), expected),
             _ => panic!("c does not fill the composer"),
@@ -1261,6 +1224,175 @@ mod tests {
             state.on_key(PopupKey::Act(key), &CX),
             PopupOutcome::Run(super::super::run::PopupJob::Core(_))
         ));
+    }
+
+    const TABS: [Tab; 7] = [
+        Tab::Inbox,
+        Tab::Sent,
+        Tab::Requests,
+        Tab::Contacts,
+        Tab::Files,
+        Tab::Shares,
+        Tab::Me,
+    ];
+
+    const PROBE_TITLE: &str = "drawn by the probe";
+
+    /// A spec whose every answer the frame can be seen to use.
+    static PROBE: TabSpec = TabSpec {
+        actions: || std::slice::from_ref(&RUNS_A_CORE),
+        rows: Rows::Tree(|view, now| tree::build(view, tabs::spec(Tab::Inbox), now)),
+        detail: |_, _, _| Some(DetailPane::new(PROBE_TITLE)),
+        on_enter: |target| (target.now == fixtures::now()).then(|| dialogs::compose::open(target)),
+        on_tick: |_| PopupOutcome::Close,
+    };
+
+    #[test]
+    fn the_frame_asks_the_shown_tabs_spec_for_actions_detail_enter_and_tick() {
+        for tab in TABS {
+            let mut harness = open_on(120, 36, fixtures::view());
+            let state = state_of(&mut harness);
+            state.test_spec = Some((tab, &PROBE));
+            state.tab = tab;
+            state.rebuild();
+            state.on_context(&CX);
+            let key = RUNS_A_CORE.key.chars().next().unwrap();
+            assert!(state.actions.fire(PopupKey::Act(key)).is_some(), "{tab:?}");
+            assert!(matches!(state.on_tick(&CX), PopupOutcome::Close), "{tab:?}");
+            let leaf = shown_keys(state)
+                .into_iter()
+                .find(|key| !state.tree.has_children(state.tree.position(key).unwrap()))
+                .expect("the probe lists items");
+            select(state, &leaf);
+            let screen = harness.draw();
+            assert!(screen.contains(PROBE_TITLE), "{tab:?}:\n{screen}");
+            let state = state_of(&mut harness);
+            state.on_key(PopupKey::Enter, &CX);
+            assert_eq!(
+                state.modal.as_ref().map(|open| open.kind),
+                Some(Modal::Compose),
+                "{tab:?}"
+            );
+        }
+    }
+
+    static NO_ROWS: TabSpec = TabSpec {
+        rows: Rows::Tree(|_, _| Tree::default()),
+        ..TabSpec::EMPTY
+    };
+
+    #[test]
+    fn a_tab_that_builds_its_whole_tree_shows_that_tree() {
+        for tab in TABS {
+            let mut state = loaded(fixtures::view());
+            state.tab = tab;
+            state.rebuild();
+            assert!(!shown_keys(&state).is_empty(), "{tab:?}");
+            state.test_spec = Some((tab, &NO_ROWS));
+            state.rebuild();
+            assert!(shown_keys(&state).is_empty(), "{tab:?}");
+        }
+    }
+
+    static MARKS_READ: ActionSpec = ActionSpec {
+        verb: None,
+        key: "z",
+        label: "mark read",
+        applies: |target, _| match target.key {
+            Some(RowKey::Received(id))
+                if target
+                    .view
+                    .received(id)
+                    .is_some_and(|received| received.new) =>
+            {
+                Ok(())
+            }
+            _ => Err("nothing new here"),
+        },
+        command: |_| Some(".mesh messaging inbox".to_string()),
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+    };
+
+    #[test]
+    fn an_action_is_enabled_by_what_the_view_holds_for_the_highlighted_row() {
+        for new in [true, false] {
+            let view = fixtures::view_with(|view| {
+                for received in &mut view.received {
+                    received.new = new;
+                }
+            });
+            let mut state = with_table(loaded(view), std::slice::from_ref(&MARKS_READ));
+            select(&mut state, &received("m-ci"));
+            let outcome = state.on_key(PopupKey::Act('z'), &CX);
+            assert_eq!(matches!(outcome, PopupOutcome::Leave(_)), new, "{new}");
+        }
+    }
+
+    static ASKS_IN_ITS_CORE: ActionSpec = ActionSpec {
+        verb: None,
+        key: "f",
+        label: "forget",
+        applies: |_, _| Ok(()),
+        command: |_| Some(".mesh access forget ab12cd34".to_string()),
+        job: |_| {
+            Some(Box::new(|_| {
+                Box::pin(async {
+                    Ok(CoreOutcome {
+                        text: "Done.".into(),
+                        warnings: Vec::new(),
+                    })
+                })
+            }))
+        },
+        danger: true,
+        core_confirms: true,
+    };
+
+    #[test]
+    fn a_dangerous_action_whose_core_asks_runs_without_the_frames_yes_or_no() {
+        let mut state = with_table(
+            loaded(fixtures::view()),
+            std::slice::from_ref(&ASKS_IN_ITS_CORE),
+        );
+        assert!(matches!(
+            state.on_key(PopupKey::Act('f'), &CX),
+            PopupOutcome::Run(super::super::run::PopupJob::Core(_))
+        ));
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn a_typed_confirmation_takes_enter_only_once_the_token_matches() {
+        let mut state = loaded(fixtures::view());
+        let confirm = TypedConfirm::new(Modal::Confirm.title(), Vec::new(), "forget", DIALOG_HINTS);
+        state.show_modal(
+            OpenModal {
+                kind: Modal::Confirm,
+                body: Body::Typed(Box::new(confirm)),
+                on_yes: Some(PopupOutcome::Leave(".mesh off".to_string())),
+            },
+            &CX,
+        );
+        assert_eq!(state.pane(), PopupPane::Dialog);
+        for c in "forg".chars() {
+            state.on_key(PopupKey::Act(c), &CX);
+        }
+        draw_state(&state);
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &CX),
+            PopupOutcome::None
+        ));
+        assert!(state.modal.is_some());
+        for c in "et".chars() {
+            state.on_key(PopupKey::Act(c), &CX);
+        }
+        match state.on_key(PopupKey::Enter, &CX) {
+            PopupOutcome::Leave(line) => assert_eq!(line, ".mesh off"),
+            _ => panic!("the typed token does not confirm"),
+        }
+        assert!(state.modal.is_none());
     }
 
     #[test]

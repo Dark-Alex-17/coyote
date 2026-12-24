@@ -38,6 +38,7 @@ async fn yes_or_no_cores_refuse_a_token_and_previewed_cores_a_plain_yes() {
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let to = "12".repeat(16);
     let identity = "ef".repeat(16);
@@ -94,6 +95,7 @@ async fn show_inbox_core_returns_the_listing_instead_of_printing_it() {
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
 
     let (printed, outcome) = capture_core(show_inbox_core(&cx, Consent::Yes)).await;
@@ -123,6 +125,7 @@ async fn clear_inbox_core_takes_exactly_the_view_the_question_counted() {
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
 
     let (printed, outcome) = capture_core(clear_inbox_core(&cx, view, Consent::Yes)).await;
@@ -238,6 +241,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) =
@@ -258,6 +262,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) =
@@ -277,6 +282,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) = capture_core(broadcast_core(&cx, "hello", Consent::Yes)).await;
@@ -304,6 +310,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         for (questions, consent) in [
@@ -344,6 +351,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) =
@@ -373,6 +381,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, stale) =
@@ -453,6 +462,7 @@ mod live {
         let cx = CoreCx {
             app: &fx.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) = capture_core(message_core(&cx, message, Consent::Yes)).await;
@@ -476,6 +486,7 @@ mod live {
         let cx = CoreCx {
             app: &fx.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) = capture_core(answer_core(
@@ -509,6 +520,7 @@ mod live {
         let cx = CoreCx {
             app: &fx.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) = capture_core(answer_core(
@@ -550,6 +562,7 @@ mod live {
         let cx = CoreCx {
             app: &fx.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, outcome) = capture_core(answer_core(
@@ -603,6 +616,7 @@ mod live {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let (printed, refused) = capture_core(answer_core(

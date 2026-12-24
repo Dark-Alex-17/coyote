@@ -2,19 +2,16 @@
 //! promises (its drawn layout and hint rows) and driven through the real
 //! key path the way a user reaches the screen.
 
-use super::super::{Popup, PopupData, PopupId};
+use super::super::PopupId;
+use super::test_support::{open_on, state_of};
 use super::view::{MeshView, RequestKind};
-use super::{Data, State, fixtures};
+use super::{STATUS_HINT, fixtures};
 use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
 use crate::tui::Command;
-use crate::tui::cells::Cell;
 use crate::tui::keys::{OverlayKind, PopupPane};
 use crate::tui::tests::Harness;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serial_test::serial;
-
-/// The status hint the main screen shows while the area is open.
-const STATUS_HINT: &str = "Alt+M = close mesh  ? = keys  Alt+A = notifications";
 
 /// Words that belong only to the entries a later phase restores.
 const LATER: [&str; 6] = [
@@ -26,35 +23,10 @@ const LATER: [&str; 6] = [
     "Health check",
 ];
 
-fn open_on(width: u16, height: u16, view: MeshView) -> Harness {
-    let mut harness = Harness::with_control(width, height);
-    harness
-        .app
-        .transcript
-        .push(Cell::user("make the parser tests deterministic"));
-    harness.app.open_popup(PopupId::Mesh, None);
-    let Some(popup @ Popup::Mesh(_)) = harness.app.open_popup_mut(PopupId::Mesh) else {
-        panic!("the mesh area is not open");
-    };
-    popup.set_data(PopupData::Mesh(Data {
-        view: Box::new(view),
-        read_at: fixtures::now(),
-    }));
-    harness.draw();
-    harness
-}
-
 fn key(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
     let command = harness.app.handle_key(KeyEvent::new(code, modifiers));
     harness.draw();
     command
-}
-
-fn state_of(harness: &mut Harness) -> &mut State {
-    match harness.app.open_popup_mut(PopupId::Mesh) {
-        Some(Popup::Mesh(state)) => state,
-        _ => panic!("the mesh area is not open"),
-    }
 }
 
 /// The frame's bottom border row: where the area's own hints sit.

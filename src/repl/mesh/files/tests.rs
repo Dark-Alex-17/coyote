@@ -950,6 +950,7 @@ mod preview_token_tests {
         let cx = CoreCx {
             app: &node.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
         node.write_global(ALLOW_DOCS);
 
@@ -995,6 +996,7 @@ mod preview_token_tests {
         let cx = CoreCx {
             app: &node.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
         node.write_global(ALLOW_DOCS);
 
@@ -1038,6 +1040,7 @@ mod preview_token_tests {
         let cx = CoreCx {
             app: &node.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
         node.write_global(ALLOW_DOCS);
 
@@ -1084,6 +1087,7 @@ mod preview_token_tests {
         let cx = CoreCx {
             app: &node.app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
         node.write_global(ALLOW_DOCS);
 

@@ -1,10 +1,9 @@
 //! The tree of people, their sessions and their items that the tabs share.
 
-use super::Tab;
 use super::glyphs;
+use super::tabs::{Rows, TabSpec};
 use super::view::{
-    MeshView, MessageId, Presence, RequestKey, RequestKind, SentState, Session, SessionId,
-    Standing, UserId,
+    MeshView, MessageId, Presence, RequestKey, Session, SessionId, Standing, UserId,
 };
 use crate::tui::fold::FoldTree;
 use std::collections::HashSet;
@@ -192,23 +191,38 @@ impl FoldTree for Tree {
 }
 
 /// One item a tab lists under the session it came from or went to.
-struct Item {
-    key: RowKey,
-    session: SessionId,
-    at: SystemTime,
-    new: bool,
-    glyph: &'static str,
-    text: String,
-    tone: Tone,
-    tag: Option<(&'static str, Tone)>,
-    model_unread: bool,
+pub(super) struct Item {
+    pub(super) key: RowKey,
+    pub(super) session: SessionId,
+    pub(super) at: SystemTime,
+    pub(super) new: bool,
+    pub(super) glyph: &'static str,
+    pub(super) text: String,
+    pub(super) tone: Tone,
+    pub(super) tag: Option<(&'static str, Tone)>,
+    pub(super) model_unread: bool,
 }
 
-/// The tree `tab` shows of `view`, ages read against `now`. The Inbox, Sent and
-/// Requests tabs list only the sessions with items; the others list every session.
-pub(super) fn build(view: &MeshView, tab: Tab, now: SystemTime) -> Tree {
-    let items = items_of(view, tab);
-    let only_with_items = matches!(tab, Tab::Inbox | Tab::Sent | Tab::Requests);
+/// The tree the tab `spec` serves shows of `view`, ages read against `now`.
+pub(super) fn build(view: &MeshView, spec: &TabSpec, now: SystemTime) -> Tree {
+    match &spec.rows {
+        Rows::ByPerson {
+            items,
+            only_with_items,
+        } => people(view, &items(view), *only_with_items, now),
+        Rows::Tree(tree) => tree(view, now),
+    }
+}
+
+/// `items` under the sessions they belong to, by standing then person; with
+/// `only_with_items` the sessions holding none are left out and a group counts
+/// items rather than sessions.
+pub(super) fn people(
+    view: &MeshView,
+    items: &[Item],
+    only_with_items: bool,
+    now: SystemTime,
+) -> Tree {
     let mut rows = Vec::new();
     for standing in STANDINGS {
         let mut group = Vec::new();
@@ -218,7 +232,7 @@ pub(super) fn build(view: &MeshView, tab: Tab, now: SystemTime) -> Tree {
                 .sessions
                 .iter()
                 .filter(|session| session.standing == standing)
-                .map(|session| (session, items_for(&items, &session.id)))
+                .map(|session| (session, items_for(items, &session.id)))
                 .filter(|(_, items)| !only_with_items || !items.is_empty())
                 .collect();
             if sessions.is_empty() {
@@ -369,69 +383,6 @@ fn items_for<'a>(items: &'a [Item], session: &SessionId) -> Vec<&'a Item> {
     items
 }
 
-fn items_of(view: &MeshView, tab: Tab) -> Vec<Item> {
-    match tab {
-        Tab::Inbox => received_items(view).chain(request_items(view)).collect(),
-        Tab::Requests => request_items(view).collect(),
-        Tab::Sent => view
-            .sent
-            .iter()
-            .map(|sent| Item {
-                key: RowKey::Sent(sent.id.clone()),
-                session: sent.to.clone(),
-                at: sent.at,
-                new: false,
-                glyph: glyphs::sent(sent.kind),
-                text: printable(&sent.text),
-                tone: Tone::Text,
-                tag: Some(match sent.state {
-                    SentState::Open => ("open", Tone::Faded),
-                    SentState::Escalated => ("asked their human", Tone::Faded),
-                    SentState::Answered => ("answered", Tone::Envoy),
-                }),
-                model_unread: false,
-            })
-            .collect(),
-        Tab::Contacts | Tab::Files | Tab::Shares | Tab::Me => Vec::new(),
-    }
-}
-
-fn received_items(view: &MeshView) -> impl Iterator<Item = Item> + '_ {
-    view.received.iter().map(|received| Item {
-        key: RowKey::Received(received.id.clone()),
-        session: received.from.clone(),
-        at: received.at,
-        new: received.new,
-        glyph: glyphs::received(received.kind),
-        text: printable(&received.text),
-        tone: Tone::Text,
-        tag: received
-            .envoy_reply
-            .is_some()
-            .then_some(("envoy replied", Tone::Envoy)),
-        model_unread: received.model_unread,
-    })
-}
-
-/// Every request waits on the user, so each is new and needs them.
-fn request_items(view: &MeshView) -> impl Iterator<Item = Item> + '_ {
-    view.requests.iter().map(|request| Item {
-        key: RowKey::Request(request.key.clone()),
-        session: request.from.clone(),
-        at: request.at,
-        new: true,
-        glyph: glyphs::request(&request.kind),
-        text: printable(&match &request.kind {
-            RequestKind::Question { envoy_question, .. } => envoy_question.clone(),
-            RequestKind::Files { paths, .. } => paths.join(", "),
-            RequestKind::Contact { intro } => intro.clone().unwrap_or_default(),
-        }),
-        tone: Tone::Attention,
-        tag: Some(("needs you", Tone::Attention)),
-        model_unread: false,
-    })
-}
-
 fn count_descendants(rows: &mut [Row]) {
     for at in 0..rows.len() {
         let depth = rows[at].depth;
@@ -469,8 +420,13 @@ pub(super) fn printable(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::fixtures::{self, now, session_id, user_id};
+    use super::super::{Tab, tabs};
     use super::*;
     use crate::tui::fold::{fold, unfold};
+
+    fn build(view: &MeshView, tab: Tab, now: SystemTime) -> Tree {
+        super::build(view, tabs::spec(tab), now)
+    }
 
     fn keys(tree: &Tree, folds: &HashSet<RowKey>) -> Vec<RowKey> {
         tree.visible(folds).map(|row| row.key.clone()).collect()

@@ -987,6 +987,7 @@ mod with_a_node {
             let cx = CoreCx {
                 app: &app,
                 abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
             };
             let identity = hex_lower(&[0x3c; 16]);
 
@@ -1016,6 +1017,7 @@ mod with_a_node {
             let cx = CoreCx {
                 app: &app,
                 abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
             };
             runtime.rename_session("probe");
             let me = runtime.fingerprint().to_string();
@@ -1062,6 +1064,7 @@ mod with_a_node {
             let cx = CoreCx {
                 app: &app,
                 abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
             };
             let me = runtime.fingerprint().to_string();
 
@@ -1084,6 +1087,7 @@ mod with_a_node {
             let cx = CoreCx {
                 app: &app,
                 abort: &abort,
+                prompter: &crate::prompt::ScriptedPrompter::refusing(),
             };
             let known = hex_lower(&[0x5a; 16]);
             started.runtime.peers().observe(

@@ -181,7 +181,7 @@ pub(super) fn parse_fetch_args(rest: &str) -> Result<Option<FetchArgs>> {
     }))
 }
 
-pub(super) enum ForgetScope {
+pub(crate) enum ForgetScope {
     All,
     Identity(String),
     Thread { identity: String, thread: String },

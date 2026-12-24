@@ -5,7 +5,7 @@ use crate::utils::create_abort_signal;
 use futures_util::FutureExt;
 
 mod cores;
-use cores::*;
+pub(crate) use cores::*;
 
 pub(super) const KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked or to a user you blocked; `.mesh access unblock session <who>` or `.mesh access trust session <who>` lifts the one, `.mesh access unblock user <who>` the other.";
 pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not heard; `.mesh access unblock session <who>` lifts the block.";
@@ -24,6 +24,7 @@ pub(super) fn knocks(ctx: &RequestContext) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_core_outcome(finished_core(knocks_core(&cx))?);
     Ok(())
@@ -66,13 +67,14 @@ pub(super) async fn knock(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_core_outcome(knock_core(&cx, target, Consent::Yes).await?);
     Ok(())
 }
 
 /// The session `.mesh access ask` asks, as its confirmation names it.
-struct KnockTarget {
+pub(crate) struct KnockTarget {
     destination: String,
     peer: PeerRecord,
     asked: bool,
@@ -125,9 +127,7 @@ async fn knock_target(
 /// Prints the text `confirm` shows and returns it as printed, for the dialog that
 /// repeats it.
 fn show_confirm(confirm: &Confirm) -> String {
-    let (Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. }) =
-        confirm;
-    let shown = text.render(live_prefix());
+    let shown = confirm.text().render(live_prefix());
     out_path_text(&shown);
     shown
 }
@@ -246,6 +246,7 @@ pub(super) async fn trust(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     match arg {
         TrustArg::Destination { target, yes } => {
@@ -325,6 +326,7 @@ pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     match arg {
         UntrustArg::Destination {
@@ -516,6 +518,7 @@ pub(super) fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             let cx = CoreCx {
                 app: &ctx.app,
                 abort: &abort,
+                prompter: ctx.prompter.as_ref(),
             };
             say_core_outcome(finished_core(forget_core(
                 &cx,
@@ -552,6 +555,7 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     match arg {
         BlockArg::Destination { target, yes, note } => {
@@ -634,6 +638,7 @@ pub(super) fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     match arg {
         BlockArg::Destination { target, yes, .. } => {
@@ -799,7 +804,7 @@ fn reach_needed(verb: &str, target: &str) -> anyhow::Error {
 /// The address of a user and, when it named one of their sessions instead, that
 /// session's destination.
 #[derive(Debug, Clone, Copy)]
-struct UserTarget<'a> {
+pub(crate) struct UserTarget<'a> {
     identity: &'a str,
     via: Option<&'a str>,
 }

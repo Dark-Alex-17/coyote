@@ -35,6 +35,7 @@ async fn the_note_core_sets_the_note_by_mode_and_clears_it() {
         let cx = CoreCx {
             app: &app,
             abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
         };
 
         let outcome = brief_note_core(&cx, Some("back at 3"), Consent::Yes)
@@ -62,6 +63,7 @@ async fn the_forget_core_reports_the_forgotten_conversation_and_leaves_the_store
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let cache_dir = memory_cache_dir(&app);
     let enabled = EnvoyMemoryConfig {
@@ -113,6 +115,7 @@ async fn with_nothing_remembered_the_forget_core_says_so() {
     let cx = CoreCx {
         app: &app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
 
     let all = ForgetScope::All;

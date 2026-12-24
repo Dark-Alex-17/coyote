@@ -50,7 +50,7 @@ pub(super) async fn request(
     let Some(pending) = request_confirm(&ctx.app, abort_signal, &args).await? else {
         return Ok(());
     };
-    let question = confirm_text(&pending.confirm).plain();
+    let question = pending.confirm.text().plain();
     if !confirm_or_flag(ctx.prompter.as_ref(), &question, "--yes", yes)? {
         MeshOutput.say("Nothing was sent.");
         return Ok(());
@@ -58,6 +58,7 @@ pub(super) async fn request(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(request_core(&cx, pending, Consent::Yes).await?);
     Ok(())
@@ -352,6 +353,7 @@ pub(super) async fn fetch(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome_lines(fetch_core(&cx, args, Consent::Yes).await?);
     Ok(())
@@ -632,7 +634,7 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     say_outcome_lines(allow_apply(
         &ctx.app,
         args,
-        preview_consent(preview.confirm),
+        preview.confirm.consent_for(None),
     )?);
     Ok(())
 }
@@ -936,7 +938,7 @@ pub(super) fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     say_outcome(deny_apply(
         &ctx.app,
         args,
-        preview_consent(preview.confirm),
+        preview.confirm.consent_for(None),
     )?);
     Ok(())
 }
@@ -1118,7 +1120,7 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     if !shown_and_agreed(ctx, &preview, dry_run, yes)? {
         return Ok(());
     }
-    match unshare_apply(&ctx.app, args, preview_consent(preview.confirm)) {
+    match unshare_apply(&ctx.app, args, preview.confirm.consent_for(None)) {
         Ok(outcome) => {
             say_outcome_lines(outcome);
             Ok(())
@@ -1490,6 +1492,7 @@ pub(super) async fn files_list(
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(list_core(&cx, listing, Consent::Yes).await?);
     Ok(())
@@ -1788,6 +1791,7 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(grant_core(&cx, args, Consent::Yes).await?);
     Ok(())
@@ -1883,6 +1887,7 @@ pub(super) async fn refuse(ctx: &RequestContext, rest: Option<&str>) -> Result<(
     let cx = CoreCx {
         app: &ctx.app,
         abort: &abort,
+        prompter: ctx.prompter.as_ref(),
     };
     say_outcome(refuse_core(&cx, args, Consent::Yes).await?);
     Ok(())
@@ -2671,20 +2676,6 @@ fn shown_and_agreed(
         return Ok(false);
     }
     Ok(true)
-}
-
-/// The consent a REPL arm hands its core for the confirmation it printed.
-fn preview_consent(confirm: Confirm) -> Consent {
-    match confirm {
-        Confirm::Preview { token, .. } | Confirm::Typed { token, .. } => Consent::Token(token),
-        Confirm::YesNo(_) => Consent::Yes,
-    }
-}
-
-fn confirm_text(confirm: &Confirm) -> &NoticeText {
-    match confirm {
-        Confirm::YesNo(text) | Confirm::Preview { text, .. } | Confirm::Typed { text, .. } => text,
-    }
 }
 
 fn text_outcome(text: NoticeText) -> CoreOutcome {

@@ -79,6 +79,7 @@ async fn forget_core_refuses_a_wrong_or_stale_token_and_changes_nothing() {
     let cx = CoreCx {
         app: &node.app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let now = SystemTime::now();
     let (_, ann) = node.trusted_session("access-core-ann", now);
@@ -126,6 +127,7 @@ async fn untrust_user_core_refuses_a_wrong_or_stale_token_and_changes_nothing() 
     let cx = CoreCx {
         app: &node.app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let now = SystemTime::now();
     let (ann_session, ann) = node.trusted_session("access-core-ann", now);
@@ -169,6 +171,7 @@ async fn prune_core_refuses_a_stale_or_wrong_token_and_changes_nothing() {
     let cx = CoreCx {
         app: &node.app,
         abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
     };
     let long_ago = SystemTime::now() - Duration::from_secs(40 * 86_400);
     let (old, _) = node.trusted_session("access-core-old", long_ago);

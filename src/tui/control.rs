@@ -19,7 +19,7 @@ use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
 use crate::config::{AppState, CommandPrefix, RequestContext, publish_mesh_snapshot};
 use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
-use crate::prompt::Prompter;
+use crate::prompt::{HeadlessPrompter, Prompter};
 use crate::repl::mesh::{CoreCx, VerbOutcome, capture_core, with_verb_outcome};
 use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command_with_prefix};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
@@ -178,7 +178,7 @@ pub(crate) fn spawn_popup_run(
                 }
                 PopupJob::Core(job) => {
                     let prefix = seated.command_prefix();
-                    run_core(&seated.app, &abort, job, prefix).await
+                    run_core(&seated.app, &abort, seated.prompter.as_ref(), job, prefix).await
                 }
                 PopupJob::Line(line) => {
                     let run =
@@ -225,10 +225,16 @@ fn tip_allowed(verb_outcome: Option<VerbOutcome>) -> bool {
 async fn run_core(
     app: &AppState,
     abort: &AbortSignal,
+    prompter: &dyn Prompter,
     job: CoreJob,
     prefix: CommandPrefix,
 ) -> TurnOutcome {
-    let (mut captured, result) = capture_core(job(CoreCx { app, abort })).await;
+    let (mut captured, result) = capture_core(job(CoreCx {
+        app,
+        abort,
+        prompter,
+    }))
+    .await;
     match result {
         Ok(outcome) => {
             captured.push_str(&outcome.text.render(prefix));
@@ -277,7 +283,8 @@ pub(crate) fn spawn_detached_run(
 }
 
 /// Runs mesh core `job` on its own task, beside a turn if one runs, under the
-/// same runtime rule as [`spawn_turn`], with an abort of its own.
+/// same runtime rule as [`spawn_turn`], with an abort of its own. No human is
+/// seated for it, so a core that asks is refused.
 pub(crate) fn spawn_core_run(
     app: Arc<AppState>,
     job: CoreJob,
@@ -285,7 +292,7 @@ pub(crate) fn spawn_core_run(
 ) -> JoinHandle<TurnOutcome> {
     spawn_work(async move {
         let abort = crate::utils::create_abort_signal();
-        run_core(&app, &abort, job, prefix).await
+        run_core(&app, &abort, &HeadlessPrompter, job, prefix).await
     })
 }
 

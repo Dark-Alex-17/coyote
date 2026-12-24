@@ -8,14 +8,14 @@
 use super::*;
 
 /// A confirmation that asks: the text shown, then the question put.
-pub(super) struct Ask {
-    pub(super) confirm: Confirm,
-    pub(super) question: String,
+pub(crate) struct Ask {
+    pub(crate) confirm: Confirm,
+    pub(crate) question: String,
 }
 
 /// What a confirmation comes to: `T` to show, or the lines that end the command with
 /// nothing to change.
-pub(super) enum Confirmation<T> {
+pub(crate) enum Confirmation<T> {
     Needed(T),
     Settled(Vec<NoticeText>),
 }
@@ -42,7 +42,7 @@ pub(super) async fn knocks_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
     )))
 }
 
-pub(super) fn knock_confirm(target: &KnockTarget) -> Ask {
+pub(crate) fn knock_confirm(target: &KnockTarget) -> Ask {
     Ask {
         confirm: Confirm::YesNo(knock_confirmation(
             &target.name,
@@ -54,7 +54,7 @@ pub(super) fn knock_confirm(target: &KnockTarget) -> Ask {
     }
 }
 
-pub(super) async fn knock_core(
+pub(crate) async fn knock_core(
     cx: &CoreCx<'_>,
     target: KnockTarget,
     _consent: Consent,
@@ -97,7 +97,7 @@ pub(super) async fn knock_core(
     }
 }
 
-pub(super) fn trust_session_confirm(app: &AppState, store: &TrustStore, destination: &str) -> Ask {
+pub(crate) fn trust_session_confirm(app: &AppState, store: &TrustStore, destination: &str) -> Ask {
     let refused = store.records().iter().any(|record| {
         record.tier == Tier::Destination && record.hash == destination && record.denied
     });
@@ -114,7 +114,7 @@ pub(super) fn trust_session_confirm(app: &AppState, store: &TrustStore, destinat
     }
 }
 
-pub(super) async fn trust_session_core(
+pub(crate) async fn trust_session_core(
     cx: &CoreCx<'_>,
     destination: &str,
     _consent: Consent,
@@ -147,7 +147,7 @@ pub(super) async fn trust_session_core(
     Ok(said(lines.join("\n")))
 }
 
-pub(super) fn trust_user_confirm(
+pub(crate) fn trust_user_confirm(
     app: &AppState,
     store: &TrustStore,
     identity: &str,
@@ -188,7 +188,7 @@ pub(super) fn trust_user_confirm(
     }))
 }
 
-pub(super) async fn trust_user_core(
+pub(crate) async fn trust_user_core(
     cx: &CoreCx<'_>,
     identity: &str,
     _consent: Consent,
@@ -213,7 +213,7 @@ pub(super) async fn trust_user_core(
     Ok(said(lines.join("\n")))
 }
 
-pub(super) fn untrust_session_confirm(
+pub(crate) fn untrust_session_confirm(
     app: &AppState,
     store: &TrustStore,
     destination: &str,
@@ -233,7 +233,7 @@ pub(super) fn untrust_session_confirm(
     })
 }
 
-pub(super) async fn untrust_session_core(
+pub(crate) async fn untrust_session_core(
     cx: &CoreCx<'_>,
     destination: &str,
     _consent: Consent,
@@ -270,7 +270,7 @@ fn revoke_known_tail(namer: &Namer, identity: &str, user: &str) -> String {
 /// The dry run of `.mesh access revoke user`, naming the token that consents to it. The
 /// store's dry run is the refusal check and names what goes. `via` is the session the user
 /// was named by, which the dry run names first.
-pub(super) fn untrust_user_confirm(
+pub(crate) fn untrust_user_confirm(
     app: &AppState,
     store: &TrustStore,
     identity: &str,
@@ -337,7 +337,7 @@ pub(super) fn untrust_user_confirm(
 /// Every grant goes, the one for every session and each session's own, while the user
 /// stays known but not trusted: their requests to be trusted are still listed, and their
 /// names and the envoy memory of them stay for `access forget`.
-pub(super) async fn untrust_user_core(
+pub(crate) async fn untrust_user_core(
     cx: &CoreCx<'_>,
     identity: &str,
     consent: Consent,
@@ -384,7 +384,7 @@ fn nothing_stale(threshold_text: &str) -> String {
 
 /// The dry run of `.mesh access revoke --stale`: what would go, and the token that removes
 /// exactly that many.
-pub(super) fn prune_confirm(
+pub(crate) fn prune_confirm(
     app: &AppState,
     store: &TrustStore,
     older_than: Option<Duration>,
@@ -448,7 +448,7 @@ pub(super) fn prune_confirm(
 
 /// The token, not a yes, is the consent, and it is checked against a fresh count so a
 /// list that moved since the dry run is never pruned blind.
-pub(super) async fn prune_core(
+pub(crate) async fn prune_core(
     cx: &CoreCx<'_>,
     older_than: Option<Duration>,
     consent: Consent,
@@ -635,7 +635,7 @@ fn forget_erased_lines(
 
 /// The dry run of `.mesh access forget user`, naming the token that consents to it. `via`
 /// is the session the user was named by, which the dry run names first.
-pub(super) fn forget_confirm(
+pub(crate) fn forget_confirm(
     app: &AppState,
     store: &TrustStore,
     identity: &str,
@@ -690,7 +690,7 @@ pub(super) fn forget_confirm(
 /// The trust store is swept first and the knock gate after it, so a request to be trusted
 /// that lands between the two is filed against a stranger and kept. The remembered
 /// attachments, grants and access requests are swept third.
-pub(super) async fn forget_core(
+pub(crate) async fn forget_core(
     cx: &CoreCx<'_>,
     identity: &str,
     consent: Consent,
@@ -744,7 +744,7 @@ pub(super) async fn forget_core(
     })
 }
 
-pub(super) fn block_session_confirm(
+pub(crate) fn block_session_confirm(
     app: &AppState,
     store: &TrustStore,
     destination: &str,
@@ -773,7 +773,7 @@ pub(super) fn block_session_confirm(
     }))
 }
 
-pub(super) async fn block_session_core(
+pub(crate) async fn block_session_core(
     cx: &CoreCx<'_>,
     destination: &str,
     note: Option<String>,
@@ -801,7 +801,7 @@ pub(super) async fn block_session_core(
 
 /// A repeat block without a note settles with nothing to ask. The person's names stay;
 /// only `access forget` erases them.
-pub(super) fn block_user_confirm(
+pub(crate) fn block_user_confirm(
     app: &AppState,
     store: &TrustStore,
     target: UserTarget<'_>,
@@ -860,7 +860,7 @@ pub(super) fn block_user_confirm(
     })
 }
 
-pub(super) async fn block_user_core(
+pub(crate) async fn block_user_core(
     cx: &CoreCx<'_>,
     identity: &str,
     note: Option<String>,
@@ -896,7 +896,7 @@ pub(super) async fn block_user_core(
     Ok(said(lines.join("\n")))
 }
 
-pub(super) fn unblock_session_confirm(
+pub(crate) fn unblock_session_confirm(
     app: &AppState,
     store: &TrustStore,
     destination: &str,
@@ -914,7 +914,7 @@ pub(super) fn unblock_session_confirm(
     })
 }
 
-pub(super) async fn unblock_session_core(
+pub(crate) async fn unblock_session_core(
     cx: &CoreCx<'_>,
     destination: &str,
     _consent: Consent,
@@ -930,7 +930,7 @@ pub(super) async fn unblock_session_core(
     )))
 }
 
-pub(super) fn unblock_user_confirm(
+pub(crate) fn unblock_user_confirm(
     app: &AppState,
     store: &TrustStore,
     identity: &str,
@@ -951,7 +951,7 @@ pub(super) fn unblock_user_confirm(
     })
 }
 
-pub(super) async fn unblock_user_core(
+pub(crate) async fn unblock_user_core(
     cx: &CoreCx<'_>,
     identity: &str,
     _consent: Consent,
