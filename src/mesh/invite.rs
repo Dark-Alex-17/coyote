@@ -193,26 +193,58 @@ fn encode(kind: CodeKind, address: &[u8; ADDRESS_LEN], token: &[u8; TOKEN_LEN]) 
     format!("{}-{}", PREFIX.to_ascii_lowercase(), groups.join("-"))
 }
 
-fn decode(kind: CodeKind, text: &str) -> Result<([u8; ADDRESS_LEN], [u8; TOKEN_LEN]), CodeError> {
-    let chars: Vec<char> = text
-        .chars()
-        .filter(|&c| !c.is_ascii_whitespace() && c != '-')
-        .collect();
-    // No code is longer than CODE_SYMBOLS, so only a longer one can carry the prefix; a
-    // prefix-less code whose first group spells MESH is left alone.
-    let has_prefix = chars.len() > CODE_SYMBOLS
+fn split(code: &[u8; CODE_SYMBOLS]) -> ([u8; DATA_SYMBOLS], [u8; 2]) {
+    let mut data = [0; DATA_SYMBOLS];
+    data.copy_from_slice(&code[..DATA_SYMBOLS]);
+    (data, [code[DATA_SYMBOLS], code[DATA_SYMBOLS + 1]])
+}
+
+fn is_unprefixed_code(chars: &[char]) -> bool {
+    let Some(values) = chars
+        .iter()
+        .map(|&c| symbol_value(c))
+        .collect::<Option<Vec<u8>>>()
+    else {
+        return false;
+    };
+    let Ok(code) = <[u8; CODE_SYMBOLS]>::try_from(values) else {
+        return false;
+    };
+    let (data, sent) = split(&code);
+    [CodeKind::Invite, CodeKind::Reply]
+        .into_iter()
+        .any(|kind| checksum(kind, &data) == sent)
+}
+
+/// The prefix is settled before the length is counted, so a prefixed code that is cut
+/// short is reported as cut off. `mesh` followed by a separator is always the prefix.
+/// Four leading symbols spelling MESH without a separator are the prefix unless the
+/// symbols already form a whole code whose checksum matches either kind.
+fn code_symbols(text: &str) -> Vec<char> {
+    let is_separator = |c: char| c.is_ascii_whitespace() || c == '-';
+    let symbols =
+        |text: &str| -> Vec<char> { text.chars().filter(|&c| !is_separator(c)).collect() };
+    let text = text.trim_start();
+    let spells_prefix = text
+        .get(..PREFIX.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(PREFIX));
+    if spells_prefix && text[PREFIX.len()..].starts_with(is_separator) {
+        return symbols(&text[PREFIX.len()..]);
+    }
+    let mut chars = symbols(text);
+    let starts_with_prefix = chars.len() >= PREFIX.len()
         && chars
             .iter()
             .zip(PREFIX.chars())
-            .filter(|(c, p)| c.eq_ignore_ascii_case(p))
-            .count()
-            == PREFIX.len();
-    let chars = if has_prefix {
-        &chars[PREFIX.len()..]
-    } else {
-        &chars[..]
-    };
-    let values = chars
+            .all(|(c, p)| c.eq_ignore_ascii_case(&p));
+    if starts_with_prefix && !is_unprefixed_code(&chars) {
+        chars.drain(..PREFIX.len());
+    }
+    chars
+}
+
+fn decode(kind: CodeKind, text: &str) -> Result<([u8; ADDRESS_LEN], [u8; TOKEN_LEN]), CodeError> {
+    let values = code_symbols(text)
         .iter()
         .map(|&c| symbol_value(c).ok_or(CodeError::BadCharacter(c)))
         .collect::<Result<Vec<u8>, _>>()?;
@@ -223,9 +255,7 @@ fn decode(kind: CodeKind, text: &str) -> Result<([u8; ADDRESS_LEN], [u8; TOKEN_L
             CodeError::TooLong
         }
     })?;
-    let mut data = [0; DATA_SYMBOLS];
-    data.copy_from_slice(&code[..DATA_SYMBOLS]);
-    let sent = [code[DATA_SYMBOLS], code[DATA_SYMBOLS + 1]];
+    let (data, sent) = split(&code);
     if sent != checksum(kind, &data) {
         return Err(if sent == checksum(kind.other(), &data) {
             CodeError::WrongKind {
@@ -249,14 +279,14 @@ fn decode(kind: CodeKind, text: &str) -> Result<([u8; ADDRESS_LEN], [u8; TOKEN_L
 /// What both kinds carry. The token is a secret: equality is constant-time on it and
 /// `Debug` hides it.
 struct Parts {
-    destination: [u8; ADDRESS_LEN],
+    session_address: [u8; ADDRESS_LEN],
     token: [u8; TOKEN_LEN],
 }
 
 impl fmt::Debug for Parts {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("Parts")
-            .field("session_address", &hex_lower(&self.destination))
+            .field("session_address", &hex_lower(&self.session_address))
             .field("token", &format_args!("<hidden>"))
             .finish()
     }
@@ -264,7 +294,7 @@ impl fmt::Debug for Parts {
 
 impl PartialEq for Parts {
     fn eq(&self, other: &Self) -> bool {
-        self.destination == other.destination && bool::from(self.token.ct_eq(&other.token))
+        self.session_address == other.session_address && bool::from(self.token.ct_eq(&other.token))
     }
 }
 
@@ -275,22 +305,34 @@ impl Eq for Parts {}
 pub(crate) struct InviteCode(Parts);
 
 impl InviteCode {
-    pub(crate) fn new(destination: [u8; ADDRESS_LEN], token: [u8; TOKEN_LEN]) -> Self {
-        Self(Parts { destination, token })
+    pub(crate) fn new(session_address: [u8; ADDRESS_LEN], token: [u8; TOKEN_LEN]) -> Self {
+        Self(Parts {
+            session_address,
+            token,
+        })
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until .mesh connect decodes it
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the mesh connect command decodes it")
+    )]
     pub(crate) fn decode(text: &str) -> Result<Self, CodeError> {
-        let (destination, token) = decode(CodeKind::Invite, text)?;
-        Ok(Self::new(destination, token))
+        let (session_address, token) = decode(CodeKind::Invite, text)?;
+        Ok(Self::new(session_address, token))
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until .mesh connect reads it
-    pub(crate) fn destination(&self) -> &[u8; ADDRESS_LEN] {
-        &self.0.destination
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the mesh connect command reads it")
+    )]
+    pub(crate) fn session_address(&self) -> &[u8; ADDRESS_LEN] {
+        &self.0.session_address
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until .mesh connect reads it
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the mesh connect command reads it")
+    )]
     pub(crate) fn token(&self) -> &[u8; TOKEN_LEN] {
         &self.0.token
     }
@@ -300,7 +342,7 @@ impl fmt::Display for InviteCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(&encode(
             CodeKind::Invite,
-            &self.0.destination,
+            &self.0.session_address,
             &self.0.token,
         ))
     }
@@ -311,22 +353,34 @@ impl fmt::Display for InviteCode {
 pub(crate) struct ReplyCode(Parts);
 
 impl ReplyCode {
-    pub(crate) fn new(destination: [u8; ADDRESS_LEN], token: [u8; TOKEN_LEN]) -> Self {
-        Self(Parts { destination, token })
+    pub(crate) fn new(session_address: [u8; ADDRESS_LEN], token: [u8; TOKEN_LEN]) -> Self {
+        Self(Parts {
+            session_address,
+            token,
+        })
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until .mesh invite accept decodes it
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the mesh invite accept command decodes it")
+    )]
     pub(crate) fn decode(text: &str) -> Result<Self, CodeError> {
-        let (destination, token) = decode(CodeKind::Reply, text)?;
-        Ok(Self::new(destination, token))
+        let (session_address, token) = decode(CodeKind::Reply, text)?;
+        Ok(Self::new(session_address, token))
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until the accept core reads it
-    pub(crate) fn destination(&self) -> &[u8; ADDRESS_LEN] {
-        &self.0.destination
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the accept core reads it")
+    )]
+    pub(crate) fn session_address(&self) -> &[u8; ADDRESS_LEN] {
+        &self.0.session_address
     }
 
-    #[cfg_attr(not(test), expect(dead_code))] // until the accept core reads it
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "until the accept core reads it")
+    )]
     pub(crate) fn token(&self) -> &[u8; TOKEN_LEN] {
         &self.0.token
     }
@@ -334,7 +388,11 @@ impl ReplyCode {
 
 impl fmt::Display for ReplyCode {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.write_str(&encode(CodeKind::Reply, &self.0.destination, &self.0.token))
+        f.write_str(&encode(
+            CodeKind::Reply,
+            &self.0.session_address,
+            &self.0.token,
+        ))
     }
 }
 
@@ -463,13 +521,13 @@ mod tests {
     }
 
     #[test]
-    fn every_adjacent_swap_of_differing_data_symbols_is_refused() {
+    fn every_adjacent_swap_of_differing_symbols_is_refused() {
         let mut rng = SplitMix(0x1A71_7E00_0000_0003);
         for _ in 0..100 {
             let (address, token) = random_parts(&mut rng);
             for kind in KINDS {
                 let symbols = bare(&encode(kind, &address, &token));
-                for i in 0..DATA_SYMBOLS - 1 {
+                for i in 0..CODE_SYMBOLS - 1 {
                     if symbols[i] == symbols[i + 1] {
                         continue;
                     }
@@ -509,6 +567,33 @@ mod tests {
                 assert_eq!(decode(kind, &format!("{code}0")), Err(CodeError::TooLong));
                 let doubled = format!("mesh-{code}");
                 assert_eq!(decode(kind, &doubled), Err(CodeError::TooLong));
+            }
+        }
+    }
+
+    #[test]
+    fn a_prefixed_code_cut_short_at_the_end_is_refused_as_cut_off() {
+        let mut rng = SplitMix(0x1A71_7E00_0000_0009);
+        for _ in 0..20 {
+            let (address, token) = random_parts(&mut rng);
+            for kind in KINDS {
+                let code = encode(kind, &address, &token);
+                let symbols: String = bare(&code).into_iter().collect();
+                let unseparated = format!("mesh{symbols}");
+                for k in 1..=CODE_SYMBOLS {
+                    let mut grouped: Vec<char> = code.chars().collect();
+                    let mut dropped = 0;
+                    while dropped < k {
+                        if grouped.pop() != Some('-') {
+                            dropped += 1;
+                        }
+                    }
+                    let grouped: String = grouped.into_iter().collect();
+                    let unseparated = &unseparated[..unseparated.len() - k];
+                    for text in [grouped.as_str(), unseparated] {
+                        assert_eq!(decode(kind, text), Err(CodeError::TooShort), "{text}");
+                    }
+                }
             }
         }
     }
@@ -608,10 +693,10 @@ mod tests {
         assert_eq!(code, InviteCode::new(address, token));
         assert_ne!(code, InviteCode::new(address, [8; TOKEN_LEN]));
         assert_ne!(code, InviteCode::new([6; ADDRESS_LEN], token));
-        assert_eq!(code.destination(), &address);
+        assert_eq!(code.session_address(), &address);
         assert_eq!(code.token(), &token);
         let reply = ReplyCode::new(address, token);
-        assert_eq!(reply.destination(), &address);
+        assert_eq!(reply.session_address(), &address);
         assert_eq!(reply.token(), &token);
     }
 }
