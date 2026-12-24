@@ -491,12 +491,13 @@ mod tests {
             );
         }
 
-        const NON_STORE_VERSIONS: [&str; 5] = [
+        const NON_STORE_VERSIONS: [&str; 6] = [
             "PEER_WIRE_VERSION",
             "STATUS_CARD_VERSION",
             "MESH_PROTOCOL_VERSION",
             "PEER_PROTOCOL_VERSION",
             "UNSUPPORTED_VERSION",
+            "CODE_VERSION",
         ];
         let declared_version = |line: &str| {
             let mut words = line
