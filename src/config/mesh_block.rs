@@ -303,7 +303,12 @@ clients:
     #[test]
     fn more_than_one_document_is_refused() {
         let src = "save: true\n---\nmesh:\n  enabled: false\n";
-        assert!(rewrite(src, &new_block()).is_err());
+        let err = rewrite(src, &new_block()).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "config.yaml cannot be edited in place: \
+             deserializing from YAML containing more than one document is not supported"
+        );
     }
 
     #[test]
@@ -315,7 +320,12 @@ clients:
 
     #[test]
     fn text_that_is_not_yaml_is_refused() {
-        assert!(rewrite("mesh:\n  enabled: [true\n", &new_block()).is_err());
+        let err = rewrite("mesh:\n  enabled: [true\n", &new_block()).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "config.yaml cannot be edited in place: \
+             YAML parse error at line 3, column 1: expected ',' or ']' in flow sequence"
+        );
     }
 
     #[test]
@@ -338,11 +348,20 @@ clients:
 
     #[test]
     fn refusals_use_the_mesh_glossary() {
+        let (dir, path) = temp_config("save: false\n");
         let refused = [
             rewrite("mesh: {enabled: true}\n", &new_block()),
             rewrite("mesh:\n  enabled: true\nmesh: {}\n", &new_block()),
             rewrite("save: true\n", &json!(["on"])),
+            rewrite("save: true\n---\nmesh:\n  enabled: false\n", &new_block()),
+            rewrite("mesh:\n  enabled: [true\n", &new_block()),
+            rewrite(
+                "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\n",
+                &new_block(),
+            ),
+            write(&path, &source(), &new_block()).map(|_| String::new()),
         ];
+        fs::remove_dir_all(&dir).unwrap();
         for err in refused {
             let text = format!("{:#}", err.unwrap_err());
             assert!(
@@ -357,7 +376,11 @@ clients:
         let src =
             "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\nmesh:\n  enabled: false\n";
         assert!(config_edit::parse_check(src).is_err());
-        assert!(rewrite(src, &new_block()).is_err());
+        let err = rewrite(src, &new_block()).unwrap_err();
+        assert_eq!(
+            format!("{err:#}"),
+            "config.yaml has an unquoted `{{...}}` placeholder or another non-scalar key"
+        );
     }
 
     #[test]
@@ -452,8 +475,15 @@ clients:
         let src = source();
         let (dir, path) = temp_config("save: false\n");
 
-        assert!(write(&path, &src, &new_block()).is_err());
+        let err = write(&path, &src, &new_block()).unwrap_err();
 
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "'{}' changed since it was read; not overwriting it",
+                fs::canonicalize(&path).unwrap().display()
+            )
+        );
         assert_eq!(fs::read_to_string(&path).unwrap(), "save: false\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
@@ -470,6 +500,88 @@ clients:
 
         assert!(ctx.app.config.mesh.enabled);
         assert_eq!(ctx.app.config.mesh.display_name.as_deref(), Some("Ada"));
+        assert!(!ctx.app.config.save);
+        assert_eq!(ctx.app.config.model_id, "");
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            rewrite(&src, &new_block()).unwrap()
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("config.yaml.bak")).unwrap(),
+            src
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn a_refused_apply_changes_neither_the_session_nor_the_file() {
+        let src = "save: true\nmesh: {enabled: false}\n";
+        let (dir, path) = temp_config(src);
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let before = ctx.app.config.mesh.clone();
+
+        assert!(apply(&mut ctx, &path, src, &new_block()).is_err());
+
+        assert_eq!(ctx.app.config.mesh, before);
+        assert_eq!(fs::read_to_string(&path).unwrap(), src);
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_replaces_a_stale_backup() {
+        let src = source();
+        let (dir, path) = temp_config(&src);
+        let backup = dir.join("config.yaml.bak");
+        fs::write(&backup, "save: false\n").unwrap();
+
+        write(&path, &src, &new_block()).unwrap();
+
+        assert_eq!(fs::read_to_string(&backup).unwrap(), src);
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_tightens_a_0644_config_and_its_backup_to_0600() {
+        use std::os::unix::fs::PermissionsExt;
+        let src = source();
+        let (dir, path) = temp_config(&src);
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o644)).unwrap();
+
+        write(&path, &src, &new_block()).unwrap();
+
+        for file in [path, dir.join("config.yaml.bak")] {
+            assert_eq!(
+                fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+                0o600,
+                "{}",
+                file.display()
+            );
+        }
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_round_trips_the_example_config() {
+        let src = include_str!("../../config.example.yaml");
+        let (dir, path) = temp_config(src);
+        let block = new_block();
+
+        write(&path, src, &block).unwrap();
+
+        let edited = fs::read_to_string(&path).unwrap();
+        let value_start = src.find("\nmesh:\n").unwrap() + "\nmesh:\n".len();
+        let after_block = src.find("# ---- Clients ----\n").unwrap();
+        assert_eq!(edited[..value_start], src[..value_start]);
+        assert!(edited.ends_with(&src[after_block..]));
+        config_edit::verify_rewrite(src, &edited, MESH_FIELD, &block).unwrap();
+        assert_eq!(
+            fs::read_to_string(dir.join("config.yaml.bak")).unwrap(),
+            src
+        );
+        let expected: MeshConfig = serde_json::from_value(block).unwrap();
+        assert_eq!(Config::load_from_str(&edited).unwrap().mesh, expected);
         fs::remove_dir_all(&dir).unwrap();
     }
 }
