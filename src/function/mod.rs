@@ -5705,6 +5705,7 @@ mod tests {
         let polling: HashSet<String> = [
             "mesh__check_inbox",
             "mesh__collect",
+            "mesh__wait",
             "mesh__peers",
             "mesh__list",
         ]

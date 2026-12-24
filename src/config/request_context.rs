@@ -27616,11 +27616,12 @@ mod tests {
             .collect()
     }
 
-    const ALL_MESH_TOOLS: [&str; 10] = [
+    const ALL_MESH_TOOLS: [&str; 11] = [
         "mesh__peers",
         "mesh__send",
         "mesh__ask",
         "mesh__collect",
+        "mesh__wait",
         "mesh__check_inbox",
         "mesh__broadcast",
         "mesh__list",
