@@ -2326,4 +2326,74 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn a_value_the_descriptor_rejects_never_renders_and_an_accepted_one_fills_its_step() {
+        let tmp = TempDir::new("profile-render-descriptor");
+        let area = area(&tmp);
+        fs::create_dir_all(area.session_dir().join("a")).unwrap();
+        let mut values = Values(0x2545_f491_4f6c_dd1d);
+        let fixed = [
+            json!("ab"),
+            json!("a/b"),
+            json!("abc"),
+            json!("\u{e9}\u{e9}"),
+            json!("a b"),
+            json!(""),
+            json!("../x"),
+            json!("/abs"),
+            json!("CON"),
+            json!(0),
+            json!(7),
+            json!(-1),
+            json!(true),
+            json!(null),
+        ];
+        for (config, in_command) in every_param_shape() {
+            let compiled = compile_shape(&config, in_command);
+            let descriptor = compiled.descriptor().params.unwrap().remove(0);
+            let generated: Vec<Value> = (0..50).map(|_| values.value()).collect();
+            for value in fixed.iter().chain(&generated) {
+                let raw = json!({ descriptor.name.as_str(): value });
+                let context = format!("{config:?} in_command={in_command} {value}");
+                let validated = compiled.validate(&params(raw.clone()));
+                if descriptor.check(value).is_err() {
+                    assert!(validated.is_err(), "{context}");
+                }
+                if validated.is_err() {
+                    continue;
+                }
+                let text = match value {
+                    Value::String(path) if config.path => {
+                        assert!(descriptor.pattern, "{context}");
+                        match area.confine(path) {
+                            Ok(wire) => wire.segments().collect::<Vec<_>>().join("/"),
+                            Err(_) => {
+                                assert_eq!(
+                                    render_with(&compiled, raw, "", &area),
+                                    Err(InvalidParams::Rejected {
+                                        param: descriptor.name.clone(),
+                                        fault: ParamFault::OutsideWorkArea,
+                                    }),
+                                    "{context}"
+                                );
+                                continue;
+                            }
+                        }
+                    }
+                    other => value_text(other),
+                };
+                let expected = if in_command {
+                    command("role", &[&text])
+                } else {
+                    prompt(&format!("say {text}"))
+                };
+                assert_eq!(
+                    render_with(&compiled, raw, "", &area).map(|plan| plan.steps),
+                    Ok(vec![expected]),
+                    "{context}"
+                );
+            }
+        }
+    }
 }
