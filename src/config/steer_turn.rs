@@ -1,6 +1,7 @@
 //! Autonomous steer turns, for a session that takes them.
 
 use super::RequestContext;
+use super::request_context::steer_origin_holds;
 use crate::mesh::steering::SteerHandle;
 
 use std::time::SystemTime;
@@ -20,6 +21,7 @@ pub(crate) struct SteerTurn {
 
 /// Claims the newest unclaimed open steer and builds its turn, marking it handed to the
 /// model; `None` unless the session takes autonomous turns and is steering-capable.
+/// Only a steer whose sender still proves its origin is taken.
 #[cfg_attr(
     not(test),
     expect(
@@ -31,9 +33,12 @@ pub(crate) fn begin_steer_turn(ctx: &RequestContext, now: SystemTime) -> Option<
     if !takes_steer_turns(ctx) {
         return None;
     }
-    ctx.app
-        .mesh
-        .begin_steer_turn(now, |handle, notice| ctx.mark_steer_handed(handle, notice))
+    let mesh = ctx.app.mesh.as_ref();
+    mesh.begin_steer_turn(
+        now,
+        |record| steer_origin_holds(mesh, record, now),
+        |handle, notice| ctx.mark_steer_handed(handle, notice),
+    )
 }
 
 /// Whether `begin_steer_turn` would begin a turn now; claims nothing.
@@ -42,9 +47,12 @@ pub(crate) fn begin_steer_turn(ctx: &RequestContext, now: SystemTime) -> Option<
     expect(dead_code, reason = "polled while the front-end is idle")
 )]
 pub(crate) fn steer_turn_ready(ctx: &RequestContext, now: SystemTime) -> bool {
-    takes_steer_turns(ctx) && ctx.app.mesh.steer_turn_ready(now)
+    let mesh = ctx.app.mesh.as_ref();
+    takes_steer_turns(ctx)
+        && mesh.steer_turn_ready(now, |record| steer_origin_holds(mesh, record, now))
 }
 
+/// A graph node or a branch withholds steers, as every other delivery route does.
 fn takes_steer_turns(ctx: &RequestContext) -> bool {
-    ctx.autonomous_turns().0 && ctx.steering_capable()
+    !ctx.steers_withheld() && ctx.autonomous_turns().0 && ctx.steering_capable()
 }
