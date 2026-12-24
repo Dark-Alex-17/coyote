@@ -14,10 +14,16 @@ use unicode_width::UnicodeWidthStr;
 
 /// Columns a field's name takes, then a blank before its value.
 const FIELD_KEY_COLUMNS: usize = 14;
+/// The same in a ruled pane, whose field names are short labels.
+const RULED_FIELD_KEY_COLUMNS: usize = 10;
 const OPEN_MARK: &str = "▾";
 const CLOSED_MARK: &str = "▸";
 const TRACK: &str = "│";
 const THUMB: &str = "┃";
+const TITLE_RULE: &str = "─"; // debris-exempt: the rule is drawn
+const DASHED_RULE: &str = "┄"; // debris-exempt: the rule is drawn
+/// Between the entries of a pane's footer.
+const FOOTER_GAP: &str = "   ";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum BannerKind {
@@ -55,12 +61,18 @@ pub(crate) struct Banner {
 
 #[derive(Debug, Clone)]
 enum DetailLine {
-    /// A name and its value, the value wrapped beside the name.
-    Field(String, String),
+    /// A name and its value in its style, the value wrapped beside the name.
+    Field(String, String, Style),
+    /// A name and its value in several styles, cut at the edge.
+    FieldLine(String, Line<'static>),
     /// Plain text, wrapped.
     Text(String),
     /// Styled text, cut at the edge.
     Line(Line<'static>),
+    /// Text in one style, wrapped, each row led by the same span.
+    Wrapped(Span<'static>, String, Style),
+    /// A dashed rule across the pane.
+    Rule,
 }
 
 #[derive(Debug, Clone)]
@@ -98,9 +110,23 @@ impl Section {
         self
     }
 
-    pub(crate) fn field(mut self, name: impl Into<String>, value: impl Into<String>) -> Self {
+    pub(crate) fn field(self, name: impl Into<String>, value: impl Into<String>) -> Self {
+        self.field_styled(name, value, Style::new())
+    }
+
+    pub(crate) fn field_styled(
+        mut self,
+        name: impl Into<String>,
+        value: impl Into<String>,
+        style: Style,
+    ) -> Self {
         self.lines
-            .push(DetailLine::Field(name.into(), value.into()));
+            .push(DetailLine::Field(name.into(), value.into(), style));
+        self
+    }
+
+    pub(crate) fn field_line(mut self, name: impl Into<String>, value: Line<'static>) -> Self {
+        self.lines.push(DetailLine::FieldLine(name.into(), value));
         self
     }
 
@@ -113,6 +139,22 @@ impl Section {
         self.lines.push(DetailLine::Line(line));
         self
     }
+
+    pub(crate) fn wrapped(
+        mut self,
+        lead: Span<'static>,
+        text: impl Into<String>,
+        style: Style,
+    ) -> Self {
+        self.lines
+            .push(DetailLine::Wrapped(lead, text.into(), style));
+        self
+    }
+
+    pub(crate) fn rule(mut self) -> Self {
+        self.lines.push(DetailLine::Rule);
+        self
+    }
 }
 
 /// One row's detail: a header row that stays put, and under it the
@@ -120,10 +162,15 @@ impl Section {
 #[derive(Debug, Clone)]
 pub(crate) struct DetailPane {
     title: String,
+    title_style: Style,
     status: Option<Span<'static>>,
     subtitle: Option<String>,
     banner: Option<Banner>,
     sections: Vec<Section>,
+    /// Laid out as `ruled` describes.
+    ruled: bool,
+    /// Key hints held at the foot of the pane, each a key and what it does.
+    footer: &'static [&'static str],
     /// Whether the pane has the keys, which shows the focused section.
     focused: bool,
     /// The collapsible section Enter opens or closes.
@@ -146,10 +193,13 @@ impl DetailPane {
     pub(crate) fn new(title: impl Into<String>) -> Self {
         Self {
             title: title.into(),
+            title_style: Style::new().add_modifier(Modifier::BOLD),
             status: None,
             subtitle: None,
             banner: None,
             sections: Vec::new(),
+            ruled: false,
+            footer: &[],
             focused: false,
             focus: None,
             reveal: false,
@@ -162,6 +212,27 @@ impl DetailPane {
 
     pub(crate) fn status(mut self, status: Span<'static>) -> Self {
         self.status = Some(status);
+        self
+    }
+
+    pub(crate) fn title_style(mut self, style: Style) -> Self {
+        self.title_style = style;
+        self
+    }
+
+    /// Draws a rule under the title, in the accent while the pane has the
+    /// keys, keeps a blank column at either side, stacks the sections with
+    /// no blank row between them or heading row for an unnamed one, and
+    /// gives field names less room.
+    pub(crate) fn ruled(mut self) -> Self {
+        self.ruled = true;
+        self
+    }
+
+    /// Holds `entries`, each a key, a blank and what it does, under a
+    /// dashed rule at the foot of the pane, where scrolling leaves them.
+    pub(crate) fn footer(mut self, entries: &'static [&'static str]) -> Self {
+        self.footer = entries;
         self
     }
 
@@ -193,6 +264,23 @@ impl DetailPane {
         Some((&section.heading, section.open))
     }
 
+    /// Opens the sections `previous` had open and scrolls to where it was,
+    /// for a pane built again for the same row.
+    pub(crate) fn resume_from(&mut self, previous: &DetailPane) {
+        if previous.sections.len() != self.sections.len() {
+            return;
+        }
+        for (section, before) in self.sections.iter_mut().zip(&previous.sections) {
+            section.open = before.open;
+        }
+        self.focus = previous.focus;
+        self.reveal = previous.reveal;
+        self.top = previous.top;
+        self.page = previous.page;
+        self.last_total = previous.last_total;
+        self.heading_rows.clone_from(&previous.heading_rows);
+    }
+
     /// Up and Down step between the collapsible sections, scrolling
     /// instead while the next one is out of view; the page keys scroll;
     /// Enter and Space open or close the focused section.
@@ -208,7 +296,8 @@ impl DetailPane {
         true
     }
 
-    fn toggle(&mut self) -> bool {
+    /// Opens or closes the focused collapsible section.
+    pub(crate) fn toggle(&mut self) -> bool {
         let Some(section) = self.focus.and_then(|index| self.sections.get_mut(index)) else {
             return false;
         };
@@ -292,23 +381,52 @@ impl DetailPane {
             }
         }
         for (index, section) in self.sections.iter().enumerate() {
-            lines.push(Line::default());
+            if !self.ruled {
+                lines.push(Line::default());
+            }
             if section.collapsible {
                 headings.push((index, lines.len()));
             }
-            lines.push(heading_line(section, width, theme));
+            if !self.ruled || section.collapsible || !section.heading.is_empty() {
+                let style = if self.ruled {
+                    theme.faded.add_modifier(Modifier::BOLD)
+                } else {
+                    theme.heading
+                };
+                lines.push(heading_line(section, width, style, theme));
+            }
             if !section.open {
                 continue;
             }
+            let name_columns = if self.ruled {
+                RULED_FIELD_KEY_COLUMNS
+            } else {
+                FIELD_KEY_COLUMNS
+            };
             for line in &section.lines {
                 match line {
-                    DetailLine::Field(name, value) => {
-                        lines.extend(field_lines(name, value, width, theme));
+                    DetailLine::Field(name, value, style) => {
+                        lines.extend(field_lines(name, value, *style, name_columns, width, theme));
+                    }
+                    DetailLine::FieldLine(name, value) => {
+                        let mut line = field_name(name, name_columns, theme);
+                        line.spans.extend(value.spans.iter().cloned());
+                        lines.push(line);
                     }
                     DetailLine::Text(text) => {
                         lines.extend(wrap(text, width).into_iter().map(Line::raw))
                     }
                     DetailLine::Line(line) => lines.push(line.clone()),
+                    DetailLine::Wrapped(lead, text, style) => lines.extend(
+                        wrap(text, width.saturating_sub(lead.width()))
+                            .into_iter()
+                            .map(|piece| {
+                                Line::from(vec![lead.clone(), Span::styled(piece, *style)])
+                            }),
+                    ),
+                    DetailLine::Rule => {
+                        lines.push(Line::styled(DASHED_RULE.repeat(width), theme.separator));
+                    }
                 }
             }
         }
@@ -345,7 +463,7 @@ fn banner_lines(banner: &Banner, width: usize, theme: &Theme) -> Vec<Line<'stati
 
 /// The heading, led by its open or closed mark when it folds, with its
 /// right-hand text at the far edge when both fit.
-fn heading_line(section: &Section, width: usize, theme: &Theme) -> Line<'static> {
+fn heading_line(section: &Section, width: usize, style: Style, theme: &Theme) -> Line<'static> {
     let heading = if section.collapsible {
         let mark = if section.open { OPEN_MARK } else { CLOSED_MARK };
         format!("{mark} {}", section.heading)
@@ -353,7 +471,7 @@ fn heading_line(section: &Section, width: usize, theme: &Theme) -> Line<'static>
         section.heading.clone()
     };
     let heading = cut(&heading, width);
-    let mut spans = vec![Span::styled(heading.clone(), theme.heading)];
+    let mut spans = vec![Span::styled(heading.clone(), style)];
     if let Some(right) = &section.right {
         let room = width.saturating_sub(heading.width());
         if right.width() < room {
@@ -364,23 +482,32 @@ fn heading_line(section: &Section, width: usize, theme: &Theme) -> Line<'static>
     Line::from(spans)
 }
 
-fn field_lines(name: &str, value: &str, width: usize, theme: &Theme) -> Vec<Line<'static>> {
-    let room = width.saturating_sub(FIELD_KEY_COLUMNS + 1);
+fn field_lines(
+    name: &str,
+    value: &str,
+    style: Style,
+    name_columns: usize,
+    width: usize,
+    theme: &Theme,
+) -> Vec<Line<'static>> {
+    let room = width.saturating_sub(name_columns + 1);
     let mut lines = Vec::new();
     for (index, piece) in wrap(value, room).into_iter().enumerate() {
-        let name = if index == 0 {
-            cut(name, FIELD_KEY_COLUMNS)
-        } else {
-            String::new()
-        };
-        let pad = FIELD_KEY_COLUMNS + 1 - name.width();
-        lines.push(Line::from(vec![
-            Span::styled(name, theme.faded),
-            Span::raw(" ".repeat(pad)),
-            Span::raw(piece),
-        ]));
+        let mut line = field_name(if index == 0 { name } else { "" }, name_columns, theme);
+        line.spans.push(Span::styled(piece, style));
+        lines.push(line);
     }
     lines
+}
+
+/// A field's name, faded and padded to where its value starts.
+fn field_name(name: &str, name_columns: usize, theme: &Theme) -> Line<'static> {
+    let name = cut(name, name_columns);
+    let pad = name_columns + 1 - name.width();
+    Line::from(vec![
+        Span::styled(name, theme.faded),
+        Span::raw(" ".repeat(pad)),
+    ])
 }
 
 /// The pane in its area, whose last column is kept for the scroll bar,
@@ -404,14 +531,39 @@ impl Widget for DetailView<'_> {
             .actions
             .map_or(0, |actions| actions.height(width))
             .min(area.height.saturating_sub(2));
-        draw_header(buf, Rect { width, ..area }, pane);
-        let body = Rect {
-            y: area.y + 1,
-            width,
-            height: area.height.saturating_sub(1 + actions_rows),
-            ..area
+        let content = if pane.ruled {
+            Rect {
+                x: area.x + 1,
+                width: width.saturating_sub(2),
+                ..area
+            }
+        } else {
+            Rect { width, ..area }
         };
-        let (lines, headings) = pane.lay_out(width, theme);
+        draw_header(buf, content, pane);
+        let mut header_rows = 1;
+        if pane.ruled && area.height > 1 {
+            let style = if pane.focused {
+                theme.your_turn
+            } else {
+                theme.separator
+            };
+            let rule = TITLE_RULE.repeat(usize::from(area.width));
+            buf.set_string(area.x, area.y + 1, rule, style);
+            header_rows = 2;
+        }
+        let footer_rows = if pane.footer.is_empty() { 0 } else { 2 };
+        let body = Rect {
+            y: area.y + header_rows,
+            height: area
+                .height
+                .saturating_sub(header_rows + actions_rows + footer_rows),
+            ..content
+        };
+        if footer_rows > 0 && area.height >= header_rows + actions_rows + footer_rows {
+            draw_footer(buf, body, pane.footer, theme);
+        }
+        let (lines, headings) = pane.lay_out(content.width, theme);
         let rows = usize::from(body.height);
         pane.page = rows;
         pane.last_total = lines.len();
@@ -448,7 +600,7 @@ impl Widget for DetailView<'_> {
         if let Some(actions) = self.actions {
             ActionListView { actions, theme }.render(
                 Rect {
-                    y: body.bottom(),
+                    y: body.bottom() + footer_rows,
                     height: actions_rows,
                     ..body
                 },
@@ -458,12 +610,11 @@ impl Widget for DetailView<'_> {
     }
 }
 
-/// The title in bold, and the status at the far edge when both fit.
+/// The title in its style, and the status at the far edge when both fit.
 fn draw_header(buf: &mut Buffer, area: Rect, pane: &DetailPane) {
     let width = usize::from(area.width);
     let title = cut(&pane.title, width);
-    let title_style = Style::new().add_modifier(Modifier::BOLD);
-    let (end, _) = buf.set_stringn(area.x, area.y, &title, width, title_style);
+    let (end, _) = buf.set_stringn(area.x, area.y, &title, width, pane.title_style);
     if let Some(status) = &pane.status {
         let status_width = u16::try_from(status.width()).unwrap_or(u16::MAX);
         let status_x = area.right().saturating_sub(status_width);
@@ -471,6 +622,31 @@ fn draw_header(buf: &mut Buffer, area: Rect, pane: &DetailPane) {
             buf.set_span(status_x, area.y, status, status_width);
         }
     }
+}
+
+/// A dashed rule on the row under `body`, then the footer's entries, each
+/// key in the accent and what it does faded, as many as fit whole.
+fn draw_footer(buf: &mut Buffer, body: Rect, entries: &[&str], theme: &Theme) {
+    let width = usize::from(body.width);
+    let y = body.bottom();
+    buf.set_string(body.x, y, DASHED_RULE.repeat(width), theme.separator);
+    let mut spans = Vec::new();
+    let mut used = 0;
+    for entry in entries {
+        let gap = if spans.is_empty() { "" } else { FOOTER_GAP };
+        if used + gap.width() + entry.width() > width {
+            break;
+        }
+        used += gap.width() + entry.width();
+        let (key, label) = entry.split_at(entry.find(' ').unwrap_or(entry.len()));
+        spans.push(Span::raw(gap));
+        spans.push(Span::styled(
+            key.to_string(),
+            theme.your_turn.add_modifier(Modifier::BOLD),
+        ));
+        spans.push(Span::styled(label.to_string(), theme.faded));
+    }
+    buf.set_line(body.x, y + 1, &Line::from(spans), body.width);
 }
 
 /// A track down the body's rows with a thumb as tall, and as far down,
@@ -641,6 +817,19 @@ mod tests {
         assert_eq!(lines(&mut pane, 4)[..3], ["sqlite", "", "Server"]);
     }
 
+    #[test]
+    fn wrapped_text_repeats_its_lead_on_every_row_it_wraps_to() {
+        let mut pane = DetailPane::new("note").section(Section::new("Said").wrapped(
+            Span::raw("> "),
+            "the quick brown fox jumps over the lazy dog",
+            Style::new(),
+        ));
+        assert_eq!(
+            lines(&mut pane, 7)[3..6],
+            ["> the quick brown fox jumps", "> over the lazy dog", ""]
+        );
+    }
+
     fn coloured(pane: &mut DetailPane, area: Rect) -> Buffer {
         let mut buf = Buffer::empty(area);
         DetailView {
@@ -701,5 +890,113 @@ mod tests {
         for x in [0, 20] {
             assert_ne!(unfocused[(x, heading_y)].bg, theme.selection.bg.unwrap());
         }
+    }
+
+    fn ruled() -> DetailPane {
+        DetailPane::new("note")
+            .status(Span::raw("now"))
+            .ruled()
+            .section(Section::new("").field("From", "ana"))
+            .section(Section::collapsible("More").text("hidden"))
+            .section(Section::new("").rule().text("said"))
+    }
+
+    #[test]
+    fn a_ruled_pane_rules_its_title_and_stacks_its_sections_in_a_margin() {
+        let mut pane = ruled();
+        assert_eq!(
+            lines(&mut pane, 8)[..6],
+            [
+                format!("{:<27}now", " note"),
+                "─".repeat(32),
+                " From       ana".to_string(),
+                " ▸ More".to_string(),
+                format!(" {}", "┄".repeat(29)),
+                " said".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn the_rule_under_a_ruled_title_takes_the_accent_while_the_pane_has_the_keys() {
+        let theme = Theme::fallback(false);
+        let area = Rect::new(0, 0, 32, 8);
+        let mut pane = ruled();
+        assert_eq!(
+            coloured(&mut pane, area)[(5, 1)].fg,
+            theme.separator.fg.unwrap()
+        );
+        pane.set_focused(true);
+        assert_eq!(
+            coloured(&mut pane, area)[(5, 1)].fg,
+            theme.your_turn.fg.unwrap()
+        );
+    }
+
+    #[test]
+    fn a_footer_stays_at_the_foot_under_a_dashed_rule_with_whole_entries() {
+        let theme = Theme::fallback(false);
+        let body = (1..=12).fold(Section::new("Body"), |section, n| {
+            section.text(format!("line {n}"))
+        });
+        let mut pane = DetailPane::new("note")
+            .footer(&["Enter open", "d details"])
+            .section(body);
+        let rows = lines(&mut pane, 8);
+        assert_eq!(rows[6], "┄".repeat(31));
+        assert_eq!(rows[7], "Enter open   d details");
+        assert!(pane.on_key(PopupKey::PageDown));
+        assert_eq!(lines(&mut pane, 8)[7], "Enter open   d details");
+
+        let buf = coloured(&mut pane, Rect::new(0, 0, 16, 8));
+        let footer: String = (0..16).map(|x| buf[(x, 7)].symbol()).collect();
+        assert_eq!(footer.trim_end(), "Enter open");
+        assert_eq!(buf[(0, 7)].fg, theme.your_turn.fg.unwrap());
+        assert_eq!(buf[(6, 7)].fg, theme.faded.fg.unwrap());
+    }
+
+    #[test]
+    fn styled_fields_and_the_title_take_the_styles_they_are_given() {
+        let theme = Theme::fallback(false);
+        let mut pane = DetailPane::new("note")
+            .title_style(theme.thread_running)
+            .section(
+                Section::new("Who")
+                    .field_styled("status", "waiting", theme.thread_completed)
+                    .field_line(
+                        "from",
+                        Line::from(vec![
+                            Span::styled("ana", theme.your_turn),
+                            Span::styled(" here", theme.faded),
+                        ]),
+                    ),
+            );
+        let buf = coloured(&mut pane, Rect::new(0, 0, 32, 6));
+        assert_eq!(buf[(0, 0)].fg, theme.thread_running.fg.unwrap());
+        let value = u16::try_from(FIELD_KEY_COLUMNS + 1).unwrap();
+        assert_eq!(buf[(value, 3)].fg, theme.thread_completed.fg.unwrap());
+        assert_eq!(buf[(value, 4)].fg, theme.your_turn.fg.unwrap());
+        assert_eq!(buf[(value + 4, 4)].fg, theme.faded.fg.unwrap());
+    }
+
+    /// A pane built again for the same row opens what was open and
+    /// scrolls to where the last one was; one shaped otherwise starts over.
+    #[test]
+    fn a_rebuilt_pane_resumes_where_the_last_one_was() {
+        let mut first = pane();
+        lines(&mut first, 8);
+        assert!(first.toggle());
+        lines(&mut first, 8);
+        assert!(first.on_key(PopupKey::PageDown));
+        let shown = lines(&mut first, 8);
+
+        let mut again = pane();
+        again.resume_from(&first);
+        assert_eq!(again.focused_section(), Some(("Tools (10)", true)));
+        assert_eq!(lines(&mut again, 8), shown);
+
+        let mut other = DetailPane::new("filesystem").section(Section::collapsible("Tools (10)"));
+        other.resume_from(&first);
+        assert_eq!(other.focused_section(), Some(("Tools (10)", false)));
     }
 }

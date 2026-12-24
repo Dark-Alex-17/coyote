@@ -32,6 +32,7 @@ use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
+use crate::tui::notice_center::side_by_side;
 use crate::tui::theme::Theme;
 use actions::{ActionSpec, Target};
 use dialogs::{Answer, Body, Modal, OpenModal};
@@ -44,7 +45,7 @@ use ratatui::widgets::{Clear, Widget};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::SystemTime;
-use tabs::TabSpec;
+use tabs::{Enter, TabSpec};
 use tree::{Segment, Tone, Tree};
 
 pub(crate) use tree::RowKey;
@@ -66,6 +67,13 @@ const ON_HINTS: HintLadder = &[
 ];
 const OFF_HINTS: HintLadder = &[&["j join", "Esc close"]];
 const DIALOG_HINTS: HintLadder = &[&["Enter choose", "Esc close"]];
+const SCROLL: &str = "↑↓ scroll"; // debris-exempt: the arrows are the keys
+/// The hint row while the reading pane has the keys and a section `d` opens.
+const PANE_HINTS: HintLadder = &[
+    &[SCROLL, "d details", "Esc back to the list"],
+    &[SCROLL, "Esc back"],
+];
+const PLAIN_PANE_HINTS: HintLadder = &[&[SCROLL, "Esc back to the list"], &[SCROLL, "Esc back"]];
 const STATUS_HINT: &str = "Alt+M = close mesh  ? = keys  Alt+A = notifications";
 /// The tab strip's labels, each with the tab or view it opens on.
 const STRIP: [(&str, Tab); 5] = [
@@ -75,6 +83,12 @@ const STRIP: [(&str, Tab); 5] = [
     ("Files", Tab::Files),
     ("Me", Tab::Me),
 ];
+/// The two views of the Inbox tab, which `v` switches between.
+const VIEWS: [(&str, Tab); 2] = [("Received", Tab::Inbox), ("Sent", Tab::Sent)];
+const SWITCH_HINT: &str = "v switches";
+/// Rows the views take over the list: their names and a rule.
+const VIEWS_ROWS: u16 = 2;
+const RULE: &str = "─"; // debris-exempt: the rule is drawn
 /// The list's width beside the reading pane.
 const LIST_COLUMNS: u16 = 55;
 /// Room for a row's tags and age at its right edge.
@@ -153,11 +167,14 @@ pub(crate) struct State {
     view: Option<Data>,
     tabs: Tabs,
     tab: Tab,
-    modal: Option<OpenModal>,
+    modal: Option<Box<OpenModal>>,
     tree: Tree,
     folds: HashSet<RowKey>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
     hub: Box<RefCell<Hub<RowKey>>>,
+    /// The reading pane last drawn and its row, which the next frame's pane
+    /// for that row opens and scrolls as it was.
+    pane: Box<RefCell<Option<(RowKey, DetailPane)>>>,
     /// Whether the action menu is open.
     menu: bool,
     banner: Option<Banner>,
@@ -197,6 +214,7 @@ impl State {
             tree: Tree::default(),
             folds: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
+            pane: Box::default(),
             menu: false,
             banner: None,
             actions: ActionList::default(),
@@ -247,6 +265,26 @@ impl State {
                 self.menu = false;
                 PopupOutcome::None
             }
+            PopupKey::Esc | PopupKey::Left if self.hub.get_mut().detail_open() => {
+                self.hub.get_mut().set_detail_open(false);
+                PopupOutcome::None
+            }
+            PopupKey::Up | PopupKey::Down | PopupKey::PageUp | PopupKey::PageDown
+                if self.hub.get_mut().detail_open() =>
+            {
+                if let Some((_, pane)) = self.pane.get_mut() {
+                    pane.on_key(key);
+                }
+                PopupOutcome::None
+            }
+            PopupKey::Act('d') => {
+                if let Some((shown, pane)) = self.pane.get_mut()
+                    && self.hub.get_mut().selected() == Some(&*shown)
+                {
+                    pane.toggle();
+                }
+                PopupOutcome::None
+            }
             PopupKey::Act('h') => {
                 if let Some(parent) = selected.and_then(|at| fold(&self.tree, &mut self.folds, at))
                 {
@@ -267,15 +305,24 @@ impl State {
                 }
                 PopupOutcome::None
             }
-            PopupKey::Enter => match self.on_enter() {
-                Some(open) => {
-                    self.show_modal(open, cx);
-                    PopupOutcome::None
+            PopupKey::Enter => {
+                let enter = self.on_enter();
+                self.focus_pane(cx);
+                match enter {
+                    Some(Enter::Modal(open)) => {
+                        self.show_modal(open, cx);
+                        PopupOutcome::None
+                    }
+                    Some(Enter::Run(core)) => {
+                        self.show_banner(None);
+                        PopupOutcome::Run(core_job(core))
+                    }
+                    None => PopupOutcome::None,
                 }
-                None => self.list_key(key, cx),
-            },
+            }
             PopupKey::Act('v') => {
                 self.tab = self.tab.other_view();
+                self.hub.get_mut().set_detail_open(false);
                 self.rebuild();
                 self.on_context(cx);
                 PopupOutcome::None
@@ -346,10 +393,24 @@ impl State {
         let buf = frame.buffer_mut();
         let on = data.view.on;
         let tabs = strip(&data.view);
+        let pane_keys = self.hub.borrow().detail_open();
+        let hints = if !on {
+            OFF_HINTS
+        } else if !pane_keys {
+            self.spec().hints
+        } else if self
+            .row_pane()
+            .is_some_and(|pane| pane.focused_section().is_some())
+        {
+            PANE_HINTS
+        } else {
+            PLAIN_PANE_HINTS
+        };
+        let views = VIEWS.iter().any(|(_, tab)| *tab == self.tab);
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
-        let hints = if on { ON_HINTS } else { OFF_HINTS };
+        hub.set_list_header(if views { VIEWS_ROWS } else { 0 });
         let chrome = |body: Rect, buf: &mut Buffer| {
             if body.is_empty() {
                 return None;
@@ -367,19 +428,35 @@ impl State {
             }
             Some(below)
         };
-        let body = hub.render_in(area, buf, theme, hints, chrome, |key| {
+        let mut shown = None;
+        let drawn = hub.render_panes(area, buf, theme, hints, chrome, |key| {
+            shown = key.cloned();
             let mut pane = key
-                .and_then(|key| (self.spec().detail)(&data.view, key, data.read_at))
+                .and_then(|key| {
+                    (self.spec().detail)(&data.target(Some(key)), &|tone| tone_style(tone, theme))
+                })
                 .unwrap_or_else(|| {
                     let title = key
                         .and_then(|key| self.tree.position(key))
                         .map_or(TITLE, |at| self.tree.row(at).text.as_str());
-                    DetailPane::new(title)
+                    let pane = DetailPane::new(title);
+                    if views { pane.ruled() } else { pane }
                 });
+            if let Some((before_key, before)) = &*self.pane.borrow()
+                && key == Some(before_key)
+            {
+                pane.resume_from(before);
+            }
+            pane.set_focused(pane_keys);
             pane.set_banner(self.banner.clone());
             (pane, None)
         });
         drop(hub);
+        *self.pane.borrow_mut() = shown.zip(drawn.pane);
+        if let Some(header) = drawn.list_header {
+            draw_views(header, drawn.detail, buf, self.tab, !pane_keys, theme);
+        }
+        let body = drawn.body;
         accent_border(body, buf, theme);
         if self.menu {
             let height = self.actions.height(body.width).min(body.height);
@@ -438,6 +515,7 @@ impl State {
         if self.tabs.on_key(key) {
             self.tab = STRIP[self.tabs.active()].1;
             self.menu = false;
+            self.hub.get_mut().set_detail_open(false);
             self.rebuild();
             self.on_context(cx);
         }
@@ -482,10 +560,29 @@ impl State {
         tabs::spec(self.tab)
     }
 
-    fn on_enter(&self) -> Option<OpenModal> {
+    fn on_enter(&self) -> Option<Enter> {
         let key = self.selected_key();
         let data = self.view.as_ref()?;
         (self.spec().on_enter)(&data.target(key.as_ref()))
+    }
+
+    /// Gives the reading pane the keys: beside the list when the tab reads
+    /// the row there, else in the list's place on a narrow screen.
+    fn focus_pane(&mut self, cx: &PopupCx) {
+        if !side_by_side(cx.width) {
+            self.list_key(PopupKey::Enter, cx);
+            return;
+        }
+        if self.row_pane().is_some() {
+            self.hub.get_mut().set_detail_open(true);
+        }
+    }
+
+    /// The tab's reading pane for the highlighted row, uncoloured.
+    fn row_pane(&self) -> Option<DetailPane> {
+        let key = self.selected_key();
+        let target = self.view.as_ref()?.target(key.as_ref());
+        (self.spec().detail)(&target, &|_| Style::new())
     }
 
     /// The command line of the first action in force that applies to the
@@ -552,7 +649,7 @@ impl State {
 
     fn show_modal(&mut self, open: OpenModal, cx: &PopupCx) {
         self.menu = false;
-        self.modal = Some(open);
+        self.modal = Some(Box::new(open));
         self.on_context(cx);
     }
 
@@ -647,6 +744,59 @@ fn frame_state(view: &MeshView) -> String {
         (_, false) => "off".to_string(),
         (Some(this), true) => format!("on the mesh as {}", tree::printable(&this.name)),
         (None, true) => "on the mesh".to_string(),
+    }
+}
+
+/// Draws the tab's views on the top row of `header`, over the list, the
+/// one `shown` in the accent and `v switches` at the right edge, and on
+/// the next a rule as far as the pane, in the accent while the list has
+/// the keys. Beside a reading pane the rule meets the pane's own rule
+/// across the gap past the divider.
+fn draw_views(
+    header: Rect,
+    detail: Option<Rect>,
+    buf: &mut Buffer,
+    shown: Tab,
+    list_keys: bool,
+    theme: &Theme,
+) {
+    let right = header.right();
+    let mut x = header.x + 2;
+    for (label, tab) in VIEWS {
+        let style = if tab == shown {
+            theme.your_turn.add_modifier(Modifier::BOLD)
+        } else {
+            theme.faded
+        };
+        let room = usize::from(right.saturating_sub(x));
+        x = buf.set_stringn(x, header.y, label, room, style).0 + 3;
+    }
+    let switch_width = u16::try_from(SWITCH_HINT.len()).unwrap_or(u16::MAX);
+    if let Some(switch_x) = right.checked_sub(switch_width)
+        && switch_x >= x
+    {
+        buf.set_string(switch_x, header.y, SWITCH_HINT, theme.faded);
+    }
+    if header.height < 2 {
+        return;
+    }
+    let y = header.y + 1;
+    let style = if list_keys {
+        theme.your_turn
+    } else {
+        theme.separator
+    };
+    // The rule takes in the column after the list too: the blank before the
+    // divider beside a pane, the scroll bar's column on a narrow screen.
+    let rule = RULE.repeat(usize::from(header.width) + 1);
+    buf.set_string(header.x, y, rule, style);
+    if let Some(detail) = detail
+        && detail.x > 0
+    {
+        let pane_rule = buf[(detail.x, y)].clone();
+        if pane_rule.symbol() == RULE {
+            buf[(detail.x - 1, y)] = pane_rule;
+        }
     }
 }
 
@@ -1242,8 +1392,11 @@ mod tests {
     static PROBE: TabSpec = TabSpec {
         actions: || std::slice::from_ref(&RUNS_A_CORE),
         rows: Rows::Tree(|view, now| tree::build(view, tabs::spec(Tab::Inbox), now)),
-        detail: |_, _, _| Some(DetailPane::new(PROBE_TITLE)),
-        on_enter: |target| (target.now == fixtures::now()).then(|| dialogs::compose::open(target)),
+        hints: ON_HINTS,
+        detail: |_, _| Some(DetailPane::new(PROBE_TITLE)),
+        on_enter: |target| {
+            (target.now == fixtures::now()).then(|| Enter::Modal(dialogs::compose::open(target)))
+        },
         on_tick: |_| PopupOutcome::Close,
     };
 
@@ -1479,6 +1632,155 @@ mod tests {
         }
     }
 
+    /// Each key the Inbox's own hints name, pressed on a received message.
+    #[test]
+    fn every_key_the_inbox_hints_name_does_what_it_says() {
+        let leaf = received("m-ci");
+        for key in hint_keys(tabs::spec(Tab::Inbox).hints) {
+            let mut harness = open_on(120, 36, fixtures::view());
+            select(state_of(&mut harness), &leaf);
+            harness.draw();
+            let runs = |harness: &mut Harness, c: char| {
+                let command = harness
+                    .app
+                    .handle_key(KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE));
+                assert!(
+                    matches!(command, Some(crate::tui::Command::RunPopup(_))),
+                    "{c}"
+                );
+            };
+            match key {
+                "Tab" => {
+                    press(&mut harness, KeyCode::Tab);
+                    assert_ne!(state_of(&mut harness).tab, Tab::Inbox);
+                }
+                "Enter" => {
+                    let command = harness
+                        .app
+                        .handle_key(KeyEvent::new(KeyCode::Enter, KeyModifiers::NONE));
+                    assert!(matches!(command, Some(crate::tui::Command::RunPopup(_))));
+                    assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
+                }
+                "v" => {
+                    press(&mut harness, KeyCode::Char('v'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Sent);
+                }
+                "s" => runs(&mut harness, 's'),
+                "x" => runs(&mut harness, 'x'),
+                "Space" => {
+                    press(&mut harness, KeyCode::Char(' '));
+                    assert!(state_of(&mut harness).menu);
+                }
+                "?" => {
+                    press(&mut harness, KeyCode::Char('?'));
+                    assert!(matches!(
+                        harness.app.overlay_kind(),
+                        Some(OverlayKind::Help)
+                    ));
+                }
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                _ if MOVE.starts_with(key) => {
+                    press(&mut harness, KeyCode::Down);
+                    harness.draw();
+                    assert_ne!(state_of(&mut harness).hub.get_mut().selected(), Some(&leaf));
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_tab_but_the_inbox_keeps_the_on_mesh_hints() {
+        for tab in TABS {
+            assert_eq!(
+                tabs::spec(tab).hints == ON_HINTS,
+                tab != Tab::Inbox,
+                "{tab:?}"
+            );
+        }
+    }
+
+    /// Each key the hint row names while the reading pane has the keys, on
+    /// a screen short enough that the message overflows the pane.
+    #[test]
+    fn every_key_the_pane_hints_name_does_what_it_says() {
+        let leaf = received("m-ci");
+        for key in hint_keys(PANE_HINTS) {
+            let mut harness = open_on(120, 24, fixtures::view());
+            select(state_of(&mut harness), &leaf);
+            press(&mut harness, KeyCode::Enter);
+            let screen = harness.draw();
+            assert!(screen.contains("Esc back to the list"), "{screen}");
+            match key {
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    harness.draw();
+                    assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+                    assert_eq!(state_of(&mut harness).pane(), PopupPane::List);
+                }
+                "d" => {
+                    press(&mut harness, KeyCode::Char('d'));
+                    let screen = harness.draw();
+                    assert!(screen.contains("▾ Details"), "{screen}"); // debris-exempt: the open mark is drawn
+                }
+                _ if SCROLL.starts_with(key) => {
+                    let top = harness.draw();
+                    press(&mut harness, KeyCode::Down);
+                    assert_ne!(harness.draw(), top);
+                    let state = state_of(&mut harness);
+                    assert_eq!(state.hub.get_mut().selected(), Some(&leaf));
+                    assert_eq!(state.pane(), PopupPane::Detail);
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn d_opens_and_closes_the_details_while_the_list_has_the_keys() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        select(state_of(&mut harness), &received("m-ci"));
+        harness.draw();
+        for open in [true, false] {
+            press(&mut harness, KeyCode::Char('d'));
+            let screen = harness.draw();
+            assert_eq!(screen.contains("▾ Details"), open, "{screen}"); // debris-exempt: the open mark is drawn
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::List);
+        }
+    }
+
+    #[test]
+    fn no_action_table_claims_the_details_key() {
+        let tables = [
+            tabs::inbox::actions(),
+            tabs::sent::actions(),
+            tabs::requests::actions(),
+            tabs::contacts::actions(),
+            tabs::files::actions(),
+            tabs::shares::actions(),
+            tabs::me::actions(),
+        ];
+        for spec in tables.into_iter().flatten() {
+            assert_ne!(spec.key, "d");
+        }
+    }
+
+    #[test]
+    fn only_the_inbox_and_sent_views_draw_their_switch_over_the_list() {
+        for tab in TABS {
+            let mut harness = open_on(120, 36, fixtures::view());
+            let state = state_of(&mut harness);
+            state.tab = tab;
+            state.rebuild();
+            let screen = harness.draw();
+            let views = matches!(tab, Tab::Inbox | Tab::Sent);
+            assert_eq!(screen.contains(SWITCH_HINT), views, "{tab:?}:\n{screen}");
+        }
+    }
+
     /// The off page reports a pane with no list, so a bare `j` reaches it
     /// through the real key path and joins, while the Down arrow moves
     /// nothing and leaves the area open.
@@ -1617,9 +1919,8 @@ mod tests {
             let screen = harness.draw();
             let state = state_of(&mut harness);
             assert_eq!(state.pane(), PopupPane::Detail);
-            let at = state.tree.position(&leaf).unwrap();
-            let text: String = state.tree.row(at).text.chars().take(12).collect();
-            assert!(screen.contains(&text), "{screen}");
+            let sender = fixtures::session_id("ephemeris");
+            assert!(screen.contains(sender.short()), "{screen}");
             press(&mut harness, back);
             harness.draw();
             assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));

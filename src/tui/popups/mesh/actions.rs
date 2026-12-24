@@ -14,7 +14,6 @@ pub(crate) struct Target<'a> {
     pub(crate) key: Option<&'a RowKey>,
     pub(crate) view: &'a MeshView,
     /// When the view was read.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1815: Inbox reads it"))]
     pub(crate) now: SystemTime,
 }
 

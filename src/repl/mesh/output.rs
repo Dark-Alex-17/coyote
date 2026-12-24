@@ -395,7 +395,6 @@ impl Confirm {
 /// Asks `confirm` through `cx.prompter`, a yes or no or the token typed, and runs
 /// `core` with the consent the answer gives. A no, a cancel or an empty token runs
 /// nothing and reports that nothing changed.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1821: confirm calls it"))]
 pub(crate) async fn confirmed<F, Fut>(
     cx: &CoreCx<'_>,
     confirm: Confirm,
