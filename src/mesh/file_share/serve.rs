@@ -36,6 +36,7 @@ pub(crate) struct FetchServing {
     config_dir: PathBuf,
     cache_dir: PathBuf,
     inbox_dir: Option<PathBuf>,
+    work_root: Option<PathBuf>,
     max_bytes: u64,
     grants: ArcSwap<GrantStore>,
     hooks: MeshHooks,
@@ -60,12 +61,23 @@ impl FetchServing {
             config_dir,
             cache_dir,
             inbox_dir,
+            work_root: None,
             max_bytes,
             grants: ArcSwap::from_pointee(grants),
             hooks,
             probe: parking_lot::Mutex::new(None),
             refused: parking_lot::Mutex::new(None),
         }
+    }
+
+    /// Keeps every identity's area under `work_root` from all requesters but its owner.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the runtime wires the configured work root in here")
+    )]
+    pub(crate) fn with_work_root(mut self, work_root: PathBuf) -> Self {
+        self.work_root = Some(work_root);
+        self
     }
 
     /// Serves from `grants`, handing back the store it displaces.
@@ -121,6 +133,9 @@ impl FetchServing {
             ShareLocations::new(&self.config_dir, root).with_cache_dir(&self.cache_dir);
         if let Some(inbox_dir) = &self.inbox_dir {
             locations = locations.with_protected(inbox_dir);
+        }
+        if let Some(work_root) = &self.work_root {
+            locations = locations.with_work_root(work_root);
         }
         locations
     }
@@ -683,6 +698,7 @@ mod tests {
     use crate::mesh::request::{FETCH_PATH, LIST_PATH, PathHash, RequestId, ResponseFrame};
     use crate::mesh::test_support::{TempDir, map};
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
+    use crate::mesh::work::area::{RESERVED_DIRS, RUN_STATE_DIR};
     #[cfg(unix)]
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
     use rns_transport::destination::link::LinkId;
@@ -751,11 +767,32 @@ mod tests {
             allow: &[&str],
             inbox_dir: Option<&str>,
         ) -> Self {
+            Self::with_serving(tag, allow, |tmp, root| {
+                serving_for(tmp, max_bytes, inbox_dir.map(|dir| root.join(dir)))
+            })
+        }
+
+        /// The work root is `work` under the share root, outside the cache dir, so only the
+        /// work-area deny keeps a work area from the peer.
+        fn with_work_root(tag: &str, allow: &[&str]) -> Self {
+            Self::with_serving(tag, allow, |tmp, root| {
+                Arc::new(
+                    fetch_serving(tmp, MAX_FETCH_FILE_BYTES, None)
+                        .with_work_root(root.join("work")),
+                )
+            })
+        }
+
+        fn with_serving(
+            tag: &str,
+            allow: &[&str],
+            serving: impl FnOnce(&TempDir, &Path) -> Arc<FetchServing>,
+        ) -> Self {
             let tmp = TempDir::new(tag);
             let root = tmp.path.join("workspace");
             fs::create_dir_all(&root).unwrap();
             write_allow(&tmp, allow);
-            let serving = serving_for(&tmp, max_bytes, inbox_dir.map(|dir| root.join(dir)));
+            let serving = serving(&tmp, &root);
             let source = Arc::new(TestSource {
                 root: Some(root.clone()),
                 serving: Some(Arc::clone(&serving)),
@@ -818,15 +855,19 @@ mod tests {
     }
 
     fn serving_for(tmp: &TempDir, max_bytes: u64, inbox_dir: Option<PathBuf>) -> Arc<FetchServing> {
+        Arc::new(fetch_serving(tmp, max_bytes, inbox_dir))
+    }
+
+    fn fetch_serving(tmp: &TempDir, max_bytes: u64, inbox_dir: Option<PathBuf>) -> FetchServing {
         let cache_dir = tmp.path.join("cache");
-        Arc::new(FetchServing::new(
+        FetchServing::new(
             tmp.path.join("config"),
             cache_dir.clone(),
             inbox_dir,
             max_bytes,
             GrantStore::new(&cache_dir, "inst"),
             MeshHooks::default(),
-        ))
+        )
     }
 
     /// Writes the global share list allowing `patterns`; none leaves the list absent.
@@ -1244,6 +1285,79 @@ mod tests {
         sent(reply);
         let reply = fx.fetch("src/secret.rs", None).await;
         assert_eq!(status_of(&reply), "not_shared");
+    }
+
+    /// `relative` in session `s` of `identity`'s area under the fixture's work root.
+    fn in_area(identity: &str, relative: &str) -> String {
+        format!("work/{identity}/s/{relative}")
+    }
+
+    fn stranger_hex() -> String {
+        hex_lower(&[0x3c; 16])
+    }
+
+    #[tokio::test]
+    async fn a_granted_artifact_in_the_requesters_own_work_area_is_fetched() {
+        let fx = Fixture::with_work_root("fetch-work-own", &[]);
+        let own = fx.identity.as_identity().address_hash.to_hex_string();
+        let path = in_area(&own, "out/result.txt");
+        fx.file(&path, b"r");
+        fx.grant(&[&path]);
+
+        let reply = fx.fetch(&path, None).await;
+
+        assert_eq!(status_of(&reply), "ok");
+        sent(reply);
+    }
+
+    #[tokio::test]
+    async fn another_identitys_work_area_gets_the_not_shared_reply_past_an_allow_and_a_grant() {
+        let fx = Fixture::with_work_root("fetch-work-other", &["**"]);
+        let path = in_area(&stranger_hex(), "out/result.txt");
+        fx.file(&path, b"r");
+        fx.grant(&[&path]);
+
+        let refused = fx.fetch(&path, None).await;
+        let missing = fx.fetch("docs/missing.md", None).await;
+
+        assert_eq!(encoded(refused), encoded(missing));
+    }
+
+    #[tokio::test]
+    async fn run_state_and_reserved_dirs_are_not_shared_past_an_allow_and_a_grant() {
+        let fx = Fixture::with_work_root("fetch-work-reserved", &["**"]);
+        let own = fx.identity.as_identity().address_hash.to_hex_string();
+        let mut paths = vec![format!("{RUN_STATE_DIR}/t/outcome.json")];
+        paths.extend(RESERVED_DIRS.map(|dir| in_area(&own, &format!("{dir}/t/x"))));
+        for path in &paths {
+            fx.file(path, b"x");
+        }
+        fx.grant(&paths.iter().map(String::as_str).collect::<Vec<_>>());
+
+        for path in &paths {
+            assert_eq!(
+                status_of(&fx.fetch(path, None).await),
+                "not_shared",
+                "{path}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_link_into_another_identitys_work_area_is_not_shared() {
+        let fx = Fixture::with_work_root("fetch-work-link", &["**"]);
+        let other = in_area(&stranger_hex(), "out/result.txt");
+        fx.file(&other, b"r");
+        fs::create_dir_all(fx.root.join("docs")).unwrap();
+        std::os::unix::fs::symlink(fx.root.join(&other), fx.root.join("docs").join("peek.txt"))
+            .unwrap();
+        fx.grant(&["docs/peek.txt"]);
+
+        assert_eq!(
+            status_of(&fx.fetch("docs/peek.txt", None).await),
+            "not_shared"
+        );
     }
 
     #[tokio::test]
