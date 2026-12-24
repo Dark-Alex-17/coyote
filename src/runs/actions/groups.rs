@@ -62,10 +62,6 @@ pub(super) async fn set_parallel(
 
 /// Creates the group with `initial_parallel` when it is missing. An existing
 /// group keeps its limit, so a limit changed since creation is not undone.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the worker's runs bridge")
-)]
 pub(crate) async fn ensure_group(
     paths: &RunsPaths,
     name: &str,
@@ -83,10 +79,6 @@ pub(crate) async fn ensure_group(
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the worker's runs bridge")
-)]
 pub(crate) async fn set_group_parallel(
     paths: &RunsPaths,
     name: &str,
@@ -102,10 +94,6 @@ pub(crate) async fn set_group_parallel(
 /// True when the group was removed. A group that is missing, the default
 /// one, or holds runs is kept and gives false, including when a run lands
 /// in it between the check and the removal.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the worker's runs bridge")
-)]
 pub(crate) async fn remove_group_if_empty(paths: &RunsPaths, name: &str) -> Result<bool> {
     let mut engine = Engine::connect_or_start(paths).await?;
     if removable(&engine.snapshot().await?, name).is_err() {

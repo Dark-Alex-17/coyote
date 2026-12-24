@@ -1,6 +1,8 @@
 //! `coyote --worker`: a mesh node with no REPL, no full-screen UI and no envoy. With no
 //! envoy attached, every peer message and ask lands in the node's inbox unanswered.
 
+mod runs_bridge;
+
 use crate::config::{MeshConfig, RequestContext, Session};
 use crate::mesh::message::FAREWELL_BUDGET;
 use crate::mesh::{MeshPaths, MeshRuntime, MeshSlot, NodeOptions, POST_STOP_GRACE, SHUTDOWN_GRACE};
