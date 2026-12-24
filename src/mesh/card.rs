@@ -9,6 +9,7 @@ use crate::mesh::route::Route;
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
 use crate::mesh::trust::{Decision, TrustStore};
 use crate::mesh::wire::{Dupes, MapBuilder, MapReader};
+use crate::mesh::work::card::WorkOffer;
 use crate::mesh::{destination_address, display_text, redact_hashes};
 
 use async_trait::async_trait;
@@ -93,6 +94,10 @@ pub(crate) const STATUS_MAX_CONCURRENCY: usize = 4;
 /// is normal, so no value is refused as too large, and a consumer turning them into ages or
 /// instants must use saturating arithmetic. `todo.done` and `todo.total` are the exception
 /// and saturate to `u32::MAX` on read.
+///
+/// `work` is the profiles the peer offers this caller, read by `WorkOffer::from_value`; a
+/// `work` value that is malformed or lists no profiles reads as absent and never refuses
+/// the card.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct StatusCard {
     pub display_name: Option<String>,
@@ -104,6 +109,7 @@ pub(crate) struct StatusCard {
     pub todo: Option<CardTodo>,
     pub about: Option<String>,
     pub caps: Vec<String>,
+    pub work: Option<WorkOffer>,
     pub snapshot_age_secs: Option<u64>,
     pub served_at_secs: u64,
 }
@@ -228,6 +234,7 @@ impl StatusCard {
             todo,
             about: card.text_or_absent("about", ABOUT_MAX_CHARS),
             caps: card.text_list_or_empty("caps", CAPS_MAX_ENTRIES, CAP_MAX_CHARS),
+            work: card.work_or_absent(),
             snapshot_age_secs: card.u64("snapshot_age_secs")?,
             served_at_secs: card
                 .u64("served_at_secs")?
@@ -296,6 +303,12 @@ impl<'a> Fields<'a> {
                 }
             })
             .collect()
+    }
+
+    /// The `work` offer, absent when `WorkOffer::from_value` refuses it or it lists no
+    /// profiles: a sender with none to offer leaves `work` out.
+    fn work_or_absent(&self) -> Option<WorkOffer> {
+        WorkOffer::from_value(self.0.get("work")?).filter(|offer| !offer.profiles.is_empty())
     }
 
     fn u64(&self, key: &str) -> Result<Option<u64>, StatusError> {
@@ -527,6 +540,7 @@ pub(crate) fn build_requester_card(
         todo,
         about: about.and_then(|about| display_text(about, ABOUT_MAX_CHARS)),
         caps: view.caps,
+        work: None,
         snapshot_age_secs: snapshot.map(|snapshot| snapshot.age(now).as_secs()),
         served_at_secs: unix_secs(now),
     };
@@ -983,6 +997,8 @@ mod tests {
     use crate::mesh::announce::is_control_or_invisible;
     use crate::mesh::snapshot::RepoInfo;
     use crate::mesh::test_support::{contains_bytes, rust_sources, snapshot_fixture};
+    use crate::mesh::work::constants::WORK_CARD_MAX_BYTES;
+    use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
     use rns_transport::resource::LINK_PACKET_MDU;
     use std::fs;
     use std::path::PathBuf;
@@ -1109,6 +1125,7 @@ mod tests {
                 todo: None,
                 about: None,
                 caps: Vec::new(),
+                work: None,
                 snapshot_age_secs: None,
                 served_at_secs: unix_secs(now()),
             }
@@ -2144,6 +2161,138 @@ mod tests {
         assert!(nil.caps.is_empty());
     }
 
+    fn string_map(entries: Vec<(&str, Value)>) -> Value {
+        Value::Map(
+            entries
+                .into_iter()
+                .map(|(key, value)| (Value::from(key), value))
+                .collect(),
+        )
+    }
+
+    /// The `work` example of the spec's Appendix D.
+    fn appendix_d_work() -> Value {
+        string_map(vec![(
+            "profiles",
+            Value::Array(vec![string_map(vec![
+                ("name", Value::from("coding")),
+                ("default", Value::from(true)),
+                (
+                    "params",
+                    Value::Array(vec![
+                        string_map(vec![
+                            ("name", Value::from("repo")),
+                            ("type", Value::from("str")),
+                            ("required", Value::from(true)),
+                            ("max_chars", Value::from(200u64)),
+                            ("pattern", Value::from(true)),
+                        ]),
+                        string_map(vec![
+                            ("name", Value::from("ref")),
+                            ("type", Value::from("str")),
+                            ("max_chars", Value::from(64u64)),
+                        ]),
+                    ]),
+                ),
+            ])]),
+        )])
+    }
+
+    fn card_with_work(work: Value) -> Result<StatusCard, StatusError> {
+        StatusCard::from_value(&maximal_card().encode(&[("work".to_string(), work)]))
+    }
+
+    fn assert_work_reads_as_absent(work: Value) {
+        let without = StatusCard::from_value(&maximal_card().to_value()).unwrap();
+        assert_eq!(card_with_work(work.clone()), Ok(without), "{work}");
+    }
+
+    #[test]
+    fn the_appendix_d_work_parses_to_its_descriptors() {
+        let card = card_with_work(appendix_d_work()).unwrap();
+        let repo = ParamDescriptor {
+            name: "repo".to_string(),
+            kind: ParamType::Str,
+            required: true,
+            max_chars: Some(200),
+            values: None,
+            pattern: true,
+        };
+        let reference = ParamDescriptor {
+            name: "ref".to_string(),
+            required: false,
+            max_chars: Some(64),
+            pattern: false,
+            ..repo.clone()
+        };
+        let profiles = vec![ProfileDescriptor {
+            name: "coding".to_string(),
+            default: true,
+            params: Some(vec![repo, reference]),
+        }];
+        assert_eq!(card.work, Some(WorkOffer { profiles }));
+        assert_eq!(
+            StatusCard { work: None, ..card },
+            StatusCard::from_value(&maximal_card().to_value()).unwrap()
+        );
+    }
+
+    #[test]
+    fn work_that_is_not_a_map_reads_as_absent() {
+        for work in [
+            Value::from("coding"),
+            Value::from(7u64),
+            Value::Array(vec![appendix_d_work()]),
+            Value::from(true),
+        ] {
+            assert_work_reads_as_absent(work);
+        }
+    }
+
+    #[test]
+    fn a_nil_work_reads_as_absent() {
+        assert_work_reads_as_absent(Value::Nil);
+    }
+
+    #[test]
+    fn work_over_the_byte_cap_reads_as_absent() {
+        let Value::Map(mut entries) = appendix_d_work() else {
+            unreachable!("the example is a map");
+        };
+        entries.push((
+            Value::from("pad"),
+            Value::from("x".repeat(WORK_CARD_MAX_BYTES)),
+        ));
+        assert_work_reads_as_absent(Value::Map(entries));
+    }
+
+    #[test]
+    fn work_whose_profiles_is_not_a_list_reads_as_absent() {
+        assert_work_reads_as_absent(string_map(vec![("profiles", Value::from("coding"))]));
+    }
+
+    #[test]
+    fn work_with_no_valid_profile_reads_as_absent() {
+        assert_work_reads_as_absent(string_map(vec![(
+            "profiles",
+            Value::Array(vec![
+                Value::from(1u64),
+                Value::from("coding"),
+                string_map(vec![("default", Value::from(true))]),
+                string_map(vec![("name", Value::from(" "))]),
+            ]),
+        )]));
+        assert_work_reads_as_absent(string_map(vec![("profiles", Value::Array(vec![]))]));
+        assert_work_reads_as_absent(string_map(vec![]));
+    }
+
+    #[test]
+    fn a_card_without_work_has_none() {
+        let card = StatusCard::from_value(&maximal_card().to_value()).unwrap();
+        assert_eq!(card.work, None);
+        assert_eq!(card, maximal_card());
+    }
+
     #[test]
     fn caps_that_are_not_a_list_read_as_no_caps() {
         for wrong in [
@@ -2629,6 +2778,7 @@ mod tests {
             caps: (0..CAPS_MAX_ENTRIES)
                 .map(|_| "c".repeat(CAP_MAX_CHARS))
                 .collect(),
+            work: None,
             snapshot_age_secs: Some(u64::MAX),
             served_at_secs: u64::MAX,
         }

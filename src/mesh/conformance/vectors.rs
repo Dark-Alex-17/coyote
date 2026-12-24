@@ -806,6 +806,7 @@ fn minimal_card() -> StatusCard {
         todo: None,
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: None,
         served_at_secs: SERVED_AT,
     }
@@ -832,6 +833,7 @@ fn maximal_card() -> StatusCard {
         }),
         about: Some(text(ABOUT_MAX_CHARS)),
         caps: vec!["fetch".to_string()],
+        work: None,
         snapshot_age_secs: Some(5),
         served_at_secs: SERVED_AT,
     }
