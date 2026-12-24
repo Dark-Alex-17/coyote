@@ -1932,6 +1932,7 @@ fn advertised_card() -> StatusCard {
         todo: None,
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: None,
         served_at_secs: 0,
     }

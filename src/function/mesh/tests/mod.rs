@@ -1239,6 +1239,7 @@ fn card_value_carries_about_and_caps_and_leaves_them_empty_when_absent() {
         todo: None,
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: None,
         served_at_secs: 1,
     };
@@ -1283,6 +1284,7 @@ fn card_value_fences_the_free_text_in_one_block_under_the_peers_short_marker_and
         }),
         about: Some("reviews Rust".into()),
         caps: vec!["review".into(), "rust".into()],
+        work: None,
         snapshot_age_secs: Some(2),
         served_at_secs: 1,
     };
@@ -1364,6 +1366,7 @@ fn card_value_keeps_a_wide_state_code_exact_and_the_saturated_counts() {
         }),
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: None,
         served_at_secs: 1,
     };
@@ -1408,6 +1411,7 @@ fn card_value_reads_the_cards_instants_as_ages() {
         todo: None,
         about: None,
         caps: Vec::new(),
+        work: None,
         snapshot_age_secs: Some(12),
         served_at_secs: now - 3,
     };
@@ -1453,6 +1457,7 @@ fn card_value_names_the_known_state_codes_and_calls_the_rest_unknown() {
             todo: None,
             about: None,
             caps: Vec::new(),
+            work: None,
             snapshot_age_secs: None,
             served_at_secs: 1,
         };
@@ -4413,6 +4418,7 @@ fn peers_with_status_result_carries_one_short_fence_per_card_and_a_small_marker_
                     .into(),
             ),
             caps: vec!["review".into(), "rust".into()],
+            work: None,
             snapshot_age_secs: Some(12),
             served_at_secs: 1_700_000_000,
         },
@@ -4440,6 +4446,7 @@ fn peers_with_status_result_carries_one_short_fence_per_card_and_a_small_marker_
             }),
             about: Some("Writes the docs and keeps every example runnable.".into()),
             caps: vec!["docs".into(), bea_end.clone()],
+            work: None,
             snapshot_age_secs: None,
             served_at_secs: 1_700_000_100,
         },
@@ -5805,6 +5812,7 @@ mod with_a_node {
                 todo: None,
                 about: None,
                 caps: Vec::new(),
+                work: None,
                 snapshot_age_secs: None,
                 served_at_secs: 1,
             };
@@ -6126,6 +6134,7 @@ mod with_a_node {
                     self.forged_end.clone(),
                     "rust".into(),
                 ],
+                work: None,
                 snapshot_age_secs: Some(2),
                 served_at_secs: 1,
             };
