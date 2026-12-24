@@ -145,13 +145,6 @@ pub(crate) fn prepare(name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf>
 /// Runs `coyote <args>` in the box from `cwd` with `stdin` piped in, without a TTY.
 /// There is no deadline here: the caller owns the run's deadline and stops a run with
 /// `kill_in_box` then `stop` from another thread, which makes the `sbx exec` client exit.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker run launch execs in the box"
-    )
-)]
 pub(crate) fn exec(
     name: &WorkerBoxName,
     cwd: &Path,
