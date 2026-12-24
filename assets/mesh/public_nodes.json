@@ -51,7 +51,7 @@
       "port": 4242
     },
     {
-      "name": "lakakhara's rns",
+      "name": "lakakharas rns",
       "kind": "backbone",
       "host": "46.17.104.181",
       "port": 4242
@@ -135,7 +135,7 @@
       "port": 4242
     },
     {
-      "name": "Burger's Raspberry Pi",
+      "name": "Burgers Raspberry Pi",
       "kind": "backbone",
       "host": "188.169.142.232",
       "port": 4242
@@ -279,7 +279,7 @@
       "port": 4242
     },
     {
-      "name": "Rat's Nest",
+      "name": "Rats Nest",
       "kind": "tcp",
       "host": "109.90.64.46",
       "port": 4242
@@ -501,7 +501,7 @@
       "host": "ii2ocupidjezvgrxsapedqjnjdcjrkuyzqqspuwbqqtx6tahqsq.b32.i2p"
     },
     {
-      "name": "Kor's Node",
+      "name": "Kors Node",
       "kind": "i2p",
       "host": "cknv7n3fnwlpq3uxb466c55d3onfj3wl6yfaqfcalbu5zefxizkq.b32.i2p"
     },

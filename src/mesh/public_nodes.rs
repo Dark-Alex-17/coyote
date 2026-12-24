@@ -3,6 +3,8 @@
 //! Both go through the same cleaning, since the directory is anyone's to submit to: a row
 //! is kept only when its fields agree with its own config snippet and its host is on the
 //! public internet, I2P or Yggdrasil.
+//! A host name that resolves to a private address cannot be caught here without resolving
+//! it, so the step that writes the entry should check the address again where it can.
 //!
 //! Refresh the bundled list from the live directory with
 //! `COYOTE_MESH_PUBLIC_NODES_WRITE=1 cargo test --bin coyote -- --ignored mesh::public_nodes`.
@@ -31,6 +33,8 @@ const BUNDLED: &str = include_str!(concat!(
 const MAX_BODY_BYTES: u64 = 1024 * 1024;
 
 const MAX_NAME_CHARS: usize = 64;
+
+const MAX_NETWORK_NAME_CHARS: usize = 64;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ListSource {
@@ -156,6 +160,7 @@ pub(crate) fn directory_client() -> Result<reqwest::Client> {
     reqwest::ClientBuilder::new()
         .timeout(Duration::from_secs(10))
         .connect_timeout(Duration::from_secs(5))
+        .redirect(reqwest::redirect::Policy::none())
         .build()
         .context("the directory client could not be set up")
 }
@@ -431,7 +436,7 @@ fn cleaned(raw: RawNode) -> Option<Node> {
         .as_deref()
         .or_else(|| config_value(config, "network_name"))
         .map(str::trim)
-        .filter(|value| !value.is_empty() && !value.contains(char::is_control))
+        .filter(|value| is_safe_network_name(value))
         .map(str::to_string);
     let ifac = raw.ifac
         || config_value(config, "network_name").is_some()
@@ -445,6 +450,15 @@ fn cleaned(raw: RawNode) -> Option<Node> {
         network_name,
         ifac,
     })
+}
+
+/// Whether a network name can be written into a config line as it is.
+fn is_safe_network_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= MAX_NETWORK_NAME_CHARS
+        && value
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, ' ' | '-' | '_' | '.'))
 }
 
 /// Whether the row's config snippet, where it names a type, host or port, names the ones
@@ -475,7 +489,8 @@ fn config_value<'a>(config: &'a str, key: &str) -> Option<&'a str> {
 }
 
 /// `raw` lowercased, without IPv6 brackets or a trailing dot, an IPv6 literal in its
-/// canonical form; `None` when it holds anything but name or address characters.
+/// canonical form and an IPv4-mapped one as plain IPv4; `None` when it holds anything but
+/// name or address characters.
 fn normalized_host(raw: &str) -> Option<String> {
     let host = raw.trim();
     let host = host
@@ -488,7 +503,11 @@ fn normalized_host(raw: &str) -> Option<String> {
         return None;
     }
     if host.contains(':') {
-        return host.parse::<Ipv6Addr>().ok().map(|ip| ip.to_string());
+        let ip = host.parse::<Ipv6Addr>().ok()?;
+        return Some(match ip.to_ipv4_mapped() {
+            Some(v4) => v4.to_string(),
+            None => ip.to_string(),
+        });
     }
     Some(host)
 }
@@ -500,6 +519,7 @@ fn network_of(host: &str) -> Option<Network> {
         Ok(IpAddr::V4(ip)) => is_public_v4(ip).then_some(Network::Clearnet),
         Ok(IpAddr::V6(ip)) if is_yggdrasil(ip) => Some(Network::Yggdrasil),
         Ok(IpAddr::V6(ip)) => is_public_v6(ip).then_some(Network::Clearnet),
+        Err(_) if ends_in_a_number(host) => None,
         Err(_) => {
             let local = host == "localhost"
                 || [".onion", ".local", ".localhost", ".internal"]
@@ -514,6 +534,13 @@ fn network_of(host: &str) -> Option<Network> {
             }
         }
     }
+}
+
+/// The WHATWG URL rule for a host that is not a valid dotted quad yet resolves as IPv4:
+/// the system resolver reads `127.1`, `2130706433` and `0x7f.1` as numeric addresses.
+fn ends_in_a_number(host: &str) -> bool {
+    let last = host.rsplit('.').next().unwrap_or_default();
+    last.starts_with("0x") || (!last.is_empty() && last.bytes().all(|b| b.is_ascii_digit()))
 }
 
 fn is_public_v4(ip: Ipv4Addr) -> bool {
@@ -545,7 +572,11 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         return is_public_v4(v4);
     }
     let [first, second, ..] = ip.segments();
-    let reserved = (first & 0xff00) == 0;
+    let embedded = embedded_v4(ip);
+    if !embedded.iter().all(|&v4| is_public_v4(v4)) {
+        return false;
+    }
+    let reserved = (first & 0xff00) == 0 && embedded.is_empty();
     let unique_local = (first & 0xfe00) == 0xfc00;
     let link_local = (first & 0xffc0) == 0xfe80;
     let documentation = first == 0x2001 && second == 0x0db8;
@@ -558,12 +589,40 @@ fn is_public_v6(ip: Ipv6Addr) -> bool {
         || documentation)
 }
 
+/// The IPv4 addresses a NAT64, 6to4 or Teredo address carries, any of which the
+/// traffic may end up at.
+fn embedded_v4(ip: Ipv6Addr) -> Vec<Ipv4Addr> {
+    let bits = ip.to_bits();
+    let v4 = |shift: u32| Ipv4Addr::from_bits((bits >> shift) as u32);
+    match ip.segments() {
+        [0x64, 0xff9b, 0, 0, 0, 0, _, _] => vec![v4(0)],
+        [0x2002, ..] => vec![v4(80)],
+        [0x2001, 0, ..] => vec![v4(64), Ipv4Addr::from_bits(!(bits as u32))],
+        _ => Vec::new(),
+    }
+}
+
 /// `raw` without brackets, which would end a config section header, or control
-/// characters, its whitespace runs collapsed, capped at `MAX_NAME_CHARS`.
+/// characters, its whitespace runs collapsed, capped at `MAX_NAME_CHARS`. Quotes and `#`
+/// go too, since a config header cannot carry them safely, and so do the invisible format
+/// and bidi characters that would make a name read differently from what it is.
 fn cleaned_name(raw: &str) -> Option<String> {
     let kept: String = raw
         .chars()
-        .filter(|&c| !matches!(c, '[' | ']') && (c.is_whitespace() || !c.is_control()))
+        .filter(|&c| {
+            !matches!(
+                c,
+                '[' | ']'
+                    | '"'
+                    | '\''
+                    | '#'
+                    | '\u{200b}'..='\u{200f}'
+                    | '\u{202a}'..='\u{202e}'
+                    | '\u{2060}'..='\u{2064}'
+                    | '\u{2066}'..='\u{2069}'
+                    | '\u{feff}'
+            ) && (c.is_whitespace() || !c.is_control())
+        })
         .collect();
     let collapsed = kept.split_whitespace().collect::<Vec<_>>().join(" ");
     let capped: String = collapsed.chars().take(MAX_NAME_CHARS).collect();
@@ -795,6 +854,17 @@ mod tests {
     }
 
     #[test]
+    fn a_mapped_ipv4_address_is_the_same_address_as_its_plain_form() {
+        let nodes = kept(vec![
+            tcp("Mapped", "::ffff:1.2.3.4", 4242),
+            tcp("Plain", "1.2.3.4", 4242),
+            tcp("Other port", "[::FFFF:1.2.3.4]", 4343),
+        ]);
+        assert_eq!(names(&nodes), ["Mapped", "Other port"]);
+        assert!(nodes.iter().all(|node| node.host == "1.2.3.4"));
+    }
+
+    #[test]
     fn names_lose_brackets_and_control_characters_and_are_capped() {
         assert_eq!(
             cleaned_name("  [[My]]\tnode\u{7}  x "),
@@ -813,6 +883,59 @@ mod tests {
         let second = unique_name(&capped, &mut taken);
         assert_eq!(second.chars().count(), MAX_NAME_CHARS);
         assert!(second.ends_with(" 2"));
+    }
+
+    #[test]
+    fn names_lose_format_characters_quotes_and_hashes() {
+        for c in [
+            '\u{200b}', '\u{200f}', '\u{202a}', '\u{202e}', '\u{2060}', '\u{2064}', '\u{2066}',
+            '\u{2069}', '\u{feff}', '"', '\'', '#',
+        ] {
+            assert_eq!(
+                cleaned_name(&format!("a{c}b")),
+                Some("ab".to_string()),
+                "{c:?}"
+            );
+            assert_eq!(cleaned_name(&format!(" {c}{c} ")), None, "{c:?}");
+        }
+        assert_eq!(
+            cleaned_name("Kor\u{2019}s \"#1\" node"),
+            Some("Kor\u{2019}s 1 node".to_string())
+        );
+    }
+
+    #[test]
+    fn a_network_name_outside_the_safe_characters_is_dropped_but_the_node_kept() {
+        let named = |value: &str| {
+            with(
+                tcp("Named", "a.example.org", 4242),
+                "config",
+                json!(format!(
+                    "type = TCPClientInterface\ntarget_host = a.example.org\ntarget_port = 4242\nnetwork_name = {value}"
+                )),
+            )
+        };
+        let longest = "n".repeat(MAX_NETWORK_NAME_CHARS);
+        for value in ["My net-1_x.y", longest.as_str()] {
+            let nodes = kept(vec![named(value)]);
+            assert_eq!(nodes[0].network_name.as_deref(), Some(value));
+            assert!(nodes[0].ifac);
+        }
+        let overlong = "n".repeat(MAX_NETWORK_NAME_CHARS + 1);
+        for value in [
+            "mesh#1",
+            "a,b",
+            "\"q\"",
+            "'q'",
+            "[x]",
+            "x]",
+            overlong.as_str(),
+        ] {
+            let nodes = kept(vec![named(value)]);
+            assert_eq!(nodes.len(), 1, "{value} dropped the node");
+            assert_eq!(nodes[0].network_name, None, "{value} was kept");
+            assert!(nodes[0].ifac, "{value}");
+        }
     }
 
     #[test]
@@ -846,6 +969,20 @@ mod tests {
             "2001:db8::1",
             "::ffff:10.0.0.1",
             "::ffff:127.0.0.1",
+            "127.1",
+            "2130706433",
+            "0x7f000001",
+            "0X7F000001",
+            "0x7f.1",
+            "10.1",
+            "017700000001",
+            "010.0.0.1",
+            "64:ff9b::a00:1",
+            "64:ff9b::7f00:1",
+            "2002:a00:1::1",
+            "2002:c0a8:101::1",
+            "2001:0:4136:e378:8000:63bf:f5ff:fffe",
+            "2001:0:a00:1:8000:63bf:f7f7:f7f7",
             "localhost",
             "box.local",
             "box.localhost",
@@ -864,8 +1001,15 @@ mod tests {
             ("100.128.0.1", "100.128.0.1"),
             ("2a01:4f8::1", "2a01:4f8::1"),
             ("[2A01:4F8::1]", "2a01:4f8::1"),
-            ("::ffff:8.8.8.8", "::ffff:8.8.8.8"),
+            ("::ffff:8.8.8.8", "8.8.8.8"),
+            ("64:ff9b::808:808", "64:ff9b::808:808"),
+            ("2002:808:808::1", "2002:808:808::1"),
+            (
+                "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
+                "2001:0:4136:e378:8000:63bf:f7f7:f7f7",
+            ),
             ("Rns.Example.ORG.", "rns.example.org"),
+            ("1password.example.com", "1password.example.com"),
         ] {
             let nodes = kept(vec![without(tcp("Node", host, 4242), "config")]);
             assert_eq!(nodes.len(), 1, "{host} was dropped");
@@ -1089,12 +1233,25 @@ mod tests {
         let over_cap = vec![b' '; MAX_BODY_BYTES as usize + 1];
         let unsized_head =
             "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nConnection: close\r\n\r\n";
+        let elsewhere = serve_json(
+            "200 OK",
+            directory(vec![tcp("Elsewhere", "rns.example.org", 4242)]).into_bytes(),
+        )
+        .await;
+        let redirect = serve(
+            format!(
+                "HTTP/1.1 302 Found\r\nLocation: {elsewhere}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            ),
+            Vec::new(),
+        )
+        .await;
         let cases = [
             (closed, "could not be reached"),
             (
                 serve_json("500 Internal Server Error", b"{}".to_vec()).await,
                 "HTTP 500",
             ),
+            (redirect, "HTTP 302"),
             (
                 serve_json("200 OK", b"<html>".to_vec()).await,
                 "cannot read",
