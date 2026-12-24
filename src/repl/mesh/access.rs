@@ -157,16 +157,15 @@ pub(super) async fn knock(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "ask");
-        return Ok(());
+    let args = parse_mutation_args(rest.unwrap_or(""), "access", "ask")?;
+    let target = match args.positional.first() {
+        Some(target) => target.clone(),
+        None => match ask_target(ctx)? {
+            Some(hash) => hash,
+            None => return Ok(()),
+        },
     };
-    let args = parse_mutation_args(rest, "access", "ask")?;
-    let Some(target) = args.positional.first() else {
-        MeshOutput.usage("access", "ask");
-        return Ok(());
-    };
-    let destination = destination_hash(ctx, target)?;
+    let destination = destination_hash(ctx, &target)?;
     let runtime = live(ctx)?;
     let Some(Contact { peer, asked }) = heard_or_asked(
         &runtime,
@@ -244,6 +243,33 @@ pub(super) async fn knock(
     Ok(())
 }
 
+fn ask_target(ctx: &RequestContext) -> Result<Option<String>> {
+    if !can_ask() {
+        MeshOutput.usage("access", "ask");
+        return Ok(None);
+    }
+    let choices = ctx
+        .app
+        .mesh
+        .get()
+        .map(|runtime| {
+            session_choices(
+                &runtime.namer(),
+                &session_standings(&runtime),
+                askable,
+                SystemTime::now(),
+            )
+        })
+        .unwrap_or_default();
+    pick_target(
+        ctx,
+        "access",
+        "ask",
+        "Ask which session to trust you?",
+        choices,
+    )
+}
+
 /// Opens the progress line of `.mesh access ask` and of `.mesh files request`.
 pub(crate) const ASKING_LEAD: &str = "Asking ";
 pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
@@ -314,14 +340,7 @@ pub(super) async fn trust(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "trust");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "trust")?;
-    let Some(arg) = classify_trust(reach, args)? else {
-        MeshOutput.usage("access", "trust");
+    let Some(arg) = access_arg(ctx, &TRUST_PICK, rest, classify_trust)? else {
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -571,14 +590,7 @@ fn prune(
 /// The preview and the write are two store calls, so a change between them shows in the
 /// final line.
 pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "revoke");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "revoke")?;
-    let Some(arg) = classify_untrust(reach, args)? else {
-        MeshOutput.usage("access", "revoke");
+    let Some(arg) = access_arg(ctx, &REVOKE_PICK, rest, classify_untrust)? else {
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -852,14 +864,8 @@ fn unreadable_memory_stores(stores: usize) -> Option<String> {
 /// kept. The remembered attachments, grants and access requests are swept third. The
 /// user's name is read before the sweep, since the sweep erases it.
 pub(super) fn forget(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "forget");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "forget")?;
-    let Some(ForgetArg { target, confirm }) = classify_forget(reach, args)? else {
-        MeshOutput.usage("access", "forget");
+    let Some(ForgetArg { target, confirm }) = access_arg(ctx, &FORGET_PICK, rest, classify_forget)?
+    else {
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -1014,14 +1020,8 @@ pub(crate) const FORGOT_LEAD: &str = "Forgot ";
 pub(crate) const FORGOT_TAIL: &str = ": trust, blocks, requests to be trusted, names, remembered attachments and envoy memory erased; they are a stranger again.";
 
 pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "block");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "block")?;
-    let Some(arg) = classify_block(reach, args, "block")? else {
-        MeshOutput.usage("access", "block");
+    let classify = |reach, args| classify_block(reach, args, "block");
+    let Some(arg) = access_arg(ctx, &BLOCK_PICK, rest, classify)? else {
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -1197,14 +1197,8 @@ fn block_identity(
 }
 
 pub(super) fn unblock(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("access", "unblock");
-        return Ok(());
-    };
-    let (reach, rest) = split_reach(rest);
-    let args = parse_mutation_args(rest, "access", "unblock")?;
-    let Some(arg) = classify_block(reach, args, "unblock")? else {
-        MeshOutput.usage("access", "unblock");
+    let classify = |reach, args| classify_block(reach, args, "unblock");
+    let Some(arg) = access_arg(ctx, &UNBLOCK_PICK, rest, classify)? else {
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -1354,6 +1348,15 @@ enum Reach {
     Session,
 }
 
+impl Reach {
+    fn word(self) -> &'static str {
+        match self {
+            Reach::User => "user",
+            Reach::Session => "session",
+        }
+    }
+}
+
 /// The leading `user` or `session` word of an access verb's arguments, and the rest.
 fn split_reach(rest: &str) -> (Option<Reach>, &str) {
     match split_verb(Some(rest)) {
@@ -1373,6 +1376,377 @@ fn reach_needed(verb: &str, target: &str) -> anyhow::Error {
     anyhow!(
         "Say whom this acts on: `.mesh access {verb} user {target}` covers every session of that user, now and later; `.mesh access {verb} session {target}` that one session."
     )
+}
+
+const PICK_ONE_SESSION: &str = "One session";
+const PICK_EVERY_SESSION: &str = "A user and every session of theirs";
+
+/// How a `.mesh access` verb typed without its target asks for one: `only` is the one
+/// reach the verb takes, and the two filters pick the sessions and the users it offers.
+struct TargetPick {
+    verb: &'static str,
+    title: &'static str,
+    only: Option<Reach>,
+    sessions: fn(&SessionStanding) -> bool,
+    users: fn(&UserStanding) -> bool,
+}
+
+const TRUST_PICK: TargetPick = TargetPick {
+    verb: "trust",
+    title: "Trust",
+    only: None,
+    sessions: |session| session.last_seen.is_some() && !session.trusted,
+    users: |user| !user.trusted_all,
+};
+
+const REVOKE_PICK: TargetPick = TargetPick {
+    verb: "revoke",
+    title: "Revoke",
+    only: None,
+    sessions: |session| session.own_grant,
+    users: |user| user.trusted_all,
+};
+
+const BLOCK_PICK: TargetPick = TargetPick {
+    verb: "block",
+    title: "Block",
+    only: None,
+    sessions: |session| session.last_seen.is_some() && !session.blocked,
+    users: |user| !user.blocked,
+};
+
+const UNBLOCK_PICK: TargetPick = TargetPick {
+    verb: "unblock",
+    title: "Unblock",
+    only: None,
+    sessions: |session| session.blocked,
+    users: |user| user.blocked,
+};
+
+const FORGET_PICK: TargetPick = TargetPick {
+    verb: "forget",
+    title: "Forget",
+    only: Some(Reach::User),
+    sessions: |_| false,
+    users: |_| true,
+};
+
+/// The sessions `.mesh access ask` offers: seen, and neither they nor their user blocked,
+/// which the request would be refused for.
+fn askable(session: &SessionStanding) -> bool {
+    session.last_seen.is_some() && !session.blocked && !session.user_blocked
+}
+
+/// The argument `rest` gives a `.mesh access` verb. With the target left off and a
+/// terminal to ask on, the human picks the reach unless the line or the verb fixes it,
+/// then the target, and the line is read again as `<reach> <hash>` ahead of the flags it
+/// carried, so a trailing flag never takes the hash as its value. `None` once the usage
+/// is printed or a picker is dismissed.
+fn access_arg<T>(
+    ctx: &RequestContext,
+    pick: &TargetPick,
+    rest: Option<&str>,
+    classify: impl Fn(Option<Reach>, MutationArgs) -> Result<Option<T>>,
+) -> Result<Option<T>> {
+    let parse = |rest: &str| -> Result<Option<T>> {
+        let (reach, tail) = split_reach(rest);
+        classify(reach, parse_mutation_args(tail, "access", pick.verb)?)
+    };
+    let rest = rest.unwrap_or("");
+    if let Some(arg) = parse(rest)? {
+        return Ok(Some(arg));
+    }
+    if !can_ask() {
+        MeshOutput.usage("access", pick.verb);
+        return Ok(None);
+    }
+    let Some(runtime) = ctx.app.mesh.get() else {
+        MeshOutput.usage("access", pick.verb);
+        return Ok(None);
+    };
+    let choices_for = |reach| {
+        let namer = runtime.namer();
+        match reach {
+            Reach::Session => session_choices(
+                &namer,
+                &session_standings(&runtime),
+                pick.sessions,
+                SystemTime::now(),
+            ),
+            Reach::User => user_choices(&namer, &user_standings(&runtime), pick.users),
+        }
+    };
+    let (typed, tail) = split_reach(rest);
+    let reach = match (typed, pick.only) {
+        (Some(typed), Some(only)) if typed != only => {
+            MeshOutput.usage("access", pick.verb);
+            return Ok(None);
+        }
+        (Some(reach), _) | (None, Some(reach)) => reach,
+        (None, None)
+            if choices_for(Reach::Session).is_empty() && choices_for(Reach::User).is_empty() =>
+        {
+            MeshOutput.usage("access", pick.verb);
+            return Ok(None);
+        }
+        (None, None) => match pick_reach(ctx, pick)? {
+            Some(reach) => reach,
+            None => return Ok(None),
+        },
+    };
+    let question = format!("{} which {}?", pick.title, reach.word());
+    let Some(hash) = pick_target(ctx, "access", pick.verb, &question, choices_for(reach))? else {
+        return Ok(None);
+    };
+    parse(&format!("{} {hash} {tail}", reach.word()))
+}
+
+fn pick_reach(ctx: &RequestContext, pick: &TargetPick) -> Result<Option<Reach>> {
+    let question = format!("{} whom?", pick.title);
+    let choice = pick_one(
+        ctx.prompter.as_ref(),
+        Pick {
+            group: "access",
+            verb: pick.verb,
+            question: &question,
+            options: [PICK_ONE_SESSION, PICK_EVERY_SESSION]
+                .map(str::to_string)
+                .to_vec(),
+            help: None,
+        },
+    )?;
+    Ok(choice.map(|choice| {
+        if choice == PICK_EVERY_SESSION {
+            Reach::User
+        } else {
+            Reach::Session
+        }
+    }))
+}
+
+/// Asks which of `choices`, each a label and the full hash it stands for, a verb typed
+/// without its target acts on, and returns the hash. With nothing to offer the usage is
+/// printed instead; Esc is `None` as well.
+pub(super) fn pick_target(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    question: &str,
+    choices: Vec<(String, String)>,
+) -> Result<Option<String>> {
+    if choices.is_empty() {
+        MeshOutput.usage(group, verb);
+        return Ok(None);
+    }
+    let pick = Pick {
+        group,
+        verb,
+        question,
+        options: choices.iter().map(|(label, _)| label.clone()).collect(),
+        help: None,
+    };
+    let Some(label) = pick_one(ctx.prompter.as_ref(), pick)? else {
+        return Ok(None);
+    };
+    Ok(choices
+        .into_iter()
+        .find(|(offered, _)| *offered == label)
+        .map(|(_, hash)| hash))
+}
+
+/// A session a picker may offer, with what the trust list holds of it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct SessionStanding {
+    pub(super) identity: Option<String>,
+    pub(super) destination: String,
+    /// When its peer row was last seen; `None` for a session only the trust list holds.
+    pub(super) last_seen: Option<SystemTime>,
+    /// Whether it may reach you, by its own grant or by its user's.
+    pub(super) trusted: bool,
+    /// Whether its own grant stands, the one `.mesh access revoke session` takes back.
+    pub(super) own_grant: bool,
+    pub(super) blocked: bool,
+    pub(super) user_blocked: bool,
+}
+
+/// A user a picker may offer, with what the trust list holds of them.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct UserStanding {
+    pub(super) identity: String,
+    pub(super) trusted_all: bool,
+    pub(super) blocked: bool,
+}
+
+/// Every session seen, then every one only the trust list holds.
+pub(super) fn session_standings(runtime: &MeshRuntime) -> Vec<SessionStanding> {
+    let store = runtime.trust();
+    let records: Vec<TrustRecord> = store
+        .records()
+        .into_iter()
+        .filter(|record| record.tier == Tier::Destination)
+        .collect();
+    let mut sessions: Vec<(Option<String>, String, Option<SystemTime>)> = runtime
+        .listed_peers()
+        .into_iter()
+        .map(|peer| {
+            (
+                Some(peer.identity_hash),
+                peer.destination_hash,
+                Some(peer.last_seen),
+            )
+        })
+        .collect();
+    for record in &records {
+        if !sessions
+            .iter()
+            .any(|(_, destination, _)| same_hash(destination, &record.hash))
+        {
+            sessions.push((record.identity.clone(), record.hash.clone(), None));
+        }
+    }
+    sessions
+        .into_iter()
+        .map(|(identity, destination, last_seen)| {
+            let user = identity.as_deref().unwrap_or_default();
+            let record = records
+                .iter()
+                .find(|record| same_hash(&record.hash, &destination));
+            SessionStanding {
+                trusted: store.authorize(user, &destination).decision == Decision::Allow,
+                own_grant: record.is_some_and(|record| !record.denied),
+                blocked: record.is_some_and(|record| record.denied),
+                user_blocked: store.is_blocked_identity(user),
+                identity,
+                destination,
+                last_seen,
+            }
+        })
+        .collect()
+}
+
+/// Every user known: by a session whose user is proven, a record of their own, or a block.
+pub(super) fn user_standings(runtime: &MeshRuntime) -> Vec<UserStanding> {
+    let store = runtime.trust();
+    let mut identities: Vec<String> = runtime
+        .known_sessions()
+        .into_iter()
+        .map(|(identity, _)| identity)
+        .collect();
+    identities.extend(
+        store
+            .records()
+            .into_iter()
+            .filter(|record| record.tier == Tier::Identity)
+            .map(|record| record.hash),
+    );
+    identities.extend(store.blocked().into_iter().map(|record| record.hash));
+    identities.sort_unstable();
+    identities.dedup();
+    identities
+        .into_iter()
+        .map(|identity| UserStanding {
+            trusted_all: grants_all(&store, &identity),
+            blocked: store.is_blocked_identity(&identity),
+            identity,
+        })
+        .collect()
+}
+
+/// The sessions of `sessions` that `offered` keeps, newest first, each labelled
+/// `<user> / <session> (<short session address>)` with when it was seen. Yours never.
+pub(super) fn session_choices(
+    namer: &Namer,
+    sessions: &[SessionStanding],
+    offered: impl Fn(&SessionStanding) -> bool,
+    now: SystemTime,
+) -> Vec<(String, String)> {
+    let mut kept: Vec<&SessionStanding> = sessions
+        .iter()
+        .filter(|session| {
+            let yours = session
+                .identity
+                .as_deref()
+                .is_some_and(|identity| namer.is_you(identity))
+                || namer.own_session(&session.destination).is_some();
+            offered(session) && !yours
+        })
+        .collect();
+    kept.sort_by_key(|session| std::cmp::Reverse(session.last_seen));
+    distinct_labels(
+        kept.into_iter()
+            .map(|session| {
+                let seen = session.last_seen.map_or_else(
+                    || "not seen this run".to_string(),
+                    |then| format!("seen {}", age_text(now, then)),
+                );
+                let label = format!(
+                    "{} ({}), {seen}",
+                    namer.who(session.identity.as_deref(), &session.destination),
+                    short(&session.destination)
+                );
+                (label, session.destination.clone())
+            })
+            .collect(),
+    )
+}
+
+/// The users of `users` that `offered` keeps, labelled `<user> (<short user ID>)` and in
+/// label order. You never.
+pub(super) fn user_choices(
+    namer: &Namer,
+    users: &[UserStanding],
+    offered: impl Fn(&UserStanding) -> bool,
+) -> Vec<(String, String)> {
+    let mut choices: Vec<(String, String)> = users
+        .iter()
+        .filter(|user| offered(user) && !namer.is_you(&user.identity))
+        .map(|user| {
+            let label = format!(
+                "{} ({})",
+                namer.user(Some(&user.identity)),
+                short(&user.identity)
+            );
+            (label, user.identity.clone())
+        })
+        .collect();
+    choices.sort();
+    distinct_labels(choices)
+}
+
+/// What `.mesh people info` offers: the sessions seen, newest first, then the users known.
+pub(super) fn info_choices(
+    namer: &Namer,
+    sessions: &[SessionStanding],
+    users: &[UserStanding],
+    now: SystemTime,
+) -> Vec<(String, String)> {
+    let mut choices = session_choices(namer, sessions, |session| session.last_seen.is_some(), now);
+    choices.extend(user_choices(namer, users, |_| true));
+    choices
+}
+
+/// The picked label is the only way back to its hash, so a label two choices share gets
+/// each one's full hash added.
+fn distinct_labels(choices: Vec<(String, String)>) -> Vec<(String, String)> {
+    let shared = |label: &str| {
+        choices
+            .iter()
+            .filter(|(other, _)| other.as_str() == label)
+            .count()
+            > 1
+    };
+    let marked: Vec<bool> = choices.iter().map(|(label, _)| shared(label)).collect();
+    choices
+        .into_iter()
+        .zip(marked)
+        .map(|((label, hash), shared)| {
+            if shared {
+                (format!("{label} {hash}"), hash)
+            } else {
+                (label, hash)
+            }
+        })
+        .collect()
 }
 
 /// The address of a user and, when it named one of their sessions instead, that
@@ -1556,11 +1930,7 @@ fn classify_untrust(reach: Option<Reach>, args: MutationArgs) -> Result<Option<U
             return Err(unexpected(target, "access", "revoke"));
         }
         if let Some(reach) = reach {
-            let word = match reach {
-                Reach::User => "user",
-                Reach::Session => "session",
-            };
-            return Err(unexpected(word, "access", "revoke"));
+            return Err(unexpected(reach.word(), "access", "revoke"));
         }
         if args.dry_run && args.confirm.is_some() {
             return Err(unexpected("--dry-run", "access", "revoke"));

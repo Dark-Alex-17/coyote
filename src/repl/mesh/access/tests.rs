@@ -1,6 +1,6 @@
 use super::*;
 use crate::repl::mesh::tests::{
-    KNOCKS_SNAPSHOT, fixed_now, knock, table_footer, table_header, table_rows,
+    KNOCKS_SNAPSHOT, fixed_now, knock, snapshot_namer, table_footer, table_header, table_rows,
 };
 use std::time::Duration;
 
@@ -317,4 +317,189 @@ fn knock_listing_shows_drops_under_the_empty_cache_sentence() {
         render_knocks(&Namer::default(), &[], now, &dropped).plain(),
         "No requests to be trusted. A session that asks you to trust it appears here.\n2 request(s) from abababab dropped in the last 10 min (rate limit; next accepted in 1m); none of their requests is on file"
     );
+}
+
+fn standing(
+    identity: Option<&str>,
+    destination: &str,
+    last_seen: Option<SystemTime>,
+) -> SessionStanding {
+    SessionStanding {
+        identity: identity.map(str::to_string),
+        destination: destination.to_string(),
+        last_seen,
+        trusted: false,
+        own_grant: false,
+        blocked: false,
+        user_blocked: false,
+    }
+}
+
+fn stranger(identity: &str) -> UserStanding {
+    UserStanding {
+        identity: identity.to_string(),
+        trusted_all: false,
+        blocked: false,
+    }
+}
+
+/// Each session reads `<user> / <session> (<short session address>)` and when it was
+/// seen, newest first, one with no peer row last; your own sessions are never offered.
+#[test]
+fn session_choices_label_the_sessions_newest_first_without_yours() {
+    let now = fixed_now();
+    let coworker_session = "1a2b3c4d".repeat(4);
+    let sessions = [
+        standing(
+            Some(&"9f8e7d6c".repeat(4)),
+            &coworker_session,
+            Some(now - Duration::from_secs(120)),
+        ),
+        standing(None, &"56".repeat(16), None),
+        standing(
+            Some(&"34".repeat(16)),
+            &"12".repeat(16),
+            Some(now - Duration::from_secs(5)),
+        ),
+        standing(Some(&"8b9c0d1e".repeat(4)), &"78".repeat(16), Some(now)),
+        standing(None, &"6a7b8c9d".repeat(4), Some(now)),
+    ];
+    assert_eq!(
+        session_choices(&snapshot_namer(), &sessions, |_| true, now),
+        [
+            (
+                "34343434 / 12121212 (12121212), seen 5s ago".to_string(),
+                "12".repeat(16)
+            ),
+            (
+                "Coworker A / review (1a2b3c4d), seen 2m ago".to_string(),
+                coworker_session
+            ),
+            (
+                "unnamed / 56565656 (56565656), not seen this run".to_string(),
+                "56".repeat(16)
+            ),
+        ]
+    );
+}
+
+/// Users read `<user> (<short user ID>)` in label order; you are never offered.
+#[test]
+fn user_choices_label_the_users_in_order_without_you() {
+    let users = [
+        stranger(&"9f8e7d6c".repeat(4)),
+        stranger(&"8b9c0d1e".repeat(4)),
+        stranger(&"4a5b6c7d".repeat(4)),
+    ];
+    assert_eq!(
+        user_choices(&snapshot_namer(), &users, |_| true),
+        [
+            ("Bob (4a5b6c7d)".to_string(), "4a5b6c7d".repeat(4)),
+            ("Coworker A (9f8e7d6c)".to_string(), "9f8e7d6c".repeat(4)),
+        ]
+    );
+}
+
+/// Two choices that would read alike each carry their full hash, so the pick maps back.
+#[test]
+fn choices_that_read_alike_carry_their_full_hash() {
+    let first = format!("{}{}", "ab".repeat(4), "01".repeat(12));
+    let second = format!("{}{}", "ab".repeat(4), "02".repeat(12));
+    let users = [
+        stranger(&first),
+        stranger(&second),
+        stranger(&"cd".repeat(16)),
+    ];
+    assert_eq!(
+        user_choices(&Namer::default(), &users, |_| true),
+        [
+            (format!("abababab (abababab) {first}"), first.clone()),
+            (format!("abababab (abababab) {second}"), second.clone()),
+            ("cdcdcdcd (cdcdcdcd)".to_string(), "cd".repeat(16)),
+        ]
+    );
+}
+
+/// Each verb offers the sessions and users it can act on: trust the ones not trusted
+/// yet, revoke the granted ones, block the ones not blocked, unblock the blocked ones,
+/// forget any user, and ask a seen session that neither it nor its user is blocked.
+#[test]
+fn each_verb_offers_what_it_can_act_on() {
+    let now = fixed_now();
+    let seen = Some(now - Duration::from_secs(60));
+    let session =
+        |hex: &str, last_seen| standing(Some(&"0f".repeat(16)), &hex.repeat(16), last_seen);
+    let sessions = [
+        session("11", seen),
+        SessionStanding {
+            trusted: true,
+            ..session("22", seen)
+        },
+        SessionStanding {
+            trusted: true,
+            own_grant: true,
+            ..session("33", seen)
+        },
+        SessionStanding {
+            trusted: true,
+            own_grant: true,
+            ..session("44", None)
+        },
+        SessionStanding {
+            blocked: true,
+            ..session("55", seen)
+        },
+        SessionStanding {
+            blocked: true,
+            ..session("66", None)
+        },
+        SessionStanding {
+            user_blocked: true,
+            ..session("77", seen)
+        },
+        session("88", None),
+    ];
+    let offered_sessions = |offered: fn(&SessionStanding) -> bool| -> Vec<String> {
+        session_choices(&Namer::default(), &sessions, offered, now)
+            .into_iter()
+            .map(|(_, hash)| hash[..2].to_string())
+            .collect()
+    };
+    assert_eq!(offered_sessions(TRUST_PICK.sessions), ["11", "55", "77"]);
+    assert_eq!(offered_sessions(REVOKE_PICK.sessions), ["33", "44"]);
+    assert_eq!(
+        offered_sessions(BLOCK_PICK.sessions),
+        ["11", "22", "33", "77"]
+    );
+    assert_eq!(offered_sessions(UNBLOCK_PICK.sessions), ["55", "66"]);
+    assert!(offered_sessions(FORGET_PICK.sessions).is_empty());
+    assert_eq!(offered_sessions(askable), ["11", "22", "33"]);
+
+    let users = [
+        stranger(&"a1".repeat(16)),
+        UserStanding {
+            trusted_all: true,
+            ..stranger(&"b2".repeat(16))
+        },
+        UserStanding {
+            blocked: true,
+            ..stranger(&"c3".repeat(16))
+        },
+    ];
+    let offered_users = |offered: fn(&UserStanding) -> bool| -> Vec<String> {
+        user_choices(&Namer::default(), &users, offered)
+            .into_iter()
+            .map(|(_, hash)| hash[..2].to_string())
+            .collect()
+    };
+    assert_eq!(offered_users(TRUST_PICK.users), ["a1", "c3"]);
+    assert_eq!(offered_users(REVOKE_PICK.users), ["b2"]);
+    assert_eq!(offered_users(BLOCK_PICK.users), ["a1", "b2"]);
+    assert_eq!(offered_users(UNBLOCK_PICK.users), ["c3"]);
+    assert_eq!(offered_users(FORGET_PICK.users), ["a1", "b2", "c3"]);
+
+    assert_eq!(FORGET_PICK.only, Some(Reach::User));
+    for pick in [&TRUST_PICK, &REVOKE_PICK, &BLOCK_PICK, &UNBLOCK_PICK] {
+        assert_eq!(pick.only, None, "{}", pick.verb);
+    }
 }

@@ -928,3 +928,57 @@ fn peer_detail_covers_a_peer_a_knocker_and_both() {
         "{text}"
     );
 }
+
+/// `.mesh people info` offers the sessions seen, newest first, then every user known;
+/// a session only the trust list holds is not offered, and neither are you.
+#[test]
+fn info_offers_the_sessions_seen_then_the_users_known() {
+    let now = fixed_now();
+    let session = |identity: &str, destination: &str, last_seen| SessionStanding {
+        identity: Some(identity.to_string()),
+        destination: destination.to_string(),
+        last_seen,
+        trusted: false,
+        own_grant: true,
+        blocked: false,
+        user_blocked: false,
+    };
+    let user = |identity: &str, blocked| UserStanding {
+        identity: identity.to_string(),
+        trusted_all: false,
+        blocked,
+    };
+    let sessions = [
+        session(
+            &"34".repeat(16),
+            &"12".repeat(16),
+            Some(now - Duration::from_secs(600)),
+        ),
+        session(&"34".repeat(16), &"56".repeat(16), None),
+        session(
+            &"9f8e7d6c".repeat(4),
+            &"1a2b3c4d".repeat(4),
+            Some(now - Duration::from_secs(3)),
+        ),
+    ];
+    let users = [
+        user(&"9f8e7d6c".repeat(4), false),
+        user(&"34".repeat(16), true),
+        user(&"8b9c0d1e".repeat(4), false),
+    ];
+    assert_eq!(
+        info_choices(&snapshot_namer(), &sessions, &users, now),
+        [
+            (
+                "Coworker A / review (1a2b3c4d), seen 3s ago".to_string(),
+                "1a2b3c4d".repeat(4)
+            ),
+            (
+                "34343434 / 12121212 (12121212), seen 10m ago".to_string(),
+                "12".repeat(16)
+            ),
+            ("34343434 (34343434)".to_string(), "34".repeat(16)),
+            ("Coworker A (9f8e7d6c)".to_string(), "9f8e7d6c".repeat(4)),
+        ]
+    );
+}

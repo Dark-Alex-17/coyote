@@ -368,12 +368,15 @@ pub(super) async fn info(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("people", "info");
-        return Ok(());
+    let token = match rest {
+        Some(rest) => rest.trim().to_string(),
+        None => match info_target(ctx)? {
+            Some(hash) => hash,
+            None => return Ok(()),
+        },
     };
+    let token = token.as_str();
     let runtime = live(ctx)?;
-    let token = rest.trim();
     if !token.contains('/')
         && let Ok(PeopleSubject::User(identity)) = people_subject(ctx, &runtime, token)
     {
@@ -451,6 +454,33 @@ pub(super) async fn info(
         );
     }
     Ok(())
+}
+
+fn info_target(ctx: &RequestContext) -> Result<Option<String>> {
+    if !can_ask() {
+        MeshOutput.usage("people", "info");
+        return Ok(None);
+    }
+    let choices = ctx
+        .app
+        .mesh
+        .get()
+        .map(|runtime| {
+            info_choices(
+                &runtime.namer(),
+                &session_standings(&runtime),
+                &user_standings(&runtime),
+                SystemTime::now(),
+            )
+        })
+        .unwrap_or_default();
+    pick_target(
+        ctx,
+        "people",
+        "info",
+        "Show which session or user?",
+        choices,
+    )
 }
 
 /// Only a single unquoted word names a peer; anything `classify_status` reads as this

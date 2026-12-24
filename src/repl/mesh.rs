@@ -8867,6 +8867,8 @@ mod tests {
             use rns_transport::iface::tcp_server::TcpServer;
             use std::sync::atomic::{AtomicUsize, Ordering};
 
+            mod picker_wiring;
+
             /// (destination, identity, name hash) of a freshly minted peer. Trusting verifies
             /// identity + name hash -> destination, so the destination is derived for real.
             fn announced_peer() -> (String, String, String) {
@@ -15936,7 +15938,7 @@ mod tests {
                 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-knock-teaching");
-                let _script = prompt_script::install(&[]);
+                let _script = prompt_script::install_non_interactive();
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-teaching").await;
@@ -17243,15 +17245,15 @@ mod tests {
                 });
             }
 
-            /// With a node running, each bare trust verb is still help: no error, no
-            /// prompt, no change to the trust file, and the revoke, block and forget help
-            /// each say what sets that verb apart.
+            /// With a node running but no terminal, each bare trust verb is still help: no
+            /// error, no prompt, no change to the trust file, and the revoke, block and
+            /// forget help each say what sets that verb apart.
             #[test]
             #[serial]
             fn bare_trust_verbs_while_on_print_help_and_touch_nothing() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-bare-trust-on");
                 let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let _script = prompt_script::install_non_interactive();
                 run_async(async {
                     let started = started_runtime("repl-mesh-bare-trust-on").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
