@@ -319,6 +319,25 @@ fn under_the_tui_the_prompter_asks_the_pick() {
 }
 
 #[test]
+#[serial_test::serial]
+fn a_verb_can_ask_only_on_a_terminal_or_under_the_tui() {
+    assert!(
+        !can_ask(),
+        "a test never asks on the terminal it was started from"
+    );
+    {
+        let _script = prompt_script::install_picks(&[]);
+        assert!(can_ask());
+    }
+    {
+        let _script = prompt_script::install_non_interactive();
+        assert!(!can_ask());
+    }
+    let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+    assert!(can_ask());
+}
+
+#[test]
 fn colour_needs_a_terminal_and_no_opt_out() {
     assert!(colour_allowed(true, false));
     assert!(!colour_allowed(true, true));

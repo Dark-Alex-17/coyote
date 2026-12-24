@@ -133,6 +133,55 @@ fn trust_argument_shapes_are_classified() {
     ));
 }
 
+fn walk_who() -> Who {
+    Who {
+        user: "80d38ac4".to_string(),
+        session: "632c065c".to_string(),
+    }
+}
+
+/// A nameless request reads `(no name, <age>)` with one pair of brackets; a named one
+/// shows the name in their place.
+#[test]
+fn the_walk_question_names_a_nameless_session_with_one_pair_of_brackets() {
+    let now = fixed_now();
+    let nameless = knock(None, Some("hi"), "2026-09-21T14:15:12Z");
+    assert_eq!(
+        knock_question(&walk_who(), &nameless, 1, now),
+        "Request to be trusted from 80d38ac4 / 632c065c (no name, 8s ago)"
+    );
+    let named = knock(Some("Bea"), Some("hi"), "2026-09-21T14:15:12Z");
+    assert_eq!(
+        knock_question(&walk_who(), &named, 2, now),
+        "2 requests to be trusted from 80d38ac4 / 632c065c (Bea, newest 8s ago)"
+    );
+    let text = render_knocks(&Namer::default(), &[nameless], now, &[]).plain();
+    assert!(text.contains("(no name)"), "{text}");
+}
+
+/// The walk's trust help says what `.mesh access trust session` says, including the
+/// lifted block for a blocked session.
+#[test]
+fn the_walk_help_says_trusting_lifts_a_block_as_the_trust_verb_does() {
+    let who = walk_who();
+    let record = knock(None, Some("let me in"), "2026-09-21T14:15:12Z");
+    let plain = trust_session_disclosure(&who, false);
+    let lifting = trust_session_disclosure(&who, true);
+    assert_eq!(
+        plain,
+        "This trusts 80d38ac4 / 632c065c: that session can message you, ask your envoy and fetch the files you share."
+    );
+    assert_eq!(lifting, format!("{plain} This also lifts the block on it."));
+
+    let help = knock_help(&who, &record, true);
+    assert!(help.contains(&lifting), "{help}");
+    assert!(help.contains("Intro: \"let me in\""), "{help}");
+    let help = knock_help(&who, &record, false);
+    assert!(help.contains(&plain), "{help}");
+    assert!(!help.contains("lifts the block"), "{help}");
+    assert!(!help.to_lowercase().contains("knock"), "{help}");
+}
+
 /// The whole `.mesh access requests` text for two cached knocks and one identity's dropped knocks.
 #[test]
 fn knocks_table_snapshot() {
