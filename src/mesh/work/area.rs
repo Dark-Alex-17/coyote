@@ -4,6 +4,7 @@
 //! can stay inside the identity's area without following a link out of it.
 
 use crate::mesh::fsio::read_capped_nofollow;
+use crate::mesh::redact_hashes;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_SEGMENTS, WirePath};
 use crate::mesh::work::isolation::WorkSessionKey;
 
@@ -166,7 +167,10 @@ impl WorkArea {
             let entries = match fs::read_dir(&dir) {
                 Ok(entries) => entries,
                 Err(err) => {
-                    debug!("A work area directory was not walked: {}", err.kind());
+                    debug!(
+                        "A work area directory was not walked: {}",
+                        redact_hashes(&err.kind().to_string())
+                    );
                     continue;
                 }
             };
@@ -209,7 +213,10 @@ impl WorkArea {
                             path,
                             bytes: bytes.len() as u64,
                         }),
-                        Err(err) => debug!("A work output was not collected: {err}"),
+                        Err(err) => debug!(
+                            "A work output was not collected: {}",
+                            redact_hashes(&err.to_string())
+                        ),
                     }
                 }
             }
@@ -624,7 +631,7 @@ mod tests {
         let root = Path::new(env!("CARGO_MANIFEST_DIR"));
         let hits = production_hits(
             &[&root.join("src").join("mesh").join("work")],
-            concat!("coyote", "-work-"),
+            concat!("coy", "ote-work-"),
         );
         assert_eq!(hits.len(), 1, "{hits:?}");
         assert_eq!(hits[0].0, "src/mesh/work/isolation.rs");
