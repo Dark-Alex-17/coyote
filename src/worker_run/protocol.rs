@@ -2,14 +2,6 @@
 //! runs it: the run plan read from stdin, the run outcome left in a file, and the
 //! arguments that select the stage.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker-run stages and the runs bridge use the protocol"
-    )
-)]
-
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::RUN_STATE_DIR;
 use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
@@ -174,6 +166,13 @@ fn from_versioned_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolE
     serde_json::from_slice(bytes).map_err(ProtocolError::Malformed)
 }
 
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until the launch stage reads the run plan"
+    )
+)]
 impl RunPlan {
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, ProtocolError> {
         from_versioned_json(bytes)
@@ -184,6 +183,10 @@ impl RunPlan {
     }
 }
 
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the host reads the run outcome")
+)]
 impl RunOutcome {
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, ProtocolError> {
         from_versioned_json(bytes)
@@ -204,6 +207,10 @@ impl RunOutcome {
 }
 
 /// Where a task's outcome lives, relative to the session directory.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the host reads the run outcome")
+)]
 pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
     Path::new(RUN_STATE_DIR)
         .join(task.as_str())
@@ -265,20 +272,33 @@ impl WorkerRunStage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkerRunInvocation {
     pub(crate) stage: WorkerRunStage,
-    pub(crate) task: WorkerTaskId,
-    pub(crate) isolation: Isolation,
+    /// Set for launch and exec, never for probe, which runs no task.
+    pub(crate) task: Option<WorkerTaskId>,
+    pub(crate) isolation: Option<Isolation>,
 }
 
 impl WorkerRunInvocation {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until the runs side writes a worker-run argv"
+        )
+    )]
     pub(crate) fn to_argv(&self) -> Vec<OsString> {
-        let mut argv = vec![
-            OsString::from(format!("{RUN_FLAG}={}", self.stage.as_str())),
-            OsString::from(TASK_FLAG),
-            OsString::from(self.task.as_str()),
-        ];
+        let mut argv = vec![OsString::from(format!(
+            "{RUN_FLAG}={}",
+            self.stage.as_str()
+        ))];
+        if let Some(task) = &self.task {
+            argv.extend([TASK_FLAG.into(), task.as_str().into()]);
+        }
         match &self.isolation {
-            Isolation::Box(name) => argv.extend([BOX_FLAG.into(), name.as_str().into()]),
-            Isolation::Local(dir) => argv.extend([LOCAL_FLAG.into(), dir.clone().into_os_string()]),
+            Some(Isolation::Box(name)) => argv.extend([BOX_FLAG.into(), name.as_str().into()]),
+            Some(Isolation::Local(dir)) => {
+                argv.extend([LOCAL_FLAG.into(), dir.clone().into_os_string()])
+            }
+            None => {}
         }
         argv
     }
@@ -339,9 +359,18 @@ impl WorkerRunInvocation {
             }
         }
         let stage = stage.ok_or_else(|| anyhow!("{RUN_FLAG}=<stage> is missing."))?;
-        let task = task.ok_or_else(|| anyhow!("{TASK_FLAG} <id> is missing."))?;
-        let isolation =
-            isolation.ok_or_else(|| anyhow!("One of {BOX_FLAG} or {LOCAL_FLAG} is missing."))?;
+        if stage == WorkerRunStage::Probe {
+            if task.is_some() || isolation.is_some() {
+                bail!("{RUN_FLAG}=probe runs no task, so it takes no other argument.");
+            }
+        } else {
+            if task.is_none() {
+                bail!("{TASK_FLAG} <id> is missing.");
+            }
+            if isolation.is_none() {
+                bail!("One of {BOX_FLAG} or {LOCAL_FLAG} is missing.");
+            }
+        }
         Ok(Some(Self {
             stage,
             task,
@@ -352,7 +381,7 @@ impl WorkerRunInvocation {
 
 /// `--worker` alone is a different flag, so only the exact names, or a name followed by
 /// `=`, count.
-fn is_worker_flag(arg: &OsStr) -> bool {
+pub(crate) fn is_worker_flag(arg: &OsStr) -> bool {
     [RUN_FLAG, TASK_FLAG, BOX_FLAG, LOCAL_FLAG]
         .into_iter()
         .any(|flag| arg == flag || has_value_suffix(arg, flag))
@@ -458,11 +487,7 @@ mod tests {
     fn argv_round_trips_for_every_stage_and_isolation() {
         for id in ["01J9.task-1_b", "--abc", "-", "---", "--worker-box"] {
             let task = WorkerTaskId::parse(id).unwrap();
-            for stage in [
-                WorkerRunStage::Launch,
-                WorkerRunStage::Exec,
-                WorkerRunStage::Probe,
-            ] {
+            for stage in [WorkerRunStage::Launch, WorkerRunStage::Exec] {
                 assert_eq!(WorkerRunStage::parse(stage.as_str()).unwrap(), stage);
                 for isolation in [
                     Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
@@ -470,8 +495,8 @@ mod tests {
                 ] {
                     let inv = WorkerRunInvocation {
                         stage,
-                        task: task.clone(),
-                        isolation,
+                        task: Some(task.clone()),
+                        isolation: Some(isolation),
                     };
                     assert_eq!(
                         WorkerRunInvocation::parse(&inv.to_argv()).unwrap(),
@@ -480,14 +505,27 @@ mod tests {
                 }
             }
         }
+        let probe = WorkerRunInvocation {
+            stage: WorkerRunStage::Probe,
+            task: None,
+            isolation: None,
+        };
+        assert_eq!(
+            WorkerRunStage::parse(probe.stage.as_str()).unwrap(),
+            probe.stage
+        );
+        assert_eq!(
+            WorkerRunInvocation::parse(&probe.to_argv()).unwrap(),
+            Some(probe)
+        );
     }
 
     #[test]
     fn to_argv_writes_the_stage_with_equals_and_values_as_separate_arguments() {
         let inv = WorkerRunInvocation {
             stage: WorkerRunStage::Exec,
-            task: WorkerTaskId::parse("t1").unwrap(),
-            isolation: Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+            task: Some(WorkerTaskId::parse("t1").unwrap()),
+            isolation: Some(Isolation::Box(WorkerBoxName::parse(BOX).unwrap())),
         };
         assert_eq!(
             inv.to_argv(),
@@ -502,18 +540,50 @@ mod tests {
     }
 
     #[test]
+    fn to_argv_writes_only_the_stage_for_a_probe() {
+        let probe = WorkerRunInvocation {
+            stage: WorkerRunStage::Probe,
+            task: None,
+            isolation: None,
+        };
+        assert_eq!(probe.to_argv(), os(&["--worker-run=probe"]));
+    }
+
+    #[test]
     fn parse_accepts_the_arguments_in_any_order() {
         let parsed = WorkerRunInvocation::parse(&os(&[
             "--worker-box",
             BOX,
             "--worker-task",
             "t1",
-            "--worker-run=probe",
+            "--worker-run=launch",
         ]))
         .unwrap()
         .unwrap();
-        assert_eq!(parsed.stage, WorkerRunStage::Probe);
-        assert_eq!(parsed.task.as_str(), "t1");
+        assert_eq!(parsed.stage, WorkerRunStage::Launch);
+        assert_eq!(parsed.task.unwrap().as_str(), "t1");
+    }
+
+    #[test]
+    fn parse_refuses_a_probe_that_names_a_task_or_an_isolation() {
+        let local = state_dir().into_os_string().into_string().unwrap();
+        for args in [
+            &["--worker-run=probe", "--worker-task", "t1"][..],
+            &["--worker-run=probe", "--worker-box", BOX],
+            &["--worker-run=probe", "--worker-local", &local],
+            &[
+                "--worker-task",
+                "t1",
+                "--worker-box",
+                BOX,
+                "--worker-run=probe",
+            ],
+        ] {
+            let err = WorkerRunInvocation::parse(&os(args))
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains("takes no other argument"), "{args:?}: {err}");
+        }
     }
 
     #[cfg(unix)]
@@ -523,8 +593,8 @@ mod tests {
         let dir = PathBuf::from(OsString::from_vec(b"/tmp/st\xffate".to_vec()));
         let inv = WorkerRunInvocation {
             stage: WorkerRunStage::Launch,
-            task: WorkerTaskId::parse("t1").unwrap(),
-            isolation: Isolation::Local(dir),
+            task: Some(WorkerTaskId::parse("t1").unwrap()),
+            isolation: Some(Isolation::Local(dir)),
         };
         assert_eq!(
             WorkerRunInvocation::parse(&inv.to_argv()).unwrap(),
@@ -589,6 +659,8 @@ mod tests {
                 "missing isolation",
             ),
             (&["--worker-run=exec", "--worker-box", BOX], "missing task"),
+            (&["--worker-run=launch"], "launch alone"),
+            (&["--worker-run=exec"], "exec alone"),
             (
                 &["--worker-task", "t1", "--worker-box", BOX],
                 "missing stage",

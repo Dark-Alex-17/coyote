@@ -1420,9 +1420,9 @@ mod tests {
         );
         assert_eq!(
             main.matches("exit_process(").count(),
-            4,
-            "the run() error exit, the shell-execute exit, the runs command exit and the \
-             worker exit must go through exit_process"
+            5,
+            "the run() error exit, the shell-execute exit, the runs command exit, the \
+             worker exit and the usage-error exit must go through exit_process"
         );
         assert_eq!(
             main.matches("process::exit(").count(),
