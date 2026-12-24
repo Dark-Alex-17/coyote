@@ -10,12 +10,34 @@ use crate::sandbox::worker_box::{self, KillOutcome, ProbeOutcome};
 use anyhow::{Context, Result};
 use log::{debug, warn};
 use std::collections::HashSet;
+use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 /// Where a running task's in-box process writes its pid, in the task's run state dir.
 const PIDFILE_NAME: &str = "pid";
+
+/// The box's probe found no usable run protocol, so no retry helps until its image or
+/// kit changes. Prepare and probe I/O failures stay untyped, so a downcast tells them apart.
+#[derive(Debug)]
+pub(crate) struct BoxNotReady {
+    name: WorkerBoxName,
+    hint: String,
+}
+
+impl fmt::Display for BoxNotReady {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "Worker box '{}' cannot run work: {}",
+            self.name.as_str(),
+            self.hint
+        )
+    }
+}
+
+impl std::error::Error for BoxNotReady {}
 
 pub(crate) trait BoxRuntime {
     fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf>;
@@ -49,6 +71,8 @@ impl BoxRuntime for SbxRuntime {
     }
 }
 
+/// A session's `ensure`, `stop` and `remove` calls must not overlap; the caller
+/// serializes them per session.
 pub(crate) struct Boxes<R: BoxRuntime = SbxRuntime> {
     runtime: R,
     /// Boxes whose probe found the run protocol. The lock is never held across an `sbx` call.
@@ -75,7 +99,8 @@ impl<R: BoxRuntime> Boxes<R> {
 
     /// Returns the workspace every run in the session must use. A box is prepared on
     /// every call, which recreates one that never finished setup, and probed until a
-    /// probe finds the run protocol; a failed probe names the image or kit it needs.
+    /// probe finds the run protocol; a failed probe is a [`BoxNotReady`] naming the
+    /// image or kit it needs.
     pub(crate) fn ensure(&self, isolation: &Isolation, area: &WorkArea) -> Result<PathBuf> {
         let name = match isolation {
             Isolation::Local(dir) => return Ok(dir.clone()),
@@ -89,7 +114,10 @@ impl<R: BoxRuntime> Boxes<R> {
             .runtime
             .probe(name, &workspace)?
             .ensure_ready()
-            .with_context(|| format!("Worker box '{}' cannot run work", name.as_str()))?;
+            .map_err(|err| BoxNotReady {
+                name: name.clone(),
+                hint: format!("{err:#}"),
+            })?;
         debug!(
             "Worker box '{}' speaks run protocol {version}",
             name.as_str()
@@ -181,6 +209,8 @@ mod tests {
         calls: Mutex<Vec<Call>>,
         probes: Mutex<VecDeque<ProbeOutcome>>,
         kill: Mutex<Option<Result<KillOutcome>>>,
+        fail_prepare: Mutex<bool>,
+        fail_remove: Mutex<bool>,
     }
 
     impl Fake {
@@ -192,6 +222,9 @@ mod tests {
     impl BoxRuntime for Fake {
         fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
             self.record(Call::Prepare(name.as_str().into(), workspace.into()));
+            if std::mem::take(&mut *self.fail_prepare.lock().unwrap()) {
+                anyhow::bail!("sbx create failed");
+            }
             Ok(fs::canonicalize(workspace)?)
         }
 
@@ -223,6 +256,9 @@ mod tests {
 
         fn remove(&self, name: &WorkerBoxName) -> Result<()> {
             self.record(Call::Remove(name.as_str().into()));
+            if std::mem::take(&mut *self.fail_remove.lock().unwrap()) {
+                anyhow::bail!("sbx rm failed");
+            }
             Ok(())
         }
     }
@@ -296,7 +332,7 @@ mod tests {
     }
 
     #[test]
-    fn a_failed_probe_names_the_kit_needed_and_is_probed_again() {
+    fn a_failed_probe_is_box_not_ready_naming_the_kit_and_is_probed_again() {
         let session = Session::new("boxes-ensure-mismatch");
         session.boxes.runtime.probes.lock().unwrap().extend([
             ProbeOutcome::LacksRunProtocol { exit_code: 2 },
@@ -307,9 +343,12 @@ mod tests {
         ]);
 
         for _ in 0..2 {
-            let err = format!("{:#}", session.ensure().unwrap_err());
-            assert!(err.contains(&session.name()), "{err}");
-            assert!(err.contains("coyote image or kit"), "{err}");
+            let err = session.ensure().unwrap_err();
+            let not_ready = err.downcast_ref::<BoxNotReady>().expect("a typed error");
+            assert_eq!(not_ready.name.as_str(), session.name());
+            let text = format!("{err:#}");
+            assert!(text.contains(&session.name()), "{text}");
+            assert!(text.contains("coyote image or kit"), "{text}");
             assert_eq!(session.calls(), [session.prepare(), session.probe()]);
         }
 
@@ -320,12 +359,39 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_prepare_is_not_box_not_ready() {
+        let session = Session::new("boxes-ensure-prepare-fails");
+        *session.boxes.runtime.fail_prepare.lock().unwrap() = true;
+
+        let err = session.ensure().unwrap_err();
+        assert!(err.downcast_ref::<BoxNotReady>().is_none(), "{err:#}");
+        assert_eq!(session.calls(), [session.prepare()]);
+
+        session.ensure().unwrap();
+        assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+    }
+
+    #[test]
     fn remove_forgets_the_probe_so_the_next_ensure_probes_again() {
         let session = Session::new("boxes-remove");
         session.ensure().unwrap();
         session.calls();
 
         session.boxes.remove(&session.isolation).unwrap();
+        assert_eq!(session.calls(), [Call::Remove(session.name())]);
+
+        session.ensure().unwrap();
+        assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+    }
+
+    #[test]
+    fn a_failed_remove_still_forgets_the_probe() {
+        let session = Session::new("boxes-remove-fails");
+        session.ensure().unwrap();
+        session.calls();
+        *session.boxes.runtime.fail_remove.lock().unwrap() = true;
+
+        session.boxes.remove(&session.isolation).unwrap_err();
         assert_eq!(session.calls(), [Call::Remove(session.name())]);
 
         session.ensure().unwrap();
