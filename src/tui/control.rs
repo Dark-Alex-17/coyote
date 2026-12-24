@@ -16,11 +16,11 @@ use super::{
     render,
 };
 use crate::config::child_sessions::{ChildMeta, ChildSessionRoot, ChildStatus};
-use crate::config::{AppState, CommandPrefix, RequestContext, publish_mesh_snapshot};
+use crate::config::{AppState, CommandPrefix, RequestContext, SteerTurn, publish_mesh_snapshot};
 use crate::events::NoticeKind;
 use crate::mesh::snapshot::TurnState;
 use crate::prompt::Prompter;
-use crate::repl::{EXIT_CANCEL_WAIT, is_shell_line, run_repl_command_with_prefix};
+use crate::repl::{EXIT_CANCEL_WAIT, ask, is_shell_line, run_repl_command_with_prefix};
 use crate::supervisor::{Supervisor, TaskKind, TaskRow, TaskRowStatus};
 use crate::utils::process::ProcessStamp;
 use crate::utils::{AbortSignal, wait_abort_signal};
@@ -77,6 +77,16 @@ where
     tokio::task::spawn_blocking(move || handle.block_on(future))
 }
 
+/// What a turn's work task runs.
+enum TurnWork {
+    Line {
+        line: String,
+        prefix: Option<CommandPrefix>,
+    },
+    /// Sent to the model as the steer's opening, never read as a command line.
+    Steer(SteerTurn),
+}
+
 /// Runs one line the way the REPL would, on its own task, with fds 1 and 2
 /// captured. The context comes back with the outcome. `prefix` overrides
 /// the configured command prefix the line is parsed under.
@@ -89,10 +99,30 @@ where
 /// timer-driven frame then waits for the turn to end. So the body runs on
 /// the blocking pool under a nested `block_on` ([`spawn_work`]).
 pub(crate) fn spawn_turn(
-    mut ctx: RequestContext,
+    ctx: RequestContext,
     abort: AbortSignal,
     line: String,
     prefix: Option<CommandPrefix>,
+    ui: UnboundedSender<UiMsg>,
+) -> JoinHandle<(RequestContext, TurnOutcome)> {
+    spawn_turn_work(ctx, abort, TurnWork::Line { line, prefix }, ui)
+}
+
+/// Runs an autonomous steer turn the way [`spawn_turn`] runs a line. The
+/// turn driver hands the steer over once the runner accepts its opening.
+pub(crate) fn spawn_steer_turn(
+    ctx: RequestContext,
+    abort: AbortSignal,
+    turn: SteerTurn,
+    ui: UnboundedSender<UiMsg>,
+) -> JoinHandle<(RequestContext, TurnOutcome)> {
+    spawn_turn_work(ctx, abort, TurnWork::Steer(turn), ui)
+}
+
+fn spawn_turn_work(
+    mut ctx: RequestContext,
+    abort: AbortSignal,
+    work: TurnWork,
     ui: UnboundedSender<UiMsg>,
 ) -> JoinHandle<(RequestContext, TurnOutcome)> {
     spawn_work(async move {
@@ -107,8 +137,18 @@ pub(crate) fn spawn_turn(
             }
         };
         publish_mesh_snapshot(&ctx, TurnState::working_now());
-        let prefix = prefix.unwrap_or_else(|| ctx.command_prefix());
-        let result = Box::pin(run_repl_command_with_prefix(&mut ctx, abort, &line, prefix)).await;
+        let result = match work {
+            TurnWork::Line { line, prefix } => {
+                let prefix = prefix.unwrap_or_else(|| ctx.command_prefix());
+                Box::pin(run_repl_command_with_prefix(&mut ctx, abort, &line, prefix)).await
+            }
+            TurnWork::Steer(turn) => match turn.into_input(&ctx) {
+                Ok(input) => Box::pin(ask(&mut ctx, abort, input, true))
+                    .await
+                    .map(|()| false),
+                Err(err) => Err(err),
+            },
+        };
         publish_mesh_snapshot(&ctx, TurnState::idle_now());
         let captured = guard.map(FdRedirect::finish).unwrap_or_default();
         #[cfg(debug_assertions)]
@@ -566,15 +606,26 @@ impl App {
     /// focused row lets go: the line opens a new context. `images` is how
     /// many images were pasted into the line.
     pub(crate) fn begin_turn_with_images(&mut self, line: &str, command: bool, images: usize) {
-        self.transcript.clear_welcome();
-        self.transcript.scroll_to_bottom();
-        self.transcript.clear_focus();
-        let first_cell = self.transcript.len();
-        self.transcript.push(if command {
+        self.begin_turn_on(if command {
             Cell::command(line)
         } else {
             Cell::user_with_images(line, images)
         });
+    }
+
+    /// Records that an autonomous steer turn left for the work task. Its
+    /// first cell is the steer's `header`, a notice: the opening is not a
+    /// line the user typed.
+    pub(crate) fn begin_steer_turn(&mut self, header: &str) {
+        self.begin_turn_on(Cell::notice(NoticeKind::Routing, header.to_string()));
+    }
+
+    fn begin_turn_on(&mut self, first: Cell) {
+        self.transcript.clear_welcome();
+        self.transcript.scroll_to_bottom();
+        self.transcript.clear_focus();
+        let first_cell = self.transcript.len();
+        self.transcript.push(first);
         self.turn = Some(TurnStatus {
             started: self.clock.now(),
             busy: None,

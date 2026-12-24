@@ -1,0 +1,28 @@
+---
+source: src/tui/tests/steer.rs
+expression: replay.draw()
+---
+"> Steer from Alice / review: Tidy the docs                                      "
+"                                                                                "
+"On it.                                                                          "
+"                                                                                "
+"--- previous conversation ---                                                   "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"? = keys  Alt+T = tasks  Alt+S = threads  Alt+R = runs  Alt+X = todo            "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:with-fc .  . agents 0 . jobs 0                                           "
