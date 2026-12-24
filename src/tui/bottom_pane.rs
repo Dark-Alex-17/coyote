@@ -392,6 +392,7 @@ impl RewindState {
             .map(|(opener, cell)| {
                 let text = match cell {
                     Cell::User { text, .. } => text.as_str(),
+                    Cell::Steer { header, .. } => header.as_str(),
                     Cell::Command { name, .. } => name.as_str(),
                     _ => "",
                 };

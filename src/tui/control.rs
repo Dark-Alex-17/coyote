@@ -143,7 +143,8 @@ fn spawn_turn_work(
                 Box::pin(run_repl_command_with_prefix(&mut ctx, abort, &line, prefix)).await
             }
             TurnWork::Steer(turn) => match turn.into_input(&ctx) {
-                Ok(input) => Box::pin(ask(&mut ctx, abort, input, true))
+                // No query the user typed to retrieve RAG context against.
+                Ok(input) => Box::pin(ask(&mut ctx, abort, input, false))
                     .await
                     .map(|()| false),
                 Err(err) => Err(err),
@@ -614,10 +615,10 @@ impl App {
     }
 
     /// Records that an autonomous steer turn left for the work task. Its
-    /// first cell is the steer's `header`, a notice: the opening is not a
+    /// first cell is the steer's `header`, not the opening: that is not a
     /// line the user typed.
     pub(crate) fn begin_steer_turn(&mut self, header: &str) {
-        self.begin_turn_on(Cell::notice(NoticeKind::Routing, header.to_string()));
+        self.begin_turn_on(Cell::steer(header));
     }
 
     fn begin_turn_on(&mut self, first: Cell) {
@@ -727,13 +728,16 @@ impl App {
         true
     }
 
-    /// Commits what the work task brought back.
-    pub(crate) fn end_turn(&mut self, command: bool, outcome: &TurnOutcome) {
+    /// Commits what the work task brought back. True when the turn was an
+    /// `.undo` that took a steer exchange back: the session's undo prefill
+    /// is then the peer's opening, which the composer must not get.
+    pub(crate) fn end_turn(&mut self, command: bool, outcome: &TurnOutcome) -> bool {
         let turn = self.turn.take();
         self.close_stream();
         if let Some(turn) = &turn {
             self.fail_unreported_tools(turn.first_cell);
         }
+        let mut undid_steer = false;
         if command {
             let turn = turn.expect("end_turn follows begin_turn");
             let index = turn.first_cell;
@@ -773,11 +777,13 @@ impl App {
                 && is_undo(name, prefix)
                 && let Some(opener) = undo_opener(self.transcript.cells(), index, prefix)
             {
+                undid_steer = matches!(self.transcript.cells()[opener], Cell::Steer { .. });
                 self.transcript.truncate(opener);
             }
         } else {
             if let Some(turn) = &turn
-                && let Some(Cell::User { opened, .. }) = self.transcript.cell_mut(turn.first_cell)
+                && let Some(Cell::User { opened, .. } | Cell::Steer { opened, .. }) =
+                    self.transcript.cell_mut(turn.first_cell)
             {
                 *opened = turn.requested;
             }
@@ -797,6 +803,7 @@ impl App {
         }
         self.popup_context_changed();
         self.schedule_frame();
+        undid_steer
     }
 
     /// Shows a command that ran beside the turn the way `end_turn` shows

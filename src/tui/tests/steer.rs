@@ -10,8 +10,10 @@ use crate::mesh::test_support::{
 };
 use crate::mesh::{MeshSlot, Rfc3339};
 use crate::tui::pager::{ChildEntry, session_entries};
+use crate::tui::rewind::apply_rewind;
 use crate::tui::run_loop::{
-    AfterTurn, ImmediateCommands, SteerWatch, Task, TurnOrigin, finish_turn, start_idle_steer,
+    AfterTurn, ImmediateCommands, SteerWatch, Task, TurnLine, TurnOrigin, finish_turn,
+    start_idle_steer, start_turn,
 };
 use std::time::SystemTime;
 use tokio::task::JoinHandle;
@@ -200,20 +202,46 @@ impl Idle {
         )
     }
 
-    /// Runs `task` to its end as the loop does and takes the context back.
+    /// Runs the steer turn `task` to its end as the loop does and takes the
+    /// context back.
     async fn finish(&mut self, task: Task) -> TurnOutcome {
+        let Task::Turn { origin, .. } = &task else {
+            panic!("the steer started no turn");
+        };
+        assert_eq!(*origin, TurnOrigin::Steer);
+        self.settle(task).await
+    }
+
+    /// Runs `line` as typed into the composer, to its end. A typed turn
+    /// needs `run_async`'s larger stacks.
+    async fn run_line(&mut self, line: &str) -> TurnOutcome {
+        let ctx = self.ctx.take().expect("the context is in hand");
+        let task = start_turn(
+            &mut self.harness.app,
+            ctx,
+            &mut self.immediate,
+            &self.abort,
+            &self.tx,
+            TurnLine::Typed {
+                line: line.to_string(),
+                images: Vec::new(),
+            },
+        );
+        self.settle(task).await
+    }
+
+    async fn settle(&mut self, task: Task) -> TurnOutcome {
         let Task::Turn {
             handle,
             origin,
             queue,
         } = task
         else {
-            panic!("the steer started no turn");
+            panic!("no turn was started");
         };
-        assert_eq!(origin, TurnOrigin::Steer);
         let (returned, outcome) = tokio::time::timeout(Duration::from_secs(10), handle)
             .await
-            .expect("the steer turn did not finish within 10s")
+            .expect("the turn did not finish within 10s")
             .unwrap();
         while let Ok(msg) = self.rx.try_recv() {
             self.harness.app.handle_msg(msg);
@@ -235,6 +263,73 @@ impl Idle {
         self.ctx = Some(returned);
         outcome
     }
+
+    /// Keeps the exchange the last turn sent in the session, which a dry
+    /// run leaves out.
+    fn record_last_exchange(&mut self) {
+        let ctx = self.ctx.as_mut().expect("the context is in hand");
+        let last = ctx
+            .last_message
+            .as_ref()
+            .expect("the turn reached the model");
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .add_message(&last.input, &last.output)
+            .unwrap();
+    }
+
+    /// A typed exchange and then a steer turn, both kept in the session.
+    async fn typed_then_steered(steering: &Steering) -> Self {
+        let mut idle = Idle::new(steering.ctx(true));
+        assert_eq!(idle.run_line("first question").await.error, None);
+        idle.record_last_exchange();
+        steering.file("s1", Some("Tidy the docs"), "tidy the docs");
+        let task = idle.start().expect("the open steer started no turn");
+        assert_eq!(idle.finish(task).await.error, None);
+        idle.record_last_exchange();
+        idle
+    }
+
+    /// The user lines and replies the transcript shows, steer headers as
+    /// the session's entries name them.
+    fn transcript_turns(&self) -> Vec<String> {
+        self.harness
+            .app
+            .transcript
+            .cells()
+            .iter()
+            .filter_map(|cell| match cell {
+                Cell::User { text, .. } => Some(text.clone()),
+                Cell::Steer { header, .. } => Some(header.clone()),
+                Cell::Assistant { source, .. } => Some(source.trim().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The user lines and replies the session holds.
+    fn session_turns(&self) -> Vec<String> {
+        let session = self.ctx.as_ref().unwrap().session.as_ref().unwrap();
+        session_entries(&[], session.messages())
+            .into_iter()
+            .filter_map(|entry| match entry {
+                ChildEntry::User(text) => Some(text),
+                ChildEntry::Assistant(text) => Some(text.trim().to_string()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn rewind_titles(&self) -> Vec<String> {
+        let (rewind, _) = RewindState::from_cells(
+            self.harness.app.transcript.cells(),
+            self.harness.app.config.command_prefix,
+        );
+        rewind
+            .map(|rewind| rewind.rows.into_iter().map(|row| row.title).collect())
+            .unwrap_or_default()
+    }
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -254,10 +349,12 @@ async fn an_idle_tui_with_an_empty_composer_starts_a_turn_headed_by_the_steer() 
     assert_eq!(outcome.error, None);
     assert!(steering.delivered("s1"));
     assert!(!steering.opening_failed("s1"));
-    let Some(Cell::Notice { text, .. }) = idle.harness.app.transcript.cells().first() else {
-        panic!("the steer turn is not headed by a notice");
+    let Some(Cell::Steer { header, opened, .. }) = idle.harness.app.transcript.cells().first()
+    else {
+        panic!("the steer turn is not headed by its steer cell");
     };
-    assert_eq!(text, &format!("Steer from {PEER}: Tidy the docs"));
+    assert_eq!(header, &format!("Steer from {PEER}: Tidy the docs"));
+    assert!(opened);
     assert!(
         !idle
             .harness
@@ -316,7 +413,7 @@ async fn a_session_without_autonomous_turns_starts_no_steer_turn() {
             .transcript
             .cells()
             .iter()
-            .any(|cell| matches!(cell, Cell::Notice { .. })),
+            .any(|cell| matches!(cell, Cell::Steer { .. })),
         "no steer header was shown"
     );
     steering.stop().await;
@@ -375,6 +472,125 @@ async fn the_steer_watch_wakes_once_a_steer_is_filed() {
         .await
         .expect("the watch did not wake within 5s of the steer");
     steering.stop().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_steer_watch_never_wakes_while_the_context_is_away() {
+    let watch = SteerWatch::default();
+    let away = tokio::time::timeout(Duration::from_secs(10), watch.moved(None)).await;
+    assert!(away.is_err(), "the watch woke with the context away");
+}
+
+#[test]
+#[serial]
+fn an_undo_after_a_steer_turn_takes_back_that_exchange_alone() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-steer-undo");
+        let steering = Steering::start("tui-steer-undo").await;
+        let mut idle = Idle::typed_then_steered(&steering).await;
+        let header = format!("Steer from {PEER}: Tidy the docs");
+        assert!(idle.transcript_turns().contains(&header));
+        assert_eq!(idle.transcript_turns(), idle.session_turns());
+
+        assert_eq!(idle.run_line(".undo").await.error, None);
+
+        let kept = idle.transcript_turns();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept[0], "first question");
+        assert_eq!(kept, idle.session_turns());
+        assert!(
+            !idle
+                .harness
+                .app
+                .transcript
+                .cells()
+                .iter()
+                .any(|cell| matches!(cell, Cell::Steer { .. } | Cell::Command { .. })),
+            "the steer header and the undo line are gone"
+        );
+        assert_eq!(
+            idle.harness.app.composer_text(),
+            "",
+            "the peer's opening is not put in the composer"
+        );
+        assert!(idle.harness.app.pasted_images.is_empty());
+        assert_eq!(idle.ctx.as_ref().unwrap().pending_prefill, None);
+        steering.stop().await;
+    });
+}
+
+#[test]
+#[serial]
+fn the_rewind_picker_counts_a_steer_turn_as_one_step_that_restores_no_text() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-steer-rewind");
+        let steering = Steering::start("tui-steer-rewind").await;
+        let mut idle = Idle::typed_then_steered(&steering).await;
+        assert_eq!(
+            idle.rewind_titles(),
+            [
+                format!("Steer from {PEER}: Tidy the docs"),
+                "first question".to_string()
+            ]
+        );
+
+        let (rewind, _) = RewindState::from_cells(
+            idle.harness.app.transcript.cells(),
+            idle.harness.app.config.command_prefix,
+        );
+        let target = rewind.unwrap().chosen().unwrap();
+        apply_rewind(&mut idle.harness.app, idle.ctx.as_mut().unwrap(), target);
+
+        let kept = idle.transcript_turns();
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert_eq!(kept, idle.session_turns());
+        assert_eq!(idle.harness.app.composer_text(), "");
+        assert_eq!(idle.rewind_titles(), ["first question"]);
+        steering.stop().await;
+    });
+}
+
+#[test]
+#[serial]
+fn a_steer_turn_whose_opening_failed_is_no_undo_step() {
+    run_async(async {
+        let _guard = TestConfigDirGuard::new("tui-steer-failed");
+        let steering = Steering::start("tui-steer-failed").await;
+        let mut idle = Idle::new(steering.ctx(true));
+        assert_eq!(idle.run_line("first question").await.error, None);
+        idle.record_last_exchange();
+        // A skill name that cannot be loaded fails the opening's input
+        // before any request leaves.
+        idle.ctx
+            .as_mut()
+            .unwrap()
+            .update_app_config(|app| app.enabled_skills = Some(vec!["../bad".to_string()]));
+        steering.file("s1", Some("Tidy the docs"), "tidy the docs");
+
+        let task = idle.start().expect("the open steer started no turn");
+        assert!(idle.finish(task).await.error.is_some());
+        assert!(steering.opening_failed("s1"));
+        assert!(!steering.delivered("s1"));
+        assert!(
+            idle.harness
+                .app
+                .transcript
+                .cells()
+                .iter()
+                .any(|cell| matches!(cell, Cell::Steer { opened: false, .. })),
+            "the failed steer turn keeps its unopened header"
+        );
+        assert_eq!(idle.rewind_titles(), ["first question"]);
+
+        idle.ctx
+            .as_mut()
+            .unwrap()
+            .update_app_config(|app| app.enabled_skills = None);
+        assert_eq!(idle.run_line(".undo").await.error, None);
+        assert_eq!(idle.transcript_turns(), Vec::<String>::new());
+        assert_eq!(idle.session_turns(), Vec::<String>::new());
+        steering.stop().await;
+    });
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -102,7 +102,7 @@ pub(super) enum TurnOrigin {
     Composer { command: bool },
     /// A pop-up's action, which leaves no cell and reports to the pop-up.
     Popup(RunId),
-    /// An autonomous steer turn, headed by the steer's notice cell.
+    /// An autonomous steer turn, headed by the steer's header cell.
     Steer,
 }
 
@@ -534,10 +534,17 @@ pub(super) async fn finish_turn(
 ) -> AfterTurn {
     immediate.turn_ended();
     close_sign_in(app);
-    match origin {
+    let undid_steer = match origin {
         TurnOrigin::Composer { command } => app.end_turn(command, outcome),
-        TurnOrigin::Popup(run) => app.end_popup_run(run, outcome),
+        TurnOrigin::Popup(run) => {
+            app.end_popup_run(run, outcome);
+            false
+        }
         TurnOrigin::Steer => app.end_turn(false, outcome),
+    };
+    if undid_steer {
+        returned.pending_prefill = None;
+        returned.pending_prefill_images.clear();
     }
     app.sync_from_ctx(&mut returned);
     app.refresh_palette(Some(&returned));
