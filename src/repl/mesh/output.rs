@@ -433,6 +433,7 @@ where
     let req = confirm.prompt_request();
     let typed = match (&confirm, crate::prompt::ask(cx.prompter, req)?) {
         (Confirm::YesNo(_) | Confirm::Preview { .. }, PromptAnswer::Confirmed(true)) => None,
+        // A prompter may still answer a preview with its token typed, which the core checks.
         (Confirm::Preview { .. } | Confirm::Typed { .. }, PromptAnswer::Text(token))
             if !token.trim().is_empty() =>
         {

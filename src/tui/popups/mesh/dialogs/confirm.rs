@@ -155,12 +155,15 @@ impl Asked {
 mod tests {
     use super::super::super::actions::ActionSpec;
     use super::super::super::test_support::{CX, draw_state, loaded, open_on, press, state_of};
-    use super::super::super::{State, fixtures};
+    use super::super::super::tests::hint_keys;
+    use super::super::super::{DIALOG_HINTS, State, fixtures};
     use super::super::Body;
+    use super::TYPED_HINTS;
     use crate::config::MeshConfig;
     use crate::events::Origin;
     use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
     use crate::repl::mesh::{Confirm, CoreOutcome, off_confirm, on_confirm};
+    use crate::tui::keys::OverlayKind;
     use crate::tui::popups::kit::actions::command_line;
     use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
     use crate::tui::tests::Harness;
@@ -246,6 +249,132 @@ mod tests {
     fn type_text(state: &mut State, text: &str) {
         for c in text.chars() {
             state.on_key(PopupKey::Act(c), &CX);
+        }
+    }
+
+    /// The area with `confirm` asked over it, drawn, taking keys as the
+    /// screen hands them on.
+    fn asked_on_screen(confirm: &Confirm) -> (Harness, mpsc::Receiver<PromptAnswer>) {
+        let mut harness = open_on(120, 36, fixtures::view());
+        let answers = asked(state_of(&mut harness), confirm);
+        harness.draw();
+        (harness, answers)
+    }
+
+    fn press_text(harness: &mut Harness, text: &str) {
+        for c in text.chars() {
+            press(harness, KeyCode::Char(c));
+        }
+    }
+
+    #[test]
+    fn every_key_the_choice_dialogs_name_does_what_it_says() {
+        for confirm in [yes_no(), preview(TOKEN)] {
+            for key in hint_keys(DIALOG_HINTS) {
+                match key {
+                    "Enter" => {
+                        let (mut harness, answers) = asked_on_screen(&confirm);
+                        press(&mut harness, KeyCode::Enter);
+                        assert_eq!(answers.try_recv(), Ok(PromptAnswer::Confirmed(false)));
+                        assert!(state_of(&mut harness).modal.is_none());
+                        let (mut harness, answers) = asked_on_screen(&confirm);
+                        press(&mut harness, KeyCode::Up);
+                        press(&mut harness, KeyCode::Enter);
+                        assert_eq!(answers.try_recv(), Ok(PromptAnswer::Confirmed(true)));
+                    }
+                    "Esc" => {
+                        let (mut harness, answers) = asked_on_screen(&confirm);
+                        press(&mut harness, KeyCode::Esc);
+                        assert_eq!(answers.try_recv(), Ok(PromptAnswer::Cancelled));
+                        assert!(state_of(&mut harness).modal.is_none());
+                    }
+                    key => panic!("no test presses {key}"),
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn up_and_down_move_the_choice_between_yes_and_cancel() {
+        for confirm in [yes_no(), preview(TOKEN)] {
+            let (mut harness, answers) = asked_on_screen(&confirm);
+            press(&mut harness, KeyCode::Up);
+            press(&mut harness, KeyCode::Down);
+            press(&mut harness, KeyCode::Enter);
+            assert_eq!(answers.try_recv(), Ok(PromptAnswer::Confirmed(false)));
+        }
+    }
+
+    #[test]
+    fn every_key_the_typed_dialog_names_does_what_it_says() {
+        for key in hint_keys(TYPED_HINTS) {
+            let (mut harness, answers) = asked_on_screen(&typed(TOKEN));
+            match key {
+                "Enter" => {
+                    press_text(&mut harness, &TOKEN[..10]);
+                    press(&mut harness, KeyCode::Enter);
+                    assert!(answers.try_recv().is_err());
+                    assert!(state_of(&mut harness).modal.is_some());
+                    press_text(&mut harness, &TOKEN[10..]);
+                    press(&mut harness, KeyCode::Enter);
+                    assert_eq!(
+                        answers.try_recv(),
+                        Ok(PromptAnswer::Text(TOKEN.to_string()))
+                    );
+                    assert!(state_of(&mut harness).modal.is_none());
+                }
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    assert_eq!(answers.try_recv(), Ok(PromptAnswer::Cancelled));
+                    assert!(state_of(&mut harness).modal.is_none());
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    /// Every letter, the ones the area would take as keys included, is
+    /// typed into the field, and Backspace takes the last one back.
+    #[test]
+    fn the_typed_field_takes_every_letter_and_backspace() {
+        let token = "revoke-9ajq0k1e";
+        let (mut harness, answers) = asked_on_screen(&typed(token));
+        press_text(&mut harness, "jkq?");
+        for _ in 0..4 {
+            press(&mut harness, KeyCode::Backspace);
+        }
+        press_text(&mut harness, token);
+        press(&mut harness, KeyCode::Char('x'));
+        press(&mut harness, KeyCode::Backspace);
+        assert!(harness.app.top_popup().is_some());
+        assert!(!matches!(
+            harness.app.overlay_kind(),
+            Some(OverlayKind::Help)
+        ));
+        press(&mut harness, KeyCode::Enter);
+        assert_eq!(
+            answers.try_recv(),
+            Ok(PromptAnswer::Text(token.to_string()))
+        );
+    }
+
+    /// A choice dialog does not name `?`; pressing it opens the key help
+    /// over the dialog, which stays open with nothing answered.
+    #[test]
+    fn question_mark_over_a_choice_dialog_opens_the_help_and_answers_nothing() {
+        assert!(!hint_keys(DIALOG_HINTS).contains(&"?"));
+        assert!(!hint_keys(TYPED_HINTS).contains(&"?"));
+        for confirm in [yes_no(), preview(TOKEN)] {
+            let (mut harness, answers) = asked_on_screen(&confirm);
+            press(&mut harness, KeyCode::Char('?'));
+            assert!(matches!(
+                harness.app.overlay_kind(),
+                Some(OverlayKind::Help)
+            ));
+            assert!(answers.try_recv().is_err());
+            press(&mut harness, KeyCode::Char('?'));
+            assert!(answers.try_recv().is_err());
+            assert!(state_of(&mut harness).modal.is_some());
         }
     }
 

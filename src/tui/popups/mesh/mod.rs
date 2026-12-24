@@ -336,8 +336,13 @@ impl State {
     }
 
     pub(crate) fn pane(&self) -> PopupPane {
-        if self.modal.is_some() {
-            PopupPane::Dialog
+        if let Some(open) = &self.modal {
+            // A token is typed into a field, so its letters are text, not keys.
+            if matches!(open.body, Body::Typed(_)) {
+                PopupPane::Form
+            } else {
+                PopupPane::Dialog
+            }
         } else if self.view.as_ref().is_some_and(|data| !data.view.on) {
             PopupPane::Page
         } else if self.hub.borrow().filtering() {
@@ -1196,7 +1201,7 @@ mod tests {
     }
 
     /// The first word of each hint on any rung of `ladder`: the key it names.
-    fn hint_keys(ladder: HintLadder) -> Vec<&'static str> {
+    pub(super) fn hint_keys(ladder: HintLadder) -> Vec<&'static str> {
         let mut keys = Vec::new();
         for hint in ladder.iter().flat_map(|rung| rung.iter()) {
             let key = hint.split(' ').next().unwrap_or_default();
@@ -1428,7 +1433,7 @@ mod tests {
             },
             &CX,
         );
-        assert_eq!(state.pane(), PopupPane::Dialog);
+        assert_eq!(state.pane(), PopupPane::Form);
         for c in "forg".chars() {
             state.on_key(PopupKey::Act(c), &CX);
         }
