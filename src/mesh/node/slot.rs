@@ -1640,9 +1640,9 @@ impl MeshSlot {
                 }
                 let thread = reply.thread.clone();
                 let answered = self.correlations.answer(id, reply);
-                if answered.is_some() {
+                if let Some(outcome) = answered {
                     message.thread = thread;
-                    if message.disposition() != Disposition::Escalated
+                    if !matches!(outcome, Answered::Escalated | Answered::Accepted)
                         && let Some(runtime) = self.get()
                     {
                         runtime.memory().settle_pending_access(id, &message.parts);
@@ -1818,7 +1818,8 @@ impl MeshSlot {
     /// event) by `peer:<instance>`, so no peer-chosen text reaches the note. An
     /// escalated reply has no answer to collect yet, so its note points at the inbox
     /// rather than at a `mesh__collect` that would block for its whole timeout, and so
-    /// does a reply to one of our messages, which nothing collects.
+    /// does an accepted task's and a reply to one of our messages, which nothing
+    /// collects.
     fn file_in_inbox(&self, message: PeerMessage, answered: Option<Answered>) -> NoticeText {
         let text = message.summary_line(self.who_of(&message).as_deref());
         let local_id = format!("peer:{}", short(&message.source_destination));
@@ -1828,7 +1829,7 @@ impl MeshSlot {
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
-            (Some(Answered::ClosedMessage), _) => (
+            (Some(Answered::ClosedMessage | Answered::Accepted), _) => (
                 MeshNoteEvent::Reply,
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),

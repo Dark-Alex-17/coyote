@@ -51,32 +51,38 @@ pub(crate) enum PendingState {
     /// The peer's human has been asked; still waiting, like `Open`, for the answer.
     Escalated,
     Answered,
+    /// The peer took the task on and is still running it; waiting, like `Open`, for its
+    /// result.
+    Accepted,
 }
 
 impl PendingState {
     pub(crate) fn awaits_reply(self) -> bool {
-        matches!(self, Self::Open | Self::Escalated)
+        matches!(self, Self::Open | Self::Escalated | Self::Accepted)
     }
 
     /// Escalation is one-shot: a second `escalated` reply to a question already
-    /// `Escalated` is a message, not an answer.
+    /// `Escalated` is a message, not an answer. Acceptance is one-shot the same way.
     fn accepts(self, disposition: Disposition) -> bool {
         match self {
             Self::Open => true,
             Self::Escalated => disposition != Disposition::Escalated,
+            Self::Accepted => disposition != Disposition::Accepted,
             Self::Answered => false,
         }
     }
 }
 
 /// What a correlation was opened for. A question's answer waits to be collected; a
-/// message's reply closes it, since nobody collects one.
+/// message's reply closes it, since nobody collects one. A task stays open through an
+/// `accepted` reply and its result waits to be collected like an answer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum CorrelationKind {
     #[default]
     Ask,
     Message,
+    Task,
 }
 
 impl CorrelationKind {
@@ -89,6 +95,7 @@ impl CorrelationKind {
         match self {
             Self::Ask => "question",
             Self::Message => "message",
+            Self::Task => "task",
         }
     }
 }
@@ -908,6 +915,8 @@ pub(crate) enum WaitOutcome {
     Pending,
     /// Still unanswered when the wait ran out, and the peer's human has been asked.
     Escalated,
+    /// A task the peer accepted, its result not in when the wait ran out.
+    Accepted,
     /// No question with that id is open or awaiting collection.
     Unknown,
 }
@@ -921,6 +930,8 @@ pub(crate) enum Answered {
     ClosedMessage,
     /// The peer's human has been asked; the correlation still waits.
     Escalated,
+    /// The peer took the task on; the correlation still waits for its result.
+    Accepted,
 }
 
 #[derive(Default)]
@@ -1048,12 +1059,13 @@ impl Correlations {
 
     /// `Some` when `in_reply_to` named a correlation still awaiting a reply, opened with
     /// `reply`'s identity. An `Escalated` reply moves an `Open` one to `Escalated` and
-    /// keeps waiting; any other closes it. A question keeps `reply` as its answer, on
+    /// keeps waiting, and an `Accepted` reply to a task moves it to `Accepted` the same
+    /// way; any other closes it. A question or task keeps `reply` as its answer, on
     /// disk too so it survives to the next process uncollected; a message is forgotten,
     /// in memory and on disk, since its reply is filed in the inbox and nothing
-    /// collects it. A reply from any other identity, one to a question already
-    /// answered, or a second `Escalated` reply to one already escalated does not match:
-    /// it is an ordinary message.
+    /// collects it. A reply from any other identity, one to a correlation already
+    /// answered, or a second `Escalated` or `Accepted` reply to one already in that
+    /// state does not match: it is an ordinary message.
     pub(crate) fn answer(&self, in_reply_to: &str, reply: PeerMessage) -> Option<Answered> {
         let _order = self.store_order.lock();
         let mut state = self.state.lock();
@@ -1065,10 +1077,10 @@ impl Correlations {
                 reply.message_id,
                 short(&reply.source_identity),
                 entry.record.kind.noun(),
-                if entry.record.state == PendingState::Escalated {
-                    "escalated"
-                } else {
-                    "answered"
+                match entry.record.state {
+                    PendingState::Escalated => "escalated",
+                    PendingState::Accepted => "accepted",
+                    _ => "answered",
                 }
             );
             return None;
@@ -1090,6 +1102,11 @@ impl Correlations {
         let answered = if reply.disposition() == Disposition::Escalated {
             entry.record.state = PendingState::Escalated;
             Answered::Escalated
+        } else if entry.record.kind == CorrelationKind::Task
+            && reply.disposition() == Disposition::Accepted
+        {
+            entry.record.state = PendingState::Accepted;
+            Answered::Accepted
         } else if entry.record.kind == CorrelationKind::Message {
             Answered::ClosedMessage
         } else {
@@ -1130,7 +1147,8 @@ impl Correlations {
 
     /// Waits up to `timeout` for the reply to `id`. Nothing is removed: the reply is
     /// collected with `take_answer`, so a wait that is cancelled or times out loses
-    /// nothing. A timeout says whether the peer's human has been asked meanwhile.
+    /// nothing. A timeout says whether the peer's human has been asked meanwhile, or the
+    /// peer accepted the task.
     pub(crate) async fn wait(&self, id: &str, timeout: Duration) -> WaitOutcome {
         let deadline = tokio::time::Instant::now() + timeout;
         loop {
@@ -1156,6 +1174,9 @@ impl Correlations {
                 return match self.get(id) {
                     Some(correlation) if correlation.record.state == PendingState::Escalated => {
                         WaitOutcome::Escalated
+                    }
+                    Some(correlation) if correlation.record.state == PendingState::Accepted => {
+                        WaitOutcome::Accepted
                     }
                     _ => WaitOutcome::Pending,
                 };
@@ -3393,6 +3414,237 @@ mod tests {
             PendingState::Answered
         );
         assert!(store_file.is_file(), "the answer is recorded");
+    }
+
+    fn task(id: &str, sent_at: SystemTime) -> PendingRecord {
+        PendingRecord {
+            kind: CorrelationKind::Task,
+            ..record(id, sent_at, PendingState::Open)
+        }
+    }
+
+    #[tokio::test]
+    async fn an_accepted_task_stays_open_across_a_reopen_until_its_answer() {
+        let tmp = TempDir::new("pending-task-accepted");
+        let now = SystemTime::now();
+        let identity = hex_lower(&[0xcd; 16]);
+        let first = Correlations::new();
+        first
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        first.open(task("t1", now)).unwrap();
+
+        assert_eq!(
+            first.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+        let listed = first.list();
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].record.state, PendingState::Accepted);
+        assert!(listed[0].reply.is_none());
+        assert!(first.is_open("t1"));
+        assert_eq!(
+            first.wait("t1", Duration::from_millis(10)).await,
+            WaitOutcome::Accepted
+        );
+        assert_eq!(first.take_answer("t1"), None, "nothing to collect yet");
+        let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
+        assert_eq!(on_disk[0].state, PendingState::Accepted);
+        assert_eq!(on_disk[0].kind, CorrelationKind::Task);
+        drop(first);
+
+        let second = Correlations::new();
+        assert_eq!(
+            second
+                .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+                .unwrap(),
+            1
+        );
+        let listed = second.list();
+        assert_eq!(listed[0].record.state, PendingState::Accepted);
+        assert_eq!(listed[0].record.kind, CorrelationKind::Task);
+        assert_eq!(
+            second.wait("t1", Duration::from_millis(10)).await,
+            WaitOutcome::Accepted
+        );
+        assert!(second.accepts_reply_from("t1", &identity, Disposition::Answered));
+
+        let answer = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            second.answer("t1", answer.clone()),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(
+            second.wait("t1", Duration::from_millis(10)).await,
+            WaitOutcome::Replied(Box::new(answer.clone()))
+        );
+        assert_eq!(second.take_answer("t1"), Some(answer));
+        assert_eq!(second.take_answer("t1"), None);
+    }
+
+    #[test]
+    fn a_failed_reply_closes_an_accepted_task_and_is_collected_once() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+
+        let failed = reply_with("t1", Disposition::Failed, None);
+        assert_eq!(
+            correlations.answer("t1", failed.clone()),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Answered
+        );
+        assert!(!correlations.is_open("t1"));
+        assert_eq!(correlations.take_answer("t1"), Some(failed));
+        assert_eq!(correlations.take_answer("t1"), None);
+    }
+
+    #[test]
+    fn a_failed_reply_closes_an_open_task_and_is_collected_once() {
+        let tmp = TempDir::new("pending-task-failed");
+        let now = SystemTime::now();
+        let correlations = Correlations::new();
+        correlations
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        correlations.open(task("t1", now)).unwrap();
+
+        let failed = reply_with("t1", Disposition::Failed, None);
+        assert_eq!(
+            correlations.answer("t1", failed.clone()),
+            Some(Answered::Collectable)
+        );
+        let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
+        assert_eq!(on_disk[0].state, PendingState::Answered);
+        assert_eq!(on_disk[0].reply, Some(failed.clone()));
+        assert_eq!(correlations.take_answer("t1"), Some(failed));
+        assert_eq!(correlations.take_answer("t1"), None);
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Failed, None)),
+            None,
+            "a second terminal reply answers nothing"
+        );
+    }
+
+    #[test]
+    fn a_second_accepted_reply_to_an_accepted_task_is_not_an_answer() {
+        let identity = hex_lower(&[0xcd; 16]);
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+
+        assert!(!correlations.accepts_reply_from("t1", &identity, Disposition::Accepted));
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            None,
+            "acceptance is one-shot"
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Accepted
+        );
+        for disposition in [
+            Disposition::Answered,
+            Disposition::Failed,
+            Disposition::Refused,
+            Disposition::BudgetExhausted,
+        ] {
+            assert!(
+                correlations.accepts_reply_from("t1", &identity, disposition),
+                "{disposition:?} still closes an accepted task"
+            );
+        }
+    }
+
+    #[test]
+    fn an_accepted_reply_from_another_identity_leaves_the_task_open() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        let mut impostor = reply_with("t1", Disposition::Accepted, None);
+        impostor.source_identity = hex_lower(&[0xee; 16]);
+
+        assert!(!correlations.accepts_reply_from(
+            "t1",
+            &impostor.source_identity,
+            Disposition::Accepted
+        ));
+        assert_eq!(correlations.answer("t1", impostor), None);
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Open
+        );
+    }
+
+    #[test]
+    fn an_accepted_reply_to_a_question_still_closes_it() {
+        let correlations = Correlations::new();
+        correlations
+            .open(record("q1", SystemTime::now(), PendingState::Open))
+            .unwrap();
+
+        let accepted = reply_with("q1", Disposition::Accepted, None);
+        assert_eq!(
+            correlations.answer("q1", accepted.clone()),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(correlations.take_answer("q1"), Some(accepted));
+    }
+
+    #[test]
+    fn pending_lines_written_without_a_kind_load_as_questions() {
+        let tmp = TempDir::new("pending-no-kind");
+        let store = PendingStore::new(&tmp.path, "inst");
+        let line = |id: &str, state: &str| {
+            format!(
+                concat!(
+                    r#"{{"version":2,"id":"{id}","#,
+                    r#""peer_destination":"abababababababababababababababab","#,
+                    r#""peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","#,
+                    r#""thread":"{id}","question":"still pending?","#,
+                    r#""sent_at":"1970-01-01T00:16:40Z","timeout_at":"1970-01-01T00:17:10Z","#,
+                    r#""state":"{state}"}}"#,
+                    "\n"
+                ),
+                id = id,
+                state = state
+            )
+        };
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        fs::write(
+            store.path(),
+            [
+                line("q-open", "open"),
+                line("q-escalated", "escalated"),
+                line("q-answered", "answered"),
+            ]
+            .concat(),
+        )
+        .unwrap();
+
+        let mut listed = store.list(t_epoch(1_100)).unwrap();
+        listed.sort_by(|a, b| a.id.cmp(&b.id));
+
+        let loaded: Vec<(&str, PendingState, CorrelationKind)> = listed
+            .iter()
+            .map(|record| (record.id.as_str(), record.state, record.kind))
+            .collect();
+        assert_eq!(
+            loaded,
+            vec![
+                ("q-answered", PendingState::Answered, CorrelationKind::Ask),
+                ("q-escalated", PendingState::Escalated, CorrelationKind::Ask),
+                ("q-open", PendingState::Open, CorrelationKind::Ask),
+            ]
+        );
     }
 
     fn a_closing_disposition_ends_the_question(disposition: Disposition, retry_after: u32) {
