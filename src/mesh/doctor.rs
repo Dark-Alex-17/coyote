@@ -9,6 +9,8 @@
 
 use std::time::{Duration, SystemTime};
 
+use rns_transport::hash::AddressHash;
+
 use crate::mesh::canonical_hash;
 use crate::mesh::format::elapsed_text;
 use crate::mesh::idle::plural;
@@ -16,6 +18,7 @@ use crate::mesh::lan_count::{LanReading, RnsdReading};
 use crate::mesh::node::{
     DialAdvice, DialFailure, FailedContact, InterfaceState, InterfaceStatus, MeshRuntime,
 };
+use crate::mesh::routes::PATH_READ_BUDGET;
 use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict};
 
 /// How one check came out. A renderer picks its mark from this, so it is a closed set.
@@ -345,6 +348,10 @@ pub(crate) struct FailureFacts {
     pub ago: Duration,
 }
 
+/// How long doctor waits on the mesh service's route table before it falls back to the
+/// routes this node holds itself.
+const ROUTE_READ_BUDGET: Duration = PATH_READ_BUDGET;
+
 /// The facts `diagnose_person` reads about `destination`. Whether a route is known is the
 /// one question asked of the local mesh service; the rest is the runtime's own state, all
 /// copied before that question goes out. `None` when `destination` is not a full session
@@ -375,10 +382,27 @@ pub(crate) async fn person_facts(runtime: &MeshRuntime, destination: &str) -> Op
     let refused_us = runtime.card_cadence().is_refused(&destination);
     Some(PersonFacts {
         row,
-        path_known: runtime.path_known(&destination).await,
+        path_known: route_known(runtime, &destination).await,
         last_failure,
         refused_us,
     })
+}
+
+/// Whether a route to `destination` is held, with the mesh service's answer cut off at
+/// `ROUTE_READ_BUDGET`; false once the node has stopped.
+async fn route_known(runtime: &MeshRuntime, destination: &str) -> bool {
+    let Ok(hash) = AddressHash::new_from_hex_string(destination) else {
+        return false;
+    };
+    let Some(transport) = runtime.transport_handle().await else {
+        return false;
+    };
+    let deadline = tokio::time::Instant::now() + ROUTE_READ_BUDGET;
+    runtime
+        .routes(&transport)
+        .routed_by(&[hash], deadline)
+        .await
+        .contains(&hash)
 }
 
 pub(crate) fn diagnose_person(facts: &PersonFacts) -> DoctorReport {
@@ -415,6 +439,20 @@ fn trust(row: Option<&RowFacts>) -> Check {
         (Decision::Refuse, Rule::IdentityBlocked, _) => (
             "you blocked this user",
             "unblock them with `.mesh access unblock user <who>`",
+        ),
+        // The session may be someone else under the old name, so the advice must never be
+        // to trust it. Short of a block, only a changed user ID refuses a user trusted for
+        // every session.
+        (Decision::Refuse, Rule::IdentityChanged, _)
+        | (
+            Decision::Refuse,
+            _,
+            IdentityStanding::Trusted {
+                all_destinations: true,
+            },
+        ) => (
+            "this session now belongs to a different user ID from the one you trusted",
+            "check with them that they started over with a new user ID before you trust it again",
         ),
         (
             Decision::Refuse,
@@ -773,6 +811,22 @@ mod tests {
                 },
             )),
             Some(refused_row(Rule::DefaultClosed, IdentityStanding::Unknown)),
+            Some(refused_row(
+                Rule::IdentityChanged,
+                IdentityStanding::Unknown,
+            )),
+            Some(refused_row(
+                Rule::IdentityChanged,
+                IdentityStanding::Trusted {
+                    all_destinations: true,
+                },
+            )),
+            Some(refused_row(
+                Rule::DefaultClosed,
+                IdentityStanding::Trusted {
+                    all_destinations: true,
+                },
+            )),
             Some(RowFacts {
                 stale: true,
                 seen_ago: Duration::from_secs(3 * 3600),
@@ -1087,6 +1141,71 @@ mod tests {
     }
 
     #[test]
+    fn a_trusted_session_passes_the_trust_check_whatever_rule_allowed_it() {
+        for rule in [Rule::DestinationTrusted, Rule::IdentityTrusted] {
+            let check = person_check(
+                PersonFacts {
+                    row: Some(RowFacts {
+                        trust: verdict(Decision::Allow, rule),
+                        ..trusted_row()
+                    }),
+                    ..reachable_person()
+                },
+                TRUST,
+            );
+            assert_eq!(check.status, CheckStatus::Ok);
+            assert_eq!(check.detail, "you trust them");
+            assert_eq!(check.next_step, None);
+        }
+    }
+
+    /// A session that now derives under another user ID may be someone else, so the
+    /// advice never says to trust it.
+    #[test]
+    fn a_session_under_a_changed_user_id_fails_without_advising_trust() {
+        for row in [
+            refused_row(Rule::IdentityChanged, IdentityStanding::Unknown),
+            refused_row(
+                Rule::IdentityChanged,
+                IdentityStanding::Trusted {
+                    all_destinations: false,
+                },
+            ),
+            refused_row(
+                Rule::IdentityChanged,
+                IdentityStanding::Trusted {
+                    all_destinations: true,
+                },
+            ),
+            refused_row(
+                Rule::DefaultClosed,
+                IdentityStanding::Trusted {
+                    all_destinations: true,
+                },
+            ),
+        ] {
+            let check = person_check(
+                PersonFacts {
+                    row: Some(row),
+                    ..reachable_person()
+                },
+                TRUST,
+            );
+            assert_eq!(check.status, CheckStatus::Fail, "{row:?}");
+            assert_eq!(
+                check.detail,
+                "this session now belongs to a different user ID from the one you trusted"
+            );
+            assert_eq!(
+                check.next_step,
+                Some(
+                    "check with them that they started over with a new user ID before you trust it again"
+                )
+            );
+        }
+    }
+
+    #[test]
     fn a_session_never_seen_fails_last_seen_and_only_warns_on_trust() {
         let unseen = PersonFacts {
             row: None,
@@ -1250,8 +1369,8 @@ mod node_facts_tests {
     use crate::mesh::message::{OutboundPeer, PeerKind, to_request_body, unix_now};
     use crate::mesh::request::MESSAGE_PATH;
     use crate::mesh::test_support::{
-        FakeRnsd, TempDir, TestNode, beside_a_stub_that_does_not_know_it, derived_sighting,
-        loopback_relay,
+        BesideHungRnsd, FakeRnsd, TempDir, TestNode, beside_a_stub_that_does_not_know_it,
+        derived_sighting, loopback_relay,
     };
     use crate::mesh::{MeshSlot, NodeOptions, PEER_TTL, RequestOptions};
     use std::sync::Arc;
@@ -1361,6 +1480,25 @@ mod node_facts_tests {
         assert_eq!(person_facts(runtime, "abcd").await, None);
         assert!(slot.stop().await.unwrap());
         stub.stop().await;
+    }
+
+    /// A mesh service that takes the question and never answers costs doctor one read
+    /// budget, and the route this node holds itself still counts.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_mesh_service_that_never_answers_holds_person_facts_to_one_read_budget() {
+        let beside = BesideHungRnsd::start("doctor-hung-rnsd").await;
+        let to = beside.stub.destination_hex();
+
+        let started = tokio::time::Instant::now();
+        let facts = person_facts(&beside.node.runtime, &to).await.unwrap();
+        let took = started.elapsed();
+
+        assert!(facts.path_known, "{facts:?}");
+        assert!(
+            took < ROUTE_READ_BUDGET + Duration::from_millis(500),
+            "person_facts waited past its budget: {took:?}"
+        );
+        beside.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
