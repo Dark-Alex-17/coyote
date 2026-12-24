@@ -148,7 +148,7 @@ fn test_config_dir() -> Option<PathBuf> {
 
 /// The order rnsd and scripts/mesh-relay.sh look in: `etc` when it holds a `config`,
 /// then `~/.config/reticulum` when that does, else `~/.reticulum`.
-pub(crate) fn default_config_dir(etc: &Path, home: &Path) -> PathBuf {
+fn default_config_dir(etc: &Path, home: &Path) -> PathBuf {
     if etc.join("config").is_file() {
         return etc.to_path_buf();
     }
@@ -160,20 +160,19 @@ pub(crate) fn default_config_dir(etc: &Path, home: &Path) -> PathBuf {
 }
 
 /// The `[reticulum]` keys that say where rnsd's RPC listener is and what key it takes.
-/// It is `pub(crate)` because `parse_settings`, which returns it, is.
 #[derive(Debug, Default, PartialEq, Eq)]
-pub(crate) struct RnsdSettings {
-    pub rpc_key: Option<String>,
-    pub control_port: Option<u16>,
+struct RnsdSettings {
+    rpc_key: Option<String>,
+    control_port: Option<u16>,
     /// `shared_instance_type = tcp`, which keeps the listener on TCP where rnsd would
     /// otherwise use an abstract socket.
-    pub tcp_instance: bool,
+    tcp_instance: bool,
 }
 
 /// Reads the keys `RnsdSettings` holds from an rnsd config, ConfigObj style: `[section]`
 /// headers, `[[subsection]]` headers whose keys belong to the subsection, `key = value`
 /// lines and `#` comments.
-pub(crate) fn parse_settings(config: &str) -> RnsdSettings {
+fn parse_settings(config: &str) -> RnsdSettings {
     let mut settings = RnsdSettings::default();
     let mut in_reticulum = false;
     for line in config.lines() {
@@ -217,7 +216,7 @@ fn rpc_endpoint(abstract_sockets: bool, settings: &RnsdSettings, instance: &str)
 /// dir without a `config` file runs on rnsd's defaults. The key is the configured
 /// `rpc_key`, else the one rnsd derives from its transport identity; a missing identity
 /// file is refused here so the key read never logs it as unreadable.
-pub(crate) fn resolve_target(
+fn resolve_target(
     dir: &Path,
     instance: &str,
     abstract_sockets: bool,
