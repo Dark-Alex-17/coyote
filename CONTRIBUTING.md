@@ -133,6 +133,56 @@ both. Compare the two, and when the change is intended re-run that test with `IN
 reviewer once with `cargo install cargo-insta` and use `cargo insta review`) and commit the updated `.snap`. Never
 commit a `.snap.new` or a `.pending-snap`.
 
+### Sandbox dev kit for worker runs
+A sandboxed run (`coyote --sandbox`, and the worker's sandboxed profiles) does not use the host binary. The box runs
+the released image named on the `FROM darkalex17/coyote:v<version>` line of `assets/sbx-kit/coyote/coyote.dockerfile`,
+whose tag follows the crate version in `Cargo.toml`. The release workflow (`.github/workflows/release.yaml`) rewrites
+that tag and the `version` in `assets/sbx-kit/coyote/coyote.yaml` to the new version, and the release CI publishes the
+image. In-box behaviour that is not released yet, such as the hidden `--worker-run` run protocol, is missing from the
+box until a release image carries it.
+
+To run your own build in the box, build a dev kit and point `COYOTE_SANDBOX_KIT` at it. From the repo root, with Docker
+running (use `--platform linux/amd64` on an x86_64 host):
+
+```shell
+mkdir -p target/sbx-dev-kit/kit/coyote
+docker run --rm --platform linux/arm64 -v "$PWD":/src -w /src -e CARGO_TARGET_DIR=/src/target/sbx-dev-kit \
+  rust:1-trixie sh -c 'apt-get update && apt-get install -y cmake clang libclang-dev pkg-config libssl-dev \
+  && cargo build --locked --bin coyote \
+  && objcopy --strip-debug target/sbx-dev-kit/debug/coyote target/sbx-dev-kit/kit/coyote/coyote'
+cp assets/sbx-kit/coyote/coyote.yaml assets/sbx-kit/coyote/coyote.dockerfile target/sbx-dev-kit/kit/coyote/
+echo 'COPY --chmod=0755 coyote /home/agent/.cargo/bin/coyote' >> target/sbx-dev-kit/kit/coyote/coyote.dockerfile
+export COYOTE_SANDBOX_KIT="$PWD/target/sbx-dev-kit/kit/coyote"
+cargo run -- --sandbox --sandbox-name coyote-dev --info </dev/null
+```
+
+The Linux build takes about ten minutes, and its own `CARGO_TARGET_DIR` keeps it from invalidating the host build.
+Stripping the debug info takes the binary from well over a gigabyte to a few hundred megabytes. The kit dir must be
+named `coyote`, because the loader expects exactly one `<dirname>.yaml` beside a `<dirname>.dockerfile`. The dev
+dockerfile is the shipped one plus a `COPY` of your binary over the released one, so it cannot drift from the shipped
+kit. Give `COYOTE_SANDBOX_KIT` an absolute path; Coyote refuses one that does not exist or is not a valid workload
+kit. The first `--sandbox` run builds the box from the kit, which takes a couple of minutes, without a prompt. Run the
+host side from the same checkout (`cargo run --`, as above) so both ends speak the same protocol.
+
+`coyote --version` cannot tell a dev build from a release: both print the crate version. To check which build the
+box runs, compare the binary hashes; the two must match:
+
+```shell
+shasum -a 256 target/sbx-dev-kit/kit/coyote/coyote
+sbx exec coyote-dev sha256sum /home/agent/.cargo/bin/coyote
+```
+
+To check that the box speaks the host's run protocol, ask its coyote for the protocol version. A build that has the
+`--worker-run` entry point prints its run protocol version, which must equal the host's; a build that predates it
+does not answer the probe, which means the box lacks the run protocol:
+
+```shell
+sbx exec coyote-dev coyote --worker-run=probe --worker-task probe --worker-local /tmp
+```
+
+Tests and sandboxed worker profiles that need the in-box `--worker-run` run against this dev kit until the release CI
+publishes an image that carries it.
+
 ### Recording the docs media
 The TUI and REPL screenshots and gifs in the wiki and the README hero image are recorded by one script:
 
