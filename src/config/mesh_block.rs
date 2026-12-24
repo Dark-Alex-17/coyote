@@ -12,8 +12,8 @@ use noyalib::Value;
 use noyalib::cst::{Document, GreenChild, GreenNode, SyntaxKind, parse_document};
 use std::path::Path;
 
-const MESH_FIELD: &str = "mesh";
-const WORKER_FIELD: &str = "worker";
+pub(crate) const MESH_FIELD: &str = "mesh";
+pub(crate) const WORKER_FIELD: &str = "worker";
 const WORKER_PATH: &str = "mesh.worker";
 
 /// Replaces the value of the top-level `mesh:` key of `text` with `block`,
@@ -537,6 +537,194 @@ clients:
         assert_eq!(fs::read_to_string(&path).unwrap(), "save: false\n");
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    fn new_worker() -> serde_json::Value {
+        json!({ "enabled": true, "queue_max": 5 })
+    }
+
+    const NEW_WORKER_BODY: &str = "    enabled: true\n    queue_max: 5\n";
+
+    #[test]
+    fn rewrite_worker_appends_a_missing_mesh_block() {
+        let src = "# settings\nsave: true\n";
+        let worker = new_worker();
+        let edited = rewrite_worker(src, &worker).unwrap();
+
+        assert_eq!(edited, format!("{src}mesh:\n  worker:\n{NEW_WORKER_BODY}"));
+        verify_worker_rewrite(src, &edited, &worker).unwrap();
+    }
+
+    #[test]
+    fn rewrite_worker_fills_a_null_mesh_block() {
+        let src = "save: true\nmesh:\n# trailing\n";
+        let worker = new_worker();
+        let edited = rewrite_worker(src, &worker).unwrap();
+
+        assert_eq!(
+            edited,
+            format!("save: true\nmesh:\n  worker:\n{NEW_WORKER_BODY}# trailing\n")
+        );
+        verify_worker_rewrite(src, &edited, &worker).unwrap();
+    }
+
+    #[test]
+    fn rewrite_worker_replaces_a_scalar_mesh_value() {
+        let src = "mesh: off\nsave: true\n";
+        let edited = rewrite_worker(src, &new_worker()).unwrap();
+
+        assert_eq!(
+            edited,
+            format!("mesh:\n  worker:\n{NEW_WORKER_BODY}save: true\n")
+        );
+    }
+
+    #[test]
+    fn rewrite_worker_appends_the_entry_after_a_trailing_comment() {
+        let src = "mesh:\n  # mesh comment\n  enabled: true # on\nsave: true\n";
+        let worker = new_worker();
+        let edited = rewrite_worker(src, &worker).unwrap();
+
+        assert_eq!(
+            edited,
+            format!(
+                "mesh:\n  # mesh comment\n  enabled: true # on\n  worker:\n{NEW_WORKER_BODY}save: true\n"
+            )
+        );
+        verify_worker_rewrite(src, &edited, &worker).unwrap();
+    }
+
+    #[test]
+    fn rewrite_worker_replaces_only_the_worker_mapping() {
+        let before = "# top\nmesh:\n  # mesh comment\n  enabled: true # on\n  worker:\n";
+        let after = "  # after worker\n  display_name: Ada # name\n# between\nsave: true\n";
+        let src = format!("{before}    enabled: false\n    profiles: []\n{after}");
+        let worker = new_worker();
+        let edited = rewrite_worker(&src, &worker).unwrap();
+
+        assert_eq!(edited, format!("{before}{NEW_WORKER_BODY}{after}"));
+        verify_worker_rewrite(&src, &edited, &worker).unwrap();
+    }
+
+    #[test]
+    fn rewrite_worker_fills_a_null_worker() {
+        let src = "mesh:\n  worker:\n  display_name: Ada\n";
+        let worker = new_worker();
+        let edited = rewrite_worker(src, &worker).unwrap();
+
+        assert_eq!(
+            edited,
+            format!("mesh:\n  worker:\n{NEW_WORKER_BODY}  display_name: Ada\n")
+        );
+        verify_worker_rewrite(src, &edited, &worker).unwrap();
+    }
+
+    #[test]
+    fn a_flow_mapping_worker_is_refused() {
+        let src = "mesh:\n  worker: {enabled: false}\n";
+        let err = rewrite_worker(src, &new_worker()).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the `mesh.worker:` block in config.yaml is written as a flow mapping `{...}`; \
+             rewrite it as an indented block and try again"
+        );
+    }
+
+    #[test]
+    fn rewrite_worker_keeps_crlf_newlines() {
+        let worker = new_worker();
+        let crlf_body = NEW_WORKER_BODY.replace('\n', "\r\n");
+        for (src, expected) in [
+            (
+                "save: true\r\n".to_string(),
+                format!("save: true\r\nmesh:\r\n  worker:\r\n{crlf_body}"),
+            ),
+            (
+                "mesh:\r\n  enabled: true\r\nsave: true\r\n".to_string(),
+                format!("mesh:\r\n  enabled: true\r\n  worker:\r\n{crlf_body}save: true\r\n"),
+            ),
+            (
+                "mesh:\r\n  worker:\r\n    enabled: false\r\nsave: true\r\n".to_string(),
+                format!("mesh:\r\n  worker:\r\n{crlf_body}save: true\r\n"),
+            ),
+        ] {
+            let edited = rewrite_worker(&src, &worker).unwrap();
+            assert_eq!(edited, expected, "{src:?}");
+            verify_worker_rewrite(&src, &edited, &worker).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_worker_that_is_not_a_mapping_is_refused() {
+        let err = rewrite_worker("save: true\n", &json!([true])).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "the `mesh.worker:` block must be a mapping, got [true]"
+        );
+    }
+
+    #[test]
+    fn verify_worker_rewrite_refuses_a_tampered_edit() {
+        let src = "save: true\nmesh:\n  enabled: true\n  worker:\n    enabled: false\n";
+        let worker = new_worker();
+        let edited = rewrite_worker(src, &worker).unwrap();
+
+        let worker_changed = edited.replace("queue_max: 5", "queue_max: 6");
+        assert_eq!(
+            verify_worker_rewrite(src, &worker_changed, &worker)
+                .unwrap_err()
+                .to_string(),
+            "`mesh.worker` in the edited config.yaml does not read back as given"
+        );
+        for tampered in [
+            edited.replace("save: true", "save: false"),
+            edited.replace("  enabled: true\n  worker:", "  enabled: false\n  worker:"),
+        ] {
+            assert_eq!(
+                verify_worker_rewrite(src, &tampered, &worker)
+                    .unwrap_err()
+                    .to_string(),
+                "the edit changed keys other than `mesh.worker` in config.yaml",
+                "{tampered}"
+            );
+        }
+    }
+
+    #[test]
+    fn write_worker_keeps_the_original_in_a_backup() {
+        let src = "save: true\nmesh:\n  display_name: Ada\n";
+        let (dir, path) = temp_config(src);
+
+        let worker = write_worker(&path, src, &new_worker()).unwrap();
+
+        assert!(worker.enabled);
+        assert_eq!(worker.queue_max, 5);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            format!("{src}  worker:\n{NEW_WORKER_BODY}")
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("config.yaml.bak")).unwrap(),
+            src
+        );
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn refused_worker_writes_leave_the_file_alone() {
+        for (src, worker) in [
+            ("mesh:\n  worker: {enabled: false}\n", new_worker()),
+            ("save: true\n", json!("on")),
+            ("save: true\n", json!({ "queue_max": "many" })),
+        ] {
+            let (dir, path) = temp_config(src);
+
+            assert!(write_worker(&path, src, &worker).is_err(), "{src}");
+
+            assert_eq!(fs::read_to_string(&path).unwrap(), src);
+            assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+            fs::remove_dir_all(&dir).unwrap();
+        }
     }
 
     #[test]

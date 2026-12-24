@@ -17,8 +17,6 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
 
-const MESH_FIELD: &str = "mesh";
-const WORKER_FIELD: &str = "worker";
 const PROFILES_FIELD: &str = "profiles";
 const PARAMS_FIELD: &str = "params";
 
@@ -446,8 +444,8 @@ fn written_block(worker: &WorkerConfig, original: &str) -> Result<Value> {
         serde_yaml::from_str(original).context("config.yaml is not valid YAML")?;
     let already_set: Vec<String> = raw
         .as_ref()
-        .and_then(|root| root.get(MESH_FIELD))
-        .and_then(|mesh| mesh.get(WORKER_FIELD))
+        .and_then(|root| root.get(mesh_block::MESH_FIELD))
+        .and_then(|mesh| mesh.get(mesh_block::WORKER_FIELD))
         .and_then(serde_yaml::Value::as_mapping)
         .into_iter()
         .flat_map(serde_yaml::Mapping::keys)
