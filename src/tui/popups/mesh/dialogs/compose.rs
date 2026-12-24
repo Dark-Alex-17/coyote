@@ -61,6 +61,9 @@ const MESSAGE: &str = "Message";
 const TRUST_SESSION_LINE: &str = ".mesh access trust session";
 const TRUST_USER_LINE: &str = ".mesh access trust user";
 const ASK_LINE: &str = ".mesh access ask";
+const ASK_LABEL: &str = "Ask them to trust you, with an optional intro…"; // debris-exempt: the ellipsis is drawn
+/// The intro is written in the composer, so the offer only shows where it goes.
+const INTRO_TO_WRITE: &str = " --intro \"…\""; // debris-exempt: the ellipsis is drawn
 /// The standings a message can go to, in the order the To field lists them.
 const STANDINGS: [Standing; 4] = [
     Standing::Me,
@@ -239,7 +242,7 @@ fn offers(form: Box<FormDialog>, person: &Person, session: &Session) -> Next {
         vec![
             option("Trust this session, then come back to the message".to_string()),
             option(format!("Trust every session of {user}")),
-            option("Ask them to trust you, with an intro written in the composer".to_string()),
+            option(ASK_LABEL.to_string()),
             option("Pick someone else".to_string()),
         ],
         OFFER_HINTS,
@@ -248,7 +251,7 @@ fn offers(form: Box<FormDialog>, person: &Person, session: &Session) -> Next {
     .width(OFFERS_WIDTH)
     .detail(TRUST_SESSION, offer_line(TRUST_SESSION, person, session))
     .detail(TRUST_USER, offer_line(TRUST_USER, person, session))
-    .detail(ASK, offer_line(ASK, person, session))
+    .detail(ASK, offer_line(ASK, person, session) + INTRO_TO_WRITE)
     .note(vec![
         "Asking only reaches them if their user already knows you (they trusted you, or \
          another session of yours, before)."

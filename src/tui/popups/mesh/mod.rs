@@ -1798,6 +1798,15 @@ mod tests {
                 }
                 "s" => runs(&mut harness, 's'),
                 "x" => runs(&mut harness, 'x'),
+                "n" => {
+                    press(&mut harness, KeyCode::Char('n'));
+                    assert!(
+                        state_of(&mut harness)
+                            .modal
+                            .as_ref()
+                            .is_some_and(|open| open.kind == Modal::Compose)
+                    );
+                }
                 "Space" => {
                     press(&mut harness, KeyCode::Char(' '));
                     assert!(state_of(&mut harness).menu);
