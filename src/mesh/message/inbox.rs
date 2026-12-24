@@ -22,9 +22,23 @@ impl ReaderMark {
     }
 }
 
+/// One held entry, numbered in arrival order. An `owner_only` entry is never shown to
+/// the model and counts as read by it from the moment it arrives.
+struct StoredEntry {
+    seq: u64,
+    envelope: Envelope,
+    owner_only: bool,
+}
+
+impl StoredEntry {
+    fn unread_by_model(&self, model_seen: u64) -> bool {
+        !self.owner_only && self.seq > model_seen
+    }
+}
+
 #[derive(Default)]
 struct PeerInboxState {
-    entries: VecDeque<(u64, Envelope)>,
+    entries: VecDeque<StoredEntry>,
     last: u64,
     human: ReaderMark,
     model: ReaderMark,
@@ -39,6 +53,14 @@ pub(crate) struct InboxEntry {
     pub(crate) new: bool,
 }
 
+/// Whom a message is filed for: both readers of the peer inbox, or the person at the
+/// keyboard alone, as `PeerInbox::deliver_owner_only` files it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Filing {
+    Model,
+    OwnerOnly,
+}
+
 /// The peer messages this session received, kept as a ring of `PEER_INBOX_CAPACITY`
 /// entries, each numbered in arrival order, and read by two readers that never take
 /// messages from each other: the person at the keyboard (`messaging inbox`) and the
@@ -46,7 +68,9 @@ pub(crate) struct InboxEntry {
 /// entries were evicted before it saw them. Reading removes nothing; an entry leaves
 /// when the ring is full or when the human clears entries the model has also read.
 /// Both marks only move forward, so the oldest entry is always the one most read: the
-/// ring evicts it, and every reader that had not seen it counts the loss.
+/// ring evicts it, and every reader that had not seen it counts the loss. An entry
+/// filed owner-only has the human as its one reader: the model never reads it, never
+/// counts it unread and never hears that it was dropped.
 #[derive(Default)]
 pub(crate) struct PeerInbox {
     state: Mutex<PeerInboxState>,
@@ -54,6 +78,16 @@ pub(crate) struct PeerInbox {
 
 impl PeerInbox {
     pub(crate) fn deliver(&self, message: PeerMessage) {
+        self.store(message, false);
+    }
+
+    /// Files `message` for the person at the keyboard alone, for a message the model
+    /// must never read.
+    pub(crate) fn deliver_owner_only(&self, message: PeerMessage) {
+        self.store(message, true);
+    }
+
+    fn store(&self, message: PeerMessage, owner_only: bool) {
         let envelope = Envelope {
             from: message.source_destination.clone(),
             to: message.destination.clone(),
@@ -62,10 +96,10 @@ impl PeerInbox {
         };
         let mut state = self.state.lock();
         if state.entries.len() >= PEER_INBOX_CAPACITY
-            && let Some((seq, _)) = state.entries.pop_front()
+            && let Some(evicted) = state.entries.pop_front()
         {
-            let unseen_by_human = seq > state.human.seen;
-            let unseen_by_model = seq > state.model.seen;
+            let unseen_by_human = evicted.seq > state.human.seen;
+            let unseen_by_model = evicted.unread_by_model(state.model.seen);
             if unseen_by_human {
                 state.human.dropped += 1;
             }
@@ -85,7 +119,11 @@ impl PeerInbox {
         }
         state.last += 1;
         let seq = state.last;
-        state.entries.push_back((seq, envelope));
+        state.entries.push_back(StoredEntry {
+            seq,
+            envelope,
+            owner_only,
+        });
     }
 
     /// The newest peer message still held that `wanted` picks, whatever either reader has
@@ -99,7 +137,7 @@ impl PeerInbox {
             .entries
             .iter()
             .rev()
-            .find_map(|(_, envelope)| match &envelope.payload {
+            .find_map(|entry| match &entry.envelope.payload {
                 EnvelopePayload::Peer(message) if wanted(message) => Some((**message).clone()),
                 _ => None,
             })
@@ -114,10 +152,10 @@ impl PeerInbox {
         let entries = state
             .entries
             .iter()
-            .filter(|(seq, _)| *seq > hidden)
-            .map(|(seq, envelope)| InboxEntry {
-                envelope: envelope.clone(),
-                new: *seq > seen,
+            .filter(|entry| entry.seq > hidden)
+            .map(|entry| InboxEntry {
+                envelope: entry.envelope.clone(),
+                new: entry.seq > seen,
             })
             .collect();
         let last = state.last;
@@ -133,8 +171,8 @@ impl PeerInbox {
         let envelopes = state
             .entries
             .iter()
-            .filter(|(seq, _)| *seq > seen)
-            .map(|(_, envelope)| envelope.clone())
+            .filter(|entry| entry.unread_by_model(seen))
+            .map(|entry| entry.envelope.clone())
             .collect();
         let last = state.last;
         let dropped = state.model.read_through(last);
@@ -152,16 +190,16 @@ impl PeerInbox {
             unread_by_model: 0,
             through: state.last,
         };
-        for (seq, _) in state
+        for entry in state
             .entries
             .iter()
-            .filter(|(seq, _)| *seq > state.hidden_from_human)
+            .filter(|entry| entry.seq > state.hidden_from_human)
         {
             view.shown += 1;
-            if *seq > state.human.seen {
+            if entry.seq > state.human.seen {
                 view.unseen += 1;
             }
-            if *seq > state.model.seen {
+            if entry.unread_by_model(state.model.seen) {
                 view.unread_by_model += 1;
             }
         }
@@ -177,13 +215,13 @@ impl PeerInbox {
         let (model_seen, hidden) = (state.model.seen, state.hidden_from_human);
         state
             .entries
-            .retain(|(seq, _)| *seq > view.through || *seq > model_seen);
+            .retain(|entry| entry.seq > view.through || entry.unread_by_model(model_seen));
         state.human.seen = state.human.seen.max(view.through);
         state.hidden_from_human = hidden.max(view.through);
         state
             .entries
             .iter()
-            .filter(|(seq, _)| *seq > hidden && *seq <= view.through)
+            .filter(|entry| entry.seq > hidden && entry.seq <= view.through)
             .count()
     }
 
@@ -196,7 +234,7 @@ impl PeerInbox {
         let envelopes = state
             .entries
             .drain(..)
-            .map(|(_, envelope)| envelope)
+            .map(|entry| entry.envelope)
             .collect();
         let last = state.last;
         state.human.read_through(last);

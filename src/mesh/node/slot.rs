@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::message::Filing;
 use crate::mesh::steering::review::{self, note_steer_settled};
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 
@@ -1078,12 +1079,18 @@ impl MeshSlot {
 
     /// The envoy refused `original` with a typed reason: it takes the inbox path and the
     /// person at the keyboard gets the folded notice rather than a line per message,
-    /// which is what a flood would flood the terminal with.
-    pub(crate) fn record_envoy_refusal(&self, original: PeerMessage, refusal: &PeerRefusal) {
+    /// which is what a flood would flood the terminal with. `filing` says whether the
+    /// model reads it and gets a note.
+    pub(crate) fn record_envoy_refusal(
+        &self,
+        original: PeerMessage,
+        refusal: &PeerRefusal,
+        filing: Filing,
+    ) {
         let identity = original.source_identity.clone();
         let destination = original.source_destination.clone();
         let via = original.via;
-        self.deliver_to_inbox(original, None);
+        self.deliver_to_inbox(original, None, filing);
         let who = || self.who(&identity, &destination);
         self.surface_refusal(&identity, refusal, who, RefusalPath::Filed(via));
     }
@@ -1101,7 +1108,7 @@ impl MeshSlot {
         let thread = message.thread().to_string();
         let identity = message.source_identity.clone();
         let via = message.via;
-        self.record_envoy_refusal(message, &refusal);
+        self.record_envoy_refusal(message, &refusal, Filing::Model);
         if refusal.reason == RefusalReason::LoopGuard {
             return;
         }
@@ -1228,7 +1235,14 @@ impl MeshSlot {
     /// sanitiser as a message from this node's destination, so it reads back like any
     /// other peer message, and marked as this node's own before it is filed, so
     /// `is_from_self` knows it whatever destination the node has later, or none.
-    pub(crate) fn record_envoy_exchange(&self, original: &PeerMessage, reply_text: &str) {
+    /// Filed `Filing::OwnerOnly`, both are for the person at the keyboard alone and the
+    /// model gets no note.
+    pub(crate) fn record_envoy_exchange(
+        &self,
+        original: &PeerMessage,
+        reply_text: &str,
+        filing: Filing,
+    ) {
         let reply = self.own_reply(
             &original.source_destination,
             reply_text,
@@ -1264,23 +1278,31 @@ impl MeshSlot {
         }
         let local_id = format!("peer:{}", short(&original.source_destination));
         let id8 = short(&original.source_identity).to_string();
-        self.file_own_reply(reply, Some(original.clone()));
-        self.model_notes.push(mesh_notification(
-            MeshNoteEvent::Message.as_str(),
-            &local_id,
-            "mesh",
-            true,
-            CHECK_INBOX_NEXT_ACTION.to_string(),
-        ));
+        self.file_own_reply(reply, Some(original.clone()), filing);
+        if filing == Filing::Model {
+            self.model_notes.push(mesh_notification(
+                MeshNoteEvent::Message.as_str(),
+                &local_id,
+                "mesh",
+                true,
+                CHECK_INBOX_NEXT_ACTION.to_string(),
+            ));
+        }
         self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy took `original` but did not answer it (timed out, unavailable or
     /// failed): it goes down the inbox path as if no envoy were attached, and the person
     /// at the keyboard gets one line carrying `reason` in place of the plain summary,
-    /// since the summary alone would not tell them the envoy was tried.
-    pub(crate) fn record_envoy_fallback(&self, original: PeerMessage, reason: &str) {
-        self.record_envoy_fallback_with_next(original, reason, "");
+    /// since the summary alone would not tell them the envoy was tried. `filing` says
+    /// whether the model reads it and gets a note.
+    pub(crate) fn record_envoy_fallback(
+        &self,
+        original: PeerMessage,
+        reason: &str,
+        filing: Filing,
+    ) {
+        self.record_envoy_fallback_with_next(original, reason, "", filing);
     }
 
     /// `record_envoy_fallback` with `next` after the summary, for a fallback whose line
@@ -1290,6 +1312,7 @@ impl MeshSlot {
         original: PeerMessage,
         reason: &str,
         next: &str,
+        filing: Filing,
     ) {
         let text = NoticeText::default().frame(format!("{reason}; ")).then(
             original.summary_line_with_tail(
@@ -1298,33 +1321,19 @@ impl MeshSlot {
             ),
         );
         let id8 = short(&original.source_identity).to_string();
-        self.file_in_inbox(original, None);
+        self.file_in_inbox(original, None, filing);
         self.push_idle(IdleNotify::from_peer(Source::Message, id8, text));
     }
 
     /// The envoy asked the human about `original` and the answer will go out through
-    /// `answer_inbound`. The original takes the inbox path so the model can read it,
-    /// but its note tells the model to wait for `.mesh envoy answer {id}` rather than reply to
-    /// a question the human is already being asked; `id` is the peer's message id as
-    /// `PeerMessage::new` cleaned it, the same one the idle line shows. The person at
-    /// the keyboard gets one line saying the envoy escalated.
-    pub(crate) fn record_envoy_escalated(&self, original: PeerMessage, id: &str) {
-        let summary =
-            original.summary_line_with_tail(self.who_of(&original).as_deref(), " is in the inbox");
+    /// `answer_inbound`. The original is filed for the person at the keyboard alone:
+    /// an escalated message may be written to steer whoever reads it, so the model
+    /// neither reads it nor gets a note. The person at the keyboard gets one line
+    /// saying the envoy escalated.
+    pub(crate) fn record_envoy_escalated(&self, original: PeerMessage) {
+        let summary = original.summary_line(self.who_of(&original).as_deref());
         let id8 = short(&original.source_identity).to_string();
-        let local_id = format!("peer:{}", short(&original.source_destination));
-        let event = match original.kind {
-            PeerKind::Ask => MeshNoteEvent::Ask,
-            _ => MeshNoteEvent::Message,
-        };
-        self.peer_inbox.deliver(original);
-        self.model_notes.push(mesh_notification(
-            event.as_str(),
-            &local_id,
-            "mesh",
-            true,
-            format!("the human was asked; wait for `.mesh envoy answer {id}` instead of replying"),
-        ));
+        self.peer_inbox.deliver_owner_only(original);
         // The envoy's own escalation line already asked the human.
         self.push_idle_log_only(IdleNotify::from_peer(
             Source::Message,
@@ -1339,7 +1348,7 @@ impl MeshSlot {
     /// first, so the peer hears one reply whoever else answers it. A live envoy run still
     /// holding the question takes the closed question and sends the answer itself;
     /// otherwise the answer goes to the peer as a reply from here and is recorded for
-    /// the leader, whose earlier note said to wait for it.
+    /// the leader.
     /// Never touches `correlations`: this answers a peer's question, not one of ours.
     pub(crate) async fn answer_inbound(&self, id: &str, text: &str) -> Result<()> {
         self.answer_inbound_as(id, text, Closer::Owner)
@@ -1625,8 +1634,8 @@ impl MeshSlot {
     /// answer to a steer, went to the peer with no live run. The reply lands in the inbox,
     /// minted like the envoy's and carrying the disposition of `reply_kind`, so the model
     /// reads what the peer heard, and marked as this node's own like the envoy's; one note
-    /// supersedes the "wait for `.mesh envoy answer`" one and the person at the keyboard
-    /// gets one line saying what they did. An answer `by` the model gets no note, since
+    /// tells the model about the reply and the person at the keyboard gets one line
+    /// saying what they did. An answer `by` the model gets no note, since
     /// the model wrote it, and its line says the model answered.
     pub(super) fn record_human_reply(
         &self,
@@ -1677,7 +1686,7 @@ impl MeshSlot {
                 (text, note)
             }
         };
-        self.file_own_reply(reply, None);
+        self.file_own_reply(reply, None, Filing::Model);
         if let Some(note) = note {
             self.model_notes.push(mesh_notification(
                 MeshNoteEvent::Message.as_str(),
@@ -1735,12 +1744,16 @@ impl MeshSlot {
     /// Files `reply` from `own_reply`, with the message it `answered` ahead of it. The
     /// reply is marked as this node's own before either is delivered, so `is_from_self`
     /// never sees it filed unmarked.
-    fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>) {
+    fn file_own_reply(&self, reply: PeerMessage, answered: Option<PeerMessage>, filing: Filing) {
         self.envoy_delivery.mark_own(&reply);
+        let deliver = |message| match filing {
+            Filing::Model => self.peer_inbox.deliver(message),
+            Filing::OwnerOnly => self.peer_inbox.deliver_owner_only(message),
+        };
         if let Some(answered) = answered {
-            self.peer_inbox.deliver(answered);
+            deliver(answered);
         }
-        self.peer_inbox.deliver(reply);
+        deliver(reply);
     }
 
     /// Matches a reply to the question or message of ours it answers; the reply takes the
@@ -1935,9 +1948,9 @@ impl MeshSlot {
     /// The inbox path: the message lands in the inbox, the model is told what arrived
     /// and what to call, and the person at the keyboard gets one line. The id in the
     /// model's note is as `file_in_inbox` mints it.
-    fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>) {
+    fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>, filing: Filing) {
         let id8 = short(&message.source_identity).to_string();
-        let text = self.file_in_inbox(message, answered);
+        let text = self.file_in_inbox(message, answered, filing);
         let source = if answered.is_some() {
             Source::Reply
         } else {
@@ -1955,9 +1968,19 @@ impl MeshSlot {
     /// event) by `peer:<instance>`, so no peer-chosen text reaches the note. An
     /// escalated reply has no answer to collect yet, so its note points at the inbox
     /// rather than at a `mesh__collect` that would block for its whole timeout, and so
-    /// does a reply to one of our messages, which nothing collects.
-    fn file_in_inbox(&self, message: PeerMessage, answered: Option<Answered>) -> NoticeText {
+    /// does a reply to one of our messages, which nothing collects. Filed
+    /// `Filing::OwnerOnly`, the model neither reads the message nor gets a note.
+    fn file_in_inbox(
+        &self,
+        message: PeerMessage,
+        answered: Option<Answered>,
+        filing: Filing,
+    ) -> NoticeText {
         let text = message.summary_line(self.who_of(&message).as_deref());
+        if filing == Filing::OwnerOnly {
+            self.peer_inbox.deliver_owner_only(message);
+            return text;
+        }
         let local_id = format!("peer:{}", short(&message.source_destination));
         let (event, id, next_action) = match (answered, message.kind) {
             (Some(Answered::Escalated), _) => (
@@ -2054,7 +2077,7 @@ pub(super) fn reopen_pending(store: &PendingStore) -> Vec<PendingRecord> {
 
 impl EnvoyHost for MeshSlot {
     fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>) {
-        MeshSlot::deliver_to_inbox(self, message, answered);
+        MeshSlot::deliver_to_inbox(self, message, answered, Filing::Model);
     }
 
     fn refuse_for_envoy(&self, message: PeerMessage, refusal: PeerRefusal) {
@@ -2062,7 +2085,7 @@ impl EnvoyHost for MeshSlot {
     }
 
     fn record_envoy_fallback(&self, original: PeerMessage, reason: &str) {
-        MeshSlot::record_envoy_fallback(self, original, reason);
+        MeshSlot::record_envoy_fallback(self, original, reason, Filing::Model);
     }
 
     fn concurrency_room(&self, identity: &str) -> Option<bool> {
@@ -2194,7 +2217,7 @@ impl PeerSurface for MeshSlot {
         let answered = self.answer_correlation(&mut message);
         self.remember_references(&message);
         self.remember_received_thread(message.thread());
-        self.deliver_to_inbox(message, answered);
+        self.deliver_to_inbox(message, answered, Filing::Model);
     }
 
     /// Marks the sending instance `left` in the peer table and fires

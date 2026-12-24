@@ -12,8 +12,8 @@ use crate::mesh::envoy_sessions::{EnvoyMemoryError, session_key};
 use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
 use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
 use crate::mesh::message::{
-    PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions, from_request_body,
-    is_received_reply, peer_lxmf_message, to_request_body,
+    Filing, PEER_ID_MAX_CHARS, PEER_LINK_TIMEOUT, PEER_REQUEST_TIMEOUT, PeerSendOptions,
+    from_request_body, is_received_reply, peer_lxmf_message, to_request_body,
 };
 use crate::mesh::notify::write_lines;
 use crate::mesh::peers::PEER_TTL;
@@ -1232,7 +1232,7 @@ fn a_body_handed_to_the_envoy_once_is_filed_not_run_again_when_it_returns_by_sto
     repeat.via = PeerVia::StoreAndForward;
 
     slot.deliver_peer(first.clone());
-    slot.record_envoy_exchange(&first, "answered");
+    slot.record_envoy_exchange(&first, "answered", Filing::Model);
     slot.deliver_peer(repeat);
 
     assert_eq!(envoy.job_ids(), ["m-1"]);
@@ -3120,7 +3120,7 @@ fn record_envoy_exchange_files_both_sides_with_one_note_and_one_line() {
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, "  the envoy's\u{1b}[2J answer ");
+    slot.record_envoy_exchange(&original, "  the envoy's\u{1b}[2J answer ", Filing::Model);
 
     let (envelopes, dropped) = slot.peer_inbox().drain();
     assert_eq!(dropped, 0);
@@ -3188,7 +3188,7 @@ fn record_envoy_exchange_caps_the_line_like_a_summary() {
     let half = PEER_LINE_MAX_CHARS / 2;
     assert_eq!(original.content.chars().nth(half), Some('0'));
 
-    slot.record_envoy_exchange(&original, &words('r', 30));
+    slot.record_envoy_exchange(&original, &words('r', 30), Filing::Model);
 
     let pushed = idle.notes();
     // Six words and their spaces are 71 characters; the seventh would run past the
@@ -3234,7 +3234,7 @@ fn record_envoy_exchange_points_at_the_inbox_when_only_one_half_was_cut() {
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, &"r".repeat(300));
+    slot.record_envoy_exchange(&original, &"r".repeat(300), Filing::Model);
 
     let pushed = idle.notes();
     assert_eq!(
@@ -3257,7 +3257,7 @@ fn is_from_self_marks_what_the_bare_slot_files_and_nothing_delivered_raw() {
     let slot = MeshSlot::default();
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, "the envoy's answer");
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
     let mut raw = peer_message(PeerKind::Message, "m-1", None);
     raw.source_destination = String::new();
     slot.peer_inbox().deliver(raw.clone());
@@ -3289,7 +3289,11 @@ fn is_from_self_leaves_a_parked_message_filed_by_a_stopping_envoy_unmarked() {
 
     slot.clear_envoy();
     drop(in_flight);
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "answer");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-1", None),
+        "answer",
+        Filing::Model,
+    );
 
     let (envelopes, _) = slot.peer_inbox().drain();
     assert_eq!(envelopes.len(), 3, "{envelopes:?}");
@@ -3306,7 +3310,11 @@ fn is_from_self_leaves_a_parked_message_filed_by_a_stopping_envoy_unmarked() {
 #[test]
 fn is_from_self_rejects_a_peer_echoing_one_of_our_reply_ids() {
     let slot = MeshSlot::default();
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "answer");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-1", None),
+        "answer",
+        Filing::Model,
+    );
     let (envelopes, _) = slot.peer_inbox().drain();
     let reply = peer_payload(&envelopes[1]);
     assert!(slot.is_from_self(reply), "{reply:?}");
@@ -3324,7 +3332,11 @@ fn is_from_self_forgets_the_oldest_marks_past_the_bound() {
     let slot = MeshSlot::default();
     let mut replies = Vec::new();
     for n in 0..OWN_ENTRY_MARKS + 3 {
-        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &format!("a-{n}"), None), "x");
+        slot.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, &format!("a-{n}"), None),
+            "x",
+            Filing::Model,
+        );
         let (envelopes, _) = slot.peer_inbox().drain();
         replies.push(peer_payload(&envelopes[1]).clone());
     }
@@ -3345,7 +3357,11 @@ fn is_from_self_forgets_the_oldest_marks_past_the_bound() {
 fn is_from_self_still_marks_every_own_entry_the_inbox_kept_past_the_bound() {
     let slot = MeshSlot::default();
     for n in 0..OWN_ENTRY_MARKS + 3 {
-        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &format!("a-{n}"), None), "x");
+        slot.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, &format!("a-{n}"), None),
+            "x",
+            Filing::Model,
+        );
     }
 
     let (envelopes, dropped) = slot.peer_inbox().drain();
@@ -3376,7 +3392,7 @@ async fn is_from_self_marks_the_replies_both_producers_mint_on_a_started_slot() 
     slot.install(runtime.clone()).unwrap();
     let original = peer_message(PeerKind::Ask, "a-1", None);
 
-    slot.record_envoy_exchange(&original, "the envoy's answer");
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
     slot.record_human_reply(
         &inbound_record("a-2"),
         "yes, merge it",
@@ -3411,7 +3427,7 @@ async fn is_from_self_survives_a_stop_for_entries_filed_while_running() {
     let slot = Arc::new(MeshSlot::default());
     slot.install(started.runtime.clone()).unwrap();
     let original = peer_message(PeerKind::Ask, "a-1", None);
-    slot.record_envoy_exchange(&original, "the envoy's answer");
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
 
     assert!(slot.stop().await.unwrap());
 
@@ -3433,7 +3449,11 @@ async fn is_from_self_keeps_entries_filed_before_a_rekey() {
     let runtime = started.runtime.clone();
     let slot = Arc::new(MeshSlot::default());
     slot.install(runtime.clone()).unwrap();
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-1", None), "before");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-1", None),
+        "before",
+        Filing::Model,
+    );
     let old_hash = runtime.current_destination_hash();
 
     slot.rekey(ForkRekey {
@@ -3442,7 +3462,11 @@ async fn is_from_self_keeps_entries_filed_before_a_rekey() {
     })
     .await
     .unwrap();
-    slot.record_envoy_exchange(&peer_message(PeerKind::Ask, "a-2", None), "after");
+    slot.record_envoy_exchange(
+        &peer_message(PeerKind::Ask, "a-2", None),
+        "after",
+        Filing::Model,
+    );
 
     let new_hash = runtime.current_destination_hash();
     assert_ne!(new_hash, old_hash);
@@ -3481,6 +3505,7 @@ fn record_envoy_fallback_words_the_one_idle_line_with_the_reason() {
     slot.record_envoy_fallback(
         peer_message(PeerKind::Message, "m-1", None),
         "envoy timed out",
+        Filing::Model,
     );
 
     let (envelopes, _) = slot.peer_inbox().drain();
@@ -3506,7 +3531,7 @@ fn record_envoy_fallback_names_the_inbox_once_when_the_words_were_cut() {
     let mut original = peer_message(PeerKind::Message, "m-1", None);
     original.content = "q".repeat(300);
 
-    slot.record_envoy_fallback(original, "envoy timed out");
+    slot.record_envoy_fallback(original, "envoy timed out", Filing::Model);
 
     let pushed = idle.notes();
     assert_eq!(pushed.len(), 1, "{pushed:?}");
@@ -3528,33 +3553,89 @@ fn record_envoy_fallback_names_the_inbox_once_when_the_words_were_cut() {
     );
 }
 
+/// Filed owner-only, a fallback reaches the person at the keyboard as a model fallback
+/// would, the same line and the same inbox entry, while the model reads nothing and
+/// gets no note.
 #[test]
-fn record_envoy_escalated_points_the_model_at_the_human_answer_not_the_inbox() {
+fn record_envoy_fallback_filed_owner_only_reaches_the_human_and_not_the_model() {
     let slot = MeshSlot::default();
     let idle = RecordingIdleSink::new(true);
     slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
 
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
-
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert_eq!(peer_ids(&envelopes), ["a-1"]);
-    let notes = slot.take_model_notes();
-    assert_eq!(notes.len(), 1);
-    assert_eq!(notes[0].event(), "peer_ask");
-    assert!(
-        notes[0].next_action().contains(".mesh envoy answer a-1"),
-        "{}",
-        notes[0].next_action()
+    slot.record_envoy_fallback(
+        peer_message(PeerKind::Message, "m-1", None),
+        "envoy timed out",
+        Filing::OwnerOnly,
     );
-    assert!(!notes[0].next_action().contains("check_inbox"));
+
+    let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    assert_eq!(model_dropped, 0);
+    assert!(slot.take_model_notes().is_empty());
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    let human_ids: Vec<&str> = human_reads
+        .iter()
+        .map(|entry| peer_payload(&entry.envelope).message_id.as_str())
+        .collect();
+    assert_eq!(human_ids, ["m-1"]);
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 1, "{pushed:?}");
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("envoy timed out; cdcdcdcd / {dest8} says: words of m-1 is in the inbox")
+    );
+}
+
+/// Filed owner-only, an exchange lands in the human's inbox in order, original first,
+/// with its one line, while the model reads neither side and gets no note.
+#[test]
+fn record_envoy_exchange_filed_owner_only_reaches_the_human_and_not_the_model() {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+    let original = peer_message(PeerKind::Ask, "a-1", None);
+
+    slot.record_envoy_exchange(&original, "the envoy's answer", Filing::OwnerOnly);
+
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    assert!(slot.take_model_notes().is_empty());
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 2);
+    assert_eq!(peer_payload(&human_reads[0].envelope), &original);
+    let reply = peer_payload(&human_reads[1].envelope);
+    assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
+    assert!(slot.is_from_self(reply), "{reply:?}");
+    assert_eq!(idle.notes().len(), 1);
+}
+
+#[test]
+fn record_envoy_escalated_files_the_original_for_the_human_alone_with_no_model_note() {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None));
+
+    let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    assert_eq!(model_dropped, 0);
+    assert!(slot.take_model_notes().is_empty());
+    assert_eq!(slot.peer_inbox().human_view().unread_by_model, 0);
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 1);
+    assert!(human_reads[0].new);
+    assert_eq!(
+        peer_payload(&human_reads[0].envelope),
+        &peer_message(PeerKind::Ask, "a-1", None)
+    );
     let pushed = idle.notes();
     assert_eq!(pushed.len(), 1);
     let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
     assert_eq!(
         pushed[0].text.plain(),
-        format!(
-            "envoy escalated to the human; cdcdcdcd / {dest8} asks: words of a-1 is in the inbox"
-        )
+        format!("envoy escalated to the human; cdcdcdcd / {dest8} asks: words of a-1")
     );
 }
 
@@ -3566,14 +3647,14 @@ fn record_envoy_escalated_names_the_inbox_once_when_the_words_were_cut() {
     let mut original = peer_message(PeerKind::Ask, "a-1", None);
     original.content = "q".repeat(300);
 
-    slot.record_envoy_escalated(original, "a-1");
+    slot.record_envoy_escalated(original);
 
     let pushed = idle.notes();
     let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
     assert_eq!(
         pushed[0].text.plain(),
         format!(
-            "envoy escalated to the human; cdcdcdcd / {dest8} asks: {}... is in the inbox (full text: .mesh messaging inbox)",
+            "envoy escalated to the human; cdcdcdcd / {dest8} asks: {}... (full text: .mesh messaging inbox)",
             "q".repeat(PEER_LINE_MAX_CHARS)
         )
     );
@@ -3611,7 +3692,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
                 .frame(" \"\""),
         ),
     );
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None), "a-1");
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, "a-1", None));
     slot.push_idle(IdleNotify {
         source: Source::Message,
         origin: Origin::Peer("cdcdcdcd".to_string()),
