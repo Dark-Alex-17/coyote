@@ -584,9 +584,11 @@ impl ShareSet {
     /// share root's filesystem: `false` is only safe on a case-sensitive root, since a
     /// folding one serves `DOCS/x` past a deny on `docs/**`. A pattern on disk that is not
     /// a glob is an error here rather than a silently dropped rule, and so is a share root
-    /// that does not resolve, since every allow is judged under it. Nothing in this type
-    /// caches: a `ShareSet` is loaded per evaluation or REPL verb, and a caller that holds
-    /// one must reload to see a repaired file.
+    /// that does not resolve, since every allow is judged under it. A work root that does
+    /// not exist has nothing under it to keep back, but one that fails to resolve for any
+    /// other reason is an error too, since its areas could not be told apart. Nothing in
+    /// this type caches: a `ShareSet` is loaded per evaluation or REPL verb, and a caller
+    /// that holds one must reload to see a repaired file.
     pub(crate) fn rules(&self, peer: &PeerRef<'_>, case_insensitive: bool) -> Result<ShareRules> {
         if self.poisoned.is_some() {
             // The refusal itself quotes the hand-edited entry, which `apply` may show the
@@ -625,17 +627,24 @@ impl ShareSet {
             case_insensitive,
             protected_dirs: protected_dirs(&self.locations),
             canonical_root,
-            work_root: self
-                .locations
-                .work_root
-                .as_deref()
-                .and_then(|dir| canonicalize(dir).ok()),
+            work_root: self.canonical_work_root()?,
             requester: peer.identity.to_string(),
         })
     }
 
     fn canonical_root(&self) -> Result<PathBuf> {
         canonicalize(&self.locations.workspace_root).context("Failed to resolve the share root")
+    }
+
+    fn canonical_work_root(&self) -> Result<Option<PathBuf>> {
+        let Some(dir) = &self.locations.work_root else {
+            return Ok(None);
+        };
+        match canonicalize(dir) {
+            Ok(resolved) => Ok(Some(resolved)),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+            Err(err) => Err(err).context("Failed to resolve the work root"),
+        }
     }
 
     fn builtin(&self, case_insensitive: bool) -> Result<GlobSet> {
@@ -1217,7 +1226,7 @@ pub(crate) struct ShareRules {
     case_insensitive: bool,
     protected_dirs: Vec<PathBuf>,
     canonical_root: PathBuf,
-    /// `None` when no work root is configured or it does not resolve, so nothing is under it.
+    /// `None` when no work root is configured or it does not exist, so nothing is under it.
     work_root: Option<PathBuf>,
     /// The identity hash naming the one area under `work_root` the requester may be served
     /// from; empty for `PeerRef::unscoped`, which owns none.
@@ -1594,8 +1603,7 @@ fn segments_under_folded<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a str>
     for expected in root.components() {
         let found = rest.next()?;
         if found != expected
-            && found.as_os_str().to_str()?.to_lowercase()
-                != expected.as_os_str().to_str()?.to_lowercase()
+            && fold(found.as_os_str().to_str()?) != fold(expected.as_os_str().to_str()?)
         {
             return None;
         }
@@ -1603,12 +1611,22 @@ fn segments_under_folded<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a str>
     segments_under(Path::new(""), rest.as_path())
 }
 
+/// The full case fold `names_dir` applies, under which a long s matches `s`.
+fn fold(segment: &str) -> String {
+    segment.to_uppercase().to_lowercase()
+}
+
 /// Whether the peer's name or the resolved file passes through a run state directory at
 /// any depth, under any spelling `names_dir` accepts: outcome files are never served.
+/// Only directory segments count, so a plain file named like a short name stays shared.
 fn is_run_state(wire: &WirePath, resolved: &str) -> bool {
-    wire.segments()
-        .chain(resolved.split('/'))
-        .any(|segment| names_dir(segment, RUN_STATE_DIR))
+    let wire = wire.segments().collect::<Vec<_>>();
+    let resolved = resolved.split('/').collect::<Vec<_>>();
+    [wire, resolved].iter().any(|segments| {
+        segments
+            .split_last()
+            .is_some_and(|(_, dirs)| dirs.iter().any(|segment| names_dir(segment, RUN_STATE_DIR)))
+    })
 }
 
 /// `canonical` opened, with the metadata of that very handle, or `None` for anything but
@@ -5916,10 +5934,16 @@ mod tests {
         fetch_with(set, wire_text, false, Some((&store, now())))
     }
 
-    /// The first 8.3 short name Windows gives the directory `dir`.
-    fn short_name(dir: &str) -> String {
-        let basis = dir.trim_start_matches('.').to_ascii_uppercase();
-        format!("{}~1", &basis[..basis.len().min(6)])
+    /// The first 8.3 short name Windows gives each reserved dir.
+    const SHORT_NAMES: [(&str, &str); 2] =
+        [(RUN_STATE_DIR, "COYOTE~1"), (RESERVED_DIRS[1], "INPUTS~1")];
+
+    fn short_name(dir: &str) -> &'static str {
+        SHORT_NAMES
+            .iter()
+            .find(|(reserved, _)| *reserved == dir)
+            .map(|(_, short)| *short)
+            .unwrap_or_else(|| panic!("list the 8.3 short name of {dir} in SHORT_NAMES"))
     }
 
     #[test]
@@ -5984,14 +6008,47 @@ mod tests {
             Verdict::Protected
         );
         assert!(is_not_shared(&fetch_with(&set, &other, true, None)));
-        assert_eq!(
-            folded.verdict(&wire(&own), &own_canonical),
-            Verdict::Shared
-        );
+        assert_eq!(folded.verdict(&wire(&own), &own_canonical), Verdict::Shared);
         assert!(matches!(
             fetch_with(&set, &own, true, None),
             Served::File(_)
         ));
+    }
+
+    /// A long s folds to `s` the way `names_dir` folds it, so it is no way past the root.
+    #[test]
+    fn another_identitys_work_area_is_refused_under_a_long_s_spelling_of_the_work_root() {
+        let fx = Fixture::new("work-other-area-long-s");
+        fs::create_dir_all(fx.root.join("scratch")).unwrap();
+        let mut set = ShareSet::load(fx.locations().with_work_root(&fx.root.join("scratch")));
+        set.apply(allow("**"), WriteScope::Global).unwrap();
+        let (identity, destination) = anyone();
+        let peer = PeerRef {
+            identity: &identity,
+            destination: &destination,
+        };
+        let other = format!("\u{17f}cratch/{}/s/out/result.txt", fake_hash(0x3c));
+        let other_canonical = fx.file(&other);
+
+        assert_eq!(
+            set.rules(&peer, true)
+                .unwrap()
+                .verdict(&wire(&other), &other_canonical),
+            Verdict::Protected
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_work_root_that_fails_to_resolve_serves_nothing() {
+        let fx = Fixture::new("work-root-unresolvable");
+        fx.file("blocker");
+        let mut set = ShareSet::load(fx.locations().with_work_root(&fx.root.join("blocker/work")));
+        set.apply(allow("**"), WriteScope::Global).unwrap();
+        fx.file("docs/a.md");
+
+        assert!(set.rules(&PeerRef::unscoped(), false).is_err());
+        assert!(is_not_shared(&fetch(&set, "docs/a.md")));
     }
 
     #[test]
@@ -6003,7 +6060,7 @@ mod tests {
         let outside = [
             outcome.clone(),
             format!("docs/{}/t/outcome.json", RUN_STATE_DIR.to_uppercase()),
-            format!("docs/{}/t/outcome.json", short_name(RUN_STATE_DIR)),
+            "docs/COYOTE~1/t/outcome.json".to_string(),
         ];
         for path in &outside {
             fx.file(path);
@@ -6019,6 +6076,23 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_file_named_like_a_run_state_short_name_is_still_shared() {
+        let fx = Fixture::new("work-short-named-file");
+        let set = work_set(&fx, "**");
+        let mut plain = fx.load();
+        plain.apply(allow("**"), WriteScope::Global).unwrap();
+        let path = "docs/COYOTE~1.txt";
+        let canonical = fx.file(path);
+
+        for set in [&set, &plain] {
+            assert_eq!(
+                rules_for_anyone(set).verdict(&wire(path), &canonical),
+                Verdict::Shared
+            );
+        }
+    }
+
     /// Pins `RESERVED_DIRS` to the deny: a reserved dir added there is refused here.
     #[test]
     fn every_reserved_dir_of_a_session_is_refused_in_the_requesters_own_area() {
@@ -6027,7 +6101,11 @@ mod tests {
         let own = anyone().0;
         let mut refused = Vec::new();
         for dir in RESERVED_DIRS {
-            for spelling in [dir.to_string(), dir.to_uppercase(), short_name(dir)] {
+            for spelling in [
+                dir.to_string(),
+                dir.to_uppercase(),
+                short_name(dir).to_string(),
+            ] {
                 let path = in_area(&own, &format!("{spelling}/t/x.txt"));
                 fx.file(&path);
                 refused.push(path);
