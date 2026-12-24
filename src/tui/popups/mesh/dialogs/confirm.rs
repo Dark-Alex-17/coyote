@@ -24,17 +24,20 @@ pub(crate) fn actions() -> &'static [ActionSpec] {
 }
 
 /// Asks yes or no before `on_yes`, showing the command line the action
-/// stands for, if it has one.
+/// stands for, if it has one. It opens on Cancel.
 pub(crate) fn open(command: Option<String>, on_yes: PopupOutcome) -> OpenModal {
     let kind = Modal::Confirm;
     OpenModal {
         kind,
-        body: Body::Choice(Dialog::new(
-            kind.title(),
-            command.into_iter().collect(),
-            yes_or_cancel(kind),
-            DIALOG_HINTS,
-        )),
+        body: Body::Choice(
+            Dialog::new(
+                kind.title(),
+                command.into_iter().collect(),
+                yes_or_cancel(kind),
+                DIALOG_HINTS,
+            )
+            .selected(CANCEL_INDEX),
+        ),
         on_yes: Some(on_yes),
     }
 }

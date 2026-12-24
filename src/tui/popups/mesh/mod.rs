@@ -1117,10 +1117,22 @@ mod tests {
             state.modal.as_ref().map(|open| open.kind),
             Some(Modal::Confirm)
         );
+        state.on_key(PopupKey::Up, &CX);
         match state.on_key(PopupKey::Enter, &CX) {
             PopupOutcome::Leave(line) => assert_eq!(line, ".mesh off"),
             _ => panic!("yes does not run the action"),
         }
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn a_dangerous_action_runs_nothing_on_an_enter_straight_after_it_asks() {
+        let mut state = loaded(fixtures::view());
+        assert!(matches!(state.run(&LEAVES, &CX), PopupOutcome::None));
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &CX),
+            PopupOutcome::None
+        ));
         assert!(state.modal.is_none());
     }
 
