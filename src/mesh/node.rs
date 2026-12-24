@@ -19,8 +19,9 @@ use announces::{
     AnnounceFiler, AnnouncedDestination, DISCOVERED_FIRES_PER_SEC, DiscoveredThrottle,
     record_announce,
 };
+pub(crate) use announces::{FailedContact, LastFailure};
 use announces::{
-    announce_destination, announce_periodically, note_recently_seen, note_return,
+    LastFailures, announce_destination, announce_periodically, note_recently_seen, note_return,
     note_version_refusal, receive_announces, refuse_incompatible_peer,
 };
 #[cfg(all(test, unix))]
