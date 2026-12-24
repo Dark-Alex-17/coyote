@@ -25,6 +25,45 @@ const INPUTS_DIR: &str = RESERVED_DIRS[1];
 /// Directory entries `collect_outputs` looks at before it stops walking.
 const WALK_MAX_ENTRIES: usize = 65_536;
 
+/// Whether the directory name `name` is one of the `RESERVED_DIRS`, as `names_dir` judges.
+pub(crate) fn is_reserved_name(name: &str) -> bool {
+    RESERVED_DIRS.iter().any(|dir| names_dir(name, dir))
+}
+
+/// Whether the directory name `name` reaches `dir`: equal after full Unicode case folding,
+/// because case-insensitive filesystems alias `.COYOTE-WORK`, or `inputs` spelled with a
+/// LONG S, to the real directory; or shaped like the 8.3 short name a Windows volume
+/// generates for it.
+pub(crate) fn names_dir(name: &str, dir: &str) -> bool {
+    name.to_uppercase().to_lowercase() == dir || is_short_name_of(name, dir)
+}
+
+/// Whether `name` is `<prefix>~<digits>`, with any extension, where the prefix is how
+/// Windows starts the 8.3 short name of `dir`: leading dots, spaces and dots dropped,
+/// upper-cased, and cut so prefix, tilde and digits fit in eight characters. The hashed
+/// form Windows falls back to after a few collisions is not matched; canonicalizing a
+/// path on Windows yields long names, so a resolved path never carries a short one.
+fn is_short_name_of(name: &str, dir: &str) -> bool {
+    let stem = name.split_once('.').map_or(name, |(stem, _)| stem);
+    let Some((prefix, digits)) = stem.split_once('~') else {
+        return false;
+    };
+    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
+        return false;
+    }
+    let basis: String = dir
+        .trim_start_matches('.')
+        .chars()
+        .filter(|c| !matches!(c, '.' | ' '))
+        .collect();
+    let length = basis.len().min(7usize.saturating_sub(digits.len()));
+    length > 0
+        && prefix.len() == length
+        && basis
+            .get(..length)
+            .is_some_and(|start| prefix.eq_ignore_ascii_case(start))
+}
+
 /// A path param that is not a plain relative path inside the work area. The peer's text
 /// is never part of the message: it is untrusted.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,10 +130,8 @@ impl WorkArea {
     }
 
     /// Whether `path`, taken RELATIVE TO THE SESSION DIR, lies in a reserved directory:
-    /// its first normal component is a `RESERVED_DIRS` name after full Unicode case
-    /// folding, because case-insensitive filesystems alias `.COYOTE-WORK`, or `inputs`
-    /// spelled with a LONG S, to the real directory. A name that is not UTF-8 cannot fold
-    /// to one.
+    /// its first normal component is a name `is_reserved_name` accepts. A name that is
+    /// not UTF-8 cannot fold to one.
     pub(crate) fn is_reserved(path: &Path) -> bool {
         path.components()
             .find_map(|component| match component {
@@ -102,10 +139,7 @@ impl WorkArea {
                 _ => None,
             })
             .and_then(|first| first.to_str())
-            .is_some_and(|first| {
-                let folded = first.to_uppercase().to_lowercase();
-                RESERVED_DIRS.contains(&folded.as_str())
-            })
+            .is_some_and(is_reserved_name)
     }
 
     /// `param` as a path relative to the session dir, refused when it is not a wire path,
@@ -381,6 +415,34 @@ mod tests {
         assert!(WorkArea::is_reserved(Path::new(".coyote-wor\u{212A}")));
         let tmp = TempDir::new("work-area-confine-fold");
         assert_eq!(area(&tmp).confine("input\u{17F}/t/x"), Err(InvalidParams));
+    }
+
+    #[test]
+    fn reserved_dirs_are_reserved_under_their_windows_short_names() {
+        for short in [
+            "COYOTE~1",
+            "coyote~2",
+            "COYOT~10",
+            "INPUTS~1",
+            "Inputs~3.dir",
+        ] {
+            assert!(is_reserved_name(short), "{short}");
+            assert!(
+                WorkArea::is_reserved(&Path::new(short).join("t")),
+                "{short}"
+            );
+        }
+        for name in [
+            "INPUT~1",
+            "INPUTS~",
+            "INPUTS~X",
+            "INPUTS~12",
+            "OUT~1",
+            "~1",
+            "INPUTS1",
+        ] {
+            assert!(!is_reserved_name(name), "{name}");
+        }
     }
 
     #[test]

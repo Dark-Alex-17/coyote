@@ -9,8 +9,10 @@
 //! Evaluation is deny-first and judged on the file that is actually on disk. A candidate
 //! inside either config directory, the workspace's or the global one, or under a `.git`
 //! directory at any depth, is refused before any list is consulted, and nothing lifts
-//! that; then a user deny from either layer; then the built-in deny of secret names, which
-//! an `override` lifts for one exact resolved file; only then does an allow serve it. Deny
+//! that; so is run state, and under a configured work root every identity's area but the
+//! requester's own and the reserved directories of its sessions; then a user deny from
+//! either layer; then the built-in deny of secret names, which an `override` lifts for one
+//! exact resolved file; only then does an allow serve it. Deny
 //! and built-in deny are judged on both the name the peer sent, a parsed `WirePath`, and
 //! the path it resolved to under the share root; allow and override are judged on the
 //! resolved path alone. An override grants nothing on its own: an allow must still match,
@@ -27,6 +29,7 @@ use crate::mesh::notify::NoticeText;
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::area::{RUN_STATE_DIR, is_reserved_name, names_dir};
 use crate::mesh::write_atomically;
 use crate::mesh::{
     canonical_hash, canonicalize, display_text, hex_lower, mesh_cache_dir, mesh_config_dir,
@@ -303,9 +306,10 @@ pub(crate) enum Judgement {
 
 /// `Judgement` with the reason a denial hides, for the human's own listing rather than a
 /// peer's answer. `Protected` is a file under a directory nothing lifts, a config
-/// directory or a `.git` at any depth, and also one that did not resolve to plain
-/// segments under the share root, since no rule can serve either; `Denied` is a user
-/// deny; `BuiltinDenied` the built-in deny no override lifts.
+/// directory, a `.git` or run state at any depth, or a work area closed to the requester,
+/// and also one that did not resolve to plain segments under the share root, since no
+/// rule can serve either; `Denied` is a user deny; `BuiltinDenied` the built-in deny no
+/// override lifts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Verdict {
     Shared,
@@ -414,6 +418,7 @@ pub(crate) struct ShareLocations {
     workspace_config_dir_names: Vec<String>,
     mesh_cache_dir: Option<PathBuf>,
     protected: Vec<PathBuf>,
+    work_root: Option<PathBuf>,
 }
 
 impl ShareLocations {
@@ -429,6 +434,7 @@ impl ShareLocations {
             workspace_config_dir_names,
             mesh_cache_dir: None,
             protected: Vec::new(),
+            work_root: None,
         }
     }
 
@@ -454,6 +460,7 @@ impl ShareLocations {
             workspace_config_dir_names,
             mesh_cache_dir: None,
             protected: Vec::new(),
+            work_root: None,
         }
     }
 
@@ -464,6 +471,13 @@ impl ShareLocations {
 
     pub(crate) fn with_protected(mut self, dir: &Path) -> Self {
         self.protected.push(dir.to_path_buf());
+        self
+    }
+
+    /// The `WorkerConfig::work_root` whose identity areas `ShareRules` keeps from every
+    /// requester but their owner.
+    pub(crate) fn with_work_root(mut self, work_root: &Path) -> Self {
+        self.work_root = Some(work_root.to_path_buf());
         self
     }
 
@@ -611,6 +625,12 @@ impl ShareSet {
             case_insensitive,
             protected_dirs: protected_dirs(&self.locations),
             canonical_root,
+            work_root: self
+                .locations
+                .work_root
+                .as_deref()
+                .and_then(|dir| canonicalize(dir).ok()),
+            requester: peer.identity.to_string(),
         })
     }
 
@@ -1077,6 +1097,8 @@ impl ShareSet {
             case_insensitive,
             protected_dirs: protected_dirs(&self.locations),
             canonical_root: self.canonical_root()?,
+            work_root: None,
+            requester: String::new(),
         };
         let mut walk = Walk::new(&rules, walk_bound, cap);
         walk.run_from([pattern]);
@@ -1180,12 +1202,13 @@ pub(crate) fn write_target(workspace_exists: bool, scope: WriteScope) -> Layer {
 }
 
 /// The compiled policy, applied after the caller has resolved `root/path` on disk. Deny
-/// always wins: a protected directory first, which nothing lifts; then a user deny from
-/// either layer; then the built-in deny unless a global override names this exact file;
-/// and only then does an allow serve the file. Deny is judged on both the name the peer sent
-/// and the path it resolved to under the share root, so no alias dodges one; allow and
-/// override are judged on the resolved path alone, so a symlink serves only what an allow
-/// names on disk. An override lifts the built-in layer alone and grants nothing.
+/// always wins: a protected directory, run state, or a work area closed to the requester
+/// first, which nothing lifts; then a user deny from either layer; then the built-in deny
+/// unless a global override names this exact file; and only then does an allow serve the
+/// file. Deny is judged on both the name the peer sent and the path it resolved to under
+/// the share root, so no alias dodges one; allow and override are judged on the resolved
+/// path alone, so a symlink serves only what an allow names on disk. An override lifts
+/// the built-in layer alone and grants nothing.
 pub(crate) struct ShareRules {
     allow: GlobSet,
     deny: GlobSet,
@@ -1194,6 +1217,11 @@ pub(crate) struct ShareRules {
     case_insensitive: bool,
     protected_dirs: Vec<PathBuf>,
     canonical_root: PathBuf,
+    /// `None` when no work root is configured or it does not resolve, so nothing is under it.
+    work_root: Option<PathBuf>,
+    /// The identity hash naming the one area under `work_root` the requester may be served
+    /// from; empty for `PeerRef::unscoped`, which owns none.
+    requester: String,
 }
 
 impl ShareRules {
@@ -1227,6 +1255,9 @@ impl ShareRules {
         if resolved.split('/').any(|segment| segment == ".git") {
             return Verdict::Protected;
         }
+        if is_run_state(wire, &resolved) || self.in_closed_work_area(wire, canonical) {
+            return Verdict::Protected;
+        }
         let alias = wire.segments().collect::<Vec<_>>().join("/");
         if self.deny.is_match(&alias) || self.deny.is_match(&resolved) {
             return Verdict::Denied;
@@ -1253,6 +1284,30 @@ impl ShareRules {
         self.protected_dirs
             .iter()
             .any(|dir| canonical.starts_with(dir))
+    }
+
+    /// Whether the file, or the name the peer sent, lies under the work root outside the
+    /// requester's own identity area, or in a reserved directory of one of its sessions.
+    /// The name is judged too, so a link inside another identity's area that leads back out
+    /// of it is refused as the area itself is.
+    fn in_closed_work_area(&self, wire: &WirePath, canonical: &Path) -> bool {
+        let Some(work_root) = &self.work_root else {
+            return false;
+        };
+        let named = self.canonical_root.join(wire.to_relative_path());
+        [canonical, named.as_path()].into_iter().any(|path| {
+            let segments = if self.case_insensitive {
+                segments_under_folded(work_root, path)
+            } else {
+                segments_under(work_root, path)
+            };
+            segments.is_some_and(|segments| match segments.as_slice() {
+                [] => true,
+                [identity, ..] if *identity != self.requester => true,
+                [_identity, _session, first, ..] => is_reserved_name(first),
+                _ => false,
+            })
+        })
     }
 
     /// The `/`-separated path of `canonical` under the share root; `None` for a path that
@@ -1530,6 +1585,30 @@ fn segments_under<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a str>> {
             _ => None,
         })
         .collect()
+}
+
+/// `segments_under` matching `root`'s own segments without regard to case, since on some
+/// case-folding filesystems canonicalizing keeps the spelling a peer asked for.
+fn segments_under_folded<'a>(root: &Path, path: &'a Path) -> Option<Vec<&'a str>> {
+    let mut rest = path.components();
+    for expected in root.components() {
+        let found = rest.next()?;
+        if found != expected
+            && found.as_os_str().to_str()?.to_lowercase()
+                != expected.as_os_str().to_str()?.to_lowercase()
+        {
+            return None;
+        }
+    }
+    segments_under(Path::new(""), rest.as_path())
+}
+
+/// Whether the peer's name or the resolved file passes through a run state directory at
+/// any depth, under any spelling `names_dir` accepts: outcome files are never served.
+fn is_run_state(wire: &WirePath, resolved: &str) -> bool {
+    wire.segments()
+        .chain(resolved.split('/'))
+        .any(|segment| names_dir(segment, RUN_STATE_DIR))
 }
 
 /// `canonical` opened, with the metadata of that very handle, or `None` for anything but
@@ -1908,6 +1987,7 @@ mod tests {
     use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
     use crate::mesh::hex_lower;
     use crate::mesh::test_support::{TempDir, fake_hash};
+    use crate::mesh::work::area::RESERVED_DIRS;
     use crate::source_scan;
     use crate::testing::{EnvVarGuard, debug_snapshot, install_log_collector, warn_snapshot};
     use crate::utils::get_env_name;
@@ -5806,5 +5886,230 @@ mod tests {
         assert_eq!(listed_paths(&after_a), ["b.md", "c.md"]);
         assert_eq!(listed_paths(&unknown), ["a.md", "b.md", "c.md"]);
         assert!(unknown.next.is_none());
+    }
+
+    /// The share set allowing `pattern`, with a work root inside the share root and outside
+    /// the cache dir, so only the work-area deny keeps a work area from a peer.
+    fn work_set(fx: &Fixture, pattern: &str) -> ShareSet {
+        let mut set = ShareSet::load(fx.locations().with_work_root(&fx.root.join("work")));
+        set.apply(allow(pattern), WriteScope::Global).unwrap();
+        set
+    }
+
+    /// `relative` in session `s` of `identity`'s area under the `work_set` work root.
+    fn in_area(identity: &str, relative: &str) -> String {
+        format!("work/{identity}/s/{relative}")
+    }
+
+    /// The fetch of `wire_text` once the peer holds a grant for it.
+    fn granted(fx: &Fixture, set: &ShareSet, wire_text: &str) -> Served {
+        let store = grant_store(fx);
+        store
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &[wire_text.to_string()],
+                None,
+                now(),
+            )
+            .unwrap();
+        fetch_with(set, wire_text, false, Some((&store, now())))
+    }
+
+    /// The first 8.3 short name Windows gives the directory `dir`.
+    fn short_name(dir: &str) -> String {
+        let basis = dir.trim_start_matches('.').to_ascii_uppercase();
+        format!("{}~1", &basis[..basis.len().min(6)])
+    }
+
+    #[test]
+    fn a_granted_artifact_in_the_requesters_own_work_area_is_served() {
+        let fx = Fixture::new("work-own-area");
+        let set = work_set(&fx, "docs/**");
+        let path = in_area(&anyone().0, "out/result.txt");
+        fx.file(&path);
+
+        let served = granted(&fx, &set, &path);
+
+        let Served::File(file) = served else {
+            panic!("{served:?}");
+        };
+        assert_eq!(file.via, Via::Grant);
+    }
+
+    #[test]
+    fn another_identitys_work_area_is_refused_past_an_allow_and_a_grant() {
+        let fx = Fixture::new("work-other-area");
+        let set = work_set(&fx, "**");
+        let path = in_area(&fake_hash(0x3c), "out/result.txt");
+        let canonical = fx.file(&path);
+        let own = in_area(&anyone().0, "out/result.txt");
+        let own_canonical = fx.file(&own);
+
+        assert!(is_not_shared(&granted(&fx, &set, &path)));
+        assert_eq!(
+            rules_for_anyone(&set).verdict(&wire(&path), &canonical),
+            Verdict::Protected
+        );
+        assert_eq!(
+            set.rules(&PeerRef::unscoped(), false)
+                .unwrap()
+                .verdict(&wire(&own), &own_canonical),
+            Verdict::Protected,
+            "a peer nothing is scoped to owns no work area"
+        );
+    }
+
+    /// On a case-insensitive share the work root matches under any spelling, so a peer
+    /// cannot reach another identity's area by changing the case of the root's name.
+    /// The root exists under its configured spelling, as it would on a case-folding host.
+    #[test]
+    fn another_identitys_work_area_is_refused_under_a_respelled_work_root() {
+        let fx = Fixture::new("work-other-area-case");
+        fs::create_dir_all(fx.root.join("work")).unwrap();
+        let set = work_set(&fx, "**");
+        let (identity, destination) = anyone();
+        let peer = PeerRef {
+            identity: &identity,
+            destination: &destination,
+        };
+        let folded = set.rules(&peer, true).unwrap();
+        let other = format!("WORK/{}/s/out/result.txt", fake_hash(0x3c));
+        let other_canonical = fx.file(&other);
+        let own = format!("WORK/{identity}/s/out/result.txt");
+        let own_canonical = fx.file(&own);
+
+        assert_eq!(
+            folded.verdict(&wire(&other), &other_canonical),
+            Verdict::Protected
+        );
+        assert!(is_not_shared(&fetch_with(&set, &other, true, None)));
+        assert_eq!(
+            folded.verdict(&wire(&own), &own_canonical),
+            Verdict::Shared
+        );
+        assert!(matches!(
+            fetch_with(&set, &own, true, None),
+            Served::File(_)
+        ));
+    }
+
+    #[test]
+    fn run_state_is_refused_past_a_grant_inside_and_outside_the_work_root() {
+        let fx = Fixture::new("work-run-state");
+        let set = work_set(&fx, "**");
+        let plain = fx.load();
+        let outcome = format!("{RUN_STATE_DIR}/t/outcome.json");
+        let outside = [
+            outcome.clone(),
+            format!("docs/{}/t/outcome.json", RUN_STATE_DIR.to_uppercase()),
+            format!("docs/{}/t/outcome.json", short_name(RUN_STATE_DIR)),
+        ];
+        for path in &outside {
+            fx.file(path);
+        }
+        let own = in_area(&anyone().0, &outcome);
+        fx.file(&own);
+
+        for path in outside.iter().chain([&own]) {
+            assert!(is_not_shared(&granted(&fx, &set, path)), "{path}");
+        }
+        for path in &outside {
+            assert!(is_not_shared(&fetch(&plain, path)), "{path}");
+        }
+    }
+
+    /// Pins `RESERVED_DIRS` to the deny: a reserved dir added there is refused here.
+    #[test]
+    fn every_reserved_dir_of_a_session_is_refused_in_the_requesters_own_area() {
+        let fx = Fixture::new("work-reserved");
+        let set = work_set(&fx, "**");
+        let own = anyone().0;
+        let mut refused = Vec::new();
+        for dir in RESERVED_DIRS {
+            for spelling in [dir.to_string(), dir.to_uppercase(), short_name(dir)] {
+                let path = in_area(&own, &format!("{spelling}/t/x.txt"));
+                fx.file(&path);
+                refused.push(path);
+            }
+        }
+        let kept = in_area(&own, "out/x.txt");
+        fx.file(&kept);
+
+        for path in &refused {
+            assert!(is_not_shared(&granted(&fx, &set, path)), "{path}");
+        }
+        assert!(matches!(fetch(&set, &kept), Served::File(_)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_in_a_shared_area_into_another_identitys_work_area_is_refused() {
+        let fx = Fixture::new("work-link");
+        let set = work_set(&fx, "**");
+        let other = in_area(&fake_hash(0x3c), "out/result.txt");
+        fx.file(&other);
+        let area = fx.root.join("work").join(fake_hash(0x3c));
+        fx.link("docs/peek.txt", &fx.root.join(&other).display().to_string());
+        fx.link("docs/peek", &area.display().to_string());
+
+        assert!(is_not_shared(&granted(&fx, &set, "docs/peek.txt")));
+        assert!(is_not_shared(&granted(
+            &fx,
+            &set,
+            "docs/peek/s/out/result.txt"
+        )));
+    }
+
+    #[test]
+    fn a_work_root_changes_no_verdict_outside_it() {
+        let fx = Fixture::new("work-outside");
+        let mut plain = fx.load();
+        plain.apply(allow("**"), WriteScope::Global).unwrap();
+        plain
+            .apply(deny("src/vault/**"), WriteScope::Global)
+            .unwrap();
+        let with_root = ShareSet::load(fx.locations().with_work_root(&fx.root.join("work")));
+        let nested = in_area(&anyone().0, &format!("out/{}/x.txt", RESERVED_DIRS[1]));
+        let nested_canonical = fx.file(&nested);
+
+        for path in [
+            "docs/a.md".to_string(),
+            format!("{}/t/x.txt", RESERVED_DIRS[1]),
+            "src/vault/seed.txt".to_string(),
+            "src/.env".to_string(),
+            ".git/config".to_string(),
+        ] {
+            let canonical = fx.file(&path);
+            assert_eq!(
+                rules_for_anyone(&with_root).verdict(&wire(&path), &canonical),
+                rules_for_anyone(&plain).verdict(&wire(&path), &canonical),
+                "{path}"
+            );
+        }
+        assert_eq!(
+            rules_for_anyone(&with_root).verdict(&wire(&nested), &nested_canonical),
+            Verdict::Shared,
+            "a reserved name below the session level is an ordinary output"
+        );
+    }
+
+    #[test]
+    fn a_listing_shows_the_requesters_own_work_area_and_no_other() {
+        let fx = Fixture::new("work-list");
+        let set = work_set(&fx, "**");
+        let own = in_area(&anyone().0, "out/a.txt");
+        for path in [
+            own.clone(),
+            in_area(&fake_hash(0x3c), "out/b.txt"),
+            in_area(&anyone().0, &format!("{}/t/x.txt", RESERVED_DIRS[1])),
+            "docs/c.md".to_string(),
+        ] {
+            fx.file(&path);
+        }
+
+        let page = listing(&set, None, DEFAULT_LIST_WALK_BOUND);
+
+        assert_eq!(listed_paths(&page), ["docs/c.md", own.as_str()]);
     }
 }
