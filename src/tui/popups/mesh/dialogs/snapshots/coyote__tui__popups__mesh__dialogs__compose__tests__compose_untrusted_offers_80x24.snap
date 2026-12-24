@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/compose.rs
+expression: harness.draw()
+---
+"> ┌ 2d6c88e1 isn't trusted ──────────────────────────────────────────────────┐  "
+"  │ You don't trust 2d6c88e1 (user 9e04b1f7), so nothing can be sent to it.… │  "
+"I │                                                                          │  "
+"  │▸ 1  Trust this session, then come back to the message                    │  "
+"P │     .mesh access trust session 2d6c88e12d6c88e12d6c88e12d6c88e1          │  "
+"• │  2  Trust every session of 9e04b1f7                                      │  "
+"• │     .mesh access trust user 9e04b1f79e04b1f79e04b1f79e04b1f7             │  "
+"  │  3  Ask them to trust you, with an intro written in the composer         │  "
+"  │     .mesh access ask 2d6c88e12d6c88e12d6c88e12d6c88e1                    │  "
+"  │  4  Pick someone else                                                    │  "
+"R │                                                                          │  "
+"  │ Asking only reaches them if their user already knows you (they trusted   │  "
+"  │ you, or another session of yours, before).                               │  "
+"  └ ↑↓ choose  Enter select  c command to composer  Esc back ────────────────┘  "
+" └ Tab next tab  Enter read  n new  Space actions  Esc close ─────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

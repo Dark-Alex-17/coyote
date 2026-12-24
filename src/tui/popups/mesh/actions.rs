@@ -21,7 +21,6 @@ pub(crate) struct Target<'a> {
 pub(crate) struct ActionSpec {
     /// The `.mesh` verb the action runs; `None` for an action only the
     /// screen offers.
-    #[expect(dead_code, reason = "TASK-1825: the coverage test reads it")]
     pub(crate) verb: Option<Verb>,
     pub(crate) key: &'static str,
     pub(crate) label: &'static str,

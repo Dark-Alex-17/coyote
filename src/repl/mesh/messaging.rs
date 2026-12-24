@@ -1470,6 +1470,61 @@ pub(crate) struct MessageToSend<'a> {
     pub(crate) attachment: Option<Attachment>,
 }
 
+/// A message `prepare_message` readied, owned, for `message_core` once the human agrees.
+pub(crate) struct PreparedMessage {
+    destination: String,
+    identity: String,
+    first_contact: bool,
+    text: String,
+}
+
+impl PreparedMessage {
+    pub(crate) fn to_send(&self) -> MessageToSend<'_> {
+        MessageToSend {
+            target: &self.destination,
+            destination: &self.destination,
+            identity: &self.identity,
+            first_contact: self.first_contact,
+            text: &self.text,
+            attachment: None,
+        }
+    }
+}
+
+/// What `.mesh messaging send` runs before it asks, for a caller with a core's context:
+/// the same pre-flight on the session at `destination`, then the question it asks and the
+/// message that sends `text` there. `None` when Ctrl-C ended the wait for an unheard one.
+pub(crate) async fn prepare_message(
+    cx: &CoreCx<'_>,
+    destination: &str,
+    text: &str,
+) -> Result<Option<(Confirm, PreparedMessage)>> {
+    let runtime = running(cx)?;
+    let Some(Contact { peer, asked }) =
+        peer_for_contact(&runtime, destination, MESSAGE_REFUSAL_TAIL, cx.abort).await?
+    else {
+        return Ok(None);
+    };
+    let trust = runtime.trust();
+    let name = runtime.who_at(destination).to_string();
+    let lines = send_preview(
+        &name,
+        destination,
+        trust_label(
+            trust.authorize(&peer.identity_hash, destination),
+            trust.identity_standing(&peer.identity_hash),
+        ),
+        None,
+    );
+    let message = PreparedMessage {
+        destination: destination.to_string(),
+        identity: peer.identity_hash,
+        first_contact: asked,
+        text: text.to_string(),
+    };
+    Ok(Some((message_confirm(&lines), message)))
+}
+
 pub(crate) async fn message_core(
     cx: &CoreCx<'_>,
     message: MessageToSend<'_>,

@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/dialogs/compose.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+"  ┌ New message ───────────────────────────────────────────── to one session ┐  "
+"I │ To         ephemeris (Maki)                                     trusted  │  "
+"  │     ┌ Run this? ───────────────────────────────────────────────────┐     │  "
+"P │ Mes │                                                              │     │  "
+"• │  Me │ This sends your text to ephemeris (Maki) (a71c04d2, trust:   │     │  "
+"• │  Yo │ trusted) over the mesh.                                      │     │  "
+"  │     │                                                              │     │  "
+"  │     │   Run this?                                                  │     │  "
+"  │     │ ▸ Cancel                                                     │     │  "
+"R └ Ctr │                                                              │ ────┘  "
+" │      └ Enter choose  Esc close ─────────────────────────────────────┘  new │ "
+" │       ● ? Rebase parser-fix onto main first?                  needs you 2m │ "
+" │▸      ● ? Are you touching the parser tests?            envoy replied ◌ 6m │ "
+" └ Tab next tab  Enter read  n new  Space actions  Esc close ─────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "
