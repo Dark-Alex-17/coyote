@@ -31,6 +31,7 @@ pub(crate) mod profile_edit;
     expect(dead_code, reason = "no caller until the worker admits tasks")
 )]
 pub(crate) mod queue;
+pub(crate) mod requester;
 #[cfg_attr(
     not(test),
     expect(dead_code, reason = "no caller until the worker accepts tasks")

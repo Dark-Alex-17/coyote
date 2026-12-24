@@ -18,7 +18,8 @@ use super::idle::{IdleNotify, IdleSink};
 use super::lan_count::{RnsdLanReader, RnsdLocator};
 #[cfg(unix)]
 use super::message::{
-    PeerBody, emitted_fields_len, from_request_body, is_farewell_as_kept, received_reply,
+    DecodeOptions, PeerBody, ReceivedBody, emitted_fields_len, from_received_body_with,
+    is_farewell_as_kept, received_reply,
 };
 use super::message::{PeerKind, PeerMessage, RawPeerMessage};
 #[cfg(unix)]
@@ -1426,8 +1427,9 @@ impl FakeNode {
     }
 }
 
-/// Serves `/message` the way a peer's slot does, minus the slot: each body is decoded,
-/// kept, and acknowledged by id, or left unanswered once `silent` is set.
+/// Serves `/message` the way a worker's slot does, minus the slot: each body, a task
+/// included, is decoded, kept, and acknowledged by id, or left unanswered once `silent`
+/// is set.
 #[cfg(unix)]
 #[derive(Default)]
 struct MessageRecorder {
@@ -1439,8 +1441,9 @@ struct MessageRecorder {
 #[async_trait]
 impl Handler for MessageRecorder {
     async fn handle(&self, request: AdmittedRequest) -> Reply {
-        match from_request_body(&request.body) {
-            Ok(body) => {
+        let options = DecodeOptions { accept_tasks: true };
+        match from_received_body_with(&ReceivedBody::from_value(&request.body), options) {
+            Ok((body, _)) => {
                 let reply = received_reply(&body.id);
                 self.seen.lock().push(body);
                 if self.silent.load(Ordering::Relaxed) {

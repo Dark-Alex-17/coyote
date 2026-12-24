@@ -1,4 +1,6 @@
 use super::*;
+use crate::mesh::work::constants::{WORK_PARAMS_MAX, WORK_PROFILE_MAX_CHARS};
+use crate::mesh::work::requester::CANCEL_TEXT;
 
 pub const MESH_FUNCTION_PREFIX: &str = "mesh__";
 
@@ -41,11 +43,18 @@ pub(super) const REPLY_THREAD_IS_THE_RECEIVERS: &str =
 
 pub(crate) const INTERIM_NOTE_KEEPS_THE_QUESTION_OPEN: &str = "an interim note: the question stays open on the receiver; to answer it later, call mesh__send with the same in_reply_to and kind: \"reply\" (or no kind)";
 
+pub(super) const CANCEL_KEEPS_THE_TASK_OPEN: &str = "a cancel request: the task stays open until its result arrives, which is `failed` / `cancelled` when the worker stopped it and may still be `answered` when the cancel came too late; collect it with mesh__collect --id <the task's id>";
+
 pub(super) const NOTE_NEEDS_IN_REPLY_TO: &str = "kind: \"note\" needs in_reply_to: the id of the open question it refers to; to send a plain message, omit kind";
 
 pub(super) const REPLY_NEEDS_IN_REPLY_TO: &str = "kind: \"reply\" needs in_reply_to: the message_id of the question it answers; to send a plain message, omit kind";
 
-pub(super) const KIND_IS_REPLY_OR_NOTE: &str = "kind must be \"reply\" or \"note\"; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message";
+pub(super) const KIND_IS_REPLY_OR_NOTE: &str = "kind must be \"reply\" or \"note\" on a message; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message. \"task\" sends a task and \"cancel\" with in_reply_to cancels one";
+
+pub(super) const TASK_TAKES_NO_IN_REPLY_TO: &str = "kind: \"task\" takes no in_reply_to: a task is new work, never an answer; to continue a task's work session pass its thread, and to stop a task use kind: \"cancel\"";
+
+pub(super) const CANCEL_NEEDS_IN_REPLY_TO: &str =
+    "kind: \"cancel\" needs in_reply_to: the id mesh__send returned for the task to stop";
 
 pub(super) const MAY_HAVE_ARRIVED_NEXT_ACTION: &str = "Do not send it again yet: it may have arrived. Check this session's inbox (mesh__check_inbox) for a reply first.";
 
@@ -103,6 +112,43 @@ fn peer_schema() -> JsonSchema {
         type_value: Some("string".to_string()),
         description: Some(SESSION_HASH_ARGUMENT.into()),
         ..Default::default()
+    }
+}
+
+/// What a `mesh__send` call sends, read from its `kind` and `in_reply_to` by `send_kind`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum SendKind {
+    /// No `kind`: a plain message, or a reply when it carries `in_reply_to`.
+    Plain,
+    Reply,
+    Note,
+    Task,
+    Cancel,
+}
+
+impl SendKind {
+    /// Every kind a caller can name, in the order the `kind` enum lists them.
+    pub(super) const NAMED: [SendKind; 4] = [
+        SendKind::Reply,
+        SendKind::Note,
+        SendKind::Task,
+        SendKind::Cancel,
+    ];
+
+    pub(super) fn word(self) -> Option<&'static str> {
+        match self {
+            Self::Plain => None,
+            Self::Reply => Some("reply"),
+            Self::Note => Some("note"),
+            Self::Task => Some("task"),
+            Self::Cancel => Some("cancel"),
+        }
+    }
+
+    pub(super) fn from_word(word: &str) -> Option<Self> {
+        Self::NAMED
+            .into_iter()
+            .find(|kind| kind.word() == Some(word))
     }
 }
 
@@ -257,13 +303,16 @@ impl MeshTool {
                                 ..Default::default()
                             },
                         ),
-                        ("message".to_string(), message_schema("The message text")),
+                        (
+                            "message".to_string(),
+                            message_schema("The message text, or the task's instruction with kind: \"task\"; required except with kind: \"cancel\""),
+                        ),
                         ("title".to_string(), title_schema()),
                         (
                             "in_reply_to".to_string(),
                             JsonSchema {
                                 type_value: Some("string".to_string()),
-                                description: Some("The `message_id` of the other session's question this message answers; makes it a reply".into()),
+                                description: Some("The `message_id` of the other session's question this message answers; makes it a reply. With kind: \"cancel\", the id of your task to stop".into()),
                                 ..Default::default()
                             },
                         ),
@@ -271,14 +320,44 @@ impl MeshTool {
                             "kind".to_string(),
                             JsonSchema {
                                 type_value: Some("string".to_string()),
-                                enum_value: Some(vec!["reply".to_string(), "note".to_string()]),
-                                description: Some("With `in_reply_to`: `reply` (the default) answers the question and closes it on the receiver; `note` is an interim note that refers to the open question without answering it (it lands in the other session's inbox, never with its envoy). Without `in_reply_to`, leave `kind` out: either value is refused then and the message is a plain message.".into()),
+                                enum_value: Some(
+                                    SendKind::NAMED
+                                        .iter()
+                                        .filter_map(|kind| kind.word())
+                                        .map(str::to_string)
+                                        .collect(),
+                                ),
+                                description: Some(format!("With `in_reply_to`: `reply` (the default) answers the question and closes it on the receiver; `note` is an interim note that refers to the open question without answering it (it lands in the other session's inbox, never with its envoy). Without `in_reply_to`, leave `kind` out for a plain message: `reply` and `note` are refused then. `task` (no `in_reply_to`) sends `message` as work to a session whose status card lists `work` in its caps, under `profile` with `params`, and is refused when its last card does not; its `accepted` reply and its result are collected with mesh__collect --id <id>. `cancel` with the task's id as `in_reply_to` asks that session to stop the task; `message` is optional then (default \"{CANCEL_TEXT}\") and the task's result still arrives.")),
                                 ..Default::default()
                             },
                         ),
                         ("thread".to_string(), thread_schema()),
+                        (
+                            "profile".to_string(),
+                            JsonSchema {
+                                type_value: Some("string".to_string()),
+                                description: Some(format!("With kind: \"task\": the worker profile to run it under, as the session's card names it (at most {WORK_PROFILE_MAX_CHARS} characters); omit for the session's default profile")),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "params".to_string(),
+                            JsonSchema {
+                                type_value: Some("object".to_string()),
+                                description: Some(format!("With kind: \"task\": the profile's parameters, at most {WORK_PARAMS_MAX} keys, each a string, integer or boolean. When the session's card describes the profile they are checked against it before sending")),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "expires_in_secs".to_string(),
+                            JsonSchema {
+                                type_value: Some("integer".to_string()),
+                                description: Some("With kind: \"task\": seconds from now after which the task should no longer be started (at least 1); omit for no expiry".into()),
+                                ..Default::default()
+                            },
+                        ),
                     ])),
-                    required: Some(vec!["to".to_string(), "message".to_string()]),
+                    required: Some(vec!["to".to_string()]),
                     ..Default::default()
                 },
                 agent: false,

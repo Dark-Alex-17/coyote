@@ -63,11 +63,20 @@ impl PendingState {
 
     /// Escalation is one-shot: a second `escalated` reply to a question already
     /// `Escalated` is a message, not an answer. Acceptance is one-shot the same way.
-    fn accepts(self, disposition: Disposition) -> bool {
+    /// A task never moves between the two: an `escalated` reply to an `Accepted` task,
+    /// or an `accepted` one to an `Escalated` task, is a message too, since a worker
+    /// sends at most one `accepted` per task. A question that was escalated is still
+    /// closed by an `accepted` reply, as an open one is.
+    fn accepts(self, kind: CorrelationKind, disposition: Disposition) -> bool {
         match self {
             Self::Open => true,
-            Self::Escalated => disposition != Disposition::Escalated,
-            Self::Accepted => disposition != Disposition::Accepted,
+            Self::Escalated => {
+                disposition != Disposition::Escalated
+                    && !(kind == CorrelationKind::Task && disposition == Disposition::Accepted)
+            }
+            Self::Accepted => {
+                !matches!(disposition, Disposition::Accepted | Disposition::Escalated)
+            }
             Self::Answered => false,
         }
     }
@@ -1054,7 +1063,7 @@ impl Correlations {
         disposition: Disposition,
     ) -> bool {
         self.state.lock().entries.get(id).is_some_and(|entry| {
-            entry.record.state.accepts(disposition)
+            entry.record.state.accepts(entry.record.kind, disposition)
                 && entry.record.peer_identity.eq_ignore_ascii_case(identity)
         })
     }
@@ -1067,13 +1076,18 @@ impl Correlations {
     /// in memory and on disk, since its reply is filed in the inbox and nothing
     /// collects it. A reply from any other identity, one to a correlation already
     /// answered, or a second `Escalated` or `Accepted` reply to one already in that
-    /// state does not match: it is an ordinary message.
+    /// state, or one that would move a task between the two, does not match: it is an
+    /// ordinary message.
     pub(crate) fn answer(&self, in_reply_to: &str, reply: PeerMessage) -> Option<Answered> {
         let _order = self.store_order.lock();
         let mut state = self.state.lock();
         let CorrelationState { store, entries } = &mut *state;
         let entry = entries.get_mut(in_reply_to)?;
-        if !entry.record.state.accepts(reply.disposition()) {
+        if !entry
+            .record
+            .state
+            .accepts(entry.record.kind, reply.disposition())
+        {
             debug!(
                 "Mesh reply {} from {} names {} {in_reply_to}, which is already {}; treating it as a message",
                 reply.message_id,
@@ -3637,6 +3651,76 @@ mod tests {
         correlations
             .open(record("q1", SystemTime::now(), PendingState::Open))
             .unwrap();
+
+        let accepted = reply_with("q1", Disposition::Accepted, None);
+        assert_eq!(
+            correlations.answer("q1", accepted.clone()),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(correlations.take_answer("q1"), Some(accepted));
+    }
+
+    #[test]
+    fn an_escalated_reply_to_an_accepted_task_is_not_an_answer() {
+        let identity = hex_lower(&[0xcd; 16]);
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            Some(Answered::Accepted)
+        );
+
+        assert!(!correlations.accepts_reply_from("t1", &identity, Disposition::Escalated));
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Escalated, None)),
+            None,
+            "an accepted task never moves to escalated"
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Accepted
+        );
+        let answered = reply_with("t1", Disposition::Answered, None);
+        assert_eq!(
+            correlations.answer("t1", answered.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert_eq!(correlations.take_answer("t1"), Some(answered));
+    }
+
+    #[test]
+    fn an_accepted_reply_to_an_escalated_task_is_not_an_answer() {
+        let identity = hex_lower(&[0xcd; 16]);
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Escalated, None)),
+            Some(Answered::Escalated)
+        );
+
+        assert!(!correlations.accepts_reply_from("t1", &identity, Disposition::Accepted));
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Accepted, None)),
+            None,
+            "an escalated task never moves to accepted"
+        );
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Escalated
+        );
+        assert!(correlations.accepts_reply_from("t1", &identity, Disposition::Failed));
+    }
+
+    #[test]
+    fn an_accepted_reply_still_closes_an_escalated_question() {
+        let correlations = Correlations::new();
+        correlations
+            .open(record("q1", SystemTime::now(), PendingState::Open))
+            .unwrap();
+        assert_eq!(
+            correlations.answer("q1", reply_with("q1", Disposition::Escalated, None)),
+            Some(Answered::Escalated)
+        );
 
         let accepted = reply_with("q1", Disposition::Accepted, None);
         assert_eq!(

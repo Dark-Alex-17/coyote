@@ -537,7 +537,7 @@ const PINNED_DECLARATIONS_JSON: &str = r##"[
         },
         "message": {
           "type": "string",
-          "description": "The message text (at most 4000 characters)"
+          "description": "The message text, or the task's instruction with kind: \"task\"; required except with kind: \"cancel\" (at most 4000 characters)"
         },
         "title": {
           "type": "string",
@@ -545,24 +545,37 @@ const PINNED_DECLARATIONS_JSON: &str = r##"[
         },
         "in_reply_to": {
           "type": "string",
-          "description": "The `message_id` of the other session's question this message answers; makes it a reply"
+          "description": "The `message_id` of the other session's question this message answers; makes it a reply. With kind: \"cancel\", the id of your task to stop"
         },
         "kind": {
           "type": "string",
-          "description": "With `in_reply_to`: `reply` (the default) answers the question and closes it on the receiver; `note` is an interim note that refers to the open question without answering it (it lands in the other session's inbox, never with its envoy). Without `in_reply_to`, leave `kind` out: either value is refused then and the message is a plain message.",
+          "description": "With `in_reply_to`: `reply` (the default) answers the question and closes it on the receiver; `note` is an interim note that refers to the open question without answering it (it lands in the other session's inbox, never with its envoy). Without `in_reply_to`, leave `kind` out for a plain message: `reply` and `note` are refused then. `task` (no `in_reply_to`) sends `message` as work to a session whose status card lists `work` in its caps, under `profile` with `params`, and is refused when its last card does not; its `accepted` reply and its result are collected with mesh__collect --id <id>. `cancel` with the task's id as `in_reply_to` asks that session to stop the task; `message` is optional then (default \"cancel\") and the task's result still arrives.",
           "enum": [
             "reply",
-            "note"
+            "note",
+            "task",
+            "cancel"
           ]
         },
         "thread": {
           "type": "string",
           "description": "Omit for a new conversation; reuse the thread that came back in the reply to continue. A thread shown on a received message continues it too; any other value is refused. A reply without it inherits the answered message's thread."
+        },
+        "profile": {
+          "type": "string",
+          "description": "With kind: \"task\": the worker profile to run it under, as the session's card names it (at most 32 characters); omit for the session's default profile"
+        },
+        "params": {
+          "type": "object",
+          "description": "With kind: \"task\": the profile's parameters, at most 8 keys, each a string, integer or boolean. When the session's card describes the profile they are checked against it before sending"
+        },
+        "expires_in_secs": {
+          "type": "integer",
+          "description": "With kind: \"task\": seconds from now after which the task should no longer be started (at least 1); omit for no expiry"
         }
       },
       "required": [
-        "to",
-        "message"
+        "to"
       ]
     }
   },
@@ -1072,11 +1085,19 @@ fn send_kind_picks_between_a_reply_and_an_interim_note() {
         ),
         (
             json!({"kind": "bulletin"}),
-            "kind must be \"reply\" or \"note\"; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message",
+            "kind must be \"reply\" or \"note\" on a message; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message. \"task\" sends a task and \"cancel\" with in_reply_to cancels one",
         ),
         (
             json!({"kind": "message", "in_reply_to": "q1"}),
-            "kind must be \"reply\" or \"note\"; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message",
+            "kind must be \"reply\" or \"note\" on a message; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message. \"task\" sends a task and \"cancel\" with in_reply_to cancels one",
+        ),
+        (
+            json!({"kind": "task", "in_reply_to": "q1"}),
+            "kind: \"task\" takes no in_reply_to: a task is new work, never an answer; to continue a task's work session pass its thread, and to stop a task use kind: \"cancel\"",
+        ),
+        (
+            json!({"kind": "cancel"}),
+            "kind: \"cancel\" needs in_reply_to: the id mesh__send returned for the task to stop",
         ),
     ] {
         let err = outbound_from_args(PeerKind::Message, "hi", &args).unwrap_err();
@@ -1104,6 +1125,107 @@ fn send_kind_picks_between_a_reply_and_an_interim_note() {
     let bulletin =
         outbound_from_args(PeerKind::Bulletin, "all hands", &json!({"kind": "note"})).unwrap();
     assert_eq!(bulletin.kind, PeerKind::Bulletin);
+}
+
+/// The `kind` enum the model is shown is the set of kinds `send_kind` dispatches: each
+/// listed word is taken (with or without `in_reply_to`, as that kind needs) and comes
+/// back as itself, and a word not listed is refused.
+#[test]
+fn the_send_kind_enum_is_the_set_the_dispatch_takes() {
+    let send = mesh_function_declarations()
+        .into_iter()
+        .find(|declaration| declaration.name == format!("{MESH_FUNCTION_PREFIX}send"))
+        .unwrap();
+    let listed = send.parameters.properties.as_ref().unwrap()["kind"]
+        .enum_value
+        .clone()
+        .unwrap();
+    assert_eq!(listed, ["reply", "note", "task", "cancel"]);
+
+    for word in &listed {
+        let args = if word == "task" {
+            json!({"kind": word})
+        } else {
+            json!({"kind": word, "in_reply_to": "q1"})
+        };
+        let kind = send_kind(&args).unwrap_or_else(|err| panic!("{word}: {err}"));
+        assert_eq!(kind.word(), Some(word.as_str()));
+    }
+    for word in ["message", "ask", "bulletin", "reply_all"] {
+        for args in [
+            json!({"kind": word}),
+            json!({"kind": word, "in_reply_to": "q1"}),
+        ] {
+            assert_eq!(
+                send_kind(&args),
+                Err(SendError::InvalidFields(KIND_IS_REPLY_OR_NOTE)),
+                "{args}"
+            );
+        }
+    }
+    assert_eq!(send_kind(&json!({})), Ok(SendKind::Plain));
+    assert_eq!(
+        send_kind(&json!({"in_reply_to": "q1"})),
+        Ok(SendKind::Reply)
+    );
+}
+
+/// Without a card in hand the tool arguments still decide a cancel notice and every
+/// argument-shape refusal of a task, and a task is refused rather than sent unchecked.
+#[test]
+fn task_and_cancel_arguments_build_or_refuse_without_a_card() {
+    let cancel = outbound_from_args(
+        PeerKind::Message,
+        "cancel",
+        &json!({"kind": "cancel", "in_reply_to": " t1 "}),
+    )
+    .unwrap();
+    assert_eq!(cancel.kind, PeerKind::Message);
+    assert_eq!(cancel.in_reply_to.as_deref(), Some("t1"));
+    assert_eq!(cancel.content, "cancel");
+    assert_eq!(cancel.fields, Some(json!({"work": {"cancel": true}})));
+
+    let no_card =
+        outbound_from_args(PeerKind::Message, "run it", &json!({"kind": "task"})).unwrap_err();
+    assert!(
+        matches!(&no_card, SendError::InvalidWork(reason) if reason.contains("does not list `work` in its caps")),
+        "{no_card:?}"
+    );
+    let result = send_error(&no_card);
+    assert_eq!(result["kind"], "invalid_work", "{result}");
+
+    for (args, reason) in [
+        (
+            json!({"kind": "task", "params": ["a"]}),
+            "params must be an object of string, integer or boolean values",
+        ),
+        (
+            json!({"kind": "task", "params": "a=1"}),
+            "params must be an object of string, integer or boolean values",
+        ),
+        (
+            json!({"kind": "task", "expires_in_secs": -1}),
+            "expires_in_secs must be a whole number of seconds, at least 1",
+        ),
+        (
+            json!({"kind": "task", "expires_in_secs": 1.5}),
+            "expires_in_secs must be a whole number of seconds, at least 1",
+        ),
+        (
+            json!({"kind": "task", "expires_in_secs": "60"}),
+            "expires_in_secs must be a whole number of seconds, at least 1",
+        ),
+    ] {
+        assert_eq!(
+            outbound_from_args(PeerKind::Message, "run it", &args),
+            Err(SendError::InvalidWork(reason.to_string())),
+            "{args}"
+        );
+        assert_eq!(
+            send_error(&SendError::InvalidWork(reason.to_string()))["message"],
+            format!("The task was not sent: {reason}."),
+        );
+    }
 }
 
 fn body_thread(out: &OutboundPeer) -> Option<String> {
@@ -2545,7 +2667,48 @@ async fn collect_returns_early_for_pending_escalations_naming_an_accepted_task()
     assert_eq!(pending["status"], "pending", "{pending}");
     assert_eq!(pending["disposition"], "accepted", "{pending}");
     assert_eq!(pending["pending_escalations"][0]["escalation_id"], "esc_1");
+    assert_eq!(
+        pending["message"],
+        "The task was accepted and is still running, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again.",
+    );
     assert!(ctx.app.mesh.correlations().is_open("t1"));
+}
+
+/// The early return names what is still open: a task not yet accepted is a task, and
+/// a question keeps the question wording.
+#[tokio::test]
+async fn collect_returns_early_for_pending_escalations_naming_an_open_task_or_question() {
+    let mut ctx = plain_ctx();
+    open_correlation(&ctx.app.mesh, "t1", CorrelationKind::Task);
+    open_correlation(&ctx.app.mesh, "q1", CorrelationKind::Ask);
+    let queue = ctx.ensure_root_escalation_queue();
+    let (reply_tx, _reply_rx) = tokio::sync::oneshot::channel();
+    queue.submit(EscalationRequest {
+        id: "esc_1".into(),
+        from_agent_id: "a1".into(),
+        from_agent_name: "explore".into(),
+        question: "What do?".into(),
+        options: None,
+        reply_tx,
+    });
+
+    for (id, still) in [
+        ("t1", "The task is still open"),
+        ("q1", "The question is still open"),
+    ] {
+        let pending = handle_collect(&ctx, &json!({"id": id, "timeout_secs": 10}))
+            .await
+            .unwrap();
+        assert_eq!(pending["status"], "pending", "{pending}");
+        assert!(pending["disposition"].is_null(), "{pending}");
+        assert_eq!(
+            pending["message"],
+            format!(
+                "{still}, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again."
+            ),
+        );
+        assert!(ctx.app.mesh.correlations().is_open(id));
+    }
 }
 
 #[test]
@@ -8070,7 +8233,7 @@ mod with_a_node {
             ),
             (
                 json!({"to": live.to, "message": "hi", "in_reply_to": "q-9", "kind": "answer"}),
-                "kind must be \"reply\" or \"note\"; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message",
+                "kind must be \"reply\" or \"note\" on a message; with in_reply_to, \"reply\" answers and closes the question and \"note\" leaves it open; without in_reply_to, omit kind for a plain message. \"task\" sends a task and \"cancel\" with in_reply_to cancels one",
             ),
         ] {
             let refused = handle_mesh_tool(&mut live.ctx, &send, &args).await.unwrap();
@@ -8101,6 +8264,314 @@ mod with_a_node {
         assert_eq!(sent["kind"], "message", "{sent}");
         assert!(sent["in_reply_to"].is_null(), "{sent}");
         assert_eq!(live.stub.seen().len(), 1);
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
+    /// Remembers a last status card for the stub listing `caps`, with `work` as its
+    /// work offer.
+    fn remember_stub_card(
+        live: &TrustedStub,
+        caps: &[&str],
+        work: Option<crate::mesh::work::card::WorkOffer>,
+    ) {
+        let caps: Vec<String> = caps.iter().map(|cap| cap.to_string()).collect();
+        let mut card =
+            crate::mesh::card::build_card(None, None, None, None, None, &caps, SystemTime::now());
+        card.caps = caps;
+        card.work = work;
+        live.started
+            .runtime
+            .card_memory()
+            .remember_card(&live.to, card);
+    }
+
+    /// A card offer whose `coding` profile describes a required `repo` of at most 16
+    /// characters and a `depth` that is a whole number.
+    fn coding_offer() -> crate::mesh::work::card::WorkOffer {
+        use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
+        let param = |name: &str, kind| ParamDescriptor {
+            name: name.to_string(),
+            kind,
+            required: false,
+            max_chars: None,
+            values: None,
+            pattern: false,
+        };
+        crate::mesh::work::card::WorkOffer {
+            profiles: vec![ProfileDescriptor {
+                name: "coding".to_string(),
+                default: true,
+                params: Some(vec![
+                    ParamDescriptor {
+                        required: true,
+                        max_chars: Some(16),
+                        ..param("repo", ParamType::Str)
+                    },
+                    param("depth", ParamType::Uint),
+                ]),
+            }],
+        }
+    }
+
+    /// A task to a session whose last card lists `work` goes on the wire as one `task`
+    /// whose `fields.work` carries the profile, params and absolute expiry, and opens a
+    /// task correlation that mesh__collect waits on.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn send_kind_task_puts_one_task_with_its_work_fields_on_the_wire() {
+        let mut live = trusted_stub("mesh-tool-send-task").await;
+        remember_stub_card(&live, &["message", "work"], Some(coding_offer()));
+        let before = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+
+        let sent = handle_mesh_tool(
+            &mut live.ctx,
+            &format!("{MESH_FUNCTION_PREFIX}send"),
+            &json!({
+                "to": live.to,
+                "kind": "task",
+                "message": "fix the build",
+                "profile": "coding",
+                "params": {"repo": "coyote", "depth": 2},
+                "expires_in_secs": 600,
+            }),
+        )
+        .await
+        .unwrap();
+        let after = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        assert_eq!(sent["status"], "sent", "{sent}");
+        assert_eq!(sent["kind"], "task", "{sent}");
+        let id = sent["id"].as_str().unwrap();
+        assert_eq!(
+            sent["next_action"],
+            format!("mesh__collect --id {id}"),
+            "{sent}"
+        );
+
+        let seen = live.stub.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].kind, PeerKind::Task);
+        assert_eq!(seen[0].id, id);
+        assert_eq!(seen[0].in_reply_to, None);
+        assert_eq!(seen[0].content, "fix the build");
+        let work = &seen[0].fields.as_ref().unwrap()["work"];
+        assert_eq!(work["profile"], "coding");
+        assert_eq!(work["params"], json!({"repo": "coyote", "depth": 2}));
+        let expires = work["expires_at_secs"].as_u64().unwrap();
+        assert!(
+            (before + 600..=after + 600).contains(&expires),
+            "{expires} not 600 s after {before}..={after}"
+        );
+
+        let correlation = live.ctx.app.mesh.correlations().get(id).unwrap();
+        assert_eq!(correlation.record.kind, CorrelationKind::Task);
+        assert_eq!(correlation.record.state, PendingState::Open);
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
+    /// A task is refused before anything is sent or opened when the session's last
+    /// card is unknown or lacks `work`, when a param breaks the profile's descriptor,
+    /// and for every shape rule; a profile the card does not describe goes unchecked.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn send_kind_task_is_refused_locally_unless_the_card_allows_it() {
+        let mut live = trusted_stub("mesh-tool-send-task-refused").await;
+        let send = format!("{MESH_FUNCTION_PREFIX}send");
+        let task = |extra: Value| {
+            let mut args = json!({"to": live.to, "kind": "task", "message": "fix the build"});
+            args.as_object_mut()
+                .unwrap()
+                .extend(extra.as_object().unwrap().clone());
+            args
+        };
+        let no_work_cap = "does not list `work` in its caps, or no card from it is known";
+        for caps in [None, Some(&["message"][..])] {
+            if let Some(caps) = caps {
+                remember_stub_card(&live, caps, Some(coding_offer()));
+            }
+            let refused = handle_mesh_tool(&mut live.ctx, &send, &task(json!({})))
+                .await
+                .unwrap();
+            assert_eq!(refused["status"], "error", "{caps:?}: {refused}");
+            assert_eq!(refused["kind"], "invalid_work", "{caps:?}: {refused}");
+            assert!(
+                refused["message"].as_str().unwrap().contains(no_work_cap),
+                "{caps:?}: {refused}"
+            );
+        }
+
+        remember_stub_card(&live, &["message", "work"], Some(coding_offer()));
+        let nine: serde_json::Map<String, Value> =
+            (0..9).map(|n| (format!("p{n}"), json!(n))).collect();
+        let cases = [
+            (
+                task(json!({"params": {"repo": "a-repo-name-of-17"}})),
+                "invalid_work",
+                "The task was not sent: param \"repo\" is longer than its 16-character limit.",
+            ),
+            (
+                task(json!({"params": {"repo": "coyote", "depth": -1}})),
+                "invalid_work",
+                "The task was not sent: param \"depth\" must be a whole number of at least 0.",
+            ),
+            (
+                task(json!({"params": {"repo": "coyote", "branch": "main"}})),
+                "invalid_work",
+                "The task was not sent: the profile does not declare param \"branch\"; its card lists every param it takes.",
+            ),
+            (
+                task(json!({"profile": "deploy"})),
+                "invalid_work",
+                "no profile named \"deploy\"",
+            ),
+            (
+                task(json!({"in_reply_to": "q-9"})),
+                "invalid_fields",
+                "kind: \"task\" takes no in_reply_to",
+            ),
+            (
+                task(json!({"params": nine})),
+                "invalid_work",
+                "params has 9 keys, above the limit of 8",
+            ),
+            (
+                task(json!({"params": {"repo": ["coyote"]}})),
+                "invalid_work",
+                "param \"repo\" is not a string, integer or boolean",
+            ),
+            (
+                task(json!({"expires_in_secs": 0})),
+                "invalid_work",
+                "expires_in_secs must be a whole number of seconds, at least 1",
+            ),
+            (
+                task(json!({"profile": "p".repeat(33)})),
+                "invalid_work",
+                "profile is 33 characters, above the 32-character limit",
+            ),
+            (
+                task(
+                    json!({"message": "x".repeat(PEER_CONTENT_MAX_CHARS + 1), "params": {"repo": "coyote"}}),
+                ),
+                "content_too_long",
+                "",
+            ),
+        ];
+        for (args, kind, reason) in cases {
+            let refused = handle_mesh_tool(&mut live.ctx, &send, &args).await.unwrap();
+            assert_eq!(refused["status"], "error", "{args}: {refused}");
+            assert_eq!(refused["kind"], kind, "{args}: {refused}");
+            assert!(
+                refused["message"].as_str().unwrap().contains(reason),
+                "{args}: {refused}"
+            );
+            assert!(refused.get("id").is_none(), "nothing was sent: {refused}");
+        }
+        assert!(
+            live.stub.seen().is_empty(),
+            "a refused task reached the peer: {:?}",
+            live.stub.seen()
+        );
+        assert!(
+            live.ctx.app.mesh.correlations().list().is_empty(),
+            "a refused task opened a correlation"
+        );
+
+        remember_stub_card(&live, &["message", "work"], None);
+        let sent = handle_mesh_tool(
+            &mut live.ctx,
+            &send,
+            &task(json!({"profile": "deploy", "params": {"anything": "goes"}})),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            sent["status"], "sent",
+            "an undescribed profile goes unchecked: {sent}"
+        );
+        let seen = live.stub.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(
+            seen[0].fields,
+            Some(json!({"work": {"profile": "deploy", "params": {"anything": "goes"}}}))
+        );
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
+    /// A cancel goes on the wire as a `message` on the task with `fields.work.cancel`,
+    /// worded "cancel" when the caller gives no text, opens nothing, and is refused
+    /// without the task's id.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn send_kind_cancel_puts_a_cancel_notice_on_the_task_on_the_wire() {
+        let mut live = trusted_stub("mesh-tool-send-cancel").await;
+        let send = format!("{MESH_FUNCTION_PREFIX}send");
+
+        let refused = handle_mesh_tool(
+            &mut live.ctx,
+            &send,
+            &json!({"to": live.to, "kind": "cancel"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["kind"], "invalid_fields", "{refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("kind: \"cancel\" needs in_reply_to"),
+            "{refused}"
+        );
+        assert!(live.stub.seen().is_empty());
+
+        let sent = handle_mesh_tool(
+            &mut live.ctx,
+            &send,
+            &json!({"to": live.to, "kind": "cancel", "in_reply_to": "t-9"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(sent["status"], "sent", "{sent}");
+        assert_eq!(sent["kind"], "message", "{sent}");
+        assert_eq!(sent["in_reply_to"], "t-9", "{sent}");
+        assert!(
+            sent["note"]
+                .as_str()
+                .is_some_and(|note| note.starts_with("a cancel request: the task stays open")),
+            "{sent}"
+        );
+        let worded = handle_mesh_tool(
+            &mut live.ctx,
+            &send,
+            &json!({"to": live.to, "kind": "cancel", "in_reply_to": "t-9", "message": "no longer needed"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(worded["status"], "sent", "{worded}");
+
+        let seen = live.stub.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        for (body, text) in seen.iter().zip(["cancel", "no longer needed"]) {
+            assert_eq!(body.kind, PeerKind::Message);
+            assert_eq!(body.in_reply_to.as_deref(), Some("t-9"));
+            assert_eq!(body.content, text);
+            assert_eq!(body.fields, Some(json!({"work": {"cancel": true}})));
+        }
+        assert!(
+            live.ctx.app.mesh.correlations().list().is_empty(),
+            "a cancel opens no correlation"
+        );
 
         assert!(live.ctx.app.mesh.stop().await.unwrap());
         live.stub.stop().await;

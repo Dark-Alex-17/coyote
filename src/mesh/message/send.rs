@@ -66,6 +66,9 @@ pub(crate) enum SendError {
         max: usize,
     },
     InvalidFields(&'static str),
+    /// A task or its params broke a rule of the work protocol or of the worker's card;
+    /// the text names the rule and, for a param, the param. Nothing is sent.
+    InvalidWork(String),
     /// A thread the caller named that this node has neither sent nor received, so it
     /// would author a conversation rather than continue one. Nothing is sent.
     UnknownThread(String),
@@ -164,6 +167,7 @@ impl fmt::Display for SendError {
                 "The message fields were refused: {reason}{}",
                 fields_remedy(reason)
             ),
+            Self::InvalidWork(reason) => write!(f, "The task was not sent: {reason}."),
             Self::UnknownThread(thread) => write!(
                 f,
                 "\"{thread}\" is not a thread this session sent or received; another session's conversations stay with that session. Leave `thread` out to start a new conversation."
@@ -336,6 +340,7 @@ impl SendError {
             Self::ContentTooLong { .. } => "content_too_long",
             Self::TitleTooLong { .. } => "title_too_long",
             Self::InvalidFields(_) => "invalid_fields",
+            Self::InvalidWork(_) => "invalid_work",
             Self::UnknownThread(_) => "unknown_thread",
             Self::InvalidParts(_) => "invalid_parts",
             Self::Refused(_) | Self::Throttled { .. } => "refused",
