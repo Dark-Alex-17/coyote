@@ -310,7 +310,7 @@ pub(crate) async fn task_envs(paths: &RunsPaths, id: RunId) -> Result<HashMap<St
 
 /// Queues `command` as run `spec.run_id` with no record or submit checks, for tests
 /// that need a real child without the coyote wrapper.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) async fn add_command(paths: &RunsPaths, spec: AddSpec, command: &str) -> Result<()> {
     Engine::connect(paths)
         .await?
