@@ -146,6 +146,12 @@ impl PeerRecord {
         now.duration_since(self.last_seen).unwrap_or_default() >= PEER_STALE_AFTER
     }
 
+    /// Whether the sweep drops this row: unseen for `PEER_TTL`. A `last_seen` in the
+    /// future reads as just seen, not as expired.
+    pub(crate) fn is_expired(&self, now: SystemTime) -> bool {
+        now.duration_since(self.last_seen).unwrap_or_default() >= PEER_TTL
+    }
+
     /// Whether this row is stale and `other` is a newer instance of its identity: the same
     /// identity announcing from another destination (as after `.mesh on --fresh`), heard
     /// more recently, and when both rows carry a display name, under the same one. A row
@@ -338,7 +344,7 @@ impl PeerTable {
         };
         let inner = records
             .into_iter()
-            .filter(|record| !is_expired(record, now))
+            .filter(|record| !record.is_expired(now))
             .map(|mut record| {
                 // A record inside the current version that lacks the field loads as
                 // compatible and is judged from its announced version here (older versions
@@ -635,7 +641,7 @@ impl PeerTable {
         let mut peers = self.inner.lock();
         let expired: Vec<String> = peers
             .values()
-            .filter(|record| is_expired(record, now))
+            .filter(|record| record.is_expired(now))
             .map(|record| record.destination_hash.clone())
             .collect();
         let mut presence = self.presence.lock();
@@ -721,7 +727,7 @@ impl PeerTable {
             let written = match held.get(&hash) {
                 Some(mine) => record.last_seen > mine.last_seen,
                 None => {
-                    !is_expired(&record, now)
+                    !record.is_expired(now)
                         && removed.get(&hash).is_none_or(|at| record.last_seen > *at)
                 }
             };
@@ -815,17 +821,12 @@ fn set_aside_corrupt(path: &Path, what_happened: String) -> Vec<PeerRecord> {
     Vec::new()
 }
 
-fn is_expired(record: &PeerRecord, now: SystemTime) -> bool {
-    // A `last_seen` in the future (clock stepped back) reads as just seen, not as expired.
-    now.duration_since(record.last_seen).unwrap_or_default() >= PEER_TTL
-}
-
 impl InstancePresence for PeerTable {
     fn heard_rows(&self, name_hash: &str, now: SystemTime) -> Vec<PresenceRow> {
         let inner = self.inner.lock();
         let mut rows: Vec<PresenceRow> = inner
             .values()
-            .filter(|peer| peer.name_hash == name_hash && !is_expired(peer, now))
+            .filter(|peer| peer.name_hash == name_hash && !peer.is_expired(now))
             .map(|peer| PresenceRow {
                 destination_hash: peer.destination_hash.clone(),
                 identity_hash: peer.identity_hash.clone(),

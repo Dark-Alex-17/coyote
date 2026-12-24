@@ -245,6 +245,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
         &["SharesFile", "AllowEntry", "DenyEntry", "OverrideEntry"],
     ),
     ("grants.rs", &["GrantRecord", "GrantedPath"]),
+    ("invites.rs", &["InviteRecord"]),
     (
         "envoy_sessions.rs",
         &[
@@ -275,6 +276,7 @@ mod tests {
         ("message/wire.rs", "PeerVia"),
         ("message/wire.rs", "Disposition"),
         ("envoy_sessions.rs", "EnvoyRole"),
+        ("invites.rs", "InviteScope"),
         // The public node directory and its bundled copy take fields from other writers.
         ("public_nodes.rs", "Directory"),
         ("public_nodes.rs", "DirectoryRow"),
@@ -488,6 +490,11 @@ mod tests {
                 crate::mesh::envoy_sessions::ENVOY_SESSION_INDEX_VERSION,
                 1,
             ),
+            (
+                "INVITE_RECORD_VERSION",
+                crate::mesh::invites::INVITE_RECORD_VERSION,
+                1,
+            ),
         ];
         for (name, version, pinned) in versions {
             assert_eq!(
@@ -573,6 +580,7 @@ mod tests {
             "PREDECESSOR_RECORD_VERSION",
         ),
         ("instances.rs", "INSTANCES_STORE", "INSTANCES_VERSION"),
+        ("invites.rs", "INVITE_STORE", "INVITE_RECORD_VERSION"),
         ("knocks.rs", "KNOCK_STORE", "KNOCK_RECORD_VERSION"),
         ("peers.rs", "PEER_TABLE_STORE", "PEER_TABLE_VERSION"),
         ("pending.rs", "INBOUND_STORE", "INBOUND_RECORD_VERSION"),

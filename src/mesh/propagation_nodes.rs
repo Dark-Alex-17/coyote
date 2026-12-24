@@ -540,6 +540,16 @@ impl PropagationNodeTable {
             .get(destination)
             .is_some_and(|record| !record.is_expired(now))
     }
+
+    /// Every node on file and not aged out at `now`, read under one lock.
+    pub(crate) fn current(&self, now: SystemTime) -> Vec<AddressHash> {
+        self.inner
+            .lock()
+            .iter()
+            .filter(|(_, record)| !record.is_expired(now))
+            .map(|(hash, _)| *hash)
+            .collect()
+    }
 }
 
 /// What a propagation node is picked for: posting takes only one that takes posts at a
@@ -594,9 +604,14 @@ impl ConfiguredPropagationNodes {
         table: &PropagationNodeTable,
         now: SystemTime,
     ) -> Vec<AddressHash> {
+        self.missing_from(&table.current(now))
+    }
+
+    /// The configured hashes not among `current`, as `PropagationNodeTable::current` reads.
+    pub(crate) fn missing_from(&self, current: &[AddressHash]) -> Vec<AddressHash> {
         self.hashes
             .iter()
-            .filter(|hash| !table.holds(hash, now))
+            .filter(|hash| !current.contains(hash))
             .copied()
             .collect()
     }
@@ -1460,6 +1475,24 @@ mod tests {
             debug_snapshot().iter().any(|line| line == &evicted),
             "no debug line {evicted:?}"
         );
+    }
+
+    #[test]
+    fn the_current_nodes_leave_out_the_aged_and_the_configured_ones_missing_from_them() {
+        let table = PropagationNodeTable::new();
+        let old = desc("propagation");
+        let fresh = desc("propagation");
+        let aged = t_recent(1) + PROPAGATION_NODE_TTL + Duration::from_secs(1);
+        for (pn, at) in [(&old, t_recent(1)), (&fresh, aged)] {
+            assert!(table.observe_announce(pn, &pn_announce_app_data(true, 8, 256), 2, false, at));
+        }
+
+        let current = table.current(aged);
+        assert_eq!(current, [fresh.address_hash]);
+        let configured =
+            ConfiguredPropagationNodes::new(vec![old.address_hash, fresh.address_hash]);
+        assert_eq!(configured.missing_from(&current), [old.address_hash]);
+        assert_eq!(configured.missing(&table, aged), [old.address_hash]);
     }
 
     /// The answer to a configured node's own path request follows the path-response

@@ -210,6 +210,15 @@ pub(crate) fn pick_one(prompter: &dyn Prompter, pick: Pick<'_>) -> Result<Option
     pick_on_terminal(pick)
 }
 
+/// Whether a `.mesh` verb can ask at all: the full-screen UI, or a terminal on stdin.
+pub(super) fn can_ask() -> bool {
+    #[cfg(test)]
+    if let Some(forced_tty) = prompt_script::forced_tty() {
+        return forced_tty;
+    }
+    crate::tui::active() || (!cfg!(test) && std::io::stdin().is_terminal())
+}
+
 fn pick_on_terminal(pick: Pick<'_>) -> Result<Option<String>> {
     // A test never opens a prompt on the terminal it was started from.
     let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());

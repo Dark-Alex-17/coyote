@@ -236,6 +236,25 @@ impl KnockCache {
         Ok(removed.unwrap_or(0))
     }
 
+    /// Drops every request session `destination` of `identity` left, expired or not, and
+    /// returns how many went. Both are compared as canonical lower hex.
+    pub(crate) fn remove(&self, identity: &str, destination: &str) -> Result<usize> {
+        let identity = identity.trim().to_ascii_lowercase();
+        let destination = destination.trim().to_ascii_lowercase();
+        let removed = self.file.with_locked_if_exists(|mut records| {
+            let before = records.len();
+            records.retain(|record| {
+                record.identity_hash != identity || record.destination_hash != destination
+            });
+            let removed = before - records.len();
+            if removed > 0 {
+                self.file.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
+    }
+
     /// Expired first, then each identity's oldest past `KNOCK_CACHE_MAX_PER_IDENTITY`, then
     /// the oldest past `KNOCK_CACHE_MAX_ENTRIES`; `records` is newest first, so a running
     /// count per identity and a truncate both keep the right end. Only the global overflow
@@ -359,8 +378,64 @@ mod tests {
         assert!(cache.list(t_epoch(1_000)).unwrap().is_empty());
         assert_eq!(cache.prune(t_epoch(1_000)).unwrap(), 0);
         assert_eq!(cache.forget_identity(&"ab".repeat(16)).unwrap(), 0);
+        assert_eq!(cache.remove(&"ab".repeat(16), &"cd".repeat(16)).unwrap(), 0);
         assert!(!tmp.path.join("mesh").exists());
         assert_eq!(cache.path(), tmp.path.join("mesh").join("knocks.jsonl"));
+    }
+
+    #[test]
+    fn remove_drops_every_row_of_one_session_and_nothing_else() {
+        let tmp = TempDir::new("knocks-remove");
+        let cache = KnockCache::new(&tmp.path, 1);
+        let session = knock_from("alice", 1, t_epoch(1_000));
+        cache
+            .write_all(&[
+                knock_from("alice", 1, t_epoch(3_000)),
+                knock_from("alice", 2, t_epoch(2_500)),
+                knock("bob", t_epoch(2_000)),
+                session.clone(),
+            ])
+            .unwrap();
+
+        let removed = cache
+            .remove(
+                &format!(" {} ", session.identity_hash.to_ascii_uppercase()),
+                &session.destination_hash.to_ascii_uppercase(),
+            )
+            .unwrap();
+
+        assert_eq!(removed, 2, "the expired row of the session goes too");
+        assert_eq!(
+            tags(&cache.list(t_epoch(5_000)).unwrap()),
+            vec!["alice-2", "bob"]
+        );
+    }
+
+    #[test]
+    fn remove_leaves_the_file_unwritten_when_nothing_matched() {
+        let tmp = TempDir::new("knocks-remove-none");
+        let cache = KnockCache::new(&tmp.path, 24);
+        let alice = knock_from("alice", 1, t_epoch(1_000));
+        cache.write_all(std::slice::from_ref(&alice)).unwrap();
+        let padded = format!("{}\n\n", fs::read_to_string(cache.path()).unwrap());
+        fs::write(cache.path(), &padded).unwrap();
+
+        let other_session = hex_lower(&[9; 16]);
+        assert_eq!(
+            cache.remove(&alice.identity_hash, &other_session).unwrap(),
+            0
+        );
+        assert_eq!(
+            cache
+                .remove(
+                    &knock("bob", t_epoch(0)).identity_hash,
+                    &alice.destination_hash
+                )
+                .unwrap(),
+            0
+        );
+
+        assert_eq!(fs::read_to_string(cache.path()).unwrap(), padded);
     }
 
     #[test]
