@@ -82,6 +82,8 @@ pub(crate) struct Section {
     right: Option<String>,
     collapsible: bool,
     open: bool,
+    /// Body rows the pane needs before it lays the section out.
+    needs_rows: usize,
     lines: Vec<DetailLine>,
 }
 
@@ -92,6 +94,7 @@ impl Section {
             right: None,
             collapsible: false,
             open: true,
+            needs_rows: 0,
             lines: Vec::new(),
         }
     }
@@ -107,6 +110,13 @@ impl Section {
 
     pub(crate) fn right(mut self, text: impl Into<String>) -> Self {
         self.right = Some(text.into());
+        self
+    }
+
+    /// Leaves the section out while the pane's body is shorter than
+    /// `rows`, so what follows it still shows in a short pane.
+    pub(crate) fn needs_rows(mut self, rows: usize) -> Self {
+        self.needs_rows = rows;
         self
     }
 
@@ -265,9 +275,18 @@ impl DetailPane {
     }
 
     /// Opens the sections `previous` had open and scrolls to where it was,
-    /// for a pane built again for the same row.
+    /// for a pane built again for the same row; a pane whose sections are
+    /// headed or folded otherwise starts over.
     pub(crate) fn resume_from(&mut self, previous: &DetailPane) {
-        if previous.sections.len() != self.sections.len() {
+        let same_shape = previous.sections.len() == self.sections.len()
+            && self
+                .sections
+                .iter()
+                .zip(&previous.sections)
+                .all(|(section, before)| {
+                    section.heading == before.heading && section.collapsible == before.collapsible
+                });
+        if !same_shape {
             return;
         }
         for (section, before) in self.sections.iter_mut().zip(&previous.sections) {
@@ -360,9 +379,14 @@ impl DetailPane {
         self.last_total.saturating_sub(self.page)
     }
 
-    /// Everything under the header row laid out `width` columns wide, and
-    /// the row of each collapsible section's heading.
-    fn lay_out(&self, width: u16, theme: &Theme) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
+    /// Everything under the header row laid out `width` columns wide for a
+    /// body `rows` tall, and the row of each collapsible section's heading.
+    fn lay_out(
+        &self,
+        width: u16,
+        rows: usize,
+        theme: &Theme,
+    ) -> (Vec<Line<'static>>, Vec<(usize, usize)>) {
         let width = usize::from(width);
         let mut lines = Vec::new();
         let mut headings = Vec::new();
@@ -381,6 +405,9 @@ impl DetailPane {
             }
         }
         for (index, section) in self.sections.iter().enumerate() {
+            if rows < section.needs_rows {
+                continue;
+            }
             if !self.ruled {
                 lines.push(Line::default());
             }
@@ -552,7 +579,15 @@ impl Widget for DetailView<'_> {
             buf.set_string(area.x, area.y + 1, rule, style);
             header_rows = 2;
         }
-        let footer_rows = if pane.footer.is_empty() { 0 } else { 2 };
+        let footer_fits = pane
+            .footer
+            .first()
+            .is_some_and(|entry| entry.width() <= usize::from(content.width));
+        let footer_rows = if footer_fits && area.height > header_rows + actions_rows + 2 {
+            2
+        } else {
+            0
+        };
         let body = Rect {
             y: area.y + header_rows,
             height: area
@@ -560,11 +595,11 @@ impl Widget for DetailView<'_> {
                 .saturating_sub(header_rows + actions_rows + footer_rows),
             ..content
         };
-        if footer_rows > 0 && area.height >= header_rows + actions_rows + footer_rows {
+        if footer_rows > 0 {
             draw_footer(buf, body, pane.footer, theme);
         }
-        let (lines, headings) = pane.lay_out(content.width, theme);
         let rows = usize::from(body.height);
+        let (lines, headings) = pane.lay_out(content.width, rows, theme);
         pane.page = rows;
         pane.last_total = lines.len();
         pane.heading_rows = headings;
@@ -998,5 +1033,74 @@ mod tests {
         let mut other = DetailPane::new("filesystem").section(Section::collapsible("Tools (10)"));
         other.resume_from(&first);
         assert_eq!(other.focused_section(), Some(("Tools (10)", false)));
+    }
+
+    #[test]
+    fn a_pane_with_as_many_sections_headed_otherwise_starts_over() {
+        let mut first = pane();
+        lines(&mut first, 8);
+        assert!(first.toggle());
+        lines(&mut first, 8);
+        assert!(first.on_key(PopupKey::PageDown));
+        lines(&mut first, 8);
+
+        let mut other = DetailPane::new("filesystem")
+            .section(Section::new("Server"))
+            .section(Section::collapsible("Resources (10)"))
+            .section(Section::collapsible("Prompts (2)"));
+        other.resume_from(&first);
+        assert_eq!(other.focused_section(), Some(("Resources (10)", false)));
+        assert_eq!(other.top, 0);
+        assert!(
+            other
+                .sections
+                .iter()
+                .all(|section| !section.collapsible || !section.open)
+        );
+    }
+
+    #[test]
+    fn a_footer_with_no_room_leaves_its_rows_to_the_body() {
+        let footed = |entries: &'static [&'static str], rows: usize| {
+            DetailPane::new("note").ruled().footer(entries).section(
+                (1..=rows).fold(Section::new(""), |section, n| {
+                    section.text(format!("line {n}"))
+                }),
+            )
+        };
+        let mut short = footed(&["Enter open"], 2);
+        assert_eq!(lines(&mut short, 4)[2..], [" line 1", " line 2"]);
+
+        let mut wide = footed(&["Enter open and read every word of it in full"], 4);
+        assert_eq!(
+            lines(&mut wide, 6)[2..],
+            [" line 1", " line 2", " line 3", " line 4"]
+        );
+
+        let mut roomy = footed(&["Enter open"], 1);
+        assert_eq!(
+            lines(&mut roomy, 5)[2..],
+            [
+                " line 1".to_string(),
+                format!(" {}", "┄".repeat(29)),
+                " Enter open".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_section_that_needs_rows_is_left_out_of_a_shorter_body() {
+        let pane = || {
+            DetailPane::new("note")
+                .ruled()
+                .section(Section::new("").field("From", "ana"))
+                .section(Section::new("").field("To", "bo").needs_rows(4))
+                .section(Section::new("").text("said"))
+        };
+        assert_eq!(
+            lines(&mut pane(), 6)[2..],
+            [" From       ana", " To         bo", " said", ""]
+        );
+        assert_eq!(lines(&mut pane(), 5)[2..], [" From       ana", " said", ""]);
     }
 }

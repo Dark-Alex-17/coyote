@@ -305,24 +305,25 @@ impl State {
                 }
                 PopupOutcome::None
             }
-            PopupKey::Enter => {
-                let enter = self.on_enter();
-                self.focus_pane(cx);
-                match enter {
-                    Some(Enter::Modal(open)) => {
-                        self.show_modal(open, cx);
-                        PopupOutcome::None
-                    }
-                    Some(Enter::Run(core)) => {
-                        self.show_banner(None);
-                        PopupOutcome::Run(core_job(core))
-                    }
-                    None => PopupOutcome::None,
+            PopupKey::Enter => match self.on_enter() {
+                Some(Enter::Modal(open)) => {
+                    self.show_modal(open, cx);
+                    PopupOutcome::None
                 }
-            }
+                Some(Enter::Run(core)) => {
+                    self.focus_pane(cx);
+                    self.show_banner(None);
+                    PopupOutcome::Run(core_job(core))
+                }
+                None => {
+                    self.focus_pane(cx);
+                    PopupOutcome::None
+                }
+            },
             PopupKey::Act('v') => {
                 self.tab = self.tab.other_view();
                 self.hub.get_mut().set_detail_open(false);
+                *self.pane.get_mut() = None;
                 self.rebuild();
                 self.on_context(cx);
                 PopupOutcome::None
@@ -516,6 +517,7 @@ impl State {
             self.tab = STRIP[self.tabs.active()].1;
             self.menu = false;
             self.hub.get_mut().set_detail_open(false);
+            *self.pane.get_mut() = None;
             self.rebuild();
             self.on_context(cx);
         }
@@ -1925,6 +1927,30 @@ mod tests {
             harness.draw();
             assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
             assert_eq!(state_of(&mut harness).pane(), PopupPane::List);
+        }
+    }
+
+    #[test]
+    fn enter_on_a_requests_question_opens_only_the_answer_dialog() {
+        let question = RowKey::Request(view::RequestKey::Inbound(view::MessageId::new("q3")));
+        for (width, height) in [(80, 24), (120, 36)] {
+            let mut harness = open_on(width, height, fixtures::view());
+            press(&mut harness, KeyCode::Tab);
+            assert_eq!(state_of(&mut harness).tab, Tab::Requests);
+            select(state_of(&mut harness), &question);
+            press(&mut harness, KeyCode::Enter);
+            harness.draw();
+            let state = state_of(&mut harness);
+            assert_eq!(
+                state.modal.as_ref().map(|open| open.kind),
+                Some(Modal::Answer),
+                "{width}x{height}"
+            );
+            press(&mut harness, KeyCode::Esc);
+            harness.draw();
+            let state = state_of(&mut harness);
+            assert!(state.modal.is_none(), "{width}x{height}");
+            assert_eq!(state.pane(), PopupPane::List, "{width}x{height}");
         }
     }
 

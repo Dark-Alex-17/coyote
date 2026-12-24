@@ -50,6 +50,9 @@ const HINTS: HintLadder = &[
 const RECEIVED_FOOTER: &[&str] = &["Enter focus to scroll", "d details"];
 const QUESTION_FOOTER: &[&str] = &["Enter answer", "d details", "c command to composer"];
 const DETAILS: &str = "Details (d shows addresses and delivery facts)";
+/// The body rows a pane needs before it shows the facts under From; a
+/// shorter one leaves them out so the said text starts on screen.
+const FACTS_ROWS: usize = 10;
 const SYNC: &str = ".mesh messaging sync";
 const INBOX: &str = ".mesh messaging inbox";
 const CLEAR: &str = ".mesh messaging inbox clear";
@@ -245,15 +248,16 @@ fn received_pane(
         .title_style(tone(Tone::Kind).add_modifier(Modifier::BOLD))
         .status(Span::styled(ago(received.at, now), tone(Tone::Faded)))
         .footer(RECEIVED_FOOTER)
+        .section(sender.from(tone))
         .section(
             sender
-                .fields(view, tone)
+                .facts(view, tone)
                 .field_styled("Status", status, status_style),
         )
         .section(
             sender
                 .details()
-                .field("Message", received.id.as_str())
+                .field("Message", printable(received.id.as_str()))
                 .field("Delivered", delivery),
         )
         .section(said)
@@ -267,11 +271,11 @@ fn question_pane(
     tone: &dyn Fn(Tone) -> Style,
 ) -> DetailPane {
     let sender = Sender::of(view, &request.from);
-    let mut fields = sender.fields(view, tone);
+    let mut facts = sender.facts(view, tone);
     if let RequestKey::Inbound(id) = &request.key {
-        fields = fields.field("Question", id.as_str());
+        facts = facts.field("Question", printable(id.as_str()));
     }
-    let fields = fields.field_styled(
+    let facts = facts.field_styled(
         "Waiting",
         format!("{} was told you will answer", sender.user),
         tone(Tone::Attention),
@@ -295,7 +299,8 @@ fn question_pane(
     .title_style(tone(Tone::Attention))
     .status(Span::styled(ago(request.at, now), tone(Tone::Faded)))
     .footer(QUESTION_FOOTER)
-    .section(fields)
+    .section(sender.from(tone))
+    .section(facts)
     .section(sender.details())
     .section(said)
 }
@@ -327,39 +332,48 @@ impl<'a> Sender<'a> {
             },
             None => Self {
                 id,
-                user: id.short().to_string(),
+                user: printable(id.short()),
                 user_id: None,
-                session: id.short().to_string(),
+                session: printable(id.short()),
             },
         }
     }
 
-    /// Who sent it and to whom, the names in plain text and the rest quiet.
-    fn fields(&self, view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> Section {
+    /// Who sent it, the names in plain text and the address quiet.
+    fn from(&self, tone: &dyn Fn(Tone) -> Style) -> Section {
         let from = Line::from(vec![
             Span::styled(
                 format!("{} ({})", self.session, self.user),
                 tone(Tone::Text),
             ),
-            Span::styled(format!("{SEPARATOR}{}", self.id.short()), tone(Tone::Faded)),
+            Span::styled(
+                format!("{SEPARATOR}{}", printable(self.id.short())),
+                tone(Tone::Faded),
+            ),
         ]);
-        let fields = Section::new("").field_line("From", from);
+        Section::new("").field_line("From", from)
+    }
+
+    /// To whom it went, with the facts the caller adds, in a section a
+    /// short pane leaves out.
+    fn facts(&self, view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> Section {
+        let facts = Section::new("").needs_rows(FACTS_ROWS);
         match &view.me.this {
-            Some(this) => fields.field_line(
+            Some(this) => facts.field_line(
                 "To",
                 Line::from(vec![
                     Span::styled(printable(&this.name), tone(Tone::Text)),
                     Span::styled(format!("{SEPARATOR}this session"), tone(Tone::Faded)),
                 ]),
             ),
-            None => fields,
+            None => facts,
         }
     }
 
     fn details(&self) -> Section {
-        let details = Section::collapsible(DETAILS).field("Session", self.id.as_str());
+        let details = Section::collapsible(DETAILS).field("Session", printable(self.id.as_str()));
         match self.user_id {
-            Some(user) => details.field("User", user),
+            Some(user) => details.field("User", printable(user)),
             None => details,
         }
     }
@@ -473,8 +487,8 @@ mod tests {
     #[test]
     fn the_reading_pane_snapshots() {
         const ENTER: &[KeyCode] = &[KeyCode::Enter];
-        // Enter on a question opens its answer dialog over the pane it
-        // gives the keys to; Esc puts the dialog away.
+        // Enter on a question opens its answer dialog; Esc puts the dialog
+        // away and leaves the list the keys.
         const ENTER_ESC: &[KeyCode] = &[KeyCode::Enter, KeyCode::Esc];
         let ci_words = fixtures::view_with(|view| {
             let ci = view
@@ -534,20 +548,25 @@ mod tests {
     }
 
     fn drawn_at(width: u16, view: &MeshView, key: &RowKey) -> Buffer {
+        draw(&mut pane_of(view, key), Rect::new(0, 0, width, 30))
+    }
+
+    fn pane_of(view: &MeshView, key: &RowKey) -> DetailPane {
         let theme = Theme::fallback(false);
         let target = Target {
             key: Some(key),
             view,
             now: fixtures::now(),
         };
-        let mut pane =
-            detail(&target, &|tone| tone_style(tone, &theme)).expect("the row has a pane");
-        let area = Rect::new(0, 0, width, 30);
+        detail(&target, &|tone| tone_style(tone, &theme)).expect("the row has a pane")
+    }
+
+    fn draw(pane: &mut DetailPane, area: Rect) -> Buffer {
         let mut buf = Buffer::empty(area);
         DetailView {
-            pane: &mut pane,
+            pane,
             actions: None,
-            theme: &theme,
+            theme: &Theme::fallback(false),
         }
         .render(area, &mut buf);
         buf
@@ -704,6 +723,8 @@ mod tests {
 
     #[test]
     fn peer_text_never_reaches_the_pane_unescaped() {
+        let ci = MessageId::new(&format!("m-ci{INJECTED}"));
+        let q3 = MessageId::new(&format!("q3{INJECTED}"));
         let view = fixtures::view_with(|view| {
             for person in &mut view.people {
                 person.name.push_str(INJECTED);
@@ -715,27 +736,75 @@ mod tests {
                 this.name.push_str(INJECTED);
             }
             for received in &mut view.received {
+                if received.id == MessageId::new("m-ci") {
+                    received.id = ci.clone();
+                }
                 received.text.push_str(INJECTED);
                 if let Some(reply) = &mut received.envoy_reply {
                     reply.push_str(INJECTED);
                 }
             }
             for request in &mut view.requests {
+                if request.key == RequestKey::Inbound(MessageId::new("q3")) {
+                    request.key = RequestKey::Inbound(q3.clone());
+                }
                 if let RequestKind::Question { text, .. } = &mut request.kind {
                     text.push_str(INJECTED);
                 }
             }
         });
-        for key in [envoy_replied(), needs_you()] {
-            let buf = drawn(&view, &key);
+        for key in [
+            RowKey::Received(ci.clone()),
+            RowKey::Request(RequestKey::Inbound(q3.clone())),
+        ] {
+            let mut pane = pane_of(&view, &key);
+            assert!(pane.toggle(), "{key:?}: the details open");
+            let buf = draw(&mut pane, Rect::new(0, 0, 58, 30));
+            let rows = rows(&buf);
+            assert!(
+                rows.iter().any(|row| row.contains("Session")),
+                "{key:?}: {rows:#?}"
+            );
             for cell in buf.content() {
                 assert!(
                     !cell.symbol().chars().any(char::is_control),
                     "{key:?}: {:?}",
-                    rows(&buf)
+                    rows
                 );
             }
         }
+    }
+
+    /// A pane as short as on an 80x24 screen keeps From and the start of
+    /// what was said, leaving out the facts under From.
+    #[test]
+    fn a_short_pane_shows_the_start_of_what_was_said() {
+        let view = fixtures::view();
+        for (key, first_words, fact) in [
+            (envoy_replied(), "Are you touching", "Status"),
+            (needs_you(), "Should I rebase", "Waiting"),
+        ] {
+            let buf = draw(&mut pane_of(&view, &key), Rect::new(0, 0, 78, 10));
+            let rows = rows(&buf);
+            row_starting(&rows, "From");
+            assert!(
+                rows.iter().any(|row| row.contains(first_words)),
+                "{key:?}: {rows:#?}"
+            );
+            assert!(
+                !rows.iter().any(|row| row.starts_with(fact)),
+                "{key:?}: {rows:#?}"
+            );
+        }
+    }
+
+    #[test]
+    fn enter_on_a_received_message_at_80x24_shows_its_first_words() {
+        let mut harness = open_on(80, 24, fixtures::view());
+        select(state_of(&mut harness), &envoy_replied());
+        press(&mut harness, KeyCode::Enter);
+        let screen = harness.draw();
+        assert!(screen.contains("Are you touching"), "{screen}");
     }
 
     #[test]
