@@ -64,6 +64,12 @@ fn record(state: &State, task: &Task, id: RunId, paths: &RunsPaths) -> RunRecord
     let killed = task.is_done() && records::is_killed(paths, id);
     let (status, exit_code) = run_status(&task.status, killed, dependency_pending);
     let (started_at, ended_at) = task.start_and_end();
+    // A worker run's prompt is a peer's task text: no runs surface may show it.
+    let prompt = if meta.worker.is_some() {
+        None
+    } else {
+        meta.prompt
+    };
     RunRecord {
         id,
         group: task.group.clone(),
@@ -73,7 +79,7 @@ fn record(state: &State, task: &Task, id: RunId, paths: &RunsPaths) -> RunRecord
         agent: meta.agent,
         model: meta.model,
         cwd: meta.cwd,
-        prompt: meta.prompt,
+        prompt,
         argv: meta.argv,
         env: meta.env,
         after: meta.after,
@@ -84,6 +90,7 @@ fn record(state: &State, task: &Task, id: RunId, paths: &RunsPaths) -> RunRecord
         ended_at: ended_at.map(|at| at.with_timezone(&Utc)),
         usage,
         log_path: get_log_path(task.id, &paths.engine_dir()),
+        worker: meta.worker,
     }
 }
 
@@ -140,6 +147,7 @@ mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
     use crate::runs::model::{RunEnv, RunUsage};
+    use crate::runs::records::WorkerRunTag;
     use crate::runs::submit::EnvBase;
     use chrono::{DateTime, Duration, Local, TimeZone};
     use pueue_lib::Group;
@@ -528,6 +536,39 @@ mod tests {
         assert_eq!(json, expected.to_string());
         assert!(!json.contains("secret-home-value"), "{json}");
         assert!(!json.contains("secret-token-value"), "{json}");
+    }
+
+    #[test]
+    fn a_worker_run_record_never_carries_its_prompt() {
+        let dir = TempDir::new("runs-convert-worker");
+        let paths = RunsPaths::under(&dir.path);
+        let id = RunId(50);
+        let tag = WorkerRunTag {
+            task: "task-7".to_string(),
+            requester_label: "alice".to_string(),
+        };
+        records::write_meta(
+            &paths,
+            id,
+            &RunMeta {
+                prompt: Some("peer task text".to_string()),
+                worker: Some(tag.clone()),
+                ..RunMeta::default()
+            },
+        )
+        .unwrap();
+        let state = state(vec![task(
+            0,
+            &[(RUN_ID_ENV, "50")],
+            TaskStatus::Stashed { enqueue_at: None },
+        )]);
+
+        let snapshot = snapshot(&state, &paths);
+        let json = serde_json::to_string(&snapshot.runs[0]).unwrap();
+
+        assert_eq!(snapshot.runs[0].prompt, None);
+        assert_eq!(snapshot.runs[0].worker, Some(tag));
+        assert!(!json.contains("peer task text"), "{json}");
     }
 
     #[test]
