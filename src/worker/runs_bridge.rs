@@ -4,7 +4,7 @@
 
 #![cfg_attr(
     not(test),
-    expect(dead_code, reason = "called by the worker's scheduler") // TASK-1635
+    expect(dead_code, reason = "called by the worker's scheduler")
 )]
 
 use crate::hooks::HookEvent;
@@ -22,6 +22,7 @@ use crate::worker_run::protocol::{
     RunOutcome, RunPlan, WorkerRunInvocation, WorkerRunStage, WorkerTaskId, outcome_rel_path,
 };
 use anyhow::{Context, Result, anyhow, bail};
+use log::warn;
 use rns_transport::hash::AddressHash;
 use std::collections::BTreeMap;
 use std::ffi::OsString;
@@ -236,7 +237,8 @@ pub(crate) enum WorkerRunChange {
 }
 
 /// What the worker's runs did between two snapshots, in run id order. A run without
-/// a worker tag, or whose record cannot be read, is left out.
+/// a worker tag is left out silently; one whose record cannot be read or whose tag
+/// names a malformed task is left out with a warning.
 pub(crate) fn observe(
     paths: &RunsPaths,
     prev: &RunsSnapshot,
@@ -252,8 +254,21 @@ pub(crate) fn observe(
                     change: WorkerRunChange::Killed,
                 });
             }
-            let meta = records::read_meta(paths, event.run.id).ok().flatten()?;
-            let task = WorkerTaskId::parse(&meta.worker?.task).ok()?;
+            let id = event.run.id;
+            let meta = match records::read_meta(paths, id) {
+                Ok(meta) => meta?,
+                Err(error) => {
+                    warn!("Run {id} is not observed, its meta is unreadable: {error:#}");
+                    return None;
+                }
+            };
+            let task = match WorkerTaskId::parse(&meta.worker?.task) {
+                Ok(task) => task,
+                Err(error) => {
+                    warn!("Run {id} is not observed, its worker tag is malformed: {error:#}");
+                    return None;
+                }
+            };
             let change = match event.hook {
                 HookEvent::RunStarted => WorkerRunChange::Started,
                 HookEvent::RunCompleted | HookEvent::RunFailed => WorkerRunChange::Finished {
@@ -280,8 +295,14 @@ fn removed_task(run: &RunRecord) -> Option<WorkerTaskId> {
         return None;
     }
     let args: Vec<OsString> = run.argv.iter().map(OsString::from).collect();
-    let invocation = WorkerRunInvocation::parse(&args).ok().flatten()?;
-    Some(invocation.task)
+    match WorkerRunInvocation::parse(&args) {
+        Ok(invocation) => Some(invocation?.task),
+        Err(error) => {
+            let id = run.id;
+            warn!("Removed run {id} is not observed, its worker argv is malformed: {error:#}");
+            None
+        }
+    }
 }
 
 /// The worker set the run's cwd to the session dir at submit, so the outcome's place
@@ -667,6 +688,33 @@ mod tests {
             seen(observe(&paths, &prev, &next)),
             vec![(1, TASK.to_string(), "killed", None, None)]
         );
+    }
+
+    #[test]
+    fn a_removed_worker_group_run_without_a_worker_argv_is_not_observed() {
+        let root = TempDir::new("worker-bridge-removed-foreign");
+        let paths = RunsPaths::under(&root.path);
+        let argvs: [&[&str]; 2] = [
+            &["echo", "hi"],
+            &["--worker-run=exec", "--worker-task", "t1"],
+        ];
+        let prev = RunsSnapshot {
+            groups: Vec::new(),
+            runs: (1..)
+                .zip(argvs)
+                .map(|(id, argv)| {
+                    let mut run = record(id, "work-01234567", RunStatus::Queued);
+                    run.argv = argv.iter().map(|arg| arg.to_string()).collect();
+                    run
+                })
+                .collect(),
+        };
+        let next = RunsSnapshot {
+            groups: Vec::new(),
+            runs: Vec::new(),
+        };
+
+        assert!(observe(&paths, &prev, &next).is_empty());
     }
 
     #[test]
