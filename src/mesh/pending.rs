@@ -926,6 +926,8 @@ pub(crate) enum WaitOutcome {
 pub(crate) enum Answered {
     /// A question's answer, filed until `take_answer` collects it.
     Collectable,
+    /// A task's result, filed until `take_answer` collects it like an answer.
+    TaskResult,
     /// A message's reply: nothing collects one, so the correlation is gone.
     ClosedMessage,
     /// The peer's human has been asked; the correlation still waits.
@@ -1113,7 +1115,11 @@ impl Correlations {
             entry.record.state = PendingState::Answered;
             entry.record.reply = Some(reply.clone());
             entry.reply = Some(reply);
-            Answered::Collectable
+            if entry.record.kind == CorrelationKind::Task {
+                Answered::TaskResult
+            } else {
+                Answered::Collectable
+            }
         };
         let kept = (answered != Answered::ClosedMessage).then(|| entry.record.clone());
         if kept.is_none() {
@@ -1247,6 +1253,19 @@ impl Correlations {
             .entries
             .get(id)
             .map(|entry| entry.record.thread.clone())
+    }
+
+    /// Whether `id` is a task sent to `identity` and still running, open or accepted, so
+    /// a message from that identity naming it is a progress notice. Nothing changes.
+    pub(crate) fn awaits_task_progress_from(&self, id: &str, identity: &str) -> bool {
+        self.state.lock().entries.get(id).is_some_and(|entry| {
+            entry.record.kind == CorrelationKind::Task
+                && matches!(
+                    entry.record.state,
+                    PendingState::Open | PendingState::Accepted
+                )
+                && entry.record.peer_identity.eq_ignore_ascii_case(identity)
+        })
     }
 
     /// Whether any correlation in flight was opened in `thread`, which makes it a thread
@@ -3472,7 +3491,7 @@ mod tests {
         let answer = reply_with("t1", Disposition::Answered, None);
         assert_eq!(
             second.answer("t1", answer.clone()),
-            Some(Answered::Collectable)
+            Some(Answered::TaskResult)
         );
         assert_eq!(
             second.wait("t1", Duration::from_millis(10)).await,
@@ -3494,7 +3513,7 @@ mod tests {
         let failed = reply_with("t1", Disposition::Failed, None);
         assert_eq!(
             correlations.answer("t1", failed.clone()),
-            Some(Answered::Collectable)
+            Some(Answered::TaskResult)
         );
         assert_eq!(
             correlations.get("t1").unwrap().record.state,
@@ -3503,6 +3522,34 @@ mod tests {
         assert!(!correlations.is_open("t1"));
         assert_eq!(correlations.take_answer("t1"), Some(failed));
         assert_eq!(correlations.take_answer("t1"), None);
+    }
+
+    #[test]
+    fn only_a_running_task_awaits_progress_and_only_from_its_worker() {
+        let correlations = Correlations::new();
+        let now = SystemTime::now();
+        let worker = hex_lower(&[0xcd; 16]);
+        correlations.open(task("t1", now)).unwrap();
+        correlations
+            .open(record("q1", now, PendingState::Open))
+            .unwrap();
+
+        assert!(correlations.awaits_task_progress_from("t1", &worker));
+        assert!(correlations.awaits_task_progress_from("t1", &worker.to_uppercase()));
+        assert!(!correlations.awaits_task_progress_from("t1", &hex_lower(&[0xee; 16])));
+        assert!(!correlations.awaits_task_progress_from("q1", &worker));
+        assert!(!correlations.awaits_task_progress_from("t2", &worker));
+
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.awaits_task_progress_from("t1", &worker));
+        assert_eq!(
+            correlations.get("t1").unwrap().record.state,
+            PendingState::Accepted,
+            "asking changes nothing"
+        );
+
+        correlations.answer("t1", reply_with("t1", Disposition::Answered, None));
+        assert!(!correlations.awaits_task_progress_from("t1", &worker));
     }
 
     #[test]
@@ -3518,7 +3565,7 @@ mod tests {
         let failed = reply_with("t1", Disposition::Failed, None);
         assert_eq!(
             correlations.answer("t1", failed.clone()),
-            Some(Answered::Collectable)
+            Some(Answered::TaskResult)
         );
         let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
         assert_eq!(on_disk[0].state, PendingState::Answered);

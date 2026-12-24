@@ -646,6 +646,7 @@ fn idle_note(text: &str) -> IdleNotify {
         source: Source::Message,
         text: text.into(),
         origin: Origin::Peer("deadbeef".into()),
+        progress: false,
         model_note: Some(Box::new(crate::mesh::notify::mesh_notification(
             "mesh_message",
             "deadbeef",
@@ -3603,6 +3604,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
             origin: Origin::Peer("abababab".to_string()),
             text: NoticeText::from("Priya asks: share it?"),
             model_note: None,
+            progress: false,
         },
         Some(
             NoticeText::default()
@@ -3617,6 +3619,7 @@ fn only_the_escalation_line_reaches_a_driverless_sink_marked() {
         origin: Origin::Peer("cdcdcdcd".to_string()),
         text: NoticeText::from("an ordinary message"),
         model_note: None,
+        progress: false,
     });
 
     let received = sink.received();
@@ -5761,6 +5764,243 @@ fn an_escalated_reply_tells_the_model_to_check_the_inbox_rather_than_collect() {
         PendingState::Escalated,
         "the question stays open for the human's answer"
     );
+}
+
+fn task_pending(id: &str) -> PendingRecord {
+    PendingRecord {
+        kind: CorrelationKind::Task,
+        ..pending(id)
+    }
+}
+
+/// The worker's reply `id` to task `t-1`.
+fn task_reply(
+    id: &str,
+    disposition: Disposition,
+    fields: Option<serde_json::Value>,
+) -> PeerMessage {
+    let mut reply = peer_message(PeerKind::Reply, id, Some("t-1"));
+    reply.disposition = Some(disposition);
+    reply.fields = fields;
+    reply
+}
+
+/// The worker's progress notice `id` on task `t-1`: a message, not a reply.
+fn task_progress(id: &str, percent: Option<u8>) -> PeerMessage {
+    let mut progress = peer_message(PeerKind::Message, id, Some("t-1"));
+    progress.fields = percent.map(|percent| serde_json::json!({ "work": { "percent": percent } }));
+    progress
+}
+
+fn idle_slot() -> (MeshSlot, Arc<RecordingIdleSink>) {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+    (slot, idle)
+}
+
+#[test]
+fn an_accepted_task_reply_is_a_work_line_naming_the_worker_and_the_task_stays_pending() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+
+    slot.deliver_peer(task_reply(
+        "r-1",
+        Disposition::Accepted,
+        Some(serde_json::json!({ "work": { "session": "resumed", "queue_position": 2 } })),
+    ));
+
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 1);
+    assert_eq!(pushed[0].source, Source::Work);
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("cdcdcdcd / {dest8} accepted task t-1 (resumed session), queued at position 2")
+    );
+    assert_eq!(
+        slot.correlations().get("t-1").unwrap().record.state,
+        PendingState::Accepted
+    );
+    assert!(slot.correlations().is_open("t-1"));
+    let notes = slot.take_model_notes();
+    assert_eq!(notes.len(), 1);
+    assert_eq!(notes[0].event(), "peer_reply");
+    assert_eq!(notes[0].id().unwrap(), "t-1");
+    assert_eq!(notes[0].next_action(), CHECK_INBOX_NEXT_ACTION);
+}
+
+#[test]
+fn a_task_result_is_a_work_line_and_waits_to_be_collected() {
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    let cases = [
+        (
+            task_reply("r-1", Disposition::Answered, None),
+            format!("cdcdcdcd / {dest8} answered task t-1"),
+        ),
+        (
+            task_reply(
+                "r-1",
+                Disposition::Failed,
+                Some(serde_json::json!({ "work": { "failure": "run_timeout" } })),
+            ),
+            format!("cdcdcdcd / {dest8} reports task t-1 failed: run_timeout"),
+        ),
+        (
+            task_reply(
+                "r-1",
+                Disposition::Refused,
+                Some(serde_json::json!({ "refusal": "token_ceiling" })),
+            ),
+            format!("cdcdcdcd / {dest8} refused task t-1: token_ceiling"),
+        ),
+        (
+            task_reply("r-1", Disposition::BudgetExhausted, None),
+            format!("cdcdcdcd / {dest8} refused task t-1: budget_exhausted"),
+        ),
+    ];
+    for (reply, line) in cases {
+        let (slot, idle) = idle_slot();
+        slot.correlations().open(task_pending("t-1")).unwrap();
+        let disposition = reply.disposition();
+
+        slot.deliver_peer(reply);
+
+        let pushed = idle.notes();
+        assert_eq!(pushed[0].source, Source::Work, "{disposition:?}");
+        assert_eq!(pushed[0].text.plain(), line);
+        let notes = slot.take_model_notes();
+        assert_eq!(notes[0].event(), "peer_reply");
+        assert_eq!(notes[0].next_action(), collect_next_action("t-1"));
+        assert_eq!(
+            slot.correlations()
+                .take_answer("t-1")
+                .map(|answer| answer.disposition()),
+            Some(disposition)
+        );
+    }
+}
+
+#[test]
+fn a_progress_notice_from_the_worker_is_a_work_line_and_leaves_the_task_as_it_was() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+
+    slot.deliver_peer(task_progress("p-1", None));
+    slot.deliver_peer(task_reply("r-1", Disposition::Accepted, None));
+    slot.deliver_peer(task_progress("p-2", Some(40)));
+
+    let pushed = idle.notes();
+    assert_eq!(pushed.len(), 3);
+    assert!(pushed.iter().all(|note| note.source == Source::Work));
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("cdcdcdcd / {dest8} is running task t-1")
+    );
+    assert_eq!(
+        pushed[2].text.plain(),
+        format!("cdcdcdcd / {dest8} is running task t-1: 40% done")
+    );
+    assert_eq!(
+        slot.correlations().get("t-1").unwrap().record.state,
+        PendingState::Accepted
+    );
+    let notes = slot.take_model_notes();
+    assert!(notes.iter().any(|note| note.event() == "peer_message"));
+}
+
+#[test]
+fn a_progress_notice_from_another_identity_stays_a_plain_message() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    let mut forged = task_progress("p-1", Some(90));
+    forged.source_identity = hex_lower(&[0xee; 16]);
+
+    slot.deliver_peer(forged);
+
+    let pushed = idle.notes();
+    assert_eq!(pushed[0].source, Source::Message);
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("eeeeeeee / {dest8} says: words of p-1")
+    );
+    assert_eq!(
+        slot.correlations().get("t-1").unwrap().record.state,
+        PendingState::Open
+    );
+}
+
+#[test]
+fn a_reply_to_a_question_is_still_a_reply_line() {
+    let (slot, idle) = idle_slot();
+    slot.correlations().open(pending("q-1")).unwrap();
+    slot.correlations().open(task_pending("t-1")).unwrap();
+
+    slot.deliver_peer(peer_message(PeerKind::Reply, "r-1", Some("q-1")));
+    slot.deliver_peer(task_reply("r-2", Disposition::Escalated, None));
+    slot.deliver_peer(peer_message(PeerKind::Message, "m-1", Some("q-2")));
+
+    let pushed = idle.notes();
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    assert_eq!(pushed[0].source, Source::Reply);
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("cdcdcdcd / {dest8} replies: words of r-1")
+    );
+    assert_eq!(pushed[1].source, Source::Reply, "an escalated task reply");
+    assert_eq!(pushed[2].source, Source::Message);
+}
+
+/// With no idle driver the work lines reach the stderr sink rendered and escape-free:
+/// a refusal code a worker sent with an escape sequence in it prints without one.
+#[test]
+fn without_a_driver_work_lines_reach_stderr_plain() {
+    let (slot, sink) = notified_slot();
+    let dest8 = &hex_lower(&PEER_INSTANCE)[..8];
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply("r-1", Disposition::Accepted, None));
+    slot.deliver_peer(task_reply("r-2", Disposition::Answered, None));
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply(
+        "r-3",
+        Disposition::Failed,
+        Some(serde_json::json!({ "work": { "failure": "cancelled" } })),
+    ));
+    slot.correlations().open(task_pending("t-1")).unwrap();
+    slot.deliver_peer(task_reply(
+        "r-4",
+        Disposition::Refused,
+        Some(serde_json::json!({ "refusal": "busy\u{1b}[2J" })),
+    ));
+
+    let mut out = Vec::new();
+    for rendered in sink.received().iter() {
+        assert_eq!(rendered.source(), Source::Work);
+        write_lines(
+            &rendered.render_notification_lines(CommandPrefix::Dot),
+            &mut out,
+        );
+    }
+    let out = String::from_utf8(out).unwrap();
+    assert!(!out.contains('\u{1b}'), "{out:?}");
+    let lines: Vec<String> = out.lines().map(str::to_string).collect();
+    assert_eq!(
+        lines[..3],
+        [
+            format!("[mesh:work] cdcdcdcd / {dest8} accepted task t-1 (fresh session)"),
+            format!("[mesh:work] cdcdcdcd / {dest8} answered task t-1"),
+            format!("[mesh:work] cdcdcdcd / {dest8} reports task t-1 failed: cancelled"),
+        ]
+    );
+    assert!(
+        lines[3].starts_with(&format!(
+            "[mesh:work] cdcdcdcd / {dest8} refused task t-1: busy"
+        )),
+        "{out:?}"
+    );
+    assert_eq!(lines.len(), 4);
 }
 
 #[test]

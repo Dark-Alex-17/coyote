@@ -2276,6 +2276,7 @@ mod tests {
                 text: note.text,
                 origin: Origin::Peer("1a2b3c4d".into()),
                 model_note: None,
+                progress: false,
             }));
 
             let payload = attached.get_line().expect("payload queued");

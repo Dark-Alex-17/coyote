@@ -254,7 +254,7 @@ impl Toasts {
 
 pub(super) fn source_style(source: NoticeSource, theme: &Theme) -> Style {
     match source {
-        NoticeSource::Message | NoticeSource::Reply => theme.notice_message,
+        NoticeSource::Message | NoticeSource::Reply | NoticeSource::Work => theme.notice_message,
         NoticeSource::Knock | NoticeSource::Access | NoticeSource::Escalation => {
             theme.notice_attention
         }

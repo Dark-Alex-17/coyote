@@ -561,7 +561,6 @@ fn session_and_queue(session: SessionFlag, queue_position: Option<u64>) -> Strin
 }
 
 /// A worker peer took a task this node sent it.
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_requester_accepted(
     peer: &str,
     task_id: &str,
@@ -576,7 +575,6 @@ pub(crate) fn work_requester_accepted(
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_requester_progress(
     peer: &str,
     task_id: &str,
@@ -592,7 +590,6 @@ pub(crate) fn work_requester_progress(
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_requester_answered(peer: &str, task_id: &str) -> Notification {
     let text = NoticeText::default()
         .peer(peer)
@@ -601,7 +598,6 @@ pub(crate) fn work_requester_answered(peer: &str, task_id: &str) -> Notification
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_requester_failed(
     peer: &str,
     task_id: &str,
@@ -617,7 +613,6 @@ pub(crate) fn work_requester_failed(
 
 /// The reason is the worker's wire spelling, which may name a refusal this node does not
 /// know, so it prints as the peer sent it.
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_requester_refused(peer: &str, task_id: &str, reason: &str) -> Notification {
     let text = NoticeText::default()
         .peer(peer)

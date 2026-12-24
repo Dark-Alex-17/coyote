@@ -29,6 +29,8 @@ pub enum NoticeSource {
     Relay,
     Mesh,
     Escalation,
+    /// A task this node sent to a worker: accepted, running, answered, failed or refused.
+    Work,
     Job,
     #[serde(rename = "job_failed")]
     JobFailed,
@@ -53,6 +55,7 @@ impl NoticeSource {
             NoticeSource::Relay => "Connection",
             NoticeSource::Mesh | NoticeSource::Unknown => "Mesh",
             NoticeSource::Escalation => "Envoy needs you",
+            NoticeSource::Work => "Work",
             NoticeSource::Job => "Job finished",
             NoticeSource::JobFailed => "Job failed",
             NoticeSource::Run => "Run",
@@ -70,6 +73,7 @@ impl NoticeSource {
             NoticeSource::Relay => "⇄",
             NoticeSource::Mesh | NoticeSource::Unknown => "◆",
             NoticeSource::Escalation => "?",
+            NoticeSource::Work => "⚙",
             NoticeSource::Job | NoticeSource::Run => "✓",
             NoticeSource::JobFailed | NoticeSource::RunFailed => "✗",
         }
@@ -84,6 +88,7 @@ impl NoticeSource {
             | NoticeSource::Propagation
             | NoticeSource::Relay
             | NoticeSource::Mesh
+            | NoticeSource::Work
             | NoticeSource::Job
             | NoticeSource::JobFailed
             | NoticeSource::Run
@@ -596,6 +601,7 @@ mod tests {
             Relay,
             Mesh,
             Escalation,
+            Work,
             Job,
             JobFailed,
             Run,
@@ -618,6 +624,7 @@ mod tests {
             (Relay, "Connection"),
             (Mesh, "Mesh"),
             (Escalation, "Envoy needs you"),
+            (Work, "Work"),
             (Job, "Job finished"),
             (JobFailed, "Job failed"),
             (Run, "Run"),
