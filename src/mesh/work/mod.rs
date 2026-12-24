@@ -9,10 +9,6 @@ pub(crate) mod fields;
 )]
 pub(crate) mod grant;
 pub(crate) mod isolation;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the worker does not compile profiles yet")
-)]
 pub(crate) mod profile;
 #[cfg_attr(
     not(test),

@@ -668,7 +668,13 @@ pub struct Cli {
     #[arg(long, help_heading = "Shell")]
     pub repl: bool,
     /// Run a headless mesh node with no REPL, UI or envoy until SIGTERM or Ctrl-C; peer messages wait in its inbox. Example: `coyote --worker`
-    #[arg(long, conflicts_with = "text", help_heading = "Mesh")]
+    #[arg(
+        long,
+        conflicts_with_all = [
+            "text", "json", "agent", "role", "session", "dry_run", "dangerously_skip_permissions",
+        ],
+        help_heading = "Mesh"
+    )]
     pub worker: bool,
 
     /// Stdio command for --mcp-add: everything after `--` is passed to the server verbatim
@@ -1824,6 +1830,15 @@ mod tests {
             (&["--repl"], "--repl"),
             (&["--run"], "--run"),
             (&["hello"], "[TEXT]"),
+            (&["--json"], "--json"),
+            (&["--agent", "a"], "--agent"),
+            (&["--role", "r"], "--role"),
+            (&["--session", "s"], "--session"),
+            (&["--dry-run"], "--dry-run"),
+            (
+                &["--dangerously-skip-permissions"],
+                "--dangerously-skip-permissions",
+            ),
         ] {
             let mut args = vec!["coyote", "--worker"];
             args.extend_from_slice(other);

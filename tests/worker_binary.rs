@@ -1,6 +1,7 @@
 //! Black-box coverage of `coyote --worker`: the flag refuses every other mode with a
-//! usage error before anything starts, and on unix a running worker leaves on SIGTERM
-//! or SIGINT, saying so, with exit code 0.
+//! usage error before anything starts, a worker that must not run refuses before its
+//! node starts, and on unix a running worker leaves on SIGTERM or SIGINT, saying so,
+//! with exit code 0.
 //!
 //! The worker joins a `mesh.rnsd.port` loopback listener this test owns, accepted and
 //! held silent, so nothing leaves the machine. Every wait is bounded.
@@ -9,13 +10,19 @@ mod support;
 
 use std::fs;
 use std::path::PathBuf;
-use std::process::{Command, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::process::{Command, Output, Stdio};
+use std::thread;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::{env, process};
 
-#[cfg(unix)]
-use support::bin::DryRunConfig;
-use support::bin::{Dirs, coyote_command};
+use support::bin::{Dirs, DryRunConfig, coyote_command};
+
+const ENABLED: &str = "{enabled: true}";
+/// A refusal comes before the node starts, so it is quick; a worker still running at
+/// this point got past the checks.
+const REFUSAL_TIMEOUT: Duration = Duration::from_secs(30);
+/// No relay listens here; a refusing worker never dials it.
+const UNUSED_RNSD_PORT: u16 = 9;
 
 struct Sandbox {
     root: PathBuf,
@@ -27,10 +34,8 @@ impl Sandbox {
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let root = env::temp_dir().join(format!(
-            "coyote-worker-{label}-{}-{unique}",
-            process::id()
-        ));
+        let root =
+            env::temp_dir().join(format!("coyote-worker-{label}-{}-{unique}", process::id()));
         for dir in ["config", "home", "tmp", "rnsd-config"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
@@ -46,8 +51,8 @@ impl Sandbox {
         }
     }
 
-    #[cfg(unix)]
-    fn write_config(&self, rnsd_port: u16) {
+    /// `worker` is the `mesh.worker` block as a YAML flow mapping.
+    fn write_config(&self, rnsd_port: u16, worker: &str) {
         let dirs = self.dirs();
         let vault_pass = dirs.config.join("vault-pass");
         fs::write(&vault_pass, "test-password\n").unwrap();
@@ -57,13 +62,18 @@ impl Sandbox {
             .append(&format!(
                 "mesh:\n\
                  \x20 announce: false\n\
-                 \x20 rnsd: {{port: {rnsd_port}}}\n"
+                 \x20 rnsd: {{port: {rnsd_port}}}\n\
+                 \x20 worker: {worker}\n"
             ))
             .write(&dirs.config);
     }
 
     fn identity_minted(&self) -> bool {
-        self.dirs().config.join("mesh").join("identity.key").exists()
+        self.dirs()
+            .config
+            .join("mesh")
+            .join("identity.key")
+            .exists()
     }
 
     fn worker(&self, extra: &[&str]) -> Command {
@@ -92,6 +102,37 @@ impl Drop for Sandbox {
     }
 }
 
+/// Runs a worker expected to refuse, killing it if it is still up after
+/// `REFUSAL_TIMEOUT`.
+fn refused(command: &mut Command) -> (Output, String) {
+    let mut child = command.spawn().unwrap();
+    let deadline = Instant::now() + REFUSAL_TIMEOUT;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "the worker was still running after {REFUSAL_TIMEOUT:?}: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr).into_owned();
+    (output, stderr)
+}
+
+fn assert_refused_before_the_node(sandbox: &Sandbox, output: &Output, stderr: &str) {
+    assert_eq!(output.status.code(), Some(1), "{stderr}");
+    assert!(!stderr.contains("Worker node up as "), "{stderr}");
+    assert!(output.stdout.is_empty(), "{stderr}");
+    assert!(
+        !sandbox.identity_minted(),
+        "the refusing worker started a node"
+    );
+}
+
 #[test]
 fn help_lists_the_worker_flag_with_its_purpose_and_an_example() {
     for flag in ["--help", "-h"] {
@@ -113,7 +154,10 @@ fn help_lists_the_worker_flag_with_its_purpose_and_an_example() {
             .unwrap_or_else(|| panic!("{flag} does not list --worker: {stdout}"));
         let entry = entry.split_whitespace().collect::<Vec<_>>().join(" ");
         assert!(entry.contains("SIGTERM"), "{flag}: {entry}");
-        assert!(entry.contains("Example: `coyote --worker`"), "{flag}: {entry}");
+        assert!(
+            entry.contains("Example: `coyote --worker`"),
+            "{flag}: {entry}"
+        );
         assert!(!stdout.contains('\x1b'), "{flag}: {stdout:?}");
         assert!(!sandbox.identity_minted(), "{flag} started a node");
     }
@@ -127,6 +171,15 @@ fn worker_beside_another_mode_is_a_usage_error_naming_both_flags() {
         (&["--macro", "m"], "'--macro <MACRO>'"),
         (&["--tui"], "'--tui'"),
         (&["--repl"], "'--repl'"),
+        (&["--json"], "'--json'"),
+        (&["--agent", "a"], "'--agent <AGENT>'"),
+        (&["--role", "r"], "'--role <ROLE>'"),
+        (&["--session", "s"], "'--session"),
+        (&["--dry-run"], "'--dry-run'"),
+        (
+            &["--dangerously-skip-permissions"],
+            "'--dangerously-skip-permissions'",
+        ),
     ] {
         let sandbox = Sandbox::new("conflict");
         let output = sandbox.worker(other).output().unwrap();
@@ -143,15 +196,102 @@ fn worker_beside_another_mode_is_a_usage_error_naming_both_flags() {
     }
 }
 
+#[test]
+fn a_disabled_worker_refuses_naming_the_setting() {
+    let sandbox = Sandbox::new("disabled");
+    sandbox.write_config(UNUSED_RNSD_PORT, "{enabled: false}");
+
+    let (output, stderr) = refused(&mut sandbox.worker(&[]));
+
+    assert_refused_before_the_node(&sandbox, &output, &stderr);
+    assert!(stderr.contains("mesh.worker.enabled: true"), "{stderr}");
+}
+
+#[test]
+fn a_worker_inside_a_sandbox_refuses_to_nest() {
+    let sandbox = Sandbox::new("nested");
+    sandbox.write_config(UNUSED_RNSD_PORT, ENABLED);
+
+    let (output, stderr) = refused(sandbox.worker(&[]).env("IS_SANDBOX", "1"));
+
+    assert_refused_before_the_node(&sandbox, &output, &stderr);
+    assert!(stderr.contains("Refusing to nest sandboxes"), "{stderr}");
+}
+
+#[test]
+fn a_bad_profile_refuses_naming_the_profile_and_its_key() {
+    let sandbox = Sandbox::new("bad-profile");
+    sandbox.write_config(
+        UNUSED_RNSD_PORT,
+        "{enabled: true, profiles: [{name: broken, macro: ['!ls'], sandbox: false}]}",
+    );
+
+    let (output, stderr) = refused(&mut sandbox.worker(&[]));
+
+    assert_refused_before_the_node(&sandbox, &output, &stderr);
+    assert!(
+        stderr.contains("mesh.worker.profiles[broken].macro["),
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+mod sbx {
+    use super::*;
+
+    use std::os::unix::fs::PermissionsExt;
+
+    const SANDBOXED: &str = "{enabled: true, profiles: [{name: boxed, macro: [hi]}]}";
+
+    /// A PATH of one dir, holding a stub `sbx` that prints `version_line` when given.
+    fn path_with(sandbox: &Sandbox, version_line: Option<&str>) -> PathBuf {
+        let bin = sandbox.root.join("bin");
+        fs::create_dir_all(&bin).unwrap();
+        if let Some(line) = version_line {
+            let stub = bin.join("sbx");
+            fs::write(&stub, format!("#!/bin/sh\necho '{line}'\n")).unwrap();
+            fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        bin
+    }
+
+    #[test]
+    fn a_sandboxed_profile_with_no_sbx_on_path_refuses_with_the_install_link() {
+        let sandbox = Sandbox::new("no-sbx");
+        sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
+
+        let (output, stderr) = refused(sandbox.worker(&[]).env("PATH", path_with(&sandbox, None)));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(
+            stderr.contains("`sbx` binary not found in PATH"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("Install Docker Sandboxes"), "{stderr}");
+    }
+
+    #[test]
+    fn a_sandboxed_profile_with_an_old_sbx_refuses_with_the_minimum_version() {
+        let sandbox = Sandbox::new("old-sbx");
+        sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
+        let path = path_with(&sandbox, Some("sbx version v0.44.9 abc1234"));
+
+        let (output, stderr) = refused(sandbox.worker(&[]).env("PATH", path));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(stderr.contains("sbx v0.44.9 is too old"), "{stderr}");
+        assert!(stderr.contains("sbx v0.45.0 or newer"), "{stderr}");
+    }
+}
+
 #[cfg(unix)]
 mod signals {
     use super::*;
 
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
+    use std::process::{Child, ExitStatus};
     use std::sync::mpsc;
-    use std::thread;
-    use std::time::{Duration, Instant};
 
     const UP_TIMEOUT: Duration = Duration::from_secs(60);
     const EXIT_TIMEOUT: Duration = Duration::from_secs(30);
@@ -174,6 +314,79 @@ mod signals {
         port
     }
 
+    /// A worker that has printed its up line, so it got past every startup check.
+    struct Running {
+        child: Child,
+        received: mpsc::Receiver<String>,
+        reader: thread::JoinHandle<()>,
+        seen: Vec<String>,
+    }
+
+    impl Running {
+        fn spawn(command: &mut Command) -> Self {
+            let mut child = command.spawn().unwrap();
+            let (lines, received) = mpsc::channel();
+            let stderr = BufReader::new(child.stderr.take().unwrap());
+            let reader = thread::spawn(move || {
+                for line in stderr.lines().map_while(Result::ok) {
+                    let _ = lines.send(line);
+                }
+            });
+            let mut seen = Vec::new();
+            let deadline = Instant::now() + UP_TIMEOUT;
+            while !seen.iter().any(|line: &String| line.starts_with(UP_LINE)) {
+                let left = deadline.saturating_duration_since(Instant::now());
+                match received.recv_timeout(left) {
+                    Ok(line) => seen.push(line),
+                    Err(_) => {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                        panic!("no up line within {UP_TIMEOUT:?}: {seen:#?}");
+                    }
+                }
+            }
+            Self {
+                child,
+                received,
+                reader,
+                seen,
+            }
+        }
+
+        /// Sends `signal` and waits for the exit; returns the status, every stderr line
+        /// and stdout.
+        fn stop(mut self, signal: libc::c_int) -> (ExitStatus, Vec<String>, String) {
+            let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+            // SAFETY: kill takes a pid and a signal number and touches no memory.
+            assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+            let deadline = Instant::now() + EXIT_TIMEOUT;
+            let status = loop {
+                if let Some(status) = self.child.try_wait().unwrap() {
+                    break status;
+                }
+                if Instant::now() >= deadline {
+                    let _ = self.child.kill();
+                    let _ = self.child.wait();
+                    panic!(
+                        "the worker outlived {EXIT_TIMEOUT:?} after the signal: {:#?}",
+                        self.seen
+                    );
+                }
+                thread::sleep(Duration::from_millis(50));
+            };
+            self.reader.join().unwrap();
+            self.seen.extend(self.received.try_iter());
+            let mut stdout = String::new();
+            self.child
+                .stdout
+                .take()
+                .unwrap()
+                .read_to_string(&mut stdout)
+                .unwrap();
+            (status, self.seen, stdout)
+        }
+    }
+
     #[test]
     fn sigterm_stops_the_worker_cleanly() {
         signal_stops_the_worker_cleanly("sigterm", libc::SIGTERM);
@@ -186,61 +399,65 @@ mod signals {
 
     fn signal_stops_the_worker_cleanly(label: &str, signal: libc::c_int) {
         let sandbox = Sandbox::new(label);
-        sandbox.write_config(silent_relay());
-        let mut child = sandbox.worker(&[]).spawn().unwrap();
+        sandbox.write_config(silent_relay(), ENABLED);
+        let running = Running::spawn(&mut sandbox.worker(&[]));
 
-        let (lines, received) = mpsc::channel();
-        let stderr = BufReader::new(child.stderr.take().unwrap());
-        let reader = thread::spawn(move || {
-            for line in stderr.lines().map_while(Result::ok) {
-                let _ = lines.send(line);
-            }
-        });
-        let mut seen = Vec::new();
-        let deadline = Instant::now() + UP_TIMEOUT;
-        while !seen.iter().any(|line: &String| line.starts_with(UP_LINE)) {
-            let left = deadline.saturating_duration_since(Instant::now());
-            match received.recv_timeout(left) {
-                Ok(line) => seen.push(line),
-                Err(_) => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    panic!("no up line within {UP_TIMEOUT:?}: {seen:#?}");
-                }
-            }
-        }
-
-        let pid = libc::pid_t::try_from(child.id()).unwrap();
-        // SAFETY: kill takes a pid and a signal number and touches no memory.
-        assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
-        let deadline = Instant::now() + EXIT_TIMEOUT;
-        let status = loop {
-            if let Some(status) = child.try_wait().unwrap() {
-                break status;
-            }
-            if Instant::now() >= deadline {
-                let _ = child.kill();
-                let _ = child.wait();
-                panic!("the worker outlived {EXIT_TIMEOUT:?} after the signal: {seen:#?}");
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
-        reader.join().unwrap();
-        seen.extend(received.try_iter());
-        let mut stdout = String::new();
-        child
-            .stdout
-            .take()
-            .unwrap()
-            .read_to_string(&mut stdout)
-            .unwrap();
+        let (status, seen, stdout) = running.stop(signal);
         let stderr = seen.join("\n");
 
         assert_eq!(status.code(), Some(0), "{stderr}");
         assert!(seen.iter().any(|line| line == STOPPED_LINE), "{stderr}");
         assert!(!stderr.contains('\x1b'), "{stderr:?}");
-        assert!(!stderr.contains("(Y/n)") && !stderr.contains("(y/N)"), "{stderr}");
+        assert!(
+            !stderr.contains("(Y/n)") && !stderr.contains("(y/N)"),
+            "{stderr}"
+        );
         assert!(stdout.is_empty(), "{stdout}");
         assert!(sandbox.identity_minted());
+    }
+
+    #[test]
+    fn unsandboxed_profiles_start_with_no_sbx_on_path() {
+        let sandbox = Sandbox::new("unsandboxed");
+        sandbox.write_config(
+            silent_relay(),
+            "{enabled: true, profiles: [{name: open, macro: [hi], sandbox: false}]}",
+        );
+        let empty = sandbox.root.join("empty-bin");
+        fs::create_dir_all(&empty).unwrap();
+
+        let running = Running::spawn(sandbox.worker(&[]).env("PATH", &empty));
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+    }
+
+    #[test]
+    fn a_second_worker_on_the_cache_dir_refuses_until_the_first_exits() {
+        let sandbox = Sandbox::new("lock");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let first = Running::spawn(&mut sandbox.worker(&[]));
+
+        let (output, stderr) = refused(&mut sandbox.worker(&[]));
+
+        let lock = sandbox
+            .dirs()
+            .cache
+            .join("mesh")
+            .join("work")
+            .join("worker.lock");
+        assert_eq!(output.status.code(), Some(1), "{stderr}");
+        assert!(!stderr.contains(UP_LINE), "{stderr}");
+        assert!(
+            stderr.contains("if another worker is running on this cache dir, stop it first"),
+            "{stderr}"
+        );
+        assert!(stderr.contains(&lock.display().to_string()), "{stderr}");
+        let (status, seen, _) = first.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+
+        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let (status, seen, _) = again.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
 }
