@@ -1464,17 +1464,22 @@ fn access_arg<T>(
         MeshOutput.usage("access", pick.verb);
         return Ok(None);
     };
-    let choices_for = |reach| {
-        let namer = runtime.namer();
-        match reach {
-            Reach::Session => session_choices(
-                &namer,
-                &session_standings(&runtime),
-                pick.sessions,
-                SystemTime::now(),
-            ),
-            Reach::User => user_choices(&namer, &user_standings(&runtime), pick.users),
-        }
+    let session_memo = std::cell::OnceCell::new();
+    let user_memo = std::cell::OnceCell::new();
+    let choices_for = |reach| match reach {
+        Reach::Session => session_memo
+            .get_or_init(|| {
+                session_choices(
+                    &runtime.namer(),
+                    &session_standings(&runtime),
+                    pick.sessions,
+                    SystemTime::now(),
+                )
+            })
+            .clone(),
+        Reach::User => user_memo
+            .get_or_init(|| user_choices(&runtime.namer(), &user_standings(&runtime), pick.users))
+            .clone(),
     };
     let (typed, tail) = split_reach(rest);
     let reach = match (typed, pick.only) {
@@ -1653,7 +1658,8 @@ pub(super) fn user_standings(runtime: &MeshRuntime) -> Vec<UserStanding> {
 }
 
 /// The sessions of `sessions` that `offered` keeps, newest first, each labelled
-/// `<user> / <session> (<short session address>)` with when it was seen. Yours never.
+/// `<user> / <session> (<short session address>)` with when it was seen, the address left
+/// off when the session part already is it. Yours never.
 pub(super) fn session_choices(
     namer: &Namer,
     sessions: &[SessionStanding],
@@ -1679,11 +1685,13 @@ pub(super) fn session_choices(
                     || "not seen this run".to_string(),
                     |then| format!("seen {}", age_text(now, then)),
                 );
-                let label = format!(
-                    "{} ({}), {seen}",
-                    namer.who(session.identity.as_deref(), &session.destination),
-                    short(&session.destination)
-                );
+                let who = namer.who(session.identity.as_deref(), &session.destination);
+                let address = short(&session.destination);
+                let label = if who.session.eq_ignore_ascii_case(address) {
+                    format!("{who}, {seen}")
+                } else {
+                    format!("{who} ({address}), {seen}")
+                };
                 (label, session.destination.clone())
             })
             .collect(),

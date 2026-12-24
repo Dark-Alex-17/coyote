@@ -8912,13 +8912,11 @@ mod tests {
                     NoticeText::from(render_verb_help(group, verb)).render(live_prefix())
                 }
 
-                /// The label the session pickers give `destination`, seen ten minutes ago.
+                /// The label the session pickers give `destination`, seen ten minutes ago. No
+                /// session here is named, so the short address is its session part and is not
+                /// repeated.
                 fn session_label(runtime: &MeshRuntime, destination: &str) -> String {
-                    format!(
-                        "{} ({}), seen 10m ago",
-                        runtime.who_at(destination),
-                        short(destination)
-                    )
+                    format!("{}, seen 10m ago", runtime.who_at(destination))
                 }
 
                 fn user_label(runtime: &MeshRuntime, identity: &str) -> String {
@@ -9108,6 +9106,140 @@ mod tests {
                             let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
                             assert_eq!(out, usage("access", verb), "{line}");
                         }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// Revoke offers what the trust list grants: the session picker only the session
+                /// with a grant of its own, not one its user's grant covers, and the user picker
+                /// only the user trusted for every session.
+                #[test]
+                #[serial]
+                fn a_bare_revoke_offers_only_what_the_trust_list_grants() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-revoke");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-revoke").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
+                        let now = SystemTime::now();
+                        let (granted, _) = heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        let (covered, covered_identity) =
+                            heard_peer(&runtime, "Lou", ten_minutes_ago());
+                        runtime
+                            .trust()
+                            .trust_destination(slot, &granted, TrustOptions::default(), now)
+                            .unwrap();
+                        runtime
+                            .trust()
+                            .trust_identity(slot, &covered_identity, TrustOptions::default(), now)
+                            .unwrap();
+                        assert_eq!(
+                            runtime
+                                .trust()
+                                .authorize(&covered_identity, &covered)
+                                .decision,
+                            Decision::Allow
+                        );
+
+                        {
+                            let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                            let out = out_of(&mut ctx, ".mesh access revoke session")
+                                .await
+                                .unwrap();
+                            assert_eq!(out, "");
+                            assert_eq!(prompt_script::prompts_asked(), 1);
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Revoke which session?");
+                            assert_eq!(requests[0].options, [session_label(&runtime, &granted)]);
+                        }
+                        let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                        let out = out_of(&mut ctx, ".mesh access revoke user").await.unwrap();
+                        assert_eq!(out, "");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        let requests = prompt_script::requests();
+                        assert_eq!(requests[0].question, "Revoke which user?");
+                        assert_eq!(
+                            requests[0].options,
+                            [user_label(&runtime, &covered_identity)]
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// With the mesh off there is nothing to pick from, so on a terminal each bare
+                /// verb prints its usage and asks nothing.
+                #[test]
+                #[serial]
+                fn a_bare_verb_with_the_mesh_off_prints_the_usage_and_asks_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-mesh-off");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[]);
+                    run_async(async {
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        assert!(ctx.app.mesh.get().is_none());
+
+                        for (line, group, verb) in [
+                            ("access trust", "access", "trust"),
+                            ("access revoke", "access", "revoke"),
+                            ("access block", "access", "block"),
+                            ("access unblock", "access", "unblock"),
+                            ("access forget", "access", "forget"),
+                            ("access ask", "access", "ask"),
+                            ("people info", "people", "info"),
+                        ] {
+                            let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                            assert_eq!(out, usage(group, verb), "{line}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                    });
+                }
+
+                /// With the node up but no candidate for a verb, the bare verb prints its usage
+                /// and asks nothing: before anything is heard, and for `ask` when the only
+                /// session heard belongs to a blocked user.
+                #[test]
+                #[serial]
+                fn a_bare_verb_with_no_candidate_prints_the_usage_and_asks_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-no-candidate");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-no-candidate").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+
+                        for (line, group, verb) in [
+                            ("access trust", "access", "trust"),
+                            ("access block", "access", "block"),
+                            ("access forget", "access", "forget"),
+                            ("access ask", "access", "ask"),
+                            ("people info", "people", "info"),
+                        ] {
+                            let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                            assert_eq!(out, usage(group, verb), "{line}");
+                        }
+
+                        let (_, identity) = heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        runtime
+                            .trust()
+                            .block_identity(
+                                ctx.app.mesh.as_ref(),
+                                &identity,
+                                None,
+                                SystemTime::now(),
+                            )
+                            .unwrap();
+                        let out = out_of(&mut ctx, ".mesh access ask").await.unwrap();
+                        assert_eq!(out, usage("access", "ask"));
                         assert_eq!(prompt_script::prompts_asked(), 0);
 
                         assert!(ctx.app.mesh.stop().await.unwrap());

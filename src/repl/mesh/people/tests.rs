@@ -974,7 +974,7 @@ fn info_offers_the_sessions_seen_then_the_users_known() {
                 "1a2b3c4d".repeat(4)
             ),
             (
-                "34343434 / 12121212 (12121212), seen 10m ago".to_string(),
+                "34343434 / 12121212, seen 10m ago".to_string(),
                 "12".repeat(16)
             ),
             ("34343434 (34343434)".to_string(), "34".repeat(16)),

@@ -345,6 +345,7 @@ fn stranger(identity: &str) -> UserStanding {
 
 /// Each session reads `<user> / <session> (<short session address>)` and when it was
 /// seen, newest first, one with no peer row last; your own sessions are never offered.
+/// A session with no name reads as its address once.
 #[test]
 fn session_choices_label_the_sessions_newest_first_without_yours() {
     let now = fixed_now();
@@ -368,7 +369,7 @@ fn session_choices_label_the_sessions_newest_first_without_yours() {
         session_choices(&snapshot_namer(), &sessions, |_| true, now),
         [
             (
-                "34343434 / 12121212 (12121212), seen 5s ago".to_string(),
+                "34343434 / 12121212, seen 5s ago".to_string(),
                 "12".repeat(16)
             ),
             (
@@ -376,8 +377,46 @@ fn session_choices_label_the_sessions_newest_first_without_yours() {
                 coworker_session
             ),
             (
-                "unnamed / 56565656 (56565656), not seen this run".to_string(),
+                "unnamed / 56565656, not seen this run".to_string(),
                 "56".repeat(16)
+            ),
+        ]
+    );
+}
+
+/// The short address follows a named session and is not repeated after a nameless one,
+/// and two nameless sessions that share it still each carry their full address.
+#[test]
+fn session_choices_show_the_short_address_once() {
+    let now = fixed_now();
+    let seen = Some(now - Duration::from_secs(60));
+    let named = "1a2b3c4d".repeat(4);
+    let nameless = "5aed39bf".repeat(4);
+    let first_twin = format!("{}{}", "ab".repeat(4), "01".repeat(12));
+    let second_twin = format!("{}{}", "ab".repeat(4), "02".repeat(12));
+    let coworker = "9f8e7d6c".repeat(4);
+    let stranger = "ad4dd0f0".repeat(4);
+    let sessions = [
+        standing(Some(&coworker), &named, seen),
+        standing(Some(&stranger), &nameless, seen),
+        standing(Some(&stranger), &first_twin, seen),
+        standing(Some(&stranger), &second_twin, seen),
+    ];
+    assert_eq!(
+        session_choices(&snapshot_namer(), &sessions, |_| true, now),
+        [
+            (
+                "Coworker A / review (1a2b3c4d), seen 1m ago".to_string(),
+                named
+            ),
+            ("ad4dd0f0 / 5aed39bf, seen 1m ago".to_string(), nameless),
+            (
+                format!("ad4dd0f0 / abababab, seen 1m ago {first_twin}"),
+                first_twin.clone()
+            ),
+            (
+                format!("ad4dd0f0 / abababab, seen 1m ago {second_twin}"),
+                second_twin.clone()
             ),
         ]
     );
