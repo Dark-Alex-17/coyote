@@ -63,7 +63,7 @@ impl<'a> TaskDraft<'a> {
             Some(0) => return Err(DraftError::BadExpiry),
             Some(secs) => Some(now.saturating_add(secs)),
         };
-        if let Some(declared) = described_params(card, self.profile)? {
+        if let Some(declared) = described_params(card, self.profile) {
             check_params(declared, &self.params)?;
         }
         let fields = TaskFields {
@@ -95,26 +95,19 @@ fn is_scalar(value: &Value) -> bool {
 }
 
 /// The params the card declares for the profile the task names, or for its default
-/// profile when it names none. `None` when the card leaves them undescribed or marks no
-/// default.
+/// profile when it names none. `None` when the card leaves them undescribed, marks no
+/// default, or does not list the named profile: a receiver skips some card entries
+/// (spec section 5), so a missing name is no proof the worker lacks the profile.
 fn described_params<'c>(
     card: &'c StatusCard,
     profile: Option<&str>,
-) -> Result<Option<&'c [ParamDescriptor]>, DraftError> {
-    let Some(offer) = &card.work else {
-        return Ok(None);
-    };
+) -> Option<&'c [ParamDescriptor]> {
+    let profiles = &card.work.as_ref()?.profiles;
     let descriptor = match profile {
-        Some(name) => Some(
-            offer
-                .profiles
-                .iter()
-                .find(|descriptor| descriptor.name == name)
-                .ok_or_else(|| DraftError::UnknownProfile(name.to_string()))?,
-        ),
-        None => offer.profiles.iter().find(|descriptor| descriptor.default),
-    };
-    Ok(descriptor.and_then(|descriptor| descriptor.params.as_deref()))
+        Some(name) => profiles.iter().find(|descriptor| descriptor.name == name),
+        None => profiles.iter().find(|descriptor| descriptor.default),
+    }?;
+    descriptor.params.as_deref()
 }
 
 /// A described profile lists every param it takes and no other (spec section 5), so a
@@ -171,8 +164,6 @@ impl CancelDraft<'_> {
 pub(crate) enum DraftError {
     /// The worker's last card is unknown or does not list the `work` cap.
     NoWorkCap,
-    /// The card describes the worker's profiles and none has this name.
-    UnknownProfile(String),
     ProfileTooLong {
         chars: usize,
     },
@@ -198,10 +189,6 @@ impl fmt::Display for DraftError {
             Self::NoWorkCap => write!(
                 f,
                 "that session's last status card does not list `work` in its caps, or no card from it is known, so it is not known to take tasks from you. Read its card with mesh__peers with_status: true; send a task only to a session whose card lists `work`"
-            ),
-            Self::UnknownProfile(name) => write!(
-                f,
-                "that session's card offers no profile named \"{name}\". mesh__peers with_status: true shows the card; name one of its profiles, or omit profile for its default"
             ),
             Self::ProfileTooLong { chars } => write!(
                 f,
@@ -510,16 +497,14 @@ mod tests {
     }
 
     #[test]
-    fn a_profile_the_card_does_not_offer_is_refused() {
+    fn a_profile_the_card_does_not_list_is_sent_with_its_params_unchecked() {
         let card = card(&["work"], Some(coding_offer()));
-        let err = draft(Some("deploy"), Map::new())
+        let out = draft(Some("deploy"), params(json!({"colour": "red"})))
             .build(Some(&card), NOW)
-            .unwrap_err();
-        assert_eq!(err, DraftError::UnknownProfile("deploy".to_string()));
-        assert!(
-            err.to_string().contains("no profile named \"deploy\""),
-            "{err}"
-        );
+            .unwrap();
+        let fields = out.fields.unwrap();
+        assert_eq!(fields["work"]["profile"], json!("deploy"));
+        assert_eq!(fields["work"]["params"], json!({"colour": "red"}));
     }
 
     #[test]

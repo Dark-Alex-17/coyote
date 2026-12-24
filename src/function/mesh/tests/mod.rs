@@ -8379,8 +8379,9 @@ mod with_a_node {
     }
 
     /// A task is refused before anything is sent or opened when the session's last
-    /// card is unknown or lacks `work`, when a param breaks the profile's descriptor,
-    /// and for every shape rule; a profile the card does not describe goes unchecked.
+    /// card is unknown or lacks `work`, when a param breaks the profile's descriptor or
+    /// a required one is left out, and for every shape rule; a profile the card does not
+    /// list goes unchecked.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn send_kind_task_is_refused_locally_unless_the_card_allows_it() {
@@ -8429,9 +8430,9 @@ mod with_a_node {
                 "The task was not sent: the profile does not declare param \"branch\"; its card lists every param it takes.",
             ),
             (
-                task(json!({"profile": "deploy"})),
+                task(json!({"profile": "coding", "params": {"depth": 2}})),
                 "invalid_work",
-                "no profile named \"deploy\"",
+                "The task was not sent: the profile requires param \"repo\".",
             ),
             (
                 task(json!({"in_reply_to": "q-9"})),
@@ -8486,7 +8487,6 @@ mod with_a_node {
             "a refused task opened a correlation"
         );
 
-        remember_stub_card(&live, &["message", "work"], None);
         let sent = handle_mesh_tool(
             &mut live.ctx,
             &send,
@@ -8631,6 +8631,36 @@ mod with_a_node {
         assert_eq!(seen[0].in_reply_to, None);
         assert_eq!(seen[0].content, "status?");
         assert_eq!(seen[0].id, sent["id"].as_str().unwrap());
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
+    /// A bad kind sent with no message is refused for the kind, not for the missing
+    /// message, so fixing the reported problem is the step that helps.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_bad_kind_without_a_message_is_refused_for_the_kind() {
+        let mut live = trusted_stub("mesh-tool-send-bad-kind-no-message").await;
+        let send = format!("{MESH_FUNCTION_PREFIX}send");
+
+        let refused = handle_mesh_tool(
+            &mut live.ctx,
+            &send,
+            &json!({"to": live.to, "kind": "answer"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(refused["status"], "error", "{refused}");
+        assert_eq!(refused["kind"], "invalid_fields", "{refused}");
+        assert!(
+            refused["message"]
+                .as_str()
+                .unwrap()
+                .contains("kind must be \"reply\" or \"note\""),
+            "{refused}"
+        );
+        assert!(live.stub.seen().is_empty());
 
         assert!(live.ctx.app.mesh.stop().await.unwrap());
         live.stub.stop().await;

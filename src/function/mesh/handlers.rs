@@ -444,11 +444,14 @@ pub(super) async fn handle_send(
     args: &Value,
 ) -> Result<Value> {
     let to = required_str(args, "to")?;
-    let kind = send_kind(args);
-    // Read from the word alone, so a cancel missing `in_reply_to` is refused for that
-    // and not for its optional `message`.
-    let message = match optional_str(args, "kind").and_then(SendKind::from_word) {
-        Some(SendKind::Cancel) => optional_str(args, "message").unwrap_or(CANCEL_TEXT),
+    // The kind is judged before `message` is required, so a bad kind sent without a
+    // message is refused for the kind.
+    let kind = match send_kind(args) {
+        Ok(kind) => kind,
+        Err(err) => return Ok(send_error(&err)),
+    };
+    let message = match kind {
+        SendKind::Cancel => optional_str(args, "message").unwrap_or(CANCEL_TEXT),
         _ => required_str(args, "message")?,
     };
 
@@ -457,16 +460,15 @@ pub(super) async fn handle_send(
     };
     // The card is read before anything is sent or opened, so a task to a session not
     // known to take one goes nowhere.
-    let card = matches!(kind, Ok(SendKind::Task))
+    let card = (kind == SendKind::Task)
         .then(|| runtime.last_card(&destination))
         .flatten();
-    let built = kind.and_then(|kind| {
-        let out = send_outbound(kind, message, args, card.as_ref())?;
+    let built = send_outbound(kind, message, args, card.as_ref()).and_then(|out| {
         slot.refuse_unseen_thread(&out)?;
-        Ok((kind, slot.inherit_reply_thread(out)?))
+        slot.inherit_reply_thread(out)
     });
-    let (kind, out) = match built {
-        Ok(built) => built,
+    let out = match built {
+        Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
     };
     // mesh__send does not pass trusted_peer, so the own-session refusal is checked here,
