@@ -3,6 +3,7 @@
 
 use super::constants::WORK_RETRY_AFTER_CAPACITY;
 use super::fields::{FailureReason, FieldsRefusal, SessionFlag};
+use super::grant::UsdAmount;
 use crate::mesh::hex_lower;
 use crate::mesh::limits::{PeerRefusal, RefusalReason, RefusalWindow};
 use crate::mesh::message::Disposition;
@@ -24,6 +25,8 @@ pub(crate) struct TaskRecord {
     pub admitted_at: u64,
     pub expires_at_secs: Option<u64>,
     state: TaskState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    usage: Option<TaskUsage>,
 }
 
 impl TaskRecord {
@@ -49,6 +52,7 @@ impl TaskRecord {
             admitted_at,
             expires_at_secs,
             state: TaskState::Admitted {},
+            usage: None,
         }
     }
 
@@ -69,6 +73,18 @@ impl TaskRecord {
             }
             _ => None,
         }
+    }
+
+    pub(crate) fn usage(&self) -> Option<TaskUsage> {
+        self.usage
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until finished runs report usage")
+    )]
+    pub(crate) fn record_usage(&mut self, usage: TaskUsage) {
+        self.usage = Some(usage);
     }
 
     /// Moves the task to the state `event` leads to, or refuses an event its state does
@@ -120,6 +136,16 @@ impl TaskRecord {
         let from = std::mem::replace(&mut self.state, to.clone());
         Ok(Transition { from, to, reply })
     }
+}
+
+/// What a task's run cost, kept on the record so daily budgets can be summed from the
+/// queue store alone. `at` is when the run finished, in Unix seconds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct TaskUsage {
+    pub tokens: u64,
+    pub cost_usd: UsdAmount,
+    pub at: u64,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1051,5 +1077,37 @@ mod tests {
             err.to_string(),
             "a task in state `tombstone` cannot take `mark_sent`"
         );
+    }
+
+    #[test]
+    fn usage_round_trips_and_a_record_without_it_still_reads() {
+        let bare = record();
+        let value = serde_json::to_value(&bare).unwrap();
+        assert!(value.get("usage").is_none(), "{value}");
+        let read: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(read, bare);
+        assert_eq!(read.usage(), None);
+
+        let usage = TaskUsage {
+            tokens: 1_200,
+            cost_usd: UsdAmount::new(0.25).unwrap(),
+            at: 1_700_000_500,
+        };
+        let mut used = record();
+        used.record_usage(usage);
+        let value = serde_json::to_value(&used).unwrap();
+        assert_eq!(
+            value["usage"],
+            json!({"tokens": 1_200, "cost_usd": 0.25, "at": 1_700_000_500})
+        );
+        let read: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(read.usage(), Some(usage));
+
+        let mut value = serde_json::to_value(&used).unwrap();
+        value["usage"]["extra"] = json!(1);
+        assert!(serde_json::from_value::<TaskRecord>(value).is_err());
+        let mut value = serde_json::to_value(&used).unwrap();
+        value["usage"]["cost_usd"] = json!(-1.0);
+        assert!(serde_json::from_value::<TaskRecord>(value).is_err());
     }
 }
