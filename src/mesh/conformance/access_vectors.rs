@@ -688,6 +688,7 @@ fn delivered(reply: &OutboundPeer) -> PeerMessage {
         destination: hex_lower(&[0x11; 16]),
         title: body.title,
         content: body.content,
+        content_lossy: body.content_lossy,
         fields: body.fields,
         timestamp: body.timestamp.unwrap_or(0.0),
         message_id: body.id,

@@ -2001,6 +2001,7 @@ async fn a_decision_for_an_unreachable_requester_is_stored_with_the_propagation_
             destination: pair.responder.desc.address_hash.to_hex_string(),
             title: stored.title.clone(),
             content: stored.content.clone(),
+            content_lossy: stored.content_lossy,
             fields: stored.fields.clone(),
             timestamp: 1_700_000_000.0,
             message_id: stored.id.clone(),

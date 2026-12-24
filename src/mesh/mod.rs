@@ -117,7 +117,8 @@ pub(crate) use routes::with_progress;
 #[cfg(test)]
 pub(crate) use text::CUT_MARKER;
 pub(crate) use text::{
-    CappedText, canonical_hash, capped_peer_text, display_chars, display_text, session_tail,
+    CappedText, canonical_hash, capped_peer_text, display_chars, display_text, display_text_cut,
+    session_tail,
 };
 
 use rns_transport::hash::{AddressHash, Hash};

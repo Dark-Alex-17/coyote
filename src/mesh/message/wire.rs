@@ -11,7 +11,7 @@ use crate::mesh::request::{NAME_HASH_LEN, OriginName, redact_hashes, short};
 use crate::mesh::wire::{Dupes, MapReader};
 use crate::mesh::wire_extent::{array_items, header_len, map_get, map_get_uint};
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::{CappedText, capped_peer_text, display_text, hex_lower};
+use crate::mesh::{CappedText, capped_peer_text, display_text, display_text_cut, hex_lower};
 
 use lxmf_core::constants::FIELD_CUSTOM_DATA;
 use rmpv::Value;
@@ -244,6 +244,12 @@ pub(crate) struct PeerMessage {
     /// Parts the sender attached that did not survive admission or staging.
     #[serde(default)]
     pub dropped_parts: u32,
+    /// `content` was cut at `PEER_CONTENT_MAX_CHARS`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_truncated: bool,
+    /// The content's bytes were not UTF-8, so `content` holds U+FFFD in their place.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub content_lossy: bool,
 }
 
 /// `PeerMessage` before sanitising: what a codec read off the wire.
@@ -253,6 +259,8 @@ pub(crate) struct RawPeerMessage {
     pub destination: String,
     pub title: Option<String>,
     pub content: String,
+    /// The content's bytes were not UTF-8, so `content` holds U+FFFD in their place.
+    pub content_lossy: bool,
     pub fields: Option<serde_json::Value>,
     pub timestamp: f64,
     pub message_id: String,
@@ -287,6 +295,7 @@ pub(super) struct DecodedBody {
     in_reply_to: Option<String>,
     title: Option<String>,
     content: String,
+    content_lossy: bool,
     fields: Option<serde_json::Value>,
     thread: Option<String>,
     disposition: Option<Disposition>,
@@ -304,6 +313,7 @@ impl From<PeerBody> for DecodedBody {
             in_reply_to,
             title,
             content,
+            content_lossy,
             fields,
             timestamp: _,
             thread,
@@ -319,6 +329,7 @@ impl From<PeerBody> for DecodedBody {
             in_reply_to,
             title,
             content,
+            content_lossy,
             fields,
             thread,
             disposition,
@@ -338,6 +349,7 @@ impl From<LxmfPeer> for DecodedBody {
             in_reply_to,
             title,
             content,
+            content_lossy,
             fields,
             thread,
             disposition,
@@ -352,6 +364,7 @@ impl From<LxmfPeer> for DecodedBody {
             in_reply_to,
             title,
             content,
+            content_lossy,
             fields,
             thread,
             disposition,
@@ -370,6 +383,7 @@ impl RawPeerMessage {
             destination: arrival.destination,
             title: body.title,
             content: body.content,
+            content_lossy: body.content_lossy,
             fields: body.fields,
             timestamp: arrival.sent_at.unwrap_or(ABSENT_CLOCK),
             message_id: body.id,
@@ -428,6 +442,7 @@ impl PeerMessage {
                 None => dropped_parts += 1,
             }
         }
+        let (content, content_truncated) = display_text_cut(&raw.content, PEER_CONTENT_MAX_CHARS);
         Self {
             source_identity: raw.source_identity,
             source_destination: raw.source_destination,
@@ -436,7 +451,7 @@ impl PeerMessage {
                 .title
                 .as_deref()
                 .and_then(|title| display_text(title, PEER_TITLE_MAX_CHARS)),
-            content: display_text(&raw.content, PEER_CONTENT_MAX_CHARS).unwrap_or_default(),
+            content: content.unwrap_or_default(),
             fields,
             timestamp: if raw.timestamp.is_finite() {
                 raw.timestamp
@@ -458,6 +473,8 @@ impl PeerMessage {
             retry_after: raw.retry_after,
             parts,
             dropped_parts,
+            content_truncated,
+            content_lossy: raw.content_lossy,
         }
     }
 
@@ -528,6 +545,7 @@ impl RawPeerMessage {
             destination: "01".repeat(16),
             title: None,
             content: String::new(),
+            content_lossy: false,
             fields: None,
             timestamp: 1_700_000_000.0,
             message_id: "m1".repeat(16),
@@ -1361,6 +1379,8 @@ pub(crate) struct PeerBody {
     pub in_reply_to: Option<String>,
     pub title: Option<String>,
     pub content: String,
+    /// The content's bytes were not UTF-8, so `content` holds U+FFFD in their place.
+    pub content_lossy: bool,
     pub fields: Option<serde_json::Value>,
     /// The sender's clock in Unix seconds, when it sent a finite number.
     pub timestamp: Option<f64>,
@@ -1606,6 +1626,10 @@ pub(crate) fn from_received_body_with(
         .and_then(Result::ok)
         .filter(|content| content.chars().count() <= PEER_CONTENT_MAX_CHARS)
         .ok_or("content is missing, not text or too long")?;
+    let content_lossy = matches!(
+        body.get("content"),
+        Some(Value::String(text)) if text.as_str().is_none()
+    );
     let fields_value = body.get("fields");
     let fields = match fields_value {
         None => None,
@@ -1631,6 +1655,7 @@ pub(crate) fn from_received_body_with(
             in_reply_to,
             title,
             content,
+            content_lossy,
             fields,
             timestamp,
             thread,
@@ -1685,6 +1710,8 @@ pub(crate) struct LxmfPeer {
     pub in_reply_to: Option<String>,
     pub title: Option<String>,
     pub content: String,
+    /// The content's bytes were not UTF-8, so `content` holds U+FFFD in their place.
+    pub content_lossy: bool,
     pub fields: Option<serde_json::Value>,
     pub thread: Option<String>,
     pub disposition: Option<Disposition>,
@@ -1765,6 +1792,10 @@ pub(crate) fn decode_received_peer_lxmf_with(
         in_reply_to,
         title: bytes_text(&message.title),
         content: bytes_text(&message.content).unwrap_or_default(),
+        content_lossy: message
+            .content
+            .as_deref()
+            .is_some_and(|bytes| std::str::from_utf8(bytes).is_err()),
         fields: fields.and_then(|fields| json_from_rmpv(fields, 1)),
         thread,
         disposition,

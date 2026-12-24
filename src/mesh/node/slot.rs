@@ -1581,6 +1581,7 @@ impl MeshSlot {
             destination: destination.to_string(),
             title: None,
             content: content.to_string(),
+            content_lossy: false,
             fields: None,
             timestamp: unix_now(),
             message_id: uuid::Uuid::new_v4().simple().to_string(),

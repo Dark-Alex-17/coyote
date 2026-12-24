@@ -545,6 +545,7 @@ fn run_now_asks_a_mesh_confirmation_through_the_prompter() {
                 destination: "01".repeat(16),
                 title: None,
                 content: "hello".to_string(),
+                content_lossy: false,
                 fields: None,
                 timestamp: 0.0,
                 message_id: "m1".repeat(16),
