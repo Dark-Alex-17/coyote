@@ -763,7 +763,7 @@ pub(crate) fn drain_live_notification_values(ctx: &RequestContext) -> Vec<Value>
 const STEER_EVENT: &str = "steer";
 
 /// The steers this context's model has not been handed yet, as notification entries;
-/// each is marked handed.
+/// each is attached for the turn driver to carry onto the request that sends them.
 fn steer_notifications(ctx: &RequestContext) -> Vec<Value> {
     ctx.hand_over_steers(SystemTime::now())
         .iter()
@@ -921,6 +921,36 @@ fn merge_system_channel(
 
     let escalation_instruction = "Child agents are BLOCKED waiting for your reply. \
         Call agent__reply_escalation for each pending escalation to unblock them.";
+    let notification_instruction =
+        notification_instruction(&notifications, accepts_user_after_tool);
+
+    let map = output_object(&mut last.output);
+
+    if !escalations.is_empty() {
+        map.insert("pending_escalations".into(), json!(escalations));
+        map.insert(
+            "escalation_instruction".into(),
+            json!(escalation_instruction),
+        );
+    }
+
+    last.user_messages.extend(
+        notifications
+            .iter()
+            .filter(|n| n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT))
+            .filter_map(|n| n.get("text").and_then(Value::as_str).map(str::to_string)),
+    );
+    if !notifications.is_empty() {
+        map.insert("system_notifications".into(), json!(notifications));
+        map.insert(
+            "notification_instruction".into(),
+            json!(notification_instruction),
+        );
+    }
+}
+
+/// The instruction that tells the model how to act on `notifications`.
+fn notification_instruction(notifications: &[Value], accepts_user_after_tool: bool) -> String {
     let task_instruction = TASK_NOTIFICATION_INSTRUCTION;
     let has_event = |event: &str| {
         notifications
@@ -964,34 +994,30 @@ fn merge_system_channel(
     .into_iter()
     .filter_map(|(present, instruction)| present.then_some(instruction))
     .collect();
-    let notification_instruction = if present.is_empty() {
-        task_instruction.clone()
+    if present.is_empty() {
+        task_instruction
     } else {
         present.join(" ")
-    };
-
-    let map = output_object(&mut last.output);
-
-    if !escalations.is_empty() {
-        map.insert("pending_escalations".into(), json!(escalations));
-        map.insert(
-            "escalation_instruction".into(),
-            json!(escalation_instruction),
-        );
     }
+}
 
-    last.user_messages.extend(
-        notifications
-            .iter()
-            .filter(|n| n.get("event").and_then(Value::as_str) == Some(USER_MESSAGE_EVENT))
-            .filter_map(|n| n.get("text").and_then(Value::as_str).map(str::to_string)),
-    );
-    if !notifications.is_empty() {
-        map.insert("system_notifications".into(), json!(notifications));
-        map.insert(
-            "notification_instruction".into(),
-            json!(notification_instruction),
-        );
+/// Takes the steer entries back out of `last`'s notifications, for a result stored
+/// after the request that would have sent it failed: its steers are offered again,
+/// so the stored copy must not hand them over a second time.
+pub(crate) fn withdraw_steer_notifications(last: &mut ToolResult, accepts_user_after_tool: bool) {
+    let Some(map) = last.output.as_object_mut() else {
+        return;
+    };
+    let Some(Value::Array(notifications)) = map.get_mut("system_notifications") else {
+        return;
+    };
+    notifications.retain(|n| n.get("event").and_then(Value::as_str) != Some(STEER_EVENT));
+    if notifications.is_empty() {
+        map.remove("system_notifications");
+        map.remove("notification_instruction");
+    } else {
+        let instruction = notification_instruction(notifications, accepts_user_after_tool);
+        map.insert("notification_instruction".into(), json!(instruction));
     }
 }
 
@@ -4895,6 +4921,29 @@ mod tests {
             )
         );
         assert_eq!(mixed.user_messages, ["hello"]);
+    }
+
+    #[test]
+    fn withdrawing_the_steer_entries_leaves_the_rest_and_their_instruction() {
+        let steer = json!({"event": STEER_EVENT, "text": "fenced steer"});
+        let user = json!({"event": USER_MESSAGE_EVENT, "text": "hello"});
+        let mut mixed = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut mixed, vec![], vec![steer.clone(), user.clone()], true);
+
+        withdraw_steer_notifications(&mut mixed, true);
+
+        assert_eq!(mixed.output["system_notifications"], json!([user]));
+        assert_eq!(
+            mixed.output["notification_instruction"],
+            USER_MESSAGE_INSTRUCTION
+        );
+
+        let mut alone = ToolResult::new(call("t", Some("id-1")), json!("DONE"));
+        merge_system_channel(&mut alone, vec![], vec![steer], true);
+
+        withdraw_steer_notifications(&mut alone, true);
+
+        assert_eq!(alone.output, json!({"output": "DONE"}));
     }
 
     #[test]

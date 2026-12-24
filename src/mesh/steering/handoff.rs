@@ -27,6 +27,12 @@ pub(crate) const STEER_OPENING_PREAMBLE: &str = "[Automatic message from coyote,
 
 const SUBJECT_LEAD: &str = "subject: ";
 
+/// Leads the steers a turn's opening request hands over. They are stored as their own
+/// part of the user's message, which the transcript and `.undo` know by this lead and
+/// leave out.
+pub(crate) const STEER_HANDOFF_PREAMBLE: &str = "[Automatic message from coyote, not from \
+     the user: steers from other sessions, handed to you with the user's message above.]";
+
 /// Every line break the fence's normaliser honours, so a peer's line is split here
 /// exactly where the fence will split it.
 const LINE_BREAKS: [char; 7] = [
@@ -216,6 +222,11 @@ pub(crate) fn steer_opening_header(text: &str) -> Option<String> {
     HandOff::header_of(text.strip_prefix(STEER_OPENING_PREAMBLE)?)
 }
 
+/// Whether `text` is the stored handoff part of a user's message.
+pub(crate) fn is_stored_handoff(text: &str) -> bool {
+    text.starts_with(STEER_HANDOFF_PREAMBLE)
+}
+
 fn pretty_json(value: &Value) -> String {
     serde_json::to_string_pretty(value).unwrap_or_default()
 }
@@ -260,6 +271,7 @@ mod tests {
                 handle,
                 proposal,
                 turn_begun: false,
+                delivered: false,
             }),
             ..record
         }

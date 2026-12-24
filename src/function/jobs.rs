@@ -20,7 +20,7 @@ use crate::mcp::{
     MCP_PROMPT_META_FUNCTION_NAME_PREFIX, MCP_READ_META_FUNCTION_NAME_PREFIX,
     MCP_SEARCH_META_FUNCTION_NAME_PREFIX,
 };
-use crate::supervisor::notification::{MID_TURN_REPLY_RULE, job_notification};
+use crate::supervisor::notification::job_notification;
 use crate::supervisor::{JobHandle, JobResult, JobState, JobStatus, Supervisor, TaskKind};
 use crate::tui::job_kill_grace;
 use crate::utils::fs::TempFileGuard;
@@ -789,7 +789,7 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
         }
 
         super::wait_race_point();
-        if ctx.user_message_waiting() {
+        if let Some(wake) = ctx.wake_reason() {
             // A job that finished since the check above is collected: its
             // result is not given up for the message, which reaches the
             // model with it.
@@ -801,9 +801,13 @@ async fn handle_collect(ctx: &RequestContext, args: &Value) -> Result<Value> {
                 break;
             }
             return Ok(json!({
-                "status": "user_message",
+                "status": wake.status(),
                 "id": id,
-                "message": format!("job__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE} Job '{id}' is still running in the background: after your reply, call job__collect on it again."),
+                "message": wake.early_return_message(
+                    "job__collect",
+                    &format!("Job '{id}' is still running in the background"),
+                    "call job__collect on it again",
+                ),
             }));
         }
 
@@ -1072,7 +1076,7 @@ async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
         }
 
         super::wait_race_point();
-        if ctx.user_message_waiting() {
+        if let Some(wake) = ctx.wake_reason() {
             // A job that finished since the pass above is reported ready on
             // the next pass rather than given up for the message.
             let finished_since = ctx.supervisor.as_ref().is_some_and(|supervisor| {
@@ -1085,11 +1089,15 @@ async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
                 continue;
             }
             break json!({
-                "status": "user_message",
+                "status": wake.status(),
                 "ready": [],
                 "running": running,
                 "unknown": unknown,
-                "message": format!("job__wait returned early because the user sent you a message. {MID_TURN_REPLY_RULE} The watched jobs are still running in the background: after your reply, wait again."),
+                "message": wake.early_return_message(
+                    "job__wait",
+                    "The watched jobs are still running in the background",
+                    "wait again",
+                ),
             });
         }
 
@@ -1799,6 +1807,7 @@ mod tests {
         GuardrailAction, check_pending_tasks_guardrail, handle_agent_tool,
     };
     use crate::supervisor::mailbox::Inbox;
+    use crate::supervisor::notification::MID_TURN_REPLY_RULE;
     use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult};
     use std::future::Future;
     use std::mem;

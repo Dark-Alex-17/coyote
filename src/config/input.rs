@@ -8,6 +8,8 @@ use crate::client::{
     patch_messages,
 };
 use crate::function::ToolResult;
+use crate::mesh::steering::handoff::STEER_HANDOFF_PREAMBLE;
+use crate::mesh::steering::{SteerHandle, SteerNotice};
 use crate::utils::{
     AbortSignal, IMAGE_SLOT, UserInterrupt, is_loader_protocol, prepare_image_file_blocking,
     render_image_slots, sha256, strip_image_slots,
@@ -74,6 +76,13 @@ pub struct Input {
     raw: (String, Vec<String>),
     patched_text: Option<String>,
     request_preamble: Option<String>,
+    /// The steers this input's request hands over, sent and stored as the user
+    /// message's last part; unlike the request preamble, a stored message keeps it.
+    steer_handoff: Vec<(SteerHandle, String)>,
+    /// The steers this input carries that the driver commits as handed once the runner
+    /// accepts a request built from it: the handoff above, the steers a tool round put
+    /// in its results, or an autonomous turn's opening.
+    pending_steers: Vec<(SteerHandle, SteerNotice)>,
     /// Sent as its own first block of the user message, so a provider can
     /// cache it apart from the text that follows.
     cached_prefix: Option<String>,
@@ -127,6 +136,8 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            steer_handoff: Vec::new(),
+            pending_steers: Vec::new(),
             cached_prefix: None,
             last_reply: None,
             continue_output: None,
@@ -199,6 +210,8 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            steer_handoff: Vec::new(),
+            pending_steers: Vec::new(),
             cached_prefix: None,
             last_reply: None,
             continue_output: None,
@@ -246,6 +259,8 @@ impl Input {
             raw: (text, vec![]),
             patched_text: None,
             request_preamble: None,
+            steer_handoff: Vec::new(),
+            pending_steers: Vec::new(),
             cached_prefix: None,
             last_reply: None,
             continue_output: None,
@@ -351,6 +366,8 @@ impl Input {
             raw: (raw_text.to_string(), raw_paths),
             patched_text: None,
             request_preamble: None,
+            steer_handoff: Vec::new(),
+            pending_steers: Vec::new(),
             cached_prefix: None,
             last_reply,
             continue_output: None,
@@ -443,14 +460,30 @@ impl Input {
         self.request_preamble = Some(strip_image_slots(&text.into()));
     }
 
-    /// `set_request_preamble`, after any preamble already set.
-    pub(crate) fn add_request_preamble(&mut self, text: impl Into<String>) {
-        let text = text.into();
-        let text = match self.request_preamble.take() {
-            Some(earlier) => format!("{}\n\n{text}", earlier.trim_end()),
-            None => text,
-        };
-        self.set_request_preamble(text);
+    /// Adds rendered steers to the handoff this input's request carries, after any
+    /// already there.
+    pub(crate) fn add_steer_handoff(
+        &mut self,
+        steers: impl IntoIterator<Item = (SteerHandle, String)>,
+    ) {
+        self.steer_handoff.extend(steers);
+    }
+
+    /// Keeps in the handoff only the steers `keep` accepts, for a stored message
+    /// whose last request never reached the model.
+    pub(crate) fn retain_steer_handoff(&mut self, keep: impl Fn(&SteerHandle) -> bool) {
+        self.steer_handoff.retain(|(handle, _)| keep(handle));
+    }
+
+    pub(crate) fn attach_steers(
+        &mut self,
+        steers: impl IntoIterator<Item = (SteerHandle, SteerNotice)>,
+    ) {
+        self.pending_steers.extend(steers);
+    }
+
+    pub(crate) fn pending_steers(&self) -> &[(SteerHandle, SteerNotice)] {
+        &self.pending_steers
     }
 
     /// Declares `declaration` on this input's requests from here on, or withdraws it.
@@ -626,6 +659,7 @@ impl Input {
         self.raw = (TOOL_LOOP_CONTINUE_TEXT.into(), vec![]);
         self.patched_text = None;
         self.request_preamble = None;
+        self.steer_handoff.clear();
         self.cached_prefix = None;
         self.rag_name = None;
         self.medias.clear();
@@ -919,11 +953,38 @@ impl Input {
         format!(".file {}{}", files.join(" "), tail_text)
     }
 
+    /// `typed_content`, then the steer handoff, when there is one, as a part of its own.
+    pub fn message_content(&self) -> MessageContent {
+        let content = self.typed_content();
+        if self.steer_handoff.is_empty() {
+            return content;
+        }
+        let steers: Vec<&str> = self
+            .steer_handoff
+            .iter()
+            .map(|(_, text)| text.as_str())
+            .collect();
+        let handoff = MessageContentPart::Text {
+            text: format!("{STEER_HANDOFF_PREAMBLE}\n\n{}", steers.join("\n\n")),
+        };
+        match content {
+            MessageContent::Text(text) if text.is_empty() => MessageContent::Array(vec![handoff]),
+            MessageContent::Text(text) => {
+                MessageContent::Array(vec![MessageContentPart::Text { text }, handoff])
+            }
+            MessageContent::Array(mut parts) => {
+                parts.push(handoff);
+                MessageContent::Array(parts)
+            }
+            tool_calls @ MessageContent::ToolCalls(_) => tool_calls,
+        }
+    }
+
     /// Splits the text at each `IMAGE_SLOT`, the i-th slot taking the i-th
     /// image. Slots beyond the images are dropped; images without a slot
     /// follow the text, as `.file` has always sent them. A cached prefix
     /// leads as a part of its own, never joined to the text.
-    pub fn message_content(&self) -> MessageContent {
+    fn typed_content(&self) -> MessageContent {
         let text = self.text_with_preamble();
         let mut parts: Vec<MessageContentPart> = self
             .cached_prefix
@@ -3053,23 +3114,6 @@ mod tests {
     }
 
     #[test]
-    fn add_request_preamble_goes_after_the_one_already_set() {
-        let ctx = create_test_ctx();
-        let mut input = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
-        input.add_request_preamble("A steer");
-        assert_eq!(input.message_content().to_text(), "A steer\n\nhi");
-
-        input.set_request_preamble("Last graph run\n");
-        input.add_request_preamble("A steer");
-
-        assert_eq!(
-            input.message_content().to_text(),
-            "Last graph run\n\nA steer\n\nhi"
-        );
-        assert_eq!(input.text(), "hi");
-    }
-
-    #[test]
     fn set_declared_adds_a_declaration_once_and_withdraws_it() {
         let ctx = create_test_ctx();
         let functions = Some(vec![declaration("fs_read")]);
@@ -3155,6 +3199,97 @@ mod tests {
             session_texts(&ctx),
             vec![(true, "hi".to_string()), (false, "answer".to_string())]
         );
+    }
+
+    fn handle(id: &str) -> SteerHandle {
+        SteerHandle::mint(&"ab".repeat(16), &"cd".repeat(16), id).unwrap()
+    }
+
+    /// The handoff is sent and stored as its own last part, kept apart from the
+    /// request preamble, so the next turn's request still carries it while the
+    /// displayed text stays what the user typed.
+    #[test]
+    fn a_steer_handoff_is_sent_and_stored_but_never_displayed() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let app = ctx.app.config.clone();
+        let mut input = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
+        input.set_request_preamble("Last graph run");
+        input.add_steer_handoff([(handle("m-1"), "Steer one".into())]);
+        input.add_steer_handoff([(handle("m-2"), "Steer two".into())]);
+
+        let handoff = format!("{STEER_HANDOFF_PREAMBLE}\n\nSteer one\n\nSteer two");
+        let MessageContent::Array(parts) = input.message_content() else {
+            panic!("a handoff makes the content an array");
+        };
+        assert!(matches!(&parts[..], [
+            MessageContentPart::Text { text: typed },
+            MessageContentPart::Text { text: stored },
+        ] if typed == "Last graph run\n\nhi" && *stored == handoff));
+        assert_eq!(input.text(), "hi");
+        assert_eq!(input.raw(), "hi");
+        assert_eq!(input.render(), "hi");
+
+        ctx.save_message(&app, &input, "answer").unwrap();
+        let stored = &ctx.session.as_ref().unwrap().messages()[0];
+        assert_eq!(stored.content.as_text(), Some("hi"));
+        assert_eq!(stored.content.render_input(|url| url.into(), &None), "hi");
+        let next = Input::attached_with_role(&ctx, "next", Role::new("r", ""), None).unwrap();
+        let sent: Vec<String> = ctx
+            .session
+            .as_ref()
+            .unwrap()
+            .build_messages(&next)
+            .iter()
+            .map(|message| message.content.to_text())
+            .collect();
+        assert_eq!(
+            sent,
+            [format!("hi\n\n{handoff}"), "answer".into(), "next".into()]
+        );
+    }
+
+    #[test]
+    fn retain_steer_handoff_keeps_only_the_steers_it_accepts() {
+        let ctx = create_test_ctx();
+        let mut input = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
+        input.add_steer_handoff([
+            (handle("m-1"), "Steer one".into()),
+            (handle("m-2"), "Steer two".into()),
+        ]);
+
+        input.retain_steer_handoff(|kept| *kept == handle("m-2"));
+        assert_eq!(
+            input.message_content().to_text(),
+            format!("hi\n\n{STEER_HANDOFF_PREAMBLE}\n\nSteer two")
+        );
+
+        input.retain_steer_handoff(|_| false);
+        assert_eq!(input.message_content().to_text(), "hi");
+    }
+
+    #[test]
+    fn into_checkpoint_continuation_drops_the_steer_handoff_but_keeps_its_steers() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        let mut input = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
+        let handle = handle("m-1");
+        input.add_steer_handoff([(handle.clone(), "Steer one".into())]);
+        input.attach_steers([(
+            handle.clone(),
+            SteerNotice {
+                peer: "Alex".into(),
+                title: "Tidy".into(),
+            },
+        )]);
+
+        let next = input.into_checkpoint_continuation(&ctx);
+
+        assert_eq!(next.message_content().to_text(), TOOL_LOOP_CONTINUE_TEXT);
+        let [(kept, _)] = next.pending_steers() else {
+            panic!("the steers wait for the request that sends their results");
+        };
+        assert_eq!(*kept, handle);
     }
 
     #[test]

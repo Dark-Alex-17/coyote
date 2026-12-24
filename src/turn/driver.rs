@@ -80,7 +80,9 @@ impl TurnDriver<'_> {
             }
             TurnMode::Headless => Box::pin(self.run_headless(ctx, abort_signal, input)),
         };
-        turn.await
+        let outcome = turn.await;
+        ctx.release_steer_handoffs();
+        outcome
     }
 
     async fn run_repl(
@@ -219,6 +221,9 @@ impl TurnDriver<'_> {
                     }
                 }
             };
+            // Every handoff route commits here: only now has a request carrying the
+            // input's steers been accepted.
+            ctx.commit_steer_handoffs(&input);
             // Cleared before anything stores `input`: `.regenerate` and
             // `.continue` must not resend a forced request text-only.
             let forced = input.reply_only();
@@ -244,7 +249,9 @@ impl TurnDriver<'_> {
                             .map(|task| task.id)
                             .collect::<Vec<_>>()
                     );
-                    let merged = input.merge_tool_results(output.clone(), tool_results);
+                    let mut merged = input.merge_tool_results(output.clone(), tool_results);
+                    ctx.carry_steer_handoffs(&mut merged);
+                    ctx.withhold_unhanded_steers(&mut merged);
                     ctx.after_chat_completion(app.as_ref(), &merged, TURN_INTERRUPTED_TEXT, &[])?;
                     // The marker is bookkeeping, not model text: `.continue` and
                     // `%%` must not replay it. `continuous` stays set so
@@ -274,6 +281,7 @@ impl TurnDriver<'_> {
                         .map(|r| r.user_messages.clone())
                         .unwrap_or_default();
                     input = input.merge_tool_results(output, tool_results);
+                    ctx.carry_steer_handoffs(&mut input);
                     if !delivered.is_empty() {
                         let model = input.role().model();
                         let forces = model.forces_mid_turn_reply() && !app.dry_run;
@@ -428,10 +436,12 @@ impl TurnDriver<'_> {
         let mut input = input;
         loop {
             let (output, tool_results) = (self.runner)(&input, ctx, abort_signal.clone()).await?;
+            ctx.commit_steer_handoffs(&input);
             ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
 
             if !tool_results.is_empty() {
                 input = input.merge_tool_results(output, tool_results);
+                ctx.carry_steer_handoffs(&mut input);
                 let (next, _) = ctx.maybe_checkpoint_tool_loop(input)?;
                 input = next;
                 continue;

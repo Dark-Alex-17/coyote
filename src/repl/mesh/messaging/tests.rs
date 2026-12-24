@@ -862,6 +862,7 @@ fn pending_marks_a_steer_and_whether_its_turn_began() {
                     files_withheld: 0,
                 },
                 turn_begun,
+                delivered: false,
             }),
             ..record
         };

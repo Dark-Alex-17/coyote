@@ -2353,7 +2353,7 @@ fn drop_mid_turn_messages(output: &mut Value, sent: &[String]) {
 /// `[Image #N]` marker where each image sat, and the paths those markers
 /// name. Only a data URL this session recorded a local file for can go back
 /// to the composer; any other image (a URL, a raw path, a data URL with no
-/// recorded file) is dropped along with its marker.
+/// recorded file) is dropped along with its marker, and so is a steer handoff.
 fn undone_user_line(
     content: &MessageContent,
     data_urls: &HashMap<String, String>,
@@ -2365,7 +2365,7 @@ fn undone_user_line(
     };
     let mut words = Vec::new();
     let mut images = Vec::new();
-    for part in parts {
+    for part in parts.iter().filter(|part| !part.is_steer_handoff()) {
         match part {
             MessageContentPart::Text { text } => words.push(text.clone()),
             MessageContentPart::ImageUrl { image_url } => {
@@ -2399,7 +2399,7 @@ fn sent_prompt_matches(prompt: &str, content: &MessageContent) -> bool {
             let mut sent = String::new();
             let mut images = 0;
             let mut before_trailing_images = 0;
-            for part in parts {
+            for part in parts.iter().filter(|part| !part.is_steer_handoff()) {
                 match part {
                     MessageContentPart::Text { text } => {
                         sent.extend(text.split_whitespace());
@@ -2606,8 +2606,9 @@ mod tests {
         ImageUrl, Message, MessageContent, MessageContentToolCalls, MessageRole, Model, ModelData,
         ThinkingBlock, TokenUsage,
     };
-    use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
+    use crate::config::{AppConfig, AppState, RequestContext, Wake, WorkingMode};
     use crate::function::{Functions, ImageAttachment, ToolCall, ToolResult};
+    use crate::mesh::steering::handoff::STEER_HANDOFF_PREAMBLE;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::supervisor::notification::{FORCED_REPLY_RESUME_TEXT, MID_TURN_REPLY_RULE};
     use serial_test::serial;
@@ -4072,20 +4073,32 @@ last_run:
 
     fn early_collect(id: &str) -> Value {
         json!({
-            "status": "user_message",
+            "status": Wake::UserMessage.status(),
             "id": id,
             "session_id": format!("{id}_session"),
-            "message": format!("agent__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE}"),
+            "message": Wake::UserMessage.early_return_message(
+                "agent__collect",
+                &format!("Agent '{id}' is still running in the background"),
+                "call agent__collect on it again",
+            ),
         })
     }
 
     fn early_wait(tool: &str) -> Value {
+        early_wait_for(Wake::UserMessage, tool)
+    }
+
+    fn early_wait_for(wake: Wake, tool: &str) -> Value {
         json!({
-            "status": "user_message",
+            "status": wake.status(),
             "ready": [],
             "running": ["job_1"],
             "unknown": ["job_9"],
-            "message": format!("{tool} returned early because the user sent you a message. {MID_TURN_REPLY_RULE}"),
+            "message": wake.early_return_message(
+                tool,
+                "The watched jobs are still running in the background",
+                "wait again",
+            ),
         })
     }
 
@@ -4154,6 +4167,54 @@ last_run:
         assert_no_reply_rule(&results);
     }
 
+    /// A wait that returned early for a steer answered no message of the user's, so
+    /// undoing a message in its round leaves it as it was.
+    #[test]
+    fn undoing_a_mid_turn_message_keeps_a_steer_early_return() {
+        let steer_wait = early_wait_for(Wake::Steer, "job__wait");
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(
+                vec![
+                    round("job__wait", steer_wait.clone()),
+                    round_with(
+                        "read",
+                        json!({
+                            "output": "ok",
+                            "system_notifications": [mid_turn("stop there")],
+                            "notification_instruction": "read it",
+                        }),
+                        &["stop there"],
+                    ),
+                ],
+                String::new(),
+            )),
+        ));
+
+        let results = undone_tool_results(&mut session, "stop there");
+        assert_eq!(results[0].output, steer_wait);
+        assert_no_reply_rule(&results);
+    }
+
+    /// A prompt stored with the steers its request handed over gives back only what the
+    /// user typed, and `.info session` shows only that.
+    #[test]
+    fn a_stored_steer_handoff_is_neither_undone_nor_shown() {
+        let handoff = format!("{STEER_HANDOFF_PREAMBLE}\n\nSteer steer:abc: fenced-probe");
+        let mut session =
+            image_exchange(vec![text_part("fix the build"), text_part(&handoff)], &[]);
+
+        let info = session.messages[0]
+            .content
+            .render_input(|url| url.into(), &None);
+        assert_eq!(info, "fix the build");
+        assert_eq!(session.messages[0].content.as_text(), Some("fix the build"));
+        assert_eq!(undo_text(&mut session).as_deref(), Some("fix the build"));
+        assert!(session.messages.is_empty());
+    }
+
     /// Undoing the later of two mid-turn messages leaves the early return
     /// that answered the earlier one, whose message stays, as it was.
     #[test]
@@ -4164,9 +4225,13 @@ last_run:
             vec![round_with(
                 "job__collect",
                 json!({
-                    "status": "user_message",
+                    "status": Wake::UserMessage.status(),
                     "id": "job_2",
-                    "message": format!("job__collect returned early because the user sent you a message. {MID_TURN_REPLY_RULE}"),
+                    "message": Wake::UserMessage.early_return_message(
+                        "job__collect",
+                        "Job 'job_2' is still running in the background",
+                        "call job__collect on it again",
+                    ),
                 }),
                 &["second"],
             )],
