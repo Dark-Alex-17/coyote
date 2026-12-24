@@ -1,8 +1,11 @@
 //! Lossless rewrite of the top-level `mesh:` block of `config.yaml`, built on
 //! [`config_edit`]: only the `mesh:` value changes, every other byte of the
-//! file comes back as it was.
+//! file comes back as it was. [`rewrite_worker`] narrows that to the nested
+//! `mesh.worker:` value.
 
+use super::mesh_config::WorkerConfig;
 use super::{Config, MeshConfig, RequestContext, config_edit};
+use crate::mesh::work::profile_edit::{self, EditPlan};
 
 use anyhow::{Context, Result, anyhow, bail};
 use noyalib::Value;
@@ -10,6 +13,8 @@ use noyalib::cst::{Document, GreenChild, GreenNode, SyntaxKind, parse_document};
 use std::path::Path;
 
 const MESH_FIELD: &str = "mesh";
+const WORKER_FIELD: &str = "worker";
+const WORKER_PATH: &str = "mesh.worker";
 
 /// Replaces the value of the top-level `mesh:` key of `text` with `block`,
 /// rendered as an indented block, or appends a `mesh:` entry when there is
@@ -18,15 +23,7 @@ pub(crate) fn rewrite(text: &str, block: &serde_json::Value) -> Result<String> {
     if !block.is_object() {
         bail!("the `{MESH_FIELD}:` block must be a mapping, got {block}");
     }
-    // `parse_check` reports a duplicate key only as invalid YAML; counting the
-    // keys on the CST first gives the specific refusal.
-    if parse_document(text).is_ok_and(|doc| top_level_key_count(&doc, MESH_FIELD) > 1) {
-        bail!(
-            "config.yaml has more than one top-level `{MESH_FIELD}:` key; keep one and try again"
-        );
-    }
-    config_edit::parse_check(text)?;
-    let mut doc = config_edit::parse(text)?;
+    let mut doc = parse_editable(text)?;
     let current = doc.as_value().get(MESH_FIELD).cloned();
     match current {
         None => {
@@ -35,7 +32,7 @@ pub(crate) fn rewrite(text: &str, block: &serde_json::Value) -> Result<String> {
             doc.replace_span(end, end, &fragment)
         }
         Some(Value::Mapping(_)) => {
-            let (start, end, column) = block_span(&doc)?;
+            let (start, end, column) = block_span(&doc, MESH_FIELD)?;
             let fragment = config_edit::item_fragment(block, column, doc.source())?;
             doc.replace_span(start, end, &fragment)
         }
@@ -57,6 +54,10 @@ pub(crate) fn write(path: &Path, original: &str, block: &serde_json::Value) -> R
 }
 
 /// [`write`], then hands the new mesh settings to the running session.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no command edits mesh settings outside the worker block yet")
+)]
 pub(crate) fn apply(
     ctx: &mut RequestContext,
     path: &Path,
@@ -68,25 +69,150 @@ pub(crate) fn apply(
     Ok(())
 }
 
-/// The byte range of the `mesh:` mapping's content and the column it starts
+/// Writes a planned `mesh.worker` edit, then hands the new worker settings to
+/// the running session, leaving its other mesh settings as they are.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until a command edits the worker profiles")
+)]
+pub(crate) fn apply_worker(
+    ctx: &mut RequestContext,
+    path: &Path,
+    original: &str,
+    plan: &EditPlan,
+) -> Result<()> {
+    let worker = profile_edit::write(path, original, plan)?;
+    ctx.update_app_config(|app| app.mesh.worker = worker);
+    Ok(())
+}
+
+/// Replaces the value of `mesh.worker` in `text` with `worker`, rendered as
+/// an indented block. A missing `worker:` entry is added at the end of the
+/// `mesh:` block, and a missing `mesh:` block is appended holding only it.
+/// Comments and keys inside `mesh:` but outside `worker:` are kept as written.
+pub(crate) fn rewrite_worker(text: &str, worker: &serde_json::Value) -> Result<String> {
+    if !worker.is_object() {
+        bail!("the `{WORKER_PATH}:` block must be a mapping, got {worker}");
+    }
+    let mut doc = parse_editable(text)?;
+    let mesh = doc.as_value().get(MESH_FIELD).cloned();
+    let wrapped = || serde_json::json!({ WORKER_FIELD: worker });
+    match mesh {
+        None => {
+            let end = doc.source().len();
+            let fragment = appended_block(doc.source(), &wrapped(), doc.indent_unit())?;
+            doc.replace_span(end, end, &fragment)
+        }
+        Some(Value::Mapping(entries)) => {
+            let (_, mesh_end, mesh_column) = block_span(&doc, MESH_FIELD)?;
+            match entries.get(WORKER_FIELD) {
+                None => {
+                    let src = doc.source();
+                    let at = src[mesh_end..]
+                        .find(['\r', '\n'])
+                        .map_or(src.len(), |i| mesh_end + i);
+                    let fragment =
+                        appended_worker_entry(src, worker, mesh_column, doc.indent_unit())?;
+                    doc.replace_span(at, at, &fragment)
+                }
+                Some(Value::Mapping(_)) => {
+                    let (start, end, column) = block_span(&doc, WORKER_PATH)?;
+                    let fragment = config_edit::item_fragment(worker, column, doc.source())?;
+                    doc.replace_span(start, end, &fragment)
+                }
+                Some(_) => doc.grow_value(WORKER_PATH, &config_edit::to_noyalib_value(worker)?),
+            }
+        }
+        Some(_) => doc.grow_value(MESH_FIELD, &config_edit::to_noyalib_value(&wrapped())?),
+    }
+    .with_context(|| format!("cannot rewrite `{WORKER_PATH}` in config.yaml"))?;
+    Ok(doc.to_string())
+}
+
+/// Rewrites `mesh.worker` in the config file at `path`, whose text was read
+/// as `original`, keeping the pre-edit text in `config.yaml.bak`. Returns the
+/// worker settings the new file loads with.
+pub(crate) fn write_worker(
+    path: &Path,
+    original: &str,
+    worker: &serde_json::Value,
+) -> Result<WorkerConfig> {
+    let edited = rewrite_worker(original, worker)?;
+    verify_worker_rewrite(original, &edited, worker)?;
+    let config = Config::load_from_str(&edited)?;
+    config_edit::write_with_backup(path, original, &edited)?;
+    Ok(config.mesh.worker)
+}
+
+/// Checks that `edited` differs from `original` only in `mesh.worker`, which
+/// must read back as `worker`. Placeholders are compared as written.
+fn verify_worker_rewrite(original: &str, edited: &str, worker: &serde_json::Value) -> Result<()> {
+    let (before, _) = split_worker(original)?;
+    let (after, written) = split_worker(edited)?;
+    if written != Some(serde_yaml::to_value(worker)?) {
+        bail!("`{WORKER_PATH}` in the edited config.yaml does not read back as given");
+    }
+    if after != before {
+        bail!("the edit changed keys other than `{WORKER_PATH}` in config.yaml");
+    }
+    Ok(())
+}
+
+/// The parsed `text` without its `mesh.worker` entry, and that entry. A
+/// `mesh:` left empty or null by the split is dropped too, so adding a
+/// `worker:` to a file without one compares equal outside it.
+fn split_worker(text: &str) -> Result<(serde_yaml::Value, Option<serde_yaml::Value>)> {
+    let root: Option<serde_yaml::Value> =
+        serde_yaml::from_str(text).context("config.yaml is not valid YAML")?;
+    let mut root = root.unwrap_or_else(|| serde_yaml::Mapping::new().into());
+    let Some(top) = root.as_mapping_mut() else {
+        return Ok((root, None));
+    };
+    let mut worker = None;
+    if let Some(serde_yaml::Value::Mapping(mesh)) = top.get_mut(MESH_FIELD) {
+        worker = mesh.remove(WORKER_FIELD);
+    }
+    if top
+        .get(MESH_FIELD)
+        .is_some_and(|mesh| mesh.is_null() || mesh.as_mapping().is_some_and(|m| m.is_empty()))
+    {
+        top.remove(MESH_FIELD);
+    }
+    Ok((root, worker))
+}
+
+/// `text` as an editable document, refusing what cannot be edited in place.
+fn parse_editable(text: &str) -> Result<Document> {
+    // `parse_check` reports a duplicate key only as invalid YAML; counting the
+    // keys on the CST first gives the specific refusal.
+    if parse_document(text).is_ok_and(|doc| top_level_key_count(&doc, MESH_FIELD) > 1) {
+        bail!(
+            "config.yaml has more than one top-level `{MESH_FIELD}:` key; keep one and try again"
+        );
+    }
+    config_edit::parse_check(text)?;
+    config_edit::parse(text)
+}
+
+/// The byte range of the mapping content at `path` and the column it starts
 /// at. `set_value` is not used for this replacement because it drops a
 /// comment line that follows the block.
-fn block_span(doc: &Document) -> Result<(usize, usize, usize)> {
+fn block_span(doc: &Document, path: &str) -> Result<(usize, usize, usize)> {
     let src = doc.source();
     let (start, end) = doc
-        .span_at(MESH_FIELD)
-        .ok_or_else(|| anyhow!("cannot locate the `{MESH_FIELD}:` block in config.yaml"))?;
+        .span_at(path)
+        .ok_or_else(|| anyhow!("cannot locate the `{path}:` block in config.yaml"))?;
     let start = end - src[start..end].trim_start().len();
     if src[start..end].starts_with('{') {
         bail!(
-            "the `{MESH_FIELD}:` block in config.yaml is written as a flow mapping `{{...}}`; \
+            "the `{path}:` block in config.yaml is written as a flow mapping `{{...}}`; \
              rewrite it as an indented block and try again"
         );
     }
     let line_start = src[..start].rfind('\n').map_or(0, |i| i + 1);
     let indent = &src[line_start..start];
     if !indent.chars().all(|c| c == ' ') {
-        bail!("the layout of the `{MESH_FIELD}:` block in config.yaml is not supported");
+        bail!("the layout of the `{path}:` block in config.yaml is not supported");
     }
     Ok((start, end, indent.len()))
 }
@@ -95,7 +221,7 @@ fn block_span(doc: &Document) -> Result<(usize, usize, usize)> {
 /// very end rather than through `insert_entry_value`, which would place it
 /// above a trailing comment.
 fn appended_block(src: &str, block: &serde_json::Value, indent: usize) -> Result<String> {
-    let newline = if src.contains("\r\n") { "\r\n" } else { "\n" };
+    let newline = newline_of(src);
     let separator = if src.is_empty() || src.ends_with('\n') {
         ""
     } else {
@@ -106,6 +232,28 @@ fn appended_block(src: &str, block: &serde_json::Value, indent: usize) -> Result
     Ok(format!(
         "{separator}{MESH_FIELD}:{newline}{indent}{body}{newline}"
     ))
+}
+
+/// A `worker:` entry holding `worker`, for the end of the last line of a
+/// `mesh:` mapping whose keys sit at `column`. It goes after any comment on
+/// that line so the comment stays with the key it was written beside.
+fn appended_worker_entry(
+    src: &str,
+    worker: &serde_json::Value,
+    column: usize,
+    indent_unit: usize,
+) -> Result<String> {
+    let newline = newline_of(src);
+    let body = config_edit::item_fragment(worker, column + indent_unit, src)?;
+    let key_indent = " ".repeat(column);
+    let body_indent = " ".repeat(column + indent_unit);
+    Ok(format!(
+        "{newline}{key_indent}{WORKER_FIELD}:{newline}{body_indent}{body}"
+    ))
+}
+
+fn newline_of(src: &str) -> &'static str {
+    if src.contains("\r\n") { "\r\n" } else { "\n" }
 }
 
 fn top_level_key_count(doc: &Document, key: &str) -> usize {
@@ -402,6 +550,37 @@ clients:
 
         assert!(ctx.app.config.mesh.enabled);
         assert_eq!(ctx.app.config.mesh.display_name.as_deref(), Some("Ada"));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn apply_worker_hands_the_new_worker_to_the_session() {
+        let src = "mesh:\n  display_name: Ada\n  worker:\n    enabled: true\n    profiles:\n    - name: review\n      macro: [\"Review {{r}}\"]\n      params:\n        r: {type: str}\n";
+        let (dir, path) = temp_config(src);
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        let current = Config::load_from_str(src).unwrap().mesh.worker;
+        let fix = serde_json::from_value(json!({
+            "name": "fix",
+            "macro": ["Fix {{r}}"],
+            "params": { "r": { "type": "str" } },
+        }))
+        .unwrap();
+        let plan = profile_edit::add(&current, fix).unwrap();
+        let display_name = ctx.app.config.mesh.display_name.clone();
+
+        apply_worker(&mut ctx, &path, src, &plan).unwrap();
+
+        assert_eq!(ctx.app.config.mesh.worker, plan.after);
+        assert_eq!(ctx.app.config.mesh.display_name, display_name);
+        let edited = fs::read_to_string(&path).unwrap();
+        assert_eq!(
+            Config::load_from_str(&edited).unwrap().mesh.worker,
+            plan.after
+        );
+        assert_eq!(
+            fs::read_to_string(dir.join("config.yaml.bak")).unwrap(),
+            src
+        );
         fs::remove_dir_all(&dir).unwrap();
     }
 }
