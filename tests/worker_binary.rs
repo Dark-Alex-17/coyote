@@ -219,6 +219,31 @@ fn a_worker_inside_a_sandbox_refuses_to_nest() {
 }
 
 #[test]
+fn an_empty_is_sandbox_still_counts_as_set() {
+    let sandbox = Sandbox::new("nested-empty");
+    sandbox.write_config(UNUSED_RNSD_PORT, ENABLED);
+
+    let (output, stderr) = refused(sandbox.worker(&[]).env("IS_SANDBOX", ""));
+
+    assert_refused_before_the_node(&sandbox, &output, &stderr);
+    assert!(stderr.contains("Refusing to nest sandboxes"), "{stderr}");
+}
+
+#[test]
+fn worker_beside_a_bare_session_flag_is_a_usage_error() {
+    let sandbox = Sandbox::new("bare-session");
+    let output = sandbox.worker(&["--session"]).output().unwrap();
+    let stderr = String::from_utf8_lossy(&output.stderr);
+
+    assert_eq!(output.status.code(), Some(2), "{stderr}");
+    assert!(
+        stderr.contains("'--worker'") && stderr.contains("'--session"),
+        "{stderr}"
+    );
+    assert!(!sandbox.identity_minted());
+}
+
+#[test]
 fn a_bad_profile_refuses_naming_the_profile_and_its_key() {
     let sandbox = Sandbox::new("bad-profile");
     sandbox.write_config(
@@ -540,6 +565,27 @@ mod signals {
         fs::create_dir_all(&empty).unwrap();
 
         let running = Running::spawn(sandbox.worker(&[]).env("PATH", &empty));
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+    }
+
+    #[test]
+    fn a_sandboxed_profile_with_sbx_at_the_minimum_version_starts() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = Sandbox::new("min-sbx");
+        sandbox.write_config(
+            silent_relay(),
+            "{enabled: true, profiles: [{name: boxed, macro: [hi]}]}",
+        );
+        let bin = sandbox.root.join("min-bin");
+        fs::create_dir_all(&bin).unwrap();
+        let stub = bin.join("sbx");
+        fs::write(&stub, "#!/bin/sh\necho 'sbx version v0.45.0 abc1234'\n").unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let running = Running::spawn(sandbox.worker(&[]).env("PATH", &bin));
 
         let (status, seen, _) = running.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
