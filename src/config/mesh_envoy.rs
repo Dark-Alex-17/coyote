@@ -1371,6 +1371,12 @@ impl EnvoyRunner {
                 text: over_steer_bound_line(&who, &message.source_identity, max),
                 model_note: None,
             });
+            app.mesh.hooks().fire(MeshEvent::SteerOverBound {
+                identity: message.source_identity.clone(),
+                destination: message.source_destination.clone(),
+                id: message.message_id.clone(),
+                max,
+            });
         }
         let held = wait.is_some();
         if let Some(wait) = wait {
@@ -5701,10 +5707,13 @@ mod tests {
     #[serial]
     async fn over_a_live_link_a_proposal_over_the_steer_bound_is_escalated_plainly_and_the_owner_told()
      {
+        use crate::mesh::events::{RecordingHookSink, env_value};
+
         let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-bound");
         let app = test_app();
         let link = steering_link("envoy-steer-bound", &app, Some(1)).await;
         let idle = RecordingIdleSink::attach(&app);
+        let hooks = RecordingHookSink::attach(&app.mesh.hooks());
         let runner = idle_runner(&app);
         let store = app.mesh.inbound_store().expect("install opens the store");
         let identity = link.stub.identity_hex();
@@ -5741,6 +5750,33 @@ mod tests {
         );
         assert!(!notices[0].contains("secret"), "{}", notices[0]);
         assert!(!notices[0].contains("tidy"), "{}", notices[0]);
+        let fired: Vec<_> = hooks
+            .snapshot()
+            .into_iter()
+            .filter(|(event, _)| *event == HookEvent::MeshSteerOverBound)
+            .map(|(_, envs)| envs)
+            .collect();
+        let [envs] = &fired[..] else {
+            panic!("{fired:?}");
+        };
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_IDENTITY"),
+            Some(identity.as_str())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_PEER_DESTINATION"),
+            Some(message.source_destination.as_str())
+        );
+        assert_eq!(
+            env_value(envs, "COYOTE_MESH_MESSAGE_ID"),
+            Some("live-bound")
+        );
+        assert_eq!(env_value(envs, "COYOTE_MESH_MAX"), Some("1"));
+        for (key, value) in envs {
+            for probe in ["secret", "tidy", "May I"] {
+                assert!(!value.contains(probe), "{key}={value}");
+            }
+        }
 
         runner.stop().await;
         link.close(&app).await;

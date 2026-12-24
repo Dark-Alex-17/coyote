@@ -10,6 +10,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::knock::KnockVia;
 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 use crate::mesh::message::{BulletinTally, PEER_TITLE_MAX_CHARS, PeerKind, PeerVia};
+use crate::mesh::node::Closer;
 use crate::mesh::peers::PeerChange;
 use crate::mesh::protocol::Compatibility;
 use crate::mesh::trust::{RevokeReason, Tier, TrustGranted, TrustObserver, TrustRevoked};
@@ -186,6 +187,23 @@ pub(crate) enum MeshEvent {
         access_id: String,
         decision: AccessDecision,
     },
+    SteerHanded {
+        identity: String,
+        destination: String,
+        id: String,
+    },
+    SteerAnswered {
+        identity: String,
+        destination: String,
+        id: String,
+        closer: Closer,
+    },
+    SteerOverBound {
+        identity: String,
+        destination: String,
+        id: String,
+        max: u32,
+    },
 }
 
 const INSTANCE_ID: &str = "COYOTE_MESH_INSTANCE_ID";
@@ -224,6 +242,8 @@ const HASH_PREFIX: &str = "COYOTE_MESH_HASH_PREFIX";
 const ACCESS_ID: &str = "COYOTE_MESH_ACCESS_ID";
 const PATH_COUNT: &str = "COYOTE_MESH_PATH_COUNT";
 const DECISION: &str = "COYOTE_MESH_DECISION";
+const CLOSER: &str = "COYOTE_MESH_CLOSER";
+const STEER_MAX: &str = "COYOTE_MESH_MAX";
 
 const ERROR_MAX_CHARS: usize = 512;
 
@@ -323,6 +343,18 @@ pub(crate) const MESH_HOOK_ENVS: &[(HookEvent, &[&str])] = &[
         HookEvent::MeshAccessDecided,
         &[PEER_IDENTITY, PEER_DESTINATION, ACCESS_ID, DECISION],
     ),
+    (
+        HookEvent::MeshSteerHanded,
+        &[PEER_IDENTITY, PEER_DESTINATION, MESSAGE_ID],
+    ),
+    (
+        HookEvent::MeshSteerAnswered,
+        &[PEER_IDENTITY, PEER_DESTINATION, MESSAGE_ID, CLOSER],
+    ),
+    (
+        HookEvent::MeshSteerOverBound,
+        &[PEER_IDENTITY, PEER_DESTINATION, MESSAGE_ID, STEER_MAX],
+    ),
 ];
 
 fn allowed_envs(event: HookEvent) -> &'static [&'static str] {
@@ -343,6 +375,14 @@ fn knock_via(via: KnockVia) -> &'static str {
     match via {
         KnockVia::Direct => "direct",
         KnockVia::StoreAndForward => "store-and-forward",
+    }
+}
+
+fn closer_name(closer: Closer) -> &'static str {
+    match closer {
+        Closer::Owner => "user",
+        Closer::Model => "model",
+        Closer::Envoy => "envoy",
     }
 }
 
@@ -381,6 +421,9 @@ impl MeshEvent {
             Self::FetchServed { .. } => HookEvent::MeshFetchServed,
             Self::AccessRequested { .. } => HookEvent::MeshAccessRequested,
             Self::AccessDecided { .. } => HookEvent::MeshAccessDecided,
+            Self::SteerHanded { .. } => HookEvent::MeshSteerHanded,
+            Self::SteerAnswered { .. } => HookEvent::MeshSteerAnswered,
+            Self::SteerOverBound { .. } => HookEvent::MeshSteerOverBound,
         }
     }
 
@@ -585,6 +628,37 @@ impl MeshEvent {
                 envs.push((ACCESS_ID, access_id.clone()));
                 envs.push((DECISION, decision.wire_name().to_string()));
             }
+            Self::SteerHanded {
+                identity,
+                destination,
+                id,
+            } => {
+                envs.push((PEER_IDENTITY, identity.clone()));
+                envs.push((PEER_DESTINATION, destination.clone()));
+                envs.push((MESSAGE_ID, id.clone()));
+            }
+            Self::SteerAnswered {
+                identity,
+                destination,
+                id,
+                closer,
+            } => {
+                envs.push((PEER_IDENTITY, identity.clone()));
+                envs.push((PEER_DESTINATION, destination.clone()));
+                envs.push((MESSAGE_ID, id.clone()));
+                envs.push((CLOSER, closer_name(*closer).to_string()));
+            }
+            Self::SteerOverBound {
+                identity,
+                destination,
+                id,
+                max,
+            } => {
+                envs.push((PEER_IDENTITY, identity.clone()));
+                envs.push((PEER_DESTINATION, destination.clone()));
+                envs.push((MESSAGE_ID, id.clone()));
+                envs.push((STEER_MAX, max.to_string()));
+            }
         }
         envs
     }
@@ -784,6 +858,23 @@ mod tests {
                 access_id: "a-1".to_string(),
                 decision: AccessDecision::Granted,
             },
+            MeshEvent::SteerHanded {
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                id: "s-1".to_string(),
+            },
+            MeshEvent::SteerAnswered {
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                id: "s-1".to_string(),
+                closer: Closer::Model,
+            },
+            MeshEvent::SteerOverBound {
+                identity: fingerprint.clone(),
+                destination: destination.clone(),
+                id: "s-2".to_string(),
+                max: 4,
+            },
         ]
     }
 
@@ -796,7 +887,7 @@ mod tests {
         let identity = PrivateIdentity::from_private_key_bytes(&[9u8; 64]).unwrap();
         let fixtures = fixtures(&identity);
         assert_eq!(fixtures.len(), MESH_HOOK_ENVS.len());
-        assert_eq!(fixtures.len(), 15);
+        assert_eq!(fixtures.len(), 18);
 
         let mut seen = BTreeSet::new();
         for event in &fixtures {
@@ -922,6 +1013,33 @@ mod tests {
         }
         .envs();
         assert_eq!(env_value(&envs, ERROR), None);
+    }
+
+    #[test]
+    fn every_closer_names_who_settled_the_steer() {
+        let closer_of = |closer| {
+            let envs = MeshEvent::SteerAnswered {
+                identity: "id".to_string(),
+                destination: "dest".to_string(),
+                id: "s-1".to_string(),
+                closer,
+            }
+            .envs();
+            env_value(&envs, CLOSER).map(str::to_string)
+        };
+        assert_eq!(closer_of(Closer::Owner).as_deref(), Some("user"));
+        assert_eq!(closer_of(Closer::Model).as_deref(), Some("model"));
+        assert_eq!(closer_of(Closer::Envoy).as_deref(), Some("envoy"));
+
+        let envs = MeshEvent::SteerOverBound {
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            id: "s-2".to_string(),
+            max: 3,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, STEER_MAX), Some("3"));
+        assert_eq!(env_value(&envs, MESSAGE_ID), Some("s-2"));
     }
 
     #[test]
