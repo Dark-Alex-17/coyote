@@ -62,9 +62,13 @@ pub(crate) fn run(invocation: &WorkerRunInvocation) -> Result<String> {
 mod tests {
     use super::*;
     use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
-    use crate::runs::records::RunMeta;
-    use crate::runs::submit::{CapturedEnv, SubmitRequest};
+    use crate::runs::actions::{OutcomeKind, RunsAction, perform};
+    use crate::runs::engine::test_daemon::TestDaemon;
+    use crate::runs::records::{self, RunMeta};
+    use crate::runs::submit::{EnvBase, SubmitRequest};
+    use crate::testing::TestConfigDirGuard;
     use protocol::WorkerTaskId;
+    use serial_test::serial;
 
     const BOX: &str = "coyote-work-0123456789abcdef01234567";
 
@@ -190,8 +194,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_submit_built_in_code_keeps_its_worker_run_argv() {
+    /// A stashed run never starts, and `daemon.json` names the current
+    /// version so `connect_or_start` keeps the test daemon instead of
+    /// replacing it.
+    #[tokio::test]
+    #[serial]
+    async fn a_submit_built_in_code_keeps_its_worker_run_argv_through_the_queue() {
+        let _config = TestConfigDirGuard::new("worker-run-submit");
+        let daemon = TestDaemon::start().await;
+        let paths = daemon.paths();
+        let info =
+            serde_json::json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
+        std::fs::write(paths.daemon_info(), info.to_string()).unwrap();
         let argv: Vec<String> = invocation(WorkerRunStage::Launch)
             .to_argv()
             .into_iter()
@@ -199,9 +213,21 @@ mod tests {
             .collect();
         let request = SubmitRequest {
             argv: argv.clone(),
+            cwd: paths.dir().to_path_buf(),
+            env_base: EnvBase::Empty,
+            stashed: true,
             ..SubmitRequest::from_meta(&RunMeta::default(), None)
         };
 
-        assert_eq!(request.meta(&CapturedEnv::default()).argv, argv);
+        let report = perform(paths, RunsAction::Submit(Box::new(request)))
+            .await
+            .unwrap();
+
+        assert_eq!(report.outcomes.len(), 1, "{report:?}");
+        assert_eq!(report.outcomes[0].kind, OutcomeKind::Ok, "{report:?}");
+        let id = report.outcomes[0].id.unwrap();
+        let stored = records::read_meta(paths, id).unwrap().unwrap().argv;
+        assert_eq!(stored, argv);
+        assert_eq!(stored[0], "--worker-run=launch");
     }
 }
