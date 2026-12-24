@@ -269,6 +269,10 @@ impl State {
                 self.hub.get_mut().set_detail_open(false);
                 PopupOutcome::None
             }
+            PopupKey::Right if !self.hub.get_mut().detail_open() && self.row_pane().is_some() => {
+                self.focus_pane(cx);
+                PopupOutcome::None
+            }
             PopupKey::Up | PopupKey::Down | PopupKey::PageUp | PopupKey::PageDown
                 if self.hub.get_mut().detail_open() =>
             {
@@ -1563,16 +1567,25 @@ mod tests {
     }
 
     #[test]
-    fn left_right_and_r_leave_a_wide_area_as_it_was() {
+    fn left_and_r_leave_a_wide_area_as_it_was_and_right_reads_the_row() {
         let mut state = loaded(fixtures::view());
-        let first = highlighted(&mut state);
-        for key in [PopupKey::Left, PopupKey::Right, PopupKey::Act('r')] {
+        select(&mut state, &received("m-ci"));
+        let row = highlighted(&mut state);
+        for key in [PopupKey::Left, PopupKey::Act('r')] {
             assert!(matches!(state.on_key(key, &CX), PopupOutcome::None));
             assert_eq!(state.tab, Tab::Inbox);
             assert_eq!(state.pane(), PopupPane::List);
             assert!(state.modal.is_none());
-            assert_eq!(highlighted(&mut state), first);
+            assert_eq!(highlighted(&mut state), row);
         }
+        assert!(matches!(
+            state.on_key(PopupKey::Right, &CX),
+            PopupOutcome::None
+        ));
+        assert_eq!(state.pane(), PopupPane::Detail);
+        assert_eq!(highlighted(&mut state), row);
+        state.on_key(PopupKey::Left, &CX);
+        assert_eq!(state.pane(), PopupPane::List);
     }
 
     #[test]
@@ -1932,6 +1945,19 @@ mod tests {
             assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
             assert_eq!(state_of(&mut harness).pane(), PopupPane::List);
         }
+    }
+
+    #[test]
+    fn on_a_narrow_screen_right_leaves_a_row_without_a_pane_in_the_list() {
+        let person = RowKey::Session(fixtures::session_id("ephemeris"));
+        let mut harness = open_on(80, 24, fixtures::view());
+        harness.draw();
+        select(state_of(&mut harness), &person);
+        press(&mut harness, KeyCode::Right);
+        harness.draw();
+        let state = state_of(&mut harness);
+        assert_eq!(state.pane(), PopupPane::List);
+        assert_eq!(highlighted(state), Some(person));
     }
 
     #[test]

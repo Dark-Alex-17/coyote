@@ -15,7 +15,7 @@ expression: harness.draw()
 "R│ ▌ Heads up: CI is red on main since 13:40. Are you touching the parser    ││ "
 " │ ▌ tests? Don't want us both fixing it.                                    ││ "
 " │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
-" │ Enter focus to scroll   d details                                          │ "
+" │ d details                                                                  │ "
 " └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"

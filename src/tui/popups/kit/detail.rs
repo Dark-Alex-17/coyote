@@ -181,6 +181,9 @@ pub(crate) struct DetailPane {
     ruled: bool,
     /// Key hints held at the foot of the pane, each a key and what it does.
     footer: &'static [&'static str],
+    /// Footer entries drawn ahead of `footer` only while the pane lacks the
+    /// keys.
+    footer_until_focused: &'static [&'static str],
     /// Whether the pane has the keys, which shows the focused section.
     focused: bool,
     /// The collapsible section Enter opens or closes.
@@ -210,6 +213,7 @@ impl DetailPane {
             sections: Vec::new(),
             ruled: false,
             footer: &[],
+            footer_until_focused: &[],
             focused: false,
             focus: None,
             reveal: false,
@@ -247,6 +251,22 @@ impl DetailPane {
     pub(crate) fn footer(mut self, entries: &'static [&'static str]) -> Self {
         self.footer = entries;
         self
+    }
+
+    /// Leads the footer with `entries` while the pane lacks the keys, for
+    /// hints such as how to give it them.
+    pub(crate) fn footer_until_focused(mut self, entries: &'static [&'static str]) -> Self {
+        self.footer_until_focused = entries;
+        self
+    }
+
+    fn footer_entries(&self) -> Vec<&'static str> {
+        let leading = if self.focused {
+            &[][..]
+        } else {
+            self.footer_until_focused
+        };
+        leading.iter().chain(self.footer).copied().collect()
     }
 
     pub(crate) fn subtitle(mut self, subtitle: impl Into<String>) -> Self {
@@ -584,8 +604,8 @@ impl Widget for DetailView<'_> {
             buf.set_string(area.x, area.y + 1, rule, style);
             header_rows = 2;
         }
-        let footer_fits = pane
-            .footer
+        let footer = pane.footer_entries();
+        let footer_fits = footer
             .first()
             .is_some_and(|entry| entry.width() <= usize::from(content.width));
         let footer_rows = if footer_fits && area.height > header_rows + actions_rows + 2 {
@@ -601,7 +621,7 @@ impl Widget for DetailView<'_> {
             ..content
         };
         if footer_rows > 0 {
-            draw_footer(buf, body, pane.footer, theme);
+            draw_footer(buf, body, &footer, theme);
         }
         let rows = usize::from(body.height);
         let (lines, headings) = pane.lay_out(content.width, rows, theme);
@@ -1062,6 +1082,17 @@ mod tests {
                 .iter()
                 .all(|section| !section.collapsible || !section.open)
         );
+    }
+
+    #[test]
+    fn footer_entries_until_focused_lead_the_footer_only_while_unfocused() {
+        let mut pane = DetailPane::new("note")
+            .footer(&["d details"])
+            .footer_until_focused(&["Enter focus"])
+            .section(Section::new("Body").text("line"));
+        assert_eq!(lines(&mut pane, 6)[5], "Enter focus   d details");
+        pane.set_focused(true);
+        assert_eq!(lines(&mut pane, 6)[5], "d details");
     }
 
     #[test]

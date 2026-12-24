@@ -47,7 +47,8 @@ const HINTS: HintLadder = &[
     ],
     &["Tab next tab", "Enter read", "Space actions", "Esc close"],
 ];
-const RECEIVED_FOOTER: &[&str] = &["Enter focus to scroll", "d details"];
+const RECEIVED_FOOTER: &[&str] = &["d details"];
+const RECEIVED_UNFOCUSED_FOOTER: &[&str] = &["Enter focus to scroll"];
 const QUESTION_FOOTER: &[&str] = &["c command to composer"];
 const DETAILS: &str = "Details (d shows addresses and delivery facts)";
 /// The body rows a pane needs before it shows the facts under From; a
@@ -245,6 +246,7 @@ fn received_pane(
         .title_style(tone(Tone::Kind).add_modifier(Modifier::BOLD))
         .status(Span::styled(ago(received.at, now), tone(Tone::Faded)))
         .footer(RECEIVED_FOOTER)
+        .footer_until_focused(RECEIVED_UNFOCUSED_FOOTER)
         .section(sender.from(tone))
         .section(
             sender
@@ -444,12 +446,13 @@ fn ago(at: SystemTime, now: SystemTime) -> String {
 mod tests {
     use super::super::super::test_support::{CX, loaded, open_on, press, select, state_of};
     use super::super::super::view::{MessageId, deliver_test_message};
-    use super::super::super::{fixtures, tone_style};
+    use super::super::super::{STRIP, Tab, fixtures, tone_style};
     use super::*;
     use crate::config::AppState;
     use crate::prompt::ScriptedPrompter;
     use crate::repl::mesh::COMMANDS;
-    use crate::tui::keys::{OverlayKind, PopupPane};
+    use crate::tui::Command;
+    use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::kit::detail::DetailView;
     use crate::tui::popups::run::PopupJob;
     use crate::tui::popups::{PopupKey, PopupOutcome};
@@ -457,7 +460,7 @@ mod tests {
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::tui::theme::Theme;
     use crate::utils::create_abort_signal;
-    use crossterm::event::KeyCode;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
     use ratatui::buffer::Buffer;
@@ -902,6 +905,135 @@ mod tests {
             harness.app.overlay_kind(),
             Some(OverlayKind::Help)
         ));
+    }
+
+    /// Every chord the pop-up rows of `?` name, and every Inbox action key,
+    /// pressed on a fresh Inbox with a received message highlighted.
+    #[test]
+    fn every_key_the_key_help_lists_works_on_the_inbox() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        press(&mut harness, KeyCode::Char('?'));
+        assert!(matches!(
+            harness.app.overlay_kind(),
+            Some(OverlayKind::Help)
+        ));
+        let chords: Vec<&str> = KEY_HELP
+            .iter()
+            .filter(|row| row.context == HelpContext::Popups)
+            .flat_map(|row| row.keys.split(" / "))
+            .chain(actions().iter().map(|spec| spec.key))
+            .collect();
+        fn send(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
+            let command = harness.app.handle_key(KeyEvent::new(code, modifiers));
+            harness.draw();
+            command
+        }
+        let leaf = envoy_replied();
+        for chord in chords {
+            let mut harness = open_on(120, 36, fixtures::view());
+            select(state_of(&mut harness), &leaf);
+            harness.draw();
+            let plain = KeyModifiers::NONE;
+            let (code, modifiers, setup) = match chord {
+                "j" => (KeyCode::Char('j'), plain, None),
+                "k" => (KeyCode::Char('k'), plain, Some(KeyCode::Down)),
+                "Down" => (KeyCode::Down, plain, None),
+                "Up" => (KeyCode::Up, plain, Some(KeyCode::Down)),
+                "PgDn" => (KeyCode::PageDown, plain, None),
+                "PgUp" => (KeyCode::PageUp, plain, Some(KeyCode::PageDown)),
+                "Right" => (KeyCode::Right, plain, None),
+                "Left" => (KeyCode::Left, plain, Some(KeyCode::Right)),
+                "Tab" => (KeyCode::Tab, plain, None),
+                "Shift+Tab" => (KeyCode::BackTab, KeyModifiers::SHIFT, None),
+                "Enter" => (KeyCode::Enter, plain, None),
+                "Space" => (KeyCode::Char(' '), plain, None),
+                "Alt+M" => (KeyCode::Char('m'), KeyModifiers::ALT, None),
+                "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
+                "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
+                "Esc" => (KeyCode::Esc, plain, None),
+                key => {
+                    let mut chars = key.chars();
+                    let (Some(c), None) = (chars.next(), chars.next()) else {
+                        panic!("no test presses {key}");
+                    };
+                    (KeyCode::Char(c), plain, None)
+                }
+            };
+            if let Some(setup) = setup {
+                send(&mut harness, setup, plain);
+            }
+            let before = state_of(&mut harness).hub.get_mut().selected().cloned();
+            let command = send(&mut harness, code, modifiers);
+            let runs = matches!(command, Some(Command::RunPopup(_)));
+            if matches!(chord, "Alt+M" | "Esc" | "q" | "Alt+Q" | "Ctrl+C") {
+                assert_eq!(harness.app.top_popup(), None, "{chord}");
+                continue;
+            }
+            match chord {
+                "?" => {
+                    assert!(
+                        matches!(harness.app.overlay_kind(), Some(OverlayKind::Help)),
+                        "{chord}"
+                    );
+                    continue;
+                }
+                "c" => {
+                    assert_eq!(harness.app.top_popup(), None, "{chord}");
+                    assert!(harness.app.composer_text().starts_with(".mesh "), "{chord}");
+                    continue;
+                }
+                _ => {}
+            }
+            let state = state_of(&mut harness);
+            let highlighted = state.hub.get_mut().selected().cloned();
+            match chord {
+                "j" | "k" | "Down" | "Up" | "PgDn" | "PgUp" => {
+                    assert_ne!(highlighted, before, "{chord}");
+                }
+                "Right" => assert_eq!(state.pane(), PopupPane::Detail, "{chord}"),
+                "Left" => assert_eq!(state.pane(), PopupPane::List, "{chord}"),
+                "Tab" => assert_eq!(state.tab, Tab::Requests, "{chord}"),
+                "Shift+Tab" => assert_eq!(state.tab, STRIP[STRIP.len() - 1].1, "{chord}"),
+                "Enter" => {
+                    assert!(runs, "{chord}");
+                    assert_eq!(state.pane(), PopupPane::Detail, "{chord}");
+                }
+                "Space" => assert!(state.menu, "{chord}"),
+                "/" => assert_eq!(state.pane(), PopupPane::Filter, "{chord}"),
+                "r" => {
+                    assert!(command.is_none(), "{chord}");
+                    assert_eq!(state.pane(), PopupPane::List, "{chord}");
+                    assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
+                }
+                "s" | "m" => assert!(runs, "{chord}"),
+                "x" => {
+                    assert!(runs, "{chord}");
+                    assert!(state.modal.is_none(), "{chord}");
+                    let clear = actions().iter().find(|spec| spec.key == "x").unwrap();
+                    assert!(clear.core_confirms, "{chord}");
+                }
+                key => panic!("nothing checks what {key} does"),
+            }
+        }
+    }
+
+    /// The pane's hint to take the keys goes once it has them, beside the
+    /// list or in its place.
+    #[test]
+    fn the_focus_hint_leaves_the_footer_once_the_pane_has_the_keys() {
+        for (width, height) in [(120, 36), (80, 24)] {
+            let mut harness = open_on(width, height, fixtures::view());
+            select(state_of(&mut harness), &envoy_replied());
+            let before = harness.draw();
+            if width == 120 {
+                assert!(before.contains("Enter focus to scroll"), "{before}");
+            }
+            press(&mut harness, KeyCode::Right);
+            let after = harness.draw();
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
+            assert!(!after.contains("Enter focus to scroll"), "{after}");
+            assert!(after.contains("d details"), "{after}");
+        }
     }
 
     #[test]
