@@ -103,7 +103,7 @@ pub use self::request_context::{
 #[cfg(test)]
 pub(crate) use self::request_context::{HelperConfigDirGuard, create_test_ctx};
 pub(crate) use self::request_context::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
-pub(crate) use self::request_context::{SteerNotice, ToolRow, ToolSource};
+pub(crate) use self::request_context::{ToolRow, ToolSource};
 pub use self::reserved_agents::{
     BuiltinAgentSource, BuiltinAgentUnavailable, RESERVED_AGENT_NAMES, UnavailableReason,
     builtin_agent_description, builtin_agent_dir, builtin_agent_tool_runtime,

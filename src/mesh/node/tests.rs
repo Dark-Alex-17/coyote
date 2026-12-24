@@ -20973,16 +20973,16 @@ fn open_steer_ids(slot: &MeshSlot, now: SystemTime) -> Vec<String> {
         .collect()
 }
 
-/// A node opted in to steering, trusting `destination` for `identity` and granting
-/// `identity` steering, installed in a slot with a snapshot published that takes steers.
+/// A node opted in to steering, trusting and granting steering to `sender` and having
+/// heard its announce so its origin proves, installed in a slot with a snapshot
+/// published that takes steers.
 #[cfg(unix)]
 async fn steering_node(
     tag: &str,
-    identity: &str,
-    destination: &str,
+    sender: &PeerSighting,
 ) -> (TestNodeHandle, Arc<MeshSlot>, JoinHandle<()>) {
     let (addr, relay_handle, _) = loopback_relay().await;
-    let trusted = TrustList::default().destination(destination, identity);
+    let trusted = TrustList::default().destination(&sender.destination_hash, &sender.identity_hash);
     let node = TestNode::new(tag)
         .rnsd_port(addr.port())
         .adjust(|config| config.steering.enabled = true)
@@ -20993,8 +20993,19 @@ async fn steering_node(
     slot.install(node.runtime.clone()).unwrap();
     node.runtime
         .trust()
-        .grant_steering(identity, None, SystemTime::now())
+        .grant_steering(&sender.identity_hash, None, SystemTime::now())
         .unwrap();
+    node.runtime.peers().observe(
+        PeerSighting {
+            destination_hash: sender.destination_hash.clone(),
+            identity_hash: sender.identity_hash.clone(),
+            name_hash: sender.name_hash.clone(),
+            public_key: None,
+            display_name: None,
+            protocol_version: 1,
+        },
+        SystemTime::now(),
+    );
     let mut snapshot = snapshot_fixture();
     snapshot.steering.switch_on = true;
     snapshot.steering.capable = true;
@@ -21008,13 +21019,25 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
     use crate::mesh::card::Requester;
     use crate::mesh::pending::PENDING_TTL;
     use crate::mesh::steering::SteerHandle;
+    use crate::mesh::test_support::{Announced, announced_as};
 
-    let sender = *TransportIdentity::new_from_rand(OsRng).as_identity();
-    let identity = sender.address_hash.to_hex_string();
-    let home = AddressHash::new([0x42; 16]);
-    let destination = home.to_hex_string();
-    let (node, slot, relay_handle) =
-        steering_node("node-steer-open", &identity, &destination).await;
+    let transport = TransportIdentity::new_from_rand(OsRng);
+    let sender = *transport.as_identity();
+    let Announced {
+        destination_hash: destination,
+        identity_hash: identity,
+        name_hash,
+    } = announced_as(transport, "node-steer-open");
+    let home = AddressHash::new_from_hex_string(&destination).unwrap();
+    let sighting = PeerSighting {
+        destination_hash: destination.clone(),
+        identity_hash: identity.clone(),
+        name_hash,
+        public_key: None,
+        display_name: None,
+        protocol_version: 1,
+    };
+    let (node, slot, relay_handle) = steering_node("node-steer-open", &sighting).await;
     let requester = Requester {
         identity: sender,
         destination: home,
@@ -21063,17 +21086,18 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
-    let identity = hex_lower(&[0x17; 16]);
-    let destination = hex_lower(&[0x43; 16]);
-    let (_node, slot, relay_handle) =
-        steering_node("node-steer-epoch", &identity, &destination).await;
+    use crate::mesh::test_support::derived_sighting;
+
+    let sender = derived_sighting("node-steer-epoch", None);
+    let (identity, destination) = (&sender.identity_hash, &sender.destination_hash);
+    let (_node, slot, relay_handle) = steering_node("node-steer-epoch", &sender).await;
     let now = SystemTime::now();
     let store = slot.inbound_store().unwrap();
 
     let before = slot.steer_epoch();
     let announcing = slot.steer_announcing("s1");
     store
-        .upsert(steer_record(&identity, &destination, "s1", now), now)
+        .upsert(steer_record(identity, destination, "s1", now), now)
         .unwrap();
     assert!(slot.steer_epoch() > before);
     assert!(
@@ -21113,16 +21137,17 @@ async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
-    let identity = hex_lower(&[0x18; 16]);
-    let destination = hex_lower(&[0x44; 16]);
-    let (_node, slot, relay_handle) =
-        steering_node("node-steer-guard", &identity, &destination).await;
+    use crate::mesh::test_support::derived_sighting;
+
+    let sender = derived_sighting("node-steer-guard", None);
+    let (identity, destination) = (&sender.identity_hash, &sender.destination_hash);
+    let (_node, slot, relay_handle) = steering_node("node-steer-guard", &sender).await;
     let now = SystemTime::now();
     let store = slot.inbound_store().unwrap();
 
     let file_then_fail = |id: &str| -> anyhow::Result<()> {
         let _announcing = slot.steer_announcing(id);
-        store.upsert(steer_record(&identity, &destination, id, now), now)?;
+        store.upsert(steer_record(identity, destination, id, now), now)?;
         assert!(!open_steer_ids(&slot, now).contains(&id.to_string()));
         Err(anyhow!("the reply could not be sent"))
     };
@@ -21132,7 +21157,7 @@ async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _announcing = slot.steer_announcing("s2");
         store
-            .upsert(steer_record(&identity, &destination, "s2", now), now)
+            .upsert(steer_record(identity, destination, "s2", now), now)
             .unwrap();
         panic!("the filing task panicked");
     }));

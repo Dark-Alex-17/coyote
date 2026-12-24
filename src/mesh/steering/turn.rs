@@ -1,33 +1,28 @@
 //! Claiming and building one autonomous steer turn.
 
 use super::handoff::HandOff;
-use super::{SteerHandle, SteerRef};
-use crate::config::{SteerNotice, SteerTurn};
+use super::{SteerHandle, SteerNotice, SteerRef};
+use crate::config::SteerTurn;
 use crate::mesh::MeshSlot;
-use crate::mesh::pending::SteerMark;
 use crate::mesh::redact_hashes;
 
 use log::warn;
-use std::time::SystemTime;
 
 impl MeshSlot {
-    /// Claims the newest open steer that `admit` accepts and whose turn nobody has
-    /// begun, passes it to `hand_over` so no later route adds it again, and builds its
-    /// turn. Each steer is claimed once, across restarts. Whether the session takes
-    /// autonomous turns is the caller's to judge.
+    /// Claims the first of `candidates` whose turn nobody has begun, passes it to
+    /// `hand_over` so no later route adds it again, and builds its turn. Each steer is
+    /// claimed once, across restarts. The candidates are trusted to come from
+    /// `open_steers`, newest first, already narrowed to what the session may take;
+    /// whether it takes autonomous turns at all is the caller's to judge.
     ///
     /// The claim is at-most-once: it is saved before the turn starts, so a turn that
     /// never starts uses up its steer.
     pub(crate) fn begin_steer_turn(
         &self,
-        now: SystemTime,
-        admit: impl Fn(&SteerRef) -> bool,
+        candidates: Vec<SteerRef>,
         hand_over: impl FnOnce(&SteerHandle, SteerNotice),
     ) -> Option<SteerTurn> {
-        for (open, handoff) in self.renderable_steers(now, admit) {
-            let Some(steer) = open.record.steer.as_ref() else {
-                continue;
-            };
+        for (open, handoff) in self.renderable_steers(candidates) {
             let store = self.inbound_store()?;
             match store.claim_turn(&open.record.id) {
                 Ok(true) => {}
@@ -40,14 +35,7 @@ impl MeshSlot {
                     return None;
                 }
             }
-            let record = &open.record;
-            hand_over(
-                &open.handle,
-                SteerNotice {
-                    peer: self.who(&record.peer_identity, &record.peer_destination),
-                    title: notice_title(steer),
-                },
-            );
+            hand_over(&open.handle, SteerNotice::of(self, &open.record));
             return Some(SteerTurn {
                 handle: open.handle,
                 header: handoff.header().to_string(),
@@ -58,42 +46,27 @@ impl MeshSlot {
     }
 
     /// Whether `begin_steer_turn` would find a steer to claim; claims nothing.
-    pub(crate) fn steer_turn_ready(
-        &self,
-        now: SystemTime,
-        admit: impl Fn(&SteerRef) -> bool,
-    ) -> bool {
-        self.renderable_steers(now, admit).next().is_some()
+    pub(crate) fn steer_turn_ready(&self, candidates: Vec<SteerRef>) -> bool {
+        self.renderable_steers(candidates).next().is_some()
     }
 
     fn renderable_steers(
         &self,
-        now: SystemTime,
-        admit: impl Fn(&SteerRef) -> bool,
+        candidates: Vec<SteerRef>,
     ) -> impl Iterator<Item = (SteerRef, HandOff)> {
-        self.open_steers(now).into_iter().filter_map(move |open| {
+        candidates.into_iter().filter_map(move |open| {
             let unclaimed = open
                 .record
                 .steer
                 .as_ref()
                 .is_some_and(|steer| !steer.turn_begun);
-            if !unclaimed || !admit(&open) {
+            if !unclaimed {
                 return None;
             }
             let handoff = HandOff::load(self, &open.record)?;
             Some((open, handoff))
         })
     }
-}
-
-fn notice_title(steer: &SteerMark) -> String {
-    let proposal = &steer.proposal;
-    proposal
-        .title
-        .as_deref()
-        .filter(|title| !title.trim().is_empty())
-        .unwrap_or_else(|| proposal.content.lines().next().unwrap_or_default())
-        .to_string()
 }
 
 #[cfg(test)]
@@ -104,16 +77,17 @@ mod tests {
         AppState, Session, WorkingMode, begin_steer_turn, create_test_ctx, steer_turn_ready,
     };
     use crate::mesh::Rfc3339;
+    use crate::mesh::idle::IdleSink;
     use crate::mesh::pending::{
-        EscalationClass, InboundRecord, InboundStore, PENDING_TTL, SteerProposal,
+        EscalationClass, InboundRecord, InboundStore, PENDING_TTL, SteerMark, SteerProposal,
     };
     use crate::mesh::steering::handoff::steer_opening_header;
     use crate::mesh::test_support::{
-        PeerSighting, TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay,
-        snapshot_fixture,
+        PeerSighting, RecordingIdleSink, TestNode, TestNodeHandle, TrustList, derived_sighting,
+        loopback_relay, snapshot_fixture,
     };
     use std::sync::Arc;
-    use std::time::Duration;
+    use std::time::{Duration, SystemTime};
     use tokio::task::JoinHandle;
 
     #[cfg(unix)]
@@ -187,16 +161,12 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// `begin_steer_turn` admitting every steer, keeping what it handed over.
+    /// `begin_steer_turn` offered every open steer, keeping what it handed over.
     fn begin(slot: &MeshSlot, now: SystemTime) -> Option<(SteerTurn, SteerHandle, SteerNotice)> {
         let mut handed = None;
-        let turn = slot.begin_steer_turn(
-            now,
-            |_| true,
-            |handle, notice| {
-                handed = Some((handle.clone(), notice));
-            },
-        );
+        let turn = slot.begin_steer_turn(slot.open_steers(now), |handle, notice| {
+            handed = Some((handle.clone(), notice));
+        });
         match (turn, handed) {
             (Some(turn), Some((handle, notice))) => Some((turn, handle, notice)),
             (None, None) => None,
@@ -210,7 +180,7 @@ mod tests {
 
     #[cfg(unix)]
     fn ready(slot: &MeshSlot, now: SystemTime) -> bool {
-        slot.steer_turn_ready(now, |_| true)
+        slot.steer_turn_ready(slot.open_steers(now))
     }
 
     #[cfg(unix)]
@@ -346,7 +316,7 @@ mod tests {
         ctx.update_session_steering(|s| s.autonomous = Some(true))
             .unwrap();
 
-        assert!(ready(&slot, now), "the slot alone would take the steer");
+        assert!(!ready(&slot, now), "the slot holds back an unproven steer");
         assert!(
             !steer_turn_ready(&ctx, now),
             "an unheard sender proves nothing"
@@ -379,7 +349,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_open_steers_give_two_turns_then_none() {
-        let (_node, slot, sender, relay_handle) = steering_node("steer-turn-two").await;
+        let (node, slot, sender, relay_handle) = steering_node("steer-turn-two").await;
+        heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
         store
@@ -414,7 +385,7 @@ mod tests {
             "{}",
             first.header
         );
-        assert_eq!(first_notice.title, "tidy the docs for s2");
+        assert_eq!(first_notice.title, "(untitled steer)");
         assert_eq!(
             first_notice.peer,
             slot.who(&sender.identity_hash, &sender.destination_hash)
@@ -430,7 +401,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_expired_steer_is_not_claimed() {
-        let (_node, slot, sender, relay_handle) = steering_node("steer-turn-expired").await;
+        let (node, slot, sender, relay_handle) = steering_node("steer-turn-expired").await;
+        heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
         store.upsert(steer_record(&sender, "s1", now), now).unwrap();
@@ -451,7 +423,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_steer_claimed_elsewhere_gives_no_turn() {
-        let (_node, slot, sender, relay_handle) = steering_node("steer-turn-double").await;
+        let (node, slot, sender, relay_handle) = steering_node("steer-turn-double").await;
+        heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
         store.upsert(steer_record(&sender, "s1", now), now).unwrap();
@@ -467,7 +440,8 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_without_a_steer_gives_no_turn() {
-        let (_node, slot, sender, relay_handle) = steering_node("steer-turn-question").await;
+        let (node, slot, sender, relay_handle) = steering_node("steer-turn-question").await;
+        heard_by(&node, &sender);
         let now = SystemTime::now();
         let question = InboundRecord {
             id: "q1".to_string(),
@@ -489,6 +463,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claimed_steer_stays_claimed_after_a_restart() {
         let (node, slot, sender, relay_handle) = steering_node("steer-turn-restart").await;
+        heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
         store
@@ -508,6 +483,46 @@ mod tests {
         let (second, _, _) = begin(&slot, now).unwrap();
         assert_ne!(second.handle, first.handle);
         assert!(begin(&slot, now).is_none());
+
+        assert!(slot.stop().await.unwrap());
+        relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_untitled_steer_taken_as_a_turn_is_named_untitled_to_the_owner() {
+        let (node, slot, sender, relay_handle) = steering_node("steer-turn-untitled").await;
+        heard_by(&node, &sender);
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let now = SystemTime::now();
+        let store = slot.inbound_store().unwrap();
+        store.upsert(steer_record(&sender, "s1", now), now).unwrap();
+        let mut ctx = capable_ctx!(slot);
+        ctx.update_session_steering(|s| s.autonomous = Some(true))
+            .unwrap();
+
+        let turn = begin_steer_turn(&ctx, now).unwrap();
+        assert!(
+            turn.opening.contains("tidy the docs for s1"),
+            "{}",
+            turn.opening
+        );
+
+        let lines: Vec<String> = idle
+            .notes()
+            .iter()
+            .map(|note| note.text.plain())
+            .filter(|line| line.contains(" steered this session: "))
+            .collect();
+        let [line] = &lines[..] else {
+            panic!("{lines:?}");
+        };
+        assert!(
+            line.ends_with(" steered this session: (untitled steer)"),
+            "{line}"
+        );
+        assert!(!line.contains("tidy the docs"), "{line}");
 
         assert!(slot.stop().await.unwrap());
         relay_handle.abort();

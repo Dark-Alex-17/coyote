@@ -1,13 +1,15 @@
 //! The one decision whether a peer may steer this session, and the read model of open steers.
 
-use crate::mesh::canonical_hash;
 use crate::mesh::node::MeshSlot;
 use crate::mesh::pending::InboundRecord;
 use crate::mesh::snapshot::SteeringView;
 use crate::mesh::steering::SteerHandle;
-use crate::mesh::trust::{Decision, TrustStore};
+use crate::mesh::trust::{Decision, LiveMesh, TrustStore, decode_name_hash, parse_hash};
+use crate::mesh::{canonical_hash, redact_hashes};
 
+use log::debug;
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// Why a peer may not steer this session, in the order the rules are judged.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -119,6 +121,51 @@ impl Policy {
 pub(crate) struct SteerRef {
     pub handle: SteerHandle,
     pub record: InboundRecord,
+}
+
+impl MeshSlot {
+    /// Whether `record`'s sender still proves its origin under the collision-aware verdict:
+    /// the name hash the peer table, or else the knock cache, holds for its destination
+    /// must, with its identity, be allowed and derive that destination. Eligibility only
+    /// asks the trust list, which a rotated or colliding identity can still pass. Anything
+    /// that cannot be proven holds the steer back until it can.
+    pub(crate) fn steer_origin_holds(&self, record: &InboundRecord, now: SystemTime) -> bool {
+        let Some(runtime) = self.get() else {
+            return false;
+        };
+        let destination = canonical_hash(&record.peer_destination);
+        let name_hash =
+            destination
+                .as_deref()
+                .and_then(|destination| match runtime.peer_row(destination) {
+                    Some(row) => Some(row.name_hash),
+                    None => self.knock(destination, now).map(|knock| knock.name_hash),
+                });
+        let proof = name_hash
+            .as_deref()
+            .and_then(decode_name_hash)
+            .zip(parse_hash(&record.peer_identity))
+            .zip(destination.as_deref().and_then(parse_hash));
+        let Some(((name_hash, identity), destination)) = proof else {
+            debug!(
+                "Holding back the steer from {}: its origin's name hash could not be resolved.",
+                redact_hashes(&record.peer_destination)
+            );
+            return false;
+        };
+        let origin = runtime
+            .trust()
+            .authorize_origin_at(&identity, &name_hash, now);
+        let holds = origin.verdict.decision == Decision::Allow && origin.destination == destination;
+        if !holds {
+            debug!(
+                "Holding back the steer from {}: its origin is not proven ({:?}).",
+                redact_hashes(&record.peer_destination),
+                origin.verdict.rule
+            );
+        }
+        holds
+    }
 }
 
 #[cfg(test)]

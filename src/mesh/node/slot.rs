@@ -689,9 +689,10 @@ impl MeshSlot {
     }
 
     /// The filed steers the model may be shown, newest first: unexpired at `now`,
-    /// announced, and from a sender the steering policy still finds eligible. Whether
-    /// the session can take a steer is the caller's to judge. A store that cannot be
-    /// read shows none.
+    /// announced, and from a sender the steering policy still finds eligible and whose
+    /// origin still holds. Every route reads steers here, so none needs its own origin
+    /// check. Whether the session can take a steer is the caller's to judge. A store
+    /// that cannot be read shows none.
     pub(crate) fn open_steers(&self, now: SystemTime) -> Vec<SteerRef> {
         let Some(store) = self.inbound_store() else {
             return Vec::new();
@@ -721,6 +722,7 @@ impl MeshSlot {
                 let handle = record.steer.as_ref()?.handle.clone();
                 Some(SteerRef { handle, record })
             })
+            .filter(|steer| self.steer_origin_holds(&steer.record, now))
             .collect()
     }
 

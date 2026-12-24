@@ -3,10 +3,12 @@
 pub(crate) mod answer;
 mod eligibility;
 pub(crate) mod handoff;
+mod notice;
 pub(crate) mod review;
 mod turn;
 
 pub(crate) use eligibility::{Eligibility, Policy, SteerRef};
+pub(crate) use notice::SteerNotice;
 
 use crate::mesh::canonical_hash;
 use crate::mesh::message::PEER_ID_MAX_CHARS;
