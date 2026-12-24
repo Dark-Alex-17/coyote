@@ -432,7 +432,7 @@ impl MeshConfig {
             );
         }
         for (i, hash) in self.propagation_nodes.iter().enumerate() {
-            if hash.len() != 32 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+            if !is_mailbox_server_address(hash) {
                 bail!(
                     "mesh.propagation_nodes[{i}] is '{hash}', which is not a mailbox server address; use the 32 hex characters of the server's full address, as .mesh config show lists them"
                 );
@@ -477,6 +477,11 @@ impl MeshConfig {
         }
         Ok(())
     }
+}
+
+/// The 32 hex characters, in either case, of a mailbox server's full address.
+pub(crate) fn is_mailbox_server_address(text: &str) -> bool {
+    text.len() == 32 && text.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
 /// What the envoy serves to trusted peers that ask about this session.

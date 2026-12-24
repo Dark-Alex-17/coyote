@@ -3,10 +3,13 @@
 //! prints nothing and writes nothing; `config::mesh_block::apply` writes the block.
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, MeshRnsd};
-use crate::mesh::{DialAdvice, DialFailure, InterfaceState};
+use crate::mesh::{DialAdvice, DialFailure, InterfaceState, LocalEndpoint};
 
 use anyhow::{Context, Result};
 use serde_json::{Map, Value, json};
+use std::io;
+use std::time::Duration;
+use tokio::net::TcpStream;
 
 /// Installs the mesh service on Linux and macOS and keeps it running, as the README
 /// gives it.
@@ -17,6 +20,9 @@ pub(crate) const INSTALL_COMMAND_WINDOWS: &str = "powershell -NoProfile -Executi
 pub(crate) const SERVICE_NOT_RUNNING: &str = "The mesh service (`rnsd`) is not running on this machine. This one command installs it and keeps it running:";
 pub(crate) const APPLY_WITH_OFF_ON: &str =
     "The mesh is on: run `.mesh off`, then `.mesh on`, to apply connection changes.";
+
+/// How long `probe_service` waits for the mesh service to answer before it cannot tell.
+const PROBE_BUDGET: Duration = Duration::from_secs(2);
 
 /// What the user answered. A blank name is no name.
 #[derive(Debug, Clone, PartialEq)]
@@ -65,6 +71,63 @@ impl ServiceSeen {
                 Self::Unknown
             }
         }
+    }
+}
+
+/// Dials where the node would reach the mesh service `rnsd` names, and hangs up.
+pub(crate) async fn probe_service(rnsd: &MeshRnsd) -> ServiceSeen {
+    let dialed = match rnsd.endpoint() {
+        LocalEndpoint::Tcp(addr) => tokio::time::timeout(PROBE_BUDGET, TcpStream::connect(addr))
+            .await
+            .ok()
+            .map(|result| result.map(drop)),
+        LocalEndpoint::Abstract(name) => dial_abstract(name).await,
+    };
+    dialed.map_or(ServiceSeen::Unknown, |result| seen_after_dial(&result))
+}
+
+/// `None` when the dial ran out of time.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+async fn dial_abstract(name: String) -> Option<io::Result<()>> {
+    #[cfg(target_os = "android")]
+    use std::os::android::net::SocketAddrExt;
+    #[cfg(target_os = "linux")]
+    use std::os::linux::net::SocketAddrExt;
+    use std::os::unix::net::{SocketAddr, UnixStream};
+
+    let dial = tokio::task::spawn_blocking(move || {
+        let name = name.strip_prefix('@').unwrap_or(&name);
+        let addr = SocketAddr::from_abstract_name(name.as_bytes())?;
+        UnixStream::connect_addr(&addr).map(drop)
+    });
+    match tokio::time::timeout(PROBE_BUDGET, dial).await {
+        Ok(Ok(result)) => Some(result),
+        Ok(Err(join)) => Some(Err(io::Error::other(join))),
+        Err(_) => None,
+    }
+}
+
+/// Only Linux and Android have abstract sockets, so `LocalEndpoint::of` never yields one
+/// elsewhere.
+#[cfg(not(any(target_os = "linux", target_os = "android")))]
+async fn dial_abstract(_name: String) -> Option<io::Result<()>> {
+    None
+}
+
+/// The split `DialFailure::of` makes: a refused or missing endpoint is a service that is
+/// not running, any other failure says nothing.
+fn seen_after_dial(result: &io::Result<()>) -> ServiceSeen {
+    match result {
+        Ok(()) => ServiceSeen::Running,
+        Err(err)
+            if matches!(
+                err.kind(),
+                io::ErrorKind::ConnectionRefused | io::ErrorKind::NotFound
+            ) =>
+        {
+            ServiceSeen::NotRunning
+        }
+        Err(_) => ServiceSeen::Unknown,
     }
 }
 
@@ -178,7 +241,7 @@ pub(crate) fn install_command(windows: bool) -> &'static str {
 
 /// The settings `block` loads as; a block that is not a mapping loads as the defaults,
 /// as the rewrite replaces it whole.
-fn effective(block: &Value) -> Result<MeshConfig> {
+pub(crate) fn effective(block: &Value) -> Result<MeshConfig> {
     if !block.is_object() {
         return Ok(MeshConfig::default());
     }
@@ -669,5 +732,63 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    fn on_port(port: u16) -> MeshRnsd {
+        MeshRnsd {
+            instance: None,
+            port: Some(port),
+        }
+    }
+
+    #[tokio::test]
+    async fn a_listening_port_is_a_running_service() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        assert_eq!(probe_service(&on_port(port)).await, ServiceSeen::Running);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn a_closed_port_is_a_service_that_is_not_running() {
+        let port = crate::mesh::test_support::closed_port().await;
+        assert_eq!(probe_service(&on_port(port)).await, ServiceSeen::NotRunning);
+    }
+
+    #[test]
+    fn a_dial_reads_as_the_node_reads_its_dial_failure() {
+        use io::ErrorKind;
+        assert_eq!(seen_after_dial(&Ok(())), ServiceSeen::Running);
+        for (kind, seen) in [
+            (ErrorKind::ConnectionRefused, ServiceSeen::NotRunning),
+            (ErrorKind::NotFound, ServiceSeen::NotRunning),
+            (ErrorKind::TimedOut, ServiceSeen::Unknown),
+            (ErrorKind::PermissionDenied, ServiceSeen::Unknown),
+            (ErrorKind::ConnectionReset, ServiceSeen::Unknown),
+        ] {
+            assert_eq!(
+                seen_after_dial(&Err(io::Error::from(kind))),
+                seen,
+                "{kind:?}"
+            );
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn the_named_instance_is_dialed_at_its_abstract_socket() {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixListener};
+        let instance = format!("coyote-setup-probe-{}", std::process::id());
+        let rnsd = MeshRnsd {
+            instance: Some(instance.clone()),
+            port: None,
+        };
+        let addr = SocketAddr::from_abstract_name(format!("rns/{instance}").as_bytes()).unwrap();
+        let listener = UnixListener::bind_addr(&addr).unwrap();
+
+        assert_eq!(probe_service(&rnsd).await, ServiceSeen::Running);
+        drop(listener);
+        assert_eq!(probe_service(&rnsd).await, ServiceSeen::NotRunning);
     }
 }

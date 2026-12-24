@@ -198,10 +198,6 @@ pub(crate) struct Pick<'a> {
 /// failing prompter are errors, so the command stops. With no terminal on stdin the
 /// verb's usage is printed and nothing is asked, which keeps a script that leaves the
 /// argument off seeing what it always saw.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first picker verb calls it")
-)]
 pub(crate) fn pick_one(prompter: &dyn Prompter, pick: Pick<'_>) -> Result<Option<String>> {
     #[cfg(test)]
     if prompt_script::forced_tty().is_some() {
@@ -254,6 +250,70 @@ fn picked(answer: PromptAnswer, options: &[String]) -> Result<Option<String>> {
         bail!("'{choice}' is not one of the offered options");
     }
     Ok(Some(choice))
+}
+
+/// A free-text question for a `.mesh` verb, the open sibling of [`Pick`].
+pub(crate) struct Typed<'a> {
+    pub(crate) group: &'a str,
+    pub(crate) verb: &'a str,
+    pub(crate) question: &'a str,
+    pub(crate) help: Option<String>,
+}
+
+/// Asks the human to type an answer, handed back as typed: Esc is `None` and an empty
+/// answer is `Some("")`. Ctrl-C, a failing prompter and no terminal behave as in
+/// [`pick_one`].
+pub(crate) fn type_one(prompter: &dyn Prompter, typed: Typed<'_>) -> Result<Option<String>> {
+    #[cfg(test)]
+    if prompt_script::forced_tty().is_some() {
+        return type_on_terminal(typed);
+    }
+    if crate::tui::active() {
+        return typed_text(crate::prompt::ask(prompter, type_request(&typed))?);
+    }
+    type_on_terminal(typed)
+}
+
+fn type_on_terminal(typed: Typed<'_>) -> Result<Option<String>> {
+    // A test never opens a prompt on the terminal it was started from.
+    let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
+    type_one_with(typed, stdin_is_tty, |req| prompter.prompt(req))
+}
+
+pub(super) fn type_one_with(
+    typed: Typed<'_>,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(PromptRequest) -> Result<PromptAnswer>,
+) -> Result<Option<String>> {
+    if !stdin_is_tty {
+        MeshOutput.usage(typed.group, typed.verb);
+        return Ok(None);
+    }
+    typed_text(prompt(type_request(&typed))?)
+}
+
+fn type_request(typed: &Typed<'_>) -> PromptRequest {
+    PromptRequest {
+        help: typed.help.clone(),
+        ..PromptRequest::new(PromptAction::Input, typed.question, Origin::detached())
+    }
+}
+
+fn typed_text(answer: PromptAnswer) -> Result<Option<String>> {
+    match answer {
+        PromptAnswer::Cancelled => Ok(None),
+        answer => answer.into_text().map(Some),
+    }
+}
+
+/// Whether `pick_one` and `type_one` would ask rather than print the usage, so a caller
+/// can tell an Esc from no terminal once either has returned `None`.
+pub(super) fn can_ask() -> bool {
+    #[cfg(test)]
+    if let Some(forced_tty) = prompt_script::forced_tty() {
+        return forced_tty;
+    }
+    crate::tui::active() || (!cfg!(test) && std::io::stdin().is_terminal())
 }
 
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
@@ -348,11 +408,11 @@ impl MeshOutput {
 pub(crate) mod prompt_script {
     //! Scripted stand-in for the `.mesh` prompts. The inquire prompter cannot run under
     //! the test harness, so while a guard is installed `confirm_or_flag`,
-    //! `prompt_answer_text` and `pick_one` take their terminal state from the guard and
-    //! ask `Scripted`, which answers each prompt from a queue (one of yes/no answers, one
-    //! of typed texts, one of select answers), or from a closure that runs while the
-    //! question stands, counting and recording each prompt asked. The script is
-    //! process-global: tests using it must be `#[serial]`.
+    //! `prompt_answer_text`, `pick_one` and `type_one` take their terminal state from the
+    //! guard and ask `Scripted`, which answers each prompt from a queue (one of yes/no
+    //! answers, one of typed texts, one of select answers), or from a closure that runs
+    //! while the question stands, counting and recording each prompt asked. The script
+    //! is process-global: tests using it must be `#[serial]`.
 
     use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
     use anyhow::Result;
@@ -404,6 +464,28 @@ pub(crate) mod prompt_script {
         *PICK_ANSWERS
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner()) = answers.to_vec();
+        guard
+    }
+
+    /// Forces a terminal on stdin and fills all three queues at once, for a verb that
+    /// asks confirms, text prompts and selects in one run; each queue is read front to
+    /// back and a prompt beyond its queue panics.
+    #[must_use]
+    pub fn install_answers(
+        confirms: &[bool],
+        texts: &[Option<&str>],
+        picks: &[PromptAnswer],
+    ) -> ScriptGuard {
+        let guard = install_with_state(TTY, confirms);
+        *TEXT_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = texts
+            .iter()
+            .map(|answer| answer.map(str::to_string))
+            .collect();
+        *PICK_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = picks.to_vec();
         guard
     }
 
