@@ -300,6 +300,7 @@ impl DetailPane {
     /// Opens the sections `previous` had open and scrolls to where it was,
     /// for a pane built again for the same row; a pane whose sections are
     /// headed or folded otherwise starts over.
+    ///
     /// The caller must pass a pane built for the same row: two rows whose
     /// panes share a shape would otherwise share their folds and scroll.
     pub(crate) fn resume_from(&mut self, previous: &DetailPane) {

@@ -449,7 +449,7 @@ mod tests {
     use super::super::super::{STRIP, Tab, fixtures, tone_style};
     use super::*;
     use crate::config::AppState;
-    use crate::prompt::ScriptedPrompter;
+    use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::repl::mesh::COMMANDS;
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
@@ -868,6 +868,46 @@ mod tests {
             let after = inbox.human_view();
             assert_eq!((after.shown, after.unseen), (2, 0), "{name}");
             assert_eq!(inbox.read_for_model().0.len(), 2, "{name}");
+        }
+    }
+
+    #[tokio::test]
+    async fn the_clear_asks_first_and_clears_only_on_a_yes() {
+        let view = fixtures::view();
+        let key = envoy_replied();
+        let target = Target {
+            key: Some(&key),
+            view: &view,
+            now: fixtures::now(),
+        };
+        let spec = actions().iter().find(|spec| spec.key == "x").unwrap();
+        let cases = [
+            ("no", 2, vec![PromptAnswer::Confirmed(false)], 2),
+            ("yes", 2, vec![PromptAnswer::Confirmed(true)], 0),
+            ("empty", 0, Vec::new(), 0),
+        ];
+        for (name, delivered, answers, shown) in cases {
+            let app = AppState::test_with(|_| {});
+            for id in ["m1", "m2"].into_iter().take(delivered) {
+                deliver_test_message(&app, id);
+            }
+            let inbox = app.mesh.peer_inbox();
+            let asks = answers.len();
+            let prompter = ScriptedPrompter::new(answers);
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &prompter,
+            };
+            let job = (spec.job)(&target).expect("the clear has a job");
+
+            let outcome = job(cx).await.unwrap();
+
+            assert!(!outcome.text.plain().is_empty(), "{name}");
+            assert!(outcome.warnings.is_empty(), "{name}");
+            assert_eq!(inbox.human_view().shown, shown, "{name}");
+            assert_eq!(prompter.requests().len(), asks, "{name}");
         }
     }
 
