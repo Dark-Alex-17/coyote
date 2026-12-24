@@ -14,7 +14,7 @@ use crate::worker_run::protocol::{self, InteractionPolicy, PROTOCOL_VERSION, Run
 
 use fancy_regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::error::Error;
 use std::fmt;
 
@@ -300,18 +300,18 @@ impl CompiledProfile {
         params: &ValidatedParams,
         builtins: &Builtins,
     ) -> Result<RunPlan, InvalidParams> {
-        let mut confined = HashMap::new();
+        let mut confined = BTreeMap::new();
         for schema in self.params.iter().filter(|schema| schema.path) {
             let name = &schema.descriptor.name;
             if let Some(Value::String(text)) = params.get(name) {
-                let wire = builtins
-                    .area
-                    .confine(text)
-                    .map_err(|_| InvalidParams::Rejected {
+                let wire = builtins.area.confine(text).map_err(|_| {
+                    debug!("Path param `{name}` is outside the work area");
+                    InvalidParams::Rejected {
                         param: name.clone(),
                         fault: ParamFault::OutsideWorkArea,
-                    })?;
-                confined.insert(name.as_str(), wire.segments().collect::<Vec<_>>().join("/"));
+                    }
+                })?;
+                confined.insert(name.clone(), wire.as_str().to_string());
             }
         }
         let text = |slot: &Slot| match slot {
@@ -350,6 +350,7 @@ impl CompiledProfile {
             session: builtins.session.clone(),
             interaction: InteractionPolicy::Deny,
             expires_at_secs: builtins.expires_at_secs,
+            path_params: confined,
         })
     }
 
@@ -2080,6 +2081,7 @@ mod tests {
                 session: SESSION.to_string(),
                 interaction: InteractionPolicy::Deny,
                 expires_at_secs: Some(1_700_000_000),
+                path_params: BTreeMap::new(),
             }
         );
         let wire = serde_json::to_value(&plan).unwrap();
@@ -2119,6 +2121,12 @@ mod tests {
         for value in accepted {
             let confined = area.confine(value).unwrap();
             let text = confined.segments().collect::<Vec<_>>().join("/");
+            assert_eq!(
+                render_with(&compiled, json!({ "x": value }), "", &area)
+                    .unwrap()
+                    .path_params,
+                BTreeMap::from([("x".to_string(), text.clone())])
+            );
             assert_eq!(
                 render_with(&compiled, json!({ "x": value }), "", &area)
                     .unwrap()

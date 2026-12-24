@@ -152,7 +152,13 @@ async fn async_main() -> Result<()> {
         if let Some(id) = worker_run.run_child_of {
             runs::exec::mark_run_child(id);
         }
-        mark_worker_run_stage(worker_run.invocation.stage);
+        mark_worker_run_stage(worker_run.invocation.stage());
+        if matches!(
+            worker_run.invocation,
+            worker_run::protocol::WorkerRunInvocation::Launch(_)
+        ) {
+            setup_logger(true)?;
+        }
         println!("{}", worker_run::run(&worker_run.invocation)?);
         return Ok(());
     }
