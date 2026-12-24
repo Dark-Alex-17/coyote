@@ -3,7 +3,7 @@
 //! here sends anything to anyone; the facts are copied out of the runtime, with at most one
 //! question to the local mesh service, and the rules are tested from literal facts.
 #![cfg_attr(
-    not(test),
+    any(not(test), not(unix)),
     expect(dead_code, reason = "the doctor verb is the first caller")
 )]
 
