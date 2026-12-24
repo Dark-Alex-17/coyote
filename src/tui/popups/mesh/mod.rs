@@ -1925,7 +1925,7 @@ mod tests {
     }
 
     #[test]
-    fn every_tab_but_the_inbox_and_contacts_keeps_the_on_mesh_hints() {
+    fn only_inbox_sent_and_contacts_have_hints_of_their_own() {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
