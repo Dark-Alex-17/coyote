@@ -6371,12 +6371,26 @@ fn result_lines_at_a_cold_prompt_say_session_not_this_node_or_destination() {
 const HELP_BANNED_WORDS: [&str; 5] = ["this node", "identity", "destination", "instance", "knock"];
 
 /// The groups and the verbs each lists, as the Mesh-Commands wiki table names them.
-const MESH_GROUPS: [(&str, &[&str]); 6] = [
+const MESH_GROUPS: [(&str, &[&str]); 7] = [
     ("people", &["list", "name", "info", "status"]),
     (
         "access",
         &[
             "trust", "revoke", "block", "unblock", "forget", "requests", "ask",
+        ],
+    ),
+    (
+        "steering",
+        &[
+            "grant",
+            "revoke",
+            "exclude",
+            "include",
+            "list",
+            "log",
+            "on",
+            "off",
+            "autonomous",
         ],
     ),
     (
