@@ -507,6 +507,92 @@ pub(super) fn note_recently_seen(
     outcome
 }
 
+/// How the last direct request to a session failed on the far side of this session's own
+/// connection to the mesh.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FailedContact {
+    /// The request went out, or a connection came up, and no answer came back.
+    NoAnswer,
+    /// No connection to the session came up.
+    NoConnection,
+    /// The session declined to serve this one.
+    Refused,
+    /// The session refused this session's protocol version.
+    VersionRefused,
+}
+
+impl FailedContact {
+    /// `None` for an error that says nothing about the other session: this side's own
+    /// limits and stops, and a refusal that faults what was sent rather than who sent it.
+    pub(crate) fn of(err: &RequestError) -> Option<Self> {
+        match err {
+            RequestError::LinkActivationTimeout { .. } | RequestError::LinkNotOpened(_) => {
+                Some(Self::NoConnection)
+            }
+            RequestError::Timeout { .. }
+            | RequestError::LateLinkUnanswered { .. }
+            | RequestError::IdentifyTimeout { .. }
+            | RequestError::ResponseIncomplete { .. }
+            | RequestError::RequestIncomplete { .. }
+            | RequestError::LinkFailed(_)
+            | RequestError::LinkDropped
+            | RequestError::LinkClosed => Some(Self::NoAnswer),
+            RequestError::Refused(code) if code.declines_the_requester() => Some(Self::Refused),
+            RequestError::UnsupportedVersion { .. } => Some(Self::VersionRefused),
+            RequestError::Refused(_)
+            | RequestError::LocalTimeout { .. }
+            | RequestError::Oversize { .. }
+            | RequestError::ResponseOversize { .. }
+            | RequestError::Decode(_)
+            | RequestError::Send(_)
+            | RequestError::NotRunning
+            | RequestError::Shutdown => None,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LastFailure {
+    pub kind: FailedContact,
+    pub at: SystemTime,
+}
+
+/// The last failed direct request to each session in this run, cleared by the next one
+/// that is answered. Held in memory only, and kept to the sessions the peer table holds.
+#[derive(Default)]
+pub(crate) struct LastFailures(parking_lot::Mutex<HashMap<String, LastFailure>>);
+
+impl LastFailures {
+    /// An answer clears `dest_hex`'s record; a failure that says something about the
+    /// other session replaces it; any other failure leaves it as it was.
+    pub(super) fn note(
+        &self,
+        dest_hex: &str,
+        outcome: &Result<rmpv::Value, RequestError>,
+        now: SystemTime,
+    ) {
+        let mut failures = self.0.lock();
+        match outcome {
+            Ok(_) => {
+                failures.remove(dest_hex);
+            }
+            Err(err) => {
+                if let Some(kind) = FailedContact::of(err) {
+                    failures.insert(dest_hex.to_string(), LastFailure { kind, at: now });
+                }
+            }
+        }
+    }
+
+    pub(crate) fn get(&self, dest_hex: &str) -> Option<LastFailure> {
+        self.0.lock().get(dest_hex).copied()
+    }
+
+    pub(super) fn prune(&self, keep: impl Fn(&str) -> bool) {
+        self.0.lock().retain(|destination, _| keep(destination));
+    }
+}
+
 pub(super) async fn receive_announces(
     mut announces: broadcast::Receiver<AnnounceEvent>,
     peers: Arc<PeerTable>,
@@ -627,6 +713,108 @@ pub(super) async fn announce_periodically(runtime: Weak<MeshRuntime>, cancel: Ca
 mod tests {
     use super::*;
     use rns_transport::rand_core::OsRng;
+
+    #[test]
+    fn a_failed_contact_is_read_only_from_errors_about_the_other_session() {
+        let after = Duration::from_secs(5);
+        let path = || "/status".to_string();
+        for (err, kind) in [
+            (
+                RequestError::LinkActivationTimeout {
+                    path: path(),
+                    after,
+                    recently_seen: false,
+                    retried_to: None,
+                },
+                Some(FailedContact::NoConnection),
+            ),
+            (
+                RequestError::LinkNotOpened("no path".into()),
+                Some(FailedContact::NoConnection),
+            ),
+            (
+                RequestError::Timeout {
+                    path: path(),
+                    after,
+                },
+                Some(FailedContact::NoAnswer),
+            ),
+            (RequestError::LinkDropped, Some(FailedContact::NoAnswer)),
+            (RequestError::LinkClosed, Some(FailedContact::NoAnswer)),
+            (
+                RequestError::Refused(RefusalCode::NoAccess),
+                Some(FailedContact::Refused),
+            ),
+            (
+                RequestError::Refused(RefusalCode::NoIdentity),
+                Some(FailedContact::Refused),
+            ),
+            (
+                RequestError::UnsupportedVersion {
+                    found: Some(1),
+                    min: 2,
+                    max: 3,
+                },
+                Some(FailedContact::VersionRefused),
+            ),
+            (RequestError::Refused(RefusalCode::Throttled), None),
+            (
+                RequestError::LocalTimeout {
+                    path: path(),
+                    after,
+                },
+                None,
+            ),
+            (RequestError::Oversize { len: 9, max: 8 }, None),
+            (RequestError::Send("busy".into()), None),
+            (RequestError::NotRunning, None),
+            (RequestError::Shutdown, None),
+        ] {
+            assert_eq!(FailedContact::of(&err), kind, "{err:?}");
+        }
+    }
+
+    #[test]
+    fn an_answer_clears_the_last_failure_and_an_error_about_this_side_keeps_it() {
+        let failures = LastFailures::default();
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        let later = t0 + Duration::from_secs(60);
+        failures.note("aa", &Err(RequestError::LinkNotOpened("x".into())), t0);
+        assert_eq!(
+            failures.get("aa"),
+            Some(LastFailure {
+                kind: FailedContact::NoConnection,
+                at: t0
+            })
+        );
+
+        failures.note("aa", &Err(RequestError::Shutdown), later);
+        assert_eq!(failures.get("aa").map(|failure| failure.at), Some(t0));
+
+        failures.note("aa", &Err(RequestError::LinkClosed), later);
+        assert_eq!(
+            failures.get("aa"),
+            Some(LastFailure {
+                kind: FailedContact::NoAnswer,
+                at: later
+            })
+        );
+
+        failures.note("aa", &Ok(rmpv::Value::Nil), later);
+        assert_eq!(failures.get("aa"), None);
+    }
+
+    #[test]
+    fn pruning_keeps_only_the_sessions_asked_for() {
+        let failures = LastFailures::default();
+        let now = SystemTime::UNIX_EPOCH;
+        for destination in ["aa", "bb"] {
+            failures.note(destination, &Err(RequestError::LinkDropped), now);
+        }
+        failures.prune(|destination| destination == "bb");
+        assert_eq!(failures.get("aa"), None);
+        assert!(failures.get("bb").is_some());
+    }
 
     #[test]
     fn peer_discovered_throttle_forgets_stale_destinations_and_caps_its_map() {

@@ -26,6 +26,7 @@ pub(crate) mod idle;
 pub(crate) mod inbox;
 mod instances;
 pub(crate) mod invite;
+pub(crate) mod invites;
 mod jsonl;
 pub(crate) mod knock;
 pub(crate) mod knocks;

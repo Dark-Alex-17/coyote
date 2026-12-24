@@ -198,10 +198,6 @@ pub(crate) struct Pick<'a> {
 /// failing prompter are errors, so the command stops. With no terminal on stdin the
 /// verb's usage is printed and nothing is asked, which keeps a script that leaves the
 /// argument off seeing what it always saw.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the first picker verb calls it")
-)]
 pub(crate) fn pick_one(prompter: &dyn Prompter, pick: Pick<'_>) -> Result<Option<String>> {
     #[cfg(test)]
     if prompt_script::forced_tty().is_some() {
@@ -212,6 +208,15 @@ pub(crate) fn pick_one(prompter: &dyn Prompter, pick: Pick<'_>) -> Result<Option
         return picked(answer, &pick.options);
     }
     pick_on_terminal(pick)
+}
+
+/// Whether a `.mesh` verb can ask at all: the full-screen UI, or a terminal on stdin.
+pub(super) fn can_ask() -> bool {
+    #[cfg(test)]
+    if let Some(forced_tty) = prompt_script::forced_tty() {
+        return forced_tty;
+    }
+    crate::tui::active() || (!cfg!(test) && std::io::stdin().is_terminal())
 }
 
 fn pick_on_terminal(pick: Pick<'_>) -> Result<Option<String>> {
