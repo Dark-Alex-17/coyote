@@ -1,11 +1,11 @@
 //! The Requests tab: the contact and access requests waiting on the user.
 
 use super::super::actions::{ActionSpec, Target};
-use super::super::dialogs::{OpenModal, answer};
+use super::super::dialogs::answer;
 use super::super::glyphs;
 use super::super::tree::{Item, RowKey, Tone, printable};
 use super::super::view::{MeshView, RequestKind};
-use super::{Rows, TabSpec};
+use super::{Enter, Rows, TabSpec};
 
 pub(super) static SPEC: TabSpec = TabSpec {
     actions,
@@ -44,10 +44,10 @@ pub(super) fn items(view: &MeshView) -> Vec<Item> {
 }
 
 /// Enter on a question the user's envoy passed on opens the dialog that answers it.
-pub(super) fn on_enter(target: &Target<'_>) -> Option<OpenModal> {
+pub(super) fn on_enter(target: &Target<'_>) -> Option<Enter> {
     let Some(RowKey::Request(key)) = target.key else {
         return None;
     };
     let request = target.view.request(key)?;
-    matches!(request.kind, RequestKind::Question { .. }).then(|| answer::open(target))
+    matches!(request.kind, RequestKind::Question { .. }).then(|| Enter::Modal(answer::open(target)))
 }

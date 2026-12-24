@@ -1,8 +1,8 @@
 //! The Contacts tab: the people the user knows, by how far they are trusted,
 //! each session's status card, and the sessions whose cards the user pinned.
 
+use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
-use super::super::tone_style;
 use super::super::tree::{self, PeopleOptions, RowKey, Segment, Tone, Tree, printable};
 use super::super::view::{
     Activity, Card, MeshView, Person, Presence, Session, SessionId, Standing,
@@ -18,14 +18,15 @@ use crate::repl::mesh::{
     trust_user_confirm, trust_user_core, untrust_user_confirm, untrust_user_core,
 };
 use crate::tui::popups::kit::detail::{DetailPane, Section};
+use crate::tui::popups::kit::frame::HintLadder;
 use crate::tui::popups::run::core_job;
 use crate::tui::popups::{PopupCx, PopupOutcome};
-use crate::tui::theme::Theme;
 use anyhow::{Result, anyhow};
 #[cfg(not(test))]
 use chrono::Local;
 use chrono::{DateTime, FixedOffset, Utc};
 use log::debug;
+use ratatui::style::{Modifier, Style};
 use ratatui::text::Span;
 use std::collections::HashSet;
 use std::future::Future;
@@ -50,6 +51,7 @@ const MENU_TITLE: &str = "actions";
 pub(super) static SPEC: TabSpec = TabSpec {
     actions,
     rows: Rows::Tree(rows),
+    hints: HINTS,
     detail,
     on_tick,
     menu: Some(MenuSpec {
@@ -60,6 +62,21 @@ pub(super) static SPEC: TabSpec = TabSpec {
     folded: &[RowKey::Group(Standing::Blocked)],
     ..TabSpec::EMPTY
 };
+
+const HINTS: HintLadder = &[
+    &[
+        "Tab next tab",
+        MOVE,
+        "Enter card",
+        "n message",
+        "t trust",
+        "r rename",
+        "Space actions",
+        "? keys",
+        "Esc close",
+    ],
+    &["Tab next tab", "Enter card", "Space actions", "Esc close"],
+];
 
 static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
@@ -596,43 +613,57 @@ where
     Ok(said_nothing())
 }
 
-fn detail(view: &MeshView, key: &RowKey, now: SystemTime, theme: &Theme) -> Option<DetailPane> {
-    match key {
+fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPane> {
+    let view = target.view;
+    match target.key? {
         RowKey::Session(id) => {
             let (person, session) = find_session(view, id)?;
-            Some(card_pane(view, person, session, now, theme))
+            Some(card_pane(view, person, session, target.now, tone))
         }
         RowKey::User { id, .. } => {
             let person = view.people.iter().find(|person| person.id == *id)?;
-            Some(DetailPane::new(format!(
-                "{TITLE_MARK} {}",
-                printable(&person.name)
-            )))
+            let pane = DetailPane::new(format!("{TITLE_MARK} {}", printable(&person.name))).ruled();
+            let online = person
+                .sessions
+                .iter()
+                .any(|session| session.presence == Presence::Online);
+            Some(if online {
+                pane.title_style(
+                    tone(Tone::Presence(Presence::Online)).add_modifier(Modifier::BOLD),
+                )
+            } else {
+                pane
+            })
         }
         _ => None,
     }
 }
 
 /// A session's last card, how it stands with the user and when it was last
-/// heard, and whether it is pinned; only what the mesh holds is shown.
+/// heard, and whether it is pinned; only what the mesh holds is shown. The
+/// title takes the session's presence colour.
 fn card_pane(
     view: &MeshView,
     person: &Person,
     session: &Session,
     now: SystemTime,
-    theme: &Theme,
+    tone: &dyn Fn(Tone) -> Style,
 ) -> DetailPane {
+    let pinned = is_pinned(view, &session.id);
     let mut pane = DetailPane::new(format!(
         "{TITLE_MARK} {} ({})",
         printable(&session.name),
         printable(&person.name)
-    ));
-    let mut fields = Section::new("Session");
+    ))
+    .ruled()
+    .title_style(tone(Tone::Presence(session.presence)).add_modifier(Modifier::BOLD))
+    .footer(card_footer(session, pinned));
+    let mut fields = Section::new("");
     if let Some(card) = &session.card {
         if let Some(served) = card.served_at {
             pane = pane.status(Span::styled(
                 format!("card is {} old", elapsed(served, now)),
-                tone_style(Tone::Faded, theme),
+                tone(Tone::Faded),
             ));
         }
         fields = card_fields(fields, card);
@@ -644,17 +675,30 @@ fn card_pane(
     pane = pane.section(fields);
     if let Some(refusal) = &view.pins_refusal {
         pane = pane.section(
-            Section::new("Pins")
+            Section::new("")
+                .rule()
                 .text(PINS_UNREADABLE)
                 .text(printable(refusal)),
         );
-    } else if is_pinned(view, &session.id) {
-        pane = pane.section(
-            Section::new("Pinned")
-                .text("Refreshed every few minutes while this screen is open; s fetches it now."),
-        );
+    } else if pinned {
+        pane = pane.section(Section::new("").rule().text(
+            "Pinned: refreshed every few minutes while this screen is open; s fetches it now.",
+        ));
     }
     pane
+}
+
+/// The keys that act on the card's session, as the pane's footer names them.
+fn card_footer(session: &Session, pinned: bool) -> &'static [&'static str] {
+    if session.presence == Presence::ThisSession {
+        return &[];
+    }
+    match (session.standing == Standing::Me, pinned) {
+        (false, false) => &["s refresh", "p pin", "n message", "r rename"],
+        (false, true) => &["s refresh", "p unpin", "n message", "r rename"],
+        (true, false) => &["s refresh", "p pin", "n message"],
+        (true, true) => &["s refresh", "p unpin", "n message"],
+    }
 }
 
 fn card_fields(mut fields: Section, card: &Card) -> Section {
@@ -938,7 +982,9 @@ mod tests {
         let mut harness = on_contacts(120, 36, unreadable_view());
         select(state_of(&mut harness), &session_key("ephemeris"));
         let screen = harness.draw();
-        assert_eq!(screen.matches(PINS_UNREADABLE).count(), 1, "{screen}");
+        let notice = "The pin file could not be read";
+        assert!(PINS_UNREADABLE.starts_with(notice));
+        assert_eq!(screen.matches(notice).count(), 1, "{screen}");
         assert!(matches!(
             on_tick(&unreadable_view(), &CX),
             PopupOutcome::None
@@ -1104,6 +1150,7 @@ mod tests {
                 "b" => {
                     assert!(matches!(outcome, PopupOutcome::None));
                     assert!(state.modal.is_some(), "{key} asks nothing first");
+                    state.on_key(PopupKey::Up, &CX);
                     assert!(matches!(
                         state.on_key(PopupKey::Enter, &CX),
                         PopupOutcome::Leave(_)
@@ -1122,6 +1169,34 @@ mod tests {
             key: Some(row),
             view: &state.view.as_ref().unwrap().view,
             now: fixtures::now(),
+        }
+    }
+
+    /// Each key a card's footer names, pressed on that card's session.
+    #[test]
+    fn every_key_a_cards_footer_names_does_what_it_says() {
+        let cards = [
+            (fixtures::view(), "ephemeris"),
+            (pinned_view(&["ephemeris"]), "ephemeris"),
+            (fixtures::view(), "docs-rewrite"),
+            (fixtures::view(), "parser-fix"),
+        ];
+        for (view, name) in cards {
+            let row = session_key(name);
+            let (_, session) = find_session(&view, &session_id(name)).unwrap();
+            let footer = card_footer(session, is_pinned(&view, &session.id));
+            assert_eq!(footer.is_empty(), name == "parser-fix", "{name}");
+            for entry in footer {
+                let mut state = contacts(view.clone());
+                select(&mut state, &row);
+                let c = entry.chars().next().unwrap();
+                match state.on_key(PopupKey::Act(c), &CX) {
+                    PopupOutcome::Leave(_) => assert_eq!(c, 'n', "{entry} on {name}"),
+                    outcome => {
+                        core_of(outcome);
+                    }
+                }
+            }
         }
     }
 

@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/mesh/dialogs/confirm.rs
+expression: "token_screen(&mut harness, 120, 36)"
+---
+a tttt ttt tttttt ttttt ttttttttttttt                                                                                   
+ a ???? aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa ff fff ffff ff ffffffffff a 
+ta  fffff oo   ffffffff oo   tttttttt   fffff   ff                                                                    a 
+ appppppppppppppppppppppppppaaaaaaaaaappppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
+ta ffffff                                        f ffffff f  g gggg                                                   a 
+taaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaafpppppppppppppppppppppppppppppppppppppppppppppppppppppppppppa 
+ta a aa fff          r rrr rrrrr rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr                   a 
+ a     a tttttttttt  r                                                                            r                   a 
+ a     g ttttttttttt r pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp r                   a 
+ a g ggggggg fff     r ???????                                                                    r                   a 
+taa  f tttt ffffffff r tttttttttt tttt tttttttttt ttttttt                                         r                   a 
+ a       g ttttttttt r   tttttt ttttt ttttttt tt tttt tttttt tttttttttt ttttttt                   r                   a 
+ a       s tttttt ff r   ttttttt t tttttttt tt tt ttttttt                                         r                   a 
+ a   f ttt ffffffff  r                                                                            r                   a 
+ a       f tttttt ff r ttttttt tttttttt tt ttttt tt tttt tttt ttttt tttttt tttttt tttt tttt       r                   a 
+ a s sssss fff       r ttttttttt ttttttttttttttt                                                  r                   a 
+ a   f tt ffffffff   r pppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppppp r                   a 
+ a       g ttttttttt r tttt ???????????????   ttttttttttt?                                        r                   a 
+ a f fffffffff fff   r ffff ff fffff ffffff ffffff ffff ffff                                      r                   a 
+ a   f tttttttt      r                                                                            r                   a 
+ a       g tttttttt  r ????? fffffff fffff ff ffffffff  ??? ffffff rrrrrrrrrrrrrrrrrrrrrrrrrrrrrrrr                   a 
+ a r rrrrrrr fff                                          f                                                           a 
+ a                                                        f                                                           a 
+ a                                                        f                                                           a 
+ a                                                        f                                                           a 
+ a                                                        f                                                           a 
+ a ??? ffff fff  ?? ffff  ????? ffff  ? fffffff  ? fffff  ? ffffff  ????? fffffff  ? ffff  ??? fffff aaaaaaaaaaaaaaaaaa 
+                                                                                                                        
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+????? f fffff ffff  ? f ffff  ????? f fffffffffffff                                                                     
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaa aaaa 
+ ffff f ffffff ff f fffffffff fffff fffff                                                                               
+                                                                                                                        
+                                                                                                                        
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+????????????????? ? ?? ??????? ? ?????? ? ? ???? ?

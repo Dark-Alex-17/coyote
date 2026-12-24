@@ -313,3 +313,35 @@ fn a_no_a_cancel_or_an_empty_token_runs_nothing() {
         assert!(outcome.warnings.is_empty(), "{answer:?}");
     }
 }
+
+#[test]
+fn only_a_typed_confirmation_asks_for_text_and_none_defaults_to_a_change() {
+    let yes_no = Confirm::YesNo("Go?".into()).prompt_request();
+    assert_eq!(yes_no.action, PromptAction::Confirm);
+    assert_eq!(yes_no.default, Some(serde_json::json!(false)));
+    assert!(yes_no.options.is_empty());
+    assert!(!yes_no.closed);
+
+    let preview = preview("abc").prompt_request();
+    assert_eq!(preview.action, PromptAction::Confirm);
+    assert_eq!(preview.default, Some(serde_json::json!(false)));
+    assert_eq!(preview.options, vec!["abc".to_string()]);
+    assert!(preview.closed);
+
+    let typed = typed("abc").prompt_request();
+    assert_eq!(typed.action, PromptAction::Input);
+    assert_eq!(typed.default, None);
+    assert_eq!(typed.options, vec!["abc".to_string()]);
+    assert!(typed.closed);
+}
+
+#[test]
+fn a_yes_to_a_preview_runs_the_core_with_its_own_token_and_a_no_runs_nothing() {
+    let (ran, outcome) = confirmed_with(preview("abc"), vec![PromptAnswer::Confirmed(true)]);
+    assert_eq!(token_of(ran), Some(Some("abc".to_string())));
+    assert_eq!(outcome.text.plain(), "ran");
+
+    let (ran, outcome) = confirmed_with(preview("abc"), vec![PromptAnswer::Confirmed(false)]);
+    assert!(ran.is_none());
+    assert_eq!(outcome.text, nothing_changed().text);
+}
