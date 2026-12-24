@@ -9927,7 +9927,7 @@ mod mesh_docs {
             (
                 "pending_entry",
                 "the_pending_lists_section_shows_the_block_shape_render_pending_prints",
-                "\" {} {age}{expires}{PENDING_ID_LEAD}\", row.when_label",
+                "\" {} {age}{expires}{steer}{PENDING_ID_LEAD}\", row.when_label",
             ),
             (
                 "asked_by",
@@ -11210,7 +11210,7 @@ mod mesh_docs {
                 "help_pointer(\"messaging\", \"the states of a question\")",
             ],
         );
-        let entry = fn_body("src/repl/mesh.rs", "pending_entry");
+        let entry = fn_body("src/repl/mesh/messaging.rs", "pending_entry");
         assert_in_squeezed_source_order(
             "pending_entry",
             &entry,

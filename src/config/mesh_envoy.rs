@@ -5978,11 +5978,17 @@ mod tests {
 
         let closed = app.mesh.close_inbound(id, by).unwrap();
         assert!(runner.answer_closed(closed, "yes, tidy it").is_ok());
-        wait_until("the steer to be logged", || !review_records(&app).is_empty()).await;
+        wait_until("the steer to be logged", || {
+            !review_records(&app).is_empty()
+        })
+        .await;
         runner.stop().await;
 
         let heard = link.heard_for(id);
-        assert!(heard.iter().any(|m| m.content == "yes, tidy it"), "{heard:?}");
+        assert!(
+            heard.iter().any(|m| m.content == "yes, tidy it"),
+            "{heard:?}"
+        );
         let records = review_records(&app);
         assert_eq!(records.len(), 1, "{records:?}");
         assert_eq!(records[0].handle, handle);

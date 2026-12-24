@@ -447,7 +447,13 @@ mod tests {
                     "message": "`q-1` was already answered by your user, so nothing more was sent.",
                 })
             );
-            assert!(!lost["message"].as_str().unwrap().chars().any(char::is_control));
+            assert!(
+                !lost["message"]
+                    .as_str()
+                    .unwrap()
+                    .chars()
+                    .any(char::is_control)
+            );
             let replies = stub.seen();
             assert_eq!(replies.len(), 1, "{replies:?}");
             stop(&slot, stub, started).await;
