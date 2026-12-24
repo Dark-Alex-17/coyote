@@ -192,6 +192,7 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
             &kit_path,
             &discovered,
             generated.as_ref().map(|kit| kit.dir.as_path()),
+            Path::new("."),
         )?;
         persist_mixin_hash(&name, mixin_yaml);
         if !fresh {
@@ -204,7 +205,7 @@ pub fn launch(invocation: SandboxInvocation) -> Result<i32> {
             if let ConfigOverride::Unavailable(warning) = &config_override {
                 eprintln!("{warning}");
             }
-            let copied = copy_host_files(&name, config_override.content())?;
+            let copied = copy_host_files(&name, config_override.content(), CopyPolicy::Full)?;
             if let Some(warning) =
                 post_copy_warning(&name, &config_dir, &mesh_plan, &copied.config_override)
             {
@@ -1431,9 +1432,10 @@ fn create_sandbox(
     kit_path: &Path,
     kits: &[DiscoveredKit],
     credentials_kit: Option<&Path>,
+    workspace: &Path,
 ) -> Result<()> {
     info!("Creating sandbox '{name}'");
-    let args = build_create_args(name, kit_path, kits, credentials_kit)?;
+    let args = build_create_args(name, kit_path, kits, credentials_kit, workspace)?;
     debug!("sbx {}", args.join(" "));
     let status = setup_command(&args)
         .status()
@@ -1451,6 +1453,7 @@ fn build_create_args(
     kit_path: &Path,
     kits: &[DiscoveredKit],
     credentials_kit: Option<&Path>,
+    workspace: &Path,
 ) -> Result<Vec<String>> {
     let kit_str = kit_path
         .to_str()
@@ -1482,7 +1485,10 @@ fn build_create_args(
         args.push(cred_str);
     }
 
-    args.push(".".to_string());
+    let workspace_str = workspace
+        .to_str()
+        .ok_or_else(|| anyhow!("Workspace path is not valid UTF-8: {}", workspace.display()))?;
+    args.push(workspace_str.to_string());
 
     Ok(args)
 }
@@ -1618,6 +1624,11 @@ fn copy_source(
 /// Writes `content` as an owner-only config.yaml in a fresh dir under `temp_root`. The
 /// file keeps that name because `sbx cp` copies it into a directory.
 fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
+    stage_config_in(create_staging_dir(temp_root)?, content)
+}
+
+/// A fresh owner-only dir under `temp_root`.
+fn create_staging_dir(temp_root: &Path) -> Result<StagedDir> {
     let dir = temp_root.join(format!(
         "coyote-sandbox-config-{}-{}",
         std::process::id(),
@@ -1631,7 +1642,7 @@ fn stage_config(content: &str, temp_root: &Path) -> Result<StagedDir> {
     builder
         .create(&dir)
         .with_context(|| format!("Failed to create {}", dir.display()))?;
-    stage_config_in(StagedDir(dir), content)
+    Ok(StagedDir(dir))
 }
 
 fn stage_config_in(staged: StagedDir, content: &str) -> Result<StagedDir> {
@@ -1641,21 +1652,125 @@ fn stage_config_in(staged: StagedDir, content: &str) -> Result<StagedDir> {
     Ok(staged)
 }
 
-/// Passes each entry of `config_dir` except the vault data file to `copy`, with a
-/// staged `config_override` standing in for config.yaml.
+/// Matches the private `SESSIONS_DIR_NAME` in the config module.
+const AGENT_SESSIONS_DIR_NAME: &str = "sessions";
+
+/// Copies the config-dir dir `dir` into a fresh dir under `temp_root`, under the same
+/// name so `sbx cp` lands it in the same place. With `skip_sessions` each agent's
+/// session history is left out.
+fn stage_dir(dir: &Path, skip_sessions: bool, temp_root: &Path) -> Result<StagedDir> {
+    let Some(name) = dir.file_name() else {
+        bail!("No file name in {}", dir.display());
+    };
+    let staged = create_staging_dir(temp_root)?;
+    copy_plain_tree(dir, &staged.0.join(name), skip_sessions, 0)
+        .with_context(|| format!("Failed to stage {}", dir.display()))?;
+    Ok(staged)
+}
+
+/// Copies `src` to the new dir `dest`, skipping anything that is not a plain file or
+/// dir, so no symlink is followed. With `skip_sessions`, `<agent>/sessions` dirs (found
+/// at `depth` 1) are skipped too.
+fn copy_plain_tree(src: &Path, dest: &Path, skip_sessions: bool, depth: usize) -> Result<()> {
+    fs::create_dir(dest).with_context(|| format!("Failed to create {}", dest.display()))?;
+    for entry in fs::read_dir(src).with_context(|| format!("Failed to read {}", src.display()))? {
+        let entry = entry?;
+        let from = entry.path();
+        let to = dest.join(entry.file_name());
+        let file_type = entry.file_type()?;
+        if file_type.is_dir() {
+            if skip_sessions && depth == 1 && entry.file_name() == AGENT_SESSIONS_DIR_NAME {
+                continue;
+            }
+            copy_plain_tree(&from, &to, skip_sessions, depth + 1)?;
+        } else if file_type.is_file() {
+            fs::copy(&from, &to).with_context(|| format!("Failed to copy {}", from.display()))?;
+        } else {
+            debug!("Not copying {} into a worker run sandbox", from.display());
+        }
+    }
+    Ok(())
+}
+
+/// Which host files a new sandbox gets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CopyPolicy {
+    /// The whole config dir except the vault data file, plus the OAuth token files.
+    Full,
+    /// Only config.yaml and the `WORKER_RUN_DIRS`, so the box gets no mesh state, vault
+    /// data or OAuth tokens.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the worker box path")
+    )]
+    WorkerRun,
+}
+
+const AGENTS_DIR_NAME: &str = "agents";
+
+const WORKER_RUN_DIRS: [&str; 4] = [AGENTS_DIR_NAME, "roles", "functions", "skills"];
+
+impl CopyPolicy {
+    fn sends(&self, name: &OsStr) -> bool {
+        match self {
+            Self::Full => name != VAULT_DATA_FILE_NAME,
+            Self::WorkerRun => {
+                name == CONFIG_FILE_NAME || WORKER_RUN_DIRS.iter().any(|&dir| name == dir)
+            }
+        }
+    }
+
+    fn copies_oauth_tokens(self) -> bool {
+        self == Self::Full
+    }
+}
+
+/// Passes each entry of `config_dir` that `policy` sends to `copy`, with a staged
+/// `config_override` standing in for config.yaml. Under `WorkerRun` everything is
+/// staged before anything is sent, and a missing override, a missing config.yaml or a
+/// staging failure is an error rather than a reason to send the host file.
 fn copy_config_entries(
     config_dir: &Path,
     config_override: Option<&str>,
+    policy: CopyPolicy,
     temp_root: &Path,
     mut copy: impl FnMut(&Path) -> Result<()>,
 ) -> Result<OverrideOutcome> {
+    if matches!(policy, CopyPolicy::WorkerRun) {
+        let Some(content) = config_override else {
+            bail!(
+                "A worker run sandbox needs its rewritten config.yaml, but none was given; nothing was copied"
+            );
+        };
+        let host_config = config_dir.join(CONFIG_FILE_NAME);
+        if !host_config.is_file() {
+            bail!(
+                "A worker run sandbox needs {} to replace, but there is none; nothing was copied",
+                host_config.display()
+            );
+        }
+        let mut sources = Vec::new();
+        for entry in fs::read_dir(config_dir)
+            .with_context(|| format!("Failed to read {}", config_dir.display()))?
+        {
+            let path = entry?.path();
+            if path.file_name().is_some_and(|n| policy.sends(n)) {
+                sources.extend(worker_run_source(&path, content, temp_root)?);
+            }
+        }
+        for source in &sources {
+            copy(&source.path)?;
+        }
+        return Ok(OverrideOutcome::Applied);
+    }
+
     let mut override_outcome = missing_unless_sent(config_override);
     for entry in fs::read_dir(config_dir)
         .with_context(|| format!("Failed to read {}", config_dir.display()))?
     {
         let entry = entry?;
         let path = entry.path();
-        if path.file_name().is_some_and(|n| n == VAULT_DATA_FILE_NAME) {
+        if !path.file_name().is_some_and(|n| policy.sends(n)) {
             continue;
         }
         let (source, outcome) = copy_source(&path, config_override, temp_root);
@@ -1667,6 +1782,31 @@ fn copy_config_entries(
     Ok(override_outcome)
 }
 
+/// What a worker run sandbox gets for the config-dir entry `path`: `content` staged as
+/// config.yaml, a staged copy of a dir (the agents dir without session history), or
+/// nothing for an entry that is a symlink or not a dir.
+fn worker_run_source(path: &Path, content: &str, temp_root: &Path) -> Result<Option<CopySource>> {
+    let Some(name) = path.file_name() else {
+        bail!("No file name in {}", path.display());
+    };
+    let staged = if name == CONFIG_FILE_NAME {
+        stage_config(content, temp_root)
+            .context("Failed to stage the worker run config.yaml; nothing was copied")?
+    } else if fs::symlink_metadata(path)
+        .with_context(|| format!("Failed to inspect {}", path.display()))?
+        .is_dir()
+    {
+        stage_dir(path, name == AGENTS_DIR_NAME, temp_root)?
+    } else {
+        debug!("Not copying {} into a worker run sandbox", path.display());
+        return Ok(None);
+    };
+    Ok(Some(CopySource {
+        path: staged.0.join(name),
+        _staged: Some(staged),
+    }))
+}
+
 /// The outcome before any config.yaml has been sent with `config_override`.
 fn missing_unless_sent(config_override: Option<&str>) -> OverrideOutcome {
     match config_override {
@@ -1675,7 +1815,11 @@ fn missing_unless_sent(config_override: Option<&str>) -> OverrideOutcome {
     }
 }
 
-fn copy_host_files(name: &str, config_override: Option<&str>) -> Result<CopyOutcome> {
+fn copy_host_files(
+    name: &str,
+    config_override: Option<&str>,
+    policy: CopyPolicy,
+) -> Result<CopyOutcome> {
     let config_dir = paths::config_dir();
     let mut config_override_outcome = missing_unless_sent(config_override);
 
@@ -1683,10 +1827,13 @@ fn copy_host_files(name: &str, config_override: Option<&str>) -> Result<CopyOutc
         let sandbox_config_dir = "/home/agent/.config/coyote";
         ensure_sandbox_dir(name, sandbox_config_dir)?;
         let dest = format!("{name}:{sandbox_config_dir}/");
-        config_override_outcome =
-            copy_config_entries(&config_dir, config_override, &env::temp_dir(), |path| {
-                sbx_cp(&path.display().to_string(), &dest)
-            })?;
+        config_override_outcome = copy_config_entries(
+            &config_dir,
+            config_override,
+            policy,
+            &env::temp_dir(),
+            |path| sbx_cp(&path.display().to_string(), &dest),
+        )?;
         chown_agent_recursive(name, sandbox_config_dir)?;
     } else {
         debug!(
@@ -1696,7 +1843,9 @@ fn copy_host_files(name: &str, config_override: Option<&str>) -> Result<CopyOutc
     }
 
     let oauth_tokens_dir = paths::oauth_tokens_dir();
-    if oauth_tokens_dir.exists() {
+    if !policy.copies_oauth_tokens() {
+        debug!("Skipping OAuth token copy for a worker run sandbox");
+    } else if oauth_tokens_dir.exists() {
         let sandbox_cache_dir = "/home/agent/.cache";
         let sandbox_oauth_dir = "/home/agent/.cache/coyote/oauth";
         ensure_sandbox_dir(name, sandbox_oauth_dir)?;
@@ -2815,22 +2964,28 @@ SCOPE      TYPE      NAME                      SECRET
         let content = "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n";
         let mut sent = Vec::new();
 
-        let outcome = copy_config_entries(&host_dir, Some(content), &temp_root, |path| {
-            if path.starts_with(&temp_root) {
-                assert_eq!(path.file_name().unwrap(), CONFIG_FILE_NAME);
-                assert_eq!(fs::read_to_string(path).unwrap(), content);
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let mode = fs::metadata(path).unwrap().permissions().mode();
-                    assert_eq!(mode & 0o777, 0o600);
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some(content),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                if path.starts_with(&temp_root) {
+                    assert_eq!(path.file_name().unwrap(), CONFIG_FILE_NAME);
+                    assert_eq!(fs::read_to_string(path).unwrap(), content);
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let mode = fs::metadata(path).unwrap().permissions().mode();
+                        assert_eq!(mode & 0o777, 0o600);
+                    }
+                    sent.push(PathBuf::from("<staged>"));
+                } else {
+                    sent.push(path.to_path_buf());
                 }
-                sent.push(PathBuf::from("<staged>"));
-            } else {
-                sent.push(path.to_path_buf());
-            }
-            Ok(())
-        })
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(matches!(outcome, OverrideOutcome::Applied), "{outcome:?}");
@@ -2854,10 +3009,16 @@ SCOPE      TYPE      NAME                      SECRET
         fs::write(&not_a_dir, "").unwrap();
         let mut sent = Vec::new();
 
-        let outcome = copy_config_entries(&host_dir, Some("mesh: {}\n"), &not_a_dir, |path| {
-            sent.push(path.to_path_buf());
-            Ok(())
-        })
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &not_a_dir,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
         .unwrap();
 
         let OverrideOutcome::Failed(err) = outcome else {
@@ -2876,12 +3037,18 @@ SCOPE      TYPE      NAME                      SECRET
     fn copy_config_entries_propagates_a_copy_error_and_cleans_up() {
         let (_scratch, host_dir, temp_root) = config_dir_fixture("copy-loop-copy-error");
 
-        let result = copy_config_entries(&host_dir, Some("mesh: {}\n"), &temp_root, |path| {
-            if path.starts_with(&temp_root) {
-                bail!("sbx cp failed");
-            }
-            Ok(())
-        });
+        let result = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                if path.starts_with(&temp_root) {
+                    bail!("sbx cp failed");
+                }
+                Ok(())
+            },
+        );
 
         let err = result.unwrap_err();
         assert!(format!("{err:#}").contains("sbx cp failed"), "{err:#}");
@@ -2895,10 +3062,16 @@ SCOPE      TYPE      NAME                      SECRET
         fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
         let mut sent = Vec::new();
 
-        let outcome = copy_config_entries(&host_dir, Some("mesh: {}\n"), &temp_root, |path| {
-            sent.push(path.to_path_buf());
-            Ok(())
-        })
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(matches!(outcome, OverrideOutcome::Missing), "{outcome:?}");
@@ -2912,7 +3085,7 @@ SCOPE      TYPE      NAME                      SECRET
         fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
         let mut sent = Vec::new();
 
-        let outcome = copy_config_entries(&host_dir, None, &temp_root, |path| {
+        let outcome = copy_config_entries(&host_dir, None, CopyPolicy::Full, &temp_root, |path| {
             sent.push(path.to_path_buf());
             Ok(())
         })
@@ -2949,10 +3122,16 @@ SCOPE      TYPE      NAME                      SECRET
         fs::create_dir(&host_config).unwrap();
         let mut sent = Vec::new();
 
-        let outcome = copy_config_entries(&host_dir, Some("mesh: {}\n"), &temp_root, |path| {
-            sent.push(path.to_path_buf());
-            Ok(())
-        })
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
         .unwrap();
 
         assert!(matches!(outcome, OverrideOutcome::Missing), "{outcome:?}");
@@ -2961,6 +3140,274 @@ SCOPE      TYPE      NAME                      SECRET
         expected.sort();
         assert_eq!(sent, expected);
         assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    /// `config_dir_fixture` plus mesh state and the dirs a worker run box gets, with
+    /// two agents, one of them holding session history.
+    fn worker_run_fixture(label: &str) -> (ScratchDirGuard, PathBuf, PathBuf) {
+        let (scratch, host_dir, temp_root) = config_dir_fixture(label);
+        fs::create_dir(host_dir.join("mesh")).unwrap();
+        fs::write(host_dir.join("mesh").join("identity"), "key").unwrap();
+        for dir in WORKER_RUN_DIRS {
+            fs::create_dir(host_dir.join(dir)).unwrap();
+        }
+        let agents = host_dir.join(AGENTS_DIR_NAME);
+        fs::create_dir_all(agents.join("a").join("sessions")).unwrap();
+        fs::create_dir_all(agents.join("a").join("notes")).unwrap();
+        fs::create_dir(agents.join("b")).unwrap();
+        fs::write(agents.join("a").join("sessions").join("s.yaml"), "chat").unwrap();
+        fs::write(agents.join("a").join(CONFIG_FILE_NAME), "model: x\n").unwrap();
+        fs::write(agents.join("a").join("kb.yaml"), "rag").unwrap();
+        fs::write(agents.join("a").join("notes").join("extra.txt"), "note").unwrap();
+        fs::write(agents.join("b").join("tools.sh"), "#!/bin/sh\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            host_dir.join(VAULT_DATA_FILE_NAME),
+            agents.join("b").join("vault-link"),
+        )
+        .unwrap();
+        (scratch, host_dir, temp_root)
+    }
+
+    /// Every path under `dir`, relative to it, without following symlinks.
+    fn tree(dir: &Path) -> Vec<String> {
+        fn walk(root: &Path, dir: &Path, out: &mut Vec<String>) {
+            for entry in fs::read_dir(dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                out.push(
+                    path.strip_prefix(root)
+                        .unwrap()
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                );
+                if entry.file_type().unwrap().is_dir() {
+                    walk(root, &path, out);
+                }
+            }
+        }
+        let mut out = Vec::new();
+        walk(dir, dir, &mut out);
+        out.sort();
+        out
+    }
+
+    const PRUNED_AGENTS: [&str; 7] = [
+        "a",
+        "a/config.yaml",
+        "a/kb.yaml",
+        "a/notes",
+        "a/notes/extra.txt",
+        "b",
+        "b/tools.sh",
+    ];
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_sends_only_the_allowlist() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run");
+        let host_agents = tree(&host_dir.join(AGENTS_DIR_NAME));
+        let content = "mesh:\n  enabled: false\n";
+        let mut sent = Vec::new();
+
+        let outcome = copy_config_entries(
+            &host_dir,
+            Some(content),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                assert!(path.starts_with(&temp_root), "{}", path.display());
+                let name = path.file_name().unwrap().to_string_lossy().into_owned();
+                if name == AGENTS_DIR_NAME {
+                    assert_eq!(tree(path), PRUNED_AGENTS);
+                    assert_eq!(
+                        fs::read_to_string(path.join("b").join("tools.sh")).unwrap(),
+                        "#!/bin/sh\n"
+                    );
+                } else if name == CONFIG_FILE_NAME {
+                    assert_eq!(fs::read_to_string(path).unwrap(), content);
+                } else {
+                    assert!(tree(path).is_empty(), "{:?}", tree(path));
+                }
+                sent.push(name);
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(matches!(outcome, OverrideOutcome::Applied), "{outcome:?}");
+        sent.sort();
+        let mut expected: Vec<String> = WORKER_RUN_DIRS.iter().map(|d| d.to_string()).collect();
+        expected.push(CONFIG_FILE_NAME.to_string());
+        expected.sort();
+        assert_eq!(sent, expected);
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+        assert_host_unchanged(&host_dir);
+        assert_eq!(tree(&host_dir.join(AGENTS_DIR_NAME)), host_agents);
+        assert!(host_agents.contains(&"a/sessions/s.yaml".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_config_entries_for_a_worker_run_stages_functions_without_symlinks_or_pruning() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-functions");
+        let functions = host_dir.join("functions");
+        fs::create_dir_all(functions.join("sessions")).unwrap();
+        fs::create_dir_all(functions.join("f").join("sessions")).unwrap();
+        fs::write(functions.join("sessions").join("x"), "kept").unwrap();
+        fs::write(functions.join("f").join("sessions").join("x"), "kept").unwrap();
+        std::os::unix::fs::symlink(
+            host_dir.join(VAULT_DATA_FILE_NAME),
+            functions.join("vault-link"),
+        )
+        .unwrap();
+        let mut staged_functions = None;
+
+        copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                if path.file_name().unwrap() == "functions" {
+                    assert!(path.starts_with(&temp_root), "{}", path.display());
+                    staged_functions = Some(tree(path));
+                }
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert_eq!(
+            staged_functions.unwrap(),
+            ["f", "f/sessions", "f/sessions/x", "sessions", "sessions/x"]
+        );
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn copy_config_entries_for_a_worker_run_does_not_send_a_symlinked_dir() {
+        let (scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-skills-link");
+        let elsewhere = scratch.path.join("elsewhere");
+        fs::create_dir(&elsewhere).unwrap();
+        fs::write(elsewhere.join("secret"), "x").unwrap();
+        fs::remove_dir(host_dir.join("skills")).unwrap();
+        std::os::unix::fs::symlink(&elsewhere, host_dir.join("skills")).unwrap();
+        let mut sent = Vec::new();
+
+        copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                sent.push(path.file_name().unwrap().to_string_lossy().into_owned());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        sent.sort();
+        assert_eq!(
+            sent,
+            [AGENTS_DIR_NAME, CONFIG_FILE_NAME, "functions", "roles"]
+        );
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_without_an_override_sends_nothing() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-host");
+        let mut sent = Vec::new();
+
+        let result =
+            copy_config_entries(&host_dir, None, CopyPolicy::WorkerRun, &temp_root, |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            });
+
+        let err = result.unwrap_err();
+        assert!(
+            format!("{err:#}").contains("needs its rewritten config.yaml"),
+            "{err:#}"
+        );
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_never_sends_the_host_config_when_staging_fails() {
+        let (scratch, host_dir, _temp_root) = worker_run_fixture("copy-loop-worker-run-fails");
+        let not_a_dir = scratch.path.join("not-a-dir");
+        fs::write(&not_a_dir, "").unwrap();
+        let mut sent = Vec::new();
+
+        let result = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &not_a_dir,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("Failed to create"), "{err:#}");
+        assert!(!sent.contains(&host_dir.join(CONFIG_FILE_NAME)), "{sent:?}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert_eq!(fs::read(&not_a_dir).unwrap(), b"");
+        assert_host_unchanged(&host_dir);
+    }
+
+    #[test]
+    fn copy_config_entries_for_a_worker_run_without_a_config_yaml_sends_nothing() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-worker-run-missing");
+        fs::remove_file(host_dir.join(CONFIG_FILE_NAME)).unwrap();
+        let mut sent = Vec::new();
+
+        let result = copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::WorkerRun,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        );
+
+        let err = result.unwrap_err();
+        assert!(format!("{err:#}").contains("to replace"), "{err:#}");
+        assert!(sent.is_empty(), "{sent:?}");
+        assert!(listing(&temp_root).is_empty(), "{:?}", listing(&temp_root));
+    }
+
+    #[test]
+    fn copy_config_entries_sends_the_whole_host_agents_dir_by_default() {
+        let (_scratch, host_dir, temp_root) = worker_run_fixture("copy-loop-full-agents");
+        let mut sent = Vec::new();
+
+        copy_config_entries(
+            &host_dir,
+            Some("mesh: {}\n"),
+            CopyPolicy::Full,
+            &temp_root,
+            |path| {
+                sent.push(path.to_path_buf());
+                Ok(())
+            },
+        )
+        .unwrap();
+
+        assert!(sent.contains(&host_dir.join(AGENTS_DIR_NAME)), "{sent:?}");
+    }
+
+    #[test]
+    fn only_a_full_copy_sends_the_oauth_tokens() {
+        assert!(CopyPolicy::Full.copies_oauth_tokens());
+        assert!(!CopyPolicy::WorkerRun.copies_oauth_tokens());
     }
 
     #[test]
@@ -3674,7 +4121,7 @@ SCOPE      TYPE      NAME                      SECRET
             discovered(&dir_b, "sql", "functions"),
         ];
 
-        let args = build_create_args("my-box", &base, &kits, None).unwrap();
+        let args = build_create_args("my-box", &base, &kits, None, Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -3699,7 +4146,7 @@ SCOPE      TYPE      NAME                      SECRET
         let _cache = CacheDirGuard::new("args-none");
         let base = paths::base_kit_dir();
 
-        let args = build_create_args("box", &base, &[], None).unwrap();
+        let args = build_create_args("box", &base, &[], None, Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -3721,7 +4168,8 @@ SCOPE      TYPE      NAME                      SECRET
         let base = paths::base_kit_dir();
         let credentials_kit = paths::generated_kit_dir(MCP_MIXIN_NAME);
 
-        let args = build_create_args("box", &base, &[], Some(&credentials_kit)).unwrap();
+        let args =
+            build_create_args("box", &base, &[], Some(&credentials_kit), Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -3746,7 +4194,8 @@ SCOPE      TYPE      NAME                      SECRET
         let dir = env::temp_dir().join("coyote-kit-user");
         let kits = vec![discovered(&dir, "user", "config")];
 
-        let args = build_create_args("box", &base, &kits, Some(&credentials_kit)).unwrap();
+        let args =
+            build_create_args("box", &base, &kits, Some(&credentials_kit), Path::new(".")).unwrap();
 
         assert_eq!(
             args,
@@ -3763,6 +4212,17 @@ SCOPE      TYPE      NAME                      SECRET
             ]
         );
         assert!(!args.iter().any(|a| a == crate::config::BASE_KIT_HANDLE));
+    }
+
+    #[test]
+    fn build_create_args_ends_with_the_workspace() {
+        let base = env::temp_dir().join("coyote-kit-base");
+        let workspace = env::temp_dir().join("coyote-workspace");
+
+        let args = build_create_args("box", &base, &[], None, &workspace).unwrap();
+
+        assert_eq!(args.last(), Some(&workspace.display().to_string()));
+        assert!(!args.iter().any(|a| a == "."), "{args:?}");
     }
 
     #[test]

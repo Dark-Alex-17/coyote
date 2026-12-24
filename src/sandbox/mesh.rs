@@ -46,6 +46,12 @@ pub(crate) enum MeshSandboxPlan {
     Skip { reason: SkipReason },
     /// The sandbox joins through a forward of this loopback port to the host.
     Join(MeshForward),
+    /// The box runs with the mesh off and no worker settings, whatever the host has.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "constructed by the worker box path")
+    )]
+    Withheld,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -114,7 +120,7 @@ impl MeshSandboxPlan {
     pub(crate) fn forward(&self) -> Option<MeshForward> {
         match self {
             Self::Join(forward) => Some(*forward),
-            Self::Off | Self::Skip { .. } => None,
+            Self::Off | Self::Skip { .. } | Self::Withheld => None,
         }
     }
 
@@ -132,7 +138,7 @@ impl MeshSandboxPlan {
             } => vec![format!(
                 "Warning: {RNSD_PORT_ZERO}{PORT_ZERO_SKIP_LEAD}{sandbox}{PORT_ZERO_SKIP_TAIL}{sandbox}"
             )],
-            Self::Off | Self::Join(_) => Vec::new(),
+            Self::Off | Self::Join(_) | Self::Withheld => Vec::new(),
         }
     }
 
@@ -142,12 +148,13 @@ impl MeshSandboxPlan {
         let (parent, key, value): (&[&str], &str, Value) = match self {
             Self::Off => return Ok(None),
             Self::Join(forward) => (&["mesh", "rnsd"], "port", forward.port.into()),
-            Self::Skip { .. } => (&["mesh"], "enabled", false.into()),
+            Self::Skip { .. } | Self::Withheld => (&["mesh"], "enabled", false.into()),
         };
         let mut doc: Value =
             serde_yaml::from_str(host_config_yaml).context("Failed to parse config.yaml")?;
         let target = mapping_at(&mut doc, parent)?;
-        if target.get(key) == Some(&value) {
+        let worker_removed = matches!(self, Self::Withheld) && target.remove("worker").is_some();
+        if !worker_removed && target.get(key) == Some(&value) {
             return Ok(None);
         }
         target.insert(key.into(), value);
@@ -711,12 +718,42 @@ mod tests {
     }
 
     #[test]
+    fn box_config_for_withheld_disables_the_mesh_and_drops_the_worker() {
+        let host = "model: openai:gpt-4o\nmesh:\n  enabled: true\n  worker:\n    profile: build\n  rnsd:\n    port: 4242\n";
+
+        let boxed = yaml(&MeshSandboxPlan::Withheld.box_config(host).unwrap().unwrap());
+
+        assert_eq!(boxed["mesh"]["enabled"], Value::Bool(false));
+        assert!(boxed["mesh"].get("worker").is_none(), "{boxed:?}");
+        assert_eq!(boxed["mesh"]["rnsd"]["port"], Value::from(4242u16));
+        assert_eq!(boxed["model"], Value::from("openai:gpt-4o"));
+    }
+
+    #[test]
+    fn box_config_for_withheld_drops_a_worker_when_the_mesh_is_already_off() {
+        let host = "mesh:\n  enabled: false\n  worker:\n    profile: build\n";
+
+        let boxed = yaml(&MeshSandboxPlan::Withheld.box_config(host).unwrap().unwrap());
+
+        assert_eq!(boxed, yaml("mesh:\n  enabled: false\n"));
+    }
+
+    #[test]
+    fn box_config_for_withheld_is_none_when_the_host_already_fits() {
+        let host = "model: openai:gpt-4o\nmesh:\n  enabled: false\n";
+
+        assert_eq!(MeshSandboxPlan::Withheld.box_config(host).unwrap(), None);
+    }
+
+    #[test]
     fn box_config_refuses_malformed_input() {
         let malformed = "mesh: [unclosed\n";
 
         assert!(join(4242).box_config(malformed).is_err());
         assert!(skip(SkipReason::PortZero).box_config(malformed).is_err());
+        assert!(MeshSandboxPlan::Withheld.box_config(malformed).is_err());
         assert!(join(4242).box_config("mesh: 3\n").is_err());
+        assert!(MeshSandboxPlan::Withheld.box_config("mesh: 3\n").is_err());
     }
 
     #[test]
