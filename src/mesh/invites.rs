@@ -317,7 +317,7 @@ fn fresh_token(rng: &mut impl rand::CryptoRng) -> [u8; TOKEN_LEN] {
 
 #[cfg(test)]
 mod tests {
-    use super::super::test_support::{TempDir, siblings_of, t_epoch};
+    use super::super::test_support::{TempDir, t_epoch};
     use super::*;
     use crate::source_scan;
     use anyhow::anyhow;
@@ -817,6 +817,7 @@ mod tests {
     #[test]
     #[serial_test::serial(umask)]
     fn the_data_file_directory_and_lock_are_owner_only() {
+        use super::super::test_support::siblings_of;
         use std::os::unix::fs::PermissionsExt;
         fn mode(path: &Path) -> u32 {
             fs::metadata(path).unwrap().permissions().mode() & 0o777
