@@ -2,10 +2,10 @@
 //! once, `stop` ends a run and stops the box, `remove` deletes it. A `Local` session has
 //! no box, so none of them runs `sbx` for it.
 
-use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
 use crate::sandbox::worker_box::{self, KillOutcome, ProbeOutcome};
+use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::{Context, Result};
 use log::{debug, warn};
@@ -133,7 +133,7 @@ impl<R: BoxRuntime> Boxes<R> {
         &self,
         isolation: &Isolation,
         area: &WorkArea,
-        running_task: Option<&WirePath>,
+        running_task: Option<&WorkerTaskId>,
     ) -> Result<()> {
         let Isolation::Box(name) = isolation else {
             return Ok(());
@@ -170,9 +170,9 @@ impl<R: BoxRuntime> Boxes<R> {
 
 /// The box mounts the canonical session dir, the path `prepare` returns, so the in-box
 /// pidfile lies under that spelling rather than the one the area holds.
-fn pidfile(area: &WorkArea, task: &WirePath) -> Result<PathBuf> {
+fn pidfile(area: &WorkArea, task: &WorkerTaskId) -> Result<PathBuf> {
     let session = area.session_dir();
-    let state = area.outcome_dir(task)?;
+    let state = area.outcome_dir(task);
     let relative = state
         .strip_prefix(session)
         .context("A task's run state dir lies outside its session dir")?;
@@ -193,7 +193,7 @@ mod tests {
 
     const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
     const DESTINATION: &str = "00112233445566778899aabbccddeeff";
-    const TASK: &str = "task-1";
+    const TASK: &str = "t1";
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     enum Call {
@@ -316,8 +316,8 @@ mod tests {
         }
     }
 
-    fn task() -> WirePath {
-        WirePath::parse(TASK).unwrap()
+    fn task() -> WorkerTaskId {
+        WorkerTaskId::parse(TASK).unwrap()
     }
 
     #[test]
@@ -437,22 +437,6 @@ mod tests {
             assert!(matches!(calls[0], Call::Kill(..)), "{calls:?}");
             assert_eq!(calls[1..], [Call::Stop(session.name())]);
         }
-    }
-
-    #[test]
-    fn stop_still_stops_when_the_task_names_no_pidfile() {
-        let session = Session::new("boxes-stop-nested-task");
-
-        session
-            .boxes
-            .stop(
-                &session.isolation,
-                &session.area,
-                Some(&WirePath::parse("a/b").unwrap()),
-            )
-            .unwrap();
-
-        assert_eq!(session.calls(), [Call::Stop(session.name())]);
     }
 
     #[test]
