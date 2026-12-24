@@ -241,6 +241,9 @@ impl DetailPane {
 
     /// Holds `entries`, each a key, a blank and what it does, under a
     /// dashed rule at the foot of the pane, where scrolling leaves them.
+    /// The footer is drawn only while the first entry fits the pane's width;
+    /// the rest follow in order until one does not fit, and it and those
+    /// after it are left off.
     pub(crate) fn footer(mut self, entries: &'static [&'static str]) -> Self {
         self.footer = entries;
         self
@@ -277,6 +280,8 @@ impl DetailPane {
     /// Opens the sections `previous` had open and scrolls to where it was,
     /// for a pane built again for the same row; a pane whose sections are
     /// headed or folded otherwise starts over.
+    /// The caller must pass a pane built for the same row: two rows whose
+    /// panes share a shape would otherwise share their folds and scroll.
     pub(crate) fn resume_from(&mut self, previous: &DetailPane) {
         let same_shape = previous.sections.len() == self.sections.len()
             && self

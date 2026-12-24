@@ -443,17 +443,20 @@ fn ago(at: SystemTime, now: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::super::super::test_support::{CX, loaded, open_on, press, select, state_of};
-    use super::super::super::view::MessageId;
+    use super::super::super::view::{MessageId, deliver_test_message};
     use super::super::super::{fixtures, tone_style};
     use super::*;
+    use crate::config::AppState;
+    use crate::prompt::ScriptedPrompter;
     use crate::repl::mesh::COMMANDS;
-    use crate::tui::keys::PopupPane;
+    use crate::tui::keys::{OverlayKind, PopupPane};
     use crate::tui::popups::kit::detail::DetailView;
     use crate::tui::popups::run::PopupJob;
     use crate::tui::popups::{PopupKey, PopupOutcome};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::tui::theme::Theme;
+    use crate::utils::create_abort_signal;
     use crossterm::event::KeyCode;
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
@@ -824,6 +827,81 @@ mod tests {
                 "{width}x{height}"
             );
         }
+    }
+
+    /// The jobs Enter and `m` hand back, run against a real inbox: the
+    /// user has nothing new afterwards, and the assistant has not read a word.
+    #[tokio::test]
+    async fn the_read_mark_moves_the_users_mark_and_leaves_the_assistants() {
+        let view = fixtures::view();
+        let key = envoy_replied();
+        let target = Target {
+            key: Some(&key),
+            view: &view,
+            now: fixtures::now(),
+        };
+        let Some(Enter::Run(on_enter)) = on_enter(&target) else {
+            panic!("Enter on an unread message runs the read mark");
+        };
+        let mark = actions().iter().find(|spec| spec.key == "m").unwrap();
+        let action = (mark.job)(&target).expect("the read mark has a job");
+
+        for (name, job) in [("Enter", on_enter), ("m", action)] {
+            let app = AppState::test_with(|_| {});
+            for id in ["m1", "m2"] {
+                deliver_test_message(&app, id);
+            }
+            let inbox = app.mesh.peer_inbox();
+            assert_eq!(inbox.human_view().unseen, 2, "{name}");
+            let abort = create_abort_signal();
+            let cx = CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &ScriptedPrompter::refusing(),
+            };
+
+            job(cx).await.unwrap();
+
+            let after = inbox.human_view();
+            assert_eq!((after.shown, after.unseen), (2, 0), "{name}");
+            assert_eq!(inbox.read_for_model().0.len(), 2, "{name}");
+        }
+    }
+
+    #[test]
+    fn enter_on_a_message_already_read_only_gives_the_pane_the_keys() {
+        let seen = fixtures::view_with(|view| {
+            for received in &mut view.received {
+                received.new = false;
+            }
+        });
+        let key = envoy_replied();
+        let target = Target {
+            key: Some(&key),
+            view: &seen,
+            now: fixtures::now(),
+        };
+        assert!(on_enter(&target).is_none());
+
+        let mut harness = open_on(120, 36, seen);
+        let state = state_of(&mut harness);
+        select(state, &key);
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &CX),
+            PopupOutcome::None
+        ));
+        assert_eq!(state.pane(), PopupPane::Detail);
+    }
+
+    /// The 80-column hint row has no room for `? keys`; the key still works.
+    #[test]
+    fn the_question_mark_opens_the_key_help_at_80x24() {
+        let mut harness = open_on(80, 24, fixtures::view());
+        press(&mut harness, KeyCode::Char('?'));
+        assert!(matches!(
+            harness.app.overlay_kind(),
+            Some(OverlayKind::Help)
+        ));
     }
 
     #[test]
