@@ -47,10 +47,6 @@ pub(crate) enum MeshSandboxPlan {
     /// The sandbox joins through a forward of this loopback port to the host.
     Join(MeshForward),
     /// The box runs with the mesh off and no worker settings, whatever the host has.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the worker box path")
-    )]
     Withheld,
 }
 

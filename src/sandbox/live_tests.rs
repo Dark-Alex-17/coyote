@@ -23,7 +23,9 @@ use super::mcp_credentials::{
 };
 use super::mesh::{self, MeshForward};
 use super::mixins::DiscoveredKit;
+use super::worker_box::{self, KillOutcome, ProbeOutcome};
 use crate::config::mesh_config::DEFAULT_LOCAL_RNSD_PORT;
+use crate::mesh::work::isolation::{WORKER_BOX_PREFIX, WorkerBoxName};
 
 const SHIPPED_KITS: [&str; 4] = [
     "assets/sbx-kit/coyote",
@@ -590,6 +592,99 @@ fn an_absolute_workspace_is_a_live_two_way_bind() -> Result<()> {
         box_read.status
     );
     assert_eq!(String::from_utf8_lossy(&box_read.stdout), "from-host");
+
+    Ok(())
+}
+
+/// The worker box lifecycle end to end on a real box: prepare (twice), exec, probe,
+/// kill through a pidfile, stop and remove, each of the last two also on a box that
+/// is already stopped or gone.
+#[test]
+#[serial_test::serial]
+#[ignore = "needs sbx and Docker on the host; run with --ignored"]
+fn a_worker_box_runs_its_whole_lifecycle() -> Result<()> {
+    if let Err(reason) = live_prereqs() {
+        println!("skipping: {reason}");
+        return Ok(());
+    }
+
+    let config = crate::testing::TestConfigDirGuard::new("live-worker-box");
+    fs::write(
+        config.path.join(crate::config::CONFIG_FILE_NAME),
+        "mesh:\n  enabled: true\n",
+    )?;
+    let root = TempRoot::new("worker-box");
+    let workspace = fs::canonicalize(root.path())?.join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let nanos = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+    let suffix = (nanos ^ u128::from(std::process::id())) & ((1u128 << 96) - 1);
+    let name = WorkerBoxName::parse(&format!("{WORKER_BOX_PREFIX}{suffix:024x}"))?;
+    let _guard = SandboxGuard::new(which::which(super::SBX_BINARY)?, name.as_str());
+
+    worker_box::ensure_sbx_ready()?;
+    assert_eq!(worker_box::prepare(&name, &workspace)?, workspace);
+    assert_eq!(worker_box::prepare(&name, &workspace)?, workspace);
+    let box_config = sbx_exec(
+        "box config",
+        name.as_str(),
+        "cat /home/agent/.config/coyote/config.yaml",
+    )?;
+    assert!(
+        String::from_utf8_lossy(&box_config.stdout).contains("enabled: false"),
+        "the box config must have the mesh off"
+    );
+
+    let version = worker_box::exec(
+        &name,
+        &workspace,
+        &[std::ffi::OsString::from("--version")],
+        b"stdin the box ignores",
+    )?;
+    println!(
+        "record: [exec] exit {} stdout: {}",
+        version.code,
+        String::from_utf8_lossy(&version.stdout).trim()
+    );
+    assert_eq!(version.code, 0);
+
+    let probe = worker_box::probe(&name, &workspace)?;
+    println!("record: [probe] {probe:?}");
+    assert!(
+        matches!(
+            probe,
+            ProbeOutcome::Ready { .. } | ProbeOutcome::LacksRunProtocol { .. }
+        ),
+        "{probe:?}"
+    );
+
+    let pidfile = Path::new("/tmp/coyote-live-worker.pid");
+    sbx_exec(
+        "start sleeper",
+        name.as_str(),
+        &format!(
+            "sleep 300 >/dev/null 2>&1 & echo $! > {}",
+            pidfile.display()
+        ),
+    )?;
+    let alive = sbx_exec(
+        "sleeper alive",
+        name.as_str(),
+        &format!("kill -0 \"$(cat {})\"", pidfile.display()),
+    )?;
+    assert!(alive.status.success(), "the sleeper did not start");
+    let killed = worker_box::kill_in_box(&name, pidfile)?;
+    println!("record: [kill] {killed:?}");
+    assert_eq!(killed, KillOutcome::Signalled);
+    assert_eq!(
+        worker_box::kill_in_box(&name, Path::new("/tmp/coyote-live-absent.pid"))?,
+        KillOutcome::NotRunning
+    );
+
+    worker_box::stop(&name)?;
+    worker_box::stop(&name)?;
+    worker_box::remove(&name)?;
+    worker_box::remove(&name)?;
+    worker_box::stop(&name)?;
 
     Ok(())
 }
