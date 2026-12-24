@@ -3151,7 +3151,7 @@ async fn handle_collect(ctx: &mut RequestContext, args: &Value) -> Result<Value>
     }
 }
 
-fn wait_ids_arg(args: &Value) -> Result<Vec<String>> {
+pub(crate) fn wait_ids_arg(args: &Value) -> Result<Vec<String>> {
     let Some(ids) = args.get("ids").filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
     };

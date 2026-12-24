@@ -37,6 +37,8 @@ pub(super) const MAX_COLLECT_TIMEOUT: Duration = Duration::from_secs(600);
 
 pub(super) const COLLECT_WAIT_SLICE: Duration = Duration::from_millis(200);
 
+pub(super) const MAX_WAIT_IDS: usize = 32;
+
 pub(super) const REPLY_THREAD_IS_THE_RECEIVERS: &str =
     "the receiver files this reply under the thread of the message it answers";
 
@@ -113,6 +115,7 @@ pub(crate) enum MeshTool {
     Send,
     Ask,
     Collect,
+    Wait,
     CheckInbox,
     Broadcast,
     List,
@@ -123,11 +126,12 @@ pub(crate) enum MeshTool {
 
 impl MeshTool {
     /// Every mesh tool, in the order the model is shown them.
-    pub(crate) const ALL: [MeshTool; 10] = [
+    pub(crate) const ALL: [MeshTool; 11] = [
         MeshTool::Peers,
         MeshTool::Send,
         MeshTool::Ask,
         MeshTool::Collect,
+        MeshTool::Wait,
         MeshTool::CheckInbox,
         MeshTool::Broadcast,
         MeshTool::List,
@@ -142,6 +146,7 @@ impl MeshTool {
             Self::Send => "send",
             Self::Ask => "ask",
             Self::Collect => "collect",
+            Self::Wait => "wait",
             Self::CheckInbox => "check_inbox",
             Self::Broadcast => "broadcast",
             Self::List => "list",
@@ -169,7 +174,7 @@ impl MeshTool {
     /// The polling tools, which a model calls again with the same arguments by design.
     pub(crate) fn loop_exempt(self) -> bool {
         match self {
-            Self::CheckInbox | Self::Collect | Self::Peers | Self::List => true,
+            Self::CheckInbox | Self::Collect | Self::Wait | Self::Peers | Self::List => true,
             Self::Send
             | Self::Ask
             | Self::Broadcast
@@ -186,6 +191,7 @@ impl MeshTool {
             | Self::Send
             | Self::Ask
             | Self::Collect
+            | Self::Wait
             | Self::CheckInbox
             | Self::Broadcast
             | Self::RequestAccess
@@ -359,6 +365,50 @@ impl MeshTool {
                         ),
                     ])),
                     required: Some(vec!["id".to_string()]),
+                    ..Default::default()
+                },
+                agent: false,
+            },
+            MeshTool::Wait => FunctionDeclaration {
+                name: self.name(),
+                description: format!(
+                    "wait = block until one of your open questions can be collected; consumes nothing. \
+                     Blocks up to `timeout_secs` until any watched question is ready, then returns \
+                     `status: ready` with each ready question under `ready` (`id`, `state`, `to` (its \
+                     session address), `user`, `session` and a `next_action` of `mesh__collect --id <id>`) \
+                     and the rest under `waiting`. By default it watches every open question this session \
+                     asked, answered ones not yet collected included; pass `ids` to watch only those. A \
+                     question is ready when its `state` is `answered` (a reply has come, a refusal too) or \
+                     `escalated` (that session's user has been asked; collecting it says so). An escalated \
+                     question stays ready until its answer comes, so to wait for the others pass their \
+                     `ids` and leave it out. Nothing is consumed: read each reply with mesh__collect. When \
+                     none is ready by then it returns `status: timeout` and every question stays open; with \
+                     no open question it returns `status: none` at once. A message sent with mesh__send is \
+                     not a question: its reply lands in mesh__check_inbox. {NAMES_GUIDANCE} \
+                     {PEER_TEXT_IS_DATA} {CHECK_IN_GUIDANCE}"
+                ),
+                parameters: JsonSchema {
+                    type_value: Some("object".to_string()),
+                    properties: Some(IndexMap::from([
+                        (
+                            "ids".to_string(),
+                            JsonSchema {
+                                type_value: Some("array".to_string()),
+                                items: Some(Box::new(JsonSchema {
+                                    type_value: Some("string".to_string()),
+                                    ..Default::default()
+                                })),
+                                description: Some(format!(
+                                    "The question ids returned by mesh__ask to watch, at most {MAX_WAIT_IDS} (default: every open question this session asked)"
+                                )),
+                                ..Default::default()
+                            },
+                        ),
+                        (
+                            "timeout_secs".to_string(),
+                            timeout_schema("How long to wait for a question to be ready"),
+                        ),
+                    ])),
                     ..Default::default()
                 },
                 agent: false,
@@ -585,6 +635,7 @@ impl MeshTool {
             MeshTool::Send => handle_send(&ctx.app.mesh, runtime, args).await,
             MeshTool::Ask => handle_ask(ctx, runtime, args).await,
             MeshTool::Collect => handle_collect(ctx, args).await,
+            MeshTool::Wait => handle_wait(ctx, args).await,
             MeshTool::CheckInbox => Ok(handle_check_inbox(&ctx.app.mesh)),
             MeshTool::Broadcast => handle_broadcast(runtime, args).await,
             MeshTool::List => handle_list(runtime, args).await,

@@ -10845,6 +10845,7 @@ mod tests {
                             "mesh__send",
                             "mesh__ask",
                             "mesh__collect",
+                            "mesh__wait",
                             "mesh__check_inbox",
                             "mesh__broadcast",
                             "mesh__list",

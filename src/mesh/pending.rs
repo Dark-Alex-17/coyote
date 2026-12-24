@@ -891,6 +891,31 @@ pub(crate) enum WaitOutcome {
     Unknown,
 }
 
+/// Where one watched correlation stands for `Correlations::wait_any`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Readiness {
+    /// Open, the peer's human not asked.
+    Waiting,
+    /// A reply is filed for collection, whatever its disposition.
+    Answered,
+    /// Unanswered, and the peer's human has been asked.
+    Escalated,
+    /// No longer held: collected, abandoned or forgotten since the wait began.
+    Gone,
+}
+
+/// Whether a `wait_any` over `readiness` is over: one id can be collected or has been
+/// escalated, or none is left waiting. A gone id alone does not end it while others
+/// still wait.
+pub(crate) fn wait_any_settled(readiness: &[(String, Readiness)]) -> bool {
+    readiness
+        .iter()
+        .any(|(_, readiness)| matches!(readiness, Readiness::Answered | Readiness::Escalated))
+        || readiness
+            .iter()
+            .all(|(_, readiness)| *readiness == Readiness::Gone)
+}
+
 /// What an accepted reply did to the correlation it named.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Answered {
@@ -927,7 +952,7 @@ pub(crate) struct Correlations {
     store_order: Mutex<()>,
     /// Signalled on every change to an entry, so `wait` re-reads rather than polls.
     changed: Notify,
-    /// Runs once inside `wait`, between its state read and its await: the one place a
+    /// Runs once inside `wait` or `wait_any`, between its state read and its await: the one place a
     /// wakeup could be lost, which no scheduling from outside can reach on purpose.
     #[cfg(test)]
     between_read_and_await: Mutex<Option<WaitHook>>,
@@ -1141,6 +1166,50 @@ impl Correlations {
                 };
             }
         }
+    }
+
+    /// Waits up to `timeout` until `wait_any_settled` holds for `ids`, then returns where
+    /// each one stands, in the order given. Nothing is removed, so a reply found here is
+    /// still there for `take_answer`.
+    pub(crate) async fn wait_any(
+        &self,
+        ids: &[String],
+        timeout: Duration,
+    ) -> Vec<(String, Readiness)> {
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            // Enabled before the state is read, as in `wait`.
+            let mut changed = std::pin::pin!(self.changed.notified());
+            changed.as_mut().enable();
+            let readiness = self.readiness(ids);
+            if wait_any_settled(&readiness) {
+                return readiness;
+            }
+            #[cfg(test)]
+            if let Some(hook) = self.between_read_and_await.lock().take() {
+                hook(self);
+            }
+            if tokio::time::timeout_at(deadline, changed).await.is_err() {
+                return self.readiness(ids);
+            }
+        }
+    }
+
+    fn readiness(&self, ids: &[String]) -> Vec<(String, Readiness)> {
+        let state = self.state.lock();
+        ids.iter()
+            .map(|id| {
+                let readiness = match state.entries.get(id) {
+                    None => Readiness::Gone,
+                    Some(entry) if entry.reply.is_some() => Readiness::Answered,
+                    Some(entry) if entry.record.state == PendingState::Escalated => {
+                        Readiness::Escalated
+                    }
+                    Some(_) => Readiness::Waiting,
+                };
+                (id.clone(), readiness)
+            })
+            .collect()
     }
 
     /// Removes an answered question and returns its reply; `None` leaves an unanswered
@@ -2974,6 +3043,143 @@ mod tests {
             "the answer must have landed inside the window"
         );
         assert_eq!(outcome, WaitOutcome::Replied(Box::new(reply_to("q1"))));
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "the waiter slept {:?} on a reply that was already there",
+            started.elapsed()
+        );
+    }
+
+    fn watched(ids: &[&str]) -> Vec<String> {
+        ids.iter().map(|id| id.to_string()).collect()
+    }
+
+    /// `wait_any` returns as soon as one watched id can be collected or has been
+    /// escalated, reports every watched id, and removes nothing: the reply it saw is
+    /// still there for `take_answer`.
+    #[tokio::test]
+    async fn wait_any_reports_each_id_and_never_removes_a_reply() {
+        let correlations = std::sync::Arc::new(Correlations::new());
+        for id in ["q1", "q2", "q3"] {
+            correlations
+                .open(record(id, SystemTime::now(), PendingState::Open))
+                .unwrap();
+        }
+        let every = watched(&["q1", "q2", "q3", "gone"]);
+        assert_eq!(
+            correlations
+                .wait_any(&watched(&["q1", "q2"]), Duration::from_millis(50))
+                .await,
+            [
+                ("q1".to_string(), Readiness::Waiting),
+                ("q2".to_string(), Readiness::Waiting),
+            ]
+        );
+
+        let waiter = {
+            let correlations = correlations.clone();
+            let ids = watched(&["q1", "q2"]);
+            tokio::spawn(async move { correlations.wait_any(&ids, Duration::from_secs(10)).await })
+        };
+        tokio::task::yield_now().await;
+        assert_eq!(
+            correlations.answer("q2", reply_to("q2")),
+            Some(Answered::Collectable)
+        );
+        assert_eq!(
+            tokio::time::timeout(Duration::from_secs(5), waiter)
+                .await
+                .unwrap()
+                .unwrap(),
+            [
+                ("q1".to_string(), Readiness::Waiting),
+                ("q2".to_string(), Readiness::Answered),
+            ]
+        );
+
+        assert_eq!(
+            correlations.answer("q3", reply_with("q3", Disposition::Escalated, None)),
+            Some(Answered::Escalated)
+        );
+        assert_eq!(
+            correlations
+                .wait_any(&every, Duration::from_secs(600))
+                .await,
+            [
+                ("q1".to_string(), Readiness::Waiting),
+                ("q2".to_string(), Readiness::Answered),
+                ("q3".to_string(), Readiness::Escalated),
+                ("gone".to_string(), Readiness::Gone),
+            ]
+        );
+        assert_eq!(correlations.take_answer("q2"), Some(reply_to("q2")));
+    }
+
+    /// A refusal is an answer like any other: it is filed for collection.
+    #[tokio::test]
+    async fn wait_any_reads_a_refused_reply_as_answered() {
+        let correlations = Correlations::new();
+        correlations
+            .open(record("q1", SystemTime::now(), PendingState::Open))
+            .unwrap();
+        correlations.answer("q1", reply_with("q1", Disposition::Refused, Some(30)));
+        assert_eq!(
+            correlations
+                .wait_any(&watched(&["q1"]), Duration::from_secs(600))
+                .await,
+            [("q1".to_string(), Readiness::Answered)]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn wait_any_waits_on_past_a_gone_id_until_none_is_left() {
+        let correlations = std::sync::Arc::new(Correlations::new());
+        for id in ["q1", "q2"] {
+            correlations
+                .open(record(id, SystemTime::now(), PendingState::Open))
+                .unwrap();
+        }
+        let waiter = {
+            let correlations = correlations.clone();
+            tokio::spawn(async move {
+                correlations
+                    .wait_any(&watched(&["q1", "q2"]), Duration::from_secs(600))
+                    .await
+            })
+        };
+        tokio::task::yield_now().await;
+        assert!(correlations.abandon("q1"));
+        tokio::time::sleep(Duration::from_secs(60)).await;
+        assert!(!waiter.is_finished(), "a gone id alone ended the wait");
+
+        assert!(correlations.abandon("q2"));
+        assert_eq!(
+            waiter.await.unwrap(),
+            [
+                ("q1".to_string(), Readiness::Gone),
+                ("q2".to_string(), Readiness::Gone),
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_reply_landing_between_the_state_read_and_the_first_poll_still_wakes_wait_any() {
+        let correlations = Correlations::new();
+        correlations
+            .open(record("q1", SystemTime::now(), PendingState::Open))
+            .unwrap();
+        *correlations.between_read_and_await.lock() =
+            Some(Box::new(|correlations: &Correlations| {
+                assert!(correlations.answer("q1", reply_to("q1")).is_some());
+            }));
+        let started = tokio::time::Instant::now();
+
+        let readiness = correlations
+            .wait_any(&watched(&["q1"]), Duration::from_secs(600))
+            .await;
+
+        assert!(correlations.between_read_and_await.lock().is_none());
+        assert_eq!(readiness, [("q1".to_string(), Readiness::Answered)]);
         assert!(
             started.elapsed() < Duration::from_secs(1),
             "the waiter slept {:?} on a reply that was already there",

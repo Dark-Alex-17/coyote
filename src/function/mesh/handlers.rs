@@ -806,6 +806,215 @@ pub(super) fn collected_by_another_call(id: &str) -> Value {
     })
 }
 
+/// How many of the newest open question ids an unknown-id refusal lists.
+const RECENT_QUESTIONS_SHOWN: usize = 10;
+
+/// Waits like `mesh__collect`, sliced, interruptible and yielding to pending child
+/// escalations, but for any of several questions, and takes no reply: each ready one is
+/// still there for `mesh__collect`.
+pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
+    let requested = wait_ids_arg(args)?;
+    let timeout = collect_timeout(args)?;
+    let slot = &ctx.app.mesh;
+    let listed = slot.correlations().list();
+    let watched = match watched_questions(&listed, requested) {
+        Ok(watched) => watched,
+        Err(refusal) => return Ok(refusal),
+    };
+    if watched.is_empty() {
+        return Ok(json!({
+            "status": "none",
+            "ready": [],
+            "waiting": [],
+            "message": "Nothing to wait for: this session has no open question. mesh__ask opens one.",
+        }));
+    }
+
+    let correlations = slot.correlations();
+    let deadline = tokio::time::Instant::now() + timeout;
+    let readiness = loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let slice = remaining.min(COLLECT_WAIT_SLICE);
+        let readiness = tokio::select! {
+            readiness = correlations.wait_any(&watched, slice) => readiness,
+            _ = wait_user_interrupt(ctx.session_abort.as_ref()) => {
+                return Ok(json!({
+                    "status": "interrupted",
+                    "ready": [],
+                    "waiting": watched,
+                    "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
+                }));
+            }
+        };
+        if wait_any_settled(&readiness) {
+            break readiness;
+        }
+        if let Some(queue) = ctx.root_escalation_queue()
+            && queue.has_pending()
+        {
+            return Ok(json!({
+                "status": "pending",
+                "ready": [],
+                "waiting": watched,
+                "pending_escalations": queue.pending_summary(),
+                "message": "The questions are still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__wait again.",
+            }));
+        }
+        if tokio::time::Instant::now() >= deadline {
+            break readiness;
+        }
+    };
+    Ok(wait_result(slot, &listed, readiness, timeout))
+}
+
+/// The ids `mesh__wait` watches: the `requested` ones, each an open question of this
+/// session, or every open question when none is requested. `Err` is the refusal, given
+/// before anything is waited on.
+fn watched_questions(listed: &[Correlation], requested: Vec<String>) -> Result<Vec<String>, Value> {
+    let questions: Vec<&str> = listed
+        .iter()
+        .filter(|correlation| correlation.record.kind == CorrelationKind::Ask)
+        .map(|correlation| correlation.record.id.as_str())
+        .collect();
+    if requested.is_empty() {
+        return Ok(questions.into_iter().map(String::from).collect());
+    }
+    if requested.len() > MAX_WAIT_IDS {
+        return Err(json!({
+            "status": "error",
+            "kind": "too_many_ids",
+            "message": format!(
+                "mesh__wait watches at most {MAX_WAIT_IDS} ids and {} were given; nothing was waited on. Pass fewer ids, or leave `ids` out to watch every open question.",
+                requested.len()
+            ),
+        }));
+    }
+    for id in &requested {
+        match listed
+            .iter()
+            .find(|correlation| &correlation.record.id == id)
+        {
+            Some(correlation) if correlation.record.kind == CorrelationKind::Message => {
+                let thread = &correlation.record.thread;
+                return Err(json!({
+                    "status": "error",
+                    "kind": "not_a_question",
+                    "id": id,
+                    "thread": thread,
+                    "next_action": CHECK_INBOX_NEXT_ACTION,
+                    "message": format!(
+                        "'{id}' is a message, not a question, so mesh__wait has nothing to wait for; its reply lands in the inbox in thread {thread}. Read it with mesh__check_inbox. Nothing was waited on."
+                    ),
+                }));
+            }
+            Some(_) => {}
+            None => {
+                let recent = &questions[..questions.len().min(RECENT_QUESTIONS_SHOWN)];
+                let more = questions.len() - recent.len();
+                let shown = if recent.is_empty() {
+                    "none".to_string()
+                } else if more == 0 {
+                    recent.join(", ")
+                } else {
+                    format!("{} (+{more} more)", recent.join(", "))
+                };
+                return Err(json!({
+                    "status": "error",
+                    "kind": "unknown_id",
+                    "id": id,
+                    "recent_ids": recent,
+                    "message": format!(
+                        "No open question '{id}' in this session; recent ids: {shown}. Nothing was waited on. It may have been collected already; mesh__check_inbox lists answered questions awaiting collection."
+                    ),
+                }));
+            }
+        }
+    }
+    Ok(requested)
+}
+
+/// The `mesh__wait` result for where each watched question stood when the wait ended.
+/// A question gone meanwhile was collected by another call or closed; it is listed
+/// apart so it is not waited on again.
+fn wait_result(
+    slot: &MeshSlot,
+    listed: &[Correlation],
+    readiness: Vec<(String, Readiness)>,
+    timeout: Duration,
+) -> Value {
+    let naming = Naming::of(slot);
+    let mut ready = Vec::new();
+    let mut waiting = Vec::new();
+    let mut gone = Vec::new();
+    for (id, readiness) in readiness {
+        let state = match readiness {
+            Readiness::Answered => "answered",
+            Readiness::Escalated => "escalated",
+            Readiness::Waiting => {
+                waiting.push(id);
+                continue;
+            }
+            Readiness::Gone => {
+                gone.push(id);
+                continue;
+            }
+        };
+        let mut row = json!({
+            "id": id,
+            "state": state,
+            "next_action": collect_next_action(&id),
+        });
+        if let Some(destination) = listed
+            .iter()
+            .find(|correlation| correlation.record.id == id)
+            .map(|correlation| correlation.record.peer_destination.as_str())
+        {
+            row["to"] = json!(destination);
+            naming.name(
+                &mut row,
+                slot.identity_at(destination).as_deref(),
+                destination,
+            );
+        }
+        ready.push(row);
+    }
+
+    let mut result = if !ready.is_empty() {
+        let ids = ready
+            .iter()
+            .filter_map(|row| row["id"].as_str())
+            .collect::<Vec<_>>()
+            .join(", ");
+        json!({
+            "status": "ready",
+            "ready": ready,
+            "waiting": waiting,
+            "message": format!("Ready: {ids}. Collect each one with the command in its `next_action`; mesh__wait did not consume any reply."),
+        })
+    } else if waiting.is_empty() {
+        json!({
+            "status": "none",
+            "ready": [],
+            "waiting": [],
+            "message": "Nothing left to wait for: the watched questions were collected or closed meanwhile.",
+        })
+    } else {
+        json!({
+            "status": "timeout",
+            "ready": [],
+            "waiting": waiting,
+            "message": format!(
+                "No watched question was ready after {} s. They stay open; you will get a system_notifications entry when a reply lands. Continue with other work or wait again.",
+                timeout.as_secs()
+            ),
+        })
+    };
+    if !gone.is_empty() {
+        result["gone"] = json!(gone);
+    }
+    result
+}
+
 /// The inbox as the model reads it: the messages it has not read yet, which stay in the
 /// inbox for the person at the keyboard, grouped by sender and thread in first-seen
 /// order, since a thread id is the peer's own text and one peer must not file into
