@@ -95,6 +95,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".mesh help", Timing::Now),
     (".mesh on", CHANGES_TOOLS),
     (".mesh off", CHANGES_TOOLS),
+    (".mesh connect", Timing::Now),
     (".mesh status", Timing::Now),
     (".mesh session", Timing::Now),
     (".mesh people", Timing::Now),

@@ -312,6 +312,7 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
 
 /// The `.mesh` commands that run beside a turn, by (group, verb).
 const MESH_NOW: &[(&str, &str)] = &[
+    ("", "connect"),
     ("", "status"),
     ("", "session"),
     ("", "help"),

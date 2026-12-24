@@ -280,6 +280,7 @@ mod help_output_tests {
                 "command | what it does",
                 ".mesh on | Join the mesh for this session only; config.yaml is not changed",
                 ".mesh off | Leave the mesh and drop the mesh__* tools",
+                ".mesh connect | Use an invite code someone sent you: trust them and get a reply code to send back",
                 ".mesh status | Show your session's status card or set its objective",
                 ".mesh session | Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
                 ".mesh help | List the mesh commands by group",
