@@ -631,7 +631,7 @@ fn a_worker_box_runs_its_whole_lifecycle() -> Result<()> {
     )?;
     assert!(
         String::from_utf8_lossy(&box_config.stdout).contains("enabled: false"),
-        "the box config keeps the mesh on"
+        "the box config must have the mesh off"
     );
 
     let version = worker_box::exec(

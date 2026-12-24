@@ -43,9 +43,15 @@ const LIST_TIMEOUT: Duration = Duration::from_secs(30);
 const VERSION_TIMEOUT: Duration = Duration::from_secs(30);
 /// Long enough for `sbx exec` to start a stopped box before the version prints.
 const PROBE_TIMEOUT: Duration = Duration::from_secs(120);
+/// Long enough for `sbx exec` to start a stopped box before the marker is checked.
+const MARKER_TIMEOUT: Duration = Duration::from_secs(120);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 
 const STOPPED_STATUS: &str = "stopped";
+
+/// Written in the box as the last step of `prepare`, so a box without it never finished
+/// setup. It lives outside the copied config dir, so no config copy can bring it along.
+const READY_MARKER: &str = "/home/agent/.coyote-box-ready";
 
 /// What the kill script exits with when there is no pidfile or no such process, kept
 /// apart from the 1 that `sbx` itself exits with on failure.
@@ -135,8 +141,9 @@ pub(crate) fn ensure_sbx_ready() -> Result<()> {
 }
 
 /// Creates the box on `workspace`, an absolute session dir that exists. An existing box
-/// is left as it is, so calling this again is safe. Returns the canonical workspace,
-/// the spelling every later `-w` must use.
+/// that finished setup is reused and one that did not is created again, so calling
+/// this again is safe. Returns the canonical workspace, the spelling every later `-w`
+/// must use.
 pub(crate) fn prepare(name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
     Sbx::default().prepare(name, workspace)
 }
@@ -225,8 +232,20 @@ impl Sbx {
     fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
         let workspace = canonical_dir(workspace)?;
         if self.box_state(name)? != BoxState::Absent {
-            debug!("Worker box '{}' already exists", name.as_str());
-            return Ok(workspace);
+            if self.has_ready_marker(name) {
+                debug!("Worker box '{}' already exists", name.as_str());
+                return Ok(workspace);
+            }
+            warn!(
+                "Worker box '{}' never finished setup; creating it again",
+                name.as_str()
+            );
+            self.remove(name).with_context(|| {
+                format!(
+                    "Could not remove worker box '{}', which never finished setup",
+                    name.as_str()
+                )
+            })?;
         }
         let (policy, plan) =
             sandbox_plan(IsolationKind::Box).context("A boxed worker run has no sandbox plan")?;
@@ -256,16 +275,49 @@ impl Sbx {
             name.as_str(),
             Some(&config),
             policy,
-        ) {
+        )
+        .and_then(|_| self.write_ready_marker(name))
+        {
             if let Err(rm_err) = self.remove(name) {
                 warn!(
-                    "Could not remove worker box '{}' after its config copy failed: {rm_err:#}",
+                    "Could not remove worker box '{}' after its setup failed: {rm_err:#}",
                     name.as_str()
                 );
             }
             return Err(err);
         }
         Ok(workspace)
+    }
+
+    /// A check that fails counts as no marker, so the box is created again.
+    fn has_ready_marker(&self, name: &WorkerBoxName) -> bool {
+        match self.run_bounded(
+            &["exec", name.as_str(), "test", "-f", READY_MARKER],
+            MARKER_TIMEOUT,
+        ) {
+            Ok(status) => status.success(),
+            Err(err) => {
+                warn!(
+                    "Could not check worker box '{}' for its ready marker: {err:#}",
+                    name.as_str()
+                );
+                false
+            }
+        }
+    }
+
+    fn write_ready_marker(&self, name: &WorkerBoxName) -> Result<()> {
+        let status = self.run_bounded(
+            &["exec", name.as_str(), "touch", READY_MARKER],
+            MARKER_TIMEOUT,
+        )?;
+        if !status.success() {
+            bail!(
+                "Marking worker box '{}' ready failed: sbx exec exited with {status}",
+                name.as_str()
+            );
+        }
+        Ok(())
     }
 
     fn exec(
@@ -448,7 +500,8 @@ struct Finished {
 
 /// Runs `command`, writing `stdin` to it when its stdin is piped and keeping capped
 /// stdout and stderr when they are piped. Past `limit` the client is killed and this
-/// fails.
+/// fails. The bound relies on the sbx client's pipes closing when it is killed, since
+/// the readers wait for end of file.
 fn run_to_deadline(
     command: &mut Command,
     what: &str,
@@ -826,9 +879,11 @@ mod tests {
         /// any call whose stdin is a terminal to `tty`. `stop` fails on a box that is
         /// not running, as the worst case of the real one; `stop_refuse` makes it fail
         /// on a running box, `stop_exit` makes it exit with that code after stopping,
-        /// and `cp_exit` makes `cp` exit with that code. `version` is not logged; it
-        /// prints `sbx_version`, prints `sbx_version_stderr` to stderr, and exits with
-        /// the code in `sbx_version_exit`.
+        /// `rm_refuse` makes `rm` fail, and `cp_exit` makes `cp` exit with that code.
+        /// The box's ready marker is the `marker` file: `exec touch` writes it unless
+        /// `touch_exit` is set, `exec test -f` checks it, and `rm` deletes it. `version`
+        /// is not logged; it prints `sbx_version`, prints `sbx_version_stderr` to
+        /// stderr, and exits with the code in `sbx_version_exit`.
         const STUB_BODY: &str = r#"
 if [ "$1" = version ]; then
     [ -f "$dir/sbx_version" ] && cat "$dir/sbx_version"
@@ -854,8 +909,10 @@ stop)
     exit 0 ;;
 rm)
     grep -q "^$3 " "$dir/boxes" 2>/dev/null || { echo "sandbox $3 not found" >&2; exit 1; }
+    [ -f "$dir/rm_refuse" ] && exit 1
     grep -v "^$3 " "$dir/boxes" > "$dir/boxes.next"
-    mv "$dir/boxes.next" "$dir/boxes" ;;
+    mv "$dir/boxes.next" "$dir/boxes"
+    rm -f "$dir/marker" ;;
 cp)
     [ -f "$dir/cp_exit" ] && exit "$(cat "$dir/cp_exit")"
     mkdir -p "$dir/box"
@@ -871,6 +928,15 @@ exec)
         esac
     done
     shift
+    case "$1" in
+    test)
+        [ -f "$dir/marker" ]
+        exit ;;
+    touch)
+        [ -f "$dir/touch_exit" ] && exit "$(cat "$dir/touch_exit")"
+        : > "$dir/marker"
+        exit 0 ;;
+    esac
     if [ "$1" != coyote ]; then
         [ -f "$dir/sh_exit" ] && exit "$(cat "$dir/sh_exit")"
         exit 0
@@ -1081,10 +1147,12 @@ esac
                 !calls.iter().flatten().any(|arg| arg.contains("oauth")),
                 "{calls:?}"
             );
-            assert_eq!(
-                calls.last().unwrap()[..4],
-                args(&["exec", NAME, "sh", "-c"])
-            );
+            let [.., copy_tail, mark] = calls.as_slice() else {
+                panic!("{calls:?}");
+            };
+            assert_eq!(copy_tail[..4], args(&["exec", NAME, "sh", "-c"]));
+            assert_eq!(*mark, args(&["exec", NAME, "touch", READY_MARKER]));
+            assert!(stub.root().join("marker").is_file());
 
             assert_eq!(
                 stub.sent_to_box(),
@@ -1127,16 +1195,74 @@ esac
 
         #[test]
         #[serial]
-        fn prepare_leaves_an_existing_box_alone() {
+        fn prepare_reuses_an_existing_box_marked_ready() {
             let config = TestConfigDirGuard::new("worker-box-prepare-again");
             write_host_config_dir(&config);
             let stub = Stub::new("worker-box-prepare-again");
             stub.add_box();
+            stub.set("marker", "");
             let (given, canonical) = symlinked_workspace(stub.root());
 
             assert_eq!(stub.sbx.prepare(&name(), &given).unwrap(), canonical);
 
-            assert_eq!(stub.calls(), [args(&["ls"])]);
+            assert_eq!(
+                stub.calls(),
+                [
+                    args(&["ls"]),
+                    args(&["exec", NAME, "test", "-f", READY_MARKER])
+                ]
+            );
+        }
+
+        #[test]
+        #[serial]
+        fn prepare_creates_an_existing_box_without_the_ready_marker_again() {
+            let config = TestConfigDirGuard::new("worker-box-prepare-unmarked");
+            write_host_config_dir(&config);
+            let stub = Stub::new("worker-box-prepare-unmarked");
+            stub.add_box();
+            let workspace = fs::canonicalize(stub.root()).unwrap();
+
+            stub.sbx.prepare(&name(), &workspace).unwrap();
+
+            let calls = stub.calls();
+            assert_eq!(
+                calls[..4],
+                [
+                    args(&["ls"]),
+                    args(&["exec", NAME, "test", "-f", READY_MARKER]),
+                    args(&["ls"]),
+                    args(&["rm", "-f", NAME]),
+                ]
+            );
+            assert_eq!(calls[4][0], "create", "{calls:?}");
+            assert_eq!(
+                *calls.last().unwrap(),
+                args(&["exec", NAME, "touch", READY_MARKER])
+            );
+            assert_eq!(stub.listed(), format!("{NAME} running\n"));
+            assert!(stub.root().join("marker").is_file());
+        }
+
+        #[test]
+        #[serial]
+        fn prepare_refuses_an_unmarked_box_it_cannot_remove() {
+            let config = TestConfigDirGuard::new("worker-box-prepare-unmarked-stuck");
+            write_host_config_dir(&config);
+            let stub = Stub::new("worker-box-prepare-unmarked-stuck");
+            stub.add_box();
+            stub.set("rm_refuse", "");
+            let workspace = fs::canonicalize(stub.root()).unwrap();
+
+            let err = stub.sbx.prepare(&name(), &workspace).unwrap_err();
+
+            assert!(
+                format!("{err:#}").contains("never finished setup"),
+                "{err:#}"
+            );
+            let calls = stub.calls();
+            assert!(!calls.iter().any(|call| call[0] == "create"), "{calls:?}");
+            assert_eq!(stub.listed(), format!("{NAME} running\n"));
         }
 
         const NETWORK_ONLY_MIXIN: &str = r#"# syntax=docker/sandbox-kit:3
@@ -1224,16 +1350,46 @@ capabilities:
 
         #[test]
         #[serial]
-        fn prepare_leaves_an_existing_stopped_box_alone() {
+        fn prepare_removes_the_box_when_the_ready_marker_cannot_be_written() {
+            let config = TestConfigDirGuard::new("worker-box-prepare-mark-fails");
+            write_host_config_dir(&config);
+            let stub = Stub::new("worker-box-prepare-mark-fails");
+            stub.set("touch_exit", "1");
+            let workspace = fs::canonicalize(stub.root()).unwrap();
+
+            assert!(stub.sbx.prepare(&name(), &workspace).is_err());
+
+            let calls = stub.calls();
+            let mark = calls
+                .iter()
+                .position(|call| *call == args(&["exec", NAME, "touch", READY_MARKER]))
+                .unwrap();
+            assert!(
+                calls[mark..].contains(&args(&["rm", "-f", NAME])),
+                "{calls:?}"
+            );
+            assert_eq!(stub.listed(), "");
+        }
+
+        #[test]
+        #[serial]
+        fn prepare_reuses_an_existing_stopped_box_marked_ready() {
             let config = TestConfigDirGuard::new("worker-box-prepare-stopped");
             write_host_config_dir(&config);
             let stub = Stub::new("worker-box-prepare-stopped");
             stub.set("boxes", format!("{NAME} stopped\n"));
+            stub.set("marker", "");
             let workspace = fs::canonicalize(stub.root()).unwrap();
 
             stub.sbx.prepare(&name(), &workspace).unwrap();
 
-            assert_eq!(stub.calls(), [args(&["ls"])]);
+            assert_eq!(
+                stub.calls(),
+                [
+                    args(&["ls"]),
+                    args(&["exec", NAME, "test", "-f", READY_MARKER])
+                ]
+            );
         }
 
         #[test]
