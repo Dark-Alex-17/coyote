@@ -213,6 +213,9 @@ fn parse(path: &Path, text: &str) -> Result<Layout> {
     let mut section: Option<(String, usize)> = None;
     let mut block_names = BTreeSet::new();
     let mut block: Option<Block> = None;
+    let mut sub_names = BTreeSet::new();
+    let mut keys = BTreeSet::new();
+    let mut container = "before any section".to_string();
     let mut marker: Option<usize> = None;
     let in_section = |section: &Option<(String, usize)>, name: &str| {
         section.as_ref().is_some_and(|(open, _)| open == name)
@@ -246,6 +249,9 @@ fn parse(path: &Path, text: &str) -> Result<Layout> {
                 }
                 section = Some((name.clone(), index));
                 block_names.clear();
+                sub_names.clear();
+                keys.clear();
+                container = format!("in `[{name}]`");
             }
             LineKind::Header { depth: 2, name } => {
                 let Some((section_name, _)) = &section else {
@@ -274,30 +280,42 @@ fn parse(path: &Path, text: &str) -> Result<Layout> {
                     lines: index..index,
                     marked,
                 });
+                sub_names.clear();
+                keys.clear();
+                container = format!("in `[[{name}]]`");
             }
-            LineKind::Header { .. } => {
-                if block.is_none() {
+            LineKind::Header { name, .. } => {
+                let Some(open) = &block else {
                     return Err(doubt(
                         path,
                         index + 1,
                         "has a sub-block with no block above it",
                     ));
+                };
+                if !sub_names.insert(name.clone()) {
+                    return Err(doubt(
+                        path,
+                        index + 1,
+                        &format!(
+                            "names the sub-block `[[[{name}]]]` twice in `[[{}]]`",
+                            open.name
+                        ),
+                    ));
                 }
+                keys.clear();
+                container = format!("in `[[[{name}]]]`");
             }
             LineKind::Key { key, value } => {
+                if !keys.insert(key.clone()) {
+                    return Err(doubt(
+                        path,
+                        index + 1,
+                        &format!("sets `{key}` twice {container}"),
+                    ));
+                }
                 if block.is_none() && in_section(&section, RETICULUM) {
                     let value = unquoted(&text[value.clone()]).to_string();
-                    if layout
-                        .reticulum_keys
-                        .insert(key.clone(), (index, value))
-                        .is_some()
-                    {
-                        return Err(doubt(
-                            path,
-                            index + 1,
-                            &format!("sets `{key}` twice in `[{RETICULUM}]`"),
-                        ));
-                    }
+                    layout.reticulum_keys.insert(key.clone(), (index, value));
                 }
             }
         }
@@ -376,10 +394,19 @@ fn classify(text: &str, span: Range<usize>, first: bool) -> Result<LineKind, Str
         return Err("has a multi-line value".to_string());
     }
     let start = offset + eq + 1 + (rest.len() - value.len());
+    // ConfigObj ends a quoted value at the first matching quote and allows only a
+    // comment after it; an unquoted value ends at the first `#`.
     let len = match value.chars().next() {
-        Some(quote @ ('\'' | '"')) => value[1..]
-            .find(quote)
-            .map_or(value.trim_end().len(), |close| close + 2),
+        Some(quote @ ('\'' | '"')) => {
+            let Some(close) = value[1..].find(quote) else {
+                return Err("has a quoted value with no closing quote".to_string());
+            };
+            let after = value[close + 2..].trim_start();
+            if !after.is_empty() && !after.starts_with('#') {
+                return Err("has text after a quoted value".to_string());
+            }
+            close + 2
+        }
         _ => value.split('#').next().unwrap_or_default().trim_end().len(),
     };
     Ok(LineKind::Key {
@@ -562,6 +589,38 @@ mod tests {
         (
             "[reticulum]\nshare_instance = Yes\nshare_instance = Yes\n",
             "sets `share_instance` twice in `[reticulum]` (line 3)",
+        ),
+        (
+            "loglevel = 4\nloglevel = 4\n",
+            "sets `loglevel` twice before any section (line 2)",
+        ),
+        (
+            "[logging]\nloglevel = 4\nloglevel = 5\n",
+            "sets `loglevel` twice in `[logging]` (line 3)",
+        ),
+        (
+            "[interfaces]\n  [[x]]\n    type = a\n    type = b\n",
+            "sets `type` twice in `[[x]]` (line 4)",
+        ),
+        (
+            "[interfaces]\n  [[x]]\n    [[[a]]]\n      port = 1\n      port = 2\n",
+            "sets `port` twice in `[[[a]]]` (line 5)",
+        ),
+        (
+            "[interfaces]\n  [[x]]\n    [[[a]]]\n    [[[b]]]\n    [[[a]]]\n",
+            "names the sub-block `[[[a]]]` twice in `[[x]]` (line 5)",
+        ),
+        (
+            "[reticulum]\ninstance_name = \"team\n",
+            "has a quoted value with no closing quote (line 2)",
+        ),
+        (
+            "[reticulum]\nshare_instance = \"Yes\" junk\n",
+            "has text after a quoted value (line 2)",
+        ),
+        (
+            "[reticulum]\ninstance_name = 'a'b'\n",
+            "has text after a quoted value (line 2)",
         ),
         (
             "[interfaces]\n[[x]\n",
@@ -765,6 +824,11 @@ mod tests {
             "[logging]\n  [[x]]\n    a = 1\n".to_string(),
             "[interfaces]\n".to_string(),
             "[reticulum] # core\n[interfaces] # ports\n".to_string(),
+            "[reticulum]\nshare_instance = \"Yes\"  # note\n".to_string(),
+            "[reticulum]\nloglevel = 4\n[logging]\nloglevel = 4\n[interfaces]\n  [[a]]\n    \
+             type = x\n    [[[s]]]\n      type = y\n  [[b]]\n    type = x\n    [[[s]]]\n      \
+             type = y\n"
+                .to_string(),
         ];
         for text in shapes {
             let config = read_text(&text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false)
@@ -806,6 +870,14 @@ mod tests {
         ] {
             read_text(text, &abstract_instance("team"), true).unwrap();
         }
+
+        let text = "[reticulum]\nshare_instance = \"Yes\"  # note\n";
+        let config = read_text(text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let LineKind::Key { value, .. } = &config.lines[1].kind else {
+            panic!("line 2 is not a setting");
+        };
+        assert_eq!(&text[value.clone()], "\"Yes\"");
+        assert_eq!(unquoted(&text[value.clone()]), "Yes");
     }
 
     #[test]
