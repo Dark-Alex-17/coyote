@@ -11,6 +11,20 @@ use std::path::Path;
 
 const MESH_FIELD: &str = "mesh";
 
+/// The value of the top-level `mesh:` key of `text` as written, placeholders
+/// uninterpolated, or `null` when there is none. Refuses text [`rewrite`]
+/// cannot edit, so a block read here can be written back.
+pub(crate) fn current(text: &str) -> Result<serde_json::Value> {
+    config_edit::parse(text)?;
+    let value: serde_yaml::Value =
+        serde_yaml::from_str(text).context("config.yaml is not valid YAML")?;
+    let Some(mesh) = value.get(MESH_FIELD) else {
+        return Ok(serde_json::Value::Null);
+    };
+    serde_json::to_value(mesh)
+        .with_context(|| format!("the `{MESH_FIELD}:` block in config.yaml cannot be read"))
+}
+
 /// Replaces the value of the top-level `mesh:` key of `text` with `block`,
 /// rendered as an indented block, or appends a `mesh:` entry when there is
 /// none.
@@ -216,6 +230,33 @@ clients:
             format!("{BEFORE_MESH}  # mesh comment\n{NEW_BODY}{AFTER_MESH}")
         );
         config_edit::verify_rewrite(&src, &edited, MESH_FIELD, &block).unwrap();
+    }
+
+    #[test]
+    fn current_reads_the_mesh_value_as_written() {
+        assert_eq!(
+            current(&source()).unwrap(),
+            json!({ "enabled": false, "display_name": "old", "rnsd": { "port": 4242 } })
+        );
+        assert_eq!(
+            current(&format!("{BEFORE_MESH}{AFTER_MESH}")).unwrap(),
+            json!(null)
+        );
+        assert_eq!(current("save: true\n").unwrap(), json!(null));
+        assert_eq!(
+            current("mesh:\n  display_name: '{{NAME}}'\n").unwrap(),
+            json!({ "display_name": "{{NAME}}" })
+        );
+    }
+
+    #[test]
+    fn current_refuses_text_rewrite_refuses() {
+        for src in [
+            "mesh:\n  enabled: [true\n",
+            "clients:\n- type: openai\n  api_key: {{OPENAI_API_KEY}}\n",
+        ] {
+            assert!(current(src).is_err(), "{src}");
+        }
     }
 
     #[test]
