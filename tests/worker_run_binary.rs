@@ -112,15 +112,27 @@ fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
             "launch, exec or probe",
         ),
         (&["--worker-run=launch"], "--worker-task <id> is missing"),
-        (&["--worker-run=probe", "--worker-task", "t1"], "takes no other argument"),
+        (
+            &["--worker-run=probe", "--worker-task", "t1"],
+            "takes no other argument",
+        ),
         (&["--worker-run=probe", "hi"], "not a worker-run argument"),
     ] {
         let output = sandbox.run(args);
         let stderr = text(&output.stderr);
 
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", describe(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
         assert!(stderr.contains(reason), "{args:?}: {}", describe(&output));
-        assert!(!stderr.contains("Usage:"), "{args:?}: {}", describe(&output));
+        assert!(
+            !stderr.contains("Usage:"),
+            "{args:?}: {}",
+            describe(&output)
+        );
         sandbox.assert_state_dirs_empty(&output);
     }
 }
@@ -203,7 +215,85 @@ fn a_worker_run_inside_a_queued_invocation_is_a_usage_error_and_queues_nothing()
     ] {
         let output = sandbox.run(args);
 
-        assert_eq!(output.status.code(), Some(2), "{args:?}: {}", describe(&output));
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert!(
+            text(&output.stderr).contains("a queued run cannot carry --worker-run"),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        sandbox.assert_state_dirs_empty(&output);
+    }
+}
+
+#[test]
+fn worker_run_argv_edge_shapes_fail_as_usage_errors_before_clap() {
+    let sandbox = Sandbox::new("edges");
+    for (args, reason) in [
+        (&["--worker-run", "probe"][..], "takes its stage after `=`"),
+        (&["--worker-run"], "takes its stage after `=`"),
+        (&["--worker-run="], "launch, exec or probe"),
+        (&["--worker-run=PROBE"], "launch, exec or probe"),
+        (
+            &["--worker-run=probe", "--worker-run=probe"],
+            "more than once",
+        ),
+        (
+            &["--worker-run=launch", "--worker-task"],
+            "--worker-task requires a value",
+        ),
+        (&["--worker-task", "t1"], "--worker-run=<stage> is missing"),
+    ] {
+        let output = sandbox.run(args);
+        let stderr = text(&output.stderr);
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert!(stderr.contains(reason), "{args:?}: {}", describe(&output));
+        assert!(
+            !stderr.contains("Usage:"),
+            "{args:?}: {}",
+            describe(&output)
+        );
+        assert_eq!(text(&output.stdout), "", "{args:?}: {}", describe(&output));
+        sandbox.assert_state_dirs_empty(&output);
+    }
+}
+
+#[test]
+fn worker_run_probe_behind_the_wrapper_prefix_without_headless_still_answers() {
+    let sandbox = Sandbox::new("child-prefix");
+    let output = sandbox.run(&["--runs-child-of", "7", "--worker-run=probe"]);
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "1\n", "{}", describe(&output));
+    sandbox.assert_state_dirs_empty(&output);
+}
+
+#[test]
+fn a_queued_invocation_carrying_worker_run_arguments_anywhere_is_refused() {
+    let sandbox = Sandbox::new("queued-anywhere");
+    for args in [
+        &["runs", "submit", "--", "hi", "--worker-run=probe"][..],
+        &["runs", "submit", "--", "--worker-run", "probe"],
+        &["runs", "submit", "--", "--worker-task", "t1"],
+    ] {
+        let output = sandbox.run(args);
+
+        assert_eq!(
+            output.status.code(),
+            Some(2),
+            "{args:?}: {}",
+            describe(&output)
+        );
         assert!(
             text(&output.stderr).contains("a queued run cannot carry --worker-run"),
             "{args:?}: {}",

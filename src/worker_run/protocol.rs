@@ -168,7 +168,10 @@ fn from_versioned_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolE
 
 #[cfg_attr(
     not(test),
-    expect(dead_code, reason = "no caller until the launch stage reads the run plan")
+    expect(
+        dead_code,
+        reason = "no caller until the launch stage reads the run plan"
+    )
 )]
 impl RunPlan {
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, ProtocolError> {
@@ -277,7 +280,10 @@ pub(crate) struct WorkerRunInvocation {
 impl WorkerRunInvocation {
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "no caller until the runs side writes a worker-run argv")
+        expect(
+            dead_code,
+            reason = "no caller until the runs side writes a worker-run argv"
+        )
     )]
     pub(crate) fn to_argv(&self) -> Vec<OsString> {
         let mut argv = vec![OsString::from(format!(
@@ -565,7 +571,13 @@ mod tests {
             &["--worker-run=probe", "--worker-task", "t1"][..],
             &["--worker-run=probe", "--worker-box", BOX],
             &["--worker-run=probe", "--worker-local", &local],
-            &["--worker-task", "t1", "--worker-box", BOX, "--worker-run=probe"],
+            &[
+                "--worker-task",
+                "t1",
+                "--worker-box",
+                BOX,
+                "--worker-run=probe",
+            ],
         ] {
             let err = WorkerRunInvocation::parse(&os(args))
                 .unwrap_err()

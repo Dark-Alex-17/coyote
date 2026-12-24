@@ -40,10 +40,12 @@ pub(crate) fn split_worker_run_args(args: &[OsString]) -> Result<Option<WorkerRu
     if !rest.first().is_some_and(|arg| is_worker_flag(arg)) {
         return Ok(None);
     }
-    Ok(WorkerRunInvocation::parse(rest)?.map(|invocation| WorkerRunArgs {
-        run_child_of,
-        invocation,
-    }))
+    Ok(
+        WorkerRunInvocation::parse(rest)?.map(|invocation| WorkerRunArgs {
+            run_child_of,
+            invocation,
+        }),
+    )
 }
 
 /// Runs the selected stage and returns the line it prints on stdout. The probe prints
@@ -135,7 +137,13 @@ mod tests {
     fn a_malformed_worker_run_argv_is_claimed_and_refused() {
         for (args, reason) in [
             (
-                &["--worker-run=bogus", "--worker-task", "t1", "--worker-box", BOX][..],
+                &[
+                    "--worker-run=bogus",
+                    "--worker-task",
+                    "t1",
+                    "--worker-box",
+                    BOX,
+                ][..],
                 "launch, exec or probe",
             ),
             (&["--worker-run=launch"], "--worker-task <id> is missing"),

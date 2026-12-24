@@ -1442,7 +1442,10 @@ mod tests {
 
             let err = reject_misplaced_worker_run(&cli).unwrap_err().to_string();
 
-            assert!(err.contains("must be the first argument"), "{args:?}: {err}");
+            assert!(
+                err.contains("must be the first argument"),
+                "{args:?}: {err}"
+            );
         }
     }
 

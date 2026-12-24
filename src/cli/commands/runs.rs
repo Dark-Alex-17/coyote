@@ -11,8 +11,7 @@ use std::path::Path;
 
 const SANDBOX_REFUSAL: &str = "a queued run cannot launch a sandbox; to queue the run inside one, \
      put --sandbox first: coyote --sandbox runs submit ... or coyote --sandbox --run ...";
-const WORKER_RUN_REFUSAL: &str =
-    "a queued run cannot carry --worker-run or the other --worker-* arguments; only coyote \
+const WORKER_RUN_REFUSAL: &str = "a queued run cannot carry --worker-run or the other --worker-* arguments; only coyote \
      itself starts a worker run";
 
 #[derive(Args, Debug)]
@@ -862,10 +861,26 @@ mod tests {
     #[test]
     fn a_worker_run_inside_a_queued_invocation_is_refused() {
         for args in [
-            &["runs", "submit", "--", "--worker-run=launch", "--worker-task", "t1"][..],
+            &[
+                "runs",
+                "submit",
+                "--",
+                "--worker-run=launch",
+                "--worker-task",
+                "t1",
+            ][..],
             &["runs", "submit", "--label", "x", "--", "--worker-run=probe"],
             &["runs", "submit", "--worker-run=exec"],
-            &["runs", "submit", "--", "-a", "r", "--worker-task", "t1", "p"],
+            &[
+                "runs",
+                "submit",
+                "--",
+                "-a",
+                "r",
+                "--worker-task",
+                "t1",
+                "p",
+            ],
             &["--run", "--worker-run=launch", "--worker-task", "t1"],
             &["--run", "p", "--worker-box", "b"],
         ] {
@@ -888,7 +903,14 @@ mod tests {
     #[test]
     fn worker_run_words_in_a_queued_prompt_or_an_unqueued_one_are_not_refused() {
         for args in [
-            &["runs", "submit", "--", "-a", "r", "mention --worker-run here"][..],
+            &[
+                "runs",
+                "submit",
+                "--",
+                "-a",
+                "r",
+                "mention --worker-run here",
+            ][..],
             &["hi", "--worker-run=probe"],
         ] {
             parse(args).desugar_command().unwrap();
