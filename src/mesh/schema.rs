@@ -265,7 +265,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     ),
     (
         "work/task.rs",
-        &["TaskRecord", "TaskState", "TerminalOutcome"],
+        &["TaskRecord", "TaskState", "TerminalOutcome", "TaskUsage"],
     ),
 ];
 

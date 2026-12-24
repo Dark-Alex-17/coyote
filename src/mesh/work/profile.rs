@@ -912,6 +912,9 @@ mod tests {
             }) => vec![format!(
                 "mesh.worker.profiles[{profile}].params[{param}].{key}"
             )],
+            E::Config(C::MaxCostOutOfRange { cost }) => {
+                vec![format!("mesh.worker.max_cost_usd_per_day is {cost}")]
+            }
             E::UnknownDefaultProfile { name } => {
                 vec![format!("mesh.worker.default_profile is '{name}'")]
             }
@@ -1101,6 +1104,15 @@ mod tests {
                     param: "u".to_string(),
                     key: "pattern",
                     kind: ConfigType::Uint,
+                },
+            ),
+            (
+                WorkerConfig {
+                    max_cost_usd_per_day: -1.0,
+                    ..worker(Vec::new())
+                },
+                WorkerConfigError::MaxCostOutOfRange {
+                    cost: "-1".to_string(),
                 },
             ),
         ];

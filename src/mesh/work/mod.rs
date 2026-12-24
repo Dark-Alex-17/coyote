@@ -1,3 +1,8 @@
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "no caller until the worker admits tasks")
+)]
+pub(crate) mod budget;
 pub(crate) mod constants;
 pub(crate) mod fields;
 #[cfg_attr(

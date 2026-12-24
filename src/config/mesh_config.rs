@@ -427,6 +427,10 @@ pub enum WorkerConfigError {
         key: &'static str,
         kind: ParamType,
     },
+    /// The cost rendered as text, since a raw `f64` would cost the enum its `Eq`.
+    MaxCostOutOfRange {
+        cost: String,
+    },
 }
 
 impl fmt::Display for WorkerConfigError {
@@ -495,6 +499,10 @@ impl fmt::Display for WorkerConfigError {
                 f,
                 "mesh.worker.profiles[{profile}].params[{param}].{key} is set on a {kind} param; use type: str, or drop {key}"
             ),
+            Self::MaxCostOutOfRange { cost } => write!(
+                f,
+                "mesh.worker.max_cost_usd_per_day is {cost}, which is out of range; use 0 (no ceiling) or a positive amount"
+            ),
         }
     }
 }
@@ -520,6 +528,12 @@ impl WorkerConfig {
 
     /// Checks types and bounds only; macro steps and `pattern` regexes are compiled later.
     pub fn validate(&self) -> Result<(), WorkerConfigError> {
+        let cost = self.max_cost_usd_per_day;
+        if !cost.is_finite() || cost < 0.0 {
+            return Err(WorkerConfigError::MaxCostOutOfRange {
+                cost: cost.to_string(),
+            });
+        }
         let count = self.profiles.len();
         if count > WORKER_PROFILES_MAX {
             return Err(WorkerConfigError::TooManyProfiles { count });
@@ -1337,6 +1351,36 @@ mod tests {
                 name: "echo".to_string()
             })
         );
+    }
+
+    #[test]
+    fn worker_validate_accepts_only_zero_or_a_positive_finite_daily_cost_ceiling() {
+        for accepted in [0.0, 1.5] {
+            let config = WorkerConfig {
+                max_cost_usd_per_day: accepted,
+                ..Default::default()
+            };
+            config.validate().unwrap();
+        }
+        for (refused, rendered) in [(-0.5, "-0.5"), (f64::NAN, "NaN"), (f64::INFINITY, "inf")] {
+            let config = WorkerConfig {
+                max_cost_usd_per_day: refused,
+                ..Default::default()
+            };
+            let err = config.validate().unwrap_err();
+            assert_eq!(
+                err,
+                WorkerConfigError::MaxCostOutOfRange {
+                    cost: rendered.to_string()
+                }
+            );
+            assert_eq!(
+                err.to_string(),
+                format!(
+                    "mesh.worker.max_cost_usd_per_day is {rendered}, which is out of range; use 0 (no ceiling) or a positive amount"
+                )
+            );
+        }
     }
 
     #[test]
