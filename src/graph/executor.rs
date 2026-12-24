@@ -20,6 +20,7 @@ use crate::config::{
     AgentVariable, AgentVariables, RenderMode, RequestContext, child_sessions_enabled,
 };
 use crate::events::{Event, Origin};
+use crate::function::user_interaction::stop_if_worker_question_denied;
 use crate::hooks::{self, HookEvent, ResolvedHook};
 use crate::supervisor::mailbox::{Inbox, PeerAssignment, PeerRegistry, graph_agent_id};
 use crate::utils::{AbortSignal, TaskCancelGuard, wait_abort_signal, wait_user_interrupt};
@@ -202,6 +203,7 @@ impl GraphExecutor {
                     sorted_frontier(&frontier)
                 );
             }
+            stop_if_worker_question_denied()?;
             if let Some(t) = graph_timeout
                 && start.elapsed() > t
             {
@@ -4057,6 +4059,43 @@ nodes:
             format!("{err:#}").contains("headless: node gate auto-answered 25 times"),
             "{err:#}"
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn worker_run_denial_stops_the_frontier_before_the_next_node_runs() {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        crate::function::user_interaction::record_worker_denied_question("graph asks q4z");
+        let ws = TestWorkspace::new();
+        let ran = ws.dir.join("ran");
+        ws.write_script(
+            "first.sh",
+            &format!("#!/bin/bash\ntouch '{}'\necho '{{}}'\n", ran.display()),
+        );
+        let yaml = r#"
+name: worker_run_denial
+start: first
+nodes:
+  first:
+    type: script
+    script: first.sh
+    next: done
+  done:
+    type: end
+    output: "finished"
+"#;
+        let graph: Graph = serde_yaml::from_str(yaml).unwrap();
+
+        let err = GraphExecutor::new(graph, &ws.dir)
+            .execute(&mut make_ctx(), create_abort_signal())
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("The worker run stopped"),
+            "{err:#}"
+        );
+        assert!(!ran.exists());
     }
 
     #[tokio::test]

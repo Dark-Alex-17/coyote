@@ -2,6 +2,8 @@ use super::*;
 
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; the key is replaced only while no session on this config dir is on the mesh, then `.mesh on` announces the new one.";
+const MESH_OFF_IN_WORKER_RUN: &str =
+    "The mesh stays off inside a worker run, whatever the config says.";
 
 pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
@@ -21,13 +23,14 @@ pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Res
 /// `.mesh on` restores it), no node is running, and this is the REPL itself rather than a
 /// macro step or a one-shot run. `Repl::run` asks at start and `after_session_entered`
 /// asks behind every path that enters a session; the join itself then refuses without a
-/// session.
+/// session. A worker run never joins.
 pub(crate) fn autostart_wanted(ctx: &RequestContext) -> bool {
     ctx.working_mode.is_repl()
         && !ctx.macro_flag
         && ctx.mesh_enabled_in_config
         && ctx.app.config.mesh.enabled
         && ctx.app.mesh.get().is_none()
+        && !crate::utils::worker_run_exec()
 }
 
 /// Joins the mesh for this session because config.yaml asked for it: `.mesh on --yes`
@@ -79,6 +82,9 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         fresh,
         preview,
     } = options;
+    if crate::utils::worker_run_exec() {
+        bail!(MESH_OFF_IN_WORKER_RUN);
+    }
     if ctx.app.mesh.get().is_some() {
         bail!(MESH_ALREADY_ON);
     }

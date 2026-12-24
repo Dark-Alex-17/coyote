@@ -152,6 +152,7 @@ async fn async_main() -> Result<()> {
         if let Some(id) = worker_run.run_child_of {
             runs::exec::mark_run_child(id);
         }
+        mark_worker_run_stage(worker_run.invocation.stage);
         println!("{}", worker_run::run(&worker_run.invocation)?);
         return Ok(());
     }
@@ -1111,6 +1112,13 @@ fn reject_misplaced_worker_run(cli: &Cli) -> Result<()> {
     Ok(())
 }
 
+fn mark_worker_run_stage(stage: worker_run::protocol::WorkerRunStage) {
+    WORKER_RUN_EXEC.store(
+        stage == worker_run::protocol::WorkerRunStage::Exec,
+        Ordering::SeqCst,
+    );
+}
+
 /// Exits 2, the status clap gives a usage error, for argv refused outside clap.
 fn exit_usage_error(err: &anyhow::Error) -> ! {
     eprintln!("error: {err:#}");
@@ -1633,5 +1641,19 @@ mod tests {
                 assert!(!err.contains("tok-dots..name"), "{err}");
             }
         });
+    }
+
+    #[test]
+    #[serial]
+    fn only_the_exec_stage_marks_the_process_as_a_worker_run() {
+        use crate::worker_run::protocol::WorkerRunStage;
+        let _marker = crate::testing::AtomicFlagGuard::set(&WORKER_RUN_EXEC, false);
+
+        mark_worker_run_stage(WorkerRunStage::Exec);
+        assert!(worker_run_exec());
+        for stage in [WorkerRunStage::Launch, WorkerRunStage::Probe] {
+            mark_worker_run_stage(stage);
+            assert!(!worker_run_exec(), "{}", stage.as_str());
+        }
     }
 }

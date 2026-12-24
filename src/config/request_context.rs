@@ -42,6 +42,7 @@ use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
+    is_withheld_from_worker_run,
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
     mesh::MESH_FUNCTION_PREFIX,
@@ -73,6 +74,7 @@ use crate::utils::process::ProcessStamp;
 use crate::utils::{
     AbortSignal, OutputSink, UserInterrupt, abortable_run_with_spinner, create_abort_signal,
     edit_file, estimate_token_length, fuzzy_filter, get_env_name, now, render_prompt, temp_file,
+    worker_run_exec,
 };
 use comfy_table::{ContentArrangement, Table, presets::UTF8_FULL};
 use serde::Serialize;
@@ -301,9 +303,9 @@ pub fn jobs_enabled(agent: Option<&Agent>, app: &AppConfig) -> bool {
 }
 
 /// A spawned child gets a fresh, empty slot, so this is false for every child even when
-/// the parent's is on.
+/// the parent's is on. A worker run keeps off the mesh whatever the config says.
 pub fn mesh_tools_available(app: &AppConfig, mesh: &MeshSlot) -> bool {
-    app.function_calling_support && app.mesh.enabled && mesh.get().is_some()
+    app.function_calling_support && app.mesh.enabled && mesh.get().is_some() && !worker_run_exec()
 }
 
 fn check_builtin_session_name(agent: &Agent, name: Option<&str>) -> Result<()> {
@@ -3090,7 +3092,9 @@ impl RequestContext {
     }
 
     pub fn should_register_memory_tools(&self) -> bool {
-        self.should_inject_memory() && self.app.config.function_calling_support
+        self.should_inject_memory()
+            && self.app.config.function_calling_support
+            && !worker_run_exec()
     }
 
     pub fn auto_continue_config(&self) -> AutoContinueConfig {
@@ -4907,6 +4911,10 @@ impl RequestContext {
 
             let todo_access = TodoAccess::of(self);
             functions.retain(|v| todo_access.offers(&v.name));
+
+            if worker_run_exec() {
+                functions.retain(|v| !is_withheld_from_worker_run(&v.name));
+            }
         }
 
         functions
@@ -10084,6 +10092,7 @@ mod tests {
     use crate::config::tool_scope::test_fixtures::{FixtureServer, fixture_runtime};
     use crate::config::{AppState, SESSIONS_DIR_NAME, StubSpawnsGuard, WORKSPACE_COYOTE_DIR_NAME};
     use crate::function::jobs::RingBuf;
+    use crate::function::user_interaction::WorkerRunGuard;
     use crate::function::{ToolCall, skill};
     use crate::graph::{GraphRunResult, LastRun};
     use crate::hooks::{HookDef, HooksMap, test_sink};
@@ -18972,6 +18981,117 @@ mod tests {
                 .any(|f| f.name.starts_with(RAG_FUNCTION_PREFIX));
             assert_eq!(has_rag, expected, "{name}");
         }
+    }
+
+    /// A context with a memory store, a RAG attached and the mesh enabled, rebuilt and
+    /// then offered the mesh tools, as the scope refreshes do.
+    fn worker_run_scope_ctx() -> RequestContext {
+        let index = paths::global_memory_index_file();
+        create_dir_all(index.parent().unwrap()).unwrap();
+        write(index, "# Memory\n").unwrap();
+        let mut ctx = RequestContext::new(app_state_with_mcp_config(false, &[]), WorkingMode::Cmd);
+        ctx.update_app_config(|app| {
+            app.memory = Some(true);
+            app.mesh.enabled = true;
+        });
+        ctx.rag = Some(yaml_rag("worker-run-scope"));
+        let app = ctx.app.config.clone();
+        run_async(ctx.rebuild_tool_scope(&app, None, utils::create_abort_signal())).unwrap();
+        ctx.tool_scope.functions.append_mesh_functions();
+        ctx
+    }
+
+    fn every_tool_role() -> Role {
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["all".to_string()]));
+        role
+    }
+
+    fn withheld_families(names: impl IntoIterator<Item = String>) -> BTreeSet<&'static str> {
+        let mut families = BTreeSet::new();
+        for name in names {
+            for prefix in [
+                MEMORY_FUNCTION_PREFIX,
+                RAG_FUNCTION_PREFIX,
+                MESH_FUNCTION_PREFIX,
+            ] {
+                if name.starts_with(prefix) {
+                    families.insert(prefix);
+                }
+            }
+        }
+        families
+    }
+
+    fn scope_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    fn enabled_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.select_enabled_functions(&every_tool_role())
+            .into_iter()
+            .map(|f| f.name)
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn outside_a_worker_run_the_scope_declares_memory_rag_and_mesh_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        let _worker = WorkerRunGuard::set(false);
+        let ctx = worker_run_scope_ctx();
+        let all = BTreeSet::from([
+            MEMORY_FUNCTION_PREFIX,
+            RAG_FUNCTION_PREFIX,
+            MESH_FUNCTION_PREFIX,
+        ]);
+
+        assert_eq!(withheld_families(scope_names(&ctx)), all);
+        assert_eq!(withheld_families(enabled_names(&ctx)), all);
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_scope_declares_no_memory_rag_or_mesh_tool() {
+        let _guard = HelperConfigDirGuard::new();
+        let _worker = WorkerRunGuard::set(true);
+        let mut ctx = worker_run_scope_ctx();
+
+        assert!(!ctx.should_register_memory_tools());
+        let declared = scope_names(&ctx);
+        assert!(
+            withheld_families(declared.clone()).is_empty(),
+            "{declared:?}"
+        );
+        assert!(
+            declared
+                .iter()
+                .any(|name| name.starts_with(JOB_FUNCTION_PREFIX))
+        );
+
+        // A declaration that bypasses the `append_*` calls is still never selected.
+        let bypassing = crate::function::memory::memory_function_declarations()
+            .into_iter()
+            .chain(crate::function::rag_query::rag_query_function_declarations())
+            .chain(crate::function::mesh::mesh_function_declarations());
+        for declaration in bypassing {
+            ctx.tool_scope.functions.append_declaration(declaration);
+        }
+        let selected = enabled_names(&ctx);
+        assert!(
+            withheld_families(selected.clone()).is_empty(),
+            "{selected:?}"
+        );
+        assert!(
+            selected
+                .iter()
+                .any(|name| name.starts_with(JOB_FUNCTION_PREFIX))
+        );
     }
 
     #[test]

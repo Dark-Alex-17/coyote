@@ -5,6 +5,7 @@ use super::types::{ConcurrencyCap, Graph, MapNode, Node, NodeType};
 use super::user_interaction::HeadlessAnswerGuard;
 use super::validator::branch_subgraph;
 use crate::config::{RenderMode, RequestContext};
+use crate::function::user_interaction::stop_if_worker_question_denied;
 use crate::graph::type_name;
 use crate::supervisor::mailbox::{Inbox, PeerAssignment, PeerRegistry, graph_agent_id};
 use crate::utils::TaskCancelGuard;
@@ -301,6 +302,7 @@ async fn run_chain_step(
     if step_ctx.abort_signal.aborted() {
         bail!("aborted");
     }
+    stop_if_worker_question_denied()?;
     let node = step_ctx
         .graph
         .get_node(current)
@@ -2141,6 +2143,29 @@ nodes:
         assert_eq!(state.state().loop_count("doubler"), 0);
         assert!(state.state().get("output").is_none());
         assert!(peers.0.is_finished(&peers.1.0));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn run_item_chain_stops_before_its_first_step_once_a_worker_run_denied_a_question() {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        crate::function::user_interaction::record_worker_denied_question("branch asks q4z");
+        let h = Harness::new(DOUBLER_GRAPH);
+        h.ws.write_py(
+            "doubler.py",
+            r#"print(json.dumps({"output": state["item"] * 2}))"#,
+        );
+        let mut state = item_state(json!(3));
+        let mut ctx = silent_ctx();
+
+        let chain = unwrap_err_chain(h.run("doubler", None, &mut state, &mut ctx).await);
+
+        assert!(
+            chain.contains("failed at node 'doubler' (step 1): The worker run stopped"),
+            "{chain}"
+        );
+        assert_eq!(state.state().loop_count("doubler"), 0);
+        assert!(state.state().get("output").is_none());
     }
 
     #[tokio::test]

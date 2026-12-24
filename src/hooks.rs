@@ -3750,6 +3750,40 @@ mod tests {
 
     #[test]
     #[serial]
+    fn user_tool_hooks_in_a_worker_run_carry_the_worker_deny_route() {
+        let _sink = test_sink::install();
+        let mut ctx = ctx_with_global_hooks(hooks_map("tool.started", &[("route-w2d", "true")]));
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        let _acp_on = testing::AtomicFlagGuard::set(&utils::ACP_SERVER, true);
+        let _headless_on = testing::AtomicFlagGuard::set(&utils::HEADLESS, true);
+
+        for depth in [0, 1] {
+            ctx.current_depth = depth;
+            test_sink::drain();
+            emit(
+                &ctx,
+                Event::ToolStarted {
+                    origin: Origin::from(&ctx),
+                    name: "user__input".to_string(),
+                    call_id: "route-call-w2d".to_string(),
+                    args: "{}".to_string(),
+                },
+            );
+            let routes: Vec<_> = test_sink::drain()
+                .into_iter()
+                .filter(|capture| capture.hook_name == "route-w2d")
+                .map(|capture| capture.envs.get(UserInteractionRoute::ENV).cloned())
+                .collect();
+            assert_eq!(
+                routes,
+                vec![Some("worker-deny".to_string())],
+                "depth {depth}"
+            );
+        }
+    }
+
+    #[test]
+    #[serial]
     fn session_deleted_hooks_carry_the_depth_of_the_resolving_context() {
         let _guard = test_sink::install();
         let marker = "deleted-depth-q8r";

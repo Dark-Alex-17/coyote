@@ -1,3 +1,4 @@
+use super::user_interaction::worker_denied_question;
 use super::{FunctionDeclaration, JsonSchema};
 use crate::client::{Model, ModelType, call_chat_completions};
 use crate::config::child_sessions::{
@@ -971,6 +972,10 @@ fn run_child_agent_with_graph_inputs(
                     accumulated_output.push('\n');
                 }
                 accumulated_output.push_str(&output);
+            }
+
+            if worker_denied_question().is_some() {
+                break;
             }
 
             if tool_results.is_empty() {
@@ -4208,6 +4213,7 @@ mod tests {
     use crate::config::test_fixtures::{FixtureServer, fixture_runtime};
     use crate::config::{AgentConfig, AppConfig, AppState, SessionScope, WorkingMode, paths};
     use crate::function::jobs::RingBuf;
+    use crate::function::user_interaction::WorkerRunGuard;
     use crate::function::{ToolCall, ToolResult};
     use crate::mcp::{McpServer, McpServersConfig, McpTransportType};
     use crate::supervisor::escalation::{EscalationQueue, EscalationRequest};
@@ -6918,6 +6924,56 @@ mod tests {
         );
         let raw = read_to_string(&path).unwrap();
         assert!(!raw.contains("compressing"));
+    }
+
+    /// Through the real child loop: a `user__input` a worker run denies ends the child
+    /// on that round, so the model gets one request and the scripted reply after it is
+    /// never asked for.
+    #[test]
+    #[serial]
+    fn a_worker_run_denial_ends_the_child_loop_after_one_request() {
+        let _guard = TestConfigDirGuard::new("agents-tests");
+        let _worker = WorkerRunGuard::set(true);
+        let agent_name = unique_agent_name("test_child_worker_deny");
+        write_config_only_agent(&agent_name);
+        let ask = json!({
+            "id": "stub", "object": "chat.completion", "created": 0, "model": "stub-model",
+            "choices": [{"index": 0, "finish_reason": "tool_calls",
+                "message": {"role": "assistant", "content": null, "tool_calls": [{
+                    "id": "call-1", "type": "function",
+                    "function": {
+                        "name": "user__input",
+                        "arguments": json!({"question": "child asks cw-4d"}).to_string(),
+                    }
+                }]}}],
+            "usage": {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
+        });
+        let server = ScriptedModelServer::serving(vec![
+            (200, ask.to_string()),
+            ScriptedModelServer::text_reply("a second request must never be sent"),
+        ]);
+        let mut ctx = ctx_with_stub_model(&server, 100_000);
+        let spawn = build_ready_spawn(&mut ctx, json!({"agent": agent_name, "prompt": "hi"}));
+        let ChildSpawn {
+            mut child_ctx,
+            input,
+            child_abort,
+            ..
+        } = *spawn;
+        child_ctx
+            .tool_scope
+            .functions
+            .append_user_interaction_functions();
+
+        let output = run_async(run_child_agent(child_ctx, input, child_abort)).unwrap();
+
+        assert_eq!(output, "");
+        let requests = server.requests();
+        assert_eq!(requests.len(), 1, "{requests:?}");
+        assert_eq!(
+            worker_denied_question().as_deref(),
+            Some("child asks cw-4d")
+        );
     }
 
     /// Through the real child loop: a resumed child whose first request the

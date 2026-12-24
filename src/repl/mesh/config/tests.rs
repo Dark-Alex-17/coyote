@@ -605,3 +605,38 @@ fn propagation_node_rows_list_nearest_first_or_say_none() {
         "with nothing filed the configured hash still shows, in place of none heard yet"
     );
 }
+
+fn mesh_enabled_repl_ctx() -> RequestContext {
+    let mut ctx = RequestContext::new(
+        std::sync::Arc::new(crate::config::AppState::test_default()),
+        crate::config::WorkingMode::Repl,
+    );
+    ctx.update_app_config(|app| app.mesh.enabled = true);
+    ctx.mesh_enabled_in_config = true;
+    ctx.session = Some(crate::config::Session::default());
+    ctx
+}
+
+#[test]
+#[serial_test::serial]
+fn a_worker_run_never_wants_an_autostart_with_the_mesh_enabled() {
+    let ctx = mesh_enabled_repl_ctx();
+    {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(false);
+        assert!(autostart_wanted(&ctx));
+    }
+    let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+    assert!(!autostart_wanted(&ctx));
+}
+
+#[tokio::test]
+#[serial_test::serial]
+async fn a_worker_run_refuses_to_join_the_mesh_before_starting_a_node() {
+    let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+    let mut ctx = mesh_enabled_repl_ctx();
+
+    let err = autostart(&mut ctx).await.unwrap_err();
+
+    assert_eq!(err.to_string(), MESH_OFF_IN_WORKER_RUN);
+    assert!(ctx.app.mesh.get().is_none());
+}

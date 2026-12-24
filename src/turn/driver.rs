@@ -3,6 +3,7 @@ use crate::config::todo_state::TodoState;
 use crate::config::{AppConfig, Input, RequestContext, RoleLike, Session, TURN_INTERRUPTED_TEXT};
 use crate::events::{NoticeKind, Origin};
 use crate::function::agents::{GuardrailAction, check_pending_tasks_guardrail, pending_tasks};
+use crate::function::user_interaction::worker_denied_question;
 use crate::graph;
 use crate::graph::dispatch::{GraphTurn, run_graph_turn};
 use crate::graph::llm::CompletionRunner;
@@ -427,6 +428,11 @@ impl TurnDriver<'_> {
             let (output, tool_results) = (self.runner)(&input, ctx, abort_signal.clone()).await?;
             ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
 
+            // A denied question ends the run; the requester answers it, not the model.
+            if worker_denied_question().is_some() {
+                break;
+            }
+
             if !tool_results.is_empty() {
                 input = input.merge_tool_results(output, tool_results);
                 let (next, _) = ctx.maybe_checkpoint_tool_loop(input)?;
@@ -847,6 +853,7 @@ mod tests {
     use crate::config::{AppState, WorkingMode};
     use crate::events::{Event, RecordingSink};
     use crate::function::jobs::RingBuf;
+    use crate::function::user_interaction::{WorkerRunGuard, handle_user_tool};
     use crate::function::{ToolCall, ToolResult, eval_tool_calls};
     use crate::graph::llm::CompletionFuture;
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
@@ -1279,6 +1286,40 @@ mod tests {
 
         assert_eq!(outcome, TurnOutcome::Completed);
         assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// A `user__input` a worker run denies ends the headless turn on that round: the
+    /// round's results are never sent back, so the model sees exactly one request.
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_denial_ends_the_headless_turn_after_one_call() {
+        let _worker = WorkerRunGuard::set(true);
+        let mut ctx = silent_ctx();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            seen.fetch_add(1, Ordering::SeqCst);
+            boxed_completion(async move {
+                let args = json!({ "question": "which branch? wd-7q" });
+                let output = handle_user_tool(ctx, "user__input", &args).await?;
+                let call = ToolCall::new("user__input".to_string(), args, Some("id-1".to_string()));
+                Ok((String::new(), vec![ToolResult::new(call, output)]))
+            })
+        });
+
+        let outcome = tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(&mut ctx, TurnMode::Headless, "hi", &mut runner),
+        )
+        .await
+        .expect("the denied turn did not finish within 5s");
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            worker_denied_question().as_deref(),
+            Some("which branch? wd-7q")
+        );
     }
 
     /// One tool round through `eval_tool_calls`, so a queued user line is
