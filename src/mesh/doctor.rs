@@ -524,20 +524,20 @@ fn last_seen(row: Option<&RowFacts>) -> Check {
     }
 }
 
-const COYOTE_VERSION: &str = "Coyote version";
+const COYOTE_VERSION_CHECK: &str = "Coyote version";
 
 fn coyote_version(row: Option<&RowFacts>) -> Check {
     let Some(row) = row else {
         return Check {
             status: CheckStatus::Warn,
-            what: COYOTE_VERSION,
+            what: COYOTE_VERSION_CHECK,
             detail: "not seen yet, so their version can't be checked".to_string(),
             next_step: None,
         };
     };
     let Compatibility::Incompatible { found } = row.compatibility else {
         return ok(
-            COYOTE_VERSION,
+            COYOTE_VERSION_CHECK,
             "your versions of Coyote can talk to each other".to_string(),
         );
     };
@@ -553,7 +553,7 @@ fn coyote_version(row: Option<&RowFacts>) -> Check {
     };
     Check {
         status: CheckStatus::Fail,
-        what: COYOTE_VERSION,
+        what: COYOTE_VERSION_CHECK,
         detail: format!(
             "their Coyote speaks mesh protocol {found} and yours speaks {ours}, so nothing can be sent to them"
         ),
@@ -1179,7 +1179,7 @@ mod tests {
             [
                 TRUST,
                 LAST_SEEN,
-                COYOTE_VERSION,
+                COYOTE_VERSION_CHECK,
                 REACHABLE,
                 LAST_CONNECTION,
                 REFUSED_YOU
@@ -1426,7 +1426,7 @@ mod tests {
                 row: None,
                 ..reachable_person()
             },
-            COYOTE_VERSION,
+            COYOTE_VERSION_CHECK,
         );
         assert_eq!(check.status, CheckStatus::Warn);
         assert_eq!(
@@ -1434,7 +1434,7 @@ mod tests {
             "not seen yet, so their version can't be checked"
         );
         assert_eq!(check.next_step, None);
-        let compatible = person_check(reachable_person(), COYOTE_VERSION);
+        let compatible = person_check(reachable_person(), COYOTE_VERSION_CHECK);
         assert_eq!(compatible.status, CheckStatus::Ok);
     }
 
@@ -1449,7 +1449,7 @@ mod tests {
                     row: Some(incompatible_row(found)),
                     ..reachable_person()
                 },
-                COYOTE_VERSION,
+                COYOTE_VERSION_CHECK,
             );
             assert_eq!(check.status, CheckStatus::Fail);
             assert_eq!(
