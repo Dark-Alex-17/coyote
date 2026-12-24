@@ -243,7 +243,7 @@ impl InviteStore {
     /// The open invites in file order; the file is not touched.
     #[cfg_attr(
         not(test),
-        expect(dead_code, reason = "until the mesh invites command lists them")
+        expect(dead_code, reason = "until the mesh invite list command calls it")
     )]
     pub(crate) fn list(&self, now: SystemTime) -> Result<Vec<InviteRecord>> {
         let mut records = self.file.list()?;
