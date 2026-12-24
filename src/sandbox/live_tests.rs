@@ -377,11 +377,14 @@ fn create_live_sandbox(
     super::preflight::check(&base, mixins, Some(&generated_kit), secret_names)?;
 
     let name = format!("{prefix}-{}", std::process::id());
-    let args = super::build_create_args(&name, base_kit, mixins, Some(generated))?;
+    // `sbx exec -w` only accepts the workspace spelled as it was created, and
+    // callers may pass a path under the symlinked temp dir.
+    let workspace = fs::canonicalize(workspace)?;
+    let args = super::build_create_args(&name, base_kit, mixins, Some(generated), &workspace)?;
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
     let guard = SandboxGuard::new(which::which(super::SBX_BINARY)?, &name);
-    let create = sbx("create", &args, Some(workspace))?;
+    let create = sbx("create", &args, Some(&workspace))?;
     assert!(
         create.status.success(),
         "sbx create exited with {}",
