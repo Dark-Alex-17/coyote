@@ -227,11 +227,19 @@ fn worker_run_launch_fails_with_an_outcome_and_usage_when_the_inner_coyote_lacks
     let output = sandbox.run_in(&session, &args, &plan(None));
 
     assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    let stderr = text(&output.stderr);
     assert!(
-        text(&output.stderr).contains("The worker run failed; its outcome says why."),
+        stderr.contains("The worker run failed; its outcome says why."),
         "{}",
         describe(&output)
     );
+    assert!(!stderr.contains("Review the diff."), "{}", describe(&output));
+    let log = fs::read_to_string(sandbox.dirs().cache.join("coyote.log")).unwrap();
+    assert!(
+        log.contains("The worker run left no outcome this coyote can read"),
+        "{log}"
+    );
+    assert!(!log.contains("Review the diff."), "{log}");
     let outcome = outcome(&session);
     assert_eq!(outcome["status"], "failed", "{outcome}");
     let content = outcome["content"].as_str().unwrap();
@@ -268,6 +276,11 @@ fn worker_run_launch_of_an_expired_plan_prints_expired_and_exits_zero() {
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "expired\n", "{}", describe(&output));
+    assert!(
+        !text(&output.stderr).contains("Review the diff."),
+        "{}",
+        describe(&output)
+    );
     assert_eq!(outcome(&session)["status"], "expired");
     assert_eq!(entries(&state), Vec::<PathBuf>::new());
 }

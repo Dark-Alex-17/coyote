@@ -269,7 +269,9 @@ fn run_inner(inner: &Inner, cwd: &Path, argv: &[OsString], stdin: &[u8]) -> Resu
 
 /// The exec stage as a local coyote: its config and cache dirs are the session's state
 /// dir, and nothing else is added to the environment it inherits. It stays in the launch
-/// stage's process group, which the runs wrapper kills as a whole.
+/// stage's process group: the runs wrapper starts the launch stage in a group of its own
+/// (`process_group(0)` in `src/runs/exec.rs`) and `stop_child` there signals that whole
+/// group with `killpg`.
 fn local_command(exe: &Path, state_dir: &Path, cwd: &Path, argv: &[OsString]) -> Command {
     let mut command = Command::new(exe);
     command
@@ -769,6 +771,27 @@ mod tests {
                     .collect();
                 assert_eq!(left, vec![planted], "{case}");
             }
+        }
+
+        #[test]
+        fn a_stale_task_dir_is_recreated_empty_before_the_inner_stage_starts() {
+            let fixture = Fixture::new("launch-stale");
+            fs::create_dir_all(fixture.task_dir()).unwrap();
+            fs::write(fixture.outcome_file(), answered().to_json().unwrap()).unwrap();
+            fs::write(fixture.task_dir().join("pid"), "41\n").unwrap();
+            let listing = fixture.path("listing.txt");
+            let exe = fixture.stub(&format!(
+                "cat > /dev/null\nls -A {} > {}",
+                quoted(&fixture.task_dir()),
+                quoted(&listing)
+            ));
+
+            let outcome = fixture.launch(exe, &plan(None).to_json().unwrap());
+
+            assert_eq!(fs::read_to_string(&listing).unwrap(), "");
+            assert_unread_by_local(&outcome, "stale task dir");
+            assert_ne!(outcome, answered());
+            assert_eq!(fixture.on_disk(), outcome);
         }
 
         #[test]
