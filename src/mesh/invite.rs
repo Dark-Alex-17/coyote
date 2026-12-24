@@ -3,8 +3,12 @@
 //! exactly what was sent or is refused with a reason.
 
 use crate::mesh::hex_lower;
+use crate::mesh::invites::{InviteScope, InviteStore, Redeemed, Spend};
+use crate::mesh::trust::{LiveMesh, MESH_OFF, TrustChange, TrustOptions, TrustStore, row_derives};
 
+use anyhow::{Result, anyhow, bail};
 use std::fmt;
+use std::time::SystemTime;
 use subtle::ConstantTimeEq;
 
 pub(crate) const CODE_VERSION: u8 = 1;
@@ -369,18 +373,10 @@ impl ReplyCode {
         Ok(Self::new(session_address, token))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the accept core reads it")
-    )]
     pub(crate) fn session_address(&self) -> &[u8; ADDRESS_LEN] {
         &self.0.session_address
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the accept core reads it")
-    )]
     pub(crate) fn token(&self) -> &[u8; TOKEN_LEN] {
         &self.0.token
     }
@@ -396,9 +392,117 @@ impl fmt::Display for ReplyCode {
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum AcceptOutcome {
+    Trusted {
+        scope: InviteScope,
+        destination_hash: String,
+        identity_hash: String,
+        change: TrustChange,
+        label: Option<String>,
+    },
+    Refused(AcceptRefusal),
+}
+
+/// Every way a reply code can fail to match an open invite gets the one `NoOpenInvite`,
+/// so the answer does not tell a guesser which case it hit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptRefusal {
+    NoOpenInvite,
+    OwnSession,
+}
+
+impl fmt::Display for AcceptRefusal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NoOpenInvite => write!(
+                f,
+                "That reply code does not match an open invite. Invites expire, get used up and can be cancelled."
+            ),
+            Self::OwnSession => write!(
+                f,
+                "That reply code names this session; a session cannot accept its own invite."
+            ),
+        }
+    }
+}
+
+/// Trusts the session `reply` names, as the invite its token opens is scoped, and spends
+/// one use of that invite. The trust call runs inside the invite store's lock, so two
+/// accepts of a last use cannot both trust; a trust that fails spends nothing and its
+/// error comes back unchanged.
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "until the mesh invite accept command calls it")
+)]
+pub(crate) fn accept_reply(
+    invites: &InviteStore,
+    trust: &TrustStore,
+    mesh: &dyn LiveMesh,
+    own_session: &[u8; ADDRESS_LEN],
+    reply: &ReplyCode,
+    now: SystemTime,
+) -> Result<AcceptOutcome> {
+    if reply.session_address() == own_session {
+        return Ok(AcceptOutcome::Refused(AcceptRefusal::OwnSession));
+    }
+    let destination_hash = hex_lower(reply.session_address());
+    let redeemed = invites.redeem(reply.token(), now, |record| {
+        let (identity_hash, change) = match record.scope {
+            InviteScope::Session => {
+                let outcome = trust.trust_destination(
+                    mesh,
+                    &destination_hash,
+                    TrustOptions::default(),
+                    now,
+                )?;
+                (outcome.identity_hash, outcome.change)
+            }
+            InviteScope::User => {
+                let identity_hash = seen_identity(mesh, &destination_hash)?;
+                let change =
+                    trust.trust_identity(mesh, &identity_hash, TrustOptions::default(), now)?;
+                (identity_hash, change)
+            }
+        };
+        Ok(Spend::Consume(AcceptOutcome::Trusted {
+            scope: record.scope,
+            destination_hash: destination_hash.clone(),
+            identity_hash,
+            change,
+            label: record.label.clone(),
+        }))
+    })?;
+    Ok(match redeemed {
+        Redeemed::NoOpenInvite => AcceptOutcome::Refused(AcceptRefusal::NoOpenInvite),
+        Redeemed::Spent(outcome) | Redeemed::Kept(outcome) => outcome,
+    })
+}
+
+/// The user ID the peer table proves for `destination_hash`. Only a row whose destination
+/// derives from it counts: the user ID column alone is what the peer claimed.
+fn seen_identity(mesh: &dyn LiveMesh, destination_hash: &str) -> Result<String> {
+    let peers = mesh.peers().ok_or_else(|| anyhow!(MESH_OFF))?;
+    match peers.get(destination_hash) {
+        Some(record) if row_derives(&record) => Ok(record.identity_hash),
+        _ => bail!(
+            "Session {destination_hash} has not been seen online with what proves its user ID, so its user cannot be trusted yet. Run `.mesh people list` to see the sessions you have seen, and try again once it is there."
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::decode_hex;
+    use crate::mesh::invites::NewInvite;
+    use crate::mesh::peers::{PeerSighting, PeerTable};
+    use crate::mesh::test_support::{Announced, MeshOn, TempDir, announced, t_epoch};
+    use crate::mesh::trust::IdentityStanding;
+    use parking_lot::Mutex;
+    use std::fs;
+    use std::sync::{Arc, Barrier};
+    use std::time::Duration;
 
     struct SplitMix(u64);
 
@@ -698,5 +802,368 @@ mod tests {
         let reply = ReplyCode::new(address, token);
         assert_eq!(reply.session_address(), &address);
         assert_eq!(reply.token(), &token);
+    }
+
+    const OWN_SESSION: [u8; ADDRESS_LEN] = [0xee; ADDRESS_LEN];
+    const NO_OPEN_INVITE: &str = "That reply code does not match an open invite. Invites expire, get used up and can be cancelled.";
+
+    /// The inviting session: its invites, its trust list and the sessions it has seen.
+    struct Inviter {
+        invites: InviteStore,
+        trust: TrustStore,
+        mesh: MeshOn,
+        _tmp: TempDir,
+    }
+
+    impl Inviter {
+        fn new(tag: &str) -> Self {
+            let tmp = TempDir::new(tag);
+            let peers = PeerTable::load(tmp.path.join("peers.json"), t_epoch(1_000)).unwrap();
+            Self {
+                invites: InviteStore::new(&tmp.path),
+                trust: TrustStore::open(&tmp.path).unwrap(),
+                mesh: MeshOn(Arc::new(peers), Mutex::new(Vec::new())),
+                _tmp: tmp,
+            }
+        }
+
+        fn invite(&self, scope: InviteScope, uses: u32, lifetime_secs: u64) -> [u8; TOKEN_LEN] {
+            let new = NewInvite {
+                scope,
+                lifetime: Duration::from_secs(lifetime_secs),
+                uses,
+                label: Some("for Bob".to_string()),
+            };
+            *self
+                .invites
+                .create(OWN_SESSION, new, t_epoch(1_000))
+                .unwrap()
+                .token()
+        }
+
+        fn seen(&self, peer: &Announced) {
+            self.mesh.0.observe(
+                PeerSighting {
+                    destination_hash: peer.destination_hash.clone(),
+                    identity_hash: peer.identity_hash.clone(),
+                    name_hash: peer.name_hash.clone(),
+                    public_key: None,
+                    display_name: Some("Bob".to_string()),
+                    protocol_version: 1,
+                },
+                t_epoch(1_000),
+            );
+        }
+
+        fn accept(
+            &self,
+            session_address: [u8; ADDRESS_LEN],
+            token: [u8; TOKEN_LEN],
+            now: SystemTime,
+        ) -> Result<AcceptOutcome> {
+            accept_reply(
+                &self.invites,
+                &self.trust,
+                &self.mesh,
+                &OWN_SESSION,
+                &ReplyCode::new(session_address, token),
+                now,
+            )
+        }
+
+        fn invite_bytes(&self) -> Option<Vec<u8>> {
+            fs::read(self.invites.path()).ok()
+        }
+
+        fn uses_left(&self) -> Vec<u32> {
+            self.invites
+                .list(t_epoch(1_100))
+                .unwrap()
+                .iter()
+                .map(|record| record.uses_left)
+                .collect()
+        }
+
+        fn standing(&self, peer: &Announced) -> IdentityStanding {
+            self.trust.identity_standing(&peer.identity_hash)
+        }
+    }
+
+    fn address_of(peer: &Announced) -> [u8; ADDRESS_LEN] {
+        decode_hex(&peer.destination_hash)
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    fn trusted(scope: InviteScope, peer: &Announced) -> AcceptOutcome {
+        AcceptOutcome::Trusted {
+            scope,
+            destination_hash: peer.destination_hash.clone(),
+            identity_hash: peer.identity_hash.clone(),
+            change: TrustChange::Added,
+            label: Some("for Bob".to_string()),
+        }
+    }
+
+    #[test]
+    fn a_reply_to_any_invite_that_is_not_open_gets_the_one_refusal_and_trusts_nobody() {
+        let fx = Inviter::new("accept-not-open");
+        let peer = announced("alpha");
+        let other = announced("beta");
+        fx.seen(&peer);
+        fx.seen(&other);
+        let expired = fx.invite(InviteScope::Session, 1, 100);
+        let cancelled = fx.invite(InviteScope::Session, 1, 600);
+        let used_up = fx.invite(InviteScope::User, 1, 600);
+        fx.invite(InviteScope::Session, 1, 600);
+        assert!(fx.invites.cancel(&cancelled, t_epoch(1_000)).unwrap());
+        fx.accept(address_of(&other), used_up, t_epoch(1_000))
+            .unwrap();
+
+        for (name, token, now, prunes) in [
+            ("unknown", [0x5a; TOKEN_LEN], t_epoch(1_050), false),
+            ("cancelled", cancelled, t_epoch(1_050), false),
+            ("used up", used_up, t_epoch(1_050), false),
+            ("expired", expired, t_epoch(1_200), true),
+        ] {
+            let bytes = fx.invite_bytes();
+            let open = fx.invites.list(now).unwrap();
+
+            let outcome = fx.accept(address_of(&peer), token, now).unwrap();
+
+            assert_eq!(
+                outcome,
+                AcceptOutcome::Refused(AcceptRefusal::NoOpenInvite),
+                "{name}"
+            );
+            assert_eq!(AcceptRefusal::NoOpenInvite.to_string(), NO_OPEN_INVITE);
+            assert_eq!(fx.invites.list(now).unwrap(), open, "{name}");
+            if !prunes {
+                assert_eq!(fx.invite_bytes(), bytes, "{name}");
+            }
+            assert_eq!(fx.standing(&peer), IdentityStanding::Unknown, "{name}");
+            assert!(
+                !fx.trust
+                    .is_trusted_destination(&peer.identity_hash, &peer.destination_hash),
+                "{name}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_session_invite_trusts_the_session_and_spends_one_use() {
+        let fx = Inviter::new("accept-session");
+        let (first, second) = (announced("alpha"), announced("beta"));
+        fx.seen(&first);
+        fx.seen(&second);
+        let shared = fx.invite(InviteScope::Session, 2, 600);
+        let single = fx.invite(InviteScope::Session, 1, 600);
+
+        assert_eq!(
+            fx.accept(address_of(&first), shared, t_epoch(1_100))
+                .unwrap(),
+            trusted(InviteScope::Session, &first)
+        );
+        assert_eq!(fx.uses_left(), [1, 1]);
+        assert_eq!(
+            fx.accept(address_of(&second), single, t_epoch(1_100))
+                .unwrap(),
+            trusted(InviteScope::Session, &second)
+        );
+        assert_eq!(fx.uses_left(), [1]);
+
+        for peer in [&first, &second] {
+            assert!(
+                fx.trust
+                    .is_trusted_destination(&peer.identity_hash, &peer.destination_hash)
+            );
+            assert_eq!(
+                fx.standing(peer),
+                IdentityStanding::Trusted {
+                    all_destinations: false
+                }
+            );
+        }
+    }
+
+    #[test]
+    fn a_user_invite_trusts_the_user_for_all_their_sessions() {
+        let fx = Inviter::new("accept-user");
+        let peer = announced("alpha");
+        fx.seen(&peer);
+        let token = fx.invite(InviteScope::User, 1, 600);
+
+        assert_eq!(
+            fx.accept(address_of(&peer), token, t_epoch(1_100)).unwrap(),
+            trusted(InviteScope::User, &peer)
+        );
+        assert_eq!(
+            fx.standing(&peer),
+            IdentityStanding::Trusted {
+                all_destinations: true
+            }
+        );
+        assert!(fx.uses_left().is_empty());
+    }
+
+    #[test]
+    fn a_reply_naming_this_session_is_refused_before_the_invite_is_read() {
+        let fx = Inviter::new("accept-own");
+        let token = fx.invite(InviteScope::Session, 1, 600);
+        let bytes = fx.invite_bytes();
+
+        let outcome = fx.accept(OWN_SESSION, token, t_epoch(1_100)).unwrap();
+
+        assert_eq!(outcome, AcceptOutcome::Refused(AcceptRefusal::OwnSession));
+        assert_eq!(
+            AcceptRefusal::OwnSession.to_string(),
+            "That reply code names this session; a session cannot accept its own invite."
+        );
+        assert_eq!(fx.invite_bytes(), bytes);
+        assert_eq!(fx.uses_left(), [1]);
+    }
+
+    #[test]
+    fn a_blocked_user_keeps_the_trust_refusal_and_spends_no_use() {
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let fx = Inviter::new("accept-blocked");
+            let peer = announced("alpha");
+            fx.seen(&peer);
+            fx.trust
+                .block_identity(&fx.mesh, &peer.identity_hash, None, t_epoch(1_000))
+                .unwrap();
+            let direct = match scope {
+                InviteScope::Session => fx
+                    .trust
+                    .trust_destination(
+                        &fx.mesh,
+                        &peer.destination_hash,
+                        TrustOptions::default(),
+                        t_epoch(1_000),
+                    )
+                    .map(|_| ()),
+                InviteScope::User => fx
+                    .trust
+                    .trust_identity(
+                        &fx.mesh,
+                        &peer.identity_hash,
+                        TrustOptions::default(),
+                        t_epoch(1_000),
+                    )
+                    .map(|_| ()),
+            }
+            .unwrap_err()
+            .to_string();
+            let token = fx.invite(scope, 1, 600);
+            let bytes = fx.invite_bytes();
+
+            let err = fx
+                .accept(address_of(&peer), token, t_epoch(1_100))
+                .unwrap_err();
+
+            assert_eq!(err.to_string(), direct, "{scope:?}");
+            assert!(
+                direct.contains(&format!(
+                    "Run `.mesh access unblock user {}` first",
+                    peer.identity_hash
+                )),
+                "{direct}"
+            );
+            assert_eq!(fx.invite_bytes(), bytes, "{scope:?}");
+            assert_eq!(fx.standing(&peer), IdentityStanding::Blocked, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_session_not_seen_is_refused_and_spends_no_use() {
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let fx = Inviter::new("accept-unseen");
+            let peer = announced("alpha");
+            let token = fx.invite(scope, 1, 600);
+            let bytes = fx.invite_bytes();
+
+            let err = fx
+                .accept(address_of(&peer), token, t_epoch(1_100))
+                .unwrap_err();
+
+            assert!(
+                err.to_string().starts_with(&format!(
+                    "Session {} has not been seen",
+                    peer.destination_hash
+                )),
+                "{err}"
+            );
+            assert_eq!(fx.invite_bytes(), bytes, "{scope:?}");
+            assert_eq!(fx.standing(&peer), IdentityStanding::Unknown, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn a_user_invite_refuses_a_seen_row_whose_user_id_is_only_claimed() {
+        let fx = Inviter::new("accept-claimed");
+        let (peer, claimed) = (announced("alpha"), announced("beta"));
+        fx.seen(&Announced {
+            destination_hash: peer.destination_hash.clone(),
+            identity_hash: claimed.identity_hash.clone(),
+            name_hash: peer.name_hash.clone(),
+        });
+        let token = fx.invite(InviteScope::User, 1, 600);
+        let bytes = fx.invite_bytes();
+
+        let err = fx
+            .accept(address_of(&peer), token, t_epoch(1_100))
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Session {} has not been seen online with what proves its user ID, so its user cannot be trusted yet. Run `.mesh people list` to see the sessions you have seen, and try again once it is there.",
+                peer.destination_hash
+            )
+        );
+        assert_eq!(fx.invite_bytes(), bytes);
+        assert_eq!(fx.standing(&claimed), IdentityStanding::Unknown);
+    }
+
+    #[test]
+    fn two_replies_racing_for_a_last_use_trust_one_session() {
+        let fx = Inviter::new("accept-race");
+        let racers = [announced("alpha"), announced("beta")];
+        for peer in &racers {
+            fx.seen(peer);
+        }
+        let token = fx.invite(InviteScope::Session, 1, 600);
+        let start = Barrier::new(2);
+
+        let mut outcomes: Vec<AcceptOutcome> = std::thread::scope(|scope| {
+            let handles: Vec<_> = racers
+                .iter()
+                .map(|peer| {
+                    let (fx, start) = (&fx, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        fx.accept(address_of(peer), token, t_epoch(1_100)).unwrap()
+                    })
+                })
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).collect()
+        });
+        outcomes.sort_by_key(|outcome| matches!(outcome, AcceptOutcome::Trusted { .. }));
+
+        assert_eq!(
+            outcomes[0],
+            AcceptOutcome::Refused(AcceptRefusal::NoOpenInvite)
+        );
+        let AcceptOutcome::Trusted { identity_hash, .. } = &outcomes[1] else {
+            panic!("no reply was trusted: {outcomes:?}");
+        };
+        let trusted: Vec<&Announced> = racers
+            .iter()
+            .filter(|peer| fx.standing(peer) != IdentityStanding::Unknown)
+            .collect();
+        assert_eq!(trusted.len(), 1);
+        assert_eq!(&trusted[0].identity_hash, identity_hash);
+        assert!(fx.uses_left().is_empty());
     }
 }

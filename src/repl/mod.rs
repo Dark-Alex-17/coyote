@@ -264,11 +264,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
             "Disable a single MCP server in the current context",
             AssertState::pass(),
         ),
-        ReplCommand::new(
-            ".mesh",
-            "List the mesh commands by group",
-            AssertState::pass(),
-        ),
+        ReplCommand::new(".mesh", mesh::OVERVIEW_SUMMARY, AssertState::pass()),
         ReplCommand::new(
             ".mesh on",
             "Join the mesh for this session only; config.yaml is not changed",
@@ -10326,17 +10322,15 @@ local_hello() {\n\
     #[test]
     fn mesh_verbs_and_repl_commands_never_drift() {
         let top_level = || mesh::COMMANDS.iter().filter(|spec| spec.group.is_empty());
-        let help = top_level()
-            .find(|spec| spec.verb == "help")
-            .expect("`.mesh help` is a top-level verb");
-        let expected: Vec<(String, &str)> = std::iter::once((".mesh".to_string(), help.summary))
-            .chain(top_level().map(|spec| (format!(".mesh {}", spec.verb), spec.summary)))
-            .chain(
-                mesh::GROUPS
-                    .iter()
-                    .map(|group| (format!(".mesh {}", group.name), group.summary)),
-            )
-            .collect();
+        let expected: Vec<(String, &str)> =
+            std::iter::once((".mesh".to_string(), mesh::OVERVIEW_SUMMARY))
+                .chain(top_level().map(|spec| (format!(".mesh {}", spec.verb), spec.summary)))
+                .chain(
+                    mesh::GROUPS
+                        .iter()
+                        .map(|group| (format!(".mesh {}", group.name), group.summary)),
+                )
+                .collect();
         let rows: Vec<(String, &str)> = REPL_COMMANDS
             .iter()
             .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))

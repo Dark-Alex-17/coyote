@@ -8,6 +8,7 @@ mod files;
 mod help;
 mod messaging;
 mod output;
+mod overview;
 mod people;
 
 pub(crate) use access::*;
@@ -17,6 +18,7 @@ pub(crate) use files::*;
 pub(crate) use help::*;
 pub(crate) use messaging::*;
 pub(crate) use output::*;
+pub(crate) use overview::*;
 pub(crate) use people::*;
 
 use args::*;
@@ -725,7 +727,7 @@ async fn run_verb(
     args: Option<&str>,
 ) -> Result<()> {
     let Some((first, rest)) = split_verb(args) else {
-        out_text(&render_help());
+        show_overview(ctx).await;
         return Ok(());
     };
     let (group, verb, rest) = if is_group(first) {
@@ -6079,6 +6081,7 @@ mod tests {
             let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
             for line in [
                 ".mesh",
+                ".mesh help",
                 ".mesh envoy brief note",
                 ".mesh envoy brief nonsense",
                 ".mesh config show",
@@ -7327,10 +7330,6 @@ mod tests {
         /// read `--help` or the unknown words as hints naming undispatched commands.
         const PINNED_HELP: &[(&str, &str)] = &[
             (
-                "",
-                "998243798dda62e6e4e4209ac1976b26c0a81dc27efa606869df7cb2588cc328",
-            ),
-            (
                 "--help",
                 "998243798dda62e6e4e4209ac1976b26c0a81dc27efa606869df7cb2588cc328",
             ),
@@ -7735,8 +7734,14 @@ mod tests {
             for prefix in [CommandPrefix::Slash, CommandPrefix::Both] {
                 let mut ctx = test_ctx(CtxMode::Chat(prefix), MeshConfig::default());
 
-                // Bare `/mesh` is the verb list, `/mesh config show` the info card.
-                let help = run_async(out_of(&mut ctx, "/mesh")).unwrap();
+                // Bare `/mesh` is the overview, `/mesh help` the verb list and
+                // `/mesh config show` the info card.
+                let overview = run_async(out_of(&mut ctx, "/mesh")).unwrap();
+                assert!(
+                    overview.starts_with("Mesh: off for this session."),
+                    "{prefix}: {overview}"
+                );
+                let help = run_async(out_of(&mut ctx, "/mesh help")).unwrap();
                 assert!(help.contains("Mesh commands"), "{prefix}: {help}");
                 let info = run_async(out_of(&mut ctx, "/mesh config show")).unwrap();
                 assert!(has_info_row(&info, "reach"), "{prefix}: {info}");
@@ -7762,7 +7767,12 @@ mod tests {
 
             // Under both, the dot form is a command as well.
             let mut ctx = test_ctx(CtxMode::Chat(CommandPrefix::Both), MeshConfig::default());
-            let help = run_async(out_of(&mut ctx, ".mesh")).unwrap();
+            let overview = run_async(out_of(&mut ctx, ".mesh")).unwrap();
+            assert!(
+                overview.starts_with("Mesh: off for this session."),
+                "{overview}"
+            );
+            let help = run_async(out_of(&mut ctx, ".mesh help")).unwrap();
             assert!(help.contains("Mesh commands"), "{help}");
         }
 
@@ -7808,24 +7818,48 @@ mod tests {
             let _capture = capture::install();
             let _script = prompt_script::install(&[]);
             let mut ctx = test_ctx(CtxMode::Chat(CommandPrefix::Dot), MeshConfig::default());
+            let overview_off = |sigil: char| {
+                [
+                    "Mesh: off for this session.".to_string(),
+                    "unread messages: 0".to_string(),
+                    format!("Next: `{sigil}mesh on` joins the mesh for this session."),
+                    format!("`{sigil}mesh help` lists the mesh commands."),
+                ]
+                .join("\n")
+            };
 
-            let help = run_async(out_of(&mut ctx, ".mesh")).unwrap();
+            assert_eq!(
+                run_async(out_of(&mut ctx, ".mesh")).unwrap(),
+                overview_off('.')
+            );
+            let help = run_async(out_of(&mut ctx, ".mesh help")).unwrap();
             assert!(help.contains("Mesh commands"), "{help}");
 
             run_async(run(&mut ctx, ".set command_prefix slash")).unwrap();
             assert_eq!(ctx.command_prefix(), CommandPrefix::Slash);
 
-            // The very next mesh line already honours the new sigil...
-            let help = run_async(out_of(&mut ctx, "/mesh")).unwrap();
+            // The very next mesh line already honours the new sigil, its hints too...
+            assert_eq!(
+                run_async(out_of(&mut ctx, "/mesh")).unwrap(),
+                overview_off('/')
+            );
+            let help = run_async(out_of(&mut ctx, "/mesh help")).unwrap();
             assert!(help.contains("Mesh commands"), "{help}");
             // ...and the old one is chat now.
+            let out = run_async(out_of(&mut ctx, ".mesh help"))
+                .expect("a dot-led line is chat under slash");
+            assert!(!out.contains("Mesh commands"), "{out}");
             let out =
                 run_async(out_of(&mut ctx, ".mesh")).expect("a dot-led line is chat under slash");
-            assert!(!out.contains("Mesh commands"), "{out}");
+            assert!(!out.contains("Mesh: off"), "{out}");
 
             // Switching back through the slash form restores the dot verbs.
             run_async(run(&mut ctx, "/set command_prefix dot")).unwrap();
-            let help = run_async(out_of(&mut ctx, ".mesh")).unwrap();
+            assert_eq!(
+                run_async(out_of(&mut ctx, ".mesh")).unwrap(),
+                overview_off('.')
+            );
+            let help = run_async(out_of(&mut ctx, ".mesh help")).unwrap();
             assert!(help.contains("Mesh commands"), "{help}");
         }
 
@@ -8150,7 +8184,7 @@ mod tests {
                 );
             }
 
-            let mut list = run_async(out_of(&mut ctx, ".mesh")).unwrap();
+            let mut list = run_async(out_of(&mut ctx, ".mesh help")).unwrap();
             for GroupSpec { name: group, .. } in GROUPS {
                 list.push('\n');
                 list.push_str(&run_async(out_of(&mut ctx, &format!(".mesh {group}"))).unwrap());
@@ -26501,12 +26535,11 @@ mod tests {
             }
 
             /// One row per command in table order, `messaging sync` and `access forget` among them and none
-            /// of the withdrawn spellings; `.mesh help` prints the same list, `.mesh help
-            /// --yes` is a single usage refusal, and under the node neither touches
-            /// anything.
+            /// of the withdrawn spellings; `.mesh help --yes` is a single usage refusal, and
+            /// under the node neither touches anything.
             #[test]
             #[serial]
-            fn bare_mesh_and_mesh_help_list_every_command_in_table_order() {
+            fn mesh_help_lists_every_command_in_table_order() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-usage-probe-verb-list");
                 let _capture = capture::install();
                 let _script = prompt_script::install(&[]);
@@ -26524,7 +26557,7 @@ mod tests {
                     .unwrap();
                     let before = trust_file(&trust).expect("the record is on disk");
 
-                    let out = out_of(&mut ctx, ".mesh").await.unwrap();
+                    let out = out_of(&mut ctx, ".mesh help").await.unwrap();
                     let mut listing = out.clone();
                     for GroupSpec { name: group, .. } in GROUPS {
                         listing.push('\n');
@@ -26599,7 +26632,6 @@ mod tests {
                         listing.contains("Erase everything you know about them, blocks included; they become a stranger"),
                         "{listing}"
                     );
-                    assert_eq!(out_of(&mut ctx, ".mesh help").await.unwrap(), out);
 
                     let printed = stdout_lines().len();
                     let err = refusal(&mut ctx, ".mesh help --yes").await;
