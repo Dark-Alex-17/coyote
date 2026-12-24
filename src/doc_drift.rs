@@ -22,8 +22,8 @@ use crate::config::memory::{
 use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
-    DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS,
-    MeshBrief, MeshConfig, RNSD_PORT_ZERO,
+    DEFAULT_ENVOY_MEMORY_TTL_HOURS, DEFAULT_STEERING_MAX_PER_HOUR, EnvoyMemoryConfig,
+    LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS, MeshBrief, MeshConfig, RNSD_PORT_ZERO, SteeringConfig,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -69,6 +69,7 @@ use crate::mesh::request::{
     DEFAULT_LINK_TIMEOUT, DEFAULT_REQUEST_TIMEOUT, RequestError, left_mesh_hint_when,
     request_remedy, short,
 };
+use crate::mesh::steering::answer;
 use crate::mesh::test_support::Compatibility;
 use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
@@ -121,25 +122,25 @@ use crate::repl::mesh::{
     PENDING_ACCESS_TITLE, PENDING_ASKED_COMMANDS, PENDING_ASKED_TITLE, PENDING_ESCALATED_COMMANDS,
     PENDING_ESCALATED_TITLE, PENDING_EXPIRES_IN_LEAD, PENDING_ID_LEAD, PENDING_NONE_TAIL,
     PENDING_OWN_MARK, PENDING_SENT_COMMANDS, PENDING_SENT_TITLE, PENDING_SESSION_LEFT_LEAD,
-    PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER, PROPAGATION_NODES_KEY, QUIET_SYNC_ALL_PROCESSED,
-    QUIET_SYNC_LEAD, QUIET_SYNC_LISTED, QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM,
-    RATE_LIMITED_IN_THE_LAST, RATE_LIMITED_LISTED_LEAD, RATE_LIMITED_LISTED_TAIL,
-    RATE_LIMITED_NEXT_LEAD, RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE, REDIALING_WARNING_TAIL,
-    REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR, REQUEST_PROGRESS_TAIL,
-    REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL, RNSD_KEY, RNSD_ROW_GAP,
-    ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT, SENDING_PROGRESS_TEMPLATE, SENT_LABEL,
-    SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD, SESSIONS_WORD, SHARE_RULES_TABLE_HEADER,
-    SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED, SHARE_VERDICT_NOT_ALLOWED,
-    SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED, STALE_LEGEND_LEAD,
-    STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL, START_RNSD_WARNING_TAIL,
-    STATUS_CARD_PREVIEW_ROW, STATUS_PROGRESS_TEMPLATE, STATUS_UNREACHABLE_TAIL,
-    STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD, SUPERSEDED_STATE_TAIL,
-    SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE, TOO_LARGE_REFUSAL_TEMPLATE,
-    TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL, TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD,
-    UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL, UNSERVABLE_LEAD, UNSERVABLE_REFUSE,
-    UNSERVABLE_SIZE_LEAD, UNSERVABLE_SIZE_LIMIT, UNSERVABLE_SIZE_TAIL, UNSERVABLE_TAIL,
-    UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY, USER_KNOWN, USER_NOW_KNOWN, VIA_DIRECT,
-    VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
+    PENDING_STEER_NO_TURN_YET, PENDING_STEER_TURN_BEGUN, PENDING_UNKNOWN_AGE, PEOPLE_HELP_POINTER,
+    PROPAGATION_NODES_KEY, QUIET_SYNC_ALL_PROCESSED, QUIET_SYNC_LEAD, QUIET_SYNC_LISTED,
+    QUIET_SYNC_PROCESSED, RATE_LIMITED_FROM, RATE_LIMITED_IN_THE_LAST, RATE_LIMITED_LISTED_LEAD,
+    RATE_LIMITED_LISTED_TAIL, RATE_LIMITED_NEXT_LEAD, RATE_LIMITED_NONE_ON_FILE, RATE_LIMITED_NOTE,
+    REDIALING_WARNING_TAIL, REPLY_LANDS_NOTE, REQUEST_NOT_A_WIRE_PATH, REQUEST_PROGRESS_FOR,
+    REQUEST_PROGRESS_TAIL, REQUEST_UNREACHABLE_TAIL, REVOKES_LEAD, REVOKES_MIDDLE, REVOKES_TAIL,
+    RNSD_KEY, RNSD_ROW_GAP, ROUTE_LINE_LEAD, ROUTE_LINE_TAIL, ROUTE_LINE_WAIT,
+    SENDING_PROGRESS_TEMPLATE, SENT_LABEL, SESSION_HASH_KEY, SESSION_ID_KEY, SESSION_WORD,
+    SESSIONS_WORD, SHARE_RULES_TABLE_HEADER, SHARE_VERDICT_BUILTIN_DENY, SHARE_VERDICT_DENIED,
+    SHARE_VERDICT_NOT_ALLOWED, SHARE_VERDICT_PROTECTED, SHARE_VERDICT_SHARED, STALE_LEGEND_DROPPED,
+    STALE_LEGEND_LEAD, STALE_STATE_FORGOTTEN, STALE_STATE_LEAD, STALE_STATE_TAIL,
+    START_RNSD_WARNING_TAIL, STATUS_CARD_PREVIEW_ROW, STATUS_PROGRESS_TEMPLATE,
+    STATUS_UNREACHABLE_TAIL, STRANGER_ALREADY_LEAD, STRANGER_ALREADY_TAIL, SUPERSEDED_STATE_LEAD,
+    SUPERSEDED_STATE_TAIL, SYNC_EACH_LEAD, SYNC_EACH_TAIL, SYNC_PROGRESS_LINE,
+    TOO_LARGE_REFUSAL_TEMPLATE, TRUSTED_CHANGE_LEAD, TRUSTED_CHANGE_TAIL,
+    TRUSTED_FOR_EVERY_SESSION_TAIL, TRUSTED_LEAD, UNKNOWN_COMMAND_LEAD, UNKNOWN_COMMAND_TAIL,
+    UNSERVABLE_LEAD, UNSERVABLE_REFUSE, UNSERVABLE_SIZE_LEAD, UNSERVABLE_SIZE_LIMIT,
+    UNSERVABLE_SIZE_TAIL, UNSERVABLE_TAIL, UNTRUSTED_REQUEST_LISTED, USER_HASH_KEY, USER_KNOWN,
+    USER_NOW_KNOWN, VIA_DIRECT, VIA_STORE_AND_FORWARD, WARNING_LEAD, interface_warnings, is_group,
 };
 use crate::testing::EnvVarGuard;
 use crate::utils::get_env_name;
@@ -2714,6 +2715,61 @@ fn the_commands_page_tables_list_the_repl_command_table_row_for_row() {
     );
 }
 
+/// The Commands page's `steering` section quotes the group's line, each steering command's
+/// help note, the grant's warning and question as `steering_grant` formats them, and the
+/// refusal a grant gets with no prompt to answer.
+#[test]
+fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
+    let path = "src/repl/mesh/steering.rs";
+    let grant = source_reads::string_literals(&source_reads::fn_body(path, "steering_grant"));
+    let grant_line = |lead: &str| {
+        let line = grant
+            .iter()
+            .find(|literal| literal.starts_with(lead))
+            .unwrap_or_else(|| panic!("{path}'s steering_grant formats no line starting {lead:?}"));
+        format!(
+            "`{}`",
+            line.replace("{user}", "<user>")
+                .replace("{identity}", "<identity>")
+                .replace("{bound}", "<bound>")
+        )
+    };
+    let group = GROUPS
+        .iter()
+        .find(|group| group.name == "steering")
+        .expect("GROUPS has a steering group");
+    let mut needles = vec![
+        format!("`{}: {}`", group.name, group.summary),
+        grant_line("This lets {user}"),
+        grant_line("Let every session of {user}"),
+        format!(
+            "`{}`",
+            source_reads::const_str(path, "GRANT_NEEDS_A_PROMPT")
+        ),
+    ];
+    needles.extend(
+        COMMANDS
+            .iter()
+            .filter(|spec| spec.group == "steering")
+            .filter_map(|spec| spec.note)
+            .map(str::to_string),
+    );
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Commands.md";
+    let steering = section(&wiki_page(&wiki, label), "## steering")
+        .expect("Mesh-Commands.md has a `steering` section");
+    report(
+        "steering lines the `steering` section does not quote",
+        &phrase_hits(
+            &format!("{label}'s `## steering` section"),
+            &steering,
+            &needles,
+        ),
+    );
+}
+
 #[test]
 fn every_mesh_path_a_wiki_page_spells_is_one_the_repl_dispatches() {
     for path in [
@@ -3049,6 +3105,124 @@ fn every_envoy_memory_key_carries_the_code_default_on_every_surface() {
         }
     }
     report("wiki envoy_memory rows that differ from the code", &hits);
+}
+
+/// The Configuration page's key table gives each `steering.*` key the default
+/// `SteeringConfig` takes, steering off and autonomous turns off among them, and names no
+/// key the code does not read.
+#[test]
+fn the_configuration_page_gives_every_steering_key_the_code_default() {
+    let config = SteeringConfig::default();
+    assert_eq!(
+        (config.enabled, config.max_per_hour, config.autonomous_turns),
+        (false, DEFAULT_STEERING_MAX_PER_HOUR, false),
+        "SteeringConfig::default no longer leaves steering and autonomous turns off with the default bound"
+    );
+    let serde_json::Value::Object(fields) =
+        serde_json::to_value(&config).expect("SteeringConfig serializes")
+    else {
+        panic!("SteeringConfig does not serialize to a map");
+    };
+    let expected: Vec<(String, String)> = fields
+        .iter()
+        .map(|(key, value)| (key.clone(), format!("`{value}`")))
+        .collect();
+    let hits = |label: &str, page: &str| {
+        let mut hits = Vec::new();
+        default_hits(
+            &mut hits,
+            label,
+            &keyed_defaults(page, "steering."),
+            &expected,
+        );
+        hits
+    };
+    let render = |rows: &[(String, String)]| {
+        let mut page = "| Key | Type | Default | Meaning |\n|---|---|---|---|\n".to_string();
+        for (key, cell) in rows {
+            page.push_str(&format!("| `steering.{key}` | x | {cell} | x |\n"));
+        }
+        page
+    };
+    assert_eq!(hits("fixture", &render(&expected)), Vec::<String>::new());
+    let bound = expected
+        .iter()
+        .position(|(key, _)| key == "max_per_hour")
+        .expect("SteeringConfig serializes max_per_hour");
+    let mut mutated = expected.clone();
+    mutated[bound].1 = format!("`{}`", DEFAULT_STEERING_MAX_PER_HOUR + 1);
+    assert_eq!(
+        hits("fixture", &render(&mutated)),
+        [format!(
+            "fixture:{}: `max_per_hour` defaults to {}, the code to {}",
+            bound + 3,
+            mutated[bound].1,
+            expected[bound].1
+        )]
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Configuration.md";
+    report(
+        "wiki steering rows that differ from the code",
+        &hits(label, &wiki_page(&wiki, label)),
+    );
+}
+
+/// Mesh.md's and Mesh-Trust-Model.md's steering sections say steering is off until the
+/// user turns it on. Mesh.md keeps `mesh__answer_steer` apart from the counted mesh tools,
+/// which do not declare it, and says an escalated proposal reaches the model only as a
+/// steer; the trust page calls an exclusion a sending session address and quotes the
+/// steering help on what revoking, blocking or forgetting a user takes.
+#[test]
+fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
+    let declarations = mesh_function_declarations();
+    assert!(
+        declarations
+            .iter()
+            .all(|declaration| declaration.name != answer::name()),
+        "mesh_function_declarations now declares {}",
+        answer::name()
+    );
+    let records = "Revoking, blocking or forgetting a user takes their steering records with them.";
+    assert!(
+        source_reads::fn_body("src/repl/mesh/help.rs", "group_under_the_hood").contains(records),
+        "the steering help no longer says {records:?}"
+    );
+    let off = "Steering is off unless you turn it on".to_string();
+    let mesh_needles = [
+        off.clone(),
+        format!(
+            "`{}` is not one of the {} `{MESH_FUNCTION_PREFIX}*` tools above",
+            answer::name(),
+            number_word(declarations.len())
+        ),
+        "an escalated proposal reaches the model only as a steer".to_string(),
+        "`mesh.steering.autonomous_turns: true`".to_string(),
+    ];
+    let trust_needles = [
+        off,
+        "An exclusion is one of the granted user's sending session addresses".to_string(),
+        records.to_string(),
+    ];
+    assert_phrase_fixture(&mesh_needles);
+    assert_phrase_fixture(&trust_needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for (label, needles) in [
+        ("Mesh.md", &mesh_needles[..]),
+        ("Mesh-Trust-Model.md", &trust_needles[..]),
+    ] {
+        let steering = section(&wiki_page(&wiki, label), "## Steering")
+            .unwrap_or_else(|| panic!("{label} has a `## Steering` section"));
+        hits.extend(phrase_hits(
+            &format!("{label}'s `## Steering` section"),
+            &steering,
+            needles,
+        ));
+    }
+    report("steering statements the pages do not make", &hits);
 }
 
 #[test]
@@ -5164,6 +5338,8 @@ fn the_inbox_and_pending_block_fragments_are_ascii() {
         PENDING_ID_LEAD,
         PENDING_EXPIRES_IN_LEAD,
         PENDING_SESSION_LEFT_LEAD,
+        PENDING_STEER_TURN_BEGUN,
+        PENDING_STEER_NO_TURN_YET,
         PENDING_OWN_MARK,
         PENDING_NONE_TAIL,
         PENDING_ESCALATED_TITLE,
@@ -5340,10 +5516,11 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
 /// The Commands page's pending-lists sample shows the sections `render_pending` prints in
 /// its order, each header carrying its title, its count and the commands it names, then
 /// numbered entries ending in `id <id8>` (a peer's with `expires in <span>`, this node's
-/// own led by `->`), the quoted question and `envoy asks:` indented under them, each
-/// section ending on its help pointer. The prose names the entry shapes, the titles and the
-/// outbound state words, and the `.mesh envoy answer` section quotes the answer footer, the
-/// nothing-sent line and the refusal a non-terminal gets. The answered state word is the private
+/// own led by `->`, a steer's marked after its expiry), the quoted question and `envoy asks:`
+/// indented under them, each section ending on its help pointer. The prose names the entry
+/// shapes, both steer marks, the titles and the outbound state words, and the
+/// `.mesh envoy answer` section quotes the answer footer, the nothing-sent line and the
+/// refusal a non-terminal gets. The answered state word is the private
 /// `AWAITING_THE_MODEL`, so it is spelt here;
 /// `the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt` holds that const to it.
 #[test]
@@ -5365,6 +5542,11 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
         format!(
             "`{PENDING_OWN_MARK}<user> / <session> (<dest8>) <age> . <state>{PENDING_ID_LEAD}<id8>`"
         ),
+        format!(
+            "`<user> / <session> (<dest8>) {ASKED_LABEL} <age>{PENDING_EXPIRES_IN_LEAD}<span>{PENDING_STEER_NO_TURN_YET}{PENDING_ID_LEAD}<id8>`"
+        ),
+        format!("`{}`", PENDING_STEER_TURN_BEGUN.trim_start()),
+        format!("`{}`", PENDING_STEER_NO_TURN_YET.trim_start()),
         format!("`{}<age>`", PENDING_SESSION_LEFT_LEAD.trim_start()),
         format!("`{ENVOY_ASKS_LABEL}<what the envoy wanted decided>`"),
         "any 8 or more of an id's first characters".to_string(),
@@ -5520,6 +5702,13 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
             .iter()
             .any(|line| line.starts_with("     \"") && line.ends_with('"')),
         "the pending-lists sample quotes no question:\n{sample}"
+    );
+    assert!(
+        lines.iter().any(|line| {
+            line.contains(&format!("{PENDING_STEER_TURN_BEGUN}{PENDING_ID_LEAD}"))
+                || line.contains(&format!("{PENDING_STEER_NO_TURN_YET}{PENDING_ID_LEAD}"))
+        }),
+        "the pending-lists sample shows no steer mark before an id:\n{sample}"
     );
 
     let answer = section(
