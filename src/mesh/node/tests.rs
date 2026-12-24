@@ -20960,6 +20960,8 @@ fn steer_record(identity: &str, destination: &str, id: &str, now: SystemTime) ->
                 files_withheld: 0,
             },
             turn_begun: false,
+            delivered: false,
+            opening_failed: false,
         }),
         ..InboundRecord::fixture()
     }

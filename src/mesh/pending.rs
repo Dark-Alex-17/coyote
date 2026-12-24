@@ -538,7 +538,8 @@ impl InboundRecord {
 
     /// `self` as it overwrites `stored`, the row already filed under its id: steer
     /// state this filing leaves unset is kept from `stored`, and a turn already begun
-    /// for the same handle stays begun, so a re-filing never hands a steer a second turn.
+    /// or a delivery made for the same handle stays so, so a re-filing never hands a
+    /// steer a second turn or hands it to the model again.
     fn carrying_steer_of(mut self, stored: &InboundRecord) -> Self {
         if self.class.is_unclassified() {
             self.class = stored.class;
@@ -546,6 +547,8 @@ impl InboundRecord {
         match (&mut self.steer, &stored.steer) {
             (Some(mark), Some(kept)) if mark.handle == kept.handle => {
                 mark.turn_begun |= kept.turn_begun;
+                mark.delivered |= kept.delivered;
+                mark.opening_failed |= kept.opening_failed;
             }
             (None, kept) => self.steer = kept.clone(),
             _ => {}
@@ -579,6 +582,15 @@ pub(crate) struct SteerMark {
     pub proposal: SteerProposal,
     /// Set once, by `InboundStore::claim_turn`.
     pub turn_begun: bool,
+    /// Set once, by `InboundStore::mark_delivered`, when a request carrying the steer
+    /// was accepted by the model's provider.
+    #[serde(default)]
+    pub delivered: bool,
+    /// Set once, by `InboundStore::mark_opening_failed`, when the steer's own turn
+    /// was let go without its request being accepted; the claim then no longer
+    /// keeps it from a user turn.
+    #[serde(default)]
+    pub opening_failed: bool,
 }
 
 /// The peer message a steer proposes, capped as a peer message is. Files are never
@@ -752,9 +764,9 @@ pub(crate) struct Adopted {
 pub(crate) struct InboundStore {
     file: JsonlStore<InboundRecord>,
     /// Moves with every record this store files, re-files, removes or prunes, so a
-    /// reader of the open steers can tell its last look is stale. `claim_turn` does
-    /// not move it: a claim changes no open set. In memory only: a write made by
-    /// another process does not move it.
+    /// reader of the open steers can tell its last look is stale. `claim_turn`,
+    /// `mark_delivered` and `mark_opening_failed` do not move it: none changes the open
+    /// set. In memory only: a write made by another process does not move it.
     epoch: AtomicU64,
 }
 
@@ -896,6 +908,44 @@ impl InboundStore {
             Ok(true)
         })?;
         Ok(claimed.unwrap_or(false))
+    }
+
+    /// Marks the steer filed under `id` delivered to the model, under the store's lock;
+    /// `true` only for the call that did. `false` when it was already delivered, the
+    /// record carries no steer, or it is gone.
+    pub(crate) fn mark_delivered(&self, id: &str) -> Result<bool> {
+        let marked = self.file.with_locked_if_exists(|mut records| {
+            let mark = records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .and_then(|record| record.steer.as_mut());
+            match mark {
+                Some(mark) if !mark.delivered => mark.delivered = true,
+                _ => return Ok(false),
+            }
+            self.file.write_all(&records)?;
+            Ok(true)
+        })?;
+        Ok(marked.unwrap_or(false))
+    }
+
+    /// Marks the turn begun for the steer filed under `id` failed, under the store's
+    /// lock; `true` only for the call that did. `false` when it was already marked,
+    /// the record carries no steer, or it is gone.
+    pub(crate) fn mark_opening_failed(&self, id: &str) -> Result<bool> {
+        let marked = self.file.with_locked_if_exists(|mut records| {
+            let mark = records
+                .iter_mut()
+                .find(|record| record.id == id)
+                .and_then(|record| record.steer.as_mut());
+            match mark {
+                Some(mark) if !mark.opening_failed => mark.opening_failed = true,
+                _ => return Ok(false),
+            }
+            self.file.write_all(&records)?;
+            Ok(true)
+        })?;
+        Ok(marked.unwrap_or(false))
     }
 
     /// `true` when a record with `id` was there to remove.
@@ -2251,6 +2301,8 @@ mod tests {
                     files_withheld: 1,
                 },
                 turn_begun: false,
+                delivered: false,
+                opening_failed: false,
             }),
             ..record
         }
@@ -2333,6 +2385,110 @@ mod tests {
         let mark = store.get("s1").unwrap().unwrap().steer.unwrap();
         assert!(mark.turn_begun);
         assert_eq!(mark.proposal.content, "a revised steer");
+    }
+
+    /// A delivery stays recorded through a re-filing under the same handle, so a steer
+    /// the model was handed is never handed again because its sender re-sent it.
+    #[test]
+    fn an_upsert_carries_the_delivered_mark_forward() {
+        let tmp = TempDir::new("inbound-steer-carry-delivered");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        store.upsert(steered("s1", now), now).unwrap();
+        assert!(store.mark_delivered("s1").unwrap());
+
+        let mut refiled = steered("s1", now);
+        proposal_of(&mut refiled).content = "a revised steer".to_string();
+        store.upsert(refiled, now).unwrap();
+        let mark = store.get("s1").unwrap().unwrap().steer.unwrap();
+        assert!(mark.delivered);
+        assert!(!mark.turn_begun);
+        assert_eq!(mark.proposal.content, "a revised steer");
+    }
+
+    #[test]
+    fn mark_delivered_marks_a_steer_once_and_survives_a_restart() {
+        let tmp = TempDir::new("inbound-mark-delivered");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        assert!(!store.mark_delivered("s1").unwrap(), "no file yet");
+        store.upsert(steered("s1", now), now).unwrap();
+        store.upsert(inbound("q1", now), now).unwrap();
+        let epoch = store.epoch();
+
+        assert!(store.mark_delivered("s1").unwrap());
+        assert!(!store.mark_delivered("s1").unwrap());
+        assert!(!store.mark_delivered("q1").unwrap(), "no steer to mark");
+        assert!(!store.mark_delivered("gone").unwrap());
+        assert_eq!(store.epoch(), epoch);
+        let mark = InboundStore::new(&tmp.path, "inst")
+            .get("s1")
+            .unwrap()
+            .unwrap()
+            .steer
+            .unwrap();
+        assert!(mark.delivered);
+        assert!(!mark.turn_begun, "a delivery claims no turn");
+    }
+
+    /// A steer filed by a binary before the mark loads undelivered.
+    #[test]
+    fn a_steer_line_without_the_delivered_mark_loads_undelivered() {
+        let mut line = serde_json::to_value(steered("s1", t_epoch(1_000))).unwrap();
+        line["steer"].as_object_mut().unwrap().remove("delivered");
+
+        let record: InboundRecord = serde_json::from_value(line).unwrap();
+        assert!(!record.steer.unwrap().delivered);
+    }
+
+    /// The mark is written through the locked file, so another store on the same
+    /// directory sees it, and a re-filing under the same handle keeps it.
+    #[test]
+    fn mark_opening_failed_marks_a_steer_once_and_is_carried_forward() {
+        let tmp = TempDir::new("inbound-mark-opening-failed");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        assert!(!store.mark_opening_failed("s1").unwrap(), "no file yet");
+        store.upsert(steered("s1", now), now).unwrap();
+        store.upsert(inbound("q1", now), now).unwrap();
+        assert!(store.claim_turn("s1").unwrap());
+        let epoch = store.epoch();
+
+        let other = InboundStore::new(&tmp.path, "inst");
+        assert!(other.mark_opening_failed("s1").unwrap());
+        assert!(!store.mark_opening_failed("s1").unwrap());
+        assert!(
+            !store.mark_opening_failed("q1").unwrap(),
+            "no steer to mark"
+        );
+        assert!(!store.mark_opening_failed("gone").unwrap());
+        assert_eq!(store.epoch(), epoch);
+
+        let mut refiled = steered("s1", now);
+        proposal_of(&mut refiled).content = "a revised steer".to_string();
+        store.upsert(refiled, now).unwrap();
+        let mark = InboundStore::new(&tmp.path, "inst")
+            .get("s1")
+            .unwrap()
+            .unwrap()
+            .steer
+            .unwrap();
+        assert!(mark.opening_failed);
+        assert!(mark.turn_begun);
+        assert!(!mark.delivered);
+        assert_eq!(mark.proposal.content, "a revised steer");
+    }
+
+    #[test]
+    fn a_steer_line_without_the_opening_failed_mark_loads_unfailed() {
+        let mut line = serde_json::to_value(steered("s1", t_epoch(1_000))).unwrap();
+        line["steer"]
+            .as_object_mut()
+            .unwrap()
+            .remove("opening_failed");
+
+        let record: InboundRecord = serde_json::from_value(line).unwrap();
+        assert!(!record.steer.unwrap().opening_failed);
     }
 
     /// The stored handle names the sender it was filed from, so a re-filing from another

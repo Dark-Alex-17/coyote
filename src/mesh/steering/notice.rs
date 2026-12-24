@@ -10,6 +10,7 @@ const UNTITLED: &str = "(untitled steer)";
 
 /// Who sent a steer and its title, never its text or parts: the proposal content is the
 /// peer's words for the model, which the owner reads in the inbox.
+#[derive(Debug, Clone)]
 pub(crate) struct SteerNotice {
     /// The sender as the mesh labels it to the owner.
     pub(crate) peer: String,
@@ -68,6 +69,8 @@ mod tests {
                     files_withheld: 0,
                 },
                 turn_begun: false,
+                delivered: false,
+                opening_failed: false,
             }),
             ..InboundRecord::fixture()
         }

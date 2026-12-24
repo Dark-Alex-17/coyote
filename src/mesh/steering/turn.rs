@@ -1,4 +1,4 @@
-//! Claiming and building one autonomous steer turn.
+//! Claiming and building one autonomous steer turn, and saving a steer delivered.
 
 use super::handoff::HandOff;
 use super::{SteerHandle, SteerNotice, SteerRef};
@@ -9,19 +9,15 @@ use crate::mesh::redact_hashes;
 use log::warn;
 
 impl MeshSlot {
-    /// Claims the first of `candidates` whose turn nobody has begun, passes it to
-    /// `hand_over` so no later route adds it again, and builds its turn. Each steer is
-    /// claimed once, across restarts. The candidates are trusted to come from
+    /// Claims the first of `candidates` whose turn nobody has begun and builds its turn,
+    /// with the notice the owner is told once its opening reaches the model. Each steer
+    /// is claimed once, across restarts. The candidates are trusted to come from
     /// `open_steers`, newest first, already narrowed to what the session may take;
     /// whether it takes autonomous turns at all is the caller's to judge.
     ///
     /// The claim is at-most-once: it is saved before the turn starts, so a turn that
-    /// never starts uses up its steer.
-    pub(crate) fn begin_steer_turn(
-        &self,
-        candidates: Vec<SteerRef>,
-        hand_over: impl FnOnce(&SteerHandle, SteerNotice),
-    ) -> Option<SteerTurn> {
+    /// never starts uses up its turn; the steer itself waits for another route.
+    pub(crate) fn begin_steer_turn(&self, candidates: Vec<SteerRef>) -> Option<SteerTurn> {
         for (open, handoff) in self.renderable_steers(candidates) {
             let store = self.inbound_store()?;
             match store.claim_turn(&open.record.id) {
@@ -35,14 +31,45 @@ impl MeshSlot {
                     return None;
                 }
             }
-            hand_over(&open.handle, SteerNotice::of(self, &open.record));
             return Some(SteerTurn {
+                notice: SteerNotice::of(self, &open.record),
                 handle: open.handle,
                 header: handoff.header().to_string(),
                 opening: handoff.as_opening(),
             });
         }
         None
+    }
+
+    /// Saves the steer `handle` names delivered to the model, so no route hands it over
+    /// again, after a restart included. A failed write is only logged: the steer stays
+    /// handed for this process.
+    pub(crate) fn mark_steer_delivered(&self, handle: &SteerHandle) {
+        let Some(store) = self.inbound_store() else {
+            return;
+        };
+        if let Err(err) = store.mark_delivered(handle.correlation_id()) {
+            warn!(
+                "Mesh inbound store could not mark a steer delivered: {}",
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
+    }
+
+    /// Saves that the autonomous turn claimed for `handle` was let go without its
+    /// opening reaching the model, so the turn-start and tool-round routes may hand
+    /// the steer over, after a restart included. The claim stays: no second
+    /// autonomous turn is begun. A failed write is only logged.
+    pub(crate) fn mark_steer_opening_failed(&self, handle: &SteerHandle) {
+        let Some(store) = self.inbound_store() else {
+            return;
+        };
+        if let Err(err) = store.mark_opening_failed(handle.correlation_id()) {
+            warn!(
+                "Mesh inbound store could not mark a steer turn failed: {}",
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
     }
 
     /// Whether `begin_steer_turn` would find a steer to claim; claims nothing.
@@ -109,6 +136,8 @@ mod tests {
                     files_withheld: 0,
                 },
                 turn_begun: false,
+                delivered: false,
+                opening_failed: false,
             }),
             ..InboundRecord::fixture()
         }
@@ -161,21 +190,9 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// `begin_steer_turn` offered every open steer, keeping what it handed over.
-    fn begin(slot: &MeshSlot, now: SystemTime) -> Option<(SteerTurn, SteerHandle, SteerNotice)> {
-        let mut handed = None;
-        let turn = slot.begin_steer_turn(slot.open_steers(now), |handle, notice| {
-            handed = Some((handle.clone(), notice));
-        });
-        match (turn, handed) {
-            (Some(turn), Some((handle, notice))) => Some((turn, handle, notice)),
-            (None, None) => None,
-            (turn, handed) => panic!(
-                "a turn is begun exactly when a steer is handed over: turn {}, handed {}",
-                turn.is_some(),
-                handed.is_some()
-            ),
-        }
+    /// `begin_steer_turn` offered every open steer.
+    fn begin(slot: &MeshSlot, now: SystemTime) -> Option<SteerTurn> {
+        slot.begin_steer_turn(slot.open_steers(now))
     }
 
     #[cfg(unix)]
@@ -244,7 +261,10 @@ mod tests {
             "ready claims nothing"
         );
         let turn = begin_steer_turn(&ctx, now).unwrap();
-        assert!(ctx.steers_handed.lock().contains(&turn.handle));
+        assert!(
+            !ctx.steers_handed.lock().contains(&turn.handle),
+            "a begun turn hands nothing over"
+        );
         assert_eq!(
             steer_opening_header(&turn.opening).as_deref(),
             Some(turn.header.as_str())
@@ -260,7 +280,6 @@ mod tests {
         ctx.working_mode = WorkingMode::Repl;
         let second = begin_steer_turn(&ctx, now).unwrap();
         assert_ne!(second.handle, turn.handle);
-        assert!(ctx.steers_handed.lock().contains(&second.handle));
         assert!(claimed(&slot, "s1"));
         assert!(begin_steer_turn(&ctx, now).is_none());
         assert!(!steer_turn_ready(&ctx, now));
@@ -297,7 +316,7 @@ mod tests {
         let turn = begin_steer_turn(&ctx, now).unwrap();
         assert!(claimed(&slot, "s2"));
         assert!(!claimed(&slot, "s1"));
-        assert!(ctx.steers_handed.lock().contains(&turn.handle));
+        assert!(!ctx.steers_handed.lock().contains(&turn.handle));
         assert!(begin_steer_turn(&ctx, now).is_none());
         assert!(!steer_turn_ready(&ctx, now));
 
@@ -368,11 +387,9 @@ mod tests {
             "ready claims nothing"
         );
 
-        let (first, first_handed, first_notice) = begin(&slot, now).unwrap();
-        let (second, second_handed, _) = begin(&slot, now).unwrap();
+        let first = begin(&slot, now).unwrap();
+        let second = begin(&slot, now).unwrap();
         assert_ne!(first.handle, second.handle);
-        assert_eq!(first_handed, first.handle);
-        assert_eq!(second_handed, second.handle);
         assert!(claimed(&slot, "s1") && claimed(&slot, "s2"));
         for turn in [&first, &second] {
             assert_eq!(
@@ -385,9 +402,9 @@ mod tests {
             "{}",
             first.header
         );
-        assert_eq!(first_notice.title, "(untitled steer)");
+        assert_eq!(first.notice.title, "(untitled steer)");
         assert_eq!(
-            first_notice.peer,
+            first.notice.peer,
             slot.who(&sender.identity_hash, &sender.destination_hash)
         );
 
@@ -473,14 +490,14 @@ mod tests {
             )
             .unwrap();
         store.upsert(steer_record(&sender, "s2", now), now).unwrap();
-        let (first, _, _) = begin(&slot, now).unwrap();
+        let first = begin(&slot, now).unwrap();
 
         let cache_dir = store.path().parent().unwrap().parent().unwrap();
         let reopened = InboundStore::new(cache_dir, &node.runtime.current_instance_id());
         assert_eq!(reopened.path(), store.path());
         slot.set_inbound_store_for_tests(Arc::new(reopened));
 
-        let (second, _, _) = begin(&slot, now).unwrap();
+        let second = begin(&slot, now).unwrap();
         assert_ne!(second.handle, first.handle);
         assert!(begin(&slot, now).is_none());
 
@@ -508,7 +525,16 @@ mod tests {
             "{}",
             turn.opening
         );
+        assert!(
+            !idle
+                .texts()
+                .iter()
+                .any(|line| line.contains(" steered this session: ")),
+            "told before the model saw it"
+        );
 
+        let input = turn.into_input(&ctx).unwrap();
+        ctx.commit_steer_handoffs(&input);
         let lines: Vec<String> = idle
             .notes()
             .iter()

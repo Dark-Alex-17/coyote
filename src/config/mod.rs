@@ -93,6 +93,7 @@ pub(crate) use self::mesh_hooks::MeshHookBridge;
 pub use self::mesh_snapshot::{publish_mesh_snapshot, refresh_mesh_snapshot};
 #[cfg(test)]
 pub(crate) use self::request_context::McpToolDetail;
+pub(crate) use self::request_context::Wake;
 pub(crate) use self::request_context::asset_table;
 #[allow(unused_imports)]
 pub use self::request_context::{
