@@ -2,7 +2,7 @@
 //! connected, what waits on the user and the one command to run next. Typed data only;
 //! the REPL and the TUI render it.
 #![cfg_attr(
-    not(test),
+    any(not(test), not(unix)),
     expect(dead_code, reason = "bare .mesh rendering is the first caller")
 )]
 
