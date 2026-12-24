@@ -132,7 +132,6 @@ pub use self::skill_registry::SkillRegistry;
 pub(crate) use self::skill_registry::mcp_not_enabled_warning;
 pub(crate) use self::skill_registry::{ActivatedSkill, SkillBodyMode, skill_unloaded_block};
 pub(crate) use self::steer_turn::SteerTurn;
-#[cfg(test)]
 pub(crate) use self::steer_turn::{begin_steer_turn, steer_turn_ready};
 #[cfg(test)]
 pub(crate) use self::tool_scope::test_fixtures;

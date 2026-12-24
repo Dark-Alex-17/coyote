@@ -13,7 +13,7 @@ pub(crate) mod runs;
 pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candidates, split_line};
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
 use self::highlighter::{MacroNames, ReplHighlighter};
-use self::idle::IdleDriver;
+use self::idle::{DeferredSteers, IdleDriver, SteerWatch};
 use self::placeholder_edit::{PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot};
 pub(crate) use self::placeholder_edit::{
     placeholder_ending_at, placeholder_starting_at, recorded_placeholder_indices,
@@ -41,8 +41,8 @@ use crate::config::todo_state::TodoState;
 use crate::config::{
     AgentVariables, AppConfig, AssertState, CommandPrefix, EnvoyRunner, Input, LastMessage,
     MacroState, MeshDigestDriver, MeshHookBridge, RequestContext, SessionScope, StateFlags,
-    flatten_prompt_messages, install_live_prefix, macro_execute, publish_mesh_snapshot,
-    resolve_prompt_args, sanitize_display_text, vision_unsupported_message,
+    SteerTurn, begin_steer_turn, flatten_prompt_messages, install_live_prefix, macro_execute,
+    publish_mesh_snapshot, resolve_prompt_args, sanitize_display_text, vision_unsupported_message,
 };
 use crate::config::{AssetCategory, paths};
 use crate::events::Origin;
@@ -88,6 +88,7 @@ use std::io::{self, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, SystemTime};
 use std::{env, process, sync::Arc};
 use tokio::task;
@@ -632,10 +633,18 @@ pub struct Repl {
     prompt: ReplPrompt,
     abort_signal: AbortSignal,
     idle: Option<IdleDriver>,
+    deferred_steers: DeferredSteers,
     digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
     envoy: Arc<EnvoyRunner>,
     mesh_hooks: Arc<MeshHookBridge>,
     macro_names: MacroNames,
+}
+
+/// What a turn starts from: a line the owner entered, or a steer the idle driver found
+/// ready at an empty prompt.
+enum TurnStart {
+    Line(String),
+    Steer(SteerTurn),
 }
 
 impl Repl {
@@ -659,16 +668,23 @@ impl Repl {
         let app_state = Arc::clone(&ctx.app);
         let ctx = Arc::new(RwLock::new(ctx));
         let macro_names = MacroNames::default();
+        let steer_break = Arc::new(AtomicBool::new(false));
         let editor = Self::create_editor(
             Arc::clone(&ctx),
             app.as_ref(),
             &printer,
             macro_names.clone(),
+            Arc::clone(&steer_break),
         )?;
         let prompt = ReplPrompt::new(Arc::clone(&ctx));
         let abort_signal = create_abort_signal();
+        let deferred_steers = DeferredSteers::default();
         // Last, so a failed editor set-up leaves no loop task behind.
-        let idle = IdleDriver::start(Arc::clone(&ctx), Arc::clone(&app_state));
+        let idle = IdleDriver::start_with_steering(
+            Arc::clone(&ctx),
+            Arc::clone(&app_state),
+            SteerWatch::new(Arc::clone(&ctx), steer_break, deferred_steers.clone()),
+        );
         let envoy = EnvoyRunner::start(app_state);
         envoy.attach();
 
@@ -678,6 +694,7 @@ impl Repl {
             prompt,
             abort_signal,
             idle: Some(idle),
+            deferred_steers,
             digest,
             envoy,
             mesh_hooks,
@@ -687,6 +704,55 @@ impl Repl {
 
     fn command_prefix(&self) -> CommandPrefix {
         self.ctx.read().app.mesh.command_prefix().load()
+    }
+
+    /// Runs one turn between the snapshot's working and idle marks, and points the
+    /// envoy, the hooks and the digest at the context the turn may have replaced.
+    /// Returns whether the REPL should exit.
+    async fn bracketed_turn(&self, ctx: &mut RequestContext, start: TurnStart) -> Result<bool> {
+        publish_mesh_snapshot(ctx, TurnState::working_now());
+        let result = match start {
+            TurnStart::Line(line) => run_repl_command(ctx, self.abort_signal.clone(), &line).await,
+            TurnStart::Steer(turn) => run_steer_turn(
+                ctx,
+                self.abort_signal.clone(),
+                turn,
+                &mut repl_completion_runner(),
+            )
+            .await
+            .map(|()| false),
+        };
+        self.envoy.refresh(&ctx.app);
+        self.mesh_hooks.refresh(&ctx.app);
+        self.digest.lock().observe_session(ctx);
+        publish_mesh_snapshot(ctx, TurnState::idle_now());
+        result
+    }
+
+    /// Returns whether the REPL should exit.
+    fn after_turn(&mut self, result: Result<bool>) -> bool {
+        // An exiting turn, or one Ctrl-D cut short, spawns nothing: shutdown
+        // would only abort it.
+        if !matches!(result, Ok(true)) && !self.abort_signal.aborted_ctrld() {
+            self.digest.lock().maybe_refresh(&self.ctx);
+        }
+        match result {
+            Ok(exit) => {
+                if exit {
+                    return true;
+                }
+                let prefill = take_undo_prefill(&mut self.ctx.write());
+                if let Some(text) = prefill {
+                    self.editor
+                        .run_edit_commands(&[EditCommand::InsertString(text)]);
+                }
+            }
+            Err(err) => {
+                render_turn_error(err, self.command_prefix());
+                println!()
+            }
+        }
+        false
     }
 
     #[allow(clippy::await_holding_lock)]
@@ -789,37 +855,33 @@ impl Repl {
             match sig {
                 Ok(Signal::Success(line)) => {
                     self.abort_signal.reset();
+                    self.deferred_steers.clear();
                     let result = {
                         let mut ctx = self.ctx.write();
-                        publish_mesh_snapshot(&ctx, TurnState::working_now());
-                        let result =
-                            run_repl_command(&mut ctx, self.abort_signal.clone(), &line).await;
-                        self.envoy.refresh(&ctx.app);
-                        self.mesh_hooks.refresh(&ctx.app);
-                        self.digest.lock().observe_session(&ctx);
-                        publish_mesh_snapshot(&ctx, TurnState::idle_now());
-                        result
+                        self.bracketed_turn(&mut ctx, TurnStart::Line(line)).await
                     };
-                    // An exiting turn, or one Ctrl-D cut short, spawns nothing: shutdown
-                    // below would only abort it.
-                    if !matches!(result, Ok(true)) && !self.abort_signal.aborted_ctrld() {
-                        self.digest.lock().maybe_refresh(&self.ctx);
+                    if self.after_turn(result) {
+                        break;
                     }
-                    match result {
-                        Ok(exit) => {
-                            if exit {
-                                break;
-                            }
-                            let prefill = take_undo_prefill(&mut self.ctx.write());
-                            if let Some(text) = prefill {
-                                self.editor
-                                    .run_edit_commands(&[EditCommand::InsertString(text)]);
-                            }
-                        }
-                        Err(err) => {
-                            render_turn_error(err, self.command_prefix());
-                            println!()
-                        }
+                }
+                // reedline keeps the buffer and cursor on a break as on a host command,
+                // so a draft needs nothing put back.
+                Ok(Signal::ExternalBreak(draft)) => {
+                    let Some(turn) =
+                        steer_turn_at_break(&self.ctx.read(), &draft, &self.deferred_steers)
+                    else {
+                        continue;
+                    };
+                    // The cursor still sits on the prompt line.
+                    print!("\r\n");
+                    println!("{}", dimmed_text(&turn.header));
+                    self.abort_signal.reset();
+                    let result = {
+                        let mut ctx = self.ctx.write();
+                        self.bracketed_turn(&mut ctx, TurnStart::Steer(turn)).await
+                    };
+                    if self.after_turn(result) {
+                        break;
                     }
                 }
                 Ok(Signal::CtrlC) => {
@@ -917,6 +979,7 @@ impl Repl {
         app: &AppConfig,
         printer: &PromptPrinter,
         macro_names: MacroNames,
+        steer_break: Arc<AtomicBool>,
     ) -> Result<Reedline> {
         let completer = ReplCompleter::new(Arc::clone(&ctx));
         let snapshot = SharedLineSnapshot::default();
@@ -936,6 +999,7 @@ impl Repl {
             .with_edit_mode(edit_mode)
             .with_cursor_config(cursor_config)
             .with_external_printer(printer.attach())
+            .with_break_signal(steer_break)
             .with_quick_completions(true)
             .with_partial_completions(true)
             .use_bracketed_paste(true)
@@ -2306,6 +2370,37 @@ async fn ask(
     with_embeddings: bool,
 ) -> Result<()> {
     ask_with_branch(ctx, abort_signal, input, with_embeddings, None).await
+}
+
+/// The turn a break from the idle driver opens. A draft the owner has started holds
+/// back every steer ready now and opens none; an empty prompt claims the newest.
+fn steer_turn_at_break(
+    ctx: &RequestContext,
+    draft: &str,
+    deferred: &DeferredSteers,
+) -> Option<SteerTurn> {
+    let now = SystemTime::now();
+    if !draft.is_empty() {
+        deferred.defer_unhanded(ctx, now);
+        return None;
+    }
+    begin_steer_turn(ctx, now)
+}
+
+/// Sends the steer's opening down the plain-text path, never the command parser, so a
+/// steer cannot run a dot-command. Not a user turn, so the todo list's user-turn mark
+/// is left alone, and with no query of the owner's there is nothing to retrieve on.
+async fn run_steer_turn(
+    ctx: &mut RequestContext,
+    abort_signal: AbortSignal,
+    turn: SteerTurn,
+    runner: &mut CompletionRunner<'_>,
+) -> Result<()> {
+    ctx.pending_tasks_guardrail_count = 0;
+    let input = turn.into_input(ctx)?;
+    ask_with_branch_with_runner(ctx, abort_signal, input, false, None, runner).await?;
+    println!();
+    Ok(())
 }
 
 pub(crate) fn provider_refusal(err: &anyhow::Error) -> Option<&ProviderRefusal> {
@@ -10379,12 +10474,12 @@ local_hello() {\n\
         let command = strip(
             &[
                 "run_repl_",
-                "command(&mut ctx, self.abort_signal.clone(), &line)",
+                "command(ctx, self.abort_signal.clone(), &line)",
             ]
             .concat(),
         );
         let refresh = strip(&["self.envoy.", "refresh(&ctx.app)"].concat());
-        let observe = strip(&["self.digest.lock().", "observe_session(&ctx)"].concat());
+        let observe = strip(&["self.digest.lock().", "observe_session(ctx)"].concat());
         let envoy_stop = strip(&["self.envoy.", "stop().await;"].concat());
         let mesh_stop = strip(&["if let Err(err) = mesh.", "stop().await"].concat());
         let run_start = strip(&["pub async fn run(", "&mut self)"].concat());
@@ -16184,5 +16279,299 @@ local_hello() {\n\
         let text = fs::read_to_string(&path).unwrap();
         assert!(!text.contains("sk-1"), "the secret line was saved");
         assert!(text.contains(kept), "the kept line is missing");
+    }
+}
+
+/// Autonomous steer turns at the prompt, on a steering-capable REPL context over a live
+/// mesh node.
+#[cfg(all(test, unix))]
+mod steer_turn_tests {
+    use super::*;
+    use crate::client::ModelData;
+    use crate::config::{AppState, WorkingMode, steer_turn_ready};
+    use crate::graph::llm::test_support::{boxed_completion, completion_runner};
+    use crate::mesh::MeshSlot;
+    use crate::mesh::Rfc3339;
+    use crate::mesh::pending::{EscalationClass, InboundRecord, SteerMark, SteerProposal};
+    use crate::mesh::steering::SteerHandle;
+    use crate::mesh::steering::handoff::STEER_OPENING_PREAMBLE;
+    use crate::mesh::test_support::{
+        TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay,
+    };
+    use std::sync::atomic::Ordering;
+    use tokio::task::JoinHandle;
+    use tokio::time::sleep;
+
+    /// Long enough for the idle driver to have polled more than once.
+    const POLLS: Duration = Duration::from_millis(1500);
+
+    /// The node a REPL context's steers arrive on, and the trusted sender filing them.
+    struct SteeringNode {
+        mesh: Arc<MeshSlot>,
+        identity: String,
+        destination: String,
+        _node: TestNodeHandle,
+        relay: JoinHandle<()>,
+    }
+
+    impl SteeringNode {
+        /// A sender heard by the node, trusted for its destination and granted
+        /// steering, and a REPL context on it with autonomous turns off.
+        async fn start(tag: &str) -> (Self, RequestContext) {
+            let sender = derived_sighting(tag, None);
+            let trust =
+                TrustList::default().destination(&sender.destination_hash, &sender.identity_hash);
+            let (addr, relay, _) = loopback_relay().await;
+            let node = TestNode::new(tag)
+                .rnsd_port(addr.port())
+                .adjust(|config| config.steering.enabled = true)
+                .prepare(move |paths| trust.write(&paths.config_dir))
+                .start()
+                .await;
+            node.runtime
+                .trust()
+                .grant_steering(&sender.identity_hash, None, SystemTime::now())
+                .unwrap();
+            let (identity, destination) = (
+                sender.identity_hash.clone(),
+                sender.destination_hash.clone(),
+            );
+            node.runtime.peers().observe(sender, SystemTime::now());
+            let mut ctx =
+                RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+            ctx.ui = Arc::new(crate::turn::SilentSink);
+            let mut data = ModelData::new("with-fc");
+            data.supports_function_calling = true;
+            ctx.model = Model::from_config("openai", &[data]).remove(0);
+            ctx.tool_scope.functions.append_mesh_functions();
+            ctx.app.mesh.install(node.runtime.clone()).unwrap();
+            publish_mesh_snapshot(&ctx, TurnState::idle_now());
+            let steering = Self {
+                mesh: Arc::clone(&ctx.app.mesh),
+                identity,
+                destination,
+                _node: node,
+                relay,
+            };
+            (steering, ctx)
+        }
+
+        fn file_steer(&self, id: &str, content: &str) -> SteerHandle {
+            let now = SystemTime::now();
+            let (identity, destination) = (&self.identity, &self.destination);
+            let handle = SteerHandle::mint(identity, destination, id).unwrap();
+            let record = InboundRecord {
+                id: id.to_string(),
+                peer_identity: identity.clone(),
+                peer_destination: destination.clone(),
+                received_at: Rfc3339::at(now),
+                class: EscalationClass::Proposal,
+                steer: Some(SteerMark {
+                    handle: handle.clone(),
+                    proposal: SteerProposal {
+                        title: None,
+                        content: content.to_string(),
+                        fields: None,
+                        parts: Vec::new(),
+                        files_withheld: 0,
+                    },
+                    turn_begun: false,
+                    delivered: false,
+                    opening_failed: false,
+                }),
+                ..InboundRecord::fixture()
+            };
+            let store = self.mesh.inbound_store().unwrap();
+            store.upsert(record, now).unwrap();
+            handle
+        }
+
+        fn mark(&self, id: &str) -> SteerMark {
+            let store = self.mesh.inbound_store().unwrap();
+            store.get(id).unwrap().unwrap().steer.unwrap()
+        }
+
+        async fn stop(self) {
+            assert!(self.mesh.stop().await.unwrap());
+            self.relay.abort();
+        }
+    }
+
+    fn autonomous(ctx: &mut RequestContext) {
+        ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+    }
+
+    /// Runs the steer turn a break at an empty prompt opens; returns what the model was
+    /// sent.
+    async fn run_break_at_empty_prompt(ctx: &mut RequestContext) -> Vec<String> {
+        let turn = steer_turn_at_break(ctx, "", &DeferredSteers::default()).unwrap();
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let mut runner = completion_runner(move |input, _ctx, _abort| {
+            seen.lock().push(input.message_content().to_text());
+            boxed_completion(async { Ok(("on it".to_string(), vec![])) })
+        });
+        run_steer_turn(ctx, create_abort_signal(), turn, &mut runner)
+            .await
+            .unwrap();
+        requests.lock().clone()
+    }
+
+    /// A driver watching `ctx` for a ready steer; returns it with its break flag.
+    fn watch(
+        ctx: &Arc<RwLock<RequestContext>>,
+        deferred: &DeferredSteers,
+    ) -> (IdleDriver, Arc<AtomicBool>) {
+        let flag = Arc::new(AtomicBool::new(false));
+        let app = Arc::clone(&ctx.read().app);
+        let watch = SteerWatch::new(Arc::clone(ctx), Arc::clone(&flag), deferred.clone());
+        let driver = IdleDriver::start_with_steering(Arc::clone(ctx), app, watch);
+        (driver, flag)
+    }
+
+    async fn raised_within(flag: &AtomicBool, wait: Duration) -> bool {
+        let deadline = tokio::time::Instant::now() + wait;
+        while tokio::time::Instant::now() < deadline {
+            if flag.load(Ordering::Acquire) {
+                return true;
+            }
+            sleep(Duration::from_millis(20)).await;
+        }
+        flag.load(Ordering::Acquire)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_break_at_an_empty_prompt_claims_the_steer_and_sends_its_opening() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-empty").await;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", "tidy-the-docs-probe");
+
+        let requests = run_break_at_empty_prompt(&mut ctx).await;
+
+        let [request] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
+        assert!(request.contains("tidy-the-docs-probe"), "{request}");
+        let mark = steering.mark("s1");
+        assert!(mark.turn_begun && mark.delivered);
+        assert!(
+            !steer_turn_ready(&ctx, SystemTime::now()),
+            "a claimed steer opens no second turn"
+        );
+        assert!(steer_turn_at_break(&ctx, "", &DeferredSteers::default()).is_none());
+        steering.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_opening_like_a_dot_command_reaches_the_model_and_runs_no_command() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-dot").await;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", ".help");
+
+        let requests = run_break_at_empty_prompt(&mut ctx).await;
+
+        let [request] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
+        assert!(request.contains(".help"), "{request}");
+        assert!(steering.mark("s1").delivered);
+        steering.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_break_on_a_typed_draft_holds_the_steer_back_and_claims_nothing() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-draft").await;
+        autonomous(&mut ctx);
+        steering.file_steer("s1", "draft-probe");
+
+        assert!(steer_turn_at_break(&ctx, "half a line", &DeferredSteers::default()).is_none());
+
+        let mark = steering.mark("s1");
+        assert!(!mark.turn_begun && !mark.delivered);
+        assert!(
+            steer_turn_ready(&ctx, SystemTime::now()),
+            "the steer still waits"
+        );
+        steering.stop().await;
+    }
+
+    /// reedline hands the next `read_line` the buffer and cursor the break left, so the
+    /// arm must leave the editor alone: putting the draft back would type it twice.
+    #[test]
+    fn a_typed_draft_survives_the_break_once_with_its_cursor() {
+        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
+        let mut editor = Reedline::create().with_break_signal(Arc::new(AtomicBool::new(true)));
+        editor.run_edit_commands(&[
+            EditCommand::InsertString("half a line".into()),
+            EditCommand::Move(reedline::MotionTarget::Position(4)),
+        ]);
+        let draft = editor.current_buffer_contents().to_string();
+
+        assert!(steer_turn_at_break(&ctx, &draft, &DeferredSteers::default()).is_none());
+        assert_eq!(editor.current_buffer_contents(), "half a line");
+        assert_eq!(editor.current_insertion_point(), 4);
+
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl")
+            .join("mod.rs");
+        let source = crate::source_scan::production_code(&path).join("\n");
+        let arm_start = source
+            .find(&["Ok(Signal::External", "Break(draft)) => {"].concat())
+            .expect("the break arm");
+        let arm_len = source[arm_start..]
+            .find(&["Ok(Signal::", "CtrlC) => {"].concat())
+            .expect("the arm after it");
+        let arm = &source[arm_start..arm_start + arm_len];
+        assert!(
+            !arm.contains("run_edit_commands"),
+            "the break arm edits the editor: {arm}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_driver_breaks_for_a_ready_steer_unless_a_draft_held_it_back() {
+        let (steering, ctx) = SteeringNode::start("repl-steer-driver").await;
+        steering.file_steer("s1", "first-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let deferred = DeferredSteers::default();
+        let (driver, flag) = watch(&ctx, &deferred);
+
+        assert!(
+            !raised_within(&flag, POLLS).await,
+            "autonomous turns are off by default"
+        );
+
+        autonomous(&mut ctx.write());
+        assert!(raised_within(&flag, POLLS).await);
+
+        flag.store(false, Ordering::Release);
+        let at_break = steer_turn_at_break(&ctx.read(), "half a line", &deferred);
+        assert!(at_break.is_none());
+        assert!(
+            !raised_within(&flag, POLLS).await,
+            "a held-back steer breaks no more"
+        );
+
+        steering.file_steer("s2", "second-probe");
+        assert!(
+            raised_within(&flag, POLLS).await,
+            "a steer filed after the draft still breaks"
+        );
+
+        flag.store(false, Ordering::Release);
+        let at_break = steer_turn_at_break(&ctx.read(), "half a line", &deferred);
+        assert!(at_break.is_none());
+        assert!(!raised_within(&flag, POLLS).await);
+        deferred.clear();
+        assert!(
+            raised_within(&flag, POLLS).await,
+            "the owner's next turn lets the held-back steers break again"
+        );
+
+        driver.stop().await;
+        steering.stop().await;
     }
 }
