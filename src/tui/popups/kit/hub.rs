@@ -92,6 +92,10 @@ impl<D> Hub<D> {
         self.list.set_footer(footer);
     }
 
+    pub(crate) fn set_heading(&mut self, heading: Option<&'static str>) {
+        self.list.set_heading(heading);
+    }
+
     pub(crate) fn set_query(&mut self, query: String) {
         self.list.set_query(query);
     }

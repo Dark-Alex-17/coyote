@@ -20,6 +20,8 @@ const MARK_COLUMNS: u16 = 2;
 const FLEX_MIN_COLUMNS: u16 = 4;
 const FILTER_EMPTY: &str = "/ type to filter";
 const FILTER_CURSOR: &str = "▏";
+/// The filter's key, named at the right of a list's heading.
+const FILTER_HINT: &str = "/ search";
 const NO_MATCHES: &str = "No matches";
 const GROUP_LEAD: &str = "──";
 
@@ -110,6 +112,9 @@ pub(crate) struct FilterList {
     columns: Vec<Column>,
     items: Vec<ListItem>,
     footer: Option<Line<'static>>,
+    /// Drawn over the rows above a rule, its row taken by the filter
+    /// while there is one.
+    heading: Option<&'static str>,
     query: String,
     filtering: bool,
     /// Whether a filter lists its matches best first, without the groups.
@@ -127,6 +132,7 @@ impl FilterList {
             columns,
             items: Vec::new(),
             footer: None,
+            heading: None,
             query: String::new(),
             filtering: false,
             ranked: false,
@@ -171,6 +177,10 @@ impl FilterList {
 
     pub(crate) fn set_footer(&mut self, footer: Line<'static>) {
         self.footer = Some(footer);
+    }
+
+    pub(crate) fn set_heading(&mut self, heading: Option<&'static str>) {
+        self.heading = heading;
     }
 
     /// Narrows the list to the rows whose key matches `query` and selects
@@ -342,8 +352,9 @@ pub(crate) struct FilterListView<'a> {
 }
 
 impl Widget for FilterListView<'_> {
-    /// From the top: the filter while there is one, the column labels, the
-    /// rows with the selection kept in view, and the footer on the last
+    /// From the top: the filter while there is one, else the heading if
+    /// set, a rule under either when there is a heading, the column labels,
+    /// the rows with the selection kept in view, and the footer on the last
     /// row with a blank above it.
     fn render(self, area: Rect, buf: &mut Buffer) {
         let area = area.intersection(*buf.area());
@@ -355,6 +366,13 @@ impl Widget for FilterListView<'_> {
         let mut rows = area;
         if list.filtering || !list.query.is_empty() {
             draw_filter(buf, take_row(&mut rows), list, theme);
+        } else if let Some(heading) = list.heading {
+            draw_heading(buf, take_row(&mut rows), heading, list, theme);
+        }
+        if list.heading.is_some() {
+            let rule = take_row(&mut rows);
+            let width = usize::from(rule.width);
+            buf.set_stringn(rule.x, rule.y, "─".repeat(width), width, theme.faded);
         }
         let widths = list.widths(area.width);
         if list.columns.iter().any(|column| !column.label.is_empty()) {
@@ -462,6 +480,25 @@ fn draw_filter(buf: &mut Buffer, area: Rect, list: &FilterList, theme: &Theme) {
     let count_x = area.right().saturating_sub(columns_of(&count));
     if count_x > end + 1 {
         buf.set_stringn(count_x, area.y, &count, count.width(), theme.faded);
+    }
+}
+
+/// `heading` faded and bold, with the filter's key at the right when there
+/// is room.
+fn draw_heading(buf: &mut Buffer, area: Rect, heading: &str, list: &FilterList, theme: &Theme) {
+    let x = area.x + list.mark_columns();
+    let room = usize::from(area.right().saturating_sub(x));
+    let style = theme.faded.add_modifier(Modifier::BOLD);
+    let (end, _) = buf.set_stringn(x, area.y, heading, room, style);
+    let hint_x = area.right().saturating_sub(columns_of(FILTER_HINT));
+    if hint_x > end + 1 {
+        buf.set_stringn(
+            hint_x,
+            area.y,
+            FILTER_HINT,
+            FILTER_HINT.width(),
+            theme.faded,
+        );
     }
 }
 
@@ -651,6 +688,24 @@ mod tests {
             let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
             assert!(list.on_key(PopupKey::Text(key)));
         }
+    }
+
+    #[test]
+    fn a_heading_sits_over_a_rule_and_gives_its_row_to_the_filter() {
+        let mut list = servers();
+        list.set_heading(Some("Servers"));
+        let shown = lines(&mut list);
+        assert_eq!(
+            shown[0],
+            format!("  Servers{}{FILTER_HINT}", " ".repeat(23))
+        );
+        assert_eq!(shown[1], "─".repeat(40));
+        assert_eq!(shown[2], "  Server");
+
+        assert!(list.on_key(PopupKey::Filter));
+        let filtering = lines(&mut list);
+        assert_eq!(filtering[0], FILTER_EMPTY);
+        assert_eq!(filtering[1], "─".repeat(40));
     }
 
     /// The row as it shows on screen, a double-width symbol taking the

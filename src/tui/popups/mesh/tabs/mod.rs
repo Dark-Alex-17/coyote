@@ -15,6 +15,7 @@ use super::tree::{Item, RowKey, Tree};
 use super::view::MeshView;
 use crate::tui::popups::kit::detail::DetailPane;
 use crate::tui::popups::{PopupCx, PopupOutcome};
+use crate::tui::theme::Theme;
 use std::time::SystemTime;
 
 /// What the frame asks a tab for, one static per tab.
@@ -22,11 +23,26 @@ pub(super) struct TabSpec {
     pub(super) actions: fn() -> &'static [ActionSpec],
     pub(super) rows: Rows,
     /// The reading pane for a row, read against the time the view was read;
-    /// `None` shows the row's text alone.
-    pub(super) detail: fn(&MeshView, &RowKey, SystemTime) -> Option<DetailPane>,
+    /// `None` shows the row's text alone. The theme colours its spans by
+    /// tone, through the frame's `tone_style`.
+    pub(super) detail: fn(&MeshView, &RowKey, SystemTime, &Theme) -> Option<DetailPane>,
     /// The dialog Enter opens on a row with nothing to fold.
     pub(super) on_enter: fn(&Target<'_>) -> Option<OpenModal>,
-    pub(super) on_tick: fn(&PopupCx) -> PopupOutcome,
+    pub(super) on_tick: fn(&MeshView, &PopupCx) -> PopupOutcome,
+    /// The action menu drawn as a titled box holding only the actions shown;
+    /// `None` lists every action across the foot of the body.
+    pub(super) menu: Option<MenuSpec>,
+    pub(super) header: Option<&'static str>,
+    /// The rows folded the first time the tab is shown.
+    pub(super) folded: &'static [RowKey],
+}
+
+/// How a tab's action menu is drawn for the highlighted row.
+pub(super) struct MenuSpec {
+    pub(super) title: fn(&Target<'_>) -> String,
+    /// Whether `spec` is offered for the row at all; one left out is not
+    /// listed and its key does nothing there.
+    pub(super) shown: fn(&Target<'_>, &ActionSpec, &PopupCx) -> bool,
 }
 
 /// How a tab builds its tree.
@@ -50,9 +66,12 @@ impl TabSpec {
             items: |_| Vec::new(),
             only_with_items: false,
         },
-        detail: |_, _, _| None,
+        detail: |_, _, _, _| None,
         on_enter: |_| None,
-        on_tick: |_| PopupOutcome::None,
+        on_tick: |_, _| PopupOutcome::None,
+        menu: None,
+        header: None,
+        folded: &[],
     };
 }
 

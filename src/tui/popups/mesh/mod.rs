@@ -19,7 +19,7 @@ pub(crate) use view::online_count;
 #[cfg(test)]
 pub(crate) use view::say_progress;
 
-use super::kit::actions::{ActionList, ActionListView, command_line};
+use super::kit::actions::{Action, ActionList, ActionListView, BoxedActionsView, command_line};
 use super::kit::detail::{Banner, BannerKind, DetailPane};
 use super::kit::dialog::{DialogAnswer, DialogView, TypedAnswer, TypedConfirmView};
 use super::kit::form::{FormEvent, FormState, FormView};
@@ -44,7 +44,7 @@ use ratatui::widgets::{Clear, Widget};
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::time::SystemTime;
-use tabs::TabSpec;
+use tabs::{MenuSpec, TabSpec};
 use tree::{Segment, Tone, Tree};
 
 pub(crate) use tree::RowKey;
@@ -124,7 +124,7 @@ pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Re
 }
 
 /// The tab, or the view inside one, the area shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Inbox,
     Sent,
@@ -153,9 +153,13 @@ pub(crate) struct State {
     view: Option<Data>,
     tabs: Tabs,
     tab: Tab,
-    modal: Option<OpenModal>,
+    /// Boxed, like `hub`, to keep the pop-up enum's largest variant within
+    /// clippy's size limit.
+    modal: Option<Box<OpenModal>>,
     tree: Tree,
     folds: HashSet<RowKey>,
+    /// The tabs shown so far, whose first folds are in `folds` already.
+    shown_tabs: HashSet<Tab>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
     hub: Box<RefCell<Hub<RowKey>>>,
     /// Whether the action menu is open.
@@ -196,6 +200,7 @@ impl State {
             modal: None,
             tree: Tree::default(),
             folds: HashSet::new(),
+            shown_tabs: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
             menu: false,
             banner: None,
@@ -241,12 +246,30 @@ impl State {
             PopupKey::Tab | PopupKey::BackTab => self.switch_tab(key, cx),
             PopupKey::Space => {
                 self.menu = !self.menu;
+                if self.menu {
+                    self.actions.reset_highlight();
+                }
                 PopupOutcome::None
             }
             PopupKey::Esc if self.menu => {
                 self.menu = false;
                 PopupOutcome::None
             }
+            PopupKey::Up | PopupKey::Down if self.boxed_menu_open() => {
+                self.actions.move_highlight(key);
+                PopupOutcome::None
+            }
+            PopupKey::Enter if self.boxed_menu_open() => match self.actions.highlighted() {
+                Some(&Action { key, .. }) => self.run_key(key, cx),
+                None => PopupOutcome::None,
+            },
+            PopupKey::Act('c') if self.boxed_menu_open() => self
+                .actions
+                .highlighted()
+                .and_then(|action| action.command.as_deref())
+                .map_or(PopupOutcome::None, |line| {
+                    PopupOutcome::ToComposer(command_line(line))
+                }),
             PopupKey::Act('h') => {
                 if let Some(parent) = selected.and_then(|at| fold(&self.tree, &mut self.folds, at))
                 {
@@ -274,7 +297,7 @@ impl State {
                 }
                 None => self.list_key(key, cx),
             },
-            PopupKey::Act('v') => {
+            PopupKey::Act('v') if self.tab.other_view() != self.tab => {
                 self.tab = self.tab.other_view();
                 self.rebuild();
                 self.on_context(cx);
@@ -293,18 +316,25 @@ impl State {
         let actions = match &self.view {
             Some(data) => {
                 let target = data.target(key.as_ref());
+                let menu = self.menu_spec();
                 self.action_specs()
                     .iter()
+                    .filter(|spec| menu.is_none_or(|menu| (menu.shown)(&target, spec, cx)))
                     .map(|spec| spec.to_action(&target, cx))
                     .collect()
             }
             None => Vec::new(),
         };
-        self.actions = ActionList::new(actions);
+        let mut actions = ActionList::new(actions);
+        actions.keep_highlight(&self.actions);
+        self.actions = actions;
     }
 
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
-        (self.spec().on_tick)(cx)
+        match &self.view {
+            Some(data) => (self.spec().on_tick)(&data.view, cx),
+            None => PopupOutcome::None,
+        }
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
@@ -348,6 +378,7 @@ impl State {
         let tabs = strip(&data.view);
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
+        hub.set_heading(self.spec().header);
         hub.set_rows(self.hub_rows(theme));
         let hints = if on { ON_HINTS } else { OFF_HINTS };
         let chrome = |body: Rect, buf: &mut Buffer| {
@@ -369,7 +400,7 @@ impl State {
         };
         let body = hub.render_in(area, buf, theme, hints, chrome, |key| {
             let mut pane = key
-                .and_then(|key| (self.spec().detail)(&data.view, key, data.read_at))
+                .and_then(|key| (self.spec().detail)(&data.view, key, data.read_at, theme))
                 .unwrap_or_else(|| {
                     let title = key
                         .and_then(|key| self.tree.position(key))
@@ -382,19 +413,30 @@ impl State {
         drop(hub);
         accent_border(body, buf, theme);
         if self.menu {
-            let height = self.actions.height(body.width).min(body.height);
-            ActionListView {
-                actions: &self.actions,
-                theme,
+            let key = self.selected_key();
+            match self.menu_spec() {
+                Some(menu) => BoxedActionsView {
+                    actions: &self.actions,
+                    title: &(menu.title)(&data.target(key.as_ref())),
+                    theme,
+                }
+                .render(self.actions.boxed_area(body), buf),
+                None => {
+                    let height = self.actions.height(body.width).min(body.height);
+                    ActionListView {
+                        actions: &self.actions,
+                        theme,
+                    }
+                    .render(
+                        Rect {
+                            y: body.bottom() - height,
+                            height,
+                            ..body
+                        },
+                        buf,
+                    );
+                }
             }
-            .render(
-                Rect {
-                    y: body.bottom() - height,
-                    height,
-                    ..body
-                },
-                buf,
-            );
         }
         if let Some(open) = &self.modal {
             match &open.body {
@@ -431,6 +473,9 @@ impl State {
     fn rebuild(&mut self) {
         if let Some(data) = &self.view {
             self.tree = tree::build(&data.view, self.spec(), data.read_at);
+            if self.shown_tabs.insert(self.tab) {
+                self.folds.extend(self.spec().folded.iter().cloned());
+            }
         }
     }
 
@@ -482,6 +527,21 @@ impl State {
         tabs::spec(self.tab)
     }
 
+    /// How the shown tab draws its action menu, while no dialog's actions
+    /// stand in for the tab's.
+    fn menu_spec(&self) -> Option<&'static MenuSpec> {
+        match self.modal {
+            Some(_) => None,
+            None => self.spec().menu.as_ref(),
+        }
+    }
+
+    /// Whether the action menu is up as a box, whose highlight takes the
+    /// arrows, Enter and `c`.
+    fn boxed_menu_open(&self) -> bool {
+        self.menu && self.menu_spec().is_some()
+    }
+
     fn on_enter(&self) -> Option<OpenModal> {
         let key = self.selected_key();
         let data = self.view.as_ref()?;
@@ -512,10 +572,14 @@ impl State {
 
     /// Runs the enabled action `c` names in the table in force.
     fn fire(&mut self, c: char, cx: &PopupCx) -> PopupOutcome {
-        let Some(action) = self.actions.fire(PopupKey::Act(c)) else {
+        let Some(&Action { key, .. }) = self.actions.fire(PopupKey::Act(c)) else {
             return PopupOutcome::None;
         };
-        let key = action.key;
+        self.run_key(key, cx)
+    }
+
+    /// Runs the action shown under `key`.
+    fn run_key(&mut self, key: &'static str, cx: &PopupCx) -> PopupOutcome {
         match self.action_specs().iter().find(|spec| spec.key == key) {
             Some(spec) => self.run(spec, cx),
             None => PopupOutcome::None,
@@ -552,7 +616,7 @@ impl State {
 
     fn show_modal(&mut self, open: OpenModal, cx: &PopupCx) {
         self.menu = false;
-        self.modal = Some(open);
+        self.modal = Some(Box::new(open));
         self.on_context(cx);
     }
 
@@ -946,23 +1010,37 @@ mod tests {
     #[test]
     fn no_action_table_claims_a_key_the_frame_keeps() {
         let tables = [
-            tabs::inbox::actions(),
-            tabs::sent::actions(),
-            tabs::requests::actions(),
-            tabs::contacts::actions(),
-            tabs::files::actions(),
-            tabs::shares::actions(),
-            tabs::me::actions(),
-            dialogs::answer::actions(),
-            dialogs::compose::actions(),
-            dialogs::confirm::actions(),
+            (tabs::inbox::actions(), true),
+            (tabs::sent::actions(), true),
+            (tabs::requests::actions(), false),
+            (tabs::contacts::actions(), false),
+            (tabs::files::actions(), true),
+            (tabs::shares::actions(), true),
+            (tabs::me::actions(), false),
+            (dialogs::answer::actions(), true),
+            (dialogs::compose::actions(), true),
+            (dialogs::confirm::actions(), true),
         ];
-        for spec in tables.into_iter().flatten() {
-            assert!(
-                !["h", "l", "v", "c", "j"].contains(&spec.key),
-                "{} is the frame's key",
-                spec.key
-            );
+        for (table, keeps_v) in tables {
+            for spec in table {
+                assert!(
+                    !["h", "l", "c", "j"].contains(&spec.key),
+                    "{} is the frame's key",
+                    spec.key
+                );
+                assert!(!keeps_v || spec.key != "v", "v switches this view");
+            }
+        }
+    }
+
+    #[test]
+    fn v_switches_the_view_only_on_a_tab_that_has_another() {
+        for tab in TABS {
+            let mut state = loaded(fixtures::view());
+            state.tab = tab;
+            state.rebuild();
+            state.on_key(PopupKey::Act('v'), &CX);
+            assert!((state.tab == tab) == (tab.other_view() == tab), "{tab:?}");
         }
     }
 
@@ -1242,9 +1320,12 @@ mod tests {
     static PROBE: TabSpec = TabSpec {
         actions: || std::slice::from_ref(&RUNS_A_CORE),
         rows: Rows::Tree(|view, now| tree::build(view, tabs::spec(Tab::Inbox), now)),
-        detail: |_, _, _| Some(DetailPane::new(PROBE_TITLE)),
+        detail: |_, _, _, _| Some(DetailPane::new(PROBE_TITLE)),
         on_enter: |target| (target.now == fixtures::now()).then(|| dialogs::compose::open(target)),
-        on_tick: |_| PopupOutcome::Close,
+        on_tick: |_, _| PopupOutcome::Close,
+        menu: None,
+        header: None,
+        folded: &[],
     };
 
     #[test]
