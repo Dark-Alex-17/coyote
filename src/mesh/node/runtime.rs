@@ -1239,6 +1239,12 @@ impl MeshRuntime {
         self.rnsd_lan.as_ref()
     }
 
+    /// The latest reading that reached the local rnsd, with no call; `None` with no reader
+    /// or before any read has reached it.
+    pub(crate) fn rnsd_reading_seen(&self) -> Option<RnsdReading> {
+        self.rnsd_reader()?.reading_seen()
+    }
+
     /// The reader as everything that judges by rnsd's state takes it (routes, the LAN row,
     /// the silent-LAN note).
     fn rnsd_known(&self) -> Option<&RnsdLanReader> {
@@ -2568,5 +2574,35 @@ mod no_answer_tests {
 
         assert_eq!(err, KnockError::NoPropagationNode);
         assert!(slot.stop().await.unwrap());
+    }
+}
+
+#[cfg(all(test, unix))]
+mod rnsd_reading_tests {
+    use super::*;
+    use crate::mesh::test_support::{FakeRnsd, TempDir, TestNode, loopback_relay};
+
+    /// A node outside a slot makes no read of its own, so the reading stays unknown until
+    /// one is asked for, and then it is that read's reading.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_reading_seen_is_none_until_a_read_reaches_the_local_rnsd() {
+        let (addr, relay, _) = loopback_relay().await;
+        let rnsd = FakeRnsd::holding(Vec::new()).await;
+        let rnsd_dir = TempDir::new("runtime-reading-seen-rnsd");
+        let node = TestNode::new("runtime-reading-seen")
+            .rnsd_port(addr.port())
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+
+        assert_eq!(node.runtime.rnsd_reading_seen(), None);
+        let reading = node.runtime.lan_reading(ReadEffort::Patient).await;
+        assert_eq!(node.runtime.rnsd_reading_seen(), Some(reading));
+
+        node.runtime.shutdown().await.unwrap();
+        relay.abort();
     }
 }
