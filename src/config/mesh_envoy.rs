@@ -31,8 +31,9 @@ use crate::mesh::idle::{IdleNotify, Origin};
 use crate::mesh::inbox::inbox_relative;
 use crate::mesh::limits::{PeerRefusal, RefusalReason, STEER_WINDOW_SECS};
 use crate::mesh::message::{
-    Disposition, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_LINE_MAX_CHARS, PEER_TITLE_MAX_CHARS,
-    PENDING_FULL_TEXT_POINTER, Part, PeerKind, PeerMessage, PeerVia, SendError, is_wire_id,
+    Disposition, Filing, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_LINE_MAX_CHARS,
+    PEER_TITLE_MAX_CHARS, PENDING_FULL_TEXT_POINTER, Part, PeerKind, PeerMessage, PeerVia,
+    SendError, is_wire_id,
 };
 use crate::mesh::notify::{NoticeText, Source};
 use crate::mesh::pending::{
@@ -805,10 +806,11 @@ impl EnvoyRunner {
                 message,
                 reservation,
             } = job;
-            self.app
-                .load()
-                .mesh
-                .record_envoy_fallback(message, LEFT_BEFORE_ENVOY_RAN);
+            self.app.load().mesh.record_envoy_fallback(
+                message,
+                LEFT_BEFORE_ENVOY_RAN,
+                Filing::Model,
+            );
             drop(reservation);
             return;
         }
@@ -1466,6 +1468,10 @@ impl EnvoyRunner {
     /// refusal, even one that came with the reply's text or after the human's held answer
     /// was taken (the peer is still sent that reply): remembering the peer's turn would
     /// replay the text the provider refused on every later message in the thread.
+    ///
+    /// Whatever the run came to, a run that escalated files the original for the owner
+    /// alone, with no note for the model, since an escalated message may be written to
+    /// steer whoever reads it.
     async fn deliver(
         &self,
         message: PeerMessage,
@@ -1604,15 +1610,26 @@ impl EnvoyRunner {
         } else {
             outcome.owner_note(human_answer.as_deref())
         };
+        let filing = if escalated {
+            Filing::OwnerOnly
+        } else {
+            Filing::Model
+        };
         match note {
-            OwnerRecord::Exchange(text) => app.mesh.record_envoy_exchange(&message, text),
-            OwnerRecord::Escalated => app.mesh.record_envoy_escalated(message, &id),
-            OwnerRecord::Fallback(reason) => app.mesh.record_envoy_fallback(message, &reason),
-            OwnerRecord::SwitchModel(reason) => {
-                app.mesh
-                    .record_envoy_fallback_with_next(message, &reason, SWITCH_MODEL_NEXT_STEP)
+            OwnerRecord::Exchange(text) => app.mesh.record_envoy_exchange(&message, text, filing),
+            OwnerRecord::Escalated => app.mesh.record_envoy_escalated(message),
+            OwnerRecord::Fallback(reason) => {
+                app.mesh.record_envoy_fallback(message, &reason, filing)
             }
-            OwnerRecord::Refusal(refusal) => app.mesh.record_envoy_refusal(message, refusal),
+            OwnerRecord::SwitchModel(reason) => app.mesh.record_envoy_fallback_with_next(
+                message,
+                &reason,
+                SWITCH_MODEL_NEXT_STEP,
+                filing,
+            ),
+            OwnerRecord::Refusal(refusal) => {
+                app.mesh.record_envoy_refusal(message, refusal, filing)
+            }
         }
         let mut extras = vec![
             ("COYOTE_AGENT_ID", terminal.agent_id),
@@ -2938,6 +2955,11 @@ mod tests {
         .await;
         runner.stop().await;
 
+        let (model_reads, _) = app.mesh.peer_inbox().read_for_model();
+        let model_read_ids: Vec<String> = model_reads
+            .iter()
+            .map(|envelope| peer_of(envelope).message_id.clone())
+            .collect();
         let (envelopes, _) = app.mesh.peer_inbox().drain();
         assert_eq!(envelopes.len(), 2);
         let original = peer_of(&envelopes[0]);
@@ -2950,6 +2972,11 @@ mod tests {
         let notes = app.mesh.take_model_notes();
         assert_eq!(notes.len(), 1);
         assert_eq!(notes[0].event(), "peer_message");
+        assert_eq!(
+            model_read_ids,
+            ["msg-answer".to_string(), reply.message_id.clone()],
+            "a run that never escalated files the exchange for the model"
+        );
         assert_eq!(
             idle.count("envoy replied: the answer"),
             1,
@@ -3765,11 +3792,16 @@ mod tests {
         .await;
         runner.stop().await;
 
+        assert_model_hears_nothing(&app);
+        let owner_ids = owner_held_ids(&app);
+        assert_eq!(owner_ids.len(), 2, "{owner_ids:?}");
+        assert_eq!(owner_ids[0], "msg-held");
         let (envelopes, _) = app.mesh.peer_inbox().drain();
         assert_eq!(envelopes.len(), 2);
         let reply = peer_of(&envelopes[1]);
         assert_eq!(reply.kind, PeerKind::Reply);
         assert_eq!(reply.content, "yes, merge");
+        assert_eq!(reply.message_id, owner_ids[1]);
         // The mesh is off, so the reply never left: the question stays on file for a
         // retry through `.mesh envoy answer`.
         assert!(store.get("msg-held").unwrap().is_some());
@@ -3778,6 +3810,44 @@ mod tests {
             "{:?}",
             idle.texts()
         );
+        source.remove_dir();
+    }
+
+    /// An owner answer that closes a held question first, here from another process
+    /// sharing the store, leaves the run's last words unsent and the original filed as
+    /// a fallback for the owner alone: the model reads nothing and gets no note.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn an_owner_answer_that_beats_a_held_run_s_last_words_leaves_the_model_nothing() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-lost-close");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-lost-close");
+        let app = app_holding_for(30);
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|_| "the envoy's own words".to_string()),
+        );
+        runner.attach();
+        app.mesh
+            .deliver_peer(job(PeerKind::Ask, "msg-lost", "merge the branch").message);
+        wait_until("the run to hold the question", || runner.holds("msg-lost")).await;
+
+        assert!(store.remove("msg-lost").unwrap());
+        if let Some(run) = runner.current.lock().as_mut() {
+            run.held.take();
+        }
+        wait_until("the run's unsent words to be recorded", || {
+            idle.has(LOST_CLOSE_REASON)
+        })
+        .await;
+        runner.stop().await;
+
+        assert_model_hears_nothing(&app);
+        assert_eq!(owner_held_ids(&app), ["msg-lost"]);
+        assert_eq!(idle.count("envoy replied"), 0, "{:?}", idle.texts());
         source.remove_dir();
     }
 
@@ -4373,9 +4443,10 @@ mod tests {
         })
     }
 
-    /// The escalation shape after a hold is cut short: the leader is told the envoy
-    /// escalated and to wait for `.mesh envoy answer`, no "timed out" or "interrupted" line
-    /// appears, and the question stays filed.
+    /// The escalation shape after a hold is cut short: the person at the keyboard is told
+    /// the envoy escalated and holds the question in their inbox, the model reads
+    /// nothing and gets no note, no "timed out" or "interrupted" line appears, and the
+    /// question stays filed.
     fn assert_escalation_shape(app: &AppState, idle: &RecordingIdleSink, store: &InboundStore) {
         assert_eq!(
             idle.count("envoy escalated to the human"),
@@ -4385,16 +4456,29 @@ mod tests {
         );
         assert_eq!(idle.count("envoy timed out"), 0, "{:?}", idle.texts());
         assert_eq!(idle.count("envoy interrupted"), 0, "{:?}", idle.texts());
-        let notes = app.mesh.take_model_notes();
-        assert_eq!(notes.len(), 1, "{notes:?}");
-        assert!(
-            notes[0]
-                .next_action()
-                .contains(".mesh envoy answer msg-held"),
-            "{}",
-            notes[0].next_action()
-        );
+        assert_model_hears_nothing(app);
+        assert_eq!(owner_held_ids(app), ["msg-held"]);
         assert!(store.get("msg-held").unwrap().is_some());
+    }
+
+    /// The model's side of an owner-only filing: no inbox entry to read and no note.
+    fn assert_model_hears_nothing(app: &AppState) {
+        let (envelopes, dropped) = app.mesh.peer_inbox().read_for_model();
+        assert!(envelopes.is_empty(), "{envelopes:?}");
+        assert_eq!(dropped, 0);
+        let notes = app.mesh.take_model_notes();
+        assert!(notes.is_empty(), "{notes:?}");
+    }
+
+    /// The message ids in the owner's view of the inbox, oldest first.
+    fn owner_held_ids(app: &AppState) -> Vec<String> {
+        app.mesh
+            .peer_inbox()
+            .read_for_human()
+            .0
+            .iter()
+            .map(|entry| peer_of(&entry.envelope).message_id.clone())
+            .collect()
     }
 
     fn assert_interrupted_fired(marker: &str) {
@@ -5043,6 +5127,15 @@ mod tests {
         assert_eq!(heard[1].thread.as_deref(), Some(id));
         assert_eq!(heard[1].content, winner);
         assert!(store.get(id).unwrap().is_none());
+        let (model_reads, _) = app.mesh.peer_inbox().read_for_model();
+        assert!(
+            model_reads
+                .iter()
+                .all(|envelope| peer_of(envelope).message_id != id),
+            "the peer's original never reaches the model: {model_reads:?}"
+        );
+        let owner_ids = owner_held_ids(&app);
+        assert!(owner_ids.iter().any(|held| held == id), "{owner_ids:?}");
         if let Some(err) = owner_lost {
             assert!(err.downcast_ref::<crate::mesh::AlreadyClosed>().is_some());
             assert_eq!(

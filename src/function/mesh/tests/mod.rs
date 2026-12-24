@@ -7,7 +7,7 @@ use crate::function::{
 use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_IDLE, STATE_UNKNOWN, STATE_WORKING};
 use crate::mesh::decline::PeerDecline;
 use crate::mesh::message::{
-    Disposition, PEER_INBOX_CAPACITY, Part, PeerMessage, PeerVia, RawPart, RawPeerMessage,
+    Disposition, Filing, PEER_INBOX_CAPACITY, Part, PeerMessage, PeerVia, RawPart, RawPeerMessage,
     to_request_body,
 };
 use crate::mesh::notify::{
@@ -231,27 +231,23 @@ mod command_prefix_sinks {
         }
     }
 
+    /// An escalated message is the human's alone under every prefix: no slot note is
+    /// merged for the model, and the original waits in the human's view of the inbox.
     #[test]
-    fn merged_slot_notes_carry_the_hint_in_the_prefix() {
-        for (prefix, mesh) in PREFIXES {
+    fn an_escalated_record_merges_no_slot_note_under_any_prefix() {
+        for (prefix, _) in PREFIXES {
             let ctx = mesh_ctx();
             ctx.app.mesh.command_prefix().store(prefix);
             ctx.app
                 .mesh
-                .record_envoy_escalated(peer_message(PeerKind::Ask, "q1", None), "q1");
+                .record_envoy_escalated(peer_message(PeerKind::Ask, "q1", None));
 
             merge_slot_notes(&ctx);
             let notes = drain_live_notification_values(&ctx);
 
-            assert_eq!(notes.len(), 1, "{notes:?}");
-            assert_eq!(
-                notes[0]["next_action"],
-                format!(
-                    "the human was asked; wait for `{mesh} envoy answer q1` instead of replying"
-                ),
-                "{prefix}"
-            );
-            assert_eq!(notes[0]["event"], "peer_ask", "{prefix}");
+            assert!(notes.is_empty(), "{prefix} {notes:?}");
+            let (held, _) = ctx.app.mesh.peer_inbox().read_for_human();
+            assert_eq!(held.len(), 1, "{prefix}");
         }
     }
 }
@@ -1705,7 +1701,7 @@ async fn check_inbox_marks_the_bare_slots_own_reply_from_self_and_no_raw_deliver
     let original = peer_message(PeerKind::Ask, "a1", None);
     ctx.app
         .mesh
-        .record_envoy_exchange(&original, "the envoy's answer");
+        .record_envoy_exchange(&original, "the envoy's answer", Filing::Model);
     ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
         source_destination: String::new(),
         ..raw_message(PeerKind::Message, "m1", None)
@@ -6861,9 +6857,11 @@ mod with_a_node {
         let ctx = plain_ctx();
         ctx.app.mesh.install(started.runtime.clone()).unwrap();
         let own = started.runtime.current_destination_hash();
-        ctx.app
-            .mesh
-            .record_envoy_exchange(&peer_message(PeerKind::Ask, "a1", None), "answer");
+        ctx.app.mesh.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, "a1", None),
+            "answer",
+            Filing::Model,
+        );
         ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
             source_destination: own.clone(),
             destination: hex_lower(&[0xab; 16]),
@@ -6955,9 +6953,11 @@ mod with_a_node {
         let ctx = plain_ctx();
         ctx.app.mesh.install(started.runtime.clone()).unwrap();
         let own = started.runtime.current_destination_hash();
-        ctx.app
-            .mesh
-            .record_envoy_exchange(&peer_message(PeerKind::Ask, "a1", None), "answer");
+        ctx.app.mesh.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, "a1", None),
+            "answer",
+            Filing::Model,
+        );
         assert!(ctx.app.mesh.stop().await.unwrap());
         started.relay_handle.abort();
 

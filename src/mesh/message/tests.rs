@@ -1668,6 +1668,128 @@ fn peer_inbox_evicts_seen_entries_first_and_counts_drops_per_reader() {
     );
 }
 
+/// An owner-only entry reaches the human whole, title, content and parts as they
+/// arrived, and never the model, whose read around it still returns the rest.
+#[test]
+fn peer_inbox_owner_only_entry_is_absent_from_the_models_read() {
+    let inbox = PeerInbox::default();
+    let mut escalated = numbered(1);
+    escalated.title = Some("Re: the plan".into());
+    escalated.parts = vec![Part::Text {
+        text: "aside".into(),
+    }];
+    inbox.deliver(numbered(0));
+    inbox.deliver_owner_only(escalated.clone());
+    inbox.deliver(numbered(2));
+
+    let (model, dropped) = inbox.read_for_model();
+    assert_eq!(envelope_ids(&model), ["m0", "m2"]);
+    assert_eq!(dropped, 0);
+    let (human, _) = inbox.read_for_human();
+    assert_eq!(
+        entry_ids(&human),
+        [
+            ("m0".to_string(), true),
+            ("m1".to_string(), true),
+            ("m2".to_string(), true),
+        ]
+    );
+    match &human[1].envelope.payload {
+        EnvelopePayload::Peer(message) => assert_eq!(**message, escalated),
+        other => panic!("not a peer envelope: {other:?}"),
+    }
+    assert!(inbox.read_for_model().0.is_empty());
+}
+
+/// The human's view counts an owner-only entry as shown and unseen, never as unread
+/// by the model.
+#[test]
+fn peer_inbox_owner_only_entry_is_not_counted_unread_by_the_model() {
+    let inbox = PeerInbox::default();
+    inbox.deliver_owner_only(numbered(0));
+    inbox.deliver(numbered(1));
+
+    let view = inbox.human_view();
+    assert_eq!((view.shown, view.unseen, view.unread_by_model), (2, 2, 1));
+    inbox.read_for_model();
+    let view = inbox.human_view();
+    assert_eq!((view.shown, view.unseen, view.unread_by_model), (2, 2, 0));
+}
+
+/// `clear` takes an owner-only entry out of the inbox whatever the model has read,
+/// and never reports it as staying for the model.
+#[test]
+fn peer_inbox_clear_removes_owner_only_entries_and_never_keeps_them_for_the_model() {
+    let inbox = PeerInbox::default();
+    inbox.deliver_owner_only(numbered(0));
+    inbox.deliver(numbered(1));
+    inbox.deliver_owner_only(numbered(2));
+
+    assert_eq!(
+        inbox.clear_for_human(&inbox.human_view()),
+        1,
+        "only m1 stays for the model"
+    );
+    assert_eq!(inbox.len(), 1, "both owner-only entries are gone");
+    assert!(inbox.read_for_human().0.is_empty());
+    assert_eq!(envelope_ids(&inbox.read_for_model().0), ["m1"]);
+
+    inbox.deliver_owner_only(numbered(3));
+    assert_eq!(inbox.clear_for_human(&inbox.human_view()), 0);
+    assert_eq!(inbox.len(), 0);
+}
+
+/// Evicting an owner-only entry the human never saw counts a loss for the human and
+/// none for the model, which was never going to read it.
+#[test]
+fn peer_inbox_evicting_an_owner_only_entry_leaves_the_models_dropped_count_alone() {
+    let inbox = PeerInbox::default();
+    for n in 0..PEER_INBOX_CAPACITY {
+        inbox.deliver_owner_only(numbered(n));
+    }
+    for n in PEER_INBOX_CAPACITY..PEER_INBOX_CAPACITY + 3 {
+        inbox.deliver(numbered(n));
+    }
+
+    assert_eq!(inbox.len(), PEER_INBOX_CAPACITY);
+    let (model, model_dropped) = inbox.read_for_model();
+    assert_eq!(
+        model_dropped, 0,
+        "the model never hears of the owner-only drops"
+    );
+    assert_eq!(model.len(), 3);
+    let (_, human_dropped) = inbox.read_for_human();
+    assert_eq!(human_dropped, 3, "the human never saw the three that went");
+}
+
+/// A message the envoy escalated lands in the owner's inbox whole, title, content and
+/// parts, while the model reads no entry, counts no drop and gets no note.
+#[test]
+fn record_envoy_escalated_files_the_original_for_the_owner_and_nothing_for_the_model() {
+    use crate::mesh::MeshSlot;
+
+    let slot = MeshSlot::default();
+    let mut original = numbered(4);
+    original.title = Some("Re: the plan".into());
+    original.parts = vec![Part::Text {
+        text: "aside".into(),
+    }];
+
+    slot.record_envoy_escalated(original.clone());
+
+    let (human, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(entry_ids(&human), [("m4".to_string(), true)]);
+    match &human[0].envelope.payload {
+        EnvelopePayload::Peer(message) => assert_eq!(**message, original),
+        other => panic!("not a peer envelope: {other:?}"),
+    }
+    let (model, model_dropped) = slot.peer_inbox().read_for_model();
+    assert!(model.is_empty(), "{model:?}");
+    assert_eq!(model_dropped, 0);
+    assert_eq!(slot.peer_inbox().human_view().unread_by_model, 0);
+    assert!(slot.take_model_notes().is_empty());
+}
+
 #[test]
 fn model_notes_cap_evicts_the_oldest_and_take_appends_one_summary() {
     let notes = ModelNotes::default();

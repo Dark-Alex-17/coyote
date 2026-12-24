@@ -10879,9 +10879,11 @@ mod tests {
                         .with_destination(own.clone())
                         .with_content("content of m1")
                         .with_timestamp(0.0);
-                    ctx.app
-                        .mesh
-                        .record_envoy_exchange(&question, "content of r1");
+                    ctx.app.mesh.record_envoy_exchange(
+                        &question,
+                        "content of r1",
+                        crate::mesh::message::Filing::Model,
+                    );
 
                     let out = out_of(&mut ctx, ".mesh messaging inbox").await.unwrap();
 
@@ -10942,7 +10944,11 @@ mod tests {
                         .with_message_id("a1".repeat(16))
                         .with_kind(PeerKind::Ask);
 
-                    ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
+                    ctx.app.mesh.record_envoy_exchange(
+                        &question,
+                        "yes, green",
+                        crate::mesh::message::Filing::Model,
+                    );
                     let out = out_of(&mut ctx, ".mesh messaging inbox").await.unwrap();
 
                     let blocks: Vec<&str> = out.split("\n\n").collect();
@@ -10997,7 +11003,11 @@ mod tests {
                         .with_timestamp(0.0)
                         .with_message_id("a1".repeat(16))
                         .with_kind(PeerKind::Ask);
-                    ctx.app.mesh.record_envoy_exchange(&question, "yes, green");
+                    ctx.app.mesh.record_envoy_exchange(
+                        &question,
+                        "yes, green",
+                        crate::mesh::message::Filing::Model,
+                    );
                     assert!(ctx.app.mesh.stop().await.unwrap());
                     started.relay_handle.abort();
 

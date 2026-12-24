@@ -9,7 +9,7 @@ use crate::config::{RunNotifications, RunsConfig};
 use crate::hooks::HookEvent;
 use crate::mesh::MeshSlot;
 use crate::mesh::idle::{IdleNotify, Origin};
-use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
+use crate::mesh::message::{Filing, PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
 use crate::mesh::notify::{
     NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, Notification, Source,
 };
@@ -75,7 +75,7 @@ fn escalate_through_the_slot(harness: &mut Harness, who: &str, question: &str) {
         },
         answer_command("q-1"),
     );
-    slot.record_envoy_escalated(peer_message(PeerKind::Ask, question), "q-1");
+    slot.record_envoy_escalated(peer_message(PeerKind::Ask, question));
     while let Ok(msg) = rx.try_recv() {
         harness.app.handle_msg(msg);
     }
@@ -1640,7 +1640,11 @@ fn an_envoy_exchange_at_the_content_maximum_on_both_sides_opens_whole() {
     assert_eq!(asked.len(), PEER_CONTENT_MAX_CHARS);
     assert_eq!(replied.len(), PEER_CONTENT_MAX_CHARS);
     file_from_the_slot(&mut harness, |slot| {
-        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &asked), &replied);
+        slot.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, &asked),
+            &replied,
+            Filing::Model,
+        );
     });
     let notice = harness.app.notices.store().newest_first()[0].clone();
     assert!(
@@ -1680,7 +1684,11 @@ fn a_four_byte_envoy_exchange_at_the_content_maximum_on_both_sides_opens_whole()
     let asked = "\u{10000}".repeat(PEER_CONTENT_MAX_CHARS);
     let replied = "\u{10001}".repeat(PEER_CONTENT_MAX_CHARS);
     file_from_the_slot(&mut harness, |slot| {
-        slot.record_envoy_exchange(&peer_message(PeerKind::Ask, &asked), &replied);
+        slot.record_envoy_exchange(
+            &peer_message(PeerKind::Ask, &asked),
+            &replied,
+            Filing::Model,
+        );
     });
     let body = harness.app.notices.store().newest_first()[0]
         .body()
