@@ -18,10 +18,8 @@ use super::{
     parse_sbx_version, resolve_kit_path, select_config_override, setup_command_for,
 };
 use crate::config::paths;
-use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkerBoxName};
-use crate::worker_run::protocol::{
-    PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage, WorkerTaskId,
-};
+use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName};
+use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage};
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -60,9 +58,6 @@ const NOT_RUNNING_EXIT: i32 = 3;
 /// The worker may run in a terminal, but no one answers there, so a setup `sbx` call
 /// gets no stdin to prompt on.
 const WORKER_SETUP_STDIN: StdinMode = StdinMode::Null;
-
-/// The task id the probe stage is invoked with; no task by that id is ever run.
-const PROBE_TASK: &str = "probe";
 
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct ExecOutput {
@@ -397,8 +392,8 @@ impl Sbx {
     fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome> {
         let invocation = WorkerRunInvocation {
             stage: WorkerRunStage::Probe,
-            task: WorkerTaskId::parse(PROBE_TASK)?,
-            isolation: Isolation::Box(name.clone()),
+            task: None,
+            isolation: None,
         };
         let output = self.exec_inner(
             name,
@@ -1617,13 +1612,7 @@ capabilities:
                 NAME,
                 "coyote",
             ]);
-            expected.extend(args(&[
-                "--worker-run=probe",
-                "--worker-task",
-                PROBE_TASK,
-                "--worker-box",
-                NAME,
-            ]));
+            expected.extend(args(&["--worker-run=probe"]));
             assert_eq!(calls, [expected]);
         }
 
