@@ -30,17 +30,18 @@ const STOP_HINT: &str = "SIGTERM or Ctrl-C stops it";
 const STOP_HINT: &str = "Ctrl-C stops it";
 
 pub async fn run_worker(ctx: RequestContext) -> Result<()> {
-    // Armed before the node starts, so a signal sent once the up line is out is never
-    // met by the default disposition, and one sent during the checks waits for the serve.
+    // Armed before the checks, so no signal is ever met by the default disposition: one
+    // sent during the checks ends the worker there, and a later one waits for the serve.
     let mut signals = StopSignals::install()?;
     let config = &ctx.app.config;
     let paths = MeshPaths::from_env();
-    let _lock = check_startup(
-        &config.mesh.worker,
-        &paths.cache_dir,
-        bail_if_nested,
-        ensure_sbx_installed,
-    )?;
+    let worker = config.mesh.worker.clone();
+    let cache_dir = paths.cache_dir.clone();
+    let checks = move || check_startup(&worker, &cache_dir, bail_if_nested, ensure_sbx_installed);
+    let Some(_lock) = checks_unless_stopped(checks, signals.recv()).await? else {
+        eprintln!("Worker stopped before its node started.");
+        return Ok(());
+    };
     let runtime = start(
         &ctx.app.mesh,
         &config.mesh,
@@ -57,6 +58,22 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     serve_until(&ctx.app.mesh, signals.recv()).await?;
     eprintln!("Worker node stopped.");
     Ok(())
+}
+
+/// Runs the blocking `checks` on their own thread and returns `None` if `shutdown`
+/// resolves first. Checks cut off that way are not cancelled: they finish on their
+/// thread and their result, a late lock included, is dropped there. Nothing waits for
+/// them because the worker's caller ends the process without dropping the runtime.
+async fn checks_unless_stopped<T: Send + 'static>(
+    checks: impl FnOnce() -> Result<T> + Send + 'static,
+    shutdown: impl Future<Output = ()>,
+) -> Result<Option<T>> {
+    tokio::select! {
+        finished = tokio::task::spawn_blocking(checks) => {
+            finished.context("The worker's startup checks did not finish")?.map(Some)
+        }
+        () = shutdown => Ok(None),
+    }
 }
 
 /// Refuses a worker that must not start, and otherwise returns the lock that keeps a
@@ -331,6 +348,78 @@ mod tests {
         );
         drop(first);
         check_startup(&worker, &tmp.path, passes, never_runs).unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_shutdown_during_a_stalled_sbx_check_ends_the_startup_and_frees_the_late_lock() {
+        let tmp = TempDir::new("worker-stalled-sbx");
+        let worker = enabled(vec![profile("boxed", "hi", true)]);
+        let (release, stalled) = std::sync::mpsc::channel::<()>();
+        let (stop, stopped) = oneshot::channel::<()>();
+        let checks = {
+            let worker = worker.clone();
+            let cache_dir = tmp.path.clone();
+            move || {
+                check_startup(&worker, &cache_dir, passes, move || {
+                    let _ = stalled.recv();
+                    Ok(())
+                })
+            }
+        };
+        let mut startup = tokio::spawn(checks_unless_stopped(checks, async {
+            let _ = stopped.await;
+        }));
+
+        assert!(
+            tokio::time::timeout(Duration::from_millis(200), &mut startup)
+                .await
+                .is_err(),
+            "the startup ended while the sbx check was stalled"
+        );
+        stop.send(()).unwrap();
+        let outcome = tokio::time::timeout(Duration::from_secs(5), startup)
+            .await
+            .expect("the shutdown ends the startup promptly")
+            .unwrap()
+            .unwrap();
+        assert!(outcome.is_none());
+
+        release.send(()).unwrap();
+        let deadline = std::time::Instant::now() + Duration::from_secs(5);
+        while check_startup(&worker, &tmp.path, passes, passes).is_err() {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "the lock the cut-off checks took was never dropped"
+            );
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }
+
+    #[tokio::test]
+    async fn checks_that_finish_first_hand_on_their_lock_or_their_refusal() {
+        let tmp = TempDir::new("worker-checks-first");
+        let worker = enabled(Vec::new());
+        let pending = std::future::pending::<()>;
+
+        let lock = checks_unless_stopped(
+            {
+                let worker = worker.clone();
+                let cache_dir = tmp.path.clone();
+                move || check_startup(&worker, &cache_dir, passes, never_runs)
+            },
+            pending(),
+        )
+        .await
+        .unwrap();
+        assert!(lock.is_some());
+
+        let error = checks_unless_stopped(
+            || -> Result<()> { bail!("Refusing to nest sandboxes") },
+            pending(),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error.to_string(), "Refusing to nest sandboxes");
     }
 
     #[tokio::test]

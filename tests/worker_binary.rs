@@ -235,6 +235,48 @@ fn a_bad_profile_refuses_naming_the_profile_and_its_key() {
     );
 }
 
+#[test]
+fn every_bad_profile_is_named_in_one_refusal() {
+    let sandbox = Sandbox::new("bad-profiles");
+    sandbox.write_config(
+        UNUSED_RNSD_PORT,
+        "{enabled: true, profiles: [\
+         {name: first, macro: ['!ls'], sandbox: false}, \
+         {name: fine, macro: [hi], sandbox: false}, \
+         {name: second, macro: ['!pwd'], sandbox: false}]}",
+    );
+
+    let (output, stderr) = refused(&mut sandbox.worker(&[]));
+
+    assert_refused_before_the_node(&sandbox, &output, &stderr);
+    assert!(
+        stderr.contains("mesh.worker.profiles[first].macro["),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("mesh.worker.profiles[second].macro["),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("profiles[fine]"), "{stderr}");
+}
+
+#[test]
+fn a_refused_worker_does_not_prompt_even_with_stdin_open() {
+    let sandbox = Sandbox::new("no-prompt");
+    sandbox.write_config(UNUSED_RNSD_PORT, "{enabled: false}");
+
+    // A piped stdin that stays open: a prompt would block here until the timeout.
+    let mut command = sandbox.worker(&[]);
+    command.stdin(Stdio::piped());
+    let (output, stderr) = refused(&mut command);
+
+    assert_refused_before_the_node(&sandbox, &output, &stderr);
+    assert!(
+        !stderr.contains("(Y/n)") && !stderr.contains("(y/N)"),
+        "{stderr}"
+    );
+}
+
 #[cfg(unix)]
 mod sbx {
     use super::*;
@@ -281,6 +323,77 @@ mod sbx {
         assert_refused_before_the_node(&sandbox, &output, &stderr);
         assert!(stderr.contains("sbx v0.44.9 is too old"), "{stderr}");
         assert!(stderr.contains("sbx v0.45.0 or newer"), "{stderr}");
+    }
+
+    #[test]
+    fn sigterm_during_a_stalled_sbx_check_stops_the_worker_before_its_node() {
+        let sandbox = Sandbox::new("stalled-sbx");
+        sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
+        let bin = path_with(&sandbox, None);
+        let marker = sandbox.root.join("sbx-pid");
+        let stub = bin.join("sbx");
+        fs::write(
+            &stub,
+            format!(
+                "#!/bin/sh\necho $$ > '{}'\nexec /bin/sleep 30\n",
+                marker.display()
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&stub, fs::Permissions::from_mode(0o755)).unwrap();
+        let stderr_path = sandbox.root.join("stderr");
+        let mut child = sandbox
+            .worker(&[])
+            .env("PATH", &bin)
+            .stdout(Stdio::null())
+            .stderr(fs::File::create(&stderr_path).unwrap())
+            .spawn()
+            .unwrap();
+
+        let deadline = Instant::now() + REFUSAL_TIMEOUT;
+        let sbx_pid = loop {
+            if let Some(pid) = fs::read_to_string(&marker)
+                .ok()
+                .and_then(|text| text.trim().parse::<libc::pid_t>().ok())
+            {
+                break pid;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!(
+                    "the worker never ran sbx: {}",
+                    fs::read_to_string(&stderr_path).unwrap_or_default()
+                );
+            }
+            thread::sleep(Duration::from_millis(20));
+        };
+        let pid = libc::pid_t::try_from(child.id()).unwrap();
+        // SAFETY: kill takes a pid and a signal number and touches no memory.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let status = loop {
+            if let Some(status) = child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the worker ignored SIGTERM while sbx was stalled");
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        // SAFETY: as above. The stalled stub outlives the worker, so the test ends it.
+        unsafe { libc::kill(sbx_pid, libc::SIGKILL) };
+
+        let stderr = fs::read_to_string(&stderr_path).unwrap();
+        assert_eq!(status.code(), Some(0), "{stderr}");
+        assert!(
+            stderr.contains("Worker stopped before its node started."),
+            "{stderr}"
+        );
+        assert!(!stderr.contains("Worker node up as "), "{stderr}");
+        assert!(!sandbox.identity_minted());
     }
 }
 
@@ -459,5 +572,55 @@ mod signals {
         let again = Running::spawn(&mut sandbox.worker(&[]));
         let (status, seen, _) = again.stop(libc::SIGTERM);
         assert_eq!(status.code(), Some(0), "{seen:#?}");
+    }
+
+    #[test]
+    fn a_killed_worker_leaves_the_lock_free_for_the_next() {
+        let sandbox = Sandbox::new("lock-kill");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let mut first = Running::spawn(&mut sandbox.worker(&[]));
+
+        first.child.kill().unwrap();
+        first.child.wait().unwrap();
+
+        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let (status, seen, _) = again.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+    }
+
+    #[test]
+    fn a_signal_during_startup_stops_the_worker_without_hanging() {
+        // Startup takes a fraction of a second, so the delays land in its different
+        // phases: config load, the checks, the node start.
+        for (label, signal) in [("early-term", libc::SIGTERM), ("early-int", libc::SIGINT)] {
+            for delay_ms in [10, 40, 80, 120] {
+                let label = format!("{label}-{delay_ms}");
+                let label = label.as_str();
+                let sandbox = Sandbox::new(label);
+                sandbox.write_config(silent_relay(), ENABLED);
+                let mut child = sandbox.worker(&[]).spawn().unwrap();
+                thread::sleep(Duration::from_millis(delay_ms));
+
+                let pid = libc::pid_t::try_from(child.id()).unwrap();
+                // SAFETY: kill takes a pid and a signal number and touches no memory.
+                assert_eq!(unsafe { libc::kill(pid, signal) }, 0);
+                let deadline = Instant::now() + UP_TIMEOUT + EXIT_TIMEOUT;
+                while child.try_wait().unwrap().is_none() {
+                    if Instant::now() >= deadline {
+                        let _ = child.kill();
+                        let output = child.wait_with_output().unwrap();
+                        panic!(
+                            "{label}: the worker hung after a startup signal: {}",
+                            String::from_utf8_lossy(&output.stderr)
+                        );
+                    }
+                    thread::sleep(Duration::from_millis(50));
+                }
+                let output = child.wait_with_output().unwrap();
+                let stderr = String::from_utf8_lossy(&output.stderr);
+                assert!(output.stdout.is_empty(), "{label}: {stderr}");
+                assert!(!stderr.contains("panicked"), "{label}: {stderr}");
+            }
+        }
     }
 }
