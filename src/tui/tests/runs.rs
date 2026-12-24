@@ -239,7 +239,7 @@ fn with_worker(requester_label: &str) -> RunsSnapshot {
     let worker = RunRecord {
         prompt: Some("peer task text".to_string()),
         worker: Some(crate::runs::records::WorkerRunTag {
-            task: "task-7".to_string(),
+            task: "t7".to_string(),
             requester_label: requester_label.to_string(),
         }),
         ..started(
@@ -279,9 +279,9 @@ fn a_worker_run_shows_its_tag_and_its_group_the_requester() {
     let mut harness = runs_harness(120, 36, with_worker("alice"));
     open(&mut harness);
     let frame = harness.draw();
-    assert!(frame.contains("worker · alice · task task-7"), "{frame}");
+    assert!(frame.contains("worker · alice · task t7"), "{frame}");
     assert!(
-        frame.contains("run 70 · worker · alice · task task-7"),
+        frame.contains("run 70 · worker · alice · task t7"),
         "{frame}"
     );
     assert!(frame.contains("triage bug 4823"), "{frame}");
@@ -292,7 +292,7 @@ fn a_worker_run_shows_its_tag_and_its_group_the_requester() {
     let frame = harness.draw();
     assert!(frame.contains("run 70 · details"), "{frame}");
     assert!(
-        frame.contains("task       worker · alice · task task-7"),
+        frame.contains("task       worker · alice · task t7"),
         "{frame}"
     );
     assert!(!frame.contains("peer task text"), "{frame}");
@@ -349,7 +349,7 @@ fn a_worker_run_drops_control_characters_from_its_requester() {
     open(&mut harness);
     let frame = harness.draw();
     assert!(
-        frame.contains("worker · al[31mice · task task-7"),
+        frame.contains("worker · al[31mice · task t7"),
         "{frame}"
     );
     assert!(

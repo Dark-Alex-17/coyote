@@ -544,7 +544,7 @@ mod tests {
         let paths = RunsPaths::under(&dir.path);
         let id = RunId(50);
         let tag = WorkerRunTag {
-            task: "task-7".to_string(),
+            task: "t7".to_string(),
             requester_label: "alice".to_string(),
         };
         records::write_meta(

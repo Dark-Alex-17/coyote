@@ -1676,7 +1676,7 @@ mod tests {
             label: Some("work:dev 7f3a9c01".to_string()),
             prompt: Some("peer task text".to_string()),
             worker: Some(WorkerRunTag {
-                task: "task-7".to_string(),
+                task: "t7".to_string(),
                 requester_label: "al\u{1b}[31mice\u{7}".to_string(),
             }),
             ..RunMeta::default()
@@ -1691,7 +1691,7 @@ mod tests {
             let tui = printed(paths, true, args).await;
             let text: String = repl.iter().map(|(_, line)| line.as_str()).collect();
 
-            assert!(text.contains("worker · al[31mice · task task-7"), "{text}");
+            assert!(text.contains("worker · al[31mice · task t7"), "{text}");
             assert!(!text.contains("peer task text"), "{text}");
             assert!(!text.contains(['\u{1b}', '\u{7}']), "{text:?}");
             assert_eq!(repl, cli_printed(paths, flags).await);
