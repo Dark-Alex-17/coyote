@@ -551,14 +551,56 @@ mod tests {
             assert!(sources.contains(file), "{} not scanned", file.display());
         }
 
+        // Every REPL turn, a typed line or a steer, dispatches inside one bracket that
+        // publishes working before the dispatch and idle after it.
+        let repl_source = String::from_utf8_lossy(&fs::read(&repl_rs).unwrap()).into_owned();
+        let repl_lines = production_lines(&repl_source);
+        let only_repl_line = |needle: &str| {
+            let found: Vec<usize> = repl_lines
+                .iter()
+                .enumerate()
+                .filter(|(_, line)| code(line).contains(needle))
+                .map(|(idx, _)| idx)
+                .collect();
+            assert_eq!(found.len(), 1, "{needle}: {found:?}");
+            found[0]
+        };
+        let bracket_at = only_repl_line(&["async fn bracketed_", "turn("].concat());
+        let bracket_end = only_repl_line(&["fn after_", "turn("].concat());
+        let bracket = bracket_at..bracket_end;
+        let bracket_calls = call_sites(&repl_lines, &["self.bracketed_", "turn(&mut ctx"].concat());
+        assert_eq!(bracket_calls.len(), 2, "{bracket_calls:?}");
+        for dispatch in [
+            ["TurnStart::Line(line) => ", &run_repl, "("].concat(),
+            ["TurnStart::Steer(turn) => run_steer_", "turn("].concat(),
+        ] {
+            let at = only_repl_line(&dispatch);
+            assert!(bracket.contains(&at), "{dispatch} is outside the bracket");
+            assert!(
+                repl_lines[bracket_at..at]
+                    .iter()
+                    .any(|l| code(l).contains(&working)),
+                "{dispatch} is not preceded by {working} inside the bracket"
+            );
+            assert!(
+                repl_lines[at + 1..bracket_end]
+                    .iter()
+                    .any(|l| code(l).contains(&idle)),
+                "{dispatch} is not followed by {idle} inside the bracket"
+            );
+        }
+        let steer_dispatch =
+            only_repl_line(&["TurnStart::Steer(turn) => run_steer_", "turn("].concat());
+        let steer_runs = call_sites(&repl_lines, &["run_steer_", "turn("].concat());
+        assert_eq!(
+            steer_runs,
+            [steer_dispatch],
+            "a steer turn runs outside the bracket"
+        );
+
         // Outer turn boundaries: each brackets its turn with working before and idle after.
         // The join at start-up counts as one, in the REPL and in the full-screen UI.
         let outer_sites = [
-            (
-                &repl_rs,
-                ["run_repl_", "command(&mut ctx, self.abort_signal"].concat(),
-                1,
-            ),
             (&repl_rs, ["mesh::auto", "start(&mut ctx)"].concat(), 1),
             (&tui_host_rs, ["mesh::auto", "start(&mut ctx)"].concat(), 1),
             (&main_rs, ["macro_", "execute(&mut ctx"].concat(), 1),
@@ -572,6 +614,9 @@ mod tests {
             let source = String::from_utf8_lossy(&fs::read(path).unwrap()).into_owned();
             let lines = production_lines(&source);
             for idx in call_sites(&lines, &run_repl) {
+                if *path == repl_rs && bracket.contains(&idx) {
+                    continue;
+                }
                 // The wrapper forwards to the form that takes a prefix and returns its
                 // result; the turn site is whoever called the wrapper.
                 let start = idx.saturating_sub(8);

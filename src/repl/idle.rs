@@ -15,10 +15,15 @@
 //! then aborts it. An abort that lands inside the fetch's body loop skips the
 //! persist of its dedup store, so the node keeps holding those bodies and the next fetch
 //! hands some of them to the sink again: the sink is at-least-once, and nothing is lost.
+//!
+//! With a steer watch installed, the driver also raises the editor's break flag when a
+//! steer turn is ready, so the REPL can start it at an empty prompt. Nothing is filed
+//! through the driver when a steer arrives, and readiness also moves with config, trust
+//! and expiry, so the check runs on a poll tick rather than on an event.
 
 mod context_target;
 
-use crate::config::{AppState, CommandPrefix};
+use crate::config::{AppState, CommandPrefix, RequestContext, claimable_steers, steer_turn_ready};
 use crate::mesh::idle::{
     Coalescer, IDLE_COALESCE_TICK, IDLE_QUEUE_CAPACITY, IdleNotify, IdleSink, Origin, RateLimiter,
     SyncSchedule,
@@ -26,14 +31,16 @@ use crate::mesh::idle::{
 use crate::mesh::notify::{
     MESH_NOTIFICATION_QUEUE_CAPACITY, Notification, Source, mesh_events_dropped,
 };
+use crate::mesh::steering::SteerHandle;
 use crate::mesh::{FetchReport, LoggingInboundSink, NodePurpose, SyncError, redact_hashes, short};
 use crate::supervisor::notification::{NotificationQueue, SystemNotification};
 
 use log::{debug, warn};
-use std::collections::VecDeque;
+use parking_lot::{Mutex, RwLock};
+use std::collections::{HashSet, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
 use tokio::task::{JoinError, JoinHandle, JoinSet};
@@ -44,6 +51,8 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const IDLE_LOCK_RETRY_TICK: Duration = Duration::from_millis(50);
 /// How long `stop` waits for a propagation fetch in flight before aborting it.
 pub(crate) const IDLE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How often a steer watch asks whether a steer turn is ready.
+pub(crate) const IDLE_STEER_POLL_TICK: Duration = Duration::from_millis(500);
 /// Model notes held back while a turn owns the context. One short of the queue's own
 /// mesh cap so the held notes fit in an empty queue without evicting each other; the
 /// drop summary that follows them is pushed outside the cap.
@@ -124,6 +133,73 @@ impl IdleSink for IdleHandle {
     }
 }
 
+/// Steers a typed draft held back from an autonomous turn, shared by the REPL, which
+/// records and clears them, and the idle driver, which breaks for none of them.
+#[derive(Clone, Default)]
+pub(crate) struct DeferredSteers(Arc<Mutex<HashSet<SteerHandle>>>);
+
+impl DeferredSteers {
+    /// Holds back every steer that could open a turn now, until the owner's next turn.
+    pub(crate) fn defer_claimable(&self, ctx: &RequestContext, now: SystemTime) {
+        let handles = claimable_steers(ctx, now);
+        self.0.lock().extend(handles);
+    }
+
+    pub(crate) fn clear(&self) {
+        self.0.lock().clear();
+    }
+
+    /// Whether some steer that could open a turn now was not held back. A steer filed
+    /// after the draft held the others back is one. With nothing held back,
+    /// `steer_turn_ready` answers, stopping at the first claimable steer; either way
+    /// the steers are derived once.
+    fn any_ready_undeferred(&self, ctx: &RequestContext, now: SystemTime) -> bool {
+        if self.0.lock().is_empty() {
+            return steer_turn_ready(ctx, now);
+        }
+        let claimable = claimable_steers(ctx, now);
+        let deferred = self.0.lock();
+        claimable.iter().any(|handle| !deferred.contains(handle))
+    }
+}
+
+/// The editor's break flag, raised while a steer turn is ready and no draft holds it
+/// back. The REPL lowers nothing: reedline clears the flag when it breaks.
+pub(crate) struct SteerWatch {
+    ctx: Arc<RwLock<RequestContext>>,
+    flag: Arc<AtomicBool>,
+    deferred: DeferredSteers,
+}
+
+impl SteerWatch {
+    pub(crate) fn new(
+        ctx: Arc<RwLock<RequestContext>>,
+        flag: Arc<AtomicBool>,
+        deferred: DeferredSteers,
+    ) -> Self {
+        Self {
+            ctx,
+            flag,
+            deferred,
+        }
+    }
+
+    /// Does nothing while a turn holds the context: the turn's own start hands steers
+    /// over, and the next tick after it asks again.
+    fn poll(&self) {
+        if self.flag.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(ctx) = self.ctx.try_read() else {
+            return;
+        };
+        let now = SystemTime::now();
+        if self.deferred.any_ready_undeferred(&ctx, now) {
+            self.flag.store(true, Ordering::Release);
+        }
+    }
+}
+
 pub(crate) struct IdleDriver {
     handle: IdleHandle,
     cancel: CancellationToken,
@@ -132,9 +208,23 @@ pub(crate) struct IdleDriver {
 }
 
 impl IdleDriver {
-    /// Installs the driver as the mesh slot's idle sink and starts its loop. Must be called
-    /// from inside the runtime.
+    /// `start_with_steering` with no steer watch, for tests that drive no steer turn.
+    #[cfg(test)]
     pub(crate) fn start(target: impl ModelNoteTarget, app: Arc<AppState>) -> Self {
+        Self::spawn(target, app, None)
+    }
+
+    /// Installs the driver as the mesh slot's idle sink and starts its loop, which also
+    /// raises `watch`'s break flag. Must be called from inside the runtime.
+    pub(crate) fn start_with_steering(
+        target: impl ModelNoteTarget,
+        app: Arc<AppState>,
+        watch: SteerWatch,
+    ) -> Self {
+        Self::spawn(target, app, Some(watch))
+    }
+
+    fn spawn(target: impl ModelNoteTarget, app: Arc<AppState>, watch: Option<SteerWatch>) -> Self {
         let (tx, rx) = mpsc::channel(IDLE_QUEUE_CAPACITY);
         let handle = IdleHandle::new(tx);
         app.mesh
@@ -149,6 +239,7 @@ impl IdleDriver {
                 Arc::clone(&handle.overflow),
                 Arc::clone(&handle.sync_requested),
                 cancel.clone(),
+                watch,
             )
             .run(),
         );
@@ -236,6 +327,8 @@ struct DriverLoop {
     /// Whether the wait for a propagation node has been logged since the last fetch
     /// started, so a mesh without one says so once per streak rather than every retry.
     no_node_logged: bool,
+    steer_watch: Option<SteerWatch>,
+    steer_poll_at: Option<tokio::time::Instant>,
 }
 
 type SyncTask = JoinHandle<Result<FetchReport, SyncError>>;
@@ -261,11 +354,15 @@ impl DriverLoop {
         overflow: Arc<AtomicUsize>,
         sync_requested: Arc<AtomicBool>,
         cancel: CancellationToken,
+        steer_watch: Option<SteerWatch>,
     ) -> Self {
         let sync = SyncSchedule::new(
             app.config.mesh.propagation_sync_interval_secs,
             app.config.mesh.announce,
         );
+        let steer_poll_at = steer_watch
+            .as_ref()
+            .map(|_| tokio::time::Instant::now() + IDLE_STEER_POLL_TICK);
         Self {
             target: Box::new(target),
             app,
@@ -282,6 +379,8 @@ impl DriverLoop {
             sync,
             sync_task: None,
             no_node_logged: false,
+            steer_watch,
+            steer_poll_at,
         }
     }
 
@@ -298,6 +397,7 @@ impl DriverLoop {
                 .sync
                 .due_at()
                 .map_or_else(tokio::time::Instant::now, tokio::time::Instant::from_std);
+            let steer_poll_at = self.steer_poll_at.unwrap_or_else(tokio::time::Instant::now);
             tokio::select! {
                 _ = self.cancel.cancelled() => break,
                 event = self.rx.recv() => match event {
@@ -314,6 +414,12 @@ impl DriverLoop {
                 }
                 _ = sleep_until(sync_at), if self.sync.due_at().is_some() => {
                     self.on_sync_request();
+                }
+                _ = sleep_until(steer_poll_at), if self.steer_poll_at.is_some() => {
+                    self.steer_poll_at = None;
+                    if let Some(watch) = &self.steer_watch {
+                        watch.poll();
+                    }
                 }
                 joined = sync_outcome(&mut self.sync_task) => {
                     self.sync_task = None;
@@ -403,6 +509,9 @@ impl DriverLoop {
         }
         if !self.pending_model_notes.is_empty() && self.retry_at.is_none() {
             self.retry_at = Some(now + IDLE_LOCK_RETRY_TICK);
+        }
+        if self.steer_watch.is_some() && self.steer_poll_at.is_none() {
+            self.steer_poll_at = Some(now + IDLE_STEER_POLL_TICK);
         }
         if self.app.mesh.get().is_some() {
             self.sync.heal(now.into_std());
@@ -1429,6 +1538,7 @@ mod tests {
             Arc::clone(&handle.overflow),
             Arc::clone(&handle.sync_requested),
             CancellationToken::new(),
+            None,
         );
 
         app.mesh.push_idle(note("before the drop", None));
@@ -1955,6 +2065,7 @@ mod tests {
                     Arc::clone(&handle.overflow),
                     Arc::clone(&handle.sync_requested),
                     cancel.clone(),
+                    None,
                 )
                 .run(),
             );

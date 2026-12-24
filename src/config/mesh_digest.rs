@@ -996,8 +996,15 @@ mod tests {
         let refresh_call = [".maybe_", "refresh("].concat();
         let refresh = ["maybe_", "refresh"].concat();
         let driver = ["MeshDigest", "Driver"].concat();
-        let turn = ["run_repl_", "command(&mut ctx, self.abort_signal"].concat();
-        let observe = ["digest.lock().observe_", "session(&ctx)"].concat();
+        let bracket_fn = ["async fn bracketed_", "turn("].concat();
+        let after_fn = ["fn after_", "turn("].concat();
+        let bracket_call = ["self.bracketed_", "turn(&mut ctx"].concat();
+        let after_call = ["self.after_", "turn(result)"].concat();
+        let dispatches = [
+            ["TurnStart::Line(line) => run_repl_", "command("].concat(),
+            ["TurnStart::Steer(turn) => run_steer_", "turn("].concat(),
+        ];
+        let observe = ["digest.lock().observe_", "session(ctx)"].concat();
         let seed = ["digest.lock().observe_", "session(&self.ctx.read())"].concat();
         let shutdown = ["digest.lock().shut", "down();"].concat();
         let idle_publish = ["idle_", "now()"].concat();
@@ -1043,50 +1050,66 @@ mod tests {
 
         let repl = String::from_utf8_lossy(&fs::read(&repl_rs).unwrap()).into_owned();
         let repl_lines: Vec<&str> = repl.lines().collect();
-        let turn_sites = line_indices(&repl_lines, &turn);
-        assert_eq!(turn_sites.len(), 1, "{turn_sites:?}");
-        let turn_at = turn_sites[0];
+        let only_repl_line = |needle: &str| {
+            let found = line_indices(&repl_lines, needle);
+            assert_eq!(found.len(), 1, "{needle}: {found:?}");
+            found[0]
+        };
+        // Every REPL turn, a typed line or a steer, runs inside the bracket and then
+        // passes its result to the step that holds the refresh.
+        let bracket_at = only_repl_line(&bracket_fn);
+        let after_at = only_repl_line(&after_fn);
         assert!(
-            *refresh_at > turn_at && *refresh_at <= turn_at + 12,
-            "{refresh_call} at line {} is not within 12 lines after the turn at line {}",
+            bracket_at < after_at && after_at < *refresh_at && *refresh_at <= after_at + 8,
+            "{refresh_call} at line {} is not within 8 lines into {after_fn} at line {}",
             refresh_at + 1,
-            turn_at + 1
+            after_at + 1
         );
+        let bracket_calls = line_indices(&repl_lines, &bracket_call);
+        assert_eq!(bracket_calls.len(), 2, "{bracket_calls:?}");
+        for call_at in &bracket_calls {
+            assert!(
+                repl_lines[call_at + 1..call_at + 4]
+                    .iter()
+                    .any(|line| line.contains(&after_call)),
+                "{bracket_call} at line {} is not followed by {after_call}",
+                call_at + 1
+            );
+        }
+        let dispatch_sites: Vec<usize> = dispatches
+            .iter()
+            .map(|dispatch| only_repl_line(dispatch))
+            .collect();
+        for (dispatch, at) in dispatches.iter().zip(&dispatch_sites) {
+            assert!(
+                (bracket_at..after_at).contains(at),
+                "{dispatch} at line {} is outside {bracket_fn}",
+                at + 1
+            );
+        }
+        let last_dispatch = *dispatch_sites.iter().max().unwrap();
 
-        let observe_sites = line_indices(&repl_lines, &observe);
-        assert_eq!(observe_sites.len(), 1, "{observe_sites:?}");
-        let observe_at = observe_sites[0];
+        let observe_at = only_repl_line(&observe);
         // The one other observe seeds the driver before the first turn, so that turn's
         // progress points have a boundary fingerprint to compare against.
         let seed_sites = line_indices(&repl_lines, &seed);
         assert_eq!(seed_sites.len(), 1, "{seed_sites:?}");
         assert!(
-            seed_sites[0] < turn_at,
+            seed_sites[0] < bracket_calls[0],
             "{seed} at line {} must precede the turn loop at line {}",
             seed_sites[0] + 1,
-            turn_at + 1
+            bracket_calls[0] + 1
         );
         assert!(
-            observe_at > turn_at && observe_at <= turn_at + 8,
-            "{observe} at line {} is not within 8 lines after the turn at line {}",
+            last_dispatch < observe_at && observe_at < after_at,
+            "{observe} at line {} must follow both dispatches inside {bracket_fn}, ending at line {}",
             observe_at + 1,
-            turn_at + 1
+            after_at + 1
         );
 
-        // The turn is guarded: the observe and the idle publish share its block, in that
-        // order, and the block closes before the refresh.
-        let block_end = (turn_at..*refresh_at)
-            .find(|idx| repl_lines[*idx].trim() == "};")
-            .expect("the turn's block closes before the refresh");
-        assert!(
-            observe_at < block_end,
-            "{observe} at line {} must be inside the block closing at line {}",
-            observe_at + 1,
-            block_end + 1
-        );
         let idle_sites: Vec<usize> = line_indices(&repl_lines, &idle_publish)
             .into_iter()
-            .filter(|idx| (turn_at..block_end).contains(idx))
+            .filter(|idx| (bracket_at..after_at).contains(idx))
             .collect();
         assert_eq!(idle_sites.len(), 1, "{idle_sites:?}");
         assert!(
@@ -1096,7 +1119,7 @@ mod tests {
             idle_sites[0] + 1
         );
 
-        let exit_gate: Vec<usize> = (observe_at..*refresh_at)
+        let exit_gate: Vec<usize> = (after_at..*refresh_at)
             .filter(|idx| {
                 repl_lines[*idx].contains("Ok(true)")
                     && repl_lines[*idx].contains("aborted_ctrld()")

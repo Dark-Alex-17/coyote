@@ -77,6 +77,14 @@ impl MeshSlot {
         self.renderable_steers(candidates).next().is_some()
     }
 
+    /// Every steer of `candidates` `begin_steer_turn` could claim, in their order;
+    /// claims nothing.
+    pub(crate) fn claimable_steers(&self, candidates: Vec<SteerRef>) -> Vec<SteerHandle> {
+        self.renderable_steers(candidates)
+            .map(|(open, _)| open.handle)
+            .collect()
+    }
+
     fn renderable_steers(
         &self,
         candidates: Vec<SteerRef>,

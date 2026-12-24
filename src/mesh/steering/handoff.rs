@@ -214,10 +214,6 @@ pub(crate) fn render(
 }
 
 /// The header of the steer `text` opens on, when it is a steer turn's opening.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read when a transcript replays a steer turn")
-)]
 pub(crate) fn steer_opening_header(text: &str) -> Option<String> {
     HandOff::header_of(text.strip_prefix(STEER_OPENING_PREAMBLE)?)
 }
