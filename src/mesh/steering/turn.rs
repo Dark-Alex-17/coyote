@@ -4,7 +4,7 @@ use super::handoff::HandOff;
 use super::{SteerHandle, SteerRef};
 use crate::config::{SteerNotice, SteerTurn};
 use crate::mesh::MeshSlot;
-use crate::mesh::pending::{InboundRecord, SteerMark};
+use crate::mesh::pending::SteerMark;
 use crate::mesh::redact_hashes;
 
 use log::warn;
@@ -21,7 +21,7 @@ impl MeshSlot {
     pub(crate) fn begin_steer_turn(
         &self,
         now: SystemTime,
-        admit: impl Fn(&InboundRecord) -> bool,
+        admit: impl Fn(&SteerRef) -> bool,
         hand_over: impl FnOnce(&SteerHandle, SteerNotice),
     ) -> Option<SteerTurn> {
         for (open, handoff) in self.renderable_steers(now, admit) {
@@ -61,7 +61,7 @@ impl MeshSlot {
     pub(crate) fn steer_turn_ready(
         &self,
         now: SystemTime,
-        admit: impl Fn(&InboundRecord) -> bool,
+        admit: impl Fn(&SteerRef) -> bool,
     ) -> bool {
         self.renderable_steers(now, admit).next().is_some()
     }
@@ -69,7 +69,7 @@ impl MeshSlot {
     fn renderable_steers(
         &self,
         now: SystemTime,
-        admit: impl Fn(&InboundRecord) -> bool,
+        admit: impl Fn(&SteerRef) -> bool,
     ) -> impl Iterator<Item = (SteerRef, HandOff)> {
         self.open_steers(now).into_iter().filter_map(move |open| {
             let unclaimed = open
@@ -77,7 +77,7 @@ impl MeshSlot {
                 .steer
                 .as_ref()
                 .is_some_and(|steer| !steer.turn_begun);
-            if !unclaimed || !admit(&open.record) {
+            if !unclaimed || !admit(&open) {
                 return None;
             }
             let handoff = HandOff::load(self, &open.record)?;
@@ -292,6 +292,42 @@ mod tests {
         assert_ne!(second.handle, turn.handle);
         assert!(ctx.steers_handed.lock().contains(&second.handle));
         assert!(claimed(&slot, "s1"));
+        assert!(begin_steer_turn(&ctx, now).is_none());
+        assert!(!steer_turn_ready(&ctx, now));
+
+        assert!(slot.stop().await.unwrap());
+        relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_already_handed_to_the_model_is_not_claimed_as_a_turn() {
+        let (node, slot, sender, relay_handle) = steering_node("steer-turn-handed").await;
+        heard_by(&node, &sender);
+        let now = SystemTime::now();
+        let store = slot.inbound_store().unwrap();
+        store
+            .upsert(
+                steer_record(&sender, "s1", now - Duration::from_secs(1)),
+                now,
+            )
+            .unwrap();
+        let mut ctx = capable_ctx!(slot);
+        ctx.update_session_steering(|s| s.autonomous = Some(true))
+            .unwrap();
+
+        assert_eq!(ctx.hand_over_steers(now).len(), 1);
+        assert!(ready(&slot, now), "the slot alone would take the steer");
+        assert!(!steer_turn_ready(&ctx, now));
+        assert!(begin_steer_turn(&ctx, now).is_none());
+        assert!(!claimed(&slot, "s1"));
+
+        store.upsert(steer_record(&sender, "s2", now), now).unwrap();
+        assert!(steer_turn_ready(&ctx, now));
+        let turn = begin_steer_turn(&ctx, now).unwrap();
+        assert!(claimed(&slot, "s2"));
+        assert!(!claimed(&slot, "s1"));
+        assert!(ctx.steers_handed.lock().contains(&turn.handle));
         assert!(begin_steer_turn(&ctx, now).is_none());
         assert!(!steer_turn_ready(&ctx, now));
 
