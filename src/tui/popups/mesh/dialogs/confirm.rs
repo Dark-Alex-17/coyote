@@ -16,6 +16,8 @@ pub(super) static SPEC: DialogSpec = DialogSpec {
 
 const TYPED_HINTS: HintLadder = &[&["Enter confirm (when it matches)", "Esc cancel"]];
 const PREVIEW_HEADING: &str = "Preview";
+/// Where `yes_or_cancel` puts Cancel.
+const CANCEL_INDEX: usize = 1;
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     &[]
@@ -52,21 +54,25 @@ fn yes_or_cancel(kind: Modal) -> Vec<DialogOption> {
 }
 
 /// The dialog a core's confirmation asks with, and how its closing answers
-/// the core. A yes or no is a choice; an input whose one accepted answer is
-/// a token is a preview to accept when Enter defaults to the token, else
-/// the token to type. `command` is the line of the action the core runs,
-/// which the typed dialog names as doing the same. Any other question is
-/// left to the generic asker.
+/// the core. A yes or no is a choice opening on Cancel, and a preview when
+/// its one closed option is a token; an input whose one accepted answer is
+/// a token is the token to type. `command` is the line of the action the
+/// core runs, which the typed dialog names as doing the same. Any other
+/// question is left to the generic asker.
 pub(crate) fn ask(req: &PromptRequest, command: Option<&str>) -> Option<(OpenModal, Ask)> {
     let kind = Modal::Confirm;
     let lines = lines(req);
-    let choice = |dialog| OpenModal {
+    let choice = |dialog: Dialog| OpenModal {
         kind,
-        body: Body::Choice(dialog),
+        body: Body::Choice(dialog.selected(CANCEL_INDEX)),
         on_yes: None,
     };
-    match (req.action, req.options.as_slice()) {
-        (PromptAction::Confirm, _) => Some((
+    let token = match req.options.as_slice() {
+        [token] if req.closed && !token.trim().is_empty() => Some(token),
+        _ => None,
+    };
+    match (req.action, req.options.is_empty(), token) {
+        (PromptAction::Confirm, true, _) => Some((
             choice(Dialog::new(
                 kind.title(),
                 lines,
@@ -75,13 +81,12 @@ pub(crate) fn ask(req: &PromptRequest, command: Option<&str>) -> Option<(OpenMod
             )),
             Ask::YesNo,
         )),
-        (PromptAction::Input, [token]) if req.closed && !token.trim().is_empty() => {
-            if req.default.as_ref().and_then(|value| value.as_str()) == Some(token.as_str()) {
-                let dialog =
-                    Dialog::new(kind.title(), Vec::new(), yes_or_cancel(kind), DIALOG_HINTS)
-                        .preview(PREVIEW_HEADING, lines);
-                return Some((choice(dialog), Ask::Preview(token.clone())));
-            }
+        (PromptAction::Confirm, false, Some(_)) => {
+            let dialog = Dialog::new(kind.title(), Vec::new(), yes_or_cancel(kind), DIALOG_HINTS)
+                .preview(PREVIEW_HEADING, lines);
+            Some((choice(dialog), Ask::YesNo))
+        }
+        (PromptAction::Input, false, Some(token)) => {
             let mut confirm = TypedConfirm::new(kind.title(), Vec::new(), token, TYPED_HINTS)
                 .preview(PREVIEW_HEADING, lines);
             if let Some(command) = command {
@@ -110,9 +115,8 @@ fn lines(req: &PromptRequest) -> Vec<String> {
 
 /// What a core's confirmation answers for each way its dialog closes.
 pub(crate) enum Ask {
+    /// A yes or no, a preview's included.
     YesNo,
-    /// The preview's own token, which a yes passes back.
-    Preview(String),
     Typed,
 }
 
@@ -121,9 +125,7 @@ impl Ask {
         match (self, answer) {
             (Ask::YesNo, Answer::Chose(0)) => PromptAnswer::Confirmed(true),
             (Ask::YesNo, Answer::Chose(_)) => PromptAnswer::Confirmed(false),
-            (Ask::Preview(token), Answer::Chose(0)) | (Ask::Typed, Answer::Typed(token)) => {
-                PromptAnswer::Text(token.clone())
-            }
+            (Ask::Typed, Answer::Typed(token)) => PromptAnswer::Text(token.clone()),
             _ => PromptAnswer::Cancelled,
         }
     }
@@ -157,7 +159,7 @@ mod tests {
     use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
     use crate::repl::mesh::{Confirm, CoreOutcome, off_confirm, on_confirm};
     use crate::tui::popups::kit::actions::command_line;
-    use crate::tui::popups::{PopupKey, PopupOutcome};
+    use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crossterm::event::KeyCode;
@@ -278,12 +280,12 @@ mod tests {
     }
 
     #[test]
-    fn a_preview_answers_its_own_token_on_yes_and_cancels_otherwise() {
+    fn a_preview_opens_on_cancel_and_answers_yes_no_or_cancelled() {
         for (presses, expected) in [
-            (vec![PopupKey::Enter], PromptAnswer::Text(TOKEN.to_string())),
+            (vec![PopupKey::Enter], PromptAnswer::Confirmed(false)),
             (
-                vec![PopupKey::Down, PopupKey::Enter],
-                PromptAnswer::Cancelled,
+                vec![PopupKey::Up, PopupKey::Enter],
+                PromptAnswer::Confirmed(true),
             ),
             (vec![PopupKey::Esc], PromptAnswer::Cancelled),
         ] {
@@ -300,12 +302,12 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_or_no_answers_yes_no_or_cancelled() {
+    fn a_yes_or_no_opens_on_cancel_and_answers_yes_no_or_cancelled() {
         for (presses, expected) in [
-            (vec![PopupKey::Enter], PromptAnswer::Confirmed(true)),
+            (vec![PopupKey::Enter], PromptAnswer::Confirmed(false)),
             (
-                vec![PopupKey::Down, PopupKey::Enter],
-                PromptAnswer::Confirmed(false),
+                vec![PopupKey::Up, PopupKey::Enter],
+                PromptAnswer::Confirmed(true),
             ),
             (vec![PopupKey::Esc], PromptAnswer::Cancelled),
         ] {
@@ -431,6 +433,31 @@ mod tests {
         let _answers = asked(state, &typed(TOKEN));
         let screen = harness.draw();
         assert!(screen.contains(&note), "{screen}");
+    }
+
+    #[test]
+    fn the_line_of_the_action_is_named_by_one_question_and_not_after_its_result() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        let state = state_of(&mut harness);
+        assert!(matches!(state.run(&FORGETS, &CX), PopupOutcome::Run(_)));
+        let _answers = asked(state, &typed(TOKEN));
+        assert!(harness.draw().contains("Same as"));
+        press(&mut harness, KeyCode::Esc);
+        let _answers = asked(state_of(&mut harness), &typed(TOKEN));
+        let screen = harness.draw();
+        assert!(!screen.contains("Same as"), "{screen}");
+        press(&mut harness, KeyCode::Esc);
+
+        let state = state_of(&mut harness);
+        assert!(matches!(state.run(&FORGETS, &CX), PopupOutcome::Run(_)));
+        state.on_result(RunResult {
+            output: String::new(),
+            error: None,
+            cancelled: false,
+        });
+        let _answers = asked(state, &typed(TOKEN));
+        let screen = harness.draw();
+        assert!(!screen.contains("Same as"), "{screen}");
     }
 
     /// The whole terminal as a grid of colour tokens, drawn in the theme

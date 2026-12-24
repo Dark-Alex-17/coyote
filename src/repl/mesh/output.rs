@@ -392,7 +392,9 @@ impl Confirm {
     }
 
     /// The question this confirmation asks: a yes or no defaulting to no, or the
-    /// token as the one answer accepted, which a preview's Enter accepts as is.
+    /// token typed as the one answer accepted. A preview is a yes or no defaulting
+    /// to no whose closed options carry its token, which tells a dialog it is a
+    /// preview; a terminal prompter ignores the options.
     pub(crate) fn prompt_request(&self) -> PromptRequest {
         let question = self.text().render(live_prefix());
         match self {
@@ -403,8 +405,8 @@ impl Confirm {
             Confirm::Preview { token, .. } => PromptRequest {
                 options: vec![token.clone()],
                 closed: true,
-                default: Some(serde_json::json!(token)),
-                ..PromptRequest::new(PromptAction::Input, question, Origin::detached())
+                default: Some(serde_json::json!(false)),
+                ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
             },
             Confirm::Typed { token, .. } => PromptRequest {
                 options: vec![token.clone()],
@@ -430,7 +432,7 @@ where
 {
     let req = confirm.prompt_request();
     let typed = match (&confirm, crate::prompt::ask(cx.prompter, req)?) {
-        (Confirm::YesNo(_), PromptAnswer::Confirmed(true)) => None,
+        (Confirm::YesNo(_) | Confirm::Preview { .. }, PromptAnswer::Confirmed(true)) => None,
         (Confirm::Preview { .. } | Confirm::Typed { .. }, PromptAnswer::Text(token))
             if !token.trim().is_empty() =>
         {

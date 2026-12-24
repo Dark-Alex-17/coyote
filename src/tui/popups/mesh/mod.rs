@@ -159,7 +159,8 @@ pub(crate) struct State {
     /// The core's confirmation the open dialog asks, which its closing answers.
     asked: Option<dialogs::confirm::Asked>,
     /// The command line of the core action the frame started last, which the
-    /// confirmation its core asks names as doing the same.
+    /// confirmation its core asks names as doing the same. Kept only until
+    /// that confirmation is asked or the action's result returns.
     run_line: Option<String>,
     tree: Tree,
     folds: HashSet<RowKey>,
@@ -318,6 +319,7 @@ impl State {
 
     /// A result that printed nothing and failed with nothing shows no banner.
     pub(crate) fn on_result(&mut self, result: RunResult) {
+        self.run_line = None;
         self.show_banner(result_banner(&result));
     }
 
@@ -436,6 +438,7 @@ impl State {
         let Some((open, ask)) = asked else {
             return Err((req, reply));
         };
+        self.run_line = None;
         self.menu = false;
         self.modal = Some(open);
         self.asked = Some(dialogs::confirm::Asked::new(ask, reply));
