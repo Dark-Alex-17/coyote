@@ -5,7 +5,7 @@
 //! what catches that.
 
 use super::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, DEFAULT_LOCAL_RNSD_PORT, MeshRnsd};
-use crate::mesh::{LocalEndpoint, RnsdLocator, RnsdSettings, parse_settings};
+use crate::mesh::{LocalEndpoint, RnsdLocator};
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, BTreeSet};
@@ -157,19 +157,13 @@ fn read(dir: &Path, wanted: &LocalEndpoint, abstract_sockets: bool) -> Result<Rn
         Err(err) => return Err(err).with_context(cannot_read),
     };
     let layout = parse(&path, &text)?;
-    let served = served_endpoint(
-        &path,
-        &layout.reticulum_keys,
-        &parse_settings(&text),
-        abstract_sockets,
-    )?
-    .ok_or_else(|| {
-        anyhow!(
+    let Some(served) = served_endpoint(&path, &layout.reticulum_keys, abstract_sockets)? else {
+        bail!(
             "Your mesh service config at {shown} has `share_instance` turned off, so Coyote \
              cannot connect to the mesh service; set it to Yes, restart the mesh service and \
              try again"
-        )
-    })?;
+        );
+    };
     if served != *wanted {
         bail!(
             "Your mesh service config at {shown} has the mesh service listen at {served}, but \
@@ -445,7 +439,6 @@ fn config_bool(value: &str) -> Option<bool> {
 fn served_endpoint(
     path: &Path,
     keys: &BTreeMap<String, (usize, String)>,
-    settings: &RnsdSettings,
     abstract_sockets: bool,
 ) -> Result<Option<LocalEndpoint>> {
     let port = match keys.get("shared_instance_port") {
@@ -471,7 +464,10 @@ fn served_endpoint(
             }
         }
     }
-    if abstract_sockets && !settings.tcp_instance {
+    let tcp_instance = keys
+        .get("shared_instance_type")
+        .is_some_and(|(_, kind)| kind.eq_ignore_ascii_case("tcp"));
+    if abstract_sockets && !tcp_instance {
         let instance = keys
             .get("instance_name")
             .map_or(DEFAULT_LOCAL_RNSD_INSTANCE, |(_, name)| name.as_str());
@@ -680,6 +676,14 @@ mod tests {
     fn a_set_port_matches_only_a_tcp_instance_on_it() {
         let tcp_type = "[reticulum]\nshared_instance_type = TCP\nshared_instance_port = 4243\n";
         read_text(tcp_type, &tcp(4243), true).unwrap();
+
+        let quoted_type =
+            "[reticulum]\nshared_instance_type = \"tcp\"\nshared_instance_port = 4243\n";
+        read_text(quoted_type, &tcp(4243), true).unwrap();
+
+        let after_bom =
+            "\u{feff}[reticulum]\nshared_instance_type = tcp\nshared_instance_port = 4243\n";
+        read_text(after_bom, &tcp(4243), true).unwrap();
 
         let unix_type = "[reticulum]\nshared_instance_port = 4243\n";
         assert_eq!(
