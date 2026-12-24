@@ -19,6 +19,7 @@ pub(crate) mod mcp_credentials;
 mod mesh;
 mod mixins;
 pub(crate) mod preflight;
+pub(crate) mod worker_box;
 
 pub(crate) use mcp_credentials::sandbox_secret_env_var;
 
@@ -725,9 +726,18 @@ fn check_composition(
         .transpose()?;
     let no_secret_names = BTreeMap::new();
     let secret_names = mixin_plan.map_or(&no_secret_names, |plan| &plan.secret_names);
-    let base = kit::load(kit_path)?;
-    preflight::check(&base, &discovered, generated.as_ref(), secret_names)?;
+    check_kits(kit_path, &discovered, generated.as_ref(), secret_names)?;
     Ok((discovered, generated))
+}
+
+fn check_kits(
+    kit_path: &Path,
+    kits: &[DiscoveredKit],
+    generated: Option<&kit::KitDir>,
+    secret_names: &BTreeMap<String, String>,
+) -> Result<()> {
+    let base = kit::load(kit_path)?;
+    preflight::check(&base, kits, generated, secret_names)
 }
 
 fn mcp_secret_missing_hint(secret_name: &str, servers: &[String]) -> String {
@@ -1415,8 +1425,12 @@ fn sbx_secret_rm_custom(placeholder: &str) -> Result<bool> {
 }
 
 fn sandbox_exists(name: &str) -> Result<bool> {
+    sandbox_exists_with(SBX_BINARY, name)
+}
+
+fn sandbox_exists_with(program: &str, name: &str) -> Result<bool> {
     let (success, stdout, stderr) =
-        run_command_with_output(SBX_BINARY, &["ls"], None).context("Failed to run `sbx ls`")?;
+        run_command_with_output(program, &["ls"], None).context("Failed to run `sbx ls`")?;
     if !success {
         bail!("`sbx ls` failed: {stderr}");
     }
@@ -1434,10 +1448,30 @@ fn create_sandbox(
     credentials_kit: Option<&Path>,
     workspace: &Path,
 ) -> Result<()> {
+    create_sandbox_with(
+        SBX_BINARY,
+        setup_stdin_mode(io::stdin().is_terminal()),
+        name,
+        kit_path,
+        kits,
+        credentials_kit,
+        workspace,
+    )
+}
+
+fn create_sandbox_with(
+    program: &str,
+    stdin: StdinMode,
+    name: &str,
+    kit_path: &Path,
+    kits: &[DiscoveredKit],
+    credentials_kit: Option<&Path>,
+    workspace: &Path,
+) -> Result<()> {
     info!("Creating sandbox '{name}'");
     let args = build_create_args(name, kit_path, kits, credentials_kit, workspace)?;
     debug!("sbx {}", args.join(" "));
-    let status = setup_command(&args)
+    let status = setup_command_for(program, stdin, &args)
         .status()
         .context("Failed to spawn `sbx create`")?;
 
@@ -1699,10 +1733,6 @@ enum CopyPolicy {
     Full,
     /// Only config.yaml and the `WORKER_RUN_DIRS`, so the box gets no mesh state, vault
     /// data or OAuth tokens.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "constructed by the worker box path")
-    )]
     WorkerRun,
 }
 
@@ -1820,21 +1850,37 @@ fn copy_host_files(
     config_override: Option<&str>,
     policy: CopyPolicy,
 ) -> Result<CopyOutcome> {
+    copy_host_files_with(
+        SBX_BINARY,
+        setup_stdin_mode(io::stdin().is_terminal()),
+        name,
+        config_override,
+        policy,
+    )
+}
+
+fn copy_host_files_with(
+    program: &str,
+    stdin: StdinMode,
+    name: &str,
+    config_override: Option<&str>,
+    policy: CopyPolicy,
+) -> Result<CopyOutcome> {
     let config_dir = paths::config_dir();
     let mut config_override_outcome = missing_unless_sent(config_override);
 
     if config_dir.exists() {
         let sandbox_config_dir = "/home/agent/.config/coyote";
-        ensure_sandbox_dir(name, sandbox_config_dir)?;
+        ensure_sandbox_dir(program, stdin, name, sandbox_config_dir)?;
         let dest = format!("{name}:{sandbox_config_dir}/");
         config_override_outcome = copy_config_entries(
             &config_dir,
             config_override,
             policy,
             &env::temp_dir(),
-            |path| sbx_cp(&path.display().to_string(), &dest),
+            |path| sbx_cp(program, stdin, &path.display().to_string(), &dest),
         )?;
-        chown_agent_recursive(name, sandbox_config_dir)?;
+        chown_agent_recursive(program, stdin, name, sandbox_config_dir)?;
     } else {
         debug!(
             "Skipping config copy: {} does not exist",
@@ -1848,7 +1894,7 @@ fn copy_host_files(
     } else if oauth_tokens_dir.exists() {
         let sandbox_cache_dir = "/home/agent/.cache";
         let sandbox_oauth_dir = "/home/agent/.cache/coyote/oauth";
-        ensure_sandbox_dir(name, sandbox_oauth_dir)?;
+        ensure_sandbox_dir(program, stdin, name, sandbox_oauth_dir)?;
         let dest = format!("{name}:{sandbox_oauth_dir}/");
         for entry in fs::read_dir(&oauth_tokens_dir)
             .with_context(|| format!("Failed to read {}", oauth_tokens_dir.display()))?
@@ -1858,9 +1904,9 @@ fn copy_host_files(
             if !is_copied_oauth_file(&path) {
                 continue;
             }
-            sbx_cp(&path.display().to_string(), &dest)?;
+            sbx_cp(program, stdin, &path.display().to_string(), &dest)?;
         }
-        chown_agent_recursive(name, sandbox_cache_dir)?;
+        chown_agent_recursive(program, stdin, name, sandbox_cache_dir)?;
     } else {
         debug!(
             "Skipping OAuth token copy: {} does not exist",
@@ -1882,13 +1928,13 @@ fn is_copied_oauth_file(path: &Path) -> bool {
         .is_some_and(oauth::is_mcp_oauth_file)
 }
 
-fn ensure_sandbox_dir(sandbox: &str, dir: &str) -> Result<()> {
+fn ensure_sandbox_dir(program: &str, stdin: StdinMode, sandbox: &str, dir: &str) -> Result<()> {
     let dir_q = shell_words::quote(dir);
     let cmd = format!("sudo mkdir -p {dir_q} && sudo chown agent:agent {dir_q}");
 
     debug!("sbx exec {sandbox}: {cmd}");
 
-    let status = setup_command(["exec", sandbox, "sh", "-c", &cmd])
+    let status = setup_command_for(program, stdin, ["exec", sandbox, "sh", "-c", &cmd])
         .status()
         .context("Failed to spawn `sbx exec` to prepare destination directory")?;
 
@@ -1899,9 +1945,9 @@ fn ensure_sandbox_dir(sandbox: &str, dir: &str) -> Result<()> {
     Ok(())
 }
 
-fn sbx_cp(src: &str, dest: &str) -> Result<()> {
+fn sbx_cp(program: &str, stdin: StdinMode, src: &str, dest: &str) -> Result<()> {
     debug!("sbx cp {src} {dest}");
-    let status = setup_command(["cp", src, dest])
+    let status = setup_command_for(program, stdin, ["cp", src, dest])
         .status()
         .context("Failed to spawn `sbx cp`")?;
 
@@ -2054,10 +2100,22 @@ where
     I: IntoIterator<Item = S>,
     S: AsRef<OsStr>,
 {
-    let mut command = Command::new(SBX_BINARY);
+    setup_command_for(
+        SBX_BINARY,
+        setup_stdin_mode(io::stdin().is_terminal()),
+        args,
+    )
+}
+
+fn setup_command_for<I, S>(program: &str, stdin: StdinMode, args: I) -> Command
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<OsStr>,
+{
+    let mut command = Command::new(program);
     command
         .args(args)
-        .stdin(setup_stdin_mode(io::stdin().is_terminal()))
+        .stdin(stdin)
         .stdout(Stdio::from(io::stderr()))
         .stderr(Stdio::inherit());
     command
@@ -2119,13 +2177,13 @@ fn exec_args(name: &str, cwd: &Path, stdin_is_tty: bool, forwarded: &[OsString])
     args
 }
 
-fn chown_agent_recursive(sandbox: &str, path: &str) -> Result<()> {
+fn chown_agent_recursive(program: &str, stdin: StdinMode, sandbox: &str, path: &str) -> Result<()> {
     let path_q = shell_words::quote(path);
     let cmd = format!("sudo chown -R agent:agent {path_q}");
 
     debug!("sbx exec {sandbox}: {cmd}");
 
-    let status = setup_command(["exec", sandbox, "sh", "-c", &cmd])
+    let status = setup_command_for(program, stdin, ["exec", sandbox, "sh", "-c", &cmd])
         .status()
         .context("Failed to spawn `sbx exec` to chown copied files")?;
 
