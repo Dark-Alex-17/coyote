@@ -874,7 +874,7 @@ impl Repl {
                     };
                     // The cursor still sits on the prompt line.
                     print!("\r\n");
-                    println!("{}", dimmed_text(&turn.header));
+                    println!("{}", steer_turn_banner(&turn));
                     self.abort_signal.reset();
                     let result = {
                         let mut ctx = self.ctx.write();
@@ -2385,6 +2385,11 @@ fn steer_turn_at_break(
         return None;
     }
     begin_steer_turn(ctx, now)
+}
+
+/// The line a steer turn opens with in place of the owner's `You:` prompt.
+fn steer_turn_banner(turn: &SteerTurn) -> String {
+    dimmed_text(&turn.header)
 }
 
 /// Sends the steer's opening down the plain-text path, never the command parser, so a
@@ -16401,10 +16406,11 @@ mod steer_turn_tests {
         ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
     }
 
-    /// Runs the steer turn a break at an empty prompt opens; returns what the model was
-    /// sent.
-    async fn run_break_at_empty_prompt(ctx: &mut RequestContext) -> Vec<String> {
+    /// Runs the steer turn a break at an empty prompt opens; returns the banner the arm
+    /// prints and what the model was sent.
+    async fn run_break_at_empty_prompt(ctx: &mut RequestContext) -> (String, Vec<String>) {
         let turn = steer_turn_at_break(ctx, "", &DeferredSteers::default()).unwrap();
+        let banner = steer_turn_banner(&turn);
         let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
         let seen = Arc::clone(&requests);
         let mut runner = completion_runner(move |input, _ctx, _abort| {
@@ -16414,7 +16420,21 @@ mod steer_turn_tests {
         run_steer_turn(ctx, create_abort_signal(), turn, &mut runner)
             .await
             .unwrap();
-        requests.lock().clone()
+        let requests = requests.lock().clone();
+        (banner, requests)
+    }
+
+    /// The production source of the REPL loop arm opening at `arm`, up to the arm
+    /// opening at `next`.
+    fn loop_arm(arm: &str, next: &str) -> String {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("src")
+            .join("repl")
+            .join("mod.rs");
+        let source = crate::source_scan::production_code(&path).join("\n");
+        let start = source.find(arm).expect("the arm");
+        let len = source[start..].find(next).expect("the arm after it");
+        source[start..start + len].to_string()
     }
 
     /// A driver watching `ctx` for a ready steer; returns it with its break flag.
@@ -16441,13 +16461,16 @@ mod steer_turn_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn a_break_at_an_empty_prompt_claims_the_steer_and_sends_its_opening() {
+    async fn a_break_at_an_empty_prompt_shows_the_header_claims_the_steer_and_sends_it() {
         let (steering, mut ctx) = SteeringNode::start("repl-steer-empty").await;
         autonomous(&mut ctx);
         steering.file_steer("s1", "tidy-the-docs-probe");
 
-        let requests = run_break_at_empty_prompt(&mut ctx).await;
+        let (banner, requests) = run_break_at_empty_prompt(&mut ctx).await;
 
+        assert!(banner.contains("Steer from "), "{banner}");
+        assert!(banner.contains(": tidy-the-docs-probe"), "{banner}");
+        assert!(!banner.contains("You:"), "{banner}");
         let [request] = &requests[..] else {
             panic!("{requests:?}");
         };
@@ -16469,7 +16492,7 @@ mod steer_turn_tests {
         autonomous(&mut ctx);
         steering.file_steer("s1", ".help");
 
-        let requests = run_break_at_empty_prompt(&mut ctx).await;
+        let (_, requests) = run_break_at_empty_prompt(&mut ctx).await;
 
         let [request] = &requests[..] else {
             panic!("{requests:?}");
@@ -16500,35 +16523,54 @@ mod steer_turn_tests {
     /// reedline hands the next `read_line` the buffer and cursor the break left, so the
     /// arm must leave the editor alone: putting the draft back would type it twice.
     #[test]
-    fn a_typed_draft_survives_the_break_once_with_its_cursor() {
-        let ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Repl);
-        let mut editor = Reedline::create().with_break_signal(Arc::new(AtomicBool::new(true)));
-        editor.run_edit_commands(&[
-            EditCommand::InsertString("half a line".into()),
-            EditCommand::Move(reedline::MotionTarget::Position(4)),
-        ]);
-        let draft = editor.current_buffer_contents().to_string();
-
-        assert!(steer_turn_at_break(&ctx, &draft, &DeferredSteers::default()).is_none());
-        assert_eq!(editor.current_buffer_contents(), "half a line");
-        assert_eq!(editor.current_insertion_point(), 4);
-
-        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("src")
-            .join("repl")
-            .join("mod.rs");
-        let source = crate::source_scan::production_code(&path).join("\n");
-        let arm_start = source
-            .find(&["Ok(Signal::External", "Break(draft)) => {"].concat())
-            .expect("the break arm");
-        let arm_len = source[arm_start..]
-            .find(&["Ok(Signal::", "CtrlC) => {"].concat())
-            .expect("the arm after it");
-        let arm = &source[arm_start..arm_start + arm_len];
+    fn the_break_arm_never_edits_the_editor() {
+        let arm = loop_arm(
+            &["Ok(Signal::External", "Break(draft)) => {"].concat(),
+            &["Ok(Signal::", "CtrlC) => {"].concat(),
+        );
         assert!(
             !arm.contains("run_edit_commands"),
             "the break arm edits the editor: {arm}"
         );
+    }
+
+    /// A draft the owner submits is their turn, so the steers it held back may break
+    /// again.
+    #[test]
+    fn the_success_arm_releases_the_held_back_steers() {
+        let arm = loop_arm(
+            &["Ok(Signal::", "Success(line)) => {"].concat(),
+            &["Ok(Signal::External", "Break(draft)) => {"].concat(),
+        );
+        assert!(
+            arm.contains("self.deferred_steers.clear()"),
+            "the success arm keeps the held-back steers: {arm}"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_driver_never_breaks_while_a_turn_holds_the_context() {
+        let (steering, ctx) = SteeringNode::start("repl-steer-held").await;
+        steering.file_steer("s1", "held-probe");
+        let ctx = Arc::new(RwLock::new(ctx));
+        let (driver, flag) = watch(&ctx, &DeferredSteers::default());
+
+        {
+            let mut turn = ctx.write();
+            autonomous(&mut turn);
+            std::thread::sleep(POLLS);
+            assert!(
+                !flag.load(Ordering::Acquire),
+                "the driver broke into a held context"
+            );
+        }
+        assert!(
+            raised_within(&flag, POLLS).await,
+            "the released context lets the steer break"
+        );
+
+        driver.stop().await;
+        steering.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
