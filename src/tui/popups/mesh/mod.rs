@@ -1929,7 +1929,7 @@ mod tests {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
-                !matches!(tab, Tab::Inbox | Tab::Contacts),
+                !matches!(tab, Tab::Inbox | Tab::Sent | Tab::Contacts),
                 "{tab:?}"
             );
         }
