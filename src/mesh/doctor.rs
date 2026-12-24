@@ -1,17 +1,22 @@
-//! The local half of a mesh health check: what this session can tell about its own mesh
-//! from the state it already holds. Nothing here makes a call or sends anything to anyone;
-//! `local_facts` copies the runtime's cached state and `diagnose` judges it, so every rule
-//! is tested from literal facts.
+//! A mesh health check from what this session already holds: `local_facts` and `diagnose`
+//! for its own mesh, `person_facts` and `diagnose_person` for one other session. Nothing
+//! here sends anything to anyone; the facts are copied out of the runtime, with at most one
+//! question to the local mesh service, and the rules are tested from literal facts.
 #![cfg_attr(
     not(test),
     expect(dead_code, reason = "the doctor verb is the first caller")
 )]
 
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
+use crate::mesh::canonical_hash;
+use crate::mesh::format::elapsed_text;
 use crate::mesh::idle::plural;
 use crate::mesh::lan_count::{LanReading, RnsdReading};
-use crate::mesh::node::{DialAdvice, DialFailure, InterfaceState, InterfaceStatus, MeshRuntime};
+use crate::mesh::node::{
+    DialAdvice, DialFailure, FailedContact, InterfaceState, InterfaceStatus, MeshRuntime,
+};
+use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict};
 
 /// How one check came out. A renderer picks its mark from this, so it is a closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -84,20 +89,20 @@ pub(crate) fn local_facts(runtime: Option<&MeshRuntime>, enabled_in_config: bool
 }
 
 fn node_facts(runtime: &MeshRuntime, now: SystemTime) -> NodeFacts {
-    let table = runtime.propagation_nodes();
+    let current = runtime.propagation_nodes().current(now);
     let configured = runtime.configured_propagation_nodes();
     NodeFacts {
         interfaces: runtime.interface_states(),
         service_reading: runtime.rnsd_reading_seen(),
-        sessions_seen: runtime.listed_peers().len(),
+        sessions_seen: runtime
+            .listed_peers()
+            .iter()
+            .filter(|peer| !peer.is_expired(now))
+            .count(),
         mailbox: MailboxFacts {
             configured: configured.hashes().len(),
-            configured_missing: configured.missing(&table, now).len(),
-            seen_current: table
-                .snapshot()
-                .iter()
-                .filter(|record| !record.is_expired(now))
-                .count(),
+            configured_missing: configured.missing_from(&current).len(),
+            seen_current: current.len(),
         },
     }
 }
@@ -206,14 +211,24 @@ fn service_report(reading: Option<RnsdReading>) -> Check {
             next_step: None,
         };
     };
-    if reading.lan == Some(LanReading::Unknown) && !reading.relay_online {
-        return Check {
-            status: CheckStatus::Warn,
-            what: SERVICE_REPORT,
-            detail: "the mesh service could not count the machines on this network, and no relay is connected"
-                .to_string(),
-            next_step: None,
+    if !reading.relay_online {
+        let alone = match reading.lan {
+            Some(LanReading::Unknown) => Some(
+                "the mesh service could not count the machines on this network, and no relay is connected",
+            ),
+            None => Some(
+                "the mesh service is not looking for machines on this network, and no relay is connected",
+            ),
+            Some(LanReading::Count(_)) => None,
         };
+        if let Some(detail) = alone {
+            return Check {
+                status: CheckStatus::Warn,
+                what: SERVICE_REPORT,
+                detail: detail.to_string(),
+                next_step: None,
+            };
+        }
     }
     let network = match reading.lan {
         Some(LanReading::Count(hosts)) => format!(
@@ -294,6 +309,230 @@ fn mailbox(facts: MailboxFacts) -> Check {
         detail: "no mailbox server seen; messages to people who are offline can't be held for them"
             .to_string(),
         next_step: Some("add one to `mesh.propagation_nodes`"),
+    }
+}
+
+/// Everything `diagnose_person` judges about one other session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PersonFacts {
+    /// `None` when the session is not in the table of sessions seen.
+    pub row: Option<RowFacts>,
+    /// The mesh service's answer to the one question asked of it: whether it holds a
+    /// route to the session.
+    pub path_known: bool,
+    pub last_failure: Option<FailureFacts>,
+    /// The background status card fetch stopped asking them: they refused it or let it go
+    /// unanswered.
+    pub refused_us: bool,
+}
+
+/// What the table of sessions seen holds about the session, and the trust list's verdict.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RowFacts {
+    pub trust: Verdict,
+    pub standing: IdentityStanding,
+    pub seen_ago: Duration,
+    /// Unseen for `PEER_STALE_AFTER`, so it may have left without saying so.
+    pub stale: bool,
+    /// It said it was leaving.
+    pub left: bool,
+}
+
+/// The last failed direct request to the session in this run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FailureFacts {
+    pub kind: FailedContact,
+    pub ago: Duration,
+}
+
+/// The facts `diagnose_person` reads about `destination`. Whether a route is known is the
+/// one question asked of the local mesh service; the rest is the runtime's own state, all
+/// copied before that question goes out. `None` when `destination` is not a full session
+/// address or is this session's own.
+pub(crate) async fn person_facts(runtime: &MeshRuntime, destination: &str) -> Option<PersonFacts> {
+    let destination = canonical_hash(destination)?;
+    if runtime.is_own_destination(&destination) {
+        return None;
+    }
+    let now = SystemTime::now();
+    let since = |then: SystemTime| now.duration_since(then).unwrap_or_default();
+    let row = runtime.listed_peer(&destination).map(|row| {
+        let trust = runtime.trust();
+        RowFacts {
+            trust: trust.authorize(&row.identity_hash, &destination),
+            standing: trust.identity_standing(&row.identity_hash),
+            seen_ago: since(row.last_seen),
+            stale: row.is_stale(now),
+            left: row.left_at.is_some(),
+        }
+    });
+    let last_failure = runtime
+        .last_failure(&destination)
+        .map(|failure| FailureFacts {
+            kind: failure.kind,
+            ago: since(failure.at),
+        });
+    let refused_us = runtime.card_cadence().is_refused(&destination);
+    Some(PersonFacts {
+        row,
+        path_known: runtime.path_known(&destination).await,
+        last_failure,
+        refused_us,
+    })
+}
+
+pub(crate) fn diagnose_person(facts: &PersonFacts) -> DoctorReport {
+    DoctorReport {
+        checks: vec![
+            trust(facts.row.as_ref()),
+            last_seen(facts.row.as_ref()),
+            reachable(facts.path_known),
+            last_connection(facts.last_failure),
+            refused_you(facts.refused_us),
+        ],
+    }
+}
+
+const ASK_FOR_TRUST: &str = "ask them to trust you with `.mesh access ask <who>`";
+
+const TRUST: &str = "trust";
+
+fn trust(row: Option<&RowFacts>) -> Check {
+    let Some(row) = row else {
+        return Check {
+            status: CheckStatus::Warn,
+            what: TRUST,
+            detail: "not seen yet, so their trust can't be checked".to_string(),
+            next_step: None,
+        };
+    };
+    let (detail, next_step) = match (row.trust.decision, row.trust.rule, row.standing) {
+        (Decision::Allow, _, _) => return ok(TRUST, "you trust them".to_string()),
+        (Decision::Refuse, Rule::DestinationDenied, _) => (
+            "you blocked this session of theirs",
+            "unblock it with `.mesh access unblock session <who>`",
+        ),
+        (Decision::Refuse, Rule::IdentityBlocked, _) => (
+            "you blocked this user",
+            "unblock them with `.mesh access unblock user <who>`",
+        ),
+        (
+            Decision::Refuse,
+            _,
+            IdentityStanding::Trusted {
+                all_destinations: false,
+            },
+        ) => (
+            "you trust another session of theirs, but not this one",
+            "trust it with `.mesh access trust session <who>`",
+        ),
+        (Decision::Refuse, _, _) => (
+            "you have not trusted them",
+            "trust them with `.mesh access trust session <who>`",
+        ),
+    };
+    Check {
+        status: CheckStatus::Fail,
+        what: TRUST,
+        detail: detail.to_string(),
+        next_step: Some(next_step),
+    }
+}
+
+const LAST_SEEN: &str = "last seen";
+
+fn last_seen(row: Option<&RowFacts>) -> Check {
+    let Some(row) = row else {
+        return Check {
+            status: CheckStatus::Fail,
+            what: LAST_SEEN,
+            detail: "they have not been seen on this network".to_string(),
+            next_step: Some("check that they are on the same network and have the mesh on"),
+        };
+    };
+    let ago = elapsed_text(row.seen_ago);
+    let detail = if row.left {
+        format!("they said they were leaving; last seen {ago}")
+    } else if row.stale {
+        format!("last seen {ago}; they may have left")
+    } else {
+        return ok(LAST_SEEN, format!("last seen {ago}"));
+    };
+    Check {
+        status: CheckStatus::Warn,
+        what: LAST_SEEN,
+        detail,
+        next_step: None,
+    }
+}
+
+const REACHABLE: &str = "reachable";
+
+fn reachable(path_known: bool) -> Check {
+    if path_known {
+        return ok(REACHABLE, "a route to them is known".to_string());
+    }
+    Check {
+        status: CheckStatus::Warn,
+        what: REACHABLE,
+        detail: "no route to them is known right now".to_string(),
+        next_step: Some("wait until they are seen online, then check again"),
+    }
+}
+
+const LAST_CONNECTION: &str = "last connection";
+
+fn last_connection(failure: Option<FailureFacts>) -> Check {
+    let Some(FailureFacts { kind, ago }) = failure else {
+        return ok(
+            LAST_CONNECTION,
+            "no request to them has failed since the mesh came on".to_string(),
+        );
+    };
+    let ago = elapsed_text(ago);
+    let (detail, next_step) = match kind {
+        FailedContact::NoAnswer => (
+            format!("no answer came back to the last request, {ago}"),
+            "try again in a minute",
+        ),
+        FailedContact::NoConnection => (
+            format!("no connection to them came up for the last request, {ago}"),
+            "check that they are on and have the mesh on",
+        ),
+        FailedContact::Refused => (
+            format!("they turned down the last request, {ago}"),
+            ASK_FOR_TRUST,
+        ),
+        FailedContact::VersionRefused => (
+            format!(
+                "they turned down the last request, {ago}, because your versions of Coyote differ"
+            ),
+            "one of you needs to update Coyote",
+        ),
+    };
+    Check {
+        status: CheckStatus::Warn,
+        what: LAST_CONNECTION,
+        detail,
+        next_step: Some(next_step),
+    }
+}
+
+const REFUSED_YOU: &str = "did they refuse you";
+
+fn refused_you(refused_us: bool) -> Check {
+    if !refused_us {
+        return ok(
+            REFUSED_YOU,
+            "they have not refused a request for their status card".to_string(),
+        );
+    }
+    Check {
+        status: CheckStatus::Warn,
+        what: REFUSED_YOU,
+        detail: "they refused or did not answer a request for their status card; they may not have trusted you yet"
+            .to_string(),
+        next_step: Some(ASK_FOR_TRUST),
     }
 }
 
@@ -468,6 +707,123 @@ mod tests {
         facts
     }
 
+    fn verdict(decision: Decision, rule: Rule) -> Verdict {
+        Verdict { decision, rule }
+    }
+
+    fn trusted_row() -> RowFacts {
+        RowFacts {
+            trust: verdict(Decision::Allow, Rule::DestinationTrusted),
+            standing: IdentityStanding::Unknown,
+            seen_ago: Duration::from_secs(5 * 60),
+            stale: false,
+            left: false,
+        }
+    }
+
+    fn refused_row(rule: Rule, standing: IdentityStanding) -> RowFacts {
+        RowFacts {
+            trust: verdict(Decision::Refuse, rule),
+            standing,
+            ..trusted_row()
+        }
+    }
+
+    fn reachable_person() -> PersonFacts {
+        PersonFacts {
+            row: Some(trusted_row()),
+            path_known: true,
+            last_failure: None,
+            refused_us: false,
+        }
+    }
+
+    fn failed(kind: FailedContact) -> Option<FailureFacts> {
+        Some(FailureFacts {
+            kind,
+            ago: Duration::from_secs(2 * 60),
+        })
+    }
+
+    fn person_check(facts: PersonFacts, what: &str) -> Check {
+        diagnose_person(&facts)
+            .checks
+            .into_iter()
+            .find(|check| check.what == what)
+            .unwrap_or_else(|| panic!("no {what} check"))
+    }
+
+    /// Every person-fact shape the rules tell apart, for the same invariants.
+    fn every_person_shape() -> Vec<PersonFacts> {
+        let rows = [
+            None,
+            Some(trusted_row()),
+            Some(refused_row(
+                Rule::DestinationDenied,
+                IdentityStanding::Unknown,
+            )),
+            Some(refused_row(
+                Rule::IdentityBlocked,
+                IdentityStanding::Blocked,
+            )),
+            Some(refused_row(
+                Rule::DefaultClosed,
+                IdentityStanding::Trusted {
+                    all_destinations: false,
+                },
+            )),
+            Some(refused_row(Rule::DefaultClosed, IdentityStanding::Unknown)),
+            Some(RowFacts {
+                stale: true,
+                seen_ago: Duration::from_secs(3 * 3600),
+                ..trusted_row()
+            }),
+            Some(RowFacts {
+                left: true,
+                ..trusted_row()
+            }),
+        ];
+        let failures = [
+            None,
+            failed(FailedContact::NoAnswer),
+            failed(FailedContact::NoConnection),
+            failed(FailedContact::Refused),
+            failed(FailedContact::VersionRefused),
+        ];
+        let mut facts = Vec::new();
+        for row in rows {
+            facts.push(PersonFacts {
+                row,
+                ..reachable_person()
+            });
+        }
+        for last_failure in failures {
+            facts.push(PersonFacts {
+                last_failure,
+                ..reachable_person()
+            });
+        }
+        for (path_known, refused_us) in [(false, false), (true, true), (false, true)] {
+            facts.push(PersonFacts {
+                path_known,
+                refused_us,
+                ..reachable_person()
+            });
+        }
+        facts
+    }
+
+    fn every_check() -> Vec<Check> {
+        let local = every_shape().into_iter().map(|facts| diagnose(&facts));
+        let people = every_person_shape()
+            .into_iter()
+            .map(|facts| diagnose_person(&facts));
+        local
+            .chain(people)
+            .flat_map(|report| report.checks)
+            .collect()
+    }
+
     #[test]
     fn a_mesh_that_is_off_stops_the_report_at_the_first_check() {
         for (enabled_in_config, detail, next_step) in [
@@ -591,10 +947,21 @@ mod tests {
         let check = report_with(reading(Some(LanReading::Unknown), true));
         assert_eq!(check.status, CheckStatus::Ok);
         assert!(check.detail.ends_with("a relay is connected"), "{check:?}");
+        let alone = report_with(reading(None, false));
         assert_eq!(
-            report_with(reading(None, false)).status,
-            CheckStatus::Ok,
-            "a mesh service on relays alone looks for no machines nearby"
+            alone.status,
+            CheckStatus::Warn,
+            "a mesh service looking for no machines nearby and with no relay reaches nobody"
+        );
+        assert_eq!(
+            alone.detail,
+            "the mesh service is not looking for machines on this network, and no relay is connected"
+        );
+        let check = report_with(reading(None, true));
+        assert_eq!(check.status, CheckStatus::Ok);
+        assert_eq!(
+            check.detail,
+            "not looking for machines on this network, and a relay is connected"
         );
     }
 
@@ -660,14 +1027,189 @@ mod tests {
     }
 
     #[test]
+    fn a_trusted_session_seen_lately_passes_every_check_in_order() {
+        let report = diagnose_person(&reachable_person());
+        let whats: Vec<_> = report.checks.iter().map(|check| check.what).collect();
+        assert_eq!(
+            whats,
+            [TRUST, LAST_SEEN, REACHABLE, LAST_CONNECTION, REFUSED_YOU]
+        );
+        assert!(
+            report
+                .checks
+                .iter()
+                .all(|check| check.status == CheckStatus::Ok),
+            "{report:?}"
+        );
+        assert_eq!(report.checks[1].detail, "last seen 5m ago");
+    }
+
+    #[test]
+    fn a_session_not_trusted_fails_and_names_the_command_that_fixes_it() {
+        for (row, detail, next_step) in [
+            (
+                refused_row(Rule::DestinationDenied, IdentityStanding::Unknown),
+                "you blocked this session of theirs",
+                "unblock it with `.mesh access unblock session <who>`",
+            ),
+            (
+                refused_row(Rule::IdentityBlocked, IdentityStanding::Blocked),
+                "you blocked this user",
+                "unblock them with `.mesh access unblock user <who>`",
+            ),
+            (
+                refused_row(
+                    Rule::DefaultClosed,
+                    IdentityStanding::Trusted {
+                        all_destinations: false,
+                    },
+                ),
+                "you trust another session of theirs, but not this one",
+                "trust it with `.mesh access trust session <who>`",
+            ),
+            (
+                refused_row(Rule::DefaultClosed, IdentityStanding::Unknown),
+                "you have not trusted them",
+                "trust them with `.mesh access trust session <who>`",
+            ),
+        ] {
+            let check = person_check(
+                PersonFacts {
+                    row: Some(row),
+                    ..reachable_person()
+                },
+                TRUST,
+            );
+            assert_eq!(check.status, CheckStatus::Fail);
+            assert_eq!(check.detail, detail);
+            assert_eq!(check.next_step, Some(next_step));
+        }
+    }
+
+    #[test]
+    fn a_session_never_seen_fails_last_seen_and_only_warns_on_trust() {
+        let unseen = PersonFacts {
+            row: None,
+            ..reachable_person()
+        };
+        let trust = person_check(unseen, TRUST);
+        assert_eq!(trust.status, CheckStatus::Warn);
+        assert_eq!(
+            trust.detail,
+            "not seen yet, so their trust can't be checked"
+        );
+        let seen = person_check(unseen, LAST_SEEN);
+        assert_eq!(seen.status, CheckStatus::Fail);
+        assert_eq!(
+            seen.next_step,
+            Some("check that they are on the same network and have the mesh on")
+        );
+    }
+
+    #[test]
+    fn a_session_unseen_for_a_while_or_that_left_is_a_warning() {
+        let stale = person_check(
+            PersonFacts {
+                row: Some(RowFacts {
+                    stale: true,
+                    seen_ago: Duration::from_secs(3 * 3600),
+                    ..trusted_row()
+                }),
+                ..reachable_person()
+            },
+            LAST_SEEN,
+        );
+        assert_eq!(stale.status, CheckStatus::Warn);
+        assert_eq!(stale.detail, "last seen 3h ago; they may have left");
+        let left = person_check(
+            PersonFacts {
+                row: Some(RowFacts {
+                    left: true,
+                    ..trusted_row()
+                }),
+                ..reachable_person()
+            },
+            LAST_SEEN,
+        );
+        assert_eq!(left.status, CheckStatus::Warn);
+        assert_eq!(left.detail, "they said they were leaving; last seen 5m ago");
+    }
+
+    #[test]
+    fn no_known_route_is_a_warning_with_a_next_step() {
+        let check = person_check(
+            PersonFacts {
+                path_known: false,
+                ..reachable_person()
+            },
+            REACHABLE,
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(check.detail, "no route to them is known right now");
+        assert!(check.next_step.is_some());
+    }
+
+    #[test]
+    fn a_failed_request_warns_with_its_age_and_a_step_for_how_it_failed() {
+        for (kind, detail, next_step) in [
+            (
+                FailedContact::NoAnswer,
+                "no answer came back to the last request, 2m ago",
+                "try again in a minute",
+            ),
+            (
+                FailedContact::NoConnection,
+                "no connection to them came up for the last request, 2m ago",
+                "check that they are on and have the mesh on",
+            ),
+            (
+                FailedContact::Refused,
+                "they turned down the last request, 2m ago",
+                "ask them to trust you with `.mesh access ask <who>`",
+            ),
+            (
+                FailedContact::VersionRefused,
+                "they turned down the last request, 2m ago, because your versions of Coyote differ",
+                "one of you needs to update Coyote",
+            ),
+        ] {
+            let check = person_check(
+                PersonFacts {
+                    last_failure: failed(kind),
+                    ..reachable_person()
+                },
+                LAST_CONNECTION,
+            );
+            assert_eq!(check.status, CheckStatus::Warn);
+            assert_eq!(check.detail, detail);
+            assert_eq!(check.next_step, Some(next_step));
+        }
+    }
+
+    #[test]
+    fn a_refused_status_card_says_they_may_not_have_trusted_you_yet() {
+        let check = person_check(
+            PersonFacts {
+                refused_us: true,
+                ..reachable_person()
+            },
+            REFUSED_YOU,
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert!(
+            check.detail.ends_with("they may not have trusted you yet"),
+            "{check:?}"
+        );
+        assert_eq!(check.next_step, Some(ASK_FOR_TRUST));
+    }
+
+    #[test]
     fn every_failure_says_what_to_do_and_no_pass_does() {
-        for facts in every_shape() {
-            for check in diagnose(&facts).checks {
-                match check.status {
-                    CheckStatus::Ok => assert_eq!(check.next_step, None, "{check:?}"),
-                    CheckStatus::Fail => assert!(check.next_step.is_some(), "{check:?}"),
-                    CheckStatus::Warn => {}
-                }
+        for check in every_check() {
+            match check.status {
+                CheckStatus::Ok => assert_eq!(check.next_step, None, "{check:?}"),
+                CheckStatus::Fail => assert!(check.next_step.is_some(), "{check:?}"),
+                CheckStatus::Warn => {}
             }
         }
     }
@@ -676,18 +1218,16 @@ mod tests {
     /// matched against the glossary here.
     #[test]
     fn every_built_sentence_keeps_to_the_glossary() {
-        for facts in every_shape() {
-            for check in diagnose(&facts).checks {
-                for text in [
-                    Some(check.what),
-                    Some(check.detail.as_str()),
-                    check.next_step,
-                ]
-                .into_iter()
-                .flatten()
-                {
-                    assert_eq!(retired_terms(text), Vec::<&str>::new(), "{text}");
-                }
+        for check in every_check() {
+            for text in [
+                Some(check.what),
+                Some(check.detail.as_str()),
+                check.next_step,
+            ]
+            .into_iter()
+            .flatten()
+            {
+                assert_eq!(retired_terms(text), Vec::<&str>::new(), "{text}");
             }
         }
     }
@@ -701,5 +1241,172 @@ mod tests {
                 node: None,
             }
         );
+    }
+}
+
+#[cfg(all(test, unix))]
+mod node_facts_tests {
+    use super::*;
+    use crate::mesh::message::{OutboundPeer, PeerKind, to_request_body, unix_now};
+    use crate::mesh::request::MESSAGE_PATH;
+    use crate::mesh::test_support::{
+        FakeRnsd, TempDir, TestNode, beside_a_stub_that_does_not_know_it, derived_sighting,
+        loopback_relay,
+    };
+    use crate::mesh::{MeshSlot, NodeOptions, PEER_TTL, RequestOptions};
+    use std::sync::Arc;
+
+    async fn stop(runtime: &Arc<MeshRuntime>) {
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(runtime.clone()).unwrap();
+        assert!(slot.stop().await.unwrap());
+    }
+
+    fn short_wait() -> RequestOptions {
+        RequestOptions {
+            request_timeout: Duration::from_secs(2),
+            link_timeout: Duration::from_secs(2),
+            ..RequestOptions::default()
+        }
+    }
+
+    fn message_body() -> rmpv::Value {
+        let message = OutboundPeer::new(PeerKind::Message, "hello", None, None, None).unwrap();
+        to_request_body(&message, unix_now())
+    }
+
+    async fn last_failure_kind(runtime: &MeshRuntime, destination: &str) -> Option<FailedContact> {
+        person_facts(runtime, destination)
+            .await
+            .expect("a full session address of another session")
+            .last_failure
+            .map(|failure| failure.kind)
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_fresh_node_has_no_reading_no_sessions_and_no_mailbox_server() {
+        let (addr, relay, _) = loopback_relay().await;
+        let rnsd = FakeRnsd::holding(Vec::new()).await;
+        let rnsd_dir = TempDir::new("doctor-fresh-rnsd");
+        let node = TestNode::new("doctor-fresh")
+            .rnsd_port(addr.port())
+            .options(NodeOptions {
+                rnsd: rnsd.locator(&rnsd_dir),
+                ..NodeOptions::default()
+            })
+            .start()
+            .await;
+
+        let facts = node_facts(&node.runtime, SystemTime::now());
+
+        assert!(
+            facts
+                .interfaces
+                .iter()
+                .any(|status| status.state == InterfaceState::Connected),
+            "{facts:?}"
+        );
+        assert_eq!(facts.service_reading, None);
+        assert_eq!(facts.sessions_seen, 0);
+        assert_eq!(facts.mailbox, MailboxFacts::default());
+        stop(&node.runtime).await;
+        relay.abort();
+    }
+
+    /// `.mesh people list` still shows a stale row, so only a row the sweep is due to
+    /// drop is left out of the count.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn sessions_seen_leaves_out_rows_past_the_peer_ttl() {
+        let (addr, relay, _) = loopback_relay().await;
+        let node = TestNode::new("doctor-sessions-ttl")
+            .rnsd_port(addr.port())
+            .start()
+            .await;
+        let now = SystemTime::now();
+        let peers = node.runtime.peers();
+        peers.observe(
+            derived_sighting("doctor-expired", None),
+            now - PEER_TTL - Duration::from_secs(60),
+        );
+        peers.observe(
+            derived_sighting("doctor-stale", None),
+            now - PEER_TTL + Duration::from_secs(60),
+        );
+        peers.observe(derived_sighting("doctor-fresh", None), now);
+        assert_eq!(node.runtime.listed_peers().len(), 3);
+
+        assert_eq!(node_facts(&node.runtime, now).sessions_seen, 2);
+        stop(&node.runtime).await;
+        relay.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn person_facts_read_the_row_and_the_route_and_refuse_this_sessions_own() {
+        let (stub, started, slot) = beside_a_stub_that_does_not_know_it("doctor-person").await;
+        let runtime = &started.runtime;
+        let to = stub.destination_hex();
+
+        let facts = person_facts(runtime, &to.to_ascii_uppercase())
+            .await
+            .unwrap();
+
+        let row = facts.row.expect("the stub is in the table");
+        assert_eq!(row.trust.decision, Decision::Allow);
+        assert!(!row.stale && !row.left, "{row:?}");
+        assert!(facts.path_known);
+        assert_eq!(facts.last_failure, None);
+        assert!(!facts.refused_us);
+        let own = runtime.current_destination_hash();
+        assert_eq!(person_facts(runtime, &own).await, None);
+        assert_eq!(person_facts(runtime, "abcd").await, None);
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_request_whose_connection_never_comes_up_is_kept_as_no_connection() {
+        let (stub, started, slot) = beside_a_stub_that_does_not_know_it("doctor-no-link").await;
+        let runtime = &started.runtime;
+        let to = stub.destination_hex();
+        let desc = runtime.resolve_destination(&to).await.unwrap();
+        stub.stop().await;
+
+        let outcome = runtime
+            .request_without_recovery(&desc, MESSAGE_PATH, message_body(), short_wait())
+            .await;
+
+        assert!(outcome.is_err(), "{outcome:?}");
+        assert_eq!(
+            last_failure_kind(runtime, &to).await,
+            Some(FailedContact::NoConnection)
+        );
+        assert!(slot.stop().await.unwrap());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_unanswered_request_is_kept_until_the_next_one_is_answered() {
+        let (stub, started, slot) = beside_a_stub_that_does_not_know_it("doctor-cleared").await;
+        let runtime = &started.runtime;
+        let to = stub.destination_hex();
+        let desc = runtime.resolve_destination(&to).await.unwrap();
+
+        let unanswered = runtime
+            .request_without_recovery(&desc, MESSAGE_PATH, message_body(), short_wait())
+            .await;
+        assert!(unanswered.is_err(), "{unanswered:?}");
+        assert_eq!(
+            last_failure_kind(runtime, &to).await,
+            Some(FailedContact::NoAnswer)
+        );
+
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        runtime
+            .request_without_recovery(&desc, MESSAGE_PATH, message_body(), short_wait())
+            .await
+            .unwrap();
+
+        assert_eq!(last_failure_kind(runtime, &to).await, None);
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
     }
 }
