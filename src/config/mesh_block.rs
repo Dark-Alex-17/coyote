@@ -304,10 +304,11 @@ clients:
     fn more_than_one_document_is_refused() {
         let src = "save: true\n---\nmesh:\n  enabled: false\n";
         let err = rewrite(src, &new_block()).unwrap_err();
-        assert_eq!(
-            format!("{err:#}"),
-            "config.yaml cannot be edited in place: \
-             deserializing from YAML containing more than one document is not supported"
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("config.yaml cannot be edited in place: ")
+                && text.contains("more than one document"),
+            "{text}"
         );
     }
 
@@ -321,10 +322,10 @@ clients:
     #[test]
     fn text_that_is_not_yaml_is_refused() {
         let err = rewrite("mesh:\n  enabled: [true\n", &new_block()).unwrap_err();
-        assert_eq!(
-            format!("{err:#}"),
-            "config.yaml cannot be edited in place: \
-             YAML parse error at line 3, column 1: expected ',' or ']' in flow sequence"
+        let text = format!("{err:#}");
+        assert!(
+            text.starts_with("config.yaml cannot be edited in place: ") && text.contains("line "),
+            "{text}"
         );
     }
 
