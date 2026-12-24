@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/inbox.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
+"I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+"P│ ? Envoy needs you                                               2 min ago  │ "
+"•│────────────────────────────────────────────────────────────────────────────│ "
+"•│ From       ephemeris (Maki) · a71c04d2                                    ┃│ "
+" │ ▸ Details (d shows addresses and delivery facts)                          ┃│ "
+" │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ ┃│ "
+" │ ▌ Maki (ephemeris) asked:                                                 ││ "
+"R│ ▌ Should I rebase parser-fix onto main first, or wait for your merge? I   ││ "
+" │ ▌ don't want to step on your branch.                                      ││ "
+" │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
+" │ c command to composer                                                      │ "
+" └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

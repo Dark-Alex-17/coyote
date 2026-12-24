@@ -30,9 +30,20 @@ pub(crate) struct Hub<D> {
     title: &'static str,
     command: String,
     list_columns: u16,
+    /// Rows kept above the list in its column, for the caller to draw.
+    list_header: u16,
     list: FilterList,
     keys: Vec<(String, D)>,
     fold: Fold,
+}
+
+/// What a hub drew: its frame's body, the rows kept above the list, the
+/// detail's area, and the detail pane as drawn, scrolled where it was.
+pub(crate) struct Drawn {
+    pub(crate) body: Rect,
+    pub(crate) list_header: Option<Rect>,
+    pub(crate) detail: Option<Rect>,
+    pub(crate) pane: Option<DetailPane>,
 }
 
 impl<D> Hub<D> {
@@ -47,6 +58,7 @@ impl<D> Hub<D> {
             title,
             command: command.to_string(),
             list_columns,
+            list_header: 0,
             list: FilterList::new(columns),
             keys: Vec::new(),
             fold: Fold::default(),
@@ -101,6 +113,10 @@ impl<D> Hub<D> {
         self.command = command;
     }
 
+    pub(crate) fn set_list_header(&mut self, rows: u16) {
+        self.list_header = rows;
+    }
+
     /// The key of the highlighted row.
     pub(crate) fn selected(&self) -> Option<&D> {
         let selected = self.list.selected_key()?;
@@ -122,6 +138,12 @@ impl<D> Hub<D> {
 
     pub(crate) fn detail_open(&self) -> bool {
         self.fold.detail_open
+    }
+
+    /// Opens the detail, or gives it back, as Enter and Esc do on a narrow
+    /// screen; on a wide one it records which pane has the keys.
+    pub(crate) fn set_detail_open(&mut self, open: bool) {
+        self.fold.detail_open = open;
     }
 
     /// Whether the filter has the keys, so letters type into it.
@@ -159,6 +181,7 @@ impl<D> Hub<D> {
     /// panes, such as a tab strip: it is handed the frame's body and gives
     /// back the rows left for the panes, `None` to draw none. Gives back
     /// the frame's body.
+    #[cfg(test)]
     pub(crate) fn render_in(
         &mut self,
         upper: Rect,
@@ -168,14 +191,34 @@ impl<D> Hub<D> {
         chrome: impl FnOnce(Rect, &mut Buffer) -> Option<Rect>,
         detail: impl FnOnce(Option<&D>) -> (DetailPane, Option<ActionList>),
     ) -> Rect {
+        self.render_panes(upper, buf, theme, hints, chrome, detail)
+            .body
+    }
+
+    /// `render_in`, giving back all it drew.
+    pub(crate) fn render_panes(
+        &mut self,
+        upper: Rect,
+        buf: &mut Buffer,
+        theme: &Theme,
+        hints: HintLadder,
+        chrome: impl FnOnce(Rect, &mut Buffer) -> Option<Rect>,
+        detail: impl FnOnce(Option<&D>) -> (DetailPane, Option<ActionList>),
+    ) -> Drawn {
         let frame = HubFrame {
             title: self.title,
             command: &self.command,
             hints,
         };
         let body = hub_frame(upper, buf, &frame, theme);
+        let mut drawn = Drawn {
+            body,
+            list_header: None,
+            detail: None,
+            pane: None,
+        };
         let Some(panes_area) = chrome(body, buf) else {
-            return body;
+            return drawn;
         };
         let panes = hub_panes(
             panes_area,
@@ -186,11 +229,25 @@ impl<D> Hub<D> {
             theme,
         );
         if let Some(area) = panes.list {
+            let rows = self.list_header.min(area.height);
+            if rows > 0 {
+                drawn.list_header = Some(Rect {
+                    height: rows,
+                    ..area
+                });
+            }
             FilterListView {
                 list: &mut self.list,
                 theme,
             }
-            .render(area, buf);
+            .render(
+                Rect {
+                    y: area.y + rows,
+                    height: area.height - rows,
+                    ..area
+                },
+                buf,
+            );
         }
         if let Some(area) = panes.detail {
             let (mut pane, actions) = detail(self.selected());
@@ -200,8 +257,10 @@ impl<D> Hub<D> {
                 theme,
             }
             .render(area, buf);
+            drawn.detail = Some(area);
+            drawn.pane = Some(pane);
         }
-        body
+        drawn
     }
 }
 
@@ -433,6 +492,39 @@ mod tests {
         let rows = rows_from(&buf, 0);
         assert!(rows.iter().any(|row| row.contains(" Fruit ")));
         assert!(!rows.iter().any(|row| row.contains("apple")));
+    }
+
+    /// The header rows come out of the list's column only: the detail
+    /// beside it starts on the header's top row.
+    #[test]
+    fn a_list_header_keeps_rows_over_the_list_and_not_the_detail() {
+        let mut hub = fruit_hub();
+        assert!(hub.on_key(PopupKey::Down, 120));
+        let theme = Theme::fallback(true);
+        for rows in [0, 2] {
+            hub.set_list_header(rows);
+            let mut buf = Buffer::empty(Rect::new(0, 0, 120, 16));
+            let drawn = hub.render_panes(
+                buf.area,
+                &mut buf,
+                &theme,
+                WIDE_HINTS,
+                |body, _| Some(body),
+                |_| (DetailPane::new("pear"), None),
+            );
+            let detail = drawn.detail.expect("a wide screen draws the detail");
+            assert!(drawn.pane.is_some());
+            let screen = rows_from(&buf, drawn.body.x);
+            let first = usize::from(drawn.body.y + rows);
+            assert!(screen[first].starts_with("  * apple"), "{}", screen[first]);
+            assert_eq!(detail.y, drawn.body.y);
+            match drawn.list_header {
+                Some(header) => {
+                    assert_eq!((header.y, header.height), (drawn.body.y, rows));
+                }
+                None => assert_eq!(rows, 0),
+            }
+        }
     }
 
     #[test]
