@@ -777,6 +777,9 @@ pub(crate) struct Parked {
 #[derive(Default)]
 pub(crate) struct AttachedSteers {
     in_flight: HashSet<SteerHandle>,
+    /// The in-flight steers that open an autonomous turn. One let go uncommitted is
+    /// saved as a failed opening, which frees it for the other routes.
+    openings: HashSet<SteerHandle>,
     /// What a tool round rendered into its results, waiting for the input that sends
     /// those results.
     to_carry: Vec<(SteerHandle, SteerNotice)>,
@@ -2212,9 +2215,9 @@ impl RequestContext {
 
     /// `deliverable_steers` less the ones handed to the model, saved delivered, or in
     /// flight on a request: what every route that hands a steer over may still hand.
-    /// A steer claimed for an autonomous turn stays in until its opening is delivered,
-    /// so one whose opening never reached the model is offered on the next request; the
-    /// claim alone keeps it from beginning another autonomous turn.
+    /// A steer claimed for an autonomous turn stays out, since some session may have
+    /// its opening in flight, until that opening is saved failed; the claim alone
+    /// keeps it from beginning another autonomous turn.
     pub(crate) fn unhanded_steers(&self, now: SystemTime) -> Vec<SteerRef> {
         self.unhanded(self.deliverable_steers(now))
     }
@@ -2227,7 +2230,9 @@ impl RequestContext {
             .filter(|steer| {
                 !handed.contains(&steer.handle)
                     && !attached.in_flight.contains(&steer.handle)
-                    && !steer.record.steer.as_ref().is_some_and(|mark| mark.delivered)
+                    && !steer.record.steer.as_ref().is_some_and(|mark| {
+                        mark.delivered || (mark.turn_begun && !mark.opening_failed)
+                    })
             })
             .collect()
     }
@@ -2270,14 +2275,18 @@ impl RequestContext {
         (handoffs, rendered)
     }
 
-    /// Puts `steers` in flight on `input`, for the driver to commit once the runner
-    /// accepts a request built from it.
-    pub(crate) fn attach_steers(&self, input: &mut Input, steers: Vec<(SteerHandle, SteerNotice)>) {
-        self.steers_attached
-            .lock()
-            .in_flight
-            .extend(steers.iter().map(|(handle, _)| handle.clone()));
-        input.attach_steers(steers);
+    /// Puts the steer an autonomous turn opens with in flight on `input`, for the
+    /// driver to commit once the runner accepts a request built from it.
+    pub(crate) fn attach_opening(
+        &self,
+        input: &mut Input,
+        handle: SteerHandle,
+        notice: SteerNotice,
+    ) {
+        let mut attached = self.steers_attached.lock();
+        attached.in_flight.insert(handle.clone());
+        attached.openings.insert(handle.clone());
+        input.attach_steers([(handle, notice)]);
     }
 
     /// Moves the steers the last tool round rendered onto `input`, the one that sends
@@ -2290,17 +2299,39 @@ impl RequestContext {
     /// request built from it. The one place a steer is marked handed.
     pub(crate) fn commit_steer_handoffs(&self, input: &Input) {
         for (handle, notice) in input.pending_steers() {
-            self.steers_attached.lock().in_flight.remove(handle);
+            // Handed before it leaves the in-flight set, so no look at the unhanded
+            // steers falls between the two and offers it again.
             self.mark_steer_handed(handle, notice.clone());
+            let mut attached = self.steers_attached.lock();
+            attached.in_flight.remove(handle);
+            attached.openings.remove(handle);
         }
     }
 
     /// Lets go of every steer still in flight when the turn ends, so the next request
-    /// offers it again.
+    /// offers it again; an autonomous opening among them is saved failed.
     pub(crate) fn release_steer_handoffs(&self) {
-        let mut attached = self.steers_attached.lock();
-        attached.in_flight.clear();
-        attached.to_carry.clear();
+        let in_flight = {
+            let mut attached = self.steers_attached.lock();
+            attached.to_carry.clear();
+            std::mem::take(&mut attached.in_flight)
+        };
+        self.fail_openings(&in_flight);
+    }
+
+    /// Saves failed each autonomous opening among `handles`, once per opening.
+    fn fail_openings<'a>(&self, handles: impl IntoIterator<Item = &'a SteerHandle>) {
+        let failed: Vec<SteerHandle> = {
+            let mut attached = self.steers_attached.lock();
+            handles
+                .into_iter()
+                .filter(|handle| attached.openings.remove(*handle))
+                .cloned()
+                .collect()
+        };
+        for handle in &failed {
+            self.app.mesh.mark_steer_opening_failed(handle);
+        }
     }
 
     /// Strips from `input`, about to be stored though its last request never reached
@@ -2308,9 +2339,16 @@ impl RequestContext {
     /// them again: the unhanded ones in its handoff and, while the steers the last tool
     /// round rendered are unhanded, that round's steer entries. A request that made
     /// tool calls was accepted, so any unhanded steer on an input with tool calls is
-    /// one the last round rendered.
+    /// one the last round rendered. An unhanded autonomous opening is saved failed.
     pub(crate) fn withhold_unhanded_steers(&self, input: &mut Input) {
         let handed = self.steers_handed.lock().clone();
+        self.fail_openings(
+            input
+                .pending_steers()
+                .iter()
+                .map(|(handle, _)| handle)
+                .filter(|handle| !handed.contains(*handle)),
+        );
         input.retain_steer_handoff(|handle| handed.contains(handle));
         let round_unhanded = input
             .pending_steers()
@@ -10549,6 +10587,7 @@ mod steer_delivery_tests {
                 },
                 turn_begun: false,
                 delivered: false,
+                opening_failed: false,
             }),
             ..InboundRecord::fixture()
         };
@@ -11297,6 +11336,26 @@ mod steer_delivery_tests {
             store.get(id).unwrap().unwrap().steer.unwrap().delivered
         }
 
+        fn opening_failed(&self, id: &str) -> bool {
+            let store = self.ctx.app.mesh.inbound_store().unwrap();
+            store
+                .get(id)
+                .unwrap()
+                .unwrap()
+                .steer
+                .unwrap()
+                .opening_failed
+        }
+
+        /// Another steering-capable context on the same node, as a second session has.
+        fn other_context(&self) -> RequestContext {
+            let mut ctx = RequestContext::new(Arc::clone(&self.ctx.app), WorkingMode::Repl);
+            ctx.ui = Arc::new(crate::turn::SilentSink);
+            ctx.model = function_calling_model();
+            ctx.tool_scope.functions.append_mesh_functions();
+            ctx
+        }
+
         /// What a restart leaves: the store read again from its file, and a context that
         /// has handed and attached nothing.
         fn restart(&self) {
@@ -11480,15 +11539,99 @@ mod steer_delivery_tests {
         assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
         assert!(!request.contains(STEER_HANDOFF_PREAMBLE), "{request}");
         session.assert_unhanded(&idle, "s1", &handle);
+        assert!(session.opening_failed("s1"));
         assert!(
             !crate::config::steer_turn_ready(&session.ctx, SystemTime::now()),
             "no second autonomous turn"
         );
+        assert!(crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).is_none());
         let mut next = Input::from_str(&session.ctx, "hi", None).unwrap();
         session.ctx.apply_steering(&mut next);
         assert!(
             sent(&next).contains("fail-turn-probe"),
             "the next turn's start"
+        );
+        session.ctx.commit_steer_handoffs(&next);
+        assert!(session.delivered("s1"));
+        assert_eq!(steered_lines(&idle).len(), 1);
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_opening_whose_input_cannot_be_built_leaves_the_steer_to_the_next_turn() {
+        let mut session = SteeringSession::start("rc-steer-unbuilt-turn").await;
+        let idle = session.record_owner_notices();
+        session
+            .ctx
+            .update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+        session.file_steer("s1", "unbuilt-probe");
+        let turn = crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).unwrap();
+        session
+            .ctx
+            .update_app_config(|app| app.enabled_skills = Some(vec!["../bad".to_string()]));
+
+        assert!(turn.into_input(&session.ctx).is_err());
+
+        session
+            .ctx
+            .update_app_config(|app| app.enabled_skills = None);
+        assert!(session.opening_failed("s1"));
+        assert!(!session.delivered("s1"));
+        assert!(crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).is_none());
+        let mut next = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut next);
+        assert!(
+            sent(&next).contains("unbuilt-probe"),
+            "the next turn's start"
+        );
+        session.ctx.commit_steer_handoffs(&next);
+        assert!(session.delivered("s1"));
+        assert_eq!(steered_lines(&idle).len(), 1);
+        session.stop().await;
+    }
+
+    /// A steer one session claimed for an autonomous turn may still be in flight there,
+    /// so another session's turn start and tool rounds leave it alone until that
+    /// opening fails.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_another_session_claimed_is_not_offered_until_its_opening_fails() {
+        let mut session = SteeringSession::start("rc-steer-two-contexts").await;
+        session
+            .ctx
+            .update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+        let claimed = session.file_steer("s1", "claimed-probe");
+        let turn = crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).unwrap();
+        assert_eq!(turn.handle, claimed);
+        let _opening = turn.into_input(&session.ctx).unwrap();
+        let open = session.file_steer("s2", "open-probe");
+        let mut other = session.other_context();
+
+        let unhanded: Vec<_> = other
+            .unhanded_steers(SystemTime::now())
+            .into_iter()
+            .map(|steer| steer.handle)
+            .collect();
+        assert_eq!(unhanded, [open]);
+        let mut input = Input::from_str(&other, "hi", None).unwrap();
+        other.apply_steering(&mut input);
+        let request = sent(&input);
+        assert!(request.contains("open-probe"), "{request}");
+        assert!(!request.contains("claimed-probe"), "{request}");
+        other.release_steer_handoffs();
+        let steers = tool_round_steers(&mut other).await;
+        let [steer] = &steers[..] else {
+            panic!("the tool round offers only the open steer: {steers:?}");
+        };
+        assert!(steer.contains("open-probe"), "{steer}");
+        other.release_steer_handoffs();
+
+        session.ctx.release_steer_handoffs();
+        assert!(session.opening_failed("s1"));
+        let mut input = Input::from_str(&other, "again", None).unwrap();
+        other.apply_steering(&mut input);
+        assert!(
+            sent(&input).contains("claimed-probe"),
+            "offered once failed"
         );
         session.stop().await;
     }
@@ -11566,11 +11709,11 @@ mod steer_delivery_tests {
     }
 
     /// A delivered steer is never handed again nor begins a turn once the store is read
-    /// back. A steer claimed for a turn whose opening never went out begins no second
-    /// turn, but the next request offers it, by the turn start or a tool round.
+    /// back. A claimed steer begins no second turn: the next request offers it if its
+    /// opening was saved failed, and leaves it alone otherwise, since the session that
+    /// claimed it may still have it in flight.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn after_a_restart_a_delivered_steer_stays_handed_and_a_claimed_one_goes_to_the_next_request()
-    {
+    async fn after_a_restart_only_a_claimed_steer_whose_opening_failed_goes_to_the_next_request() {
         let mut session = SteeringSession::start("rc-steer-restart").await;
         session
             .ctx
@@ -11580,38 +11723,49 @@ mod steer_delivery_tests {
         let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
         session.ctx.apply_steering(&mut input);
         session.ctx.commit_steer_handoffs(&input);
-        let claimed = session.file_steer("s2", "claimed-probe");
-        let unopened = crate::config::begin_steer_turn(&session.ctx, now()).unwrap();
-        assert_eq!(unopened.handle, claimed);
-        drop(unopened);
+        let failed = session.file_steer("s2", "failed-probe");
+        let turn = crate::config::begin_steer_turn(&session.ctx, now()).unwrap();
+        assert_eq!(turn.handle, failed);
+        let _failed_opening = turn.into_input(&session.ctx).unwrap();
+        session.ctx.release_steer_handoffs();
         let opened = session.file_steer("s3", "opened-probe");
         let turn = crate::config::begin_steer_turn(&session.ctx, now()).unwrap();
         assert_eq!(turn.handle, opened);
         let opening = turn.into_input(&session.ctx).unwrap();
         session.ctx.commit_steer_handoffs(&opening);
+        let claimed = session.file_steer("s4", "claimed-probe");
+        let turn = crate::config::begin_steer_turn(&session.ctx, now()).unwrap();
+        assert_eq!(turn.handle, claimed);
+        let _claimed_opening = turn.into_input(&session.ctx).unwrap();
         assert!(session.delivered("s1") && session.delivered("s3"));
-        assert!(!session.delivered("s2"));
-        assert_eq!(session.unhanded(), slice::from_ref(&claimed));
+        assert!(!session.delivered("s2") && !session.delivered("s4"));
+        assert!(session.opening_failed("s2") && !session.opening_failed("s4"));
+        assert_eq!(session.unhanded(), slice::from_ref(&failed));
 
         session.restart();
 
-        assert_eq!(session.unhanded(), slice::from_ref(&claimed));
+        assert_eq!(session.unhanded(), slice::from_ref(&failed));
         assert!(!crate::config::steer_turn_ready(&session.ctx, now()));
         assert!(crate::config::begin_steer_turn(&session.ctx, now()).is_none());
         let steers = tool_round_steers(&mut session.ctx).await;
         let [steer] = &steers[..] else {
-            panic!("the tool round offers only the claimed steer: {steers:?}");
+            panic!("the tool round offers only the failed opening's steer: {steers:?}");
         };
-        assert!(steer.contains("claimed-probe"), "{steer}");
+        assert!(steer.contains("failed-probe"), "{steer}");
         session.ctx.release_steer_handoffs();
         let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
         session.ctx.apply_steering(&mut input);
         let request = sent(&input);
-        assert!(request.contains("claimed-probe"), "{request}");
-        assert!(!request.contains("delivered-probe"), "{request}");
-        assert!(!request.contains("opened-probe"), "{request}");
-        let pending: Vec<_> = input.pending_steers().iter().map(|(handle, _)| handle).collect();
-        assert_eq!(pending, [&claimed]);
+        assert!(request.contains("failed-probe"), "{request}");
+        for probe in ["delivered-probe", "opened-probe", "claimed-probe"] {
+            assert!(!request.contains(probe), "{request}");
+        }
+        let pending: Vec<_> = input
+            .pending_steers()
+            .iter()
+            .map(|(handle, _)| handle)
+            .collect();
+        assert_eq!(pending, [&failed]);
         session.stop().await;
     }
 }

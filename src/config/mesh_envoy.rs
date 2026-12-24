@@ -1904,6 +1904,7 @@ fn file_as_steer(
         proposal: steer_proposal(message),
         turn_begun: false,
         delivered: false,
+        opening_failed: false,
     });
     if let Err(err) = validate_steer(record) {
         record.class = EscalationClass::Unclassified;

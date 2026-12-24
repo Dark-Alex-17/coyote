@@ -272,6 +272,7 @@ mod tests {
                 proposal,
                 turn_begun: false,
                 delivered: false,
+                opening_failed: false,
             }),
             ..record
         }

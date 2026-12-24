@@ -56,6 +56,22 @@ impl MeshSlot {
         }
     }
 
+    /// Saves that the autonomous turn claimed for `handle` was let go without its
+    /// opening reaching the model, so the turn-start and tool-round routes may hand
+    /// the steer over, after a restart included. The claim stays: no second
+    /// autonomous turn is begun. A failed write is only logged.
+    pub(crate) fn mark_steer_opening_failed(&self, handle: &SteerHandle) {
+        let Some(store) = self.inbound_store() else {
+            return;
+        };
+        if let Err(err) = store.mark_opening_failed(handle.correlation_id()) {
+            warn!(
+                "Mesh inbound store could not mark a steer turn failed: {}",
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
+    }
+
     /// Whether `begin_steer_turn` would find a steer to claim; claims nothing.
     pub(crate) fn steer_turn_ready(&self, candidates: Vec<SteerRef>) -> bool {
         self.renderable_steers(candidates).next().is_some()
@@ -121,6 +137,7 @@ mod tests {
                 },
                 turn_begun: false,
                 delivered: false,
+                opening_failed: false,
             }),
             ..InboundRecord::fixture()
         }

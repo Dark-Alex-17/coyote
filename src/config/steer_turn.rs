@@ -24,6 +24,8 @@ pub(crate) struct SteerTurn {
 impl SteerTurn {
     /// The input that opens the turn, the only one a front-end sends for it. It carries
     /// the steer, which the turn driver marks handed once the runner accepts it.
+    /// When the input cannot be built, the opening is saved failed, so the steer goes
+    /// to the next request instead of staying claimed.
     #[cfg_attr(
         not(test),
         expect(
@@ -32,8 +34,14 @@ impl SteerTurn {
         )
     )]
     pub(crate) fn into_input(self, ctx: &RequestContext) -> Result<Input> {
-        let mut input = Input::from_str(ctx, &self.opening, None)?;
-        ctx.attach_steers(&mut input, vec![(self.handle, self.notice)]);
+        let mut input = match Input::from_str(ctx, &self.opening, None) {
+            Ok(input) => input,
+            Err(err) => {
+                ctx.app.mesh.mark_steer_opening_failed(&self.handle);
+                return Err(err);
+            }
+        };
+        ctx.attach_opening(&mut input, self.handle, self.notice);
         Ok(input)
     }
 }

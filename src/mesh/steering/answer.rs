@@ -207,6 +207,7 @@ mod tests {
                     },
                     turn_begun: false,
                     delivered: false,
+                    opening_failed: false,
                 }),
                 ..InboundRecord::fixture()
             }
