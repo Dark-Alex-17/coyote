@@ -2,10 +2,6 @@
 //! for its own mesh, `person_facts` and `diagnose_person` for one other session. Nothing
 //! here sends anything to anyone; the facts are copied out of the runtime, with at most one
 //! question to the local mesh service, and the rules are tested from literal facts.
-#![cfg_attr(
-    any(not(test), not(unix)),
-    expect(dead_code, reason = "the doctor verb is the first caller")
-)]
 
 use std::time::{Duration, SystemTime};
 
@@ -14,12 +10,13 @@ use rns_transport::hash::AddressHash;
 use crate::mesh::canonical_hash;
 use crate::mesh::format::elapsed_text;
 use crate::mesh::idle::plural;
-use crate::mesh::lan_count::{LanReading, RnsdReading};
+use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdReading};
 use crate::mesh::node::{
     DialAdvice, DialFailure, FailedContact, InterfaceState, InterfaceStatus, MeshRuntime,
 };
+use crate::mesh::protocol::{Compatibility, MESH_PROTOCOL_MIN_SUPPORTED, MESH_PROTOCOL_VERSION};
 use crate::mesh::routes::PATH_READ_BUDGET;
-use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict};
+use crate::mesh::trust::{Decision, IdentityStanding, Rule, Verdict, decode_name_hash, parse_hash};
 
 /// How one check came out. A renderer picks its mark from this, so it is a closed set.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -81,9 +78,16 @@ pub(crate) struct MailboxFacts {
     pub seen_current: usize,
 }
 
-/// The facts `diagnose` reads, taken now from `runtime`'s cached state. It makes no call:
-/// the rnsd reading is the last one a read already made.
-pub(crate) fn local_facts(runtime: Option<&MeshRuntime>, enabled_in_config: bool) -> LocalFacts {
+/// The facts `diagnose` reads, taken now from `runtime`'s state. One question goes to the
+/// local mesh service, a quick read, so the reading is fresh when it answers and is the
+/// last one that did otherwise.
+pub(crate) async fn local_facts(
+    runtime: Option<&MeshRuntime>,
+    enabled_in_config: bool,
+) -> LocalFacts {
+    if let Some(runtime) = runtime {
+        runtime.lan_reading(ReadEffort::Quick).await;
+    }
     let now = SystemTime::now();
     LocalFacts {
         enabled_in_config,
@@ -210,7 +214,7 @@ fn service_report(reading: Option<RnsdReading>) -> Check {
         return Check {
             status: CheckStatus::Warn,
             what: SERVICE_REPORT,
-            detail: "the mesh service has not reported yet".to_string(),
+            detail: "the mesh service has not answered yet".to_string(),
             next_step: None,
         };
     };
@@ -334,6 +338,7 @@ pub(crate) struct PersonFacts {
 pub(crate) struct RowFacts {
     pub trust: Verdict,
     pub standing: IdentityStanding,
+    pub compatibility: Compatibility,
     pub seen_ago: Duration,
     /// Unseen for `PEER_STALE_AFTER`, so it may have left without saying so.
     pub stale: bool,
@@ -365,9 +370,17 @@ pub(crate) async fn person_facts(runtime: &MeshRuntime, destination: &str) -> Op
     let since = |then: SystemTime| now.duration_since(then).unwrap_or_default();
     let row = runtime.listed_peer(&destination).map(|row| {
         let trust = runtime.trust();
+        let origin = decode_name_hash(&row.name_hash).zip(parse_hash(&row.identity_hash));
         RowFacts {
-            trust: trust.authorize(&row.identity_hash, &destination),
+            trust: match origin {
+                Some((name_hash, identity)) => {
+                    trust.origin_verdict_at(&identity, &name_hash, now).verdict
+                }
+                // Older tables hold no name hash, so no collision can be judged.
+                None => trust.authorize(&row.identity_hash, &destination),
+            },
             standing: trust.identity_standing(&row.identity_hash),
+            compatibility: row.compatibility,
             seen_ago: since(row.last_seen),
             stale: row.is_stale(now),
             left: row.left_at.is_some(),
@@ -406,13 +419,20 @@ async fn route_known(runtime: &MeshRuntime, destination: &str) -> bool {
 }
 
 pub(crate) fn diagnose_person(facts: &PersonFacts) -> DoctorReport {
+    let incompatible = facts
+        .row
+        .is_some_and(|row| row.compatibility != Compatibility::Compatible);
+    let last_refused = facts
+        .last_failure
+        .is_some_and(|failure| failure.kind == FailedContact::Refused);
     DoctorReport {
         checks: vec![
             trust(facts.row.as_ref()),
             last_seen(facts.row.as_ref()),
+            coyote_version(facts.row.as_ref()),
             reachable(facts.path_known),
-            last_connection(facts.last_failure),
-            refused_you(facts.refused_us),
+            last_connection(facts.last_failure, incompatible),
+            refused_you(facts.refused_us, last_refused),
         ],
     }
 }
@@ -504,6 +524,43 @@ fn last_seen(row: Option<&RowFacts>) -> Check {
     }
 }
 
+const COYOTE_VERSION: &str = "Coyote version";
+
+fn coyote_version(row: Option<&RowFacts>) -> Check {
+    let Some(row) = row else {
+        return Check {
+            status: CheckStatus::Warn,
+            what: COYOTE_VERSION,
+            detail: "not seen yet, so their version can't be checked".to_string(),
+            next_step: None,
+        };
+    };
+    let Compatibility::Incompatible { found } = row.compatibility else {
+        return ok(
+            COYOTE_VERSION,
+            "your versions of Coyote can talk to each other".to_string(),
+        );
+    };
+    let ours = if MESH_PROTOCOL_MIN_SUPPORTED == MESH_PROTOCOL_VERSION {
+        MESH_PROTOCOL_VERSION.to_string()
+    } else {
+        format!("{MESH_PROTOCOL_MIN_SUPPORTED} to {MESH_PROTOCOL_VERSION}")
+    };
+    let next_step = if found > MESH_PROTOCOL_VERSION {
+        "update your Coyote; theirs is newer"
+    } else {
+        "ask them to update their Coyote; theirs is older"
+    };
+    Check {
+        status: CheckStatus::Fail,
+        what: COYOTE_VERSION,
+        detail: format!(
+            "their Coyote speaks mesh protocol {found} and yours speaks {ours}, so nothing can be sent to them"
+        ),
+        next_step: Some(next_step),
+    }
+}
+
 const REACHABLE: &str = "reachable";
 
 fn reachable(path_known: bool) -> Check {
@@ -520,7 +577,9 @@ fn reachable(path_known: bool) -> Check {
 
 const LAST_CONNECTION: &str = "last connection";
 
-fn last_connection(failure: Option<FailureFacts>) -> Check {
+/// `incompatible` leaves a version refusal without a step of its own: the version check
+/// already says which side has to update.
+fn last_connection(failure: Option<FailureFacts>, incompatible: bool) -> Check {
     let Some(FailureFacts { kind, ago }) = failure else {
         return ok(
             LAST_CONNECTION,
@@ -531,39 +590,50 @@ fn last_connection(failure: Option<FailureFacts>) -> Check {
     let (detail, next_step) = match kind {
         FailedContact::NoAnswer => (
             format!("no answer came back to the last request, {ago}"),
-            "try again in a minute",
+            Some("try again in a minute"),
         ),
         FailedContact::NoConnection => (
             format!("no connection to them came up for the last request, {ago}"),
-            "check that they are on and have the mesh on",
+            Some("check that they are on and have the mesh on"),
         ),
         FailedContact::Refused => (
             format!("they turned down the last request, {ago}"),
-            ASK_FOR_TRUST,
+            Some(ASK_FOR_TRUST),
         ),
         FailedContact::VersionRefused => (
             format!(
                 "they turned down the last request, {ago}, because your versions of Coyote differ"
             ),
-            "one of you needs to update Coyote",
+            (!incompatible).then_some("one of you needs to update Coyote"),
         ),
     };
     Check {
         status: CheckStatus::Warn,
         what: LAST_CONNECTION,
         detail,
-        next_step: Some(next_step),
+        next_step,
     }
 }
 
 const REFUSED_YOU: &str = "did they refuse you";
 
-fn refused_you(refused_us: bool) -> Check {
+/// `last_refused` means the last connection check already asks them for trust, so this
+/// one does not ask again.
+fn refused_you(refused_us: bool, last_refused: bool) -> Check {
     if !refused_us {
         return ok(
             REFUSED_YOU,
             "they have not refused a request for their status card".to_string(),
         );
+    }
+    if last_refused {
+        return Check {
+            status: CheckStatus::Warn,
+            what: REFUSED_YOU,
+            detail: "they also refused or did not answer a request for their status card"
+                .to_string(),
+            next_step: None,
+        };
     }
     Check {
         status: CheckStatus::Warn,
@@ -753,6 +823,7 @@ mod tests {
         RowFacts {
             trust: verdict(Decision::Allow, Rule::DestinationTrusted),
             standing: IdentityStanding::Unknown,
+            compatibility: Compatibility::Compatible,
             seen_ago: Duration::from_secs(5 * 60),
             stale: false,
             left: false,
@@ -789,6 +860,13 @@ mod tests {
             .into_iter()
             .find(|check| check.what == what)
             .unwrap_or_else(|| panic!("no {what} check"))
+    }
+
+    fn incompatible_row(found: u16) -> RowFacts {
+        RowFacts {
+            compatibility: Compatibility::Incompatible { found },
+            ..trusted_row()
+        }
     }
 
     /// Every person-fact shape the rules tell apart, for the same invariants.
@@ -836,6 +914,8 @@ mod tests {
                 left: true,
                 ..trusted_row()
             }),
+            Some(incompatible_row(0)),
+            Some(incompatible_row(MESH_PROTOCOL_VERSION + 1)),
         ];
         let failures = [
             None,
@@ -864,6 +944,16 @@ mod tests {
                 ..reachable_person()
             });
         }
+        facts.push(PersonFacts {
+            row: Some(incompatible_row(0)),
+            last_failure: failed(FailedContact::VersionRefused),
+            ..reachable_person()
+        });
+        facts.push(PersonFacts {
+            last_failure: failed(FailedContact::Refused),
+            refused_us: true,
+            ..reachable_person()
+        });
         facts
     }
 
@@ -970,7 +1060,7 @@ mod tests {
     fn a_mesh_service_that_has_not_reported_is_a_warning_with_nothing_to_do() {
         let check = report_with(None);
         assert_eq!(check.status, CheckStatus::Warn);
-        assert_eq!(check.detail, "the mesh service has not reported yet");
+        assert_eq!(check.detail, "the mesh service has not answered yet");
         assert_eq!(check.next_step, None);
     }
 
@@ -1086,7 +1176,14 @@ mod tests {
         let whats: Vec<_> = report.checks.iter().map(|check| check.what).collect();
         assert_eq!(
             whats,
-            [TRUST, LAST_SEEN, REACHABLE, LAST_CONNECTION, REFUSED_YOU]
+            [
+                TRUST,
+                LAST_SEEN,
+                COYOTE_VERSION,
+                REACHABLE,
+                LAST_CONNECTION,
+                REFUSED_YOU
+            ]
         );
         assert!(
             report
@@ -1323,6 +1420,93 @@ mod tests {
     }
 
     #[test]
+    fn an_unseen_session_has_no_version_to_check() {
+        let check = person_check(
+            PersonFacts {
+                row: None,
+                ..reachable_person()
+            },
+            COYOTE_VERSION,
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "not seen yet, so their version can't be checked"
+        );
+        assert_eq!(check.next_step, None);
+        let compatible = person_check(reachable_person(), COYOTE_VERSION);
+        assert_eq!(compatible.status, CheckStatus::Ok);
+    }
+
+    #[test]
+    fn an_incompatible_row_fails_with_the_side_that_must_update() {
+        for (found, next_step) in [
+            (2, "update your Coyote; theirs is newer"),
+            (0, "ask them to update their Coyote; theirs is older"),
+        ] {
+            let check = person_check(
+                PersonFacts {
+                    row: Some(incompatible_row(found)),
+                    ..reachable_person()
+                },
+                COYOTE_VERSION,
+            );
+            assert_eq!(check.status, CheckStatus::Fail);
+            assert_eq!(
+                check.detail,
+                format!(
+                    "their Coyote speaks mesh protocol {found} and yours speaks 1, so nothing can be sent to them"
+                )
+            );
+            assert_eq!(check.next_step, Some(next_step));
+        }
+    }
+
+    #[test]
+    fn a_version_refusal_already_explained_carries_no_second_step() {
+        let check = person_check(
+            PersonFacts {
+                row: Some(incompatible_row(2)),
+                last_failure: failed(FailedContact::VersionRefused),
+                ..reachable_person()
+            },
+            LAST_CONNECTION,
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "they turned down the last request, 2m ago, because your versions of Coyote differ"
+        );
+        assert_eq!(check.next_step, None);
+    }
+
+    #[test]
+    fn a_refused_card_after_a_refused_request_gives_the_trust_step_once() {
+        let report = diagnose_person(&PersonFacts {
+            last_failure: failed(FailedContact::Refused),
+            refused_us: true,
+            ..reachable_person()
+        });
+        let asks = report
+            .checks
+            .iter()
+            .filter(|check| check.next_step == Some(ASK_FOR_TRUST))
+            .count();
+        assert_eq!(asks, 1, "{report:?}");
+        let refused = report
+            .checks
+            .iter()
+            .find(|check| check.what == REFUSED_YOU)
+            .unwrap();
+        assert_eq!(refused.status, CheckStatus::Warn);
+        assert_eq!(
+            refused.detail,
+            "they also refused or did not answer a request for their status card"
+        );
+        assert_eq!(refused.next_step, None);
+    }
+
+    #[test]
     fn every_failure_says_what_to_do_and_no_pass_does() {
         for check in every_check() {
             match check.status {
@@ -1351,10 +1535,10 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_session_without_a_runtime_has_no_node_facts() {
+    #[tokio::test]
+    async fn a_session_without_a_runtime_has_no_node_facts() {
         assert_eq!(
-            local_facts(None, true),
+            local_facts(None, true).await,
             LocalFacts {
                 enabled_in_config: true,
                 node: None,
@@ -1499,6 +1683,24 @@ mod node_facts_tests {
             "person_facts waited past its budget: {took:?}"
         );
         beside.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn person_facts_read_an_incompatible_mark() {
+        let (stub, started, slot) = beside_a_stub_that_does_not_know_it("doctor-version").await;
+        let runtime = &started.runtime;
+        let to = stub.destination_hex();
+        runtime.peers().mark_incompatible(&to, 7);
+
+        let row = person_facts(runtime, &to)
+            .await
+            .unwrap()
+            .row
+            .expect("the stub is in the table");
+
+        assert_eq!(row.compatibility, Compatibility::Incompatible { found: 7 });
+        assert!(slot.stop().await.unwrap());
+        stub.stop().await;
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

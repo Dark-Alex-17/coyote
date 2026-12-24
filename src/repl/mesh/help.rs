@@ -282,6 +282,7 @@ mod help_output_tests {
                 ".mesh off | Leave the mesh and drop the mesh__* tools",
                 ".mesh status | Show your session's status card or set its objective",
                 ".mesh session | Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
+                ".mesh doctor | Check this session's mesh, or what stands between you and one session",
                 ".mesh help | List the mesh commands by group",
                 ".mesh people | See the users and sessions you have seen on the mesh, and what one session is doing",
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",

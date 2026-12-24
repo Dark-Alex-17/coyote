@@ -2,6 +2,7 @@ mod access;
 mod args;
 mod completion;
 mod config;
+mod doctor;
 mod envoy;
 mod files;
 mod help;
@@ -136,6 +137,7 @@ enum Verb {
     Off,
     Status,
     Session,
+    Doctor,
     Help,
     PeopleList,
     PeopleName,
@@ -249,6 +251,18 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
         note: Some(
             "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of its session address. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "doctor",
+        id: Verb::Doctor,
+        usage: ".mesh doctor [<who>]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Check this session's mesh, or what stands between you and one session",
+        note: Some(
+            "`.mesh doctor` checks this session's connection to the mesh service, the sessions seen and your mailbox server; `.mesh doctor ann/laptop` checks trust, when it was last seen, a route to it and the last connection, each problem with one next step, and nothing is sent to anyone.",
         ),
     },
     VerbSpec {
@@ -749,6 +763,7 @@ async fn run_verb(
                 "{UNKNOWN_COMMAND_LEAD}session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
             ),
         },
+        Verb::Doctor => doctor::doctor(ctx, rest).await,
         Verb::Help => match rest {
             Some(group) if is_group(group) => {
                 out_text(&render_group_help(group));
@@ -7313,15 +7328,15 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "998243798dda62e6e4e4209ac1976b26c0a81dc27efa606869df7cb2588cc328",
             ),
             (
                 "--help",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "998243798dda62e6e4e4209ac1976b26c0a81dc27efa606869df7cb2588cc328",
             ),
             (
                 "help",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "998243798dda62e6e4e4209ac1976b26c0a81dc27efa606869df7cb2588cc328",
             ),
             (
                 "people",
@@ -7434,6 +7449,10 @@ mod tests {
             (
                 "session --help",
                 "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
+            ),
+            (
+                "doctor --help",
+                "384d79254f503c8f30feb6ea77d1849053768d27b640b0fa429c8a85fe88b87e",
             ),
             (
                 "help --help",
