@@ -2363,7 +2363,7 @@ where
     }
 }
 
-async fn ask(
+pub(crate) async fn ask(
     ctx: &mut RequestContext,
     abort_signal: AbortSignal,
     input: Input,
