@@ -1,10 +1,12 @@
 //! Black-box coverage of the hidden `--worker-run` flag: the probe prints the protocol
-//! version and touches no state, a malformed worker-run argv fails before clap, the flag
-//! stays out of help and completion, and a queued invocation may not carry it.
+//! version and touches no state, the launch stage leaves an outcome and the run's usage,
+//! a malformed worker-run argv fails before clap, the flag stays out of help and
+//! completion, and a queued invocation may not carry it.
 
 mod support;
 
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -51,6 +53,20 @@ impl Sandbox {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
+    }
+
+    fn run_in(&self, cwd: &Path, args: &[&str], stdin: &[u8]) -> Output {
+        let mut child = self
+            .command()
+            .args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(stdin).unwrap();
+        child.wait_with_output().unwrap()
     }
 
     fn assert_state_dirs_empty(&self, output: &Output) {
@@ -138,20 +154,118 @@ fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
 }
 
 #[test]
-fn worker_run_launch_and_exec_name_the_stage_this_build_cannot_run() {
+fn worker_run_exec_names_the_stage_this_build_cannot_run() {
     let sandbox = Sandbox::new("stages");
-    for stage in ["launch", "exec"] {
-        let flag = format!("--worker-run={stage}");
-        let output = sandbox.run(&[&flag, "--worker-task", "t1", "--worker-box", BOX]);
+    let output = sandbox.run(&[
+        "--worker-run=exec",
+        "--worker-task",
+        "t1",
+        "--worker-box",
+        BOX,
+    ]);
 
-        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
-        assert!(
-            text(&output.stderr).contains(&format!("cannot run the {stage} stage")),
-            "{}",
-            describe(&output)
-        );
-        sandbox.assert_state_dirs_empty(&output);
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("cannot run the exec stage"),
+        "{}",
+        describe(&output)
+    );
+    sandbox.assert_state_dirs_empty(&output);
+}
+
+fn plan(expires_at_secs: Option<u64>) -> Vec<u8> {
+    serde_json::to_vec(&serde_json::json!({
+        "v": 1,
+        "profile": "review",
+        "steps": [{ "kind": "prompt", "text": "Review the diff." }],
+        "session": "w-0123456789abcdef01234567",
+        "interaction": "deny",
+        "expires_at_secs": expires_at_secs,
+        "path_params": {},
+    }))
+    .unwrap()
+}
+
+fn outcome(session: &Path) -> serde_json::Value {
+    let file = session.join(".coyote-work").join("t1").join("outcome.json");
+    serde_json::from_slice(&fs::read(&file).unwrap()).unwrap()
+}
+
+fn launch_args(state: &Path) -> Vec<String> {
+    [
+        "--headless",
+        "--runs-child-of",
+        "7",
+        "--worker-run=launch",
+        "--worker-task",
+        "t1",
+        "--worker-local",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain([state.to_str().unwrap().to_string()])
+    .collect()
+}
+
+/// The local inner stage is this binary, which cannot run the exec stage yet, so it
+/// leaves no outcome and the launch stage writes a failed one.
+#[test]
+fn worker_run_launch_fails_with_an_outcome_and_usage_when_the_inner_coyote_lacks_the_protocol() {
+    let sandbox = Sandbox::new("launch");
+    let session = sandbox.root.join("session");
+    let state = sandbox.root.join("state");
+    for dir in [&session, &state] {
+        fs::create_dir_all(dir).unwrap();
     }
+    let args = launch_args(&state);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = sandbox.run_in(&session, &args, &plan(None));
+
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("The worker run failed; its outcome says why."),
+        "{}",
+        describe(&output)
+    );
+    let outcome = outcome(&session);
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    let content = outcome["content"].as_str().unwrap();
+    assert!(
+        content.contains("does not speak worker run protocol 1"),
+        "{content}"
+    );
+    assert!(!content.contains("Review the diff."), "{content}");
+    let usage_file = sandbox
+        .dirs()
+        .cache
+        .join("runs")
+        .join("records")
+        .join("7")
+        .join("usage.json");
+    let usage: serde_json::Value = serde_json::from_slice(&fs::read(&usage_file).unwrap()).unwrap();
+    assert_eq!(usage["turns"], 0, "{usage}");
+    assert_eq!(usage["tool_calls"], 0, "{usage}");
+    assert!(usage["input_tokens"].is_null(), "{usage}");
+}
+
+#[test]
+fn worker_run_launch_of_an_expired_plan_prints_expired_and_exits_zero() {
+    let sandbox = Sandbox::new("launch-expired");
+    let session = sandbox.root.join("session");
+    let state = sandbox.root.join("state");
+    for dir in [&session, &state] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let args = launch_args(&state);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = sandbox.run_in(&session, &args, &plan(Some(1)));
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "expired\n", "{}", describe(&output));
+    assert_eq!(outcome(&session)["status"], "expired");
+    assert_eq!(entries(&state), Vec::<PathBuf>::new());
 }
 
 #[test]

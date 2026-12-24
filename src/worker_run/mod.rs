@@ -1,12 +1,13 @@
 //! The hidden `--worker-run` branch point: a coyote started with these arguments runs one
 //! stage of a work task instead of the interactive client.
 
+mod launch;
 pub(crate) mod protocol;
 
 pub(crate) use protocol::is_worker_flag;
 
 use anyhow::{Result, bail};
-use protocol::{PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage};
+use protocol::{PROTOCOL_VERSION, WorkerRunInvocation};
 use std::ffi::OsString;
 
 const HEADLESS_FLAG: &str = "--headless";
@@ -51,12 +52,12 @@ pub(crate) fn split_worker_run_args(args: &[OsString]) -> Result<Option<WorkerRu
 /// Runs the selected stage and returns the line it prints on stdout. The probe prints
 /// the protocol version alone, for the host to compare with its own.
 pub(crate) fn run(invocation: &WorkerRunInvocation) -> Result<String> {
-    match invocation.stage {
-        WorkerRunStage::Probe => Ok(PROTOCOL_VERSION.to_string()),
-        WorkerRunStage::Launch | WorkerRunStage::Exec => bail!(
-            "This build of coyote cannot run the {} stage of a worker run.",
-            invocation.stage.as_str()
-        ),
+    match invocation {
+        WorkerRunInvocation::Probe => Ok(PROTOCOL_VERSION.to_string()),
+        WorkerRunInvocation::Launch(run) => launch::run(run),
+        WorkerRunInvocation::Exec(_) => {
+            bail!("This build of coyote cannot run the exec stage of a worker run.")
+        }
     }
 }
 
@@ -69,7 +70,7 @@ mod tests {
     use crate::runs::records::{self, RunMeta};
     use crate::runs::submit::{EnvBase, SubmitRequest};
     use crate::testing::TestConfigDirGuard;
-    use protocol::WorkerTaskId;
+    use protocol::{TaskRun, WorkerRunStage, WorkerTaskId};
     use serial_test::serial;
 
     const BOX: &str = "coyote-work-0123456789abcdef01234567";
@@ -85,11 +86,14 @@ mod tests {
     }
 
     fn invocation(stage: WorkerRunStage) -> WorkerRunInvocation {
-        let task_run = stage != WorkerRunStage::Probe;
-        WorkerRunInvocation {
-            stage,
-            task: task_run.then(|| WorkerTaskId::parse("t1").unwrap()),
-            isolation: task_run.then(|| Isolation::Box(WorkerBoxName::parse(BOX).unwrap())),
+        let run = || TaskRun {
+            task: WorkerTaskId::parse("t1").unwrap(),
+            isolation: Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+        };
+        match stage {
+            WorkerRunStage::Probe => WorkerRunInvocation::Probe,
+            WorkerRunStage::Launch => WorkerRunInvocation::Launch(run()),
+            WorkerRunStage::Exec => WorkerRunInvocation::Exec(run()),
         }
     }
 
@@ -167,19 +171,15 @@ mod tests {
     }
 
     #[test]
-    fn launch_and_exec_are_refused_by_name_in_this_build() {
-        for (stage, name) in [
-            (WorkerRunStage::Launch, "launch"),
-            (WorkerRunStage::Exec, "exec"),
-        ] {
-            let err = run(&invocation(stage)).unwrap_err().to_string();
-            assert!(
-                err.contains(&format!("cannot run the {name} stage")),
-                "{err}"
-            );
-        }
+    fn exec_is_refused_by_name_in_this_build() {
+        let err = run(&invocation(WorkerRunStage::Exec))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("cannot run the exec stage"), "{err}");
     }
 
+    /// Launch is left out of the run: it would read this process's stdin and write run
+    /// state into its cwd. `launch` covers it with a session dir of its own.
     #[test]
     fn a_queued_child_argv_reaches_the_arm_of_its_stage() {
         for stage in STAGES {
@@ -189,15 +189,16 @@ mod tests {
             ]
             .concat();
             let claimed = split_worker_run_args(&args).unwrap().unwrap();
-            let result = run(&claimed.invocation);
-            match stage {
-                WorkerRunStage::Probe => assert_eq!(result.unwrap(), "1"),
-                WorkerRunStage::Launch | WorkerRunStage::Exec => assert!(
-                    result
+            assert_eq!(claimed.invocation.stage(), stage);
+            match claimed.invocation {
+                WorkerRunInvocation::Probe => assert_eq!(run(&claimed.invocation).unwrap(), "1"),
+                WorkerRunInvocation::Exec(_) => assert!(
+                    run(&claimed.invocation)
                         .unwrap_err()
                         .to_string()
-                        .contains(&format!("the {} stage", stage.as_str()))
+                        .contains("the exec stage")
                 ),
+                WorkerRunInvocation::Launch(_) => {}
             }
         }
     }

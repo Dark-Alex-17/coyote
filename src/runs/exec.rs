@@ -48,9 +48,6 @@ pub(crate) fn is_run_child() -> bool {
 /// Writes `usage.json` for the run this process is the child of; any other
 /// process has no run to write it for.
 pub(crate) fn write_run_usage(stats: &RunStatsSnapshot) {
-    let Some(&id) = RUN_CHILD_OF.get() else {
-        return;
-    };
     let usage = RunUsage {
         turns: stats.model_calls,
         tool_calls: stats.tool_calls,
@@ -60,9 +57,19 @@ pub(crate) fn write_run_usage(stats: &RunStatsSnapshot) {
         cache_creation_input_tokens: stats.cache_creation_input_tokens,
         cost_usd: stats.total_cost_usd,
     };
-    if let Err(err) = records::write_usage(&RunsPaths::resolve(), id, &usage) {
-        error!("Failed to write the usage of run {id}: {err:#}");
+    if let Err(err) = write_child_usage(&usage) {
+        error!("{err:#}");
     }
+}
+
+/// Writes `usage` as the `usage.json` of the run this process is the child of, and does
+/// nothing in any other process.
+pub(crate) fn write_child_usage(usage: &RunUsage) -> Result<()> {
+    let Some(&id) = RUN_CHILD_OF.get() else {
+        return Ok(());
+    };
+    records::write_usage(&RunsPaths::resolve(), id, usage)
+        .with_context(|| format!("Failed to write the usage of run {id}"))
 }
 
 /// The `--runs-exec` process: runs the run named by `COYOTE_RUN_ID` and

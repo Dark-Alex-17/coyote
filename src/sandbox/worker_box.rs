@@ -19,7 +19,7 @@ use super::{
 };
 use crate::config::paths;
 use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName};
-use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage};
+use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation};
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -390,15 +390,10 @@ impl Sbx {
     }
 
     fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome> {
-        let invocation = WorkerRunInvocation {
-            stage: WorkerRunStage::Probe,
-            task: None,
-            isolation: None,
-        };
         let output = self.exec_inner(
             name,
             workspace,
-            &invocation.to_argv(),
+            &WorkerRunInvocation::Probe.to_argv(),
             &[],
             Some(PROBE_TIMEOUT),
         )?;

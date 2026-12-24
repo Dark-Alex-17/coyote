@@ -2,14 +2,6 @@
 //! identity, sending destination, thread, isolation kind) names the session, its worker
 //! box and its state directory, so none of them can drift from the others.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker run and sessions index use these types"
-    )
-)]
-
 use crate::mesh::envoy_sessions::key_of;
 use crate::mesh::mesh_cache_dir;
 
@@ -88,6 +80,10 @@ impl WorkSessionKey {
         &self.0
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the sessions index names sessions")
+    )]
     pub(crate) fn session_name(&self) -> String {
         format!("w-{}", self.0)
     }
@@ -97,6 +93,10 @@ impl WorkSessionKey {
         WorkerBoxName(format!("{WORKER_BOX_PREFIX}{}", self.0))
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker places local state")
+    )]
     pub(crate) fn state_dir(&self, cache_dir: &Path) -> PathBuf {
         mesh_cache_dir(cache_dir).join("work-state").join(&self.0)
     }
@@ -109,6 +109,10 @@ pub(crate) enum Isolation {
 }
 
 impl Isolation {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker keys sessions by isolation")
+    )]
     pub(crate) fn kind(&self) -> IsolationKind {
         match self {
             Self::Box(_) => IsolationKind::Box,

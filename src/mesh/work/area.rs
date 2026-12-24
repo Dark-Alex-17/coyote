@@ -7,8 +7,9 @@ use crate::mesh::fsio::read_capped_nofollow;
 use crate::mesh::redact_hashes;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_SEGMENTS, WirePath};
 use crate::mesh::work::isolation::WorkSessionKey;
+use crate::worker_run::protocol::WorkerTaskId;
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use rns_transport::hash::AddressHash;
 use std::fmt;
@@ -117,16 +118,13 @@ impl WorkArea {
         &self.session_dir
     }
 
-    pub(crate) fn inputs_dir(&self, task: &WirePath) -> Result<PathBuf> {
-        Ok(self.session_dir.join(INPUTS_DIR).join(task_segment(task)?))
+    pub(crate) fn inputs_dir(&self, task: &WorkerTaskId) -> PathBuf {
+        self.session_dir.join(INPUTS_DIR).join(task.as_segment())
     }
 
     /// A directory only: callers join the outcome file name onto it.
-    pub(crate) fn outcome_dir(&self, task: &WirePath) -> Result<PathBuf> {
-        Ok(self
-            .session_dir
-            .join(RUN_STATE_DIR)
-            .join(task_segment(task)?))
+    pub(crate) fn outcome_dir(&self, task: &WorkerTaskId) -> PathBuf {
+        self.session_dir.join(RUN_STATE_DIR).join(task.as_segment())
     }
 
     /// Whether `path`, taken RELATIVE TO THE SESSION DIR, lies in a reserved directory:
@@ -142,26 +140,9 @@ impl WorkArea {
             .is_some_and(is_reserved_name)
     }
 
-    /// `param` as a path relative to the session dir, refused when it is not a wire path,
-    /// lies in a reserved directory, or passes through a symlink that exists now. A tail
-    /// that does not exist yet is accepted, since a param may name a file the run creates.
-    /// Callers open the confined path no-follow at use.
+    /// `confine_in` this area's session dir.
     pub(crate) fn confine(&self, param: &str) -> Result<WirePath, InvalidParams> {
-        let wire = WirePath::parse(param).map_err(|_| InvalidParams)?;
-        if Self::is_reserved(&wire.to_relative_path()) {
-            return Err(InvalidParams);
-        }
-        let mut current = self.session_dir.clone();
-        for segment in wire.segments() {
-            current.push(segment);
-            match fs::symlink_metadata(&current) {
-                Ok(metadata) if metadata.file_type().is_symlink() => return Err(InvalidParams),
-                Ok(_) => {}
-                Err(err) if err.kind() == io::ErrorKind::NotFound => break,
-                Err(_) => return Err(InvalidParams),
-            }
-        }
-        Ok(wire)
+        confine_in(&self.session_dir, param)
     }
 
     /// The regular files under the session dir whose `/`-joined relative path matches one
@@ -170,8 +151,9 @@ impl WorkArea {
     /// broken profile is reported instead of silently collecting nothing.
     /// The walk visits at most `WALK_MAX_ENTRIES` entries and descends no deeper than the
     /// wire path segment limit.
-    /// It runs after the run has stopped, and a caller that opens a returned path again
-    /// opens it no-follow.
+    /// Call it only once the runs bridge reports the run finished or killed and, for a box
+    /// run, after `kill_in_box` and `stop`, so no process of the run can still swap a path.
+    /// A caller that opens a returned path again opens it no-follow.
     pub(crate) fn collect_outputs<'a>(
         &self,
         globs: impl IntoIterator<Item = &'a str>,
@@ -260,11 +242,26 @@ impl WorkArea {
     }
 }
 
-fn task_segment(task: &WirePath) -> Result<PathBuf> {
-    if task.segments().count() != 1 {
-        bail!("A task id names one directory, not a nested path");
+/// `param` as a path relative to `session_dir`, refused when it is not a wire path, lies
+/// in a reserved directory, or passes through a symlink that exists now. A tail that does
+/// not exist yet is accepted, since a param may name a file the run creates. Callers open
+/// the confined path no-follow at use.
+pub(crate) fn confine_in(session_dir: &Path, param: &str) -> Result<WirePath, InvalidParams> {
+    let wire = WirePath::parse(param).map_err(|_| InvalidParams)?;
+    if WorkArea::is_reserved(&wire.to_relative_path()) {
+        return Err(InvalidParams);
     }
-    Ok(task.to_relative_path())
+    let mut current = session_dir.to_path_buf();
+    for segment in wire.segments() {
+        current.push(segment);
+        match fs::symlink_metadata(&current) {
+            Ok(metadata) if metadata.file_type().is_symlink() => return Err(InvalidParams),
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => break,
+            Err(_) => return Err(InvalidParams),
+        }
+    }
+    Ok(wire)
 }
 
 fn compile<'a>(globs: impl IntoIterator<Item = &'a str>) -> Result<GlobSet> {
@@ -311,8 +308,8 @@ mod tests {
         area
     }
 
-    fn task(id: &str) -> WirePath {
-        WirePath::parse(id).unwrap()
+    fn task(id: &str) -> WorkerTaskId {
+        WorkerTaskId::parse(id).unwrap()
     }
 
     fn write(path: &Path, bytes: &[u8]) {
@@ -353,11 +350,11 @@ mod tests {
         assert_eq!(area.identity_dir(), identity);
         assert_eq!(area.session_dir(), session);
         assert_eq!(
-            area.inputs_dir(&task("abc123")).unwrap(),
+            area.inputs_dir(&task("abc123")),
             session.join("inputs").join("abc123")
         );
         assert_eq!(
-            area.outcome_dir(&task("abc123")).unwrap(),
+            area.outcome_dir(&task("abc123")),
             session.join(".coyote-work").join("abc123")
         );
     }
@@ -365,16 +362,8 @@ mod tests {
     #[test]
     fn the_outcome_dir_ends_with_the_task_id() {
         let tmp = TempDir::new("work-area-outcome");
-        let dir = area(&tmp).outcome_dir(&task("abc123")).unwrap();
+        let dir = area(&tmp).outcome_dir(&task("abc123"));
         assert_eq!(dir.file_name().unwrap(), "abc123");
-    }
-
-    #[test]
-    fn a_nested_task_id_is_refused() {
-        let tmp = TempDir::new("work-area-task-id");
-        let area = area(&tmp);
-        assert!(area.inputs_dir(&task("a/b")).is_err());
-        assert!(area.outcome_dir(&task("a/b")).is_err());
     }
 
     #[test]
@@ -466,7 +455,16 @@ mod tests {
         let area = area(&tmp);
         write(&area.session_dir().join("data").join("in.csv"), b"x");
         for param in ["data/in.csv", "data/new/out.csv", "fresh.txt"] {
-            assert_eq!(area.confine(param), Ok(task(param)), "{param}");
+            assert_eq!(
+                area.confine(param),
+                Ok(WirePath::parse(param).unwrap()),
+                "{param}"
+            );
+            assert_eq!(
+                confine_in(area.session_dir(), param),
+                area.confine(param),
+                "{param}"
+            );
         }
     }
 
