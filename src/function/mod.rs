@@ -2743,6 +2743,14 @@ impl ToolCall {
         let vision = ctx.current_model().supports_vision();
         let mut attachments: Vec<ImageAttachment> = vec![];
         let output = match cmd_name.as_str() {
+            // A tool the operator declared under a withheld prefix would otherwise reach
+            // the built-in handler that the prefix selects below.
+            _ if worker_run_exec() && is_withheld_from_worker_run(&cmd_name) => {
+                let error_msg = format!("Tool '{cmd_name}' is not available inside a worker run");
+                warn!("{error_msg}");
+                emit_tool_warning(ctx.ui.as_ref(), current_depth, &error_msg, &error_msg);
+                json!({"tool_call_error": error_msg})
+            }
             _ if cmd_name.starts_with(TODO_FUNCTION_PREFIX) => {
                 todo::handle_todo_tool(ctx, &cmd_name, &json_data).unwrap_or_else(|e| {
                     let error_msg = format!("Todo tool failed: {e}");
@@ -7247,6 +7255,40 @@ mod tests {
             error.contains("Unsupported MCP meta function 'mcp_bogus_fixture'"),
             "{error}"
         );
+    }
+
+    #[test]
+    #[serial]
+    fn eval_refuses_withheld_tools_inside_a_worker_run_before_their_handlers() {
+        let names = ["memory__operator_x", "rag__operator_x", "mesh__operator_x"];
+        let eval_all = |exec: bool| {
+            let _worker_run = user_interaction::WorkerRunGuard::set(exec);
+            let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+            for name in names {
+                ctx.tool_scope
+                    .functions
+                    .append_declaration(FunctionDeclaration {
+                        name: name.into(),
+                        description: String::new(),
+                        parameters: Default::default(),
+                        agent: false,
+                    });
+            }
+            names.map(|name| run_async(call_with_args(name, json!({})).eval(&mut ctx)).unwrap())
+        };
+
+        for (name, output) in names.iter().zip(eval_all(true)) {
+            assert_eq!(
+                output,
+                json!({"tool_call_error": format!("Tool '{name}' is not available inside a worker run")})
+            );
+        }
+        for output in eval_all(false) {
+            assert!(
+                !output.to_string().contains("inside a worker run"),
+                "{output}"
+            );
+        }
     }
 
     #[test]

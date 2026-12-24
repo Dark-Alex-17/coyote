@@ -4,7 +4,7 @@ use crate::hooks::{self, HookEvent};
 use crate::prompt::{NeedsHuman, PromptAction, PromptAnswer, PromptRequest, headless_reply};
 use crate::supervisor::escalation::{EscalationRequest, new_escalation_id};
 use crate::utils::{
-    ACP_SERVER, AbortSignal, HEADLESS, WORKER_RUN_EXEC, queue_acp_permission, wait_abort_signal,
+    ACP_SERVER, AbortSignal, HEADLESS, queue_acp_permission, wait_abort_signal, worker_run_exec,
 };
 
 use anyhow::{Result, anyhow, bail};
@@ -64,7 +64,7 @@ pub(crate) fn stop_if_worker_question_denied() -> Result<()> {
 /// The graph approval and input nodes' twin of the `WorkerDeny` route: under a worker
 /// run the question is recorded and the node fails instead of taking a default.
 pub(crate) fn deny_in_worker_run(question: &str) -> Result<()> {
-    if !WORKER_RUN_EXEC.load(Ordering::SeqCst) {
+    if !worker_run_exec() {
         return Ok(());
     }
     record_worker_denied_question(question);
@@ -246,7 +246,7 @@ impl UserInteractionRoute {
     /// with a default. ACP is checked before `HEADLESS` because an ACP server sets
     /// both and relays questions to its client instead of answering with defaults.
     pub(crate) fn at_depth(depth: usize) -> Self {
-        if WORKER_RUN_EXEC.load(Ordering::SeqCst) {
+        if worker_run_exec() {
             Self::WorkerDeny
         } else if ACP_SERVER.load(Ordering::SeqCst) {
             Self::Acp
@@ -347,7 +347,7 @@ impl WorkerRunGuard {
     pub(crate) fn set(exec: bool) -> Self {
         take_worker_denied_question();
         Self {
-            previous: WORKER_RUN_EXEC.swap(exec, Ordering::SeqCst),
+            previous: crate::utils::WORKER_RUN_EXEC.swap(exec, Ordering::SeqCst),
         }
     }
 }
@@ -355,7 +355,7 @@ impl WorkerRunGuard {
 #[cfg(test)]
 impl Drop for WorkerRunGuard {
     fn drop(&mut self) {
-        WORKER_RUN_EXEC.store(self.previous, Ordering::SeqCst);
+        crate::utils::WORKER_RUN_EXEC.store(self.previous, Ordering::SeqCst);
         take_worker_denied_question();
     }
 }

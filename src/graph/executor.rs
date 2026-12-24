@@ -4062,6 +4062,43 @@ nodes:
     }
 
     #[tokio::test]
+    #[serial]
+    async fn worker_run_denial_stops_the_frontier_before_the_next_node_runs() {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        crate::function::user_interaction::record_worker_denied_question("graph asks q4z");
+        let ws = TestWorkspace::new();
+        let ran = ws.dir.join("ran");
+        ws.write_script(
+            "first.sh",
+            &format!("#!/bin/bash\ntouch '{}'\necho '{{}}'\n", ran.display()),
+        );
+        let yaml = r#"
+name: worker_run_denial
+start: first
+nodes:
+  first:
+    type: script
+    script: first.sh
+    next: done
+  done:
+    type: end
+    output: "finished"
+"#;
+        let graph: Graph = serde_yaml::from_str(yaml).unwrap();
+
+        let err = GraphExecutor::new(graph, &ws.dir)
+            .execute(&mut make_ctx(), create_abort_signal())
+            .await
+            .unwrap_err();
+
+        assert!(
+            format!("{err:#}").contains("The worker run stopped"),
+            "{err:#}"
+        );
+        assert!(!ran.exists());
+    }
+
+    #[tokio::test]
     async fn execute_with_trace_records_one_step_per_node_and_the_final_state() {
         if !cmd_available("bash") {
             eprintln!("skipping: bash not available");

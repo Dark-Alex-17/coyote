@@ -2146,6 +2146,29 @@ nodes:
     }
 
     #[tokio::test]
+    #[serial]
+    async fn run_item_chain_stops_before_its_first_step_once_a_worker_run_denied_a_question() {
+        let _worker = crate::function::user_interaction::WorkerRunGuard::set(true);
+        crate::function::user_interaction::record_worker_denied_question("branch asks q4z");
+        let h = Harness::new(DOUBLER_GRAPH);
+        h.ws.write_py(
+            "doubler.py",
+            r#"print(json.dumps({"output": state["item"] * 2}))"#,
+        );
+        let mut state = item_state(json!(3));
+        let mut ctx = silent_ctx();
+
+        let chain = unwrap_err_chain(h.run("doubler", None, &mut state, &mut ctx).await);
+
+        assert!(
+            chain.contains("failed at node 'doubler' (step 1): The worker run stopped"),
+            "{chain}"
+        );
+        assert_eq!(state.state().loop_count("doubler"), 0);
+        assert!(state.state().get("output").is_none());
+    }
+
+    #[tokio::test]
     async fn run_item_chain_marks_identity_finished_on_success_without_arming_script_steps() {
         if !cmd_available("python3") {
             eprintln!("skipping: python3 not available");
