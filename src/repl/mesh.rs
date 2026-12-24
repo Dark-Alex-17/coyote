@@ -3683,9 +3683,9 @@ struct QuestionRow {
 }
 
 impl QuestionRow {
-    /// A question or message another session on this cache dir sent: its row reads as
-    /// one this node sent, with a line naming that session, since only it can collect a
-    /// question's reply or follow up on either.
+    /// A question, task or message another session on this cache dir sent: its row reads
+    /// as one this node sent, with a line naming that session, since only it can collect
+    /// a question's reply or a task's result, or follow up on a question or a message.
     fn other_session(
         record: &PendingRecord,
         name: String,
@@ -3693,10 +3693,16 @@ impl QuestionRow {
     ) -> Self {
         let mut row = Self::outbound(record, name);
         let line = match record.kind {
-            CorrelationKind::Ask | CorrelationKind::Task => {
+            CorrelationKind::Ask => {
                 format!(
                     "{} . {COLLECT_FROM_THAT_SESSION}",
                     asked_by(ASKED_LABEL, asker)
+                )
+            }
+            CorrelationKind::Task => {
+                format!(
+                    "{} . {COLLECT_FROM_THAT_SESSION}",
+                    asked_by(SENT_LABEL, asker)
                 )
             }
             CorrelationKind::Message => {
@@ -3720,9 +3726,11 @@ impl QuestionRow {
     fn outbound(record: &PendingRecord, name: String) -> Self {
         let state = match record.state {
             PendingState::Open if record.kind == CorrelationKind::Message => OUTBOUND_NO_REPLY_YET,
+            PendingState::Open if record.kind == CorrelationKind::Task => OUTBOUND_TASK_OPEN,
             PendingState::Open => OUTBOUND_OPEN,
             PendingState::Escalated => OUTBOUND_ESCALATED,
             PendingState::Accepted => OUTBOUND_ACCEPTED,
+            PendingState::Answered if record.kind == CorrelationKind::Task => OUTBOUND_TASK_RESULT,
             PendingState::Answered => AWAITING_THE_MODEL,
         };
         Self {
@@ -3783,8 +3791,10 @@ pub(crate) const COLLECT_FROM_THAT_SESSION: &str = "collect it from that session
 pub(crate) const FOLLOW_UP_FROM_THAT_SESSION: &str = "follow up from that session";
 pub(crate) const OUTBOUND_NO_REPLY_YET: &str = "no reply yet";
 pub(crate) const OUTBOUND_OPEN: &str = "open";
+pub(crate) const OUTBOUND_TASK_OPEN: &str = "task sent, not yet accepted";
 pub(crate) const OUTBOUND_ESCALATED: &str = "escalated: that session's user has been asked";
-pub(crate) const OUTBOUND_ACCEPTED: &str = "accepted, awaiting the result";
+pub(crate) const OUTBOUND_ACCEPTED: &str = "task accepted, awaiting the result";
+pub(crate) const OUTBOUND_TASK_RESULT: &str = "task result in, awaiting the model";
 pub(crate) const INBOUND_AWAITING: &str = "awaiting your answer";
 pub(crate) const ACCESS_REQUEST_STATE: &str = "access request";
 pub(crate) const ASKED_LABEL: &str = "asked";
@@ -8984,6 +8994,7 @@ mod tests {
                         text: "still routed".into(),
                         origin: Origin::Local,
                         model_note: None,
+                        progress: false,
                     }));
                     assert_eq!(idle.texts().as_slice(), ["still routed"]);
                     ctx.app
@@ -10195,6 +10206,13 @@ mod tests {
                                 ..record("m-temp-0001")
                             })
                             .unwrap();
+                        temp_slot
+                            .correlations()
+                            .open(PendingRecord {
+                                kind: CorrelationKind::Task,
+                                ..record("t-temp-0001")
+                            })
+                            .unwrap();
                         let gone_id = hex_lower(&[0x0d; 16]);
                         let lost_id = hex_lower(&[0x0e; 16]);
                         for (instance_id, id) in
@@ -10217,9 +10235,14 @@ mod tests {
                         let out = pending_out(&mut ctx, ".").await.unwrap();
 
                         assert!(out.contains("Asked by your sessions (3)"), "{out}");
+                        assert!(out.contains("Tasks by your sessions (1)"), "{out}");
                         assert!(out.contains("Sent by your sessions (1)"), "{out}");
                         assert!(
                             out.contains("sent by you / temp . follow up from that session"),
+                            "{out}"
+                        );
+                        assert!(
+                            out.contains("sent by you / temp . collect it from that session"),
                             "{out}"
                         );
                         for line in [
@@ -10249,6 +10272,15 @@ mod tests {
                         assert_eq!(
                             message,
                             "Message m-temp-0001 was sent by you / temp, not this session; only the session that sent it can follow up: run `.mesh messaging follow-up m-temp-0001 \"<text>\"` in session temp."
+                        );
+                        let task =
+                            out_of(&mut ctx, ".mesh messaging follow-up t-temp-0001 \"more\"")
+                                .await
+                                .unwrap_err()
+                                .to_string();
+                        assert_eq!(
+                            task,
+                            "Task t-temp-0001 was sent by you / temp, not this session; only the session that sent it can collect the result: collect it from session temp."
                         );
                         let gone = out_of(&mut ctx, ".mesh envoy answer q-gone-0001 \"main\"")
                             .await
@@ -10793,6 +10825,7 @@ mod tests {
                         text: "routed after on".into(),
                         origin: Origin::Local,
                         model_note: None,
+                        progress: false,
                     }));
                     assert!(
                         idle.texts().contains(&"routed after on".to_string()),

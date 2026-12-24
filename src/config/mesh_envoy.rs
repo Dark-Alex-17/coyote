@@ -1276,6 +1276,7 @@ impl EnvoyRunner {
                 origin: Origin::Peer(short(&message.source_identity).to_string()),
                 text: line,
                 model_note: None,
+                progress: false,
             },
             answer_command(&message.message_id),
         );
@@ -1338,6 +1339,7 @@ impl EnvoyRunner {
         );
         app.mesh.push_idle(IdleNotify {
             source: Source::Message,
+            progress: false,
             origin: Origin::Peer(short(&message.source_identity).to_string()),
             text: NoticeText::default()
                 .frame("the envoy could not tell ")
@@ -1454,6 +1456,7 @@ impl EnvoyRunner {
             };
             let line = IdleNotify {
                 source: Source::Message,
+                progress: false,
                 origin: Origin::Peer(short(&message.source_identity).to_string()),
                 text: NoticeText::default()
                     .frame("the envoy's reply to ")

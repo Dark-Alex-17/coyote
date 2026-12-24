@@ -59,13 +59,16 @@ pub(crate) enum Origin {
 
 /// One event for the driver. `text` is the human line; `model_note`, when present, is the
 /// same event for the model's transcript. The model note is boxed so a note handed back
-/// on overflow stays small.
+/// on overflow stays small. `progress` marks a worker's progress notice on a task of
+/// ours: unlike the other work lines it can repeat without bound, so the driver folds
+/// and rate-limits it like a message.
 #[derive(Debug)]
 pub(crate) struct IdleNotify {
     pub(crate) source: Source,
     pub(crate) text: NoticeText,
     pub(crate) origin: Origin,
     pub(crate) model_note: Option<Box<SystemNotification>>,
+    pub(crate) progress: bool,
 }
 
 impl IdleNotify {
@@ -76,6 +79,7 @@ impl IdleNotify {
             text,
             origin: Origin::Local,
             model_note: None,
+            progress: false,
         }
     }
 
@@ -86,6 +90,7 @@ impl IdleNotify {
             text,
             origin: Origin::Peer(peer),
             model_note: None,
+            progress: false,
         }
     }
 }

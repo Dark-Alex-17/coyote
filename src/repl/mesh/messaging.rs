@@ -1779,10 +1779,15 @@ fn asked_elsewhere(ctx: &RequestContext, id: &str, now: SystemTime) -> Option<an
         .into_iter()
         .find(|(ask, _)| ask.record.id == id)?;
     let (noun, verb, only) = match ask.record.kind {
-        CorrelationKind::Ask | CorrelationKind::Task => (
+        CorrelationKind::Ask => (
             "Question ",
             "asked",
             ", and only the session that asked it can collect the reply or follow up",
+        ),
+        CorrelationKind::Task => (
+            "Task ",
+            "sent",
+            "; only the session that sent it can collect the result",
         ),
         CorrelationKind::Message => (
             "Message ",
@@ -1791,12 +1796,15 @@ fn asked_elsewhere(ctx: &RequestContext, id: &str, now: SystemTime) -> Option<an
         ),
     };
     let head = NoticeText::default().frame(noun).peer(id);
-    let answer_there = |session: &str| {
-        NoticeText::default()
+    let answer_there = |session: &str| match ask.record.kind {
+        CorrelationKind::Task => NoticeText::default()
+            .frame("collect it from session ")
+            .peer(session),
+        CorrelationKind::Ask | CorrelationKind::Message => NoticeText::default()
             .frame("run `.mesh messaging follow-up ")
             .peer(id)
             .frame(" \"<text>\"` in session ")
-            .peer(session)
+            .peer(session),
     };
     let text = match &asker {
         Some(InstanceSession::Running(session)) => head
@@ -2195,7 +2203,8 @@ fn quoted_rows(label: &str, text: &str, width: usize) -> Vec<NoticeText> {
 /// that takes the place of another, and the refusal names how the entries clear. Peer
 /// names, ids and words are quoted as they stand; the header's hints follow the prefix.
 /// The asked list puts the messages its sessions sent in a section of their own after
-/// the questions, shown only when there is one, since a message has no reply to collect.
+/// the questions, shown only when there is one, since a message has no reply to collect;
+/// the tasks they sent get a section between the two the same way.
 pub(super) fn render_pending(
     list: PendingList,
     asked: &[QuestionRow],
@@ -2205,9 +2214,9 @@ pub(super) fn render_pending(
     width: usize,
     colour: bool,
 ) -> NoticeText {
-    let (questions, messages): (Vec<&QuestionRow>, Vec<&QuestionRow>) = asked
-        .iter()
-        .partition(|row| row.kind == CorrelationKind::Ask);
+    let of_kind = |kind: CorrelationKind| -> Vec<&QuestionRow> {
+        asked.iter().filter(|row| row.kind == kind).collect()
+    };
     let sections = [
         (
             PendingList::Escalated,
@@ -2227,14 +2236,21 @@ pub(super) fn render_pending(
             PendingList::Asked,
             PENDING_ASKED_TITLE,
             PENDING_ASKED_COMMANDS,
-            questions,
+            of_kind(CorrelationKind::Ask),
+            true,
+        ),
+        (
+            PendingList::Asked,
+            PENDING_TASKS_TITLE,
+            PENDING_TASKS_COMMANDS,
+            of_kind(CorrelationKind::Task),
             true,
         ),
         (
             PendingList::Asked,
             PENDING_SENT_TITLE,
             PENDING_SENT_COMMANDS,
-            messages,
+            of_kind(CorrelationKind::Message),
             true,
         ),
     ];
@@ -2292,6 +2308,8 @@ pub(crate) const PENDING_ACCESS_COMMANDS: &str =
     "grant: .mesh files grant <id> [--standing] . refuse: .mesh files refuse <id>";
 pub(crate) const PENDING_ASKED_TITLE: &str = "Asked by your sessions";
 pub(crate) const PENDING_ASKED_COMMANDS: &str = "collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"";
+pub(crate) const PENDING_TASKS_TITLE: &str = "Tasks by your sessions";
+pub(crate) const PENDING_TASKS_COMMANDS: &str = "collect: mesh__collect --id <id> (the model)";
 pub(crate) const PENDING_SENT_TITLE: &str = "Sent by your sessions";
 pub(crate) const PENDING_SENT_COMMANDS: &str =
     "follow up: .mesh messaging follow-up <id> \"<text>\"";

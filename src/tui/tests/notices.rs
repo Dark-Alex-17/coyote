@@ -8,10 +8,14 @@ use crate::config::notices::{
 use crate::config::{RunNotifications, RunsConfig};
 use crate::hooks::HookEvent;
 use crate::mesh::MeshSlot;
+use crate::mesh::Rfc3339;
 use crate::mesh::idle::{IdleNotify, Origin};
-use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
+use crate::mesh::message::{Disposition, PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage, PeerVia};
 use crate::mesh::notify::{
     NOTIFICATION_LINE_MAX_CHARS, NOTIFICATION_MAX_LINES, Notification, Source,
+};
+use crate::mesh::pending::{
+    CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord, PendingState,
 };
 use crate::runs::model::test_support::record;
 use crate::runs::model::{RunRecord, RunStatus};
@@ -72,6 +76,7 @@ fn escalate_through_the_slot(harness: &mut Harness, who: &str, question: &str) {
             origin: Origin::Peer("abababab".to_string()),
             text: escalation_line(who, question, "q-1"),
             model_note: None,
+            progress: false,
         },
         answer_command("q-1"),
     );
@@ -2878,4 +2883,98 @@ fn a_failed_run_toasts_in_the_failed_colour() {
     harness.render();
     let glyph = cell_at(&harness, 0, "✗ Run failed");
     assert_eq!(glyph.fg, harness.app.theme.notice_failed.fg.unwrap());
+}
+
+/// Task `t-1`, sent to the identity `peer_message` sends from.
+fn sent_task() -> PendingRecord {
+    let now = std::time::SystemTime::now();
+    PendingRecord {
+        version: PENDING_RECORD_VERSION,
+        id: "t-1".to_string(),
+        peer_destination: "cd".repeat(16),
+        peer_identity: "ab".repeat(16),
+        thread: "t-1".to_string(),
+        question: "run the tests".to_string(),
+        sent_at: Rfc3339::at(now),
+        timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
+        state: PendingState::Open,
+        reply: None,
+        kind: CorrelationKind::Task,
+    }
+}
+
+#[test]
+fn a_task_s_accepted_answered_and_failed_replies_file_work_notices() {
+    let mut harness = Harness::standalone(80, 24);
+    file_from_the_slot(&mut harness, |slot| {
+        for (id, disposition, fields) in [
+            ("r-1", Disposition::Accepted, None),
+            ("r-2", Disposition::Answered, None),
+            (
+                "r-3",
+                Disposition::Failed,
+                Some(serde_json::json!({ "work": { "failure": "truncated" } })),
+            ),
+        ] {
+            if disposition != Disposition::Answered {
+                slot.correlations().open(sent_task()).unwrap();
+            }
+            let mut reply = peer_message(PeerKind::Reply, "the result");
+            reply.message_id = id.to_string();
+            reply.in_reply_to = Some("t-1".to_string());
+            reply.disposition = Some(disposition);
+            reply.fields = fields;
+            slot.deliver_peer(reply);
+        }
+    });
+
+    let store = harness.app.notices.store();
+    let filed = store.newest_first();
+    assert_eq!(filed.len(), 3);
+    assert!(
+        filed
+            .iter()
+            .all(|notice| notice.source() == NoticeSource::Work)
+    );
+    assert!(
+        filed
+            .iter()
+            .all(|notice| notice.who() == "abababab / cdcdcdcd")
+    );
+    let summaries: Vec<&str> = filed.iter().map(|notice| notice.summary()).collect();
+    assert_eq!(
+        summaries,
+        [
+            "Reports task t-1 failed: truncated",
+            "Answered task t-1",
+            "Accepted task t-1 (fresh session)",
+        ]
+    );
+    assert_eq!(store.unread_needing_you(), 0);
+}
+
+#[test]
+fn a_work_notice_toasts_in_the_message_colour_and_keeps_its_glyph_under_no_color() {
+    let mut harness = Harness::standalone(80, 24);
+    file(
+        &mut harness,
+        NoticeSource::Work,
+        "Sam",
+        "Sam answered task t-1",
+    );
+    let frame = harness.draw();
+    assert!(row_text(&harness, 0).contains("⚙ Work"), "{frame}");
+    assert_eq!(cell_at(&harness, 0, "⚙ Work").fg, Color::Reset, "{frame}");
+
+    harness.app.set_no_color(false);
+    harness.render();
+    let theme = &harness.app.theme;
+    assert_eq!(
+        cell_at(&harness, 0, "⚙ Work").fg,
+        source_style(NoticeSource::Work, theme).fg.unwrap()
+    );
+    assert_eq!(
+        source_style(NoticeSource::Work, theme),
+        theme.notice_message
+    );
 }

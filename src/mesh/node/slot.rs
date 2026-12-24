@@ -1,4 +1,10 @@
 use super::*;
+use crate::mesh::notify::{
+    work_requester_accepted, work_requester_answered, work_requester_failed,
+    work_requester_progress, work_requester_refused,
+};
+use crate::mesh::people::WHO_MAX_CHARS;
+use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -1797,16 +1803,72 @@ impl MeshSlot {
 
     /// The inbox path: the message lands in the inbox, the model is told what arrived
     /// and what to call, and the person at the keyboard gets one line. The id in the
-    /// model's note is as `file_in_inbox` mints it.
+    /// model's note is as `file_in_inbox` mints it. A reply or progress notice about a
+    /// task this node sent gets the `[mesh:work]` line in place of the summary.
     fn deliver_to_inbox(&self, message: PeerMessage, answered: Option<Answered>) {
         let id8 = short(&message.source_identity).to_string();
+        let work = self.work_notice(&message, answered);
+        let progress = work.is_some() && answered.is_none();
         let text = self.file_in_inbox(message, answered);
-        let source = if answered.is_some() {
-            Source::Reply
-        } else {
-            Source::Message
+        let (source, text) = match work {
+            Some(work) => (Source::Work, work.text),
+            None if answered.is_some() => (Source::Reply, text),
+            None => (Source::Message, text),
         };
-        self.push_idle(IdleNotify::from_peer(source, id8, text));
+        self.push_idle(IdleNotify {
+            progress,
+            ..IdleNotify::from_peer(source, id8, text)
+        });
+    }
+
+    /// The work notice for `message` when it is the worker's accepted reply, result or
+    /// progress notice for a task this node sent. Progress is a plain message naming a
+    /// task still running, from the identity the task went to; it leaves the task as it
+    /// is. An escalated reply to a task is not work and keeps its reply line.
+    fn work_notice(
+        &self,
+        message: &PeerMessage,
+        answered: Option<Answered>,
+    ) -> Option<Notification> {
+        let task_id = message.in_reply_to.as_deref()?;
+        let worker = || {
+            self.who_of(message)
+                .and_then(|name| display_text(&name, WHO_MAX_CHARS))
+                .unwrap_or_else(|| short(&message.source_destination).to_string())
+        };
+        let fields = message.fields.as_ref().unwrap_or(&serde_json::Value::Null);
+        match answered {
+            Some(Answered::Accepted) => {
+                let accepted = AcceptedFields::read(fields);
+                Some(work_requester_accepted(
+                    &worker(),
+                    task_id,
+                    accepted.session,
+                    accepted.queue_position,
+                ))
+            }
+            Some(Answered::TaskResult) => Some(match message.disposition() {
+                Disposition::Failed => {
+                    work_requester_failed(&worker(), task_id, FailureReason::read(fields))
+                }
+                disposition @ (Disposition::Refused | Disposition::BudgetExhausted) => {
+                    let reason = fields
+                        .get("refusal")
+                        .and_then(serde_json::Value::as_str)
+                        .unwrap_or(disposition.wire_name());
+                    work_requester_refused(&worker(), task_id, reason)
+                }
+                _ => work_requester_answered(&worker(), task_id),
+            }),
+            Some(_) => None,
+            None => (message.kind == PeerKind::Message
+                && self
+                    .correlations
+                    .awaits_task_progress_from(task_id, &message.source_identity))
+            .then(|| {
+                work_requester_progress(&worker(), task_id, ProgressFields::read(fields).percent)
+            }),
+        }
     }
 
     /// The inbox path without its idle line: the message lands in the inbox and the
@@ -1834,7 +1896,7 @@ impl MeshSlot {
                 message.in_reply_to.clone().unwrap_or_default(),
                 CHECK_INBOX_NEXT_ACTION.to_string(),
             ),
-            (Some(Answered::Collectable), _) => {
+            (Some(Answered::Collectable | Answered::TaskResult), _) => {
                 let id = message.in_reply_to.clone().unwrap_or_default();
                 let next_action = collect_next_action(&id);
                 (MeshNoteEvent::Reply, id, next_action)

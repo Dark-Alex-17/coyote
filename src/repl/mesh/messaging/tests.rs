@@ -875,6 +875,50 @@ fn the_sent_listing_puts_open_messages_in_a_section_of_their_own() {
     assert!(!sent.contains("collect"), "{text}");
 }
 
+#[test]
+fn the_sent_listing_puts_tasks_in_a_section_of_their_own_worded_as_tasks() {
+    let task = |id: &str, state: PendingState| {
+        let mut record = correlation(id, state).record;
+        record.kind = CorrelationKind::Task;
+        QuestionRow::outbound(&record, "bob".to_string())
+    };
+    let asked = [
+        asked_row("q1", PendingState::Open),
+        task("t1", PendingState::Open),
+        task("t2", PendingState::Accepted),
+        task("t3", PendingState::Answered),
+    ];
+    let text = render_pending(
+        PendingList::Asked,
+        &asked,
+        &[],
+        &[],
+        pending_now(),
+        80,
+        false,
+    )
+    .plain();
+    let lines: Vec<&str> = text.lines().collect();
+    assert_eq!(
+        lines,
+        [
+            "Asked by your sessions (1)  collect: mesh__collect --id <id> (the model) . follow up: .mesh messaging follow-up <id> \"<text>\"",
+            "  1. -> bob (abababab) 3m ago . open . id q1",
+            "     \"what now?\"",
+            "Tasks by your sessions (3)  collect: mesh__collect --id <id> (the model)",
+            "  1. -> bob (abababab) 3m ago . task sent, not yet accepted . id t1",
+            "     \"what now?\"",
+            "  2. -> bob (abababab) 3m ago . task accepted, awaiting the result . id t2",
+            "     \"what now?\"",
+            "  3. -> bob (abababab) 3m ago . task result in, awaiting the model . id t3",
+            "     \"what now?\"",
+            "`.mesh messaging help` says what the states of a question mean.",
+        ],
+        "{text}"
+    );
+    assert!(!text.contains("Sent by your sessions"), "{text}");
+}
+
 /// A peer's row shows what is left of `PENDING_TTL`, in the header's coarsest unit;
 /// one that has run out reads `0s`, never a negative or a missing span, and a stamp
 /// that does not parse carries no span.
