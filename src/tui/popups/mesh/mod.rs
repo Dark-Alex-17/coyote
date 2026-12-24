@@ -1772,7 +1772,7 @@ mod tests {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
-                tab != Tab::Inbox,
+                tab != Tab::Inbox && tab != Tab::Sent,
                 "{tab:?}"
             );
         }
