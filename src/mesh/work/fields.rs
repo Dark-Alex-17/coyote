@@ -743,17 +743,57 @@ mod tests {
         assert_eq!(listed.check(&json!("")), Err(ParamViolation::NotAllowed));
     }
 
+    /// The run protocol is the one part of `crate::worker_run` the work module may name.
+    fn reaches_outside_the_protocol(line: &str) -> bool {
+        const PROTOCOL: &str = "crate::worker_run::protocol";
+        let mut rest = String::new();
+        let mut tail = line;
+        while let Some(at) = tail.find(PROTOCOL) {
+            let after = &tail[at + PROTOCOL.len()..];
+            let whole_name = !after.starts_with(|c: char| c.is_alphanumeric() || c == '_');
+            let keep = if whole_name { at } else { at + PROTOCOL.len() };
+            rest.push_str(&tail[..keep]);
+            rest.push(' ');
+            tail = after;
+        }
+        rest.push_str(tail);
+        ["crate::runs", "crate::sandbox", "crate::worker"]
+            .iter()
+            .any(|needle| rest.contains(needle))
+    }
+
+    #[test]
+    fn only_the_run_protocol_is_exempt_from_the_reach_check() {
+        for allowed in [
+            "use crate::worker_run::protocol::{RunPlan};",
+            "use crate::worker_run::protocol;",
+            "let v = crate::worker_run::protocol::PROTOCOL_VERSION;",
+        ] {
+            assert!(!reaches_outside_the_protocol(allowed), "{allowed}");
+        }
+        for refused in [
+            "use crate::worker_run::launch;",
+            "use crate::worker::runs_bridge;",
+            "crate::worker;",
+            "crate::runs::x",
+            "crate::sandbox::x",
+            "use crate::worker_run::protocolx;",
+            "use crate::worker_run::protocol::Step; use crate::worker_run::launch;",
+        ] {
+            assert!(reaches_outside_the_protocol(refused), "{refused}");
+        }
+    }
+
     #[test]
     fn the_work_module_never_reaches_into_runs_sandbox_or_worker() {
         let work = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("src")
             .join("mesh")
             .join("work");
-        let forbidden = ["crate::runs", "crate::sandbox", "crate::worker"];
         let mut hits = Vec::new();
         for path in source_scan::rust_files(&[&work]) {
             for (index, line) in source_scan::production_code(&path).iter().enumerate() {
-                if forbidden.iter().any(|needle| line.contains(needle)) {
+                if reaches_outside_the_protocol(line) {
                     hits.push(format!(
                         "{}:{}",
                         source_scan::crate_relative(&path),
