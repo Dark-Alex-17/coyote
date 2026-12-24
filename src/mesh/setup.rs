@@ -83,13 +83,13 @@ pub(crate) enum NextStep {
     InstallService { command: &'static str },
     /// The mesh is on and the running node keeps its old connection until it rejoins.
     ApplyWithOffOn,
-    /// Hand-off to the public-node flow, which the caller runs or words; it has no text
+    /// Continues in the public-node flow, which the caller runs or words; it has no text
     /// here.
     FindWiderNetwork,
 }
 
 impl NextStep {
-    /// The step as one message, `None` for the hand-off.
+    /// The step as one message, `None` when the step carries no wording of its own.
     pub(crate) fn text(&self) -> Option<String> {
         match self {
             Self::InstallService { command } => Some(format!("{SERVICE_NOT_RUNNING}\n  {command}")),
@@ -564,7 +564,7 @@ mod tests {
     }
 
     #[test]
-    fn reaching_the_wider_network_is_a_hand_off_without_text() {
+    fn reaching_the_wider_network_is_a_step_without_text() {
         let answers = SetupAnswers {
             reach_wider_network: true,
             ..answers()
