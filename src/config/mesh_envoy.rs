@@ -41,6 +41,7 @@ use crate::mesh::pending::{
     validate_steer,
 };
 use crate::mesh::snapshot::TurnState;
+use crate::mesh::steering::review::{self, note_steer_settled};
 use crate::mesh::steering::{Policy, SteerHandle};
 use crate::mesh::{
     CappedText, MeshSlot, Rfc3339, age_text, canonical_hash, capped_peer_text, display_text,
@@ -1551,7 +1552,18 @@ impl EnvoyRunner {
         };
         if let Some(closed) = closed {
             match unsent.as_mut() {
-                None => closed.settle(),
+                None => {
+                    if let Some(answer) = human_answer.as_deref() {
+                        note_steer_settled(
+                            &app.mesh,
+                            closed.record(),
+                            closed.by(),
+                            answer,
+                            review::Disposition::Answered,
+                        );
+                    }
+                    closed.settle();
+                }
                 Some((_, logged)) => {
                     let kept = closed.put_back(&app.mesh, anyhow::Error::msg(logged.clone()));
                     *logged = format!("{kept:#}");
@@ -5853,6 +5865,147 @@ mod tests {
         runner.stop().await;
         link.close(&app).await;
         source.remove_dir();
+    }
+
+    #[cfg(unix)]
+    fn review_records(app: &AppState) -> Vec<review::ReviewRecord> {
+        let runtime = app.mesh.get().unwrap();
+        let now = SystemTime::now();
+        review::ReviewStore::open(runtime.cache_dir(), &runtime.current_instance_id(), now)
+            .and_then(|store| store.list(now))
+            .unwrap()
+    }
+
+    /// A held steer whose hold lapses and whose run then ends in the envoy's own words
+    /// is settled without a review record: only the owner's or the model's answer files one.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_steer_settled_in_the_envoy_s_own_words_files_nothing() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-own-words");
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = steering_link("envoy-steer-own-words", &app, None).await;
+        publish_steering(&app, TurnState::idle_now(), true);
+        let release = Arc::new(AtomicBool::new(false));
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            own_words_after_hold_drive(Arc::clone(&release)),
+        );
+        runner.attach();
+        let id = "live-steer-own";
+        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        wait_until("the run to hold the steer", || runner.holds(id)).await;
+        if let Some(run) = runner.current.lock().as_mut() {
+            run.held.take();
+        }
+        release.store(true, Ordering::SeqCst);
+        wait_until("the peer to hear the run's words", || {
+            link.heard_for(id).len() >= 2
+        })
+        .await;
+        runner.stop().await;
+
+        let heard = link.heard_for(id);
+        assert_eq!(heard[1].content, "the envoy's own words", "{heard:?}");
+        assert_eq!(review_records(&app), []);
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    /// The owner's answer to a held steer that cannot reach the peer leaves the steer
+    /// open and logs nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_held_steer_answer_that_is_not_sent_is_not_logged() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-unsent");
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = steering_link("envoy-steer-unsent", &app, None).await;
+        publish_steering(&app, TurnState::idle_now(), true);
+        let idle = RecordingIdleSink::attach(&app);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| value["answer"].as_str().unwrap_or("?").to_string()),
+        );
+        runner.attach();
+        let id = "live-steer-unsent";
+        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        wait_until("the run to hold the steer", || runner.holds(id)).await;
+        app.mesh
+            .get()
+            .unwrap()
+            .trust()
+            .untrust_destination(app.mesh.as_ref(), &link.to, false)
+            .unwrap();
+
+        assert!(hand_answer(&runner, id, "yes"));
+        wait_until("the unsent reply to be reported", || {
+            idle.has("could not be sent")
+        })
+        .await;
+        runner.stop().await;
+
+        assert!(store.get(id).unwrap().unwrap().steer.is_some());
+        assert_eq!(review_records(&app), []);
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    /// The answer handed to a held steer and sent to the peer is logged once, under the
+    /// steer's handle and as answered by whoever closed it.
+    #[cfg(unix)]
+    async fn a_sent_held_steer_answer_is_logged(tag: &str, by: Closer) {
+        let _cfg = TestConfigDirGuard::new(tag);
+        let (source, _source) = stub_envoy_source();
+        let app = app_holding_for(30);
+        let link = steering_link(tag, &app, None).await;
+        publish_steering(&app, TurnState::idle_now(), true);
+        let store = app.mesh.inbound_store().expect("install opens the store");
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| value["answer"].as_str().unwrap_or("?").to_string()),
+        );
+        runner.attach();
+        let id = "live-steer-sent";
+        app.mesh.deliver_peer(link.ask(id, "tidy the module"));
+        wait_until("the run to hold the steer", || runner.holds(id)).await;
+        let handle = store.get(id).unwrap().unwrap().steer.unwrap().handle;
+
+        let closed = app.mesh.close_inbound(id, by).unwrap();
+        assert!(runner.answer_closed(closed, "yes, tidy it").is_ok());
+        wait_until("the steer to be logged", || !review_records(&app).is_empty()).await;
+        runner.stop().await;
+
+        let heard = link.heard_for(id);
+        assert!(heard.iter().any(|m| m.content == "yes, tidy it"), "{heard:?}");
+        let records = review_records(&app);
+        assert_eq!(records.len(), 1, "{records:?}");
+        assert_eq!(records[0].handle, handle);
+        assert_eq!(records[0].answered_by, review::AnsweredBy::from(by));
+        assert_eq!(records[0].disposition, review::Disposition::Answered);
+        assert_eq!(records[0].answer, "yes, tidy it");
+
+        link.close(&app).await;
+        source.remove_dir();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_the_owner_s_sent_answer_to_a_held_steer_is_logged() {
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-owner", Closer::Owner).await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_the_model_s_sent_answer_to_a_held_steer_is_logged() {
+        a_sent_held_steer_answer_is_logged("envoy-steer-sent-model", Closer::Model).await;
     }
 
     /// A steer is held for only while an answer could come inside the hold: never while

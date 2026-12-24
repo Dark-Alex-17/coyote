@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::steering::review::{self, note_steer_settled};
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
@@ -1563,7 +1564,12 @@ impl MeshSlot {
             Ok(outcome) => outcome,
             Err(err) => return Err(closed.put_back(self, err)),
         };
-        self.record_human_reply(record, text, reply_kind);
+        let settled = match reply_kind {
+            HumanReply::Answered => review::Disposition::Answered,
+            HumanReply::Declined => review::Disposition::Declined,
+        };
+        note_steer_settled(self, record, closed.by(), text, settled);
+        self.record_human_reply(record, text, reply_kind, closed.by());
         self.remember_human_answer(record, &reply.content);
         closed.settle();
         Ok(outcome)
@@ -1615,17 +1621,19 @@ impl MeshSlot {
         }
     }
 
-    /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record` went to the peer with
-    /// no live run. The reply lands in the inbox, minted like the envoy's and carrying
-    /// the disposition of `reply_kind`, so the model reads what the peer heard, and
-    /// marked as this node's own like the envoy's; one note supersedes the "wait for
-    /// `.mesh envoy answer`" one and the person at the keyboard gets one line saying what they
-    /// did.
+    /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record`, or the model's
+    /// answer to a steer, went to the peer with no live run. The reply lands in the inbox,
+    /// minted like the envoy's and carrying the disposition of `reply_kind`, so the model
+    /// reads what the peer heard, and marked as this node's own like the envoy's; one note
+    /// supersedes the "wait for `.mesh envoy answer`" one and the person at the keyboard
+    /// gets one line saying what they did. An answer `by` the model gets no note, since
+    /// the model wrote it, and its line says the model answered.
     pub(super) fn record_human_reply(
         &self,
         record: &InboundRecord,
         text: &str,
         reply_kind: HumanReply,
+        by: Closer,
     ) {
         let reply = self.own_reply(
             &record.peer_destination,
@@ -1642,12 +1650,19 @@ impl MeshSlot {
                     .frame("you declined the question from ")
                     .peer(who.as_str())
                     .frame(hash),
-                "the human declined via `.mesh envoy dismiss`; nothing to do",
+                Some("the human declined via `.mesh envoy dismiss`; nothing to do"),
             ),
             HumanReply::Answered => {
+                let (lead, note) = match by {
+                    Closer::Model => ("your model answered ", None),
+                    Closer::Owner | Closer::Envoy => (
+                        "you answered ",
+                        Some("the human answered via `.mesh envoy answer`; nothing to do"),
+                    ),
+                };
                 let line = |words: String| {
                     NoticeText::default()
-                        .frame("you answered ")
+                        .frame(lead)
                         .peer(who.as_str())
                         .frame(format!("{hash}: "))
                         .peer(words)
@@ -1659,20 +1674,19 @@ impl MeshSlot {
                         .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
                         .with_full(line(reply.capped_words(usize::MAX).text));
                 }
-                (
-                    text,
-                    "the human answered via `.mesh envoy answer`; nothing to do",
-                )
+                (text, note)
             }
         };
         self.file_own_reply(reply, None);
-        self.model_notes.push(mesh_notification(
-            MeshNoteEvent::Message.as_str(),
-            &format!("peer:{}", short(&record.peer_destination)),
-            "mesh",
-            true,
-            note.to_string(),
-        ));
+        if let Some(note) = note {
+            self.model_notes.push(mesh_notification(
+                MeshNoteEvent::Message.as_str(),
+                &format!("peer:{}", short(&record.peer_destination)),
+                "mesh",
+                true,
+                note.to_string(),
+            ));
+        }
         self.push_idle(IdleNotify::from_peer(
             Source::Message,
             short(&record.peer_identity).to_string(),

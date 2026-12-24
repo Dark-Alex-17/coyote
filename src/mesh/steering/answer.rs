@@ -1,11 +1,20 @@
 //! The `mesh__answer_steer` tool declaration and handler.
 
+use super::SteerHandle;
 use crate::function::mesh::MESH_FUNCTION_PREFIX;
 use crate::function::{FunctionDeclaration, JsonSchema};
+use crate::mesh::display_text;
+use crate::mesh::message::PEER_CONTENT_MAX_CHARS;
+use crate::mesh::node::{Closer, MeshSlot};
 
 use indexmap::IndexMap;
+use serde_json::{Value, json};
+use std::time::SystemTime;
 
-pub(super) fn name() -> String {
+const NOT_OPEN: &str = "That is not the handle of an open steer, so nothing was sent. Pass the handle exactly as it was handed to you; a steer that was answered or has expired, or whose sender may no longer steer this session, is closed.";
+const NO_ANSWER: &str = "'answer' is required, so nothing was sent.";
+
+pub(crate) fn name() -> String {
     format!("{MESH_FUNCTION_PREFIX}answer_steer")
 }
 
@@ -43,6 +52,59 @@ pub(crate) fn declaration() -> FunctionDeclaration {
     }
 }
 
+/// Sends `answer` as this session's reply to the steer `steer` names, closing it as the
+/// model. Only a handle `open_steers` lists now is answered, so a malformed or forged
+/// handle, a question that is no steer, and a steer that was closed, has expired or
+/// whose sender may no longer steer are all refused alike and send nothing. The owner's
+/// line and the review entry come from the reply path, as for an owner's answer.
+pub(crate) async fn handle(slot: &MeshSlot, args: &Value) -> Value {
+    // The parse error quotes the raw argument, which a peer may have steered the model
+    // into writing, so it is dropped.
+    let handle = args
+        .get("steer")
+        .and_then(Value::as_str)
+        .and_then(|text| SteerHandle::parse(text.trim()).ok())
+        .filter(|handle| {
+            slot.open_steers(SystemTime::now())
+                .iter()
+                .any(|open| open.handle == *handle)
+        });
+    let Some(handle) = handle else {
+        return refusal(NOT_OPEN);
+    };
+    let Some(answer) = args
+        .get("answer")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|answer| !answer.is_empty())
+    else {
+        return refusal(NO_ANSWER);
+    };
+    answer_open(slot, &handle, answer).await
+}
+
+/// Answers the steer under `handle`, which was open when looked up; a closer that got
+/// there since wins, and the model is told who.
+async fn answer_open(slot: &MeshSlot, handle: &SteerHandle, answer: &str) -> Value {
+    let id = handle.correlation_id();
+    match slot.answer_inbound_as(id, answer, Closer::Model).await {
+        Ok(()) => json!({
+            "status": "replied",
+            "message": "Your answer goes to the session that proposed the steer as this session's reply, and the user is told.",
+        }),
+        // The id is the peer's, and a failure quotes it as it stands, so the whole
+        // message is cleaned and capped before the model reads it.
+        Err(err) => {
+            let message = format!("{:#}", err.into_error(id, Closer::Model));
+            refusal(&display_text(&message, PEER_CONTENT_MAX_CHARS).unwrap_or_default())
+        }
+    }
+}
+
+fn refusal(message: &str) -> Value {
+    json!({"status": "error", "message": message})
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -62,5 +124,333 @@ mod tests {
             assert_eq!(schema.type_value.as_deref(), Some("string"));
         }
         assert!(!declaration.description.contains(".mesh"));
+    }
+
+    #[cfg(unix)]
+    mod live {
+        use super::*;
+        use crate::config::create_test_ctx;
+        use crate::function::mesh::handle_mesh_tool;
+        use crate::mesh::Rfc3339;
+        use crate::mesh::idle::IdleSink;
+        use crate::mesh::message::{Disposition, PeerBody};
+        use crate::mesh::node::HUMAN_DECLINED;
+        use crate::mesh::pending::{
+            EscalationClass, InboundRecord, PENDING_TTL, SteerMark, SteerProposal,
+        };
+        use crate::mesh::steering::review::ReviewStore;
+        use crate::mesh::test_support::{
+            PeerStub, RecordingIdleSink, StartedRuntime, snapshot_fixture, started_runtime_on_with,
+        };
+        use crate::mesh::trust::TrustOptions;
+        use crate::repl::mesh::run_captured;
+        use crate::utils::create_abort_signal;
+        use rns_transport::iface::tcp_server::TcpServer;
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        /// A node opted in to steering and installed in `slot`, trusting the returned stub
+        /// and granting it steering, with a snapshot published that takes steers.
+        async fn steering_peer(slot: &Arc<MeshSlot>, tag: &str) -> (PeerStub, StartedRuntime) {
+            let stub =
+                PeerStub::listen(&format!("{tag}-stub"), TcpServer::DEFAULT_CLIENT_MTU).await;
+            let started = started_runtime_on_with(tag, stub.port(), |config| {
+                config.steering.enabled = true;
+            })
+            .await;
+            let runtime = started.runtime.clone();
+            slot.install(runtime.clone()).unwrap();
+            stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+            stub.announce(Some("Stub")).await;
+            let to = stub.destination_hex();
+            stub.wait_to_be_filed(&runtime.peers(), &to).await;
+            runtime
+                .trust()
+                .trust_destination(
+                    slot.as_ref(),
+                    &to,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap();
+            stub.wait_until_reachable(&runtime).await;
+            runtime
+                .trust()
+                .grant_steering(&stub.identity_hex(), None, SystemTime::now())
+                .unwrap();
+            let mut snapshot = snapshot_fixture();
+            snapshot.steering.switch_on = true;
+            snapshot.steering.capable = true;
+            slot.publish(snapshot);
+            (stub, started)
+        }
+
+        fn steer_handle(stub: &PeerStub, id: &str) -> SteerHandle {
+            SteerHandle::mint(&stub.identity_hex(), &stub.destination_hex(), id).unwrap()
+        }
+
+        fn steer(stub: &PeerStub, id: &str, received: SystemTime) -> InboundRecord {
+            InboundRecord {
+                id: id.to_string(),
+                peer_identity: stub.identity_hex(),
+                peer_destination: stub.destination_hex(),
+                received_at: Rfc3339::at(received),
+                class: EscalationClass::Proposal,
+                steer: Some(SteerMark {
+                    handle: steer_handle(stub, id),
+                    proposal: SteerProposal {
+                        title: None,
+                        content: format!("the proposal of {id}"),
+                        fields: None,
+                        parts: Vec::new(),
+                        files_withheld: 0,
+                    },
+                    turn_begun: false,
+                }),
+                ..InboundRecord::fixture()
+            }
+        }
+
+        async fn answer_steer(slot: &MeshSlot, steer: Value, answer: &str) -> Value {
+            handle(slot, &json!({"steer": steer, "answer": answer})).await
+        }
+
+        async fn stop(slot: &MeshSlot, stub: PeerStub, started: StartedRuntime) {
+            assert!(slot.stop().await.unwrap());
+            stub.stop().await;
+            started.relay_handle.abort();
+        }
+
+        /// The model's answer goes out as the owner's would, and the owner's answer and
+        /// dismissal of a steer are logged beside it, each under who settled it.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_steering_log_lists_model_and_owner_answers_and_an_owner_decline() {
+            let mut ctx = create_test_ctx();
+            let slot = Arc::clone(&ctx.app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-log").await;
+            let idle = RecordingIdleSink::new(true);
+            slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            for id in ["s1", "s2", "s3"] {
+                store.upsert(steer(&stub, id, now), now).unwrap();
+            }
+
+            let replied = handle_mesh_tool(
+                &mut ctx,
+                &name(),
+                &json!({"steer": steer_handle(&stub, "s1").to_string(), "answer": "the same words"}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(replied["status"], "replied", "{replied}");
+            slot.answer_inbound("s2", "the same words").await.unwrap();
+            slot.dismiss_inbound("s3", false).await.unwrap();
+
+            let seen = stub.seen();
+            assert_eq!(seen.len(), 3, "{seen:?}");
+            assert_eq!(seen[0].in_reply_to.as_deref(), Some("s1"));
+            assert_eq!(seen[0].disposition, Some(Disposition::Answered));
+            let without_ids = |body: &PeerBody| PeerBody {
+                id: String::new(),
+                in_reply_to: None,
+                timestamp: None,
+                ..body.clone()
+            };
+            assert_eq!(without_ids(&seen[0]), without_ids(&seen[1]));
+            assert!(store.list(SystemTime::now()).unwrap().is_empty());
+
+            let lines: Vec<String> = idle.notes().iter().map(|note| note.text.plain()).collect();
+            assert_eq!(lines.len(), 3, "{lines:?}");
+            assert!(lines[0].starts_with("your model answered "), "{lines:?}");
+            assert!(lines[0].ends_with(": the same words"), "{lines:?}");
+            assert!(lines[1].starts_with("you answered "), "{lines:?}");
+
+            let review = ReviewStore::new(
+                started.runtime.cache_dir(),
+                &started.runtime.current_instance_id(),
+            );
+            let filed = review
+                .find(&steer_handle(&stub, "s1"), SystemTime::now())
+                .unwrap()
+                .unwrap();
+            assert_eq!(filed.answer, "the same words");
+            assert_eq!(filed.question, "the proposal of s1");
+
+            let (out, result) =
+                run_captured(&mut ctx, create_abort_signal(), Some("steering log")).await;
+            result.unwrap();
+            let settled: Vec<&str> = out
+                .lines()
+                .map(str::trim)
+                .filter(|line| line.starts_with("answered by") || line.starts_with("declined by"))
+                .collect();
+            assert_eq!(
+                settled,
+                [
+                    "answered by your model: the same words".to_string(),
+                    "answered by you: the same words".to_string(),
+                    format!("declined by you: {HUMAN_DECLINED}"),
+                ],
+                "{out}"
+            );
+
+            stop(&slot, stub, started).await;
+        }
+
+        /// A malformed or forged handle, a question that is no steer, an expired steer,
+        /// a missing answer and a sender whose grant was revoked are refused, and nothing
+        /// is sent or closed. The raw argument is never quoted back.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn what_is_not_an_open_steer_is_refused_and_sends_nothing() {
+            let ctx = create_test_ctx();
+            let slot = Arc::clone(&ctx.app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-refused").await;
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            let question = InboundRecord {
+                id: "q1".to_string(),
+                peer_identity: stub.identity_hex(),
+                peer_destination: stub.destination_hex(),
+                received_at: Rfc3339::at(now),
+                ..InboundRecord::fixture()
+            };
+            store.upsert(question, now).unwrap();
+            let old = now - PENDING_TTL - Duration::from_secs(60);
+            store.upsert(steer(&stub, "s-old", old), old).unwrap();
+            let raw = format!("steer:\u{1b}[31m{}", "x".repeat(10_000));
+            let forged =
+                SteerHandle::mint(&"ee".repeat(16), &stub.destination_hex(), "s1").unwrap();
+            let not_open = json!({"status": "error", "message": NOT_OPEN});
+
+            for steer_arg in [
+                json!(raw),
+                json!(42),
+                json!(steer_handle(&stub, "q1").to_string()),
+                json!(forged.to_string()),
+                json!(steer_handle(&stub, "s-old").to_string()),
+            ] {
+                let refused = answer_steer(&slot, steer_arg.clone(), "yes").await;
+                assert_eq!(refused, not_open, "{steer_arg}");
+            }
+            let s1 = json!(steer_handle(&stub, "s1").to_string());
+            assert_eq!(
+                answer_steer(&slot, s1.clone(), "  ").await,
+                json!({"status": "error", "message": NO_ANSWER})
+            );
+            started
+                .runtime
+                .trust()
+                .revoke_steering(&stub.identity_hex())
+                .unwrap();
+            assert_eq!(answer_steer(&slot, s1, "yes").await, not_open);
+
+            assert!(stub.seen().is_empty());
+            assert!(store.get("s1").unwrap().is_some());
+            assert!(store.get("q1").unwrap().is_some());
+            stop(&slot, stub, started).await;
+        }
+
+        /// A steer the owner answered is no longer open to the model, and one the owner
+        /// answers after the model found it open tells the model the user answered
+        /// first; the owner answering after the model is told the model answered first.
+        /// Two answers from the model at once send one reply.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_answered_first_by_either_closer_takes_one_reply() {
+            let ctx = create_test_ctx();
+            let slot = Arc::clone(&ctx.app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-race").await;
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            for id in ["by-owner", "between", "by-model", "raced"] {
+                store.upsert(steer(&stub, id, now), now).unwrap();
+            }
+
+            slot.answer_inbound("by-owner", "yes").await.unwrap();
+            let lost = answer_steer(
+                &slot,
+                json!(steer_handle(&stub, "by-owner").to_string()),
+                "no",
+            )
+            .await;
+            assert_eq!(lost, json!({"status": "error", "message": NOT_OPEN}));
+
+            let between = steer_handle(&stub, "between");
+            assert!(
+                slot.open_steers(SystemTime::now())
+                    .iter()
+                    .any(|open| open.handle == between)
+            );
+            slot.answer_inbound("between", "yes").await.unwrap();
+            assert_eq!(
+                answer_open(&slot, &between, "no").await,
+                json!({
+                    "status": "error",
+                    "message": "`between` was already answered by your user, so nothing more was sent.",
+                })
+            );
+
+            let replied = answer_steer(
+                &slot,
+                json!(steer_handle(&stub, "by-model").to_string()),
+                "no",
+            )
+            .await;
+            assert_eq!(replied["status"], "replied", "{replied}");
+            let owner_lost = slot.answer_inbound("by-model", "yes").await.unwrap_err();
+            assert_eq!(
+                owner_lost.to_string(),
+                "`by-model` was already answered by your model, so nothing more was sent."
+            );
+
+            let raced = json!({"steer": steer_handle(&stub, "raced").to_string(), "answer": "go"});
+            let (first, second) = tokio::join!(handle(&slot, &raced), handle(&slot, &raced));
+            let mut statuses = [first["status"].clone(), second["status"].clone()];
+            statuses.sort_by_key(Value::to_string);
+            assert_eq!(statuses, [json!("error"), json!("replied")]);
+
+            let replies: Vec<String> = stub
+                .seen()
+                .into_iter()
+                .filter_map(|body| body.in_reply_to)
+                .collect();
+            assert_eq!(replies, ["by-owner", "between", "by-model", "raced"]);
+            stop(&slot, stub, started).await;
+        }
+
+        /// The peer's id is quoted in the model's loss message with its escape sequence
+        /// stripped.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_lost_answer_quotes_the_peer_s_id_cleaned() {
+            let ctx = create_test_ctx();
+            let slot = Arc::clone(&ctx.app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-escaped-id").await;
+            let store = slot.inbound_store().unwrap();
+            let id = "q\u{1b}[31m-1";
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, id, now), now).unwrap();
+
+            let handle = steer_handle(&stub, id);
+            assert!(
+                slot.open_steers(SystemTime::now())
+                    .iter()
+                    .any(|open| open.handle == handle)
+            );
+            slot.answer_inbound(id, "yes").await.unwrap();
+            let lost = answer_open(&slot, &handle, "no").await;
+
+            assert_eq!(
+                lost,
+                json!({
+                    "status": "error",
+                    "message": "`q-1` was already answered by your user, so nothing more was sent.",
+                })
+            );
+            assert!(!lost["message"].as_str().unwrap().chars().any(char::is_control));
+            let replies = stub.seen();
+            assert_eq!(replies.len(), 1, "{replies:?}");
+            stop(&slot, stub, started).await;
+        }
     }
 }
