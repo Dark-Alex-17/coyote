@@ -8,6 +8,7 @@ mod help;
 mod messaging;
 mod output;
 mod people;
+mod task;
 mod work;
 
 pub(crate) use access::*;
@@ -20,6 +21,7 @@ pub(crate) use output::*;
 pub(crate) use people::*;
 
 use args::*;
+use task::*;
 use work::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
@@ -176,6 +178,9 @@ enum Verb {
     WorkProfiles,
     WorkQueue,
     WorkCancel,
+    TaskSend,
+    TaskCancel,
+    TaskList,
     ConfigShow,
     ConfigRotateIdentity,
 }
@@ -205,6 +210,10 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "work",
         summary: "Let other users' sessions run tasks on this machine, and see and cancel what is queued",
+    },
+    GroupSpec {
+        name: "task",
+        summary: "Send tasks to other users' workers, follow them and cancel them",
     },
     GroupSpec {
         name: "config",
@@ -728,6 +737,42 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         note: Some("The worker stops it and the session that sent it hears it was cancelled."),
     },
     VerbSpec {
+        group: "task",
+        verb: "send",
+        id: Verb::TaskSend,
+        usage: ".mesh task send <session> \"text\" [--profile <name>] [--param key=value] [--file <path>] [--expires-in <secs>] [--thread <id>] [--yes]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Send a task to a session whose worker takes work from you, checked against its last status card",
+        note: Some(
+            "It shows where the task goes and asks first; `.mesh task list` follows it. `--param` and `--file` may be given more than once, and a param the card describes is typed and checked before anything is sent.",
+        ),
+    },
+    VerbSpec {
+        group: "task",
+        verb: "cancel",
+        id: Verb::TaskCancel,
+        usage: ".mesh task cancel <task id> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
+        summary: "Ask the worker running a task you sent to stop it",
+        note: Some(
+            "Only a task this session sent that is still sent or accepted can be cancelled, and the cancel goes to the session the task went to. The task stays listed until its result arrives.",
+        ),
+    },
+    VerbSpec {
+        group: "task",
+        verb: "list",
+        id: Verb::TaskList,
+        usage: ".mesh task list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the tasks this session sent, with their worker, profile, state and last notice",
+        note: Some(
+            "A task reads sent until its worker accepts it, then accepted, then answered or failed once its result arrives; `.mesh task cancel <task id>` stops one.",
+        ),
+    },
+    VerbSpec {
         group: "config",
         verb: "show",
         id: Verb::ConfigShow,
@@ -890,6 +935,9 @@ async fn run_verb(
         Verb::WorkProfiles => work_profiles(ctx, rest),
         Verb::WorkQueue => work_queue(ctx, rest).await,
         Verb::WorkCancel => work_cancel(ctx, rest),
+        Verb::TaskSend => task_send(ctx, &abort_signal, rest).await,
+        Verb::TaskCancel => task_cancel(ctx, rest).await,
+        Verb::TaskList => task_list(ctx, rest),
         Verb::ConfigShow => {
             parse_args(rest, &[], "config", "show")?;
             show_config(ctx);
@@ -5355,7 +5403,7 @@ mod tests {
 
             /// The verbs read through `parse_mutation_args` and every flag each accepts,
             /// refused-with-teaching ones included.
-            const ACCEPTED: [(&str, &str, &[&str]); 17] = [
+            const ACCEPTED: [(&str, &str, &[&str]); 18] = [
                 (
                     "messaging",
                     "inbox",
@@ -5435,6 +5483,7 @@ mod tests {
                 ),
                 ("work", "revoke", &["--yes"]),
                 ("work", "cancel", &["--yes"]),
+                ("task", "cancel", &["--yes"]),
             ];
 
             /// `files grant` reads its flags after the request id.
@@ -5843,6 +5892,70 @@ mod tests {
                 ];
                 for (line, expected) in cases {
                     assert_eq!(err_of(&mut ctx, &line), expected, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+        }
+
+        mod task_verbs {
+            use super::*;
+
+            #[test]
+            #[serial]
+            fn every_task_verb_is_refused_while_the_mesh_is_off() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for line in [
+                    ".mesh task send ab12cd34 \"say hi\"",
+                    ".mesh task send ab12cd34 \"say hi\" --param repo=coyote --yes",
+                    ".mesh task cancel t0001abc",
+                    ".mesh task cancel t0001abc --yes",
+                    ".mesh task list",
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), MESH_OFF, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn a_malformed_task_argument_is_a_usage_error_naming_the_fix() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let send = render_verb_help("task", "send");
+                let cancel = render_verb_help("task", "cancel");
+                let cases = [
+                    (
+                        ".mesh task send",
+                        format!(
+                            "Name the session to send the task to, then its text in quotes. {send}"
+                        ),
+                    ),
+                    (
+                        ".mesh task send ab12cd34 \"x\" --param repo",
+                        format!(
+                            "`--param` takes key=value, such as `--param repo=coyote`; 'repo' is not one. {send}"
+                        ),
+                    ),
+                    (
+                        ".mesh task cancel",
+                        format!(
+                            "Name the task to cancel by its id; `.mesh task list` lists them. {cancel}"
+                        ),
+                    ),
+                    (
+                        ".mesh task cancel t0001abc t0002abc",
+                        format!("Unexpected 't0002abc'. {cancel}"),
+                    ),
+                    (
+                        ".mesh task list --yes",
+                        format!("Unexpected '--yes'. {}", render_verb_help("task", "list")),
+                    ),
+                ];
+                for (line, expected) in cases {
+                    assert_eq!(err_of(&mut ctx, line), expected, "{line}");
                 }
                 assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
             }
@@ -7592,15 +7705,15 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "c0423e7e8f17eba51e36c5b39d41702701eccc5fed9e16aa062d317d7664562f",
+                "ca80d6d020a6d0b5deda95489f6814c52fbd86af56f57d03789676b5408c593e",
             ),
             (
                 "--help",
-                "c0423e7e8f17eba51e36c5b39d41702701eccc5fed9e16aa062d317d7664562f",
+                "ca80d6d020a6d0b5deda95489f6814c52fbd86af56f57d03789676b5408c593e",
             ),
             (
                 "help",
-                "c0423e7e8f17eba51e36c5b39d41702701eccc5fed9e16aa062d317d7664562f",
+                "ca80d6d020a6d0b5deda95489f6814c52fbd86af56f57d03789676b5408c593e",
             ),
             (
                 "people",
@@ -7697,6 +7810,22 @@ mod tests {
             (
                 "help work",
                 "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
+            ),
+            (
+                "task",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
+            ),
+            (
+                "task help",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
+            ),
+            (
+                "task --help",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
+            ),
+            (
+                "help task",
+                "3fc5fe1c862a0a3c826eb1189c8a48898c8b79114f63dcab2ed0283419c74f6c",
             ),
             (
                 "config",
@@ -7881,6 +8010,18 @@ mod tests {
             (
                 "work cancel --help",
                 "d0a441623767d761e75f73d86010373f1934347f5080d4f2031584d2ac6360d2",
+            ),
+            (
+                "task send --help",
+                "7a862cf1638b83df803a0eb92e1c27f8f3dc3086e94588e1f20f682036b7b7e1",
+            ),
+            (
+                "task cancel --help",
+                "1f68ca0f3f2fa76c1bd8be345c64dee7138b2d819e961ab3d7d8bc5c0efd528d",
+            ),
+            (
+                "task list --help",
+                "4d1f6ea9e3c6add3a91d6b9cd9db1725a6a6cffafa9a76db6262ea00f03e9227",
             ),
             (
                 "config show --help",
@@ -34774,6 +34915,269 @@ mod tests {
                         "{:?}",
                         &out[before..]
                     );
+                }
+            }
+
+            mod task_verbs_live {
+                use super::*;
+                use crate::mesh::card::build_card;
+                use crate::mesh::message::RawPeerMessage;
+                use crate::mesh::test_support::raw_message;
+                use crate::mesh::work::card::WorkOffer;
+                use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
+                use serde_json::{Value, json};
+                use std::time::UNIX_EPOCH;
+
+                fn remember_card(fx: &PeerFixture, caps: &[&str], work: Option<WorkOffer>) {
+                    let caps: Vec<String> = caps.iter().map(|cap| cap.to_string()).collect();
+                    let mut card =
+                        build_card(None, None, None, None, None, &caps, SystemTime::now());
+                    card.caps = caps;
+                    card.work = work;
+                    fx.started
+                        .runtime
+                        .card_memory()
+                        .remember_card(&fx.stub.destination_hex(), card);
+                }
+
+                /// A `coding` profile taking a required `repo` and a whole-number `depth`.
+                fn coding_offer() -> WorkOffer {
+                    let param = |name: &str, kind, required| ParamDescriptor {
+                        name: name.to_string(),
+                        kind,
+                        required,
+                        max_chars: None,
+                        values: None,
+                        pattern: false,
+                    };
+                    WorkOffer {
+                        profiles: vec![ProfileDescriptor {
+                            name: "coding".to_string(),
+                            default: true,
+                            params: Some(vec![
+                                param("repo", ParamType::Str, true),
+                                param("depth", ParamType::Uint, false),
+                            ]),
+                        }],
+                    }
+                }
+
+                fn reply_from_stub(
+                    fx: &PeerFixture,
+                    task_id: &str,
+                    disposition: Disposition,
+                    fields: Option<Value>,
+                ) {
+                    fx.ctx.app.mesh.deliver_peer(PeerMessage::new(RawPeerMessage {
+                        source_identity: fx.stub.identity_hex(),
+                        source_destination: fx.stub.destination_hex(),
+                        disposition: Some(disposition),
+                        fields,
+                        ..raw_message(PeerKind::Reply, &format!("r-{disposition:?}"), Some(task_id))
+                    }));
+                }
+
+                fn task_ids(fx: &PeerFixture) -> Vec<String> {
+                    fx.ctx
+                        .app
+                        .mesh
+                        .correlations()
+                        .list()
+                        .into_iter()
+                        .filter(|correlation| correlation.record.kind == CorrelationKind::Task)
+                        .map(|correlation| correlation.record.id)
+                        .collect()
+                }
+
+                async fn state_of(fx: &mut PeerFixture, id: &str) -> String {
+                    let listed = out_of(&mut fx.ctx, ".mesh task list").await.unwrap();
+                    table_rows(&listed)
+                        .into_iter()
+                        .find(|row| row[0] == id)
+                        .unwrap_or_else(|| panic!("no {id} row in {listed}"))[3]
+                        .clone()
+                }
+
+                /// A task to a session whose card lists `work` carries the profile, the
+                /// params typed by the card and the expiry, and the list follows it from
+                /// sent through accepted to answered, or to failed on a refusal.
+                #[test]
+                #[serial]
+                fn a_task_goes_out_with_its_work_fields_and_is_listed_as_replies_arrive() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-send");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-send").await;
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        let to = fx.stub.destination_hex();
+                        let before = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .unwrap()
+                            .as_secs();
+
+                        let out = out_of(
+                            &mut fx.ctx,
+                            &format!(
+                                ".mesh task send {to} \"fix the build\" --profile coding --param repo=coyote --param depth=3 --expires-in 60 --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 1, "{seen:?}");
+                        assert_eq!(seen[0].kind, PeerKind::Task);
+                        assert_eq!(seen[0].content, "fix the build");
+                        let work = &seen[0].fields.as_ref().unwrap()["work"];
+                        assert_eq!(work["profile"], json!("coding"));
+                        assert_eq!(work["params"], json!({"repo": "coyote", "depth": 3}));
+                        let expires = work["expires_at_secs"].as_u64().unwrap();
+                        assert!(
+                            (before + 60..=before + 70).contains(&expires),
+                            "{expires}"
+                        );
+                        let ids = task_ids(&fx);
+                        assert_eq!(ids.len(), 1, "{ids:?}");
+                        let id = ids[0].clone();
+                        assert!(out.contains(&format!("Task {id}: ")), "{out}");
+
+                        assert_eq!(state_of(&mut fx, &id).await, "sent");
+                        reply_from_stub(&fx, &id, Disposition::Accepted, None);
+                        assert_eq!(state_of(&mut fx, &id).await, "accepted");
+                        reply_from_stub(&fx, &id, Disposition::Answered, None);
+                        assert_eq!(state_of(&mut fx, &id).await, "answered");
+
+                        out_of(
+                            &mut fx.ctx,
+                            &format!(".mesh task send {to} \"review it\" --param repo=coyote --yes"),
+                        )
+                        .await
+                        .unwrap();
+                        let refused = task_ids(&fx)
+                            .into_iter()
+                            .find(|other| *other != id)
+                            .unwrap();
+                        reply_from_stub(
+                            &fx,
+                            &refused,
+                            Disposition::Refused,
+                            Some(json!({"refusal": "invalid_params"})),
+                        );
+                        assert_eq!(state_of(&mut fx, &refused).await, "failed");
+                        let listed = out_of(&mut fx.ctx, ".mesh task list").await.unwrap();
+                        assert!(listed.contains("refused: invalid_params"), "{listed}");
+                        fx.stop().await;
+                    });
+                }
+
+                /// Without the `work` cap on the last card, or with a param the card's
+                /// descriptor refuses, the task is refused on the line and nothing is
+                /// sent or opened.
+                #[test]
+                #[serial]
+                fn a_task_the_card_rules_out_is_refused_locally_and_nothing_is_sent() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-refused");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-refused").await;
+                        let to = fx.stub.destination_hex();
+                        let line = format!(".mesh task send {to} \"fix it\" --param depth=deep --yes");
+                        let no_cap = format!(
+                            "{}'s last status card does not list `work`, or no card from it is known, so it is not known to take tasks from you; nothing was sent. `.mesh people status {to}` fetches its card.",
+                            with_hash(&fx.who(), &to)
+                        );
+
+                        assert_eq!(refusal(&mut fx.ctx, &line).await, no_cap);
+                        remember_card(&fx, &["message"], Some(coding_offer()));
+                        assert_eq!(refusal(&mut fx.ctx, &line).await, no_cap);
+                        remember_card(&fx, &["message", "work"], Some(coding_offer()));
+                        assert_eq!(
+                            refusal(
+                                &mut fx.ctx,
+                                &format!(".mesh task send {to} \"fix it\" --param repo=coyote --param depth=deep --yes")
+                            )
+                            .await,
+                            "The task was not sent: param \"depth\" must be a whole number of at least 0."
+                        );
+
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        assert!(task_ids(&fx).is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// A cancel goes only for a task this session holds still sent or
+                /// accepted, to the session it went to, as a message on the task with
+                /// `fields.work.cancel`; an unknown, escalated or finished task is
+                /// refused unsent.
+                #[test]
+                #[serial]
+                fn a_task_cancel_goes_only_for_a_held_open_task_to_its_session() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-task-cancel");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-task-cancel").await;
+                        remember_card(&fx, &["work"], None);
+                        let to = fx.stub.destination_hex();
+                        let unheld = |id: &str| {
+                            format!(
+                                "No task {id} that this session sent is still sent or accepted, so there is nothing to cancel; `.mesh task list` lists the tasks."
+                            )
+                        };
+
+                        assert_eq!(
+                            refusal(&mut fx.ctx, ".mesh task cancel t0001abc --yes").await,
+                            unheld("t0001abc")
+                        );
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+
+                        out_of(&mut fx.ctx, &format!(".mesh task send {to} \"say hi\" --yes"))
+                            .await
+                            .unwrap();
+                        let id = task_ids(&fx).remove(0);
+                        reply_from_stub(&fx, &id, Disposition::Accepted, None);
+                        out_of(&mut fx.ctx, &format!(".mesh task cancel {id} --yes"))
+                            .await
+                            .unwrap();
+                        let seen = fx.stub.seen();
+                        assert_eq!(seen.len(), 2, "{seen:?}");
+                        assert_eq!(seen[1].kind, PeerKind::Message);
+                        assert_eq!(seen[1].in_reply_to.as_deref(), Some(id.as_str()));
+                        assert_eq!(seen[1].content, "cancel");
+                        assert_eq!(seen[1].fields, Some(json!({"work": {"cancel": true}})));
+
+                        reply_from_stub(
+                            &fx,
+                            &id,
+                            Disposition::Failed,
+                            Some(json!({"work": {"failure": "cancelled"}})),
+                        );
+                        assert_eq!(
+                            refusal(&mut fx.ctx, &format!(".mesh task cancel {id} --yes")).await,
+                            unheld(&id)
+                        );
+                        assert_eq!(fx.stub.seen().len(), 2);
+
+                        out_of(&mut fx.ctx, &format!(".mesh task send {to} \"ask me\" --yes"))
+                            .await
+                            .unwrap();
+                        let asked = task_ids(&fx)
+                            .into_iter()
+                            .find(|task| *task != id)
+                            .unwrap();
+                        reply_from_stub(&fx, &asked, Disposition::Escalated, None);
+                        assert_eq!(state_of(&mut fx, &asked).await, "escalated");
+                        assert_eq!(
+                            refusal(&mut fx.ctx, &format!(".mesh task cancel {asked} --yes"))
+                                .await,
+                            unheld(&asked)
+                        );
+                        assert_eq!(fx.stub.seen().len(), 3);
+                        fx.stop().await;
+                    });
                 }
             }
 

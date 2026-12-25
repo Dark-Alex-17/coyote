@@ -8617,14 +8617,52 @@ mod with_a_node {
         live.stub.stop().await;
     }
 
+    /// Holds a correlation `id` of `kind` in `state` for a task sent to `destination`
+    /// under the stub's identity.
+    fn hold_correlation(
+        live: &TrustedStub,
+        id: &str,
+        destination: &str,
+        kind: CorrelationKind,
+        state: PendingState,
+    ) {
+        let now = SystemTime::now();
+        live.ctx
+            .app
+            .mesh
+            .correlations()
+            .open(PendingRecord {
+                version: PENDING_RECORD_VERSION,
+                id: id.to_string(),
+                peer_destination: destination.to_string(),
+                peer_identity: live.stub.identity_hex(),
+                thread: id.to_string(),
+                question: "fix the build".into(),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
+                state,
+                reply: None,
+                kind,
+            })
+            .unwrap();
+    }
+
     /// A cancel goes on the wire as a `message` on the task with `fields.work.cancel`,
-    /// worded "cancel" when the caller gives no text, opens nothing, and is refused
+    /// worded "cancel" when the caller gives no text, opens nothing new, and is refused
     /// without the task's id.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
     async fn send_kind_cancel_puts_a_cancel_notice_on_the_task_on_the_wire() {
         let mut live = trusted_stub("mesh-tool-send-cancel").await;
         let send = format!("{MESH_FUNCTION_PREFIX}send");
+        let to = live.to.clone();
+        hold_correlation(
+            &live,
+            "t-9",
+            &to,
+            CorrelationKind::Task,
+            PendingState::Open,
+        );
 
         let refused = handle_mesh_tool(
             &mut live.ctx,
@@ -8676,11 +8714,81 @@ mod with_a_node {
             assert_eq!(body.content, text);
             assert_eq!(body.fields, Some(json!({"work": {"cancel": true}})));
         }
-        assert!(
-            live.ctx.app.mesh.correlations().list().is_empty(),
-            "a cancel opens no correlation"
+        let held: Vec<String> = live
+            .ctx
+            .app
+            .mesh
+            .correlations()
+            .list()
+            .into_iter()
+            .map(|correlation| correlation.record.id)
+            .collect();
+        assert_eq!(held, ["t-9"], "a cancel opens no correlation");
+
+        assert!(live.ctx.app.mesh.stop().await.unwrap());
+        live.stub.stop().await;
+    }
+
+    /// A cancel names only a task this session holds still sent or accepted, and goes
+    /// only where that task went: an unknown id, a question's id, a finished task and a
+    /// `to` that is not the task's session are each refused with nothing sent.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn send_kind_cancel_is_refused_for_a_task_this_session_does_not_hold_open() {
+        let mut live = trusted_stub("mesh-tool-send-cancel-unheld").await;
+        let send = format!("{MESH_FUNCTION_PREFIX}send");
+        let to = live.to.clone();
+        let elsewhere = hex_lower(&[0xab; 16]);
+        hold_correlation(&live, "q-1", &to, CorrelationKind::Ask, PendingState::Open);
+        hold_correlation(
+            &live,
+            "t-done",
+            &to,
+            CorrelationKind::Task,
+            PendingState::Answered,
+        );
+        hold_correlation(
+            &live,
+            "t-away",
+            &elsewhere,
+            CorrelationKind::Task,
+            PendingState::Accepted,
         );
 
+        for id in ["t-none", "q-1", "t-done"] {
+            let refused = handle_mesh_tool(
+                &mut live.ctx,
+                &send,
+                &json!({"to": to, "kind": "cancel", "in_reply_to": id}),
+            )
+            .await
+            .unwrap();
+            assert_eq!(refused["kind"], "invalid_work", "{id}: {refused}");
+            let message = refused["message"].as_str().unwrap();
+            assert!(
+                message.contains(&format!(
+                    "in_reply_to \"{id}\" names no task this session sent that is still sent or accepted"
+                )),
+                "{id}: {refused}"
+            );
+        }
+
+        let misdirected = handle_mesh_tool(
+            &mut live.ctx,
+            &send,
+            &json!({"to": to, "kind": "cancel", "in_reply_to": "t-away"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(misdirected["kind"], "invalid_work", "{misdirected}");
+        assert!(
+            misdirected["message"].as_str().unwrap().contains(&format!(
+                "task \"t-away\" went to {elsewhere}, not to {to}; send its cancel with that session as `to`"
+            )),
+            "{misdirected}"
+        );
+
+        assert!(live.stub.seen().is_empty(), "{:?}", live.stub.seen());
         assert!(live.ctx.app.mesh.stop().await.unwrap());
         live.stub.stop().await;
     }

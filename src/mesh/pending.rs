@@ -1282,6 +1282,18 @@ impl Correlations {
         })
     }
 
+    /// Correlation `id` when it is a task this node sent that is still open or accepted:
+    /// the only task a cancel may name, sent only to its `peer_destination`.
+    pub(crate) fn open_task(&self, id: &str) -> Option<Correlation> {
+        self.get(id).filter(|correlation| {
+            correlation.record.kind == CorrelationKind::Task
+                && matches!(
+                    correlation.record.state,
+                    PendingState::Open | PendingState::Accepted
+                )
+        })
+    }
+
     /// Whether any correlation in flight was opened in `thread`, which makes it a thread
     /// this node may continue.
     pub(crate) fn knows_thread(&self, thread: &str) -> bool {

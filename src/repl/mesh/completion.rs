@@ -3,7 +3,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
 use crate::mesh::idle::plural;
 use crate::mesh::knocks::KnockRecord;
-use crate::mesh::pending::{InboundKind, InboundRecord};
+use crate::mesh::pending::{CorrelationKind, InboundKind, InboundRecord, PendingState};
 use crate::mesh::people::UNNAMED;
 use crate::mesh::shares::GLOB_METACHARACTERS;
 use crate::mesh::trust::{
@@ -65,6 +65,8 @@ mod mesh_path {
     pub(super) const WORK_REVOKE: (&str, &str) = ("work", "revoke");
     pub(super) const WORK_GRANTS: (&str, &str) = ("work", "grants");
     pub(super) const WORK_QUEUE: (&str, &str) = ("work", "queue");
+    pub(super) const TASK_SEND: (&str, &str) = ("task", "send");
+    pub(super) const TASK_CANCEL: (&str, &str) = ("task", "cancel");
     pub(super) const CONFIG_ROTATE_IDENTITY: (&str, &str) = ("config", "rotate-identity");
 
     #[cfg(test)]
@@ -102,6 +104,8 @@ mod mesh_path {
         WORK_REVOKE,
         WORK_GRANTS,
         WORK_QUEUE,
+        TASK_SEND,
+        TASK_CANCEL,
         CONFIG_ROTATE_IDENTITY,
     ];
 }
@@ -940,9 +944,11 @@ impl RequestContext {
             (mesh_path::SESSION, [_]) => map_completion_values(vec!["name "]),
             (mesh_path::SESSION, ["name", _]) => self.mesh_completion_sessions(),
             (mesh_path::SESSION, ["name", _, _]) => map_completion_values(vec!["--clear"]),
-            (mesh_path::PEOPLE_STATUS, [_]) | (mesh_path::MESSAGING_SEND, ["--yes", _]) => {
+            (mesh_path::PEOPLE_STATUS | mesh_path::TASK_SEND, [_])
+            | (mesh_path::MESSAGING_SEND, ["--yes", _]) => {
                 self.mesh_completion_destinations(DestinationFilter::TrustedAndHeard)
             }
+            (mesh_path::TASK_CANCEL, [_]) => self.mesh_completion_open_tasks(),
             (mesh_path::MESSAGING_SEND, [_]) => {
                 let mut values =
                     self.mesh_completion_destinations(DestinationFilter::TrustedAndHeard);
@@ -1116,6 +1122,37 @@ impl RequestContext {
             .correlations()
             .list()
             .into_iter()
+            .map(|correlation| {
+                let record = correlation.record;
+                let description = self.describe_question(
+                    now,
+                    &record.id,
+                    &record.peer_destination,
+                    &record.peer_identity,
+                    &record.sent_at,
+                    &record.question,
+                );
+                (record.id, Some(description))
+            })
+            .collect()
+    }
+
+    /// Ids for `.mesh task cancel <TAB>`: the tasks this session sent that are still
+    /// sent or accepted, each a `describe_question` row.
+    fn mesh_completion_open_tasks(&self) -> Vec<(String, Option<String>)> {
+        let now = SystemTime::now();
+        self.app
+            .mesh
+            .correlations()
+            .list()
+            .into_iter()
+            .filter(|correlation| {
+                correlation.record.kind == CorrelationKind::Task
+                    && matches!(
+                        correlation.record.state,
+                        PendingState::Open | PendingState::Accepted
+                    )
+            })
             .map(|correlation| {
                 let record = correlation.record;
                 let description = self.describe_question(

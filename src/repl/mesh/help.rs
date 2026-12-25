@@ -218,6 +218,28 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "A task waiting for its turn, or one handed to its run.",
             ),
         ],
+        "task" => &[
+            (
+                "task",
+                "Work you send another user's worker; its result comes back to this session.",
+            ),
+            (
+                "worker",
+                "What runs tasks for a user who granted you work; a session's status card lists `work` when it takes yours.",
+            ),
+            (
+                "profile / param",
+                "The kind of task you ask for and the values it takes, as the worker's card describes them.",
+            ),
+            (
+                "sent / accepted",
+                "Waiting for the worker to take the task on, or taken on and running.",
+            ),
+            (
+                "answered / failed",
+                "The result arrived; failed means the worker reported a failure, refused the task or was over its budget.",
+            ),
+        ],
         "config" => &[
             (
                 "settings",
@@ -256,6 +278,9 @@ fn group_under_the_hood(group: &str) -> &'static str {
         }
         "work" => {
             "Under the hood: a work grant is kept beside the identity it covers in your trust list, mesh/trust.yaml, and the worker (`coyote --worker`) reads it for every task; each task runs in the runs queue, in a run group named after the identity whose limit is the grant's concurrency."
+        }
+        "task" => {
+            "Under the hood: a task is a mesh message of kind task whose fields.work carries the profile, params and expiry, checked first against the last status card the worker's session sent; this session keeps it with the questions it asked until its result arrives, and a cancel is a message on the task with fields.work.cancel set."
         }
         "config" => {
             "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination."
@@ -315,6 +340,7 @@ mod help_output_tests {
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
                 ".mesh work | Let other users' sessions run tasks on this machine, and see and cancel what is queued",
+                ".mesh task | Send tasks to other users' workers, follow them and cancel them",
                 ".mesh config | Show your mesh settings and replace your mesh key",
                 "What the words mean:",
                 "word | meaning",

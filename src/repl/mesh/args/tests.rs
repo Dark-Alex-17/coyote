@@ -95,6 +95,118 @@ mod request_args {
     }
 }
 
+mod task_send_args {
+    use super::*;
+
+    #[test]
+    fn params_and_files_repeat_and_every_flag_stands_anywhere() {
+        let args = parse_task_send_args(
+            "--param repo=coyote bea \"fix the build\" --file a.md --param depth=3 --yes --profile coding --file b.md --expires-in 60 --thread th1 --param note=a=b",
+        )
+        .unwrap();
+        assert_eq!(
+            args,
+            TaskSendArgs {
+                destination: "bea".to_string(),
+                text: "fix the build".to_string(),
+                profile: Some("coding".to_string()),
+                params: vec![
+                    ("repo".to_string(), "coyote".to_string()),
+                    ("depth".to_string(), "3".to_string()),
+                    ("note".to_string(), "a=b".to_string()),
+                ],
+                files: vec!["a.md".to_string(), "b.md".to_string()],
+                expires_in_secs: Some(60),
+                thread: Some("th1".to_string()),
+                yes: true,
+            }
+        );
+        let bare = parse_task_send_args("bea \"say hi\"").unwrap();
+        assert_eq!(
+            bare,
+            TaskSendArgs {
+                destination: "bea".to_string(),
+                text: "say hi".to_string(),
+                ..TaskSendArgs::default()
+            }
+        );
+        assert_eq!(
+            parse_task_send_args("bea --param empty= \"x\"")
+                .unwrap()
+                .params,
+            [("empty".to_string(), String::new())]
+        );
+    }
+
+    #[test]
+    fn a_malformed_task_send_names_the_fix_and_the_usage() {
+        let usage = render_verb_help("task", "send");
+        let missing =
+            format!("Name the session to send the task to, then its text in quotes. {usage}");
+        let cases = [
+            ("", missing.clone()),
+            ("bea", missing.clone()),
+            ("bea \"  \"", missing.clone()),
+            ("--yes bea", missing.clone()),
+            (
+                "bea fix the build",
+                format!("Unexpected 'the': quote the task text so it is one word. {usage}"),
+            ),
+            (
+                "bea \"x\" --param repo",
+                format!(
+                    "`--param` takes key=value, such as `--param repo=coyote`; 'repo' is not one. {usage}"
+                ),
+            ),
+            (
+                "bea \"x\" --param =v",
+                format!(
+                    "`--param` takes key=value, such as `--param repo=coyote`; '=v' is not one. {usage}"
+                ),
+            ),
+            (
+                "bea \"x\" --param a=1 --param a=2",
+                format!("Pass param \"a\" once. {usage}"),
+            ),
+            (
+                "bea \"x\" --profile a --profile b",
+                format!("Pass `--profile` once. {usage}"),
+            ),
+            (
+                "bea \"x\" --expires-in 0",
+                format!(
+                    "`--expires-in` takes a whole number of seconds, at least 1; '0' is not one. {usage}"
+                ),
+            ),
+            (
+                "bea \"x\" --expires-in soon",
+                format!(
+                    "`--expires-in` takes a whole number of seconds, at least 1; 'soon' is not one. {usage}"
+                ),
+            ),
+            (
+                "bea \"x\" --file",
+                format!("'--file' needs a value. {usage}"),
+            ),
+            (
+                "bea \"x\" --thread --yes",
+                format!("'--thread' needs a value. {usage}"),
+            ),
+            (
+                "bea \"x\" --attach a.md",
+                unexpected("--attach", "task", "send").to_string(),
+            ),
+        ];
+        for (line, expected) in cases {
+            assert_eq!(
+                parse_task_send_args(line).unwrap_err().to_string(),
+                expected,
+                "{line}"
+            );
+        }
+    }
+}
+
 #[test]
 fn parse_mutation_args_reads_flags_anywhere_and_refuses_the_rest() {
     let hash = "ab".repeat(16);

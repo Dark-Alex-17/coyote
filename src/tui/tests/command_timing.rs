@@ -284,6 +284,9 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         ".mesh work queue",
         ".mesh work queue ab12cd34",
         ".mesh work cancel t0001abc --yes",
+        ".mesh task send ab12cd34 \"say hi\"",
+        ".mesh task cancel t0001abc",
+        ".mesh task list",
         ".mesh config",
         ".mesh config show",
     ] {
@@ -359,6 +362,9 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("work", "profiles"),
     ("work", "queue"),
     ("work", "cancel"),
+    ("task", "send"),
+    ("task", "cancel"),
+    ("task", "list"),
     ("config", "show"),
 ];
 

@@ -1568,7 +1568,7 @@ fn opened_the_judged_file(_opened: &fs::Metadata, _canonical: &Path) -> bool {
     true
 }
 
-fn attaching_notice(attachment: &Attachment, destination: &str) -> String {
+pub(super) fn attaching_notice(attachment: &Attachment, destination: &str) -> String {
     let shown = shown_pattern(&attachment.name);
     let size = human_size(attachment.size);
     match attachment.form {
