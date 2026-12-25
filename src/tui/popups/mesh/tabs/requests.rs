@@ -601,6 +601,55 @@ mod tests {
     }
 
     #[test]
+    fn a_digit_typed_into_the_search_leaves_the_filter() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        press(&mut harness, KeyCode::Tab);
+        press(&mut harness, KeyCode::Char('/'));
+        assert!(state_of(&mut harness).hub.get_mut().filtering());
+        press(&mut harness, KeyCode::Char('3'));
+        let state = state_of(&mut harness);
+        assert_eq!(state.filter, 0);
+        assert_eq!(shown_requests(state).len(), 3);
+        let screen = harness.draw();
+        assert!(
+            screen.contains("/ 3"),
+            "the digit went to the search:\n{screen}"
+        );
+    }
+
+    #[test]
+    fn a_filter_that_keeps_nothing_draws_the_empty_list() {
+        fn below_heading(harness: &mut Harness) -> Vec<String> {
+            let screen = harness.draw();
+            let label = FILTERS[0].label;
+            screen
+                .lines()
+                .skip_while(|line| !line.contains(&format!("{label} ")))
+                .skip(2)
+                .map(str::to_string)
+                .collect()
+        }
+        let no_files = fixtures::view_with(|view| {
+            view.requests
+                .retain(|request| !matches!(request.kind, RequestKind::Files { .. }));
+        });
+        let mut harness = open_on(120, 36, no_files);
+        press(&mut harness, KeyCode::Tab);
+        press(&mut harness, KeyCode::Char('3'));
+        assert!(heading_row(&mut harness).contains(&format!("{} 0", FILTERS[2].label)));
+        assert_eq!(shown_requests(state_of(&mut harness)), vec![]);
+        let emptied = below_heading(&mut harness);
+
+        let none = fixtures::view_with(|view| view.requests.clear());
+        let mut harness = open_on(120, 36, none);
+        press(&mut harness, KeyCode::Tab);
+        let empty = below_heading(&mut harness);
+        assert_eq!(emptied, empty);
+        let first = emptied[0].split('│').nth(1).unwrap_or_default();
+        assert!(!first.trim().is_empty(), "the list is blank: {first:?}");
+    }
+
+    #[test]
     fn every_action_applies_only_to_its_kind_of_request() {
         let view = fixtures::view();
         let kinds = [

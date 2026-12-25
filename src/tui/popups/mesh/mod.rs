@@ -97,6 +97,7 @@ const VIEWS: [&[(&str, Tab)]; 2] = [
 ];
 const SWITCH_HINT: &str = "v switches";
 const SEARCH_HINT: &str = "/ search";
+const NOTHING_KEPT: &str = "Nothing to show";
 /// Rows the views or a tab's heading take over the list: a row and a rule.
 const HEADER_ROWS: u16 = 2;
 const RULE: &str = "─"; // debris-exempt: the rule is drawn
@@ -547,6 +548,20 @@ impl State {
                         .map(|filter| (filter.label, kept(&data.view, self.spec(), filter).len()))
                         .collect();
                     draw_filters(header, buf, &counts, self.filter, theme);
+                    if counts
+                        .get(self.filter)
+                        .is_some_and(|(_, count)| *count == 0)
+                        && header.bottom() < drawn.body.bottom()
+                    {
+                        let room = usize::from(header.width.saturating_sub(2));
+                        buf.set_stringn(
+                            header.x + 2,
+                            header.bottom(),
+                            NOTHING_KEPT,
+                            room,
+                            theme.faded,
+                        );
+                    }
                 }
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
