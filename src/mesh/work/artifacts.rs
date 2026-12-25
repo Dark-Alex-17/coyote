@@ -328,6 +328,8 @@ impl ArtifactIndex {
     /// already has rows grants nothing and rebuilds the parts from its rows, taking the
     /// bytes of a held file from `offered`. Either way the rows past their retention and
     /// the requester's oldest rows past the byte cap go, other than this task's.
+    /// This task's own rows still go once their retention ends, so a reply resent after
+    /// that carries none of those files; that is logged as a warning with only a count.
     /// When the index cannot be written, the grants this call made are revoked.
     pub(crate) fn publish(
         &self,
@@ -360,6 +362,10 @@ impl ArtifactIndex {
                 return Err(err);
             }
         };
+        let lapsed = evicted.rows.iter().filter(|row| row.task == task).count();
+        if lapsed > 0 {
+            warn!("{lapsed} work artifacts of a reply expired before the reply was resent");
+        }
         self.retire(evicted, grants);
         self.assemble(&rows, offered, publication.limits)
     }
@@ -932,6 +938,121 @@ mod tests {
         assert!(!fx.session_file("first.txt").exists());
         assert!(fx.session_file("second.txt").exists());
         assert_eq!(names(&second), ["second.txt"]);
+    }
+
+    fn capped(tag: &str) -> Fixture {
+        let mut fx = Fixture::new(tag);
+        fx.limits = NO_INLINE;
+        fx.index =
+            ArtifactIndex::new(&fx.tmp.path.join("cache"), &fx.work_root()).with_byte_cap(10);
+        fx
+    }
+
+    #[test]
+    fn a_task_alone_over_the_byte_cap_keeps_its_rows_until_the_next_sweep() {
+        let fx = capped("artifacts-cap-own-sweep");
+        fx.write("big.txt", b"123456789012");
+
+        let published = fx.publish("t1", &fx.offer(&["big.txt"])).unwrap();
+
+        assert_eq!(names(&published), ["big.txt"]);
+        assert_eq!(fx.rows().len(), 1);
+        assert_eq!(fx.grant_ids().len(), 1);
+        assert_eq!(
+            fx.index.evict_over_cap(&fx.grants, t_epoch(NOW)).unwrap(),
+            1
+        );
+        assert!(fx.rows().is_empty());
+        assert!(fx.grant_ids().is_empty());
+        assert!(!fx.session_file("big.txt").exists());
+    }
+
+    #[test]
+    fn a_task_alone_over_the_byte_cap_goes_when_another_task_is_published() {
+        let fx = capped("artifacts-cap-own-next");
+        fx.write("big.txt", b"123456789012");
+        fx.write("small.txt", b"ab");
+        fx.publish("t1", &fx.offer(&["big.txt"])).unwrap();
+
+        fx.publish("t2", &fx.offer(&["small.txt"])).unwrap();
+
+        let rows = fx.rows();
+        assert_eq!(rows.len(), 1, "{rows:?}");
+        assert_eq!(rows[0].task, "t2");
+        assert_eq!(fx.grant_ids(), [rows[0].grant_id.clone().unwrap()]);
+        assert!(!fx.session_file("big.txt").exists());
+    }
+
+    #[test]
+    fn one_requester_over_the_byte_cap_leaves_another_requesters_rows() {
+        let fx = capped("artifacts-cap-per-identity");
+        let other = parse_hash(&fake_hash(0x5e)).unwrap();
+        let session = WorkSessionKey::new(
+            &other,
+            &parse_hash(&fx.destination).unwrap(),
+            "thread-one",
+            IsolationKind::Box,
+        );
+        let other_area = WorkArea::new(&fx.work_root(), &other, &session);
+        fs::create_dir_all(other_area.session_dir()).unwrap();
+        fs::write(other_area.session_dir().join("theirs.txt"), b"12345678").unwrap();
+        let other_offer = [Offered {
+            name: WirePath::parse("theirs.txt").unwrap(),
+            bytes: 8,
+            held: None,
+        }];
+        let other_publication = Publication {
+            area: &other_area,
+            ..fx.publication("theirs")
+        };
+        fx.index
+            .publish(&other_publication, &other_offer, &fx.grants)
+            .unwrap();
+        fx.write("first.txt", b"12345678");
+        fx.write("second.txt", b"abcdefgh");
+
+        fx.publish("t1", &fx.offer(&["first.txt"])).unwrap();
+        fx.publish("t2", &fx.offer(&["second.txt"])).unwrap();
+        fx.index.evict_over_cap(&fx.grants, t_epoch(NOW)).unwrap();
+
+        let tasks: Vec<String> = fx.rows().into_iter().map(|row| row.task).collect();
+        assert_eq!(tasks, ["theirs", "t2"]);
+        assert_eq!(fx.grant_ids().len(), 2);
+        assert!(other_area.session_dir().join("theirs.txt").exists());
+        assert!(!fx.session_file("first.txt").exists());
+    }
+
+    #[test]
+    fn two_index_handles_on_one_file_keep_each_others_rows_and_grants() {
+        let mut fx = Fixture::new("artifacts-two-writers");
+        fx.limits = NO_INLINE;
+        let cache_dir = fx.tmp.path.join("cache");
+        let second_index = ArtifactIndex::new(&cache_dir, &fx.work_root());
+        let second_grants = GrantStore::new(&cache_dir, "inst");
+        fx.write("one.txt", b"one");
+        fx.write("two.txt", b"two");
+
+        fx.publish("t1", &fx.offer(&["one.txt"])).unwrap();
+        second_index
+            .publish(
+                &fx.publication("t2"),
+                &fx.offer(&["two.txt"]),
+                &second_grants,
+            )
+            .unwrap();
+
+        let rows = fx.rows();
+        let tasks: Vec<&str> = rows.iter().map(|row| row.task.as_str()).collect();
+        assert_eq!(tasks, ["t1", "t2"]);
+        let mut row_grants: Vec<String> =
+            rows.iter().filter_map(|row| row.grant_id.clone()).collect();
+        let mut live = fx.grant_ids();
+        row_grants.sort();
+        live.sort();
+        assert_eq!(live, row_grants);
+        assert_eq!(live.len(), 2);
+        assert!(fx.index.holds("t2").unwrap());
+        assert!(second_index.holds("t1").unwrap());
     }
 
     #[test]

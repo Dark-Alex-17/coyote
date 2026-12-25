@@ -377,6 +377,19 @@ mod tests {
     }
 
     #[test]
+    fn an_answer_cut_at_the_content_cap_keeps_exactly_its_first_chars() {
+        let fx = Fixture::new("publish-summary-cut-exact");
+        let answer = "x".repeat(5_000);
+
+        let reply = fx.reply(&answer);
+
+        let head: String = answer.chars().take(PEER_CONTENT_MAX_CHARS).collect();
+        assert_eq!(reply.content, head);
+        assert_eq!(files(&reply), [(SUMMARY_NAME, true, None)]);
+        assert_eq!(inline_bytes(&reply, SUMMARY_NAME), answer.as_bytes());
+    }
+
+    #[test]
     fn a_summary_over_the_inline_cap_is_written_to_the_session_and_granted() {
         let mut fx = Fixture::new("publish-summary-file");
         fx.fetch.inline_max_bytes = 4_096;
