@@ -10,7 +10,7 @@ pub(super) mod shares;
 
 use super::actions::{ActionSpec, Target};
 use super::dialogs::OpenModal;
-use super::tree::{Item, Tone, Tree};
+use super::tree::{Item, RowKey, Tone, Tree};
 use super::view::MeshView;
 use super::{ON_HINTS, Tab};
 use crate::tui::popups::kit::detail::DetailPane;
@@ -32,7 +32,21 @@ pub(super) struct TabSpec {
     /// What Enter does on a row with nothing to fold, besides giving the
     /// reading pane the keys.
     pub(super) on_enter: fn(&Target<'_>) -> Option<Enter>,
-    pub(super) on_tick: fn(&PopupCx) -> PopupOutcome,
+    pub(super) on_tick: fn(&MeshView, &PopupCx) -> PopupOutcome,
+    /// The action menu drawn as a titled box holding only the actions shown;
+    /// `None` lists every action across the foot of the body.
+    pub(super) menu: Option<MenuSpec>,
+    pub(super) header: Option<&'static str>,
+    /// The rows folded the first time the tab is shown.
+    pub(super) folded: &'static [RowKey],
+}
+
+/// How a tab's action menu is drawn for the highlighted row.
+pub(super) struct MenuSpec {
+    pub(super) title: fn(&Target<'_>) -> String,
+    /// Whether `spec` is offered for the row at all; one left out is not
+    /// listed and its key does nothing there.
+    pub(super) shown: fn(&Target<'_>, &ActionSpec, &PopupCx) -> bool,
 }
 
 pub(super) enum Enter {
@@ -66,7 +80,10 @@ impl TabSpec {
         hints: ON_HINTS,
         detail: |_, _| None,
         on_enter: |_| None,
-        on_tick: |_| PopupOutcome::None,
+        on_tick: |_, _| PopupOutcome::None,
+        menu: None,
+        header: None,
+        folded: &[],
     };
 }
 

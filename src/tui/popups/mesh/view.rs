@@ -1,6 +1,7 @@
 //! The mesh state the area shows, read from the running mesh into plain data.
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
+use crate::config::mesh_pins::MeshPinStore;
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
 pub(crate) use crate::mesh::human_size;
@@ -112,6 +113,11 @@ pub(crate) struct MeshView {
     /// Newest first.
     pub(crate) sent: Vec<Sent>,
     pub(crate) shares: Shares,
+    /// The listed sessions whose cards the user pinned, in the order pinned.
+    pub(crate) pinned: Vec<SessionId>,
+    /// Why the pin file could not be read, when it could not: nothing is
+    /// shown pinned and the file must not be saved over.
+    pub(crate) pins_refusal: Option<String>,
     /// The files fetched from other sessions, by session then path.
     pub(crate) downloaded: Vec<Downloaded>,
     pub(crate) downloads: DownloadsRead,
@@ -592,6 +598,7 @@ fn on_view(
         .map(|entry| sent_of(entry, now))
         .collect();
     let shares = read_shares(slot, config, &people);
+    let (pinned, pins_refusal) = pins_of(MeshPinStore::load(), &people);
     let (downloaded, downloads) = downloaded_from(runtime.inbox_staging().staged_files(), now);
     Ok(MeshView {
         on: true,
@@ -601,9 +608,31 @@ fn on_view(
         requests,
         sent,
         shares,
+        pinned,
+        pins_refusal,
         downloaded,
         downloads,
     })
+}
+
+/// The pins `loaded` holds of a session `people` lists; a pin of any other
+/// is not shown.
+fn pins_of(
+    loaded: anyhow::Result<MeshPinStore>,
+    people: &[Person],
+) -> (Vec<SessionId>, Option<String>) {
+    match loaded {
+        Ok(store) => (
+            store
+                .sessions()
+                .iter()
+                .filter(|pinned| knows_session(people, pinned))
+                .map(|pinned| SessionId::new(pinned))
+                .collect(),
+            None,
+        ),
+        Err(err) => (Vec::new(), Some(format!("{err:#}"))),
+    }
 }
 
 fn read_me(
@@ -1308,6 +1337,27 @@ mod tests {
         let (_, mine) = view.session(&SessionId::new(&mine_at)).unwrap();
         assert_eq!(mine.standing, Standing::Me);
         assert_eq!(view.people.len(), 3);
+    }
+
+    #[test]
+    fn only_pins_of_listed_sessions_show_and_an_unreadable_pin_file_pins_none() {
+        let me = hash("01");
+        let (trust, _tmp) = TrustList::default().open("view-pins");
+        let lookup = lookup(&me, trust);
+        let (peer, listed, gone) = (hash("07"), hash("c1"), hash("c2"));
+        let mut people = Vec::new();
+        lookup.file(&mut people, &peer, lookup.unheard(&peer, &listed));
+        let missing = crate::utils::temp_file("view-pins", ".yaml");
+        let mut store = MeshPinStore::load_from(missing).unwrap();
+        store.toggle(&gone);
+        store.toggle(&listed);
+
+        let shown = pins_of(Ok(store), &people);
+        assert_eq!(shown, (vec![SessionId::new(&listed)], None));
+
+        let (pinned, refusal) = pins_of(Err(anyhow::anyhow!("unreadable")), &people);
+        assert!(pinned.is_empty());
+        assert!(refusal.is_some());
     }
 
     #[test]

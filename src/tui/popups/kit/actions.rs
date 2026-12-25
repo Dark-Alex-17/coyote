@@ -1,16 +1,39 @@
 //! The actions a row offers: each one's key, label, the command line it
 //! runs and why it is disabled, if it is.
 
+use super::frame::{HintLadder, hint_line};
 use crate::config::live_prefix;
 use crate::tui::popups::PopupKey;
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
-use ratatui::style::Style;
-use ratatui::widgets::Widget;
+use ratatui::style::{Color, Modifier, Style};
+use ratatui::text::Line;
+use ratatui::widgets::{Block, Clear, Widget};
+use unicode_width::UnicodeWidthStr;
 
 /// Columns the keys take, then a blank before the labels.
 const KEY_COLUMNS: u16 = 8;
+/// Blanks a boxed row keeps before its key and after its command.
+const BOX_PAD: u16 = 2;
+/// Blanks between a boxed row's key, label and command.
+const BOX_GAP: u16 = 2;
+/// The rule a boxed list draws above its dangerous actions.
+const DANGER_RULE: &str = "┄"; // debris-exempt: the glyph is drawn
+/// The mark before a boxed list's highlighted action.
+const HIGHLIGHT_MARK: &str = "▸"; // debris-exempt: the glyph is drawn
+const CHOOSE: &str = "↑↓ choose"; // debris-exempt: the arrows are the keys
+/// A boxed list's bottom border. The `c` it names is the caller's to handle,
+/// with the highlighted action's command.
+const BOX_HINTS: HintLadder = &[
+    &[
+        CHOOSE,
+        "key or Enter run",
+        "c command to composer",
+        "Esc close",
+    ],
+    &[CHOOSE, "Enter run", "c to composer", "Esc close"],
+];
 
 /// `line`, a command written with a `.`, as the user types it under the
 /// prefix in use.
@@ -47,6 +70,10 @@ impl Action {
         chars.next() == Some(c) && chars.next().is_none()
     }
 
+    fn enabled(&self) -> bool {
+        self.disabled.is_none()
+    }
+
     fn text(&self) -> String {
         let prefix = live_prefix();
         let label = prefix.render_hints(&self.label);
@@ -56,16 +83,35 @@ impl Action {
             (None, None) => label.into_owned(),
         }
     }
+
+    /// What a boxed row shows at its right: why the action is disabled,
+    /// else the command it runs.
+    fn right_text(&self) -> String {
+        let prefix = live_prefix();
+        match (&self.disabled, &self.command) {
+            (Some(reason), _) => prefix.render_hints(reason).into_owned(),
+            (None, Some(command)) => prefix.spell(command),
+            (None, None) => String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ActionList {
     actions: Vec<Action>,
+    /// The action a boxed list marks and Enter runs: an enabled one while
+    /// there is any.
+    highlighted: usize,
 }
 
 impl ActionList {
     pub(crate) fn new(actions: Vec<Action>) -> Self {
-        Self { actions }
+        let mut list = Self {
+            actions,
+            highlighted: 0,
+        };
+        list.reset_highlight();
+        list
     }
 
     /// The action `key` runs; a disabled one runs nothing.
@@ -77,6 +123,54 @@ impl ActionList {
             .iter()
             .find(|action| action.fires_on(c))
             .filter(|action| action.disabled.is_none())
+    }
+
+    /// The highlighted action, unless it is disabled.
+    pub(crate) fn highlighted(&self) -> Option<&Action> {
+        self.actions
+            .get(self.highlighted)
+            .filter(|action| action.enabled())
+    }
+
+    /// Moves the highlight to the enabled action above on Up or below on
+    /// Down, staying put at either end; any other key is not taken.
+    pub(crate) fn move_highlight(&mut self, key: PopupKey) -> bool {
+        let next = match key {
+            PopupKey::Up => self.actions[..self.highlighted]
+                .iter()
+                .rposition(Action::enabled),
+            PopupKey::Down => self
+                .actions
+                .iter()
+                .skip(self.highlighted + 1)
+                .position(Action::enabled)
+                .map(|at| at + self.highlighted + 1),
+            _ => return false,
+        };
+        if let Some(at) = next {
+            self.highlighted = at;
+        }
+        true
+    }
+
+    /// Highlights the first enabled action again.
+    pub(crate) fn reset_highlight(&mut self) {
+        self.highlighted = self.actions.iter().position(Action::enabled).unwrap_or(0);
+    }
+
+    /// Highlights the action `from` highlights, when this list has it
+    /// enabled too.
+    pub(crate) fn keep_highlight(&mut self, from: &ActionList) {
+        let Some(kept) = from.highlighted() else {
+            return;
+        };
+        if let Some(at) = self
+            .actions
+            .iter()
+            .position(|action| action.key == kept.key && action.enabled())
+        {
+            self.highlighted = at;
+        }
     }
 
     /// Rows the list takes `width` columns wide: a rule, then each
@@ -91,6 +185,33 @@ impl ActionList {
             .map(|action| wrapped(action, width).len())
             .sum();
         u16::try_from(rows + 1).unwrap_or(u16::MAX)
+    }
+
+    /// Where in `within` the list draws as a box: a row above its middle
+    /// when there is room, seven eighths of its width, a row per action and
+    /// rule inside the border. Nothing at all without actions.
+    pub(crate) fn boxed_area(&self, within: Rect) -> Rect {
+        let rows = match self.actions.len() {
+            0 => 0,
+            actions => actions + usize::from(self.danger_rule_at().is_some()) + 2,
+        };
+        let width = u16::try_from(u32::from(within.width) * 7 / 8).unwrap_or(within.width);
+        let height = u16::try_from(rows).unwrap_or(u16::MAX).min(within.height);
+        Rect {
+            x: within.x + (within.width - width) / 2,
+            y: within.y + ((within.height - height) / 2).saturating_sub(1),
+            width,
+            height,
+        }
+    }
+
+    /// The action a boxed list draws its dashed rule above: the first
+    /// dangerous one, when a safe one comes before it.
+    fn danger_rule_at(&self) -> Option<usize> {
+        self.actions
+            .iter()
+            .position(|action| action.danger)
+            .filter(|&at| at > 0)
     }
 }
 
@@ -120,11 +241,7 @@ impl Widget for ActionListView<'_> {
         let label_room = usize::from(area.right().saturating_sub(label_x));
         let mut y = area.y + 1;
         for action in &self.actions.actions {
-            let (key_style, label_style) = match (&action.disabled, action.danger) {
-                (Some(_), _) => (theme.faded, theme.faded),
-                (None, true) => (theme.hint_key, theme.thread_failed),
-                (None, false) => (theme.hint_key, Style::new()),
-            };
+            let (key_style, label_style) = styles(action, theme);
             for (i, piece) in wrapped(action, area.width).into_iter().enumerate() {
                 if y >= area.bottom() {
                     return;
@@ -135,6 +252,130 @@ impl Widget for ActionListView<'_> {
                 buf.set_stringn(label_x, y, piece, label_room, label_style);
                 y += 1;
             }
+        }
+    }
+}
+
+/// How `action`'s key and label are drawn.
+fn styles(action: &Action, theme: &Theme) -> (Style, Style) {
+    match (&action.disabled, action.danger) {
+        (Some(_), _) => (theme.faded, theme.faded),
+        (None, true) => (theme.hint_key, theme.thread_failed),
+        (None, false) => (theme.hint_key, Style::new()),
+    }
+}
+
+fn columns_of(text: &str) -> u16 {
+    u16::try_from(text.width()).unwrap_or(u16::MAX)
+}
+
+/// How a boxed row's key and label are drawn: a dangerous action in red
+/// throughout, the highlighted one's label in bold.
+fn boxed_styles(action: &Action, highlighted: bool, theme: &Theme) -> (Style, Style) {
+    let (key, label) = match (&action.disabled, action.danger) {
+        (Some(_), _) => (theme.faded, theme.faded),
+        (None, true) => (
+            theme.thread_failed.add_modifier(Modifier::BOLD),
+            theme.thread_failed,
+        ),
+        (None, false) => (theme.your_turn, Style::new()),
+    };
+    match highlighted {
+        true => (key, label.add_modifier(Modifier::BOLD)),
+        false => (key, label),
+    }
+}
+
+/// The list as a box titled `title`, each command or disabled reason at
+/// the right of its action's row, a dashed rule above the dangerous ones
+/// and the highlighted action marked.
+pub(crate) struct BoxedActionsView<'a> {
+    pub(crate) actions: &'a ActionList,
+    pub(crate) title: &'a str,
+    pub(crate) theme: &'a Theme,
+}
+
+impl Widget for BoxedActionsView<'_> {
+    fn render(self, area: Rect, buf: &mut Buffer) {
+        let area = area.intersection(*buf.area());
+        if area.is_empty() || self.actions.actions.is_empty() {
+            return;
+        }
+        let (list, theme) = (self.actions, self.theme);
+        Clear.render(area, buf);
+        // The border's accent would otherwise show through the title.
+        let title_style = Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD);
+        let heading = Line::styled(format!(" {} ", self.title), title_style);
+        let hints = hint_line(BOX_HINTS, area.width, theme)
+            .spans
+            .into_iter()
+            .map(|span| span.style(theme.faded))
+            .collect::<Vec<_>>();
+        let block = Block::bordered()
+            .border_style(theme.your_turn)
+            .title(heading)
+            .title_bottom(Line::from(hints));
+        let inner = block.inner(area);
+        block.render(area, buf);
+        let key_columns = list
+            .actions
+            .iter()
+            .map(|action| columns_of(action.key))
+            .max()
+            .unwrap_or(0);
+        let key_x = inner.x + BOX_PAD;
+        let label_x = key_x + key_columns + BOX_GAP;
+        let right = inner.right().saturating_sub(1);
+        let room = right.saturating_sub(label_x);
+        let rule_at = list.danger_rule_at();
+        let mut y = inner.y;
+        for (at, action) in list.actions.iter().enumerate() {
+            if rule_at == Some(at) && y < inner.bottom() {
+                let width = usize::from(inner.width.saturating_sub(2));
+                buf.set_stringn(
+                    inner.x + 1,
+                    y,
+                    DANGER_RULE.repeat(width),
+                    width,
+                    theme.separator,
+                );
+                y += 1;
+            }
+            if y >= inner.bottom() {
+                return;
+            }
+            let highlighted = list.highlighted == at && action.enabled();
+            if highlighted {
+                buf.set_style(
+                    Rect {
+                        y,
+                        height: 1,
+                        ..inner
+                    },
+                    theme.selection,
+                );
+                buf.set_stringn(inner.x, y, HIGHLIGHT_MARK, 1, theme.your_turn);
+            }
+            let (key_style, label_style) = boxed_styles(action, highlighted, theme);
+            buf.set_stringn(key_x, y, action.key, usize::from(key_columns), key_style);
+            let right_text = action.right_text();
+            // The command takes at most two thirds of the room, so a
+            // narrow box still shows the start of every label.
+            let right_columns = columns_of(&right_text).min(room - room / 3);
+            let label_room = match right_columns {
+                0 => room,
+                columns => room.saturating_sub(columns + BOX_GAP),
+            };
+            let label = live_prefix().render_hints(&action.label).into_owned();
+            buf.set_stringn(label_x, y, label, usize::from(label_room), label_style);
+            buf.set_stringn(
+                right - right_columns,
+                y,
+                right_text,
+                usize::from(right_columns),
+                theme.faded,
+            );
+            y += 1;
         }
     }
 }
@@ -229,6 +470,93 @@ mod tests {
             ]
         );
         assert_eq!(ActionList::default().height(30), 0);
+    }
+
+    fn boxed() -> ActionList {
+        ActionList::new(vec![
+            Action {
+                command: Some(".mcp disable filesystem".to_string()),
+                ..Action::new("d", "disable")
+            },
+            Action {
+                disabled: Some("not now".to_string()),
+                ..Action::new("a", "sign in")
+            },
+            Action {
+                command: Some(".mcp remove filesystem".to_string()),
+                danger: true,
+                ..Action::new("D", "remove")
+            },
+        ])
+    }
+
+    #[test]
+    fn a_boxed_list_sits_a_row_above_the_middle_a_row_per_action_and_rule() {
+        let within = Rect::new(0, 0, 64, 10);
+        assert_eq!(boxed().boxed_area(within), Rect::new(4, 1, 56, 6));
+        assert_eq!(
+            boxed().boxed_area(Rect::new(0, 0, 64, 6)),
+            Rect::new(4, 0, 56, 6)
+        );
+        assert_eq!(ActionList::default().boxed_area(within).height, 0);
+    }
+
+    #[test]
+    fn the_highlight_starts_on_the_first_enabled_action_and_skips_disabled_ones() {
+        let mut actions = boxed();
+        let key = |actions: &ActionList| actions.highlighted().map(|action| action.key);
+        assert_eq!(key(&actions), Some("d"));
+        assert!(actions.move_highlight(PopupKey::Up));
+        assert_eq!(key(&actions), Some("d"));
+        assert!(actions.move_highlight(PopupKey::Down));
+        assert_eq!(key(&actions), Some("D"));
+        assert!(actions.move_highlight(PopupKey::Down));
+        assert_eq!(key(&actions), Some("D"));
+        assert!(!actions.move_highlight(PopupKey::Enter));
+
+        let mut rebuilt = boxed();
+        rebuilt.keep_highlight(&actions);
+        assert_eq!(key(&rebuilt), Some("D"));
+        let mut fewer = ActionList::new(vec![Action::new("x", "other")]);
+        fewer.keep_highlight(&actions);
+        assert_eq!(key(&fewer), Some("x"));
+    }
+
+    #[test]
+    fn a_boxed_list_titles_its_box_marks_the_highlight_and_sets_each_command_at_the_right() {
+        let actions = boxed();
+        let area = Rect::new(0, 0, 48, 6);
+        let mut buf = Buffer::empty(area);
+        BoxedActionsView {
+            actions: &actions,
+            title: "filesystem: actions",
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        let lines: Vec<String> = (0..area.height)
+            .map(|y| (0..area.width).map(|x| buf[(x, y)].symbol()).collect())
+            .collect();
+        assert!(
+            lines[0].starts_with("┌ filesystem: actions ─"),
+            "{lines:#?}"
+        );
+        assert!(lines[1].starts_with("│▸ d  disable  "), "{lines:#?}");
+        assert!(
+            lines[1].ends_with("  .mcp disable filesystem │"),
+            "{lines:#?}"
+        );
+        assert!(lines[2].starts_with("│  a  sign in  "), "{lines:#?}");
+        assert!(lines[2].ends_with("  not now │"), "{lines:#?}");
+        assert_eq!(lines[3], format!("│ {} │", DANGER_RULE.repeat(44)));
+        assert!(
+            lines[4].ends_with("  .mcp remove filesystem │"),
+            "{lines:#?}"
+        );
+        assert!(
+            lines[5].starts_with("└ ↑↓ choose  Enter run  c to composer ─"), // debris-exempt: the border and arrows are drawn
+            "{lines:#?}"
+        );
+        assert_eq!(actions.fire(PopupKey::Act('a')), None);
     }
 
     #[test]

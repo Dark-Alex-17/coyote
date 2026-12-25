@@ -3,7 +3,8 @@
 use super::glyphs;
 use super::tabs::{Rows, TabSpec};
 use super::view::{
-    DownloadId, MeshView, MessageId, Presence, RequestKey, Session, SessionId, Standing, UserId,
+    DownloadId, MeshView, MessageId, Person, Presence, RequestKey, RequestKind, Session, SessionId,
+    Standing, UserId,
 };
 use crate::tui::fold::FoldTree;
 use std::collections::HashSet;
@@ -18,6 +19,10 @@ const STANDINGS: [Standing; 5] = [
 ];
 /// The note on a session of the user's other than this one.
 const OTHER_SESSION: &str = "your other session";
+/// The note on the session the user is in, for a tab that names it.
+const THIS_SESSION: &str = "this session";
+const EVERY_SESSION: &str = "every session";
+const ASKS_FOR_TRUST: &str = "asks for trust";
 
 /// What a row of the tree stands for.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -99,7 +104,8 @@ impl Row {
         }
         parts.extend(self.lead.iter().cloned());
         parts.push((self.text.clone(), self.tone));
-        if !self.note.is_empty() {
+        // A session named by its short id would otherwise show the id twice.
+        if !self.note.is_empty() && self.note != self.text {
             parts.push((self.note.clone(), Tone::Faded));
         }
         let mut segments = vec![("  ".repeat(self.depth), Tone::Text)];
@@ -215,6 +221,25 @@ pub(super) fn build(view: &MeshView, spec: &TabSpec, now: SystemTime) -> Tree {
     }
 }
 
+/// What a tab adds to the people tree beyond names, presence and items.
+pub(super) struct PeopleOptions {
+    /// How far each person is trusted, and when each session was last
+    /// heard or asked for trust, at the row's right edge.
+    pub(super) tags: bool,
+    /// Whether the session the user is in is noted as such.
+    pub(super) this_session_note: bool,
+    /// A mark after a session's presence.
+    pub(super) lead: fn(&MeshView, &Session) -> Option<Segment>,
+}
+
+impl PeopleOptions {
+    pub(super) const PLAIN: PeopleOptions = PeopleOptions {
+        tags: false,
+        this_session_note: false,
+        lead: |_, _| None,
+    };
+}
+
 /// `items` under the sessions they belong to, by standing then person; with
 /// `only_with_items` the sessions holding none are left out and a group counts
 /// items rather than sessions.
@@ -223,6 +248,17 @@ pub(super) fn people(
     items: &[Item],
     only_with_items: bool,
     now: SystemTime,
+) -> Tree {
+    people_with(view, items, only_with_items, now, &PeopleOptions::PLAIN)
+}
+
+/// `people`, with what `options` adds.
+pub(super) fn people_with(
+    view: &MeshView,
+    items: &[Item],
+    only_with_items: bool,
+    now: SystemTime,
+    options: &PeopleOptions,
 ) -> Tree {
     let mut rows = Vec::new();
     for standing in STANDINGS {
@@ -242,7 +278,7 @@ pub(super) fn people(
             let session_depth = if standing == Standing::Me {
                 1
             } else {
-                group.push(plain_row(
+                let mut row = plain_row(
                     RowKey::User {
                         standing,
                         id: person.id.clone(),
@@ -251,12 +287,24 @@ pub(super) fn people(
                     printable(&person.name),
                     person.id.short().to_string(),
                     &format!("{} {}", person.id.as_str(), standing_label(standing)),
-                ));
+                );
+                if options.tags {
+                    row.tag = user_tag(person, standing, sessions.len());
+                }
+                group.push(row);
                 2
             };
             for (session, items) in sessions {
                 count += if only_with_items { items.len() } else { 1 };
-                group.push(session_row(session, standing, session_depth, &items));
+                let mut row = session_row(session, standing, session_depth, &items);
+                if options.this_session_note && session.presence == Presence::ThisSession {
+                    row.note = THIS_SESSION.to_string();
+                }
+                row.lead.extend((options.lead)(view, session));
+                if options.tags && row.tag.is_empty() {
+                    row.tag = session_tag(view, session, now);
+                }
+                group.push(row);
                 group.extend(
                     items
                         .into_iter()
@@ -290,6 +338,43 @@ fn standing_label(standing: Standing) -> &'static str {
         Standing::Known => "KNOWN",
         Standing::Untrusted => "UNTRUSTED",
         Standing::Blocked => "BLOCKED",
+    }
+}
+
+/// How far a trusted person is trusted: for every session, or for the
+/// `sessions` listed under them.
+fn user_tag(person: &Person, standing: Standing, sessions: usize) -> Vec<Segment> {
+    match (standing, person.every_session, sessions) {
+        (Standing::Trusted, true, _) => {
+            vec![(EVERY_SESSION.to_string(), Tone::Standing(standing))]
+        }
+        (Standing::Trusted, false, 1) => vec![("1 session".to_string(), Tone::Faded)],
+        (Standing::Trusted, false, n) => vec![(format!("{n} sessions"), Tone::Faded)],
+        _ => Vec::new(),
+    }
+}
+
+/// Whether a session waits on the user's trust and since when, else when it
+/// left or was last heard; nothing for the user's own.
+fn session_tag(view: &MeshView, session: &Session, now: SystemTime) -> Vec<Segment> {
+    if session.standing == Standing::Me {
+        return Vec::new();
+    }
+    let knock = view.requests.iter().find(|request| {
+        request.from == session.id && matches!(request.kind, RequestKind::Contact { .. })
+    });
+    if let Some(knock) = knock {
+        return spaced(vec![
+            (ASKS_FOR_TRUST.to_string(), Tone::Attention),
+            (age(knock.at, now), Tone::Faded),
+        ]);
+    }
+    match (session.left_at, session.last_heard) {
+        (Some(left), _) if session.presence == Presence::Left => {
+            vec![(format!("left {}", age(left, now)), Tone::Faded)]
+        }
+        (_, Some(heard)) => vec![(age(heard, now), Tone::Faded)],
+        _ => Vec::new(),
     }
 }
 
@@ -516,7 +601,7 @@ mod tests {
 
     #[test]
     fn only_the_users_other_sessions_carry_a_faded_note_after_the_name() {
-        let tree = build(&fixtures::view(), Tab::Contacts, now());
+        let tree = people(&fixtures::view(), &[], false, now());
         let row = |name: &str| tree.row(tree.position(&RowKey::Session(session_id(name))).unwrap());
         let other = row("docs-rewrite");
         assert!(!other.note.is_empty());
@@ -533,6 +618,62 @@ mod tests {
         let theirs = row("ephemeris");
         assert_ne!(theirs.note, other.note);
         assert_eq!(theirs.note, session_id("ephemeris").short());
+    }
+
+    fn tag_text(row: &Row) -> String {
+        row.tag.iter().map(|(text, _)| text.as_str()).collect()
+    }
+
+    #[test]
+    fn options_tag_trust_and_last_word_note_this_session_and_lead_a_mark() {
+        let view = fixtures::view();
+        let options = PeopleOptions {
+            tags: true,
+            this_session_note: true,
+            lead: |_, session| (session.name == "review").then(|| ("*".to_string(), Tone::New)),
+        };
+        let tree = people_with(&view, &[], false, now(), &options);
+        let row = |key: RowKey| tree.row(tree.position(&key).unwrap());
+        let session = |name: &str| row(RowKey::Session(session_id(name)));
+
+        assert_eq!(
+            row(user(Standing::Trusted, "Maki")).tag,
+            [(EVERY_SESSION.to_string(), Tone::Standing(Standing::Trusted))]
+        );
+        assert_eq!(tag_text(row(user(Standing::Trusted, "Bea"))), "1 session");
+        assert!(row(user(Standing::Known, "Jo")).tag.is_empty());
+        assert_eq!(tag_text(session("ephemeris")), "1m");
+        assert_eq!(tag_text(session("laptop")), "left 2h");
+        assert_eq!(
+            session("build-bot").tag[0],
+            (ASKS_FOR_TRUST.to_string(), Tone::Attention)
+        );
+        assert!(session("docs-rewrite").tag.is_empty());
+        assert!(session("0bad5e55").tag.is_empty());
+        assert_eq!(session("parser-fix").note, THIS_SESSION);
+        assert!(
+            session("review")
+                .lead
+                .contains(&("*".to_string(), Tone::New))
+        );
+        assert!(
+            !session("ephemeris")
+                .lead
+                .contains(&("*".to_string(), Tone::New))
+        );
+
+        let plain = people(&view, &[], false, now());
+        assert!(plain.0.iter().all(|row| row.tag.is_empty()));
+        assert_eq!(
+            plain
+                .row(
+                    plain
+                        .position(&RowKey::Session(session_id("parser-fix")))
+                        .unwrap()
+                )
+                .note,
+            ""
+        );
     }
 
     #[test]
