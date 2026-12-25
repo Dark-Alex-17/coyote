@@ -166,6 +166,41 @@ fn purge_question_counts_a_file_under_a_peer_dir_no_session_maps_to() {
     assert!(question.plain().contains("1 file"), "{question}");
 }
 
+/// The Downloaded view and the purge walk the staging tree separately, so on a tree of
+/// plain files under peer directories both must find the same set. The fixture holds no
+/// link, no `.tmp-` file and no file directly under the root: the purge lists those, as
+/// it removes them, and the Downloaded view leaves them out.
+#[test]
+fn the_downloaded_view_and_the_purge_find_the_same_staged_files() {
+    let tmp = crate::mesh::test_support::TempDir::new("purge-same-files");
+    let root = tmp.path.join("instance-a");
+    let (first, second) = ("ab".repeat(16), "cd".repeat(16));
+    for (peer, rel) in [
+        (&first, "a.txt"),
+        (&first, "docs/sub/b.md"),
+        (&second, "c.md"),
+        (&second, "deep/er/still/d.bin"),
+    ] {
+        let path = root.join(peer).join(rel);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, rel).unwrap();
+    }
+
+    let walked = walk_staged(&root, DEFAULT_LIST_WALK_BOUND).unwrap();
+    let listed = crate::mesh::inbox::InboxStaging::new(root.clone())
+        .staged_files()
+        .unwrap();
+
+    let listed_paths: Vec<String> = listed
+        .files
+        .iter()
+        .map(|file| format!("{}/{}", file.peer_dir, file.path))
+        .collect();
+    assert_eq!(walked.paths.len(), 4, "{:?}", walked.paths);
+    assert_eq!(listed_paths, walked.paths);
+    assert!(!walked.truncated && !listed.truncated);
+}
+
 #[cfg(unix)]
 mod live {
     use super::*;
@@ -427,6 +462,43 @@ mod live {
         assert_eq!(printed, "");
         assert!(!fresh.unwrap().text.plain().is_empty());
         assert!(!root.exists());
+        stop(&app, started).await;
+    }
+
+    /// No question while nothing is staged; once files are, the question counts each
+    /// of them, the one under a folder no known session is named for among them.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn purge_question_is_none_until_something_is_staged_then_counts_it_all() {
+        let _guard = TestConfigDirGuard::new("messaging-core-purge-question");
+        let (app, started) = app_with_node("messaging-core-purge-question").await;
+        let runtime = app.mesh.get().unwrap();
+        let root = runtime.inbox_staging().root().to_path_buf();
+        let abort = create_abort_signal();
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &crate::prompt::ScriptedPrompter::refusing(),
+        };
+
+        assert!(purge_inbox_files_question(&cx).unwrap().is_none());
+        fs::create_dir_all(&root).unwrap();
+        assert!(purge_inbox_files_question(&cx).unwrap().is_none());
+
+        let known = runtime.current_destination_hash();
+        let unknown = "ab".repeat(16);
+        assert!(runtime.peers().get(&unknown).is_none());
+        fs::create_dir_all(root.join(&known).join("docs")).unwrap();
+        fs::write(root.join(&known).join("docs").join("a.txt"), "a").unwrap();
+        fs::create_dir_all(root.join(&unknown)).unwrap();
+        fs::write(root.join(&unknown).join("b.txt"), "b").unwrap();
+
+        let Some(Confirm::Preview { text, token }) = purge_inbox_files_question(&cx).unwrap()
+        else {
+            panic!("staged files are asked about with a preview");
+        };
+        assert!(text.plain().contains("2 files"), "{text}");
+        assert_eq!(token, purge_token(&root, &runtime.current_instance_id()));
         stop(&app, started).await;
     }
 
