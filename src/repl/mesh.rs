@@ -5791,7 +5791,15 @@ mod tests {
                     (
                         ".mesh work cancel t\u{7}x".to_string(),
                         format!(
-                            "'t\\u{{7}}x' is not a task id: it holds a control character; `.mesh work queue` lists the ids. {}",
+                            "'t\\u{{7}}x' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel t\u{200b}x".to_string(),
+                        format!(
+                            "'{}' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
+                            "t\u{200b}x".escape_debug(),
                             render_verb_help("work", "cancel")
                         ),
                     ),
@@ -9571,6 +9579,17 @@ mod tests {
                     run_async(async {
                         let (started, mut ctx, id) =
                             node_with_tia("repl-mesh-work-concurrency-zero").await;
+                        let daemon =
+                            crate::runs::engine::test_daemon::TestDaemon::start().await;
+                        let info = serde_json::json!({
+                            "pid": std::process::id(),
+                            "version": env!("CARGO_PKG_VERSION"),
+                        });
+                        std::fs::write(daemon.paths().daemon_info(), info.to_string()).unwrap();
+                        let _runs_cache = EnvVarGuard::set(
+                            get_env_name("cache_dir"),
+                            daemon.paths().dir().parent().unwrap(),
+                        );
 
                         out_of(
                             &mut ctx,
@@ -9690,6 +9709,18 @@ mod tests {
                                 .state()
                                 .clone()
                         };
+
+                        let unknown = prompt_script::install(&[]);
+                        let err = out_of(&mut ctx, ".mesh work cancel t0009abc")
+                            .await
+                            .unwrap_err()
+                            .to_string();
+                        assert_eq!(
+                            err,
+                            "No task t0009abc is queued or running, so there is nothing to cancel; `.mesh work queue` lists the tasks."
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        drop(unknown);
 
                         let declined = prompt_script::install(&[false]);
                         let out = out_of(&mut ctx, ".mesh work cancel t0001abc")

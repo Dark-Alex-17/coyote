@@ -39,10 +39,9 @@ pub(crate) fn preview_warning(worker: &WorkerConfig, grant: &WorkGrant) -> Grant
     grant_warning(grant, &profiles)
 }
 
-/// Stores `grant` for `identity`, replacing the whole grant it held. A re-grant that
-/// names `concurrency` sets the limit of the identity's run group when it has one; a
-/// new grant never touches the runs queue, whose group is made with the same limit when
-/// the first task runs.
+/// Stores `grant` for `identity`, replacing the whole grant it held. A grant that names
+/// `concurrency` also sets the limit of the identity's run group when that group exists;
+/// one without it leaves the runs queue alone.
 pub(crate) async fn apply_grant(
     store: &TrustStore,
     worker: &WorkerConfig,
@@ -50,15 +49,14 @@ pub(crate) async fn apply_grant(
     identity: &str,
     grant: WorkGrant,
 ) -> Result<GrantApplied> {
-    let existed = store.work_grant(identity).is_some();
     let warning = preview_warning(worker, &grant);
     let concurrency = grant.overrides.concurrency;
     store.set_work_grant(identity, grant)?;
     let group_limit_changed = match concurrency {
-        Some(concurrency) if existed => set_live_group_limit(runs, identity, concurrency)
+        Some(concurrency) => set_live_group_limit(runs, identity, concurrency)
             .await
             .context("The work grant was saved; the run group limit was not changed")?,
-        _ => false,
+        None => false,
     };
     Ok(GrantApplied {
         warning,
@@ -93,6 +91,21 @@ pub(crate) fn cancel(cache_dir: &Path, task: &str, now: u64) -> Result<()> {
     queue
         .request_cancel(task, CancelBy::Owner, now)
         .map_err(|err| anyhow!("Task {task} was not cancelled: {err}."))
+}
+
+/// Whether `task` is in the queue and still queued or running.
+pub(crate) fn open_task(cache_dir: &Path, task: &str) -> Result<bool> {
+    let snapshot = WorkQueue::open(cache_dir)?.snapshot()?;
+    Ok(snapshot
+        .records()
+        .iter()
+        .find(|record| record.id == task)
+        .is_some_and(|record| {
+            !matches!(
+                record.state(),
+                TaskState::Terminal { .. } | TaskState::Tombstone { .. }
+            )
+        }))
 }
 
 /// One grant as `.mesh work grants` lists it.
@@ -458,7 +471,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn concurrency_on_a_regrant_sets_the_group_limit_and_its_absence_leaves_it() {
+    async fn concurrency_sets_an_existing_group_limit_and_its_absence_leaves_it() {
         let _config = TestConfigDirGuard::new("owner-regrant-limit");
         let tmp = TempDir::new("owner-regrant-limit");
         let daemon = runs_bridge::test_daemon().await;
@@ -479,7 +492,7 @@ mod tests {
         .unwrap();
         assert!(
             !applied.group_limit_changed,
-            "a new grant leaves runs alone"
+            "there is no group to change"
         );
         assert_eq!(
             runs_bridge::requester_group_limit(runs, &hash)
@@ -548,6 +561,55 @@ mod tests {
                 .await
                 .unwrap(),
             Some(UNLIMITED_GROUP_LIMIT)
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_fresh_grant_with_concurrency_sets_the_limit_of_a_group_left_by_a_revoke() {
+        let _config = TestConfigDirGuard::new("owner-fresh-grant-limit");
+        let tmp = TempDir::new("owner-fresh-grant-limit");
+        let daemon = runs_bridge::test_daemon().await;
+        let runs = daemon.paths();
+        let alice = fake_hash(0x11);
+        let hash = parse_hash(&alice).unwrap();
+        let store = store_knowing(&tmp, &[&alice]);
+        let worker = boxed_and_open();
+        runs_bridge::ensure_group(runs, &hash, 2).await.unwrap();
+
+        let applied = apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, None),
+        )
+        .await
+        .unwrap();
+        assert!(!applied.group_limit_changed);
+        assert_eq!(
+            runs_bridge::requester_group_limit(runs, &hash)
+                .await
+                .unwrap(),
+            Some(2)
+        );
+
+        revoke(&store, &alice).unwrap();
+        let applied = apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, Some(4)),
+        )
+        .await
+        .unwrap();
+        assert!(applied.group_limit_changed);
+        assert_eq!(
+            runs_bridge::requester_group_limit(runs, &hash)
+                .await
+                .unwrap(),
+            Some(4)
         );
     }
 
@@ -751,6 +813,23 @@ mod tests {
         ));
         let err = cancel(&tmp.path, "t0009abc", NOW).unwrap_err().to_string();
         assert!(err.contains("t0009abc"), "{err}");
+    }
+
+    #[test]
+    fn only_a_queued_or_running_task_is_open() {
+        let tmp = TempDir::new("owner-open-task");
+        let alice = "ab".repeat(16);
+        let mut queue = WorkQueue::open(&tmp.path).unwrap();
+        queue.admit(admitted("t0001abc", &alice), NOW).unwrap();
+        queue.admit(admitted("t0002abc", &alice), NOW).unwrap();
+        submit(&mut queue, "t0002abc", 7);
+        queue.admit(admitted("t0003abc", &alice), NOW).unwrap();
+        cancel(&tmp.path, "t0003abc", NOW).unwrap();
+
+        assert!(open_task(&tmp.path, "t0001abc").unwrap());
+        assert!(open_task(&tmp.path, "t0002abc").unwrap());
+        assert!(!open_task(&tmp.path, "t0003abc").unwrap());
+        assert!(!open_task(&tmp.path, "t0009abc").unwrap());
     }
 
     #[tokio::test]

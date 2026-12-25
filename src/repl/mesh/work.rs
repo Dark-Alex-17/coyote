@@ -436,14 +436,20 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         "Name the task to cancel by its id; `.mesh work queue` lists them.",
         "cancel",
     )?;
-    if task.chars().any(char::is_control) {
+    if task.chars().any(is_control_or_invisible) {
         bail!(
-            "'{}' is not a task id: it holds a control character; `.mesh work queue` lists the ids. {}",
+            "'{}' is not a task id: it holds a control or invisible character; `.mesh work queue` lists the ids. {}",
             task.escape_debug(),
             render_verb_help("work", "cancel")
         );
     }
     live(ctx)?;
+    let cache_dir = MeshPaths::from_env().cache_dir;
+    if !owner::open_task(&cache_dir, task)? {
+        bail!(
+            "No task {task} is queued or running, so there is nothing to cancel; `.mesh work queue` lists the tasks."
+        );
+    }
     let disclosure = out_text_shown(&format!(
         "This cancels task {task}: the worker stops it and the session that sent it hears it was cancelled."
     ));
@@ -462,7 +468,7 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    owner::cancel(&MeshPaths::from_env().cache_dir, task, now)?;
+    owner::cancel(&cache_dir, task, now)?;
     out_text(&format!(
         "Cancelled task {task}; the worker stops it and tells the session that sent it."
     ));
