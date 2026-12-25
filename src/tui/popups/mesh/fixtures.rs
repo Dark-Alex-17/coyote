@@ -1,10 +1,10 @@
 //! Made-up mesh states for the area's screen tests.
 
 use super::view::{
-    Activity, Card, Envoy, EnvoyMemory, Me, MeshView, MessageId, MessageKind, Person, Presence,
-    Received, Repo, Request, RequestKey, RequestKind, Sent, SentBy, SentKind, SentState, Session,
-    SessionId, ShareKind, ShareLayer, ShareRule, ShareWith, Shares, Standing, ThisSession, Todo,
-    UserId, builtin_denies, settings_of,
+    Activity, Card, DownloadId, Downloaded, Envoy, EnvoyMemory, Me, MeshView, MessageId,
+    MessageKind, Person, Presence, Received, Repo, Request, RequestKey, RequestKind, Sent, SentBy,
+    SentKind, SentState, Session, SessionId, ShareKind, ShareLayer, ShareRule, ShareWith, Shares,
+    Standing, ThisSession, Todo, UserId, builtin_denies, settings_of,
 };
 use crate::config::mesh_config::{MeshBrief, MeshConfig};
 use std::path::PathBuf;
@@ -415,6 +415,25 @@ fn shares() -> Shares {
         )),
         refusal: None,
     }
+}
+
+/// Files fetched from ephemeris and from the laptop, as the Downloaded view lists them.
+pub(crate) fn with_downloads(view: &mut MeshView) {
+    let file = |from: &str, path: &str, size: u64, minutes: u64| {
+        let from = session_id(from);
+        Downloaded {
+            id: DownloadId::new(&format!("{}/{path}", from.as_str())),
+            from,
+            path: path.to_string(),
+            size,
+            modified: ago(minutes),
+        }
+    };
+    view.downloaded = vec![
+        file("ephemeris", "docs/ci.md", 12_288, 25),
+        file("ephemeris", "docs/parser-notes.md", 4_096, 80),
+        file("laptop", "notes/rollout.txt", 900, 200),
+    ];
 }
 
 #[cfg(test)]

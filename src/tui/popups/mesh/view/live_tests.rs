@@ -1,5 +1,7 @@
 #![cfg(unix)]
 
+use super::super::actions::Target;
+use super::super::tabs::files::downloaded_actions;
 use super::*;
 use crate::mesh::PEER_STALE_AFTER;
 use crate::mesh::Rfc3339;
@@ -9,6 +11,9 @@ use crate::mesh::test_support::{
     FarewellTime, LeftMark, PeerSighting, TestNode, TestNodeHandle, TrustList, fake_hash,
     loopback_relay,
 };
+use crate::prompt::{PromptAnswer, ScriptedPrompter};
+use crate::repl::mesh::{CoreCx, CoreOutcome};
+use crate::utils::create_abort_signal;
 use tokio::task::JoinHandle;
 
 const TRUSTED: u8 = 0xa1;
@@ -249,6 +254,96 @@ async fn online_agrees_with_online_count_on_a_live_mesh() {
 
     assert_eq!(view.online(), online_count(&mesh.app.mesh));
     assert_eq!(view.online(), 2);
+    mesh.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_live_load_lists_what_the_node_downloaded() {
+    let mesh = LiveSlot::start("view-live-downloaded").await;
+    let root = mesh.node.runtime.inbox_staging().root().to_path_buf();
+    let folder = root.join(fake_hash(TRUSTED)).join("docs");
+    std::fs::create_dir_all(&folder).unwrap();
+    std::fs::write(folder.join("notes.md"), "notes").unwrap();
+
+    let view = load(&mesh.app).await.unwrap();
+
+    assert_eq!(view.downloads, DownloadsRead::Whole);
+    let downloaded: Vec<_> = view
+        .downloaded
+        .iter()
+        .map(|file| (file.from.clone(), file.path.as_str(), file.size))
+        .collect();
+    assert_eq!(downloaded, [(session(TRUSTED), "docs/notes.md", 5)]);
+    mesh.stop().await;
+}
+
+/// Runs the job the Downloaded view's `P` starts, on a fresh load of `app`'s view.
+async fn run_purge(app: &AppState, prompter: &ScriptedPrompter) -> CoreOutcome {
+    let view = load(app).await.unwrap();
+    let target = Target {
+        key: None,
+        view: &view,
+        now: SystemTime::now(),
+    };
+    let [purge] = downloaded_actions() else {
+        panic!("the Downloaded view offers the purge alone");
+    };
+    let job = (purge.job)(&target).expect("the purge has a job");
+    let abort = create_abort_signal();
+    job(CoreCx {
+        app,
+        abort: &abort,
+        prompter,
+    })
+    .await
+    .unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_purge_job_with_nothing_downloaded_asks_nothing_and_removes_nothing() {
+    let mesh = LiveSlot::start("view-live-purge-nothing").await;
+    let root = mesh.node.runtime.inbox_staging().root().to_path_buf();
+    std::fs::create_dir_all(&root).unwrap();
+    let prompter = ScriptedPrompter::refusing();
+
+    let outcome = run_purge(&mesh.app, &prompter).await;
+
+    assert!(!outcome.text.plain().is_empty());
+    assert!(outcome.warnings.is_empty());
+    assert!(prompter.requests().is_empty());
+    assert!(root.is_dir(), "the empty folder is left in place");
+    mesh.stop().await;
+}
+
+/// Declining leaves every file where it was; agreeing empties the folder, and the
+/// outcome names the folder it emptied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_purge_job_removes_the_downloads_only_once_agreed() {
+    let mesh = LiveSlot::start("view-live-purge-staged").await;
+    let root = mesh.node.runtime.inbox_staging().root().to_path_buf();
+    let files = [
+        root.join(fake_hash(TRUSTED)).join("docs").join("a.txt"),
+        root.join("ab".repeat(16)).join("b.txt"),
+    ];
+    for file in &files {
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(file, "staged").unwrap();
+    }
+    let prompter = ScriptedPrompter::new(vec![
+        PromptAnswer::Confirmed(false),
+        PromptAnswer::Confirmed(true),
+    ]);
+
+    let declined = run_purge(&mesh.app, &prompter).await;
+    assert_eq!(prompter.requests().len(), 1);
+    assert!(files.iter().all(|file| file.is_file()), "{files:?}");
+
+    let agreed = run_purge(&mesh.app, &prompter).await;
+    assert_eq!(prompter.requests().len(), 2);
+    assert!(!root.exists(), "the download folder is gone");
+    let shown = root.display().to_string();
+    assert!(agreed.text.plain().contains(&shown), "{}", agreed.text);
+    assert!(!declined.text.plain().contains(&shown), "{}", declined.text);
     mesh.stop().await;
 }
 

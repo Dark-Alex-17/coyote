@@ -265,6 +265,16 @@ fn nothing_staged(inbox_root: &Path) -> String {
     format!("Nothing is staged under {}.", inbox_root.display())
 }
 
+/// The question a purge of the running node's inbox asks, as the pop-up asks it; `None`
+/// while nothing is staged.
+pub(crate) fn purge_inbox_files_question(cx: &CoreCx<'_>) -> Result<Option<Confirm>> {
+    let runtime = running(cx)?;
+    let staging = runtime.inbox_staging();
+    let inbox_root = staging.root();
+    let staged = staged_for_purge(inbox_root, &runtime.current_instance_id())?;
+    Ok(staged.map(|staged| purge_inbox_files_confirm(inbox_root, &staged, false)))
+}
+
 /// The question a purge of `inbox_root` asks, or with `dry_run` the list `--dry-run`
 /// prints of what it takes, with the token of the walk either came from. The staged
 /// paths are printed byte for byte.

@@ -11,6 +11,7 @@
 //! included when they do not exist yet, and every file it writes is `0o600`; a directory
 //! that already existed, that same `inbox_dir` or the cache dir, keeps the mode it had.
 
+use crate::mesh::shares::DEFAULT_LIST_WALK_BOUND;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, canonicalize, hex_lower, mesh_cache_dir};
 use crate::utils::fs::create_private_dir_all;
@@ -18,6 +19,7 @@ use crate::utils::fs::create_private_dir_all;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{fmt, fs, io};
 
 pub(crate) fn inbox_root(cache_dir: &Path, instance_id: &str) -> PathBuf {
@@ -68,6 +70,26 @@ pub(crate) struct InboxStaging {
     root: PathBuf,
 }
 
+/// A file `stage` left under the inbox root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedFile {
+    /// The directory it sits under, named for the session it came from.
+    pub(crate) peer_dir: String,
+    /// Its path under that directory, `/`-separated.
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    /// `None` where the filesystem keeps no modified time.
+    pub(crate) modified: Option<SystemTime>,
+}
+
+/// What a bounded walk of the inbox read, sorted by peer directory then path.
+#[derive(Debug, Default)]
+pub(crate) struct StagedFiles {
+    pub(crate) files: Vec<StagedFile>,
+    /// The walk stopped at its bound, so `files` holds only what it read before.
+    pub(crate) truncated: bool,
+}
+
 impl InboxStaging {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
@@ -86,6 +108,98 @@ impl InboxStaging {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Every regular file staged under the root, sorted by peer directory then path,
+    /// read without writing anything. A link is neither followed nor listed, a root that
+    /// is itself a link is refused, and a root not created yet holds nothing. The temp
+    /// file a write holds for a moment is left out, and so is an entry a concurrent
+    /// stage or purge removes mid-walk. The walk stops after `DEFAULT_LIST_WALK_BOUND`
+    /// directory entries, as the purge's walk does.
+    pub(crate) fn staged_files(&self) -> io::Result<StagedFiles> {
+        self.staged_files_within(DEFAULT_LIST_WALK_BOUND)
+    }
+
+    fn staged_files_within(&self, bound: usize) -> io::Result<StagedFiles> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other("the inbox root is a link"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(StagedFiles::default());
+            }
+            Err(err) => return Err(err),
+        }
+        let mut staged = StagedFiles::default();
+        let mut visited = 0;
+        let mut peers = Vec::new();
+        let Some(top_entries) = unless_vanished(fs::read_dir(&self.root))? else {
+            return Ok(staged);
+        };
+        for peer in top_entries {
+            if visited == bound {
+                staged.truncated = true;
+                return Ok(staged);
+            }
+            visited += 1;
+            let Some(peer) = unless_vanished(peer)? else {
+                continue;
+            };
+            if unless_vanished(peer.file_type())?.is_some_and(|kind| kind.is_dir()) {
+                peers.push(peer);
+            }
+        }
+        'walk: for peer in peers {
+            let peer_dir = peer.file_name().to_string_lossy().into_owned();
+            let top = peer.path();
+            let mut pending = vec![top.clone()];
+            while let Some(dir) = pending.pop() {
+                let Some(entries) = unless_vanished(fs::read_dir(&dir))? else {
+                    continue;
+                };
+                for entry in entries {
+                    if visited == bound {
+                        staged.truncated = true;
+                        break 'walk;
+                    }
+                    visited += 1;
+                    let Some(entry) = unless_vanished(entry)? else {
+                        continue;
+                    };
+                    let Some(kind) = unless_vanished(entry.file_type())? else {
+                        continue;
+                    };
+                    if kind.is_dir() {
+                        pending.push(entry.path());
+                        continue;
+                    }
+                    if !kind.is_file() || entry.file_name().to_string_lossy().starts_with(".tmp-") {
+                        continue;
+                    }
+                    let Some(meta) = unless_vanished(entry.metadata())? else {
+                        continue;
+                    };
+                    let path = entry.path();
+                    let relative: Vec<String> = path
+                        .strip_prefix(&top)
+                        .expect("the walk only visits entries under the directory it started in")
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    staged.files.push(StagedFile {
+                        peer_dir: peer_dir.clone(),
+                        path: relative.join("/"),
+                        size: meta.len(),
+                        modified: meta.modified().ok(),
+                    });
+                }
+            }
+        }
+        staged
+            .files
+            .sort_by(|a, b| (&a.peer_dir, &a.path).cmp(&(&b.peer_dir, &b.path)));
+        Ok(staged)
     }
 
     /// A file already at the target with the same `sha256` is reused without a write; one
@@ -154,6 +268,16 @@ impl InboxStaging {
             }
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+/// `None` for a path a concurrent stage or purge removed between the listing and the
+/// read; any other error stands.
+fn unless_vanished<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -1218,6 +1342,138 @@ mod tests {
         assert!(
             !tmp.path.join("cache-unused").exists(),
             "the cache dir is not consulted when an override is set"
+        );
+    }
+
+    #[test]
+    fn staged_files_lists_every_file_under_each_peer_directory_sorted() {
+        let tmp = TempDir::new("inbox-staged-files");
+        let inbox = staging(&tmp);
+        for (rel, bytes) in [("docs/sub/b.md", &b"bb"[..]), ("a.txt", b"a")] {
+            inbox
+                .stage(PEER, &WirePath::parse(rel).unwrap(), &digest(bytes), bytes)
+                .unwrap();
+        }
+        let other = "0123456789abcdef0123456789abcdef";
+        fs::create_dir_all(inbox.root.join(other)).unwrap();
+        fs::write(inbox.root.join(other).join("c.md"), "ccc").unwrap();
+        fs::write(inbox.root.join(DEST32).join(".tmp-0001"), "partial").unwrap();
+        fs::write(inbox.root.join("stray.txt"), "not under a peer").unwrap();
+
+        let files = inbox.staged_files().unwrap().files;
+
+        let listed: Vec<(&str, &str, u64)> = files
+            .iter()
+            .map(|file| (file.peer_dir.as_str(), file.path.as_str(), file.size))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (other, "c.md", 3),
+                (DEST32, "a.txt", 1),
+                (DEST32, "docs/sub/b.md", 2),
+            ]
+        );
+        assert!(files.iter().all(|file| file.modified.is_some()));
+    }
+
+    #[test]
+    fn staged_files_of_a_root_not_created_yet_is_empty() {
+        let tmp = TempDir::new("inbox-staged-missing");
+        let inbox = staging(&tmp);
+
+        assert!(inbox.staged_files().unwrap().files.is_empty());
+        assert!(!inbox.root.exists(), "listing writes nothing");
+    }
+
+    #[test]
+    fn staged_files_never_follows_a_link() {
+        let tmp = TempDir::new("inbox-staged-links");
+        let inbox = staging(&tmp);
+        let outside = tmp.path.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let peer_dir = inbox.root.join(DEST32);
+        fs::create_dir_all(&peer_dir).unwrap();
+        fs::write(peer_dir.join("kept.txt"), "kept").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, peer_dir.join("dir-link")).unwrap();
+            symlink(outside.join("secret.txt"), peer_dir.join("file-link")).unwrap();
+            symlink(&outside, inbox.root.join("peer-link")).unwrap();
+            let linked_root = tmp.path.join("linked-root");
+            symlink(&inbox.root, &linked_root).unwrap();
+            assert!(InboxStaging::new(linked_root).staged_files().is_err());
+        }
+
+        let paths: Vec<String> = inbox
+            .staged_files()
+            .unwrap()
+            .files
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+
+        assert_eq!(paths, ["kept.txt"]);
+    }
+
+    #[test]
+    fn staged_files_stop_at_the_bound_and_say_so() {
+        let tmp = TempDir::new("inbox-staged-bound");
+        let inbox = staging(&tmp);
+        let peer_dir = inbox.root.join(DEST32);
+        fs::create_dir_all(&peer_dir).unwrap();
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for name in names {
+            fs::write(peer_dir.join(name), name).unwrap();
+        }
+
+        let cut = inbox.staged_files_within(3).unwrap();
+        assert!(cut.truncated);
+        let read: Vec<&str> = cut.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(read.len(), 2, "the peer directory and two files: {read:?}");
+        assert!(read.is_sorted(), "{read:?}");
+        assert!(read.iter().all(|path| names.contains(path)), "{read:?}");
+
+        let whole = inbox.staged_files_within(5).unwrap();
+        assert!(!whole.truncated);
+        let read: Vec<&str> = whole.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(read, names);
+    }
+
+    #[test]
+    fn staged_files_stop_among_the_peer_directories_with_no_file_read() {
+        let tmp = TempDir::new("inbox-staged-bound-peers");
+        let inbox = staging(&tmp);
+        for peer in ["a", "b", "c"] {
+            let dir = inbox.root.join(peer.repeat(32));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("file.txt"), peer).unwrap();
+        }
+
+        let cut = inbox.staged_files_within(2).unwrap();
+
+        assert!(cut.truncated);
+        assert!(cut.files.is_empty(), "{:?}", cut.files);
+    }
+
+    #[test]
+    fn a_path_removed_mid_walk_is_skipped_and_other_errors_stand() {
+        let tmp = TempDir::new("inbox-staged-vanished");
+        let gone = tmp.path.join("gone");
+
+        assert!(unless_vanished(fs::read_dir(&gone)).unwrap().is_none());
+        assert!(
+            unless_vanished(fs::symlink_metadata(&gone))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unless_vanished(Ok(7)).unwrap(), Some(7));
+        let denied: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(
+            unless_vanished(denied).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
         );
     }
 }
