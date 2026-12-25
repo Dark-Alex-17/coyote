@@ -471,6 +471,12 @@ pub(super) async fn handle_send(
         Ok(out) => out,
         Err(err) => return Ok(send_error(&err)),
     };
+    if kind == SendKind::Cancel
+        && let Some(task_id) = out.in_reply_to.as_deref()
+        && let Some(err) = unheld_cancel(slot, task_id, &destination)
+    {
+        return Ok(send_error(&err));
+    }
     // mesh__send does not pass trusted_peer, so the own-session refusal is checked here,
     // after the message fields, as an access request checks its paths first.
     if runtime.is_own_destination(&destination) {
@@ -619,6 +625,23 @@ fn sent_thread(out: &OutboundPeer) -> Option<&str> {
         (Some(thread), _) => Some(thread),
         (None, None) => Some(&out.id),
         (None, Some(_)) => None,
+    }
+}
+
+/// Why a cancel naming `task_id` may not go to `destination`: a cancel stops only a task
+/// this session sent that is still sent or accepted, and goes only where that task went.
+fn unheld_cancel(slot: &MeshSlot, task_id: &str, destination: &str) -> Option<SendError> {
+    match slot.correlations().open_task(task_id) {
+        None => Some(SendError::InvalidWork(format!(
+            "in_reply_to \"{task_id}\" names no task this session sent that is still sent or accepted, so there is nothing to cancel; kind: \"cancel\" stops only a task this session's mesh__send kind: \"task\" sent and whose result has not arrived"
+        ))),
+        Some(correlation) if correlation.record.peer_destination != destination => {
+            Some(SendError::InvalidWork(format!(
+                "task \"{task_id}\" went to {}, not to {destination}; send its cancel with that session as `to`",
+                correlation.record.peer_destination
+            )))
+        }
+        Some(_) => None,
     }
 }
 

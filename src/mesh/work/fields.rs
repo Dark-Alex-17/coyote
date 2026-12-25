@@ -89,15 +89,19 @@ pub(crate) enum FieldsRefusal {
 
 impl FieldsRefusal {
     /// The refusal reason on the wire.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until a requester reads work refusals")
-    )]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::NoProfile => "no_profile",
             Self::InvalidParams => "invalid_params",
         }
+    }
+
+    /// The refusal a reply's top-level `refusal` names, when it is one of these; a worker
+    /// may refuse for other reasons, which read as `None`.
+    pub(crate) fn from_wire(text: &str) -> Option<Self> {
+        [Self::NoProfile, Self::InvalidParams]
+            .into_iter()
+            .find(|refusal| refusal.as_str() == text)
     }
 }
 
@@ -464,6 +468,12 @@ mod tests {
     fn refusals_spell_their_wire_reasons() {
         assert_eq!(FieldsRefusal::NoProfile.as_str(), "no_profile");
         assert_eq!(FieldsRefusal::InvalidParams.as_str(), "invalid_params");
+        for refusal in [FieldsRefusal::NoProfile, FieldsRefusal::InvalidParams] {
+            assert_eq!(FieldsRefusal::from_wire(refusal.as_str()), Some(refusal));
+        }
+        for other in ["not_trusted", "No_profile", ""] {
+            assert_eq!(FieldsRefusal::from_wire(other), None, "{other}");
+        }
     }
 
     #[test]
