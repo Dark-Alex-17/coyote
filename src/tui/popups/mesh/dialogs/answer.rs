@@ -40,7 +40,6 @@ const ANSWER: usize = 0;
 const DISMISS: usize = 2;
 /// The choice is as wide as the question's lines it leads with.
 const CHOICE_WIDTH: u16 = 78;
-const WRITE_WIDTH: u16 = 76;
 const WRITE_ROWS: usize = 4;
 /// The answer's text the write box's `Same as` line quotes, cut to this.
 const QUOTE_WIDTH: usize = 32;
@@ -315,8 +314,6 @@ fn write_box(target: &Target<'_>) -> OpenModal {
     ];
     let id = question.id.to_string();
     let dialog = FormDialog::new(question.title(), "", FormState::new(fields), FORM_HINTS)
-        .width(WRITE_WIDTH)
-        .centred()
         .rule_above_notes()
         .live_note(move |state| same_as_written(&id, state));
     OpenModal {
@@ -480,6 +477,7 @@ mod tests {
     use crate::prompt::ScriptedPrompter;
     use crate::repl::mesh::COMMANDS;
     use crate::tui::keys::OverlayKind;
+    use crate::tui::popups::kit::form::assert_placed_as_a_form;
     use crate::tui::popups::run::PopupJob;
     use crate::tui::popups::{Popup, PopupData, PopupFocus, PopupId, PopupKey, open_for_line};
     use crate::tui::sink::UiMsg;
@@ -495,6 +493,7 @@ mod tests {
     const SILENTLY: usize = 3;
     const FIRST_LINE: &str = "Wait for my merge, I'll push it within the hour.";
     const SECOND_LINE: &str = "I'll ping you when it's in.";
+    const CURSOR: &str = "▏";
 
     fn question() -> RowKey {
         RowKey::Request(RequestKey::Inbound(MessageId::new("q3")))
@@ -606,6 +605,23 @@ mod tests {
             );
             let mut harness = open(80, 24);
             insta::assert_snapshot!(format!("{name}_80x24"), harness.draw());
+        }
+    }
+
+    #[test]
+    fn the_write_box_keeps_its_place_and_its_text_as_the_terminal_resizes() {
+        let mut harness = written(120, 36);
+        for (width, height) in [(120, 36), (80, 24), (200, 60), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| harness.app.render(frame)).unwrap();
+            let rows =
+                assert_placed_as_a_form(terminal.backend().buffer(), "Answer ephemeris (Maki)");
+            assert!(rows.iter().any(|row| row.contains(FIRST_LINE)), "{rows:#?}");
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains(&format!("{SECOND_LINE}{CURSOR}"))),
+                "{rows:#?}"
+            );
         }
     }
 

@@ -32,9 +32,8 @@ const OK: &str = "✓ ";
 const WARN: &str = "⚠ ";
 const THUMB: &str = "┃";
 const RULE: &str = "┄"; // debris-exempt: the glyph draws the rule over a box's notes
-/// A form asked in a box of its own: room for a label column and a line of
-/// text beside it.
-const FORM_DIALOG_WIDTH: u16 = 84;
+/// The widest a form asked in a box grows, as wide as the other forms' boxes.
+const FORM_WIDTH: u16 = 76;
 /// The columns a label takes in a form asked in a box, before its well.
 const WELL_LABEL_WIDTH: u16 = 10;
 /// The empty rows a several-line field shows past its text, and the most
@@ -1407,9 +1406,6 @@ pub(crate) struct FormDialog {
     note: String,
     /// The keys named while the focused field names none of its own.
     hints: HintLadder<'static>,
-    width: u16,
-    /// Centred down the room rather than at its top.
-    centred: bool,
     /// A dashed rule over the notes that end the form.
     rule_above_notes: bool,
     /// A note after the form's own, made from what the form holds each
@@ -1431,22 +1427,9 @@ impl FormDialog {
             title: title.into(),
             note: note.into(),
             hints,
-            width: FORM_DIALOG_WIDTH,
-            centred: false,
             rule_above_notes: false,
             live_note: None,
         }
-    }
-
-    /// The box `width` columns wide, borders included, where the room allows.
-    pub(crate) fn width(mut self, width: u16) -> Self {
-        self.width = width;
-        self
-    }
-
-    pub(crate) fn centred(mut self) -> Self {
-        self.centred = true;
-        self
     }
 
     pub(crate) fn rule_above_notes(mut self) -> Self {
@@ -1667,9 +1650,9 @@ fn move_row(input: &mut TextArea, width: usize, down: bool) {
     input.move_cursor(CursorMove::Jump(jump(target.line), jump(to)));
 }
 
-/// The form dialog centred across `upper`, the screen above the status
-/// line, at the top of it unless centred down it too, on a band of the
-/// chrome surface a column wider on each side.
+/// The form dialog centred in `upper`, the screen above the status line,
+/// as tall as its rows need and a row clear of the top where it can be, on
+/// a band of the chrome surface a column wider on each side.
 pub(crate) struct FormDialogView<'a> {
     pub(crate) dialog: &'a FormDialog,
     pub(crate) theme: &'a Theme,
@@ -1680,7 +1663,7 @@ impl Widget for FormDialogView<'_> {
         let dialog = self.dialog;
         let theme = self.theme;
         let room = upper.inner(MARGIN).intersection(*buf.area());
-        let width = dialog.width.min(room.width.saturating_sub(2));
+        let width = FORM_WIDTH.min(room.width.saturating_sub(2));
         if width <= BOX_CHROME || room.height < 3 {
             return;
         }
@@ -1697,14 +1680,12 @@ impl Widget for FormDialogView<'_> {
             .saturating_add(2)
             .min(room.height);
         let top = dialog.state.well_top(&rows, usize::from(height - 2));
-        let y = if dialog.centred {
-            room.y + (room.height - height) / 2
-        } else {
-            room.y
-        };
         let area = Rect {
             x: upper.x + (upper.width - width) / 2,
-            y,
+            y: room.y
+                + ((room.height - height) / 2)
+                    .max(1)
+                    .min(room.height - height),
             width,
             height,
         };
@@ -1735,6 +1716,76 @@ impl Widget for FormDialogView<'_> {
             view.draw_well_row(row, Rect::new(x, y, text_width, 1), buf);
         }
     }
+}
+
+/// The rows of the box titled `title` in a whole screen drawn into
+/// `buffer`, checked to sit where a form dialog sits in the screen above
+/// the first rule across its width, the area the TUI draws pop-ups in.
+/// For pop-ups' tests that draw a form at several terminal sizes.
+#[cfg(test)]
+pub(crate) fn assert_placed_as_a_form(buffer: &Buffer, title: &str) -> Vec<String> {
+    let screen = buffer.area;
+    let rule = screen
+        .rows()
+        .position(|row| row.positions().all(|at| buffer[at].symbol() == "─")) // debris-exempt: the drawn rule
+        .unwrap_or_else(|| panic!("no rule across the screen"));
+    let upper = Rect {
+        height: u16::try_from(rule).unwrap_or(u16::MAX),
+        ..screen
+    };
+    let room = upper.inner(MARGIN);
+    let area = boxed(buffer, title);
+    assert_eq!(
+        area.intersection(room),
+        area,
+        "{area:?} spills out of {room:?}"
+    );
+    assert_eq!(
+        area.width,
+        FORM_WIDTH.min(room.width - 2),
+        "{area:?} in {room:?}"
+    );
+    assert!(
+        (area.x - room.x).abs_diff(room.right() - area.right()) <= 1,
+        "{area:?} is not centred in {room:?}"
+    );
+    let spare = room.height - area.height;
+    assert_eq!(
+        area.y - room.y,
+        (spare / 2).max(1).min(spare),
+        "{area:?} in {room:?}"
+    );
+    area.rows()
+        .map(|row| row.positions().map(|at| buffer[at].symbol()).collect())
+        .collect()
+}
+
+/// The box in `buffer` whose top border starts with `title`: from its top
+/// left corner to the first top right one after it and down to the bottom
+/// left one under it.
+#[cfg(test)]
+fn boxed(buffer: &Buffer, title: &str) -> Rect {
+    use ratatui::layout::Position;
+    let area = buffer.area;
+    let shows = |x: u16, y: u16, text: &str| {
+        (x..).zip(text.chars()).all(|(x, c)| {
+            buffer
+                .cell((x, y))
+                .is_some_and(|cell| cell.symbol().chars().eq([c]))
+        })
+    };
+    let corner = format!("┌ {title} "); // debris-exempt: the box's drawn corner
+    let Position { x, y } = area
+        .positions()
+        .find(|at| shows(at.x, at.y, &corner))
+        .unwrap_or_else(|| panic!("no box titled {title}"));
+    let right = (x + 1..area.right())
+        .find(|&at| shows(at, y, "┐")) // debris-exempt: the box's drawn corner
+        .unwrap_or_else(|| panic!("the box titled {title} has no right corner"));
+    let bottom = (y + 1..area.bottom())
+        .find(|&at| shows(x, at, "└")) // debris-exempt: the box's drawn corner
+        .unwrap_or_else(|| panic!("the box titled {title} has no bottom"));
+    Rect::new(x, y, right + 1 - x, bottom + 1 - y)
 }
 
 #[cfg(test)]
@@ -2496,11 +2547,9 @@ mod tests {
     }
 
     #[test]
-    fn a_box_can_be_narrower_centred_with_fixed_rows_a_tag_and_a_ruled_live_note() {
+    fn a_box_is_centred_with_fixed_rows_a_tag_and_a_ruled_live_note() {
         let lines = Field::lines("Message", "").rows(3).label_tag("Markdown");
         let mut dialog = message_box(vec![lines])
-            .width(50)
-            .centred()
             .rule_above_notes()
             .live_note(|state| match state.value("Message") {
                 Some(Value::Text(text)) => format!("Says {}", text.replace('\n', " ")),
@@ -2519,8 +2568,8 @@ mod tests {
             .position(|row| row.contains("┌ Write")) // debris-exempt: the box's drawn corner
             .unwrap_or_else(|| panic!("{rows:#?}"));
         assert_eq!(top, 7, "{rows:#?}");
-        assert_eq!(rows[top].find('┌'), Some(15), "{rows:#?}"); // debris-exempt: the box's drawn corner
-        assert_eq!(rows[top].chars().position(|c| c == '┐'), Some(64)); // debris-exempt: the box's drawn corner
+        assert_eq!(rows[top].find('┌'), Some(2), "{rows:#?}"); // debris-exempt: the box's drawn corner
+        assert_eq!(rows[top].chars().position(|c| c == '┐'), Some(77)); // debris-exempt: the box's drawn corner
         assert!(rows[top + 1].contains("Message"), "{rows:#?}");
         assert!(
             rows[top + 1].trim_end().ends_with("Markdown │"), // debris-exempt: the box's drawn border
@@ -2531,11 +2580,41 @@ mod tests {
             rows[top + 4].contains(&format!("five{CURSOR}")),
             "{rows:#?}"
         );
-        assert!(rows[top + 6].contains(&RULE.repeat(46)), "{rows:#?}");
+        assert!(rows[top + 6].contains(&RULE.repeat(72)), "{rows:#?}");
         assert!(
             rows[top + 7].contains("Says one two three four five"),
             "{rows:#?}"
         );
         assert!(rows[top + 8].contains('└'), "{rows:#?}"); // debris-exempt: the box's drawn corner
+    }
+
+    #[test]
+    fn a_fixed_text_area_scrolls_inside_a_box_cut_to_a_short_terminal() {
+        let mut fields: Vec<Field> = ["To", "About", "When"].map(Field::note).into();
+        fields.push(Field::lines("Message", "").rows(4));
+        let mut dialog = message_box(fields);
+        type_text(&mut dialog.state, "one");
+        for line in ["two", "three", "four"] {
+            assert!(dialog.state.handle(PopupKey::Enter));
+            type_text(&mut dialog.state, line);
+        }
+
+        let rows = rows_of(&draw_box(&dialog, 80, 10));
+
+        let top = rows
+            .iter()
+            .position(|row| row.contains("┌ Write")) // debris-exempt: the box's drawn corner
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        let bottom = rows
+            .iter()
+            .position(|row| row.contains('└')) // debris-exempt: the box's drawn corner
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!((top, bottom), (1, 8), "{rows:#?}");
+        assert!(
+            rows[top..bottom]
+                .iter()
+                .any(|row| row.contains(&format!("four{CURSOR}"))),
+            "{rows:#?}"
+        );
     }
 }
