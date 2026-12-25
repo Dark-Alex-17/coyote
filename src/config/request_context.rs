@@ -11770,7 +11770,9 @@ mod steer_delivery_tests {
     /// next turn's request still carries it, while the stored text the user sees stays
     /// what they typed.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn a_preamble_steer_stays_in_the_conversation_the_next_turn_sends() {
+        let _config = crate::testing::TestConfigDirGuard::new("rc-steer-stored");
         let mut session = SteeringSession::start("rc-steer-stored").await;
         session.seat_session();
         session.file_steer("s1", "stored-probe");

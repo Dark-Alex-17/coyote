@@ -1348,6 +1348,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn a_delivered_message_gets_a_text_only_request_and_its_reply_is_kept() {
+        let _config = crate::testing::TestConfigDirGuard::new("turn-driver-forced-reply");
         let mut ctx = claude_ctx();
         let mut session = Session::default();
         session.set_model(ctx.model.clone());
@@ -1455,6 +1456,7 @@ mod tests {
     #[tokio::test]
     #[serial]
     async fn the_text_only_request_goes_out_before_a_due_checkpoint() {
+        let _config = crate::testing::TestConfigDirGuard::new("turn-driver-checkpoint");
         let mut ctx = silent_ctx();
         let mut data = ModelData::new("small-window");
         data.max_input_tokens = Some(8_000);
