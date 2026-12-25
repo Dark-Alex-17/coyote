@@ -198,10 +198,6 @@ pub(crate) enum CancelBy {
     /// The identity hash, hex, of whoever asks; only the task's requester may.
     Requester(String),
     /// The person running the worker, who may cancel any task.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until a command cancels work")
-    )]
     Owner,
 }
 
