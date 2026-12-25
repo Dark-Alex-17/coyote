@@ -3,19 +3,22 @@
 
 use super::super::actions::{ActionSpec, Target};
 use super::super::tree::{RowKey, printable};
-use super::super::view::{RequestKey, RequestKind};
+use super::super::view::{MessageId, RequestKey, RequestKind};
+use super::super::{STRIP, Tab};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal, choosing};
 use crate::repl::mesh::{
     Answering, Consent, CoreCx, CoreOutcome, MESH_OFF, Verb, answer_core, dismiss_one_core,
     no_open_question,
 };
 use crate::tui::notices::cut;
-use crate::tui::popups::kit::actions::command_line;
+use crate::tui::popups::kit::actions::{ActionList, command_line};
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption};
 use crate::tui::popups::kit::form::{Field, FormDialog, FormState, Value};
 use crate::tui::popups::kit::frame::HintLadder;
+use crate::tui::popups::kit::hub::HubItem;
+use crate::tui::popups::kit::list::StyledRow;
 use crate::tui::popups::run::{CoreJob, core_job};
-use crate::tui::popups::{PopupCx, PopupOutcome};
+use crate::tui::popups::{PopupCx, PopupFocus, PopupKey, PopupOutcome};
 use anyhow::{Result, anyhow};
 use std::time::SystemTime;
 
@@ -407,6 +410,61 @@ async fn replied(cx: &CoreCx<'_>, id: &str, reply: Reply) -> Result<CoreOutcome>
             answer_core(cx, id, answering, &who, &text, None, Consent::Yes).await
         }
         Reply::Dismiss { silent } => dismiss_one_core(cx, record, silent, Consent::Yes).await,
+    }
+}
+
+impl super::super::State {
+    /// Opens the answer dialog on the question `focus` names, over the
+    /// Inbox, as soon as the view is loaded.
+    pub(crate) fn focus(&mut self, focus: PopupFocus) {
+        self.pending = Some(focus);
+        self.answer_pending();
+    }
+
+    /// Opens the answer dialog on the pending question, its row selected on
+    /// the Inbox; a question the view does not list leaves the Inbox as it is.
+    pub(in crate::tui::popups::mesh) fn answer_pending(&mut self) {
+        if self.view.is_none() {
+            return;
+        }
+        let Some(PopupFocus(id)) = self.pending.take() else {
+            return;
+        };
+        while STRIP[self.tabs.active()].1 != Tab::Inbox {
+            self.tabs.on_key(PopupKey::Tab);
+        }
+        self.tab = Tab::Inbox;
+        self.menu = false;
+        self.hub.get_mut().set_detail_open(false);
+        *self.pane.get_mut() = None;
+        self.rebuild();
+        // The hub learns the rows' keys as it draws; these rows, drawn in
+        // full on the next draw, let the question be selected before it.
+        let rows = self
+            .tree
+            .visible(&self.folds)
+            .map(|row| HubItem::Styled {
+                key: row.key.clone(),
+                row: StyledRow {
+                    key: row.label.clone(),
+                    cells: Vec::new(),
+                },
+            })
+            .collect();
+        let key = RowKey::Request(RequestKey::Inbound(MessageId::new(&id)));
+        let hub = self.hub.get_mut();
+        hub.set_rows(rows);
+        hub.select(&key);
+        if hub.selected() != Some(&key) {
+            return;
+        }
+        let Some(data) = &self.view else {
+            return;
+        };
+        self.modal = Some(Box::new(open(&data.target(Some(&key)))));
+        // The answer dialog offers no actions of the frame's, and with no
+        // context to hand `on_context` this is the list it would build.
+        self.actions = ActionList::default();
     }
 }
 

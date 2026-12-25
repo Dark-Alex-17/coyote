@@ -296,60 +296,6 @@ impl State {
         self.answer_pending();
     }
 
-    /// Opens the answer dialog on the question `focus` names, over the
-    /// Inbox, as soon as the view is loaded.
-    pub(crate) fn focus(&mut self, focus: PopupFocus) {
-        self.pending = Some(focus);
-        self.answer_pending();
-    }
-
-    /// Opens the answer dialog on the pending question, its row selected on
-    /// the Inbox; a question the view does not list leaves the Inbox as it is.
-    fn answer_pending(&mut self) {
-        if self.view.is_none() {
-            return;
-        }
-        let Some(PopupFocus(id)) = self.pending.take() else {
-            return;
-        };
-        while STRIP[self.tabs.active()].1 != Tab::Inbox {
-            self.tabs.on_key(PopupKey::Tab);
-        }
-        self.tab = Tab::Inbox;
-        self.menu = false;
-        self.hub.get_mut().set_detail_open(false);
-        *self.pane.get_mut() = None;
-        self.rebuild();
-        // The hub learns the rows' keys as it draws; these rows, drawn in
-        // full on the next draw, let the question be selected before it.
-        let rows = self
-            .tree
-            .visible(&self.folds)
-            .map(|row| HubItem::Styled {
-                key: row.key.clone(),
-                row: StyledRow {
-                    key: row.label.clone(),
-                    cells: Vec::new(),
-                },
-            })
-            .collect();
-        let key = RowKey::Request(view::RequestKey::Inbound(view::MessageId::new(&id)));
-        let hub = self.hub.get_mut();
-        hub.set_rows(rows);
-        hub.select(&key);
-        if hub.selected() != Some(&key) {
-            return;
-        }
-        let Some(data) = &self.view else {
-            return;
-        };
-        let open = dialogs::answer::open(&data.target(Some(&key)));
-        self.modal = Some(Box::new(open));
-        // The answer dialog offers no actions of the frame's, and with no
-        // context to hand `on_context` this is the list it would build.
-        self.actions = ActionList::default();
-    }
-
     /// Keeps what the share pattern `key` reaches, which the panes of its rules
     /// show from the next frame on.
     pub(crate) fn set_detail(&mut self, key: &str, detail: Detail) {
