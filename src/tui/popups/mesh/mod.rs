@@ -28,7 +28,7 @@ use super::kit::hub::{Hub, HubItem};
 use super::kit::list::{Column, StyledRow};
 use super::kit::tabs::{Tabs, tab_strip};
 use super::run::{core_job, result_banner};
-use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
+use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAnswer, PromptRequest};
 use crate::tui::fold::{fold, toggle, unfold};
@@ -50,6 +50,7 @@ use std::time::SystemTime;
 use tabs::{Enter, MenuSpec, TabSpec};
 use tree::{Segment, Tone, Tree};
 
+pub(crate) use dialogs::answer::claims_line;
 pub(crate) use tree::RowKey;
 pub(crate) use view::{MeshView, Presence, Standing};
 
@@ -198,6 +199,9 @@ pub(crate) struct State {
     /// confirmation its core asks names as doing the same. Kept only until
     /// that confirmation is asked or the action's result returns.
     run_line: Option<String>,
+    /// The question the area was opened to answer, until the view it is
+    /// looked up in is loaded.
+    pending: Option<PopupFocus>,
     tree: Tree,
     folds: HashSet<RowKey>,
     /// The tabs shown so far, whose first folds are in `folds` already.
@@ -243,6 +247,7 @@ impl State {
             under: None,
             asked: None,
             run_line: None,
+            pending: None,
             tree: Tree::default(),
             folds: HashSet::new(),
             shown_tabs: HashSet::new(),
@@ -261,6 +266,61 @@ impl State {
     pub(crate) fn set_data(&mut self, data: Data) {
         self.view = Some(data);
         self.rebuild();
+        self.answer_pending();
+    }
+
+    /// Opens the answer dialog on the question `focus` names, over the
+    /// Inbox, as soon as the view is loaded.
+    pub(crate) fn focus(&mut self, focus: PopupFocus) {
+        self.pending = Some(focus);
+        self.answer_pending();
+    }
+
+    /// Opens the answer dialog on the pending question, its row selected on
+    /// the Inbox; a question the view does not list leaves the Inbox as it is.
+    fn answer_pending(&mut self) {
+        if self.view.is_none() {
+            return;
+        }
+        let Some(PopupFocus(id)) = self.pending.take() else {
+            return;
+        };
+        while STRIP[self.tabs.active()].1 != Tab::Inbox {
+            self.tabs.on_key(PopupKey::Tab);
+        }
+        self.tab = Tab::Inbox;
+        self.menu = false;
+        self.hub.get_mut().set_detail_open(false);
+        *self.pane.get_mut() = None;
+        self.rebuild();
+        // The hub learns the rows' keys as it draws; these rows, drawn in
+        // full on the next draw, let the question be selected before it.
+        let rows = self
+            .tree
+            .visible(&self.folds)
+            .map(|row| HubItem::Styled {
+                key: row.key.clone(),
+                row: StyledRow {
+                    key: row.label.clone(),
+                    cells: Vec::new(),
+                },
+            })
+            .collect();
+        let key = RowKey::Request(view::RequestKey::Inbound(view::MessageId::new(&id)));
+        let hub = self.hub.get_mut();
+        hub.set_rows(rows);
+        hub.select(&key);
+        if hub.selected() != Some(&key) {
+            return;
+        }
+        let Some(data) = &self.view else {
+            return;
+        };
+        let open = dialogs::answer::open(&data.target(Some(&key)));
+        self.modal = Some(Box::new(open));
+        // The answer dialog offers no actions of the frame's, and with no
+        // context to hand `on_context` this is the list it would build.
+        self.actions = ActionList::default();
     }
 
     pub(crate) fn set_detail(&mut self, _key: &str, _detail: Detail) {}
@@ -397,9 +457,11 @@ impl State {
             Some(data) => {
                 let target = data.target(key.as_ref());
                 let menu = self.menu_spec();
-                self.action_specs()
+                let specs = self.action_specs();
+                specs
                     .iter()
                     .filter(|spec| menu.is_none_or(|menu| (menu.shown)(&target, spec, cx)))
+                    .filter(|spec| !shadowed(specs, spec, &target, cx))
                     .map(|spec| spec.to_action(&target, cx))
                     .collect()
             }
@@ -752,9 +814,18 @@ impl State {
         self.run_key(key, cx)
     }
 
-    /// Runs the action shown under `key`.
+    /// Runs the action shown under `key`: of the actions sharing it, the
+    /// first that applies to the highlighted row.
     fn run_key(&mut self, key: &'static str, cx: &PopupCx) -> PopupOutcome {
-        match self.action_specs().iter().find(|spec| spec.key == key) {
+        let row = self.selected_key();
+        let applies = |spec: &&ActionSpec| {
+            self.view
+                .as_ref()
+                .is_some_and(|data| (spec.applies)(&data.target(row.as_ref()), cx).is_ok())
+        };
+        let keyed = || self.action_specs().iter().filter(|spec| spec.key == key);
+        let spec = keyed().find(applies).or_else(|| keyed().next());
+        match spec {
             Some(spec) => self.run(spec, cx),
             None => PopupOutcome::None,
         }
@@ -899,6 +970,17 @@ impl State {
         }
         self.banner = banner;
     }
+}
+
+/// Whether `spec` gives way to another of `specs` under the same key that
+/// applies to the row when `spec` does not: one key may stand for different
+/// actions on different rows, and the row is offered the one it takes.
+fn shadowed(specs: &[ActionSpec], spec: &ActionSpec, target: &Target<'_>, cx: &PopupCx) -> bool {
+    let applies = |spec: &ActionSpec| (spec.applies)(target, cx).is_ok();
+    !applies(spec)
+        && specs
+            .iter()
+            .any(|other| other.key == spec.key && applies(other))
 }
 
 /// The form `form` held, an empty one left in its place until the dialog

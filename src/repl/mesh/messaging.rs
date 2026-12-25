@@ -562,7 +562,7 @@ pub(super) async fn pending_core(
 
 /// What `.mesh envoy answer <id>` sends to: the destination of the peer whose escalated
 /// question `id` names, or the question this node asked under `id`.
-pub(super) enum Answering {
+pub(crate) enum Answering {
     Peer(String),
     OwnQuestion(Box<Correlation>),
     /// A message this session sent whose reply already closed it: the follow-up goes as
@@ -683,7 +683,7 @@ pub(super) async fn answer(
 /// Sends `text` as the answer `answering` names, under the question `id`, to the session
 /// `who` names. Each route says where the text goes, and what file travels with it, before
 /// the send; an attached answer to a question the envoy holds is refused before that.
-pub(super) async fn answer_core(
+pub(crate) async fn answer_core(
     cx: &CoreCx<'_>,
     id: &str,
     answering: Answering,
@@ -794,7 +794,7 @@ pub(super) async fn answer_core(
 /// thread it opened and the session that replied in it. `inferred` marks a session read
 /// from the one reply in the thread rather than kept when the message went out, so it is
 /// kept only once a follow-up reaches it.
-pub(super) struct SentThread {
+pub(crate) struct SentThread {
     thread: String,
     destination: String,
     identity: String,
@@ -1348,7 +1348,7 @@ pub(super) fn asked_by_this_node(id: &str) -> anyhow::Error {
 }
 
 /// The id is quoted as typed, since a peer may have chosen one that reads as a command.
-fn no_open_question(id: &str) -> anyhow::Error {
+pub(crate) fn no_open_question(id: &str) -> anyhow::Error {
     QuotingError::wrap(
         NoticeText::default()
             .frame("No open question has id ")

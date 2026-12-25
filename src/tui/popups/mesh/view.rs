@@ -983,6 +983,9 @@ mod live_tests;
 mod compose_live_tests;
 
 #[cfg(test)]
+mod answer_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::PEER_STALE_AFTER;

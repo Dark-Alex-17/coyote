@@ -27,7 +27,7 @@ expression: harness.draw()
 " │     ▾ ● build-bot e2c9f310                       1 new │                                                           │ "
 " │       ● ⚑ Jo's CI bot; it posts build …  needs you 14m │                                                           │ "
 " │                                                        │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
-" │                                                        │  c command to composer                                    │ "
+" │                                                        │  a answer…   x dismiss…   c command to composer           │ "
 " └ Tab next tab  ↑↓ move  Enter read  v received/sent  n new  s sync  x clear  Space actions  ? keys  Esc close ──────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
