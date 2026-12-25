@@ -35501,6 +35501,34 @@ mod tests {
                     });
                 }
 
+                /// Ctrl-C at the first question stops the command with the interrupt, asks
+                /// nothing more and decides nothing.
+                #[test]
+                #[serial]
+                fn requests_walk_ctrl_c_stops_the_command_and_decides_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-interrupt");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Interrupted]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-interrupt").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs"]);
+                        fx.file("a-2", InboundKind::Access, &["docs/y.md"]);
+
+                        let err = out_of(&mut fx.ctx, ".mesh files requests")
+                            .await
+                            .unwrap_err();
+
+                        assert_eq!(err.to_string(), "Operation was canceled by the user");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(fx.grants().is_empty());
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        let mut ids = fx.pending_ids();
+                        ids.sort();
+                        assert_eq!(ids, ["a-1", "a-2"]);
+                        fx.stop().await;
+                    });
+                }
+
                 /// With no terminal to ask on, `.mesh files requests` prints the listing alone
                 /// and asks nothing.
                 #[test]
