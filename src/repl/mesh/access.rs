@@ -1,4 +1,6 @@
 use super::*;
+use crate::mesh::invite::{self, ConnectTrust, InviteCode};
+use crate::mesh::invites::InviteScope;
 
 pub(super) const KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked or to a user you blocked; `.mesh access unblock session <who>` or `.mesh access trust session <who>` lifts the one, `.mesh access unblock user <who>` the other.";
 pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not seen; `.mesh access unblock session <who>` lifts the block.";
@@ -440,7 +442,14 @@ fn trust_session(
     reset_knock_surfacing(ctx, &outcome.identity_hash);
     fetch_cards_after_grant(ctx, &outcome.identity_hash, Some(&outcome.destination_hash));
     let namer = trust_namer(ctx, store);
-    let mut lines = vec![trusted_destination_line(store, &namer, &outcome)];
+    out_text(&trusted_session_lines(store, &namer, &outcome).join("\n"));
+    Ok(())
+}
+
+/// What a session trust that went through reports: the trusted line, then the lifted block
+/// and each record the trust superseded.
+fn trusted_session_lines(store: &TrustStore, namer: &Namer, outcome: &TrustOutcome) -> Vec<String> {
+    let mut lines = vec![trusted_destination_line(store, namer, outcome)];
     if outcome.deny_lifted {
         lines.push("The block on this session is lifted.".to_string());
     }
@@ -450,8 +459,7 @@ fn trust_session(
             .iter()
             .map(|old| superseded_line(old, grants_all(store, &old.bound_identity))),
     );
-    out_text(&lines.join("\n"));
-    Ok(())
+    lines
 }
 
 /// The owner just acted on `identity`, so each of its instances earns one knock line
@@ -468,6 +476,126 @@ fn fetch_cards_after_grant(ctx: &RequestContext, identity: &str, destination: Op
     if let Some(runtime) = ctx.app.mesh.get() {
         runtime.fetch_cards_after_owner_grant(identity, destination);
     }
+}
+
+const CONNECT_ONLY_SESSION: &str = "Only this session";
+const CONNECT_EVERY_SESSION: &str = "Every session of this user";
+const CONNECT_WAITING: &str = "Send this reply code back to whoever invited you. You are waiting for them to accept: until they enter it, their session does not answer yours.";
+
+/// Trusts whoever sent the invite code on the line and prints the reply code that lets
+/// them trust this session back. The inviter is not asked for its card here, since it
+/// does not answer until it has entered the reply code.
+pub(super) async fn connect(
+    ctx: &RequestContext,
+    abort_signal: &AbortSignal,
+    rest: Option<&str>,
+) -> Result<()> {
+    let (code, scope) = parse_connect_args(rest.unwrap_or(""))?;
+    if code.is_empty() {
+        MeshOutput.usage("", "connect");
+        return Ok(());
+    }
+    let invite = InviteCode::decode(&code)?;
+    let runtime = live(ctx)?;
+    let destination = hex_lower(invite.session_address());
+    refuse_own_session(&runtime, &destination)?;
+    let store = trust_store(ctx)?;
+    if session_blocked(&store, &destination) {
+        let who = session_who(ctx, &store, &destination);
+        bail!(
+            "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+            short(&destination)
+        );
+    }
+    if runtime.peer_row(&destination).is_none()
+        && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
+            .await?
+            .is_none()
+    {
+        return Ok(());
+    }
+    let scope = match scope {
+        Some(scope) => scope,
+        None => match pick_connect_scope(ctx)? {
+            Some(scope) => scope,
+            None => return Ok(()),
+        },
+    };
+    let own_session: [u8; 16] = decode_hex(&runtime.current_destination_hash())
+        .and_then(|bytes| bytes.try_into().ok())
+        .ok_or_else(|| anyhow!("This session's address could not be read."))?;
+    let outcome = invite::connect(
+        &store,
+        &*ctx.app.mesh,
+        &own_session,
+        &invite,
+        scope,
+        SystemTime::now(),
+    )?;
+    let namer = trust_namer(ctx, &store);
+    let mut lines = match &outcome.trusted {
+        ConnectTrust::Session(trusted) => {
+            reset_knock_surfacing(ctx, &trusted.identity_hash);
+            trusted_session_lines(&store, &namer, trusted)
+        }
+        ConnectTrust::User {
+            identity_hash,
+            change,
+        } => {
+            reset_knock_surfacing(ctx, identity_hash);
+            let UserWords { user, theirs, .. } = UserWords::of(&namer, identity_hash);
+            vec![format!(
+                "Trusted {user}, every session of {theirs}, now and later - {}.",
+                change_text(*change)
+            )]
+        }
+    };
+    lines.push(format!("Your reply code: {}", outcome.reply));
+    lines.push(CONNECT_WAITING.to_string());
+    out_text(&lines.join("\n"));
+    Ok(())
+}
+
+/// The code and the scope flag of a `.mesh connect` line. A code may be typed with spaces
+/// between its groups, so every word that is not a flag belongs to it.
+fn parse_connect_args(rest: &str) -> Result<(String, Option<InviteScope>)> {
+    let mut scope = None;
+    let mut code = Vec::new();
+    for token in rest.split_whitespace() {
+        let flagged = match token {
+            "--session" => InviteScope::Session,
+            "--user" => InviteScope::User,
+            _ if token.starts_with("--") => return Err(unexpected(token, "", "connect")),
+            _ => {
+                code.push(token);
+                continue;
+            }
+        };
+        if scope.replace(flagged).is_some() {
+            return Err(unexpected(token, "", "connect"));
+        }
+    }
+    Ok((code.join(" "), scope))
+}
+
+/// `None` when the question was dismissed, or there was no terminal to ask on and the
+/// usage was printed instead.
+fn pick_connect_scope(ctx: &RequestContext) -> Result<Option<InviteScope>> {
+    let pick = Pick {
+        group: "",
+        verb: "connect",
+        question: "Trust only the session that invited you, or every session of its user?",
+        options: [CONNECT_ONLY_SESSION, CONNECT_EVERY_SESSION]
+            .map(str::to_string)
+            .to_vec(),
+        help: Some("Put --session or --user on the line to skip this question.".to_string()),
+    };
+    Ok(
+        pick_one(ctx.prompter.as_ref(), pick)?.map(|choice| match choice.as_str() {
+            CONNECT_EVERY_SESSION => InviteScope::User,
+            _ => InviteScope::Session,
+        }),
+    )
 }
 
 /// Without `--confirm` this is a dry run: it lists what would go and prints the token that

@@ -4,7 +4,10 @@
 
 use crate::mesh::hex_lower;
 use crate::mesh::invites::{InviteScope, InviteStore, Redeemed, Spend};
-use crate::mesh::trust::{LiveMesh, MESH_OFF, TrustChange, TrustOptions, TrustStore, row_derives};
+use crate::mesh::message::own_session_refusal;
+use crate::mesh::trust::{
+    LiveMesh, MESH_OFF, TrustChange, TrustOptions, TrustOutcome, TrustStore, row_derives,
+};
 
 use anyhow::{Result, anyhow, bail};
 use std::fmt;
@@ -321,10 +324,6 @@ impl InviteCode {
         Ok(Self::new(session_address, token))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh connect command reads it")
-    )]
     pub(crate) fn session_address(&self) -> &[u8; ADDRESS_LEN] {
         &self.0.session_address
     }
@@ -470,6 +469,60 @@ pub(crate) fn accept_reply(
     Ok(match redeemed {
         Redeemed::NoOpenInvite => AcceptOutcome::Refused(AcceptRefusal::NoOpenInvite),
         Redeemed::Spent(outcome) | Redeemed::Kept(outcome) => outcome,
+    })
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConnectOutcome {
+    pub(crate) trusted: ConnectTrust,
+    /// Carries this session's address and the invite's token, for the inviter to enter.
+    pub(crate) reply: ReplyCode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ConnectTrust {
+    Session(TrustOutcome),
+    User {
+        identity_hash: String,
+        change: TrustChange,
+    },
+}
+
+/// Trusts the session `invite` names, or with `InviteScope::User` every session of its
+/// user, and returns the reply code that lets the inviter trust this session back. A
+/// trust that fails, a blocked user's included, comes back as the trust path's error.
+pub(crate) fn connect(
+    trust: &TrustStore,
+    mesh: &dyn LiveMesh,
+    own_session: &[u8; ADDRESS_LEN],
+    invite: &InviteCode,
+    scope: InviteScope,
+    now: SystemTime,
+) -> Result<ConnectOutcome> {
+    let destination_hash = hex_lower(invite.session_address());
+    if invite.session_address() == own_session {
+        bail!(own_session_refusal(&destination_hash));
+    }
+    let trusted = match scope {
+        InviteScope::Session => ConnectTrust::Session(trust.trust_destination(
+            mesh,
+            &destination_hash,
+            TrustOptions::default(),
+            now,
+        )?),
+        InviteScope::User => {
+            let identity_hash = seen_identity(mesh, &destination_hash)?;
+            let change =
+                trust.trust_identity(mesh, &identity_hash, TrustOptions::default(), now)?;
+            ConnectTrust::User {
+                identity_hash,
+                change,
+            }
+        }
+    };
+    Ok(ConnectOutcome {
+        trusted,
+        reply: ReplyCode::new(*own_session, *invite.token()),
     })
 }
 
@@ -1159,5 +1212,179 @@ mod tests {
         assert_eq!(trusted.len(), 1);
         assert_eq!(&trusted[0].identity_hash, identity_hash);
         assert!(fx.uses_left().is_empty());
+    }
+
+    const INVITE_TOKEN: [u8; TOKEN_LEN] = [0x3c; TOKEN_LEN];
+
+    /// This session entering an invite from the session at `address`.
+    fn connect_to(
+        fx: &Inviter,
+        address: [u8; ADDRESS_LEN],
+        scope: InviteScope,
+    ) -> Result<ConnectOutcome> {
+        connect(
+            &fx.trust,
+            &fx.mesh,
+            &OWN_SESSION,
+            &InviteCode::new(address, INVITE_TOKEN),
+            scope,
+            t_epoch(1_100),
+        )
+    }
+
+    #[test]
+    fn connect_at_session_scope_trusts_the_session_and_replies_with_this_address() {
+        let fx = Inviter::new("connect-session");
+        let peer = announced("alpha");
+        fx.seen(&peer);
+
+        let outcome = connect_to(&fx, address_of(&peer), InviteScope::Session).unwrap();
+
+        let ConnectTrust::Session(trusted) = &outcome.trusted else {
+            panic!("not a session trust: {outcome:?}");
+        };
+        assert_eq!(trusted.destination_hash, peer.destination_hash);
+        assert_eq!(trusted.identity_hash, peer.identity_hash);
+        assert_eq!(trusted.change, TrustChange::Added);
+        assert_eq!(
+            fx.standing(&peer),
+            IdentityStanding::Trusted {
+                all_destinations: false
+            }
+        );
+        assert!(
+            fx.trust
+                .is_trusted_destination(&peer.identity_hash, &peer.destination_hash)
+        );
+        assert_eq!(
+            ReplyCode::decode(&outcome.reply.to_string()),
+            Ok(ReplyCode::new(OWN_SESSION, INVITE_TOKEN))
+        );
+    }
+
+    #[test]
+    fn connect_at_user_scope_trusts_every_session_of_the_user() {
+        let fx = Inviter::new("connect-user");
+        let peer = announced("alpha");
+        fx.seen(&peer);
+
+        let outcome = connect_to(&fx, address_of(&peer), InviteScope::User).unwrap();
+
+        assert_eq!(
+            outcome,
+            ConnectOutcome {
+                trusted: ConnectTrust::User {
+                    identity_hash: peer.identity_hash.clone(),
+                    change: TrustChange::Added,
+                },
+                reply: ReplyCode::new(OWN_SESSION, INVITE_TOKEN),
+            }
+        );
+        assert_eq!(
+            fx.standing(&peer),
+            IdentityStanding::Trusted {
+                all_destinations: true
+            }
+        );
+    }
+
+    #[test]
+    fn connect_outcome_debug_shows_neither_the_token_nor_the_reply_code() {
+        let fx = Inviter::new("connect-debug");
+        let peer = announced("alpha");
+        fx.seen(&peer);
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let outcome = connect_to(&fx, address_of(&peer), scope).unwrap();
+            let debug = format!("{outcome:?}");
+            let code = outcome.reply.to_string();
+
+            assert!(debug.contains("<hidden>"), "{debug}");
+            assert!(!debug.contains(&hex_lower(&INVITE_TOKEN)), "{debug}");
+            assert!(!debug.contains(&code), "{debug}");
+            assert!(!debug.contains(&code[code.len() - 10..]), "{debug}");
+        }
+    }
+
+    #[test]
+    fn connect_to_an_invite_naming_this_session_is_refused_and_trusts_nothing() {
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let fx = Inviter::new("connect-own");
+
+            let err = connect_to(&fx, OWN_SESSION, scope).unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                own_session_refusal(&hex_lower(&OWN_SESSION)),
+                "{scope:?}"
+            );
+            assert!(fx.trust.records().is_empty(), "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn connect_to_a_blocked_user_keeps_the_trust_refusal_and_trusts_nothing() {
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let fx = Inviter::new("connect-blocked");
+            let peer = announced("alpha");
+            fx.seen(&peer);
+            fx.trust
+                .block_identity(&fx.mesh, &peer.identity_hash, None, t_epoch(1_000))
+                .unwrap();
+            let direct = match scope {
+                InviteScope::Session => fx
+                    .trust
+                    .trust_destination(
+                        &fx.mesh,
+                        &peer.destination_hash,
+                        TrustOptions::default(),
+                        t_epoch(1_000),
+                    )
+                    .map(|_| ()),
+                InviteScope::User => fx
+                    .trust
+                    .trust_identity(
+                        &fx.mesh,
+                        &peer.identity_hash,
+                        TrustOptions::default(),
+                        t_epoch(1_000),
+                    )
+                    .map(|_| ()),
+            }
+            .unwrap_err()
+            .to_string();
+            let records = fx.trust.records();
+
+            let err = connect_to(&fx, address_of(&peer), scope).unwrap_err();
+
+            assert_eq!(err.to_string(), direct, "{scope:?}");
+            assert!(
+                direct.contains(&format!(
+                    "Run `.mesh access unblock user {}` first",
+                    peer.identity_hash
+                )),
+                "{direct}"
+            );
+            assert_eq!(fx.trust.records(), records, "{scope:?}");
+            assert_eq!(fx.standing(&peer), IdentityStanding::Blocked, "{scope:?}");
+        }
+    }
+
+    #[test]
+    fn connect_to_a_session_not_seen_is_refused_and_trusts_nothing() {
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let fx = Inviter::new("connect-unseen");
+            let peer = announced("alpha");
+
+            let err = connect_to(&fx, address_of(&peer), scope).unwrap_err();
+
+            assert!(
+                err.to_string().starts_with(&format!(
+                    "Session {} has not been seen",
+                    peer.destination_hash
+                )),
+                "{scope:?}: {err}"
+            );
+            assert!(fx.trust.records().is_empty(), "{scope:?}");
+        }
     }
 }

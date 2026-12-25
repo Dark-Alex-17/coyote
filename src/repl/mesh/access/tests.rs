@@ -1,8 +1,479 @@
 use super::*;
+use crate::config::{AppState, WorkingMode};
+use crate::mesh::invite::{CodeError, CodeKind, ReplyCode};
 use crate::repl::mesh::tests::{
     KNOCKS_SNAPSHOT, fixed_now, knock, snapshot_namer, table_footer, table_header, table_rows,
 };
+use crate::utils::create_abort_signal;
+use serial_test::serial;
+use std::future::Future;
 use std::time::Duration;
+
+/// `run_verb`'s poll frame is far larger than a test thread's stack, so the body runs on an
+/// 8 MiB thread; two workers keep a node's tasks moving meanwhile.
+fn run_async<F>(f: F) -> F::Output
+where
+    F: Future + Send,
+    F::Output: Send,
+{
+    std::thread::scope(|scope| {
+        std::thread::Builder::new()
+            .stack_size(8 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                tokio::runtime::Builder::new_multi_thread()
+                    .worker_threads(2)
+                    .enable_all()
+                    .build()
+                    .unwrap()
+                    .block_on(f)
+            })
+            .unwrap()
+            .join()
+            .unwrap()
+    })
+}
+
+fn connect_ctx() -> RequestContext {
+    RequestContext::new(
+        AppState::test_with(|config| config.mesh = MeshConfig::default()),
+        WorkingMode::Repl,
+    )
+}
+
+/// What `.mesh <line>` printed, and how it ended.
+async fn connect_line(ctx: &mut RequestContext, line: &str) -> (String, Result<()>) {
+    run_captured(ctx, create_abort_signal(), Some(line)).await
+}
+
+#[test]
+#[serial]
+fn connect_refuses_a_mistyped_code_with_the_reason_before_the_mesh_is_needed() {
+    let _script = prompt_script::install_non_interactive();
+    let mut ctx = connect_ctx();
+    let code = InviteCode::new([7; 16], [9; 10]).to_string();
+    for (line, reason) in [
+        ("connect mesh-0400-20G3".to_string(), CodeError::TooShort),
+        (format!("connect {code}0"), CodeError::TooLong),
+        (
+            format!("connect {}", code.replace('0', "U")),
+            CodeError::BadCharacter('U'),
+        ),
+        (
+            format!("connect {}", ReplyCode::new([7; 16], [9; 10])),
+            CodeError::WrongKind {
+                found: CodeKind::Reply,
+            },
+        ),
+    ] {
+        let (out, result) = run_async(connect_line(&mut ctx, &line));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            reason.to_string(),
+            "{line}"
+        );
+        assert!(out.is_empty(), "{line}: {out}");
+    }
+    let (_, result) = run_async(connect_line(&mut ctx, &format!("connect {code}")));
+    assert_eq!(result.unwrap_err().to_string(), MESH_OFF);
+}
+
+#[test]
+#[serial]
+fn connect_without_a_code_prints_its_usage_and_refuses_both_scopes_at_once() {
+    let _script = prompt_script::install_non_interactive();
+    let mut ctx = connect_ctx();
+    let usage = render_verb_help("", "connect");
+    for line in ["connect", "connect --user"] {
+        let (out, result) = run_async(connect_line(&mut ctx, line));
+        result.unwrap();
+        assert_eq!(out, format!("{usage}\n"), "{line}");
+    }
+    assert!(usage.starts_with("Usage: .mesh connect <code> [--user|--session]"));
+    let code = InviteCode::new([7; 16], [9; 10]);
+    for (line, flag) in [
+        (format!("connect {code} --user --session"), "--session"),
+        (format!("connect --session {code} --user"), "--user"),
+        (format!("connect {code} --yes"), "--yes"),
+    ] {
+        let (_, result) = run_async(connect_line(&mut ctx, &line));
+        assert_eq!(
+            result.unwrap_err().to_string(),
+            unexpected(flag, "", "connect").to_string(),
+            "{line}"
+        );
+    }
+}
+
+#[cfg(unix)]
+mod with_a_node {
+    use super::*;
+    use crate::mesh::MeshSlot;
+    use crate::mesh::message::unanswered_path_request;
+    use crate::mesh::test_support::{
+        Announced, PeerSighting, StartedRuntime, announced, pair_where_b_has_not_heard_a,
+        started_runtime,
+    };
+    use crate::testing::TestConfigDirGuard;
+    use std::sync::Arc;
+
+    const TOKEN: [u8; 10] = [0x5a; 10];
+
+    struct Connecting {
+        started: StartedRuntime,
+        ctx: RequestContext,
+        inviter: Announced,
+    }
+
+    impl Connecting {
+        /// A started node that has seen the inviting session.
+        async fn start(tag: &str) -> Self {
+            let started = started_runtime(tag).await;
+            let ctx = connect_ctx();
+            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+            let inviter = announced(tag);
+            started.runtime.peers().observe(
+                PeerSighting {
+                    destination_hash: inviter.destination_hash.clone(),
+                    identity_hash: inviter.identity_hash.clone(),
+                    name_hash: inviter.name_hash.clone(),
+                    public_key: None,
+                    display_name: Some("Ann".to_string()),
+                    protocol_version: 1,
+                },
+                SystemTime::now(),
+            );
+            Self {
+                started,
+                ctx,
+                inviter,
+            }
+        }
+
+        fn own_session(&self) -> [u8; 16] {
+            decode_hex(&self.started.runtime.current_destination_hash())
+                .unwrap()
+                .try_into()
+                .unwrap()
+        }
+
+        fn invite_line(&self, tail: &str) -> String {
+            let address = decode_hex(&self.inviter.destination_hash)
+                .unwrap()
+                .try_into()
+                .unwrap();
+            format!("connect {} {tail}", InviteCode::new(address, TOKEN))
+        }
+
+        fn standing(&self) -> IdentityStanding {
+            self.started
+                .runtime
+                .trust()
+                .identity_standing(&self.inviter.identity_hash)
+        }
+
+        fn records(&self) -> Vec<TrustRecord> {
+            self.started.runtime.trust().records()
+        }
+
+        async fn stop(self) {
+            assert!(self.ctx.app.mesh.stop().await.unwrap());
+            self.started.relay_handle.abort();
+        }
+    }
+
+    /// The reply code a successful connect printed, decoded.
+    fn printed_reply(out: &str) -> ReplyCode {
+        let line = out
+            .lines()
+            .find_map(|line| line.strip_prefix("Your reply code: "))
+            .unwrap_or_else(|| panic!("no reply code: {out}"));
+        ReplyCode::decode(line).unwrap()
+    }
+
+    fn invite_line_for(destination: &str, tail: &str) -> String {
+        let address = decode_hex(destination).unwrap().try_into().unwrap();
+        format!("connect {} {tail}", InviteCode::new(address, TOKEN))
+    }
+
+    /// What the lookup prints: its line, then the blank line left before the result.
+    fn looking_for(destination: &str) -> String {
+        format!(
+            "{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}\n\n",
+            short(destination)
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn connect_looks_for_an_unseen_inviter_before_asking_for_the_scope() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-unseen");
+        let _script = prompt_script::install_picks(&[
+            PromptAnswer::Cancelled,
+            PromptAnswer::Selected(CONNECT_ONLY_SESSION.to_string()),
+        ]);
+        run_async(async {
+            let (relay, a, b) = pair_where_b_has_not_heard_a("repl-connect-unseen").await;
+            let to_a = a.runtime.current_destination_hash();
+            let slot_a = Arc::new(MeshSlot::default());
+            slot_a.install(a.runtime.clone()).unwrap();
+            let mut ctx = connect_ctx();
+            ctx.app.mesh.install(b.runtime.clone()).unwrap();
+            let line = invite_line_for(&to_a, "");
+            let before = b.runtime.trust().records();
+
+            let (out, result) = connect_line(&mut ctx, &line).await;
+            result.unwrap();
+            assert_eq!(out, looking_for(&to_a));
+            assert_eq!(prompt_script::prompts_asked(), 1);
+            assert!(b.runtime.peers().get(&to_a).is_some());
+            assert_eq!(b.runtime.trust().records(), before);
+
+            let (out, result) = connect_line(&mut ctx, &line).await;
+            result.unwrap();
+            assert!(!out.contains(ANNOUNCE_WAIT_LEAD), "{out}");
+            let identity_of_a = b.runtime.peers().get(&to_a).unwrap().identity_hash;
+            assert_eq!(
+                b.runtime.trust().identity_standing(&identity_of_a),
+                IdentityStanding::Trusted {
+                    all_destinations: false
+                }
+            );
+            let own: [u8; 16] = decode_hex(&b.runtime.current_destination_hash())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(printed_reply(&out), ReplyCode::new(own, TOKEN));
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            assert!(slot_a.stop().await.unwrap());
+            relay.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_to_a_silent_inviter_is_refused_without_asking_or_trusting() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-silent");
+        let _script = prompt_script::install_picks(&[]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-silent").await;
+            let silent = hex_lower(&[0x6e; 16]);
+            let before = fx.records();
+
+            let (out, result) = connect_line(&mut fx.ctx, &invite_line_for(&silent, "")).await;
+
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                unanswered_path_request(&silent)
+            );
+            assert_eq!(out, looking_for(&silent));
+            assert_eq!(prompt_script::prompts_asked(), 0);
+            assert_eq!(fx.records(), before);
+            fx.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_to_a_session_you_blocked_is_refused_before_any_question_or_lookup() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-session-blocked");
+        for tail in ["--session", "--user", ""] {
+            let _script = prompt_script::install_picks(&[]);
+            run_async(async {
+                let mut fx = Connecting::start(&format!("connect-session-blocked{tail}")).await;
+                let destination = fx.inviter.destination_hash.clone();
+                let store = fx.started.runtime.trust();
+                store
+                    .deny_destination(
+                        &*fx.ctx.app.mesh,
+                        &destination,
+                        None,
+                        SystemTime::now(),
+                        false,
+                    )
+                    .unwrap();
+                let who = session_who(&fx.ctx, &store, &destination);
+                let before = fx.records();
+                let line = fx.invite_line(tail);
+
+                let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+                        short(&destination)
+                    ),
+                    "{tail}"
+                );
+                assert!(who.to_string().contains(short(&destination)), "{who}");
+                assert!(out.is_empty(), "{tail}: {out}");
+                assert_eq!(prompt_script::prompts_asked(), 0, "{tail}");
+                assert_eq!(fx.records(), before, "{tail}");
+                fx.stop().await;
+            });
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn connect_with_a_scope_flag_trusts_without_asking_and_prints_the_reply_code() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-flags");
+        for (flag, all_destinations) in [("--session", false), ("--user", true)] {
+            let _script = prompt_script::install_picks(&[]);
+            run_async(async {
+                let mut fx = Connecting::start(&format!("connect{flag}")).await;
+                let line = fx.invite_line(flag);
+
+                let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+                result.unwrap();
+                assert_eq!(prompt_script::prompts_asked(), 0, "{flag}");
+                assert_eq!(
+                    fx.standing(),
+                    IdentityStanding::Trusted { all_destinations },
+                    "{flag}"
+                );
+                assert!(out.starts_with("Trusted "), "{flag}: {out}");
+                assert_eq!(
+                    out.contains("now and later - added."),
+                    all_destinations,
+                    "{flag}: {out}"
+                );
+                assert_eq!(printed_reply(&out), ReplyCode::new(fx.own_session(), TOKEN));
+                assert!(
+                    out.ends_with(&format!("{CONNECT_WAITING}\n")),
+                    "{flag}: {out}"
+                );
+                fx.stop().await;
+            });
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn connect_without_a_flag_asks_for_the_scope_and_esc_changes_nothing() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-pick");
+        let _script = prompt_script::install_picks(&[
+            PromptAnswer::Cancelled,
+            PromptAnswer::Selected(CONNECT_EVERY_SESSION.to_string()),
+        ]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-pick").await;
+            let line = fx.invite_line("");
+            let before = fx.records();
+
+            let (out, result) = connect_line(&mut fx.ctx, &line).await;
+            result.unwrap();
+            assert!(out.is_empty(), "{out}");
+            assert_eq!(fx.records(), before);
+
+            let (out, result) = connect_line(&mut fx.ctx, &line).await;
+            result.unwrap();
+            assert_eq!(
+                fx.standing(),
+                IdentityStanding::Trusted {
+                    all_destinations: true
+                }
+            );
+            assert_eq!(printed_reply(&out), ReplyCode::new(fx.own_session(), TOKEN));
+            let requests = prompt_script::requests();
+            assert_eq!(requests.len(), 2);
+            assert_eq!(
+                requests[0].question,
+                "Trust only the session that invited you, or every session of its user?"
+            );
+            assert_eq!(
+                requests[0].options,
+                [CONNECT_ONLY_SESSION, CONNECT_EVERY_SESSION]
+            );
+            let help = requests[0].help.clone().unwrap();
+            assert!(
+                help.contains("--session") && help.contains("--user"),
+                "{help}"
+            );
+            fx.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_without_a_flag_or_a_terminal_prints_the_usage_and_changes_nothing() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-quiet");
+        let _script = prompt_script::install_non_interactive();
+        run_async(async {
+            let mut fx = Connecting::start("connect-quiet").await;
+            let line = fx.invite_line("");
+            let before = fx.records();
+
+            let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+            result.unwrap();
+            assert_eq!(out, format!("{}\n", render_verb_help("", "connect")));
+            assert_eq!(fx.records(), before);
+            assert_eq!(fx.standing(), IdentityStanding::Unknown);
+            fx.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_refuses_an_invite_from_this_session_before_asking() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-own");
+        let _script = prompt_script::install_picks(&[]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-own").await;
+            let own = fx.started.runtime.current_destination_hash();
+            let line = format!("connect {}", InviteCode::new(fx.own_session(), TOKEN));
+            let before = fx.records();
+
+            let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+            assert_eq!(result.unwrap_err().to_string(), own_session_refusal(&own));
+            assert!(out.is_empty(), "{out}");
+            assert_eq!(prompt_script::prompts_asked(), 0);
+            assert_eq!(fx.records(), before);
+            fx.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_to_a_blocked_inviter_keeps_the_trust_refusal() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-blocked");
+        let _script = prompt_script::install_picks(&[]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-blocked").await;
+            let store = fx.started.runtime.trust();
+            let mesh: &dyn LiveMesh = &*fx.ctx.app.mesh;
+            store
+                .block_identity(mesh, &fx.inviter.identity_hash, None, SystemTime::now())
+                .unwrap();
+            let direct = store
+                .trust_destination(
+                    mesh,
+                    &fx.inviter.destination_hash,
+                    TrustOptions::default(),
+                    SystemTime::now(),
+                )
+                .unwrap_err()
+                .to_string();
+            let before = fx.records();
+            assert!(direct.contains("unblock user"), "{direct}");
+            for flag in ["--session", "--user"] {
+                let line = fx.invite_line(flag);
+
+                let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+                assert_eq!(result.unwrap_err().to_string(), direct, "{flag}");
+                assert!(!out.contains("Your reply code"), "{flag}: {out}");
+                assert_eq!(fx.records(), before, "{flag}");
+                assert_eq!(fx.standing(), IdentityStanding::Blocked, "{flag}");
+            }
+            fx.stop().await;
+        });
+    }
+}
 
 /// The three reports a delivered knock can end with. A knock stored after the link
 /// drew no reply says what a knock is for; a knock stored after the link never came up
