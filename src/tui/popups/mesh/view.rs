@@ -469,8 +469,10 @@ fn off_view(config: &AppConfig) -> MeshView {
     view
 }
 
-/// The rows `.mesh config show` lists, then the propagation nodes by short id
-/// when any are configured.
+/// The config rows `.mesh config show` lists, then a `propagation_nodes` row
+/// naming the configured propagation nodes by short id when any are
+/// configured. While the mesh is on, `.mesh config show` itself lists those
+/// nodes by full hash.
 pub(crate) fn settings_of(mesh: &MeshConfig) -> Vec<Setting> {
     let mut settings: Vec<Setting> = mesh_settings_rows(mesh)
         .into_iter()
@@ -992,6 +994,9 @@ mod live_tests;
 
 #[cfg(test)]
 mod compose_live_tests;
+
+#[cfg(test)]
+mod me_live_tests;
 
 #[cfg(test)]
 mod tests {

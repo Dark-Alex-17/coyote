@@ -635,12 +635,15 @@ fn settings_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
         Some(nodes) => (printable(nodes), Tone::Name),
         None => ("none pinned".to_string(), Tone::Faded),
     };
-    let sync = match setting("propagation_sync_interval_secs") {
-        Some(secs) => match secs.parse::<u64>() {
-            Ok(secs) => format!("syncs every {}", span(secs)),
-            Err(_) => format!("sync {}", printable(secs)),
-        },
-        None => String::new(),
+    let mailbox_key = match setting("propagation_sync_interval_secs") {
+        Some(secs) => {
+            let sync = match secs.parse::<u64>() {
+                Ok(secs) => format!("syncs every {}", span(secs)),
+                Err(_) => format!("sync {}", printable(secs)),
+            };
+            format!("mesh.propagation_nodes; {sync}")
+        }
+        None => "mesh.propagation_nodes".to_string(),
     };
     let limit = match setting("peer_max_messages_per_hour") {
         Some(limit) if limit.parse::<u64>().is_ok() => format!("{limit} messages / hour per user"),
@@ -670,12 +673,7 @@ fn settings_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
             Tone::Name,
             format!("mesh.rnsd ({instance} instance{port})"),
         ))
-        .line(line(
-            "Mailbox",
-            mailbox,
-            mailbox_tone,
-            format!("mesh.propagation_nodes; {sync}"),
-        ))
+        .line(line("Mailbox", mailbox, mailbox_tone, mailbox_key))
         .line(line("Limits", limit, Tone::Name, "mesh.peer_max_*".into()))
         .line(line(
             "Downloads",
@@ -768,7 +766,7 @@ mod tests {
     use crate::prompt::ScriptedPrompter;
     use crate::repl::mesh::{COMMANDS, capture_core};
     use crate::tui::Command;
-    use crate::tui::keys::{OverlayKind, PopupPane};
+    use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::run::PopupJob;
     use crate::tui::popups::{PopupKey, PopupOutcome};
     use crate::tui::tests::Harness;
@@ -956,11 +954,15 @@ mod tests {
     }
 
     /// Snapshots `row` of `view` at both sizes, and its colour tokens at
-    /// the wide one.
+    /// the wide one. The narrow one shows only the list until Enter opens
+    /// the pane.
     fn snapshot(state: &str, view: &MeshView, row: MeRow) {
         insta::with_settings!({ snapshot_path => "../snapshots" }, {
             for (width, height) in [(120, 36), (80, 24)] {
                 let mut harness = me_on(width, height, view.clone(), row);
+                if width == 80 {
+                    send(&mut harness, KeyCode::Enter);
+                }
                 insta::assert_snapshot!(format!("{state}_{width}x{height}"), harness.draw());
                 if width == 120 {
                     insta::assert_snapshot!(
@@ -1023,6 +1025,117 @@ mod tests {
                     assert_ne!(state_of(&mut harness).hub.get_mut().selected(), Some(&card));
                 }
                 key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    /// Every chord the pop-up rows of `?` name, pressed on the status card,
+    /// and every Me action key, pressed on the row the action is for.
+    #[test]
+    fn every_key_the_key_help_lists_works_on_me() {
+        let chords: Vec<&str> = KEY_HELP
+            .iter()
+            .filter(|row| row.context == HelpContext::Popups)
+            .flat_map(|row| row.keys.split(" / "))
+            .chain(actions().iter().map(|spec| spec.key))
+            .collect();
+        fn send(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
+            let command = harness.app.handle_key(KeyEvent::new(code, modifiers));
+            harness.draw();
+            command
+        }
+        for chord in chords {
+            let row = actions()
+                .iter()
+                .find(|spec| spec.key == chord)
+                .map_or(MeRow::Card, row_of);
+            let leaf = me_key(row);
+            let mut harness = me_on(120, 36, fixtures::view(), row);
+            let plain = KeyModifiers::NONE;
+            let (code, modifiers, setup) = match chord {
+                "j" => (KeyCode::Char('j'), plain, None),
+                "k" => (KeyCode::Char('k'), plain, Some(KeyCode::Down)),
+                "Down" => (KeyCode::Down, plain, None),
+                "Up" => (KeyCode::Up, plain, Some(KeyCode::Down)),
+                "PgDn" => (KeyCode::PageDown, plain, None),
+                "PgUp" => (KeyCode::PageUp, plain, Some(KeyCode::PageDown)),
+                "Right" => (KeyCode::Right, plain, None),
+                "Left" => (KeyCode::Left, plain, Some(KeyCode::Right)),
+                "Tab" => (KeyCode::Tab, plain, None),
+                "Shift+Tab" => (KeyCode::BackTab, KeyModifiers::SHIFT, None),
+                "Enter" => (KeyCode::Enter, plain, None),
+                "Space" => (KeyCode::Char(' '), plain, None),
+                "Alt+M" => (KeyCode::Char('m'), KeyModifiers::ALT, None),
+                "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
+                "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
+                "Esc" => (KeyCode::Esc, plain, None),
+                key => (char_code(key), plain, None),
+            };
+            if let Some(setup) = setup {
+                send(&mut harness, setup, plain);
+            }
+            let before = state_of(&mut harness).hub.get_mut().selected().cloned();
+            let command = send(&mut harness, code, modifiers);
+            let runs = matches!(command, Some(Command::RunPopup(_)));
+            if matches!(chord, "Alt+M" | "Esc" | "q" | "Alt+Q" | "Ctrl+C") {
+                assert_eq!(harness.app.top_popup(), None, "{chord}");
+                continue;
+            }
+            match chord {
+                "?" => {
+                    assert!(
+                        matches!(harness.app.overlay_kind(), Some(OverlayKind::Help)),
+                        "{chord}"
+                    );
+                    continue;
+                }
+                "c" => {
+                    assert_eq!(harness.app.top_popup(), None, "{chord}");
+                    assert!(
+                        harness.app.composer_text().starts_with(".mesh status "),
+                        "{chord}: {}",
+                        harness.app.composer_text()
+                    );
+                    continue;
+                }
+                "m" => {
+                    assert!(matches!(command, Some(Command::RunLine(_))), "{chord}");
+                    assert_eq!(harness.app.top_popup(), None, "{chord}");
+                    continue;
+                }
+                _ => {}
+            }
+            let state = state_of(&mut harness);
+            let highlighted = state.hub.get_mut().selected().cloned();
+            match chord {
+                "j" | "k" | "Down" | "Up" | "PgDn" | "PgUp" => {
+                    assert_ne!(highlighted, before, "{chord}");
+                }
+                "Right" => assert_eq!(state.pane(), PopupPane::Detail, "{chord}"),
+                "Left" => assert_eq!(state.pane(), PopupPane::List, "{chord}"),
+                "Tab" => assert_eq!(state.tab, Tab::Inbox, "{chord}"),
+                "Shift+Tab" => assert_eq!(state.tab, Tab::Files, "{chord}"),
+                "Enter" => {
+                    assert!(!runs, "{chord}");
+                    assert_eq!(state.pane(), PopupPane::Detail, "{chord}");
+                }
+                "Space" => assert!(state.menu, "{chord}"),
+                "/" => assert_eq!(state.pane(), PopupPane::Filter, "{chord}"),
+                "r" => {
+                    assert!(command.is_none(), "{chord}");
+                    assert_eq!(state.pane(), PopupPane::List, "{chord}");
+                    assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
+                }
+                "o" | "O" | "N" | "X" | "F" | "R" => assert!(runs, "{chord}"),
+                "l" => {
+                    assert!(command.is_none(), "{chord}");
+                    assert_eq!(
+                        state.modal.as_ref().map(|open| open.kind),
+                        Some(Modal::Confirm),
+                        "{chord}"
+                    );
+                }
+                key => panic!("nothing checks what {key} does"),
             }
         }
     }
@@ -1323,6 +1436,30 @@ mod tests {
             ..MeshConfig::default()
         };
         assert_eq!(nodes(&settings_of(&mesh)), [NODE[..8].to_string()]);
+    }
+
+    #[test]
+    fn the_mailbox_key_names_the_sync_only_when_its_row_is_there() {
+        let mailbox = |view: MeshView| {
+            let screen = me_on(120, 36, view, MeRow::Settings).draw();
+            screen
+                .lines()
+                .find(|line| line.contains("mesh.propagation_nodes"))
+                .unwrap_or_else(|| panic!("no mailbox key:\n{screen}"))
+                .to_string()
+        };
+        let synced = mailbox(configured_view());
+        assert!(
+            synced.contains("mesh.propagation_nodes; syncs every"),
+            "{synced}"
+        );
+        let mut view = configured_view();
+        view.me
+            .settings
+            .retain(|setting| setting.key != "propagation_sync_interval_secs");
+        let unsynced = mailbox(view);
+        assert!(!unsynced.contains(';'), "{unsynced}");
+        assert!(!unsynced.contains("sync"), "{unsynced}");
     }
 
     #[test]
