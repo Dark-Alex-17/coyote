@@ -19,6 +19,8 @@
 //!   scope is asked.
 //! - Both flags at once, or an unknown flag, are refused.
 //! - With the mesh off the command is refused and prints no reply code.
+//! - A menu pick with no flag trusts and prints the reply code; connecting twice with
+//!   the same code is harmless (no error, no duplicate trust rows).
 //!
 //! `.mesh invite` is not dispatched on this branch, so the invite codes are built here
 //! from the invite code layout in `src/mesh/invite.rs` (version, 16-byte session
@@ -723,6 +725,121 @@ fn with_the_mesh_off_connect_is_refused() {
     assert!(
         out.contains(".mesh on"),
         "the refusal names the way on: {out}"
+    );
+    exit_clean(&mut session);
+}
+
+/// A session you blocked that was never heard is refused without a lookup and without
+/// a scope question, under either scope or none: the block check needs no answer from
+/// the inviter, so nothing waits on the relay.
+#[test]
+fn an_unheard_session_you_blocked_is_refused_without_a_lookup() {
+    let probe = new_probe("probe-unheard-blocked", true);
+    let inviter = Inviter::new();
+    let mut session = start(&probe);
+    run_until(
+        &mut session,
+        &format!(".mesh access block session {} --yes", inviter.session),
+        r"Blocked [^\r\n]*lifts it\.",
+    );
+    let before = trust_file(&probe);
+    let looking = format!("Looking for {}", &inviter.session[..8]);
+
+    for scope in ["--session", "--user", ""] {
+        let started = Instant::now();
+        let out = run_until(
+            &mut session,
+            &format!(".mesh connect {} {scope}", inviter.code()),
+            &format!("({MENU_READY}|{OUTCOME})"),
+        );
+        assert!(!out.contains(MENU_READY), "{scope}: asked the scope: {out}");
+        assert!(
+            !out.contains(&looking),
+            "{scope}: looked up a blocked session: {out}"
+        );
+        assert!(out.contains("You blocked this session"), "{scope}: {out}");
+        assert!(
+            started.elapsed() < Duration::from_secs(5),
+            "{scope}: the refusal waited {:?}: {out}",
+            started.elapsed()
+        );
+        assert_refused_quietly(&out, &probe, Some(&inviter));
+    }
+    assert_eq!(
+        trust_file(&probe),
+        before,
+        "a refusal changed the trust list"
+    );
+    exit_clean(&mut session);
+}
+
+/// With no flag, a heard inviter gets the scope menu (no lookup line), and picking an
+/// option trusts by that scope, then prints the reply code and the waiting line.
+#[test]
+fn no_flag_menu_pick_trusts_and_prints_the_reply_code() {
+    let probe = new_probe("probe-pick", true);
+    let inviter = Inviter::new();
+    plant_heard(&probe, &[&inviter]);
+    let mut session = start(&probe);
+    let own = own_session(&probe);
+
+    session
+        .send(format!(".mesh connect {}\r", inviter.code()))
+        .unwrap();
+    let menu = wait_for_text(&mut session, MENU_READY);
+    assert!(
+        !menu.contains(&format!("Looking for {}", &inviter.session[..8])),
+        "a heard inviter was looked up again: {menu}"
+    );
+    assert!(!menu.contains(REPLY_LINE), "{menu}");
+    session.send("\r").unwrap();
+    let (before, matched) = wait_for_match(&mut session, OUTCOME);
+    let (rest, _) = wait_for_match(&mut session, SESSION_PROMPT);
+    let out = strip_escapes(&[before, matched, rest].concat());
+
+    let line = out
+        .lines()
+        .find(|l| l.contains(REPLY_LINE))
+        .unwrap_or_else(|| panic!("no reply code after the pick: {menu}\n---\n{out}"));
+    let code = line[line.find("mesh-").unwrap()..]
+        .split_whitespace()
+        .next()
+        .unwrap();
+    assert_eq!(reply_address(code).as_deref(), Some(own.as_str()), "{code}");
+    assert!(
+        out.to_lowercase().contains("waiting for them to accept"),
+        "{out}"
+    );
+    let trust = trust_file(&probe);
+    assert!(
+        granted(&trust, &inviter.session)
+            || all_sessions_grant(&trust, &inviter.user) == Some(true),
+        "the pick trusted nothing: {trust}"
+    );
+    exit_clean(&mut session);
+}
+
+/// Entering the same code twice is not an error: the second run prints a reply code
+/// again and the trust list keeps one row for the session.
+#[test]
+fn connecting_twice_is_harmless() {
+    let probe = new_probe("probe-twice", true);
+    let inviter = Inviter::new();
+    plant_heard(&probe, &[&inviter]);
+    let mut session = start(&probe);
+
+    let line = format!(".mesh connect {} --session", inviter.code());
+    let first = run(&mut session, &line);
+    assert!(first.contains(REPLY_LINE), "{first}");
+    let after_first = trust_file(&probe);
+    let second = run(&mut session, &line);
+    assert!(second.contains(REPLY_LINE), "{second}");
+    assert!(!second.contains("Error: "), "{second}");
+    let trust = trust_file(&probe);
+    assert_eq!(
+        trust.matches(&inviter.session).count(),
+        after_first.matches(&inviter.session).count(),
+        "the second connect added rows: {trust}"
     );
     exit_clean(&mut session);
 }
