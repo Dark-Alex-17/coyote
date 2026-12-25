@@ -1,7 +1,8 @@
 //! Autonomous steer turns, for a session that takes them.
 
 use super::{Input, RequestContext};
-use crate::mesh::steering::{SteerHandle, SteerNotice};
+use crate::mesh::pending::SteerStep;
+use crate::mesh::steering::{SteerHandle, SteerNotice, SteerRef};
 
 use anyhow::Result;
 use std::time::SystemTime;
@@ -26,7 +27,9 @@ impl SteerTurn {
         let mut input = match Input::from_str(ctx, &self.opening, None) {
             Ok(input) => input,
             Err(err) => {
-                ctx.app.mesh.mark_steer_opening_failed(&self.handle);
+                ctx.app
+                    .mesh
+                    .note_steer(&self.handle, SteerStep::OpeningFailed);
                 return Err(err);
             }
         };
@@ -35,24 +38,35 @@ impl SteerTurn {
     }
 }
 
-/// Claims the newest unclaimed steer of `unhanded_steers` and builds its turn; `None`
-/// unless the session takes autonomous turns. A claimed steer never begins another.
-pub(crate) fn begin_steer_turn(ctx: &RequestContext, now: SystemTime) -> Option<SteerTurn> {
+/// The steers an autonomous turn may be begun for now, newest first: `unhanded_steers`,
+/// or none unless the session takes autonomous turns. Steer turns read that switch
+/// only here.
+pub(crate) fn autonomous_candidates(ctx: &RequestContext, now: SystemTime) -> Vec<SteerRef> {
     if !ctx.autonomous_turns().0 {
-        return None;
+        return Vec::new();
     }
-    ctx.app.mesh.begin_steer_turn(ctx.unhanded_steers(now))
+    ctx.unhanded_steers(now)
+}
+
+/// Claims the newest unclaimed steer of `autonomous_candidates` and builds its turn. A
+/// claimed steer never begins another.
+pub(crate) fn begin_steer_turn(ctx: &RequestContext, now: SystemTime) -> Option<SteerTurn> {
+    ctx.app
+        .mesh
+        .begin_steer_turn(autonomous_candidates(ctx, now))
 }
 
 /// Whether `begin_steer_turn` would begin a turn now; claims nothing.
+#[cfg(test)]
 pub(crate) fn steer_turn_ready(ctx: &RequestContext, now: SystemTime) -> bool {
-    ctx.autonomous_turns().0 && ctx.app.mesh.steer_turn_ready(ctx.unhanded_steers(now))
+    ctx.app
+        .mesh
+        .steer_turn_ready(autonomous_candidates(ctx, now))
 }
 
 /// Every steer `begin_steer_turn` could claim now, newest first; claims nothing.
 pub(crate) fn claimable_steers(ctx: &RequestContext, now: SystemTime) -> Vec<SteerHandle> {
-    if !ctx.autonomous_turns().0 {
-        return Vec::new();
-    }
-    ctx.app.mesh.claimable_steers(ctx.unhanded_steers(now))
+    ctx.app
+        .mesh
+        .claimable_steers(autonomous_candidates(ctx, now))
 }

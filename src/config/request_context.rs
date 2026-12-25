@@ -61,6 +61,7 @@ use crate::mcp::{
 use crate::mesh::events::MeshEvent;
 use crate::mesh::idle::IdleNotify;
 use crate::mesh::notify::{NoticeText, Source};
+use crate::mesh::pending::{SteerMark, SteerStep};
 use crate::mesh::request::short;
 use crate::mesh::steering::answer;
 use crate::mesh::steering::handoff::HandOff;
@@ -2186,7 +2187,7 @@ impl RequestContext {
         if !self.steers_handed.lock().insert(handle.clone()) {
             return false;
         }
-        self.app.mesh.mark_steer_delivered(handle);
+        self.app.mesh.note_steer(handle, SteerStep::Delivered);
         self.app.mesh.push_idle(IdleNotify::from_peer(
             Source::Message,
             short(handle.identity()).to_string(),
@@ -2238,9 +2239,11 @@ impl RequestContext {
             .filter(|steer| {
                 !handed.contains(&steer.handle)
                     && !attached.in_flight.contains(&steer.handle)
-                    && !steer.record.steer.as_ref().is_some_and(|mark| {
-                        mark.delivered || (mark.turn_begun && !mark.opening_failed)
-                    })
+                    && !steer
+                        .record
+                        .steer
+                        .as_ref()
+                        .is_some_and(SteerMark::taken_elsewhere)
             })
             .collect()
     }
@@ -2344,7 +2347,7 @@ impl RequestContext {
                 .collect()
         };
         for handle in &failed {
-            self.app.mesh.mark_steer_opening_failed(handle);
+            self.app.mesh.note_steer(handle, SteerStep::OpeningFailed);
         }
     }
 
@@ -10509,14 +10512,12 @@ mod steer_delivery_tests {
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
     use crate::mesh::Rfc3339;
     use crate::mesh::idle::IdleSink;
-    use crate::mesh::pending::{
-        EscalationClass, InboundRecord, InboundStore, SteerMark, SteerProposal,
-    };
+    use crate::mesh::pending::{InboundRecord, InboundStore, SteerProposal};
     use crate::mesh::snapshot::TurnState;
     use crate::mesh::steering::handoff::{STEER_HANDOFF_PREAMBLE, STEER_OPENING_PREAMBLE};
     use crate::mesh::test_support::{
         PeerSighting, RecordingIdleSink, TestNode, TestNodeHandle, TrustList, derived_sighting,
-        loopback_relay,
+        loopback_relay, steer_mark,
     };
     use crate::supervisor::notification::{STEER_INSTRUCTION, SystemNotification};
     use crate::supervisor::{
@@ -10584,25 +10585,16 @@ mod steer_delivery_tests {
         let now = SystemTime::now();
         let handle = SteerHandle::mint(&sender.identity, &sender.destination, id).unwrap();
         let record = InboundRecord {
-            id: id.to_string(),
-            peer_identity: sender.identity.clone(),
-            peer_destination: sender.destination.clone(),
             received_at: Rfc3339::at(now),
-            class: EscalationClass::Proposal,
-            steer: Some(SteerMark {
-                handle: handle.clone(),
-                proposal: SteerProposal {
+            ..InboundRecord::steer_fixture(&sender.identity, &sender.destination, id).with_proposal(
+                SteerProposal {
                     title: Some(format!("Title of {id}")),
                     content: content.to_string(),
                     fields: None,
                     parts: Vec::new(),
                     files_withheld: 0,
                 },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..InboundRecord::fixture()
+            )
         };
         mesh.inbound_store().unwrap().upsert(record, now).unwrap();
         handle
@@ -11349,19 +11341,11 @@ mod steer_delivery_tests {
         }
 
         fn delivered(&self, id: &str) -> bool {
-            let store = self.ctx.app.mesh.inbound_store().unwrap();
-            store.get(id).unwrap().unwrap().steer.unwrap().delivered
+            steer_mark(&self.ctx.app.mesh, id).delivered
         }
 
         fn opening_failed(&self, id: &str) -> bool {
-            let store = self.ctx.app.mesh.inbound_store().unwrap();
-            store
-                .get(id)
-                .unwrap()
-                .unwrap()
-                .steer
-                .unwrap()
-                .opening_failed
+            steer_mark(&self.ctx.app.mesh, id).opening_failed
         }
 
         /// Another steering-capable context on the same node, as a second session has.

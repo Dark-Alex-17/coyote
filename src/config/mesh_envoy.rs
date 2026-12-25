@@ -1909,13 +1909,7 @@ fn file_as_steer(
         }
     };
     record.class = EscalationClass::Proposal;
-    record.steer = Some(SteerMark {
-        handle,
-        proposal: steer_proposal(message),
-        turn_begun: false,
-        delivered: false,
-        opening_failed: false,
-    });
+    record.steer = Some(SteerMark::new(handle, steer_proposal(message)));
     if let Err(err) = validate_steer(record) {
         record.class = EscalationClass::Unclassified;
         record.steer = None;
@@ -2340,6 +2334,8 @@ mod tests {
     };
     use crate::mesh::notify::{NotificationSink, RenderedNotification};
     use crate::mesh::pending::InboundStore;
+    #[cfg(unix)]
+    use crate::mesh::pending::SteerStep;
     use crate::mesh::test_support::{
         AdmittedRequest, Delivery, Handler, InboundMessage, InboundSink, MESSAGE_PATH,
         NAME_HASH_LEN, OriginName, PathHash, RefusalCode, Reply, RequestId, TempDir, TrustList,
@@ -6267,7 +6263,9 @@ mod tests {
         assert_eq!(idle.count("live-idle"), 1, "{:?}", idle.texts());
         // Last, because claiming consumes the steer's one turn.
         assert!(
-            store.claim_turn("live-idle").unwrap(),
+            store
+                .advance_steer("live-idle", SteerStep::ClaimTurn)
+                .unwrap(),
             "nothing claimed a turn for the steer"
         );
 

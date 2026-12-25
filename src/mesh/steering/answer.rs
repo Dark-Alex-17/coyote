@@ -139,9 +139,7 @@ mod tests {
         use crate::mesh::idle::IdleSink;
         use crate::mesh::message::{Disposition, PeerBody};
         use crate::mesh::node::HUMAN_DECLINED;
-        use crate::mesh::pending::{
-            EscalationClass, InboundRecord, PENDING_TTL, SteerMark, SteerProposal,
-        };
+        use crate::mesh::pending::{InboundRecord, PENDING_TTL, SteerProposal};
         use crate::mesh::steering::review::ReviewStore;
         use crate::mesh::test_support::{
             PeerStub, RecordingIdleSink, StartedRuntime, snapshot_fixture, started_runtime_on_with,
@@ -196,25 +194,15 @@ mod tests {
 
         fn steer(stub: &PeerStub, id: &str, received: SystemTime) -> InboundRecord {
             InboundRecord {
-                id: id.to_string(),
-                peer_identity: stub.identity_hex(),
-                peer_destination: stub.destination_hex(),
                 received_at: Rfc3339::at(received),
-                class: EscalationClass::Proposal,
-                steer: Some(SteerMark {
-                    handle: steer_handle(stub, id),
-                    proposal: SteerProposal {
+                ..InboundRecord::steer_fixture(&stub.identity_hex(), &stub.destination_hex(), id)
+                    .with_proposal(SteerProposal {
                         title: None,
                         content: format!("the proposal of {id}"),
                         fields: None,
                         parts: Vec::new(),
                         files_withheld: 0,
-                    },
-                    turn_begun: false,
-                    delivered: false,
-                    opening_failed: false,
-                }),
-                ..InboundRecord::fixture()
+                    })
             }
         }
 

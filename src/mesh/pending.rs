@@ -545,11 +545,7 @@ impl InboundRecord {
             self.class = stored.class;
         }
         match (&mut self.steer, &stored.steer) {
-            (Some(mark), Some(kept)) if mark.handle == kept.handle => {
-                mark.turn_begun |= kept.turn_begun;
-                mark.delivered |= kept.delivered;
-                mark.opening_failed |= kept.opening_failed;
-            }
+            (Some(mark), Some(kept)) if mark.handle == kept.handle => mark.absorb(kept),
             (None, kept) => self.steer = kept.clone(),
             _ => {}
         }
@@ -580,17 +576,68 @@ pub(crate) struct SteerMark {
     /// Repeats the record's `peer_identity`, `peer_destination` and `id`.
     pub handle: SteerHandle,
     pub proposal: SteerProposal,
-    /// Set once, by `InboundStore::claim_turn`.
+    /// Set once, by `InboundStore::advance_steer` with `SteerStep::ClaimTurn`.
     pub turn_begun: bool,
-    /// Set once, by `InboundStore::mark_delivered`, when a request carrying the steer
-    /// was accepted by the model's provider.
+    /// Set once, by `InboundStore::advance_steer` with `SteerStep::Delivered`, when a
+    /// request carrying the steer was accepted by the model's provider.
     #[serde(default)]
     pub delivered: bool,
-    /// Set once, by `InboundStore::mark_opening_failed`, when the steer's own turn
-    /// was let go without its request being accepted; the claim then no longer
-    /// keeps it from a user turn.
+    /// Set once, by `InboundStore::advance_steer` with `SteerStep::OpeningFailed`, when
+    /// the steer's own turn was let go without its request being accepted; the claim
+    /// then no longer keeps it from a user turn.
     #[serde(default)]
     pub opening_failed: bool,
+}
+
+/// One step of a filed steer's progress, each taken at most once.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SteerStep {
+    ClaimTurn,
+    Delivered,
+    /// Taken only after `ClaimTurn`: only a claimed turn has an opening to fail.
+    OpeningFailed,
+}
+
+impl SteerMark {
+    /// A steer just filed, with no step taken.
+    pub(crate) fn new(handle: SteerHandle, proposal: SteerProposal) -> Self {
+        Self {
+            handle,
+            proposal,
+            turn_begun: false,
+            delivered: false,
+            opening_failed: false,
+        }
+    }
+
+    /// Whether some route already has the steer: it was delivered, or claimed for an
+    /// autonomous turn whose opening may still be in flight in another session.
+    pub(crate) fn taken_elsewhere(&self) -> bool {
+        self.delivered || (self.turn_begun && !self.opening_failed)
+    }
+
+    /// Whether an autonomous turn may still be begun for the steer.
+    pub(crate) fn turn_claimable(&self) -> bool {
+        !self.turn_begun
+    }
+
+    /// Keeps every step `kept`, the mark filed before under the same handle, had taken.
+    fn absorb(&mut self, kept: &SteerMark) {
+        self.turn_begun |= kept.turn_begun;
+        self.delivered |= kept.delivered;
+        self.opening_failed |= kept.opening_failed;
+    }
+
+    /// Takes `step`; `true` only when it was not taken already and may be taken now.
+    fn advance(&mut self, step: SteerStep) -> bool {
+        let taken = match step {
+            SteerStep::ClaimTurn => &mut self.turn_begun,
+            SteerStep::Delivered => &mut self.delivered,
+            SteerStep::OpeningFailed if !self.turn_begun => return false,
+            SteerStep::OpeningFailed => &mut self.opening_failed,
+        };
+        !std::mem::replace(taken, true)
+    }
 }
 
 /// The peer message a steer proposes, capped as a peer message is. Files are never
@@ -635,6 +682,38 @@ impl InboundRecord {
             class: EscalationClass::Unclassified,
             steer: None,
         }
+    }
+
+    /// A proposal record from `identity` at `destination` under `id`, carrying an
+    /// untitled steer with no step taken.
+    pub(crate) fn steer_fixture(identity: &str, destination: &str, id: &str) -> InboundRecord {
+        let proposal = SteerProposal {
+            title: None,
+            content: format!("tidy the docs for {id}\nand the rest"),
+            fields: None,
+            parts: Vec::new(),
+            files_withheld: 0,
+        };
+        InboundRecord {
+            id: id.to_string(),
+            peer_identity: identity.to_string(),
+            peer_destination: destination.to_string(),
+            class: EscalationClass::Proposal,
+            steer: Some(SteerMark::new(
+                SteerHandle::mint(identity, destination, id).unwrap(),
+                proposal,
+            )),
+            ..InboundRecord::fixture()
+        }
+    }
+
+    /// The record with its steer proposing `proposal`; it must carry a steer.
+    pub(crate) fn with_proposal(mut self, proposal: SteerProposal) -> InboundRecord {
+        self.steer
+            .as_mut()
+            .expect("the record carries no steer")
+            .proposal = proposal;
+        self
     }
 }
 
@@ -764,9 +843,9 @@ pub(crate) struct Adopted {
 pub(crate) struct InboundStore {
     file: JsonlStore<InboundRecord>,
     /// Moves with every record this store files, re-files, removes or prunes, so a
-    /// reader of the open steers can tell its last look is stale. `claim_turn`,
-    /// `mark_delivered` and `mark_opening_failed` do not move it: none changes the open
-    /// set. In memory only: a write made by another process does not move it.
+    /// reader of the open steers can tell its last look is stale. `advance_steer`
+    /// does not move it: no step changes the open set. In memory only: a write made
+    /// by another process does not move it.
     epoch: AtomicU64,
 }
 
@@ -891,61 +970,23 @@ impl InboundStore {
         self.file.get(id)
     }
 
-    /// Marks the turn for the steer filed under `id` begun, under the store's lock;
-    /// `true` only for the call that did, so one steer gets at most one turn. `false`
-    /// when a turn was already claimed, the record carries no steer, or it is gone.
-    pub(crate) fn claim_turn(&self, id: &str) -> Result<bool> {
-        let claimed = self.file.with_locked_if_exists(|mut records| {
-            let mark = records
-                .iter_mut()
-                .find(|record| record.id == id)
-                .and_then(|record| record.steer.as_mut());
-            match mark {
-                Some(mark) if !mark.turn_begun => mark.turn_begun = true,
-                _ => return Ok(false),
-            }
-            self.file.write_all(&records)?;
-            Ok(true)
-        })?;
-        Ok(claimed.unwrap_or(false))
-    }
-
-    /// Marks the steer filed under `id` delivered to the model, under the store's lock;
-    /// `true` only for the call that did. `false` when it was already delivered, the
-    /// record carries no steer, or it is gone.
-    pub(crate) fn mark_delivered(&self, id: &str) -> Result<bool> {
-        let marked = self.file.with_locked_if_exists(|mut records| {
-            let mark = records
-                .iter_mut()
-                .find(|record| record.id == id)
-                .and_then(|record| record.steer.as_mut());
-            match mark {
-                Some(mark) if !mark.delivered => mark.delivered = true,
-                _ => return Ok(false),
-            }
-            self.file.write_all(&records)?;
-            Ok(true)
-        })?;
-        Ok(marked.unwrap_or(false))
-    }
-
-    /// Marks the turn begun for the steer filed under `id` failed, under the store's
-    /// lock; `true` only for the call that did. `false` when it was already marked,
+    /// Takes `step` for the steer filed under `id`, under the store's lock; `true` only
+    /// for the call that did, so one steer gets at most one turn and each step is
+    /// saved once. `false` when the step was already taken or may not be taken yet,
     /// the record carries no steer, or it is gone.
-    pub(crate) fn mark_opening_failed(&self, id: &str) -> Result<bool> {
-        let marked = self.file.with_locked_if_exists(|mut records| {
-            let mark = records
+    pub(crate) fn advance_steer(&self, id: &str, step: SteerStep) -> Result<bool> {
+        let advanced = self.file.with_locked_if_exists(|mut records| {
+            let advanced = records
                 .iter_mut()
                 .find(|record| record.id == id)
-                .and_then(|record| record.steer.as_mut());
-            match mark {
-                Some(mark) if !mark.opening_failed => mark.opening_failed = true,
-                _ => return Ok(false),
+                .and_then(|record| record.steer.as_mut())
+                .is_some_and(|mark| mark.advance(step));
+            if advanced {
+                self.file.write_all(&records)?;
             }
-            self.file.write_all(&records)?;
-            Ok(true)
+            Ok(advanced)
         })?;
-        Ok(marked.unwrap_or(false))
+        Ok(advanced.unwrap_or(false))
     }
 
     /// `true` when a record with `id` was there to remove.
@@ -2285,9 +2326,9 @@ mod tests {
             SteerHandle::mint(&record.peer_identity, &record.peer_destination, id).unwrap();
         InboundRecord {
             class: EscalationClass::Proposal,
-            steer: Some(SteerMark {
+            steer: Some(SteerMark::new(
                 handle,
-                proposal: SteerProposal {
+                SteerProposal {
                     title: Some("tidy up".to_string()),
                     content: format!("steer {id}"),
                     fields: Some(serde_json::json!({"priority": 1})),
@@ -2301,10 +2342,7 @@ mod tests {
                     ],
                     files_withheld: 1,
                 },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
+            )),
             ..record
         }
     }
@@ -2366,7 +2404,7 @@ mod tests {
         let now = t_epoch(1_000);
         let store = InboundStore::new(&tmp.path, "inst");
         store.upsert(steered("s1", now), now).unwrap();
-        assert!(store.claim_turn("s1").unwrap());
+        assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
 
         let plain = InboundRecord {
             envoy_question: "again".to_string(),
@@ -2396,7 +2434,7 @@ mod tests {
         let now = t_epoch(1_000);
         let store = InboundStore::new(&tmp.path, "inst");
         store.upsert(steered("s1", now), now).unwrap();
-        assert!(store.mark_delivered("s1").unwrap());
+        assert!(store.advance_steer("s1", SteerStep::Delivered).unwrap());
 
         let mut refiled = steered("s1", now);
         proposal_of(&mut refiled).content = "a revised steer".to_string();
@@ -2408,19 +2446,20 @@ mod tests {
     }
 
     #[test]
-    fn mark_delivered_marks_a_steer_once_and_survives_a_restart() {
+    fn delivered_marks_a_steer_once_and_survives_a_restart() {
         let tmp = TempDir::new("inbound-mark-delivered");
         let now = t_epoch(1_000);
         let store = InboundStore::new(&tmp.path, "inst");
-        assert!(!store.mark_delivered("s1").unwrap(), "no file yet");
+        let deliver = |id: &str| store.advance_steer(id, SteerStep::Delivered).unwrap();
+        assert!(!deliver("s1"), "no file yet");
         store.upsert(steered("s1", now), now).unwrap();
         store.upsert(inbound("q1", now), now).unwrap();
         let epoch = store.epoch();
 
-        assert!(store.mark_delivered("s1").unwrap());
-        assert!(!store.mark_delivered("s1").unwrap());
-        assert!(!store.mark_delivered("q1").unwrap(), "no steer to mark");
-        assert!(!store.mark_delivered("gone").unwrap());
+        assert!(deliver("s1"));
+        assert!(!deliver("s1"));
+        assert!(!deliver("q1"), "no steer to mark");
+        assert!(!deliver("gone"));
         assert_eq!(store.epoch(), epoch);
         let mark = InboundStore::new(&tmp.path, "inst")
             .get("s1")
@@ -2445,24 +2484,24 @@ mod tests {
     /// The mark is written through the locked file, so another store on the same
     /// directory sees it, and a re-filing under the same handle keeps it.
     #[test]
-    fn mark_opening_failed_marks_a_steer_once_and_is_carried_forward() {
+    fn opening_failed_marks_a_steer_once_and_is_carried_forward() {
         let tmp = TempDir::new("inbound-mark-opening-failed");
         let now = t_epoch(1_000);
         let store = InboundStore::new(&tmp.path, "inst");
-        assert!(!store.mark_opening_failed("s1").unwrap(), "no file yet");
+        let fail = |store: &InboundStore, id: &str| {
+            store.advance_steer(id, SteerStep::OpeningFailed).unwrap()
+        };
+        assert!(!fail(&store, "s1"), "no file yet");
         store.upsert(steered("s1", now), now).unwrap();
         store.upsert(inbound("q1", now), now).unwrap();
-        assert!(store.claim_turn("s1").unwrap());
+        assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
         let epoch = store.epoch();
 
         let other = InboundStore::new(&tmp.path, "inst");
-        assert!(other.mark_opening_failed("s1").unwrap());
-        assert!(!store.mark_opening_failed("s1").unwrap());
-        assert!(
-            !store.mark_opening_failed("q1").unwrap(),
-            "no steer to mark"
-        );
-        assert!(!store.mark_opening_failed("gone").unwrap());
+        assert!(fail(&other, "s1"));
+        assert!(!fail(&store, "s1"));
+        assert!(!fail(&store, "q1"), "no steer to mark");
+        assert!(!fail(&store, "gone"));
         assert_eq!(store.epoch(), epoch);
 
         let mut refiled = steered("s1", now);
@@ -2514,18 +2553,19 @@ mod tests {
     }
 
     #[test]
-    fn claim_turn_claims_a_steer_once() {
+    fn a_turn_is_claimed_once() {
         let tmp = TempDir::new("inbound-claim-turn");
         let now = t_epoch(1_000);
         let store = InboundStore::new(&tmp.path, "inst");
-        assert!(!store.claim_turn("s1").unwrap(), "no file yet");
+        let claim = |id: &str| store.advance_steer(id, SteerStep::ClaimTurn).unwrap();
+        assert!(!claim("s1"), "no file yet");
         store.upsert(steered("s1", now), now).unwrap();
         store.upsert(inbound("q1", now), now).unwrap();
 
-        assert!(store.claim_turn("s1").unwrap());
-        assert!(!store.claim_turn("s1").unwrap());
-        assert!(!store.claim_turn("q1").unwrap(), "no steer to claim");
-        assert!(!store.claim_turn("gone").unwrap());
+        assert!(claim("s1"));
+        assert!(!claim("s1"));
+        assert!(!claim("q1"), "no steer to claim");
+        assert!(!claim("gone"));
         assert!(
             InboundStore::new(&tmp.path, "inst")
                 .get("s1")
@@ -2534,6 +2574,51 @@ mod tests {
                 .steer
                 .unwrap()
                 .turn_begun
+        );
+    }
+
+    /// Only a claimed turn has an opening to fail, so an unclaimed steer is left as it
+    /// was and the file is not rewritten.
+    #[test]
+    fn an_opening_does_not_fail_before_its_turn_is_claimed() {
+        let tmp = TempDir::new("inbound-opening-failed-unclaimed");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        store.upsert(steered("s1", now), now).unwrap();
+        let before = fs::read_to_string(store.path()).unwrap();
+
+        assert!(!store.advance_steer("s1", SteerStep::OpeningFailed).unwrap());
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
+        assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
+        assert!(store.advance_steer("s1", SteerStep::OpeningFailed).unwrap());
+    }
+
+    /// A saved line carrying all three steer flags loads with each as saved and is
+    /// written back byte for byte.
+    #[test]
+    fn a_saved_steer_line_with_every_flag_loads_and_round_trips_unchanged() {
+        let tmp = TempDir::new("inbound-steer-flags-legacy");
+        let now = t_epoch(1_000);
+        let store = InboundStore::new(&tmp.path, "inst");
+        fs::create_dir_all(store.path().parent().unwrap()).unwrap();
+        let saved = r#"{"version":2,"id":"s1","peer_destination":"abababababababababababababababab","peer_identity":"cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd","thread":"s1","question":"question s1","envoy_question":"proposal s1","received_at":"1970-01-01T00:16:40Z","kind":"question","paths":[],"reason":"","class":"proposal","steer":{"handle":"steer:cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd:abababababababababababababababab:czE","proposal":{"title":null,"content":"steer s1","fields":null,"parts":[],"files_withheld":0},"turn_begun":true,"delivered":false,"opening_failed":true}}"#;
+        fs::write(store.path(), format!("{saved}\n")).unwrap();
+
+        let loaded = store.get("s1").unwrap().unwrap();
+        let mark = loaded.steer.clone().unwrap();
+        assert!(mark.turn_begun);
+        assert!(!mark.delivered);
+        assert!(mark.opening_failed);
+        assert_eq!(mark.proposal.content, "steer s1");
+
+        store.upsert(loaded.clone(), now).unwrap();
+        assert_eq!(
+            fs::read_to_string(store.path()).unwrap(),
+            format!("{saved}\n")
+        );
+        assert_eq!(
+            InboundStore::new(&tmp.path, "inst").get("s1").unwrap(),
+            Some(loaded)
         );
     }
 
@@ -2555,7 +2640,7 @@ mod tests {
             ..inbound("s1", now)
         };
         assert!(store.upsert(other_session, now).is_err());
-        assert!(store.claim_turn("s1").unwrap());
+        assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
         assert_eq!(store.epoch(), 2);
 
         assert!(store.remove("s1").unwrap());
@@ -2593,7 +2678,7 @@ mod tests {
                     scope.spawn(|| {
                         let store = InboundStore::new(&tmp.path, "inst");
                         barrier.wait();
-                        store.claim_turn("s1").unwrap()
+                        store.advance_steer("s1", SteerStep::ClaimTurn).unwrap()
                     })
                 })
                 .collect();

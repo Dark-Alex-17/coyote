@@ -47,32 +47,21 @@ mod tests {
     use super::*;
     use crate::mesh::CUT_MARKER;
     use crate::mesh::Rfc3339;
-    use crate::mesh::pending::{EscalationClass, SteerMark, SteerProposal};
-    use crate::mesh::steering::SteerHandle;
+    use crate::mesh::pending::SteerProposal;
     use std::time::SystemTime;
 
     fn steer(title: Option<&str>) -> InboundRecord {
-        let (identity, destination) = ("ab".repeat(16), "cd".repeat(16));
         InboundRecord {
-            id: "m-1".to_string(),
-            peer_identity: identity.clone(),
-            peer_destination: destination.clone(),
             received_at: Rfc3339::at(SystemTime::now()),
-            class: EscalationClass::Proposal,
-            steer: Some(SteerMark {
-                handle: SteerHandle::mint(&identity, &destination, "m-1").unwrap(),
-                proposal: SteerProposal {
+            ..InboundRecord::steer_fixture(&"ab".repeat(16), &"cd".repeat(16), "m-1").with_proposal(
+                SteerProposal {
                     title: title.map(str::to_string),
                     content: "proposal-content-probe\nmore".to_string(),
                     fields: None,
                     parts: Vec::new(),
                     files_withheld: 0,
                 },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..InboundRecord::fixture()
+            )
         }
     }
 

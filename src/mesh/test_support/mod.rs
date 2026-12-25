@@ -7,6 +7,8 @@ pub(crate) const MULTI_SEGMENT_BYTES: usize =
 pub(crate) mod envoy_model;
 #[cfg(unix)]
 pub(crate) mod network;
+#[cfg(unix)]
+pub(crate) mod steering;
 
 #[cfg(unix)]
 use super::access::{AccessOutcome, ValidAccess, access_reply, decode_access};
@@ -84,6 +86,8 @@ pub(crate) use network::{
     NodePair, Script as ResponderScript, access_body, fetch_body, hook_sink_for, installed_slot,
     share_docs_from_a, short_options, trusting_b, wire_field, wire_status,
 };
+#[cfg(unix)]
+pub(crate) use steering::{heard_by, steer_mark, steer_record, steering_node};
 
 #[cfg(unix)]
 use async_trait::async_trait;
