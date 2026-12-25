@@ -206,10 +206,6 @@ pub(crate) struct InviteStore {
 }
 
 impl InviteStore {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh invite verbs open it")
-    )]
     pub(crate) fn new(cache_dir: &Path) -> Self {
         Self {
             file: JsonlStore::new(
@@ -224,10 +220,6 @@ impl InviteStore {
         self.file.path()
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh invite command calls it")
-    )]
     pub(crate) fn create(
         &self,
         session_address: [u8; 16],
@@ -257,10 +249,6 @@ impl InviteStore {
     }
 
     /// The open invites in file order; the file is not touched.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh invite list command calls it")
-    )]
     pub(crate) fn list(&self, now: SystemTime) -> Result<Vec<InviteRecord>> {
         let mut records = self.file.list()?;
         records.retain(|record| record.is_open(now));
@@ -269,10 +257,6 @@ impl InviteStore {
 
     /// Takes the token from the code the user was given, since the file holds only its
     /// hash. `Ok(false)` when no open invite carries it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh invite cancel command calls it")
-    )]
     pub(crate) fn cancel(&self, token: &[u8; TOKEN_LEN], now: SystemTime) -> Result<bool> {
         let cancelled = self.file.with_locked_if_exists(|mut records| {
             let found = find_open(&records, token, now);
@@ -290,7 +274,8 @@ impl InviteStore {
     /// Runs `act` on the open invite `token` matches, with the store locked from the
     /// lookup through the write, so a use is checked, acted on and spent once even when
     /// two redeems race. `act` is not called when no open invite matches; when it fails,
-    /// nothing is written and its error comes back.
+    /// nothing is written and its error comes back. When `act` succeeds but the write
+    /// then fails, what `act` did stands, no use is spent and the write's error comes back.
     pub(crate) fn redeem<T>(
         &self,
         token: &[u8; TOKEN_LEN],
@@ -512,6 +497,31 @@ mod tests {
         assert_eq!(err.to_string(), "trust failed");
         assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
         assert_eq!(consume(&store, &token, t_epoch(1_300)), Redeemed::Spent(()));
+    }
+
+    #[test]
+    fn an_act_that_succeeds_before_the_write_fails_stands_and_spends_nothing() {
+        let (store, tmp) = store("invites-act-then-write-fails");
+        let token = token_of(&store, invite(1, 600), t_epoch(1_000));
+        let before = fs::read_to_string(store.path()).unwrap();
+        let aside = tmp.path.join("invites.jsonl.aside");
+        let acted = AtomicUsize::new(0);
+
+        let err = store
+            .redeem(&token, t_epoch(1_100), |_| {
+                acted.fetch_add(1, Ordering::SeqCst);
+                fs::rename(store.path(), &aside)?;
+                fs::create_dir_all(store.path().join("blocks-the-rename"))?;
+                Ok(Spend::Consume(()))
+            })
+            .unwrap_err();
+
+        assert!(format!("{err:#}").contains("Failed to write"), "{err:#}");
+        assert_eq!(acted.load(Ordering::SeqCst), 1);
+        fs::remove_dir_all(store.path()).unwrap();
+        fs::rename(&aside, store.path()).unwrap();
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
+        assert_eq!(consume(&store, &token, t_epoch(1_200)), Redeemed::Spent(()));
     }
 
     #[test]

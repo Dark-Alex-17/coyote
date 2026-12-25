@@ -625,7 +625,7 @@ pub(super) fn render_on_preview(
     }
     if fresh {
         lines.push(
-            "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one".to_string(),
+            "  fresh id: this session gets a new mesh id and address; whoever trusted the old address must trust the new one, and invite codes made before it name the old address".to_string(),
         );
     }
     lines.push("To whom:".to_string());

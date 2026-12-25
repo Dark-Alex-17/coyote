@@ -97,6 +97,21 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "A session asking you to trust it, with an optional intro; `.mesh access requests` lists them.",
             ),
         ],
+        "invite" => &[
+            (
+                "invite code",
+                "A one-time code you send someone; it names this session's address and carries a secret.",
+            ),
+            (
+                "reply code",
+                "What they send back after answering your invite; accepting it trusts them.",
+            ),
+            ("uses left", "How many more people can answer the code."),
+            (
+                "one session / every session of their user",
+                "What accepting their reply trusts.",
+            ),
+        ],
         "messaging" => &[
             (
                 "inbox",
@@ -222,6 +237,9 @@ fn group_under_the_hood(group: &str) -> &'static str {
     match group {
         "people" => PEOPLE_UNDER_THE_HOOD,
         "access" => ACCESS_UNDER_THE_HOOD,
+        "invite" => {
+            "Under the hood: only a fingerprint of each code's secret is kept, in mesh/invites.jsonl under your cache dir, which every session of yours shares; the code itself names this session's address, so `.mesh on --fresh` leaves older codes naming the old one."
+        }
         "messaging" => {
             "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now."
         }
@@ -287,6 +305,7 @@ mod help_output_tests {
                 ".mesh help | List the mesh commands by group",
                 ".mesh people | See the users and sessions you have seen on the mesh, and what one session is doing",
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",
+                ".mesh invite | Make invite codes for people you want to trust, and see or cancel the open ones",
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
@@ -398,6 +417,29 @@ mod help_output_tests {
                 "mailbox server | Where messages wait while a session is away; `.mesh messaging sync` fetches them now.",
                 "sync counts | listed: held for you; wanted: asked for; received: handed over; delivered: put in your inbox; presence: farewells picked up, which mark their sender left and never reach the inbox; duplicates: already had; discarded: dropped as unreadable or not allowed; deferred: kept until the sender is known; left on the mailbox server: for another of your sessions.",
                 "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now.",
+            ]
+        );
+    }
+
+    #[test]
+    fn invite_help_names_the_command_it_runs_alone_and_explains_the_codes() {
+        assert_eq!(
+            flat(&render_group_help("invite")),
+            [
+                "invite: Make invite codes for people you want to trust, and see or cancel the open ones",
+                "command | what it does",
+                ".mesh invite create | Make an invite code to send to someone; `.mesh invite` alone does the same",
+                ".mesh invite list | List your open invites: whom each is for, its uses left and when it expires",
+                ".mesh invite cancel | Cancel an open invite so its code stops working",
+                "`.mesh invite` alone, or followed by flags, runs `.mesh invite create`.",
+                "`.mesh invite <command> --help` shows a command's usage.",
+                "What the words mean:",
+                "word | meaning",
+                "invite code | A one-time code you send someone; it names this session's address and carries a secret.",
+                "reply code | What they send back after answering your invite; accepting it trusts them.",
+                "uses left | How many more people can answer the code.",
+                "one session / every session of their user | What accepting their reply trusts.",
+                "Under the hood: only a fingerprint of each code's secret is kept, in mesh/invites.jsonl under your cache dir, which every session of yours shares; the code itself names this session's address, so `.mesh on --fresh` leaves older codes naming the old one.",
             ]
         );
     }
@@ -1245,8 +1287,9 @@ fn group_heading(group: &str) -> String {
     format!("{group}: {summary}")
 }
 
-/// `group`'s name and summary, then its commands as a table, each with its summary, and
-/// the line naming `--help` for the usage.
+/// `group`'s name and summary, then its commands as a table, each with its summary, the
+/// line naming the command the group runs alone when it has one, and the line naming
+/// `--help` for the usage.
 fn render_group_listing(group: &str) -> String {
     let mut table = mesh_table(&["command", "what it does"]);
     for spec in COMMANDS.iter().filter(|spec| spec.group == group) {
@@ -1255,8 +1298,13 @@ fn render_group_listing(group: &str) -> String {
             spec.summary.to_string(),
         ]);
     }
+    let default = group_default(group)
+        .map(|verb| {
+            format!("`.mesh {group}` alone, or followed by flags, runs `.mesh {group} {verb}`.\n")
+        })
+        .unwrap_or_default();
     format!(
-        "{}\n{table}\n`.mesh {group} <command> --help` shows a command's usage.",
+        "{}\n{table}\n{default}`.mesh {group} <command> --help` shows a command's usage.",
         group_heading(group)
     )
 }

@@ -6,6 +6,7 @@ mod doctor;
 mod envoy;
 mod files;
 mod help;
+mod invite;
 mod messaging;
 mod output;
 mod overview;
@@ -23,6 +24,7 @@ pub(crate) use overview::*;
 pub(crate) use people::*;
 
 use args::*;
+use invite::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
@@ -109,10 +111,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// A `.mesh` group and its one-line summary.
+/// A `.mesh` group and its one-line summary. `default` names the verb row of the same group
+/// that runs when the group is typed alone or followed straight by a flag.
 pub(crate) struct GroupSpec {
     pub(crate) name: &'static str,
     pub(crate) summary: &'static str,
+    pub(crate) default: Option<&'static str>,
 }
 
 /// One `.mesh` command; `group` "" is the top level.
@@ -154,6 +158,9 @@ enum Verb {
     AccessForget,
     AccessRequests,
     AccessAsk,
+    InviteCreate,
+    InviteList,
+    InviteCancel,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -183,26 +190,37 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "people",
         summary: "See the users and sessions you have seen on the mesh, and what one session is doing",
+        default: None,
     },
     GroupSpec {
         name: "access",
         summary: "Decide whom you trust, block or forget, and answer requests to be trusted",
+        default: None,
+    },
+    GroupSpec {
+        name: "invite",
+        summary: "Make invite codes for people you want to trust, and see or cancel the open ones",
+        default: Some("create"),
     },
     GroupSpec {
         name: "messaging",
         summary: "Send to people's sessions, read your inbox and follow up on what you asked",
+        default: None,
     },
     GroupSpec {
         name: "envoy",
         summary: "Shape what your envoy tells other sessions and handle what it escalates to you",
+        default: None,
     },
     GroupSpec {
         name: "files",
         summary: "Share files, decide requests for them and fetch other sessions' files",
+        default: None,
     },
     GroupSpec {
         name: "config",
         summary: "Show your mesh settings and replace your user ID",
+        default: None,
     },
 ];
 
@@ -230,7 +248,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Join the mesh for this session only; config.yaml is not changed",
         note: Some(
-            "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again.",
+            "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again and invite codes made before it name the old one.",
         ),
     },
     VerbSpec {
@@ -421,6 +439,42 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Ask a session to trust you, with an optional intro",
         note: Some(
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "create",
+        id: Verb::InviteCreate,
+        usage: ".mesh invite [create] [--user|--session] [--expires <dur>] [--uses <n>] [--label \"text\"]",
+        flags: &["--user", "--session", "--expires", "--uses", "--label"],
+        refused_flags: &[],
+        summary: "Make an invite code to send to someone; `.mesh invite` alone does the same",
+        note: Some(
+            "It allows one use, lasts 24h and trusts the one session that answers, unless `--uses`, `--expires` (at most 30d) or `--user`, which trusts every session of their user, say otherwise. The code names this session's address, so `.mesh on --fresh` leaves codes made before it naming the old one.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "list",
+        id: Verb::InviteList,
+        usage: ".mesh invite list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List your open invites: whom each is for, its uses left and when it expires",
+        note: Some(
+            "Only open invites show. The codes themselves are never stored, so keep a code you may want to cancel.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "cancel",
+        id: Verb::InviteCancel,
+        usage: ".mesh invite cancel <code>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Cancel an open invite so its code stops working",
+        note: Some(
+            "Pass the code you sent. An invite whose code you no longer have simply expires.",
         ),
     },
     VerbSpec {
@@ -745,12 +799,14 @@ async fn run_verb(
         return Ok(());
     };
     let (group, verb, rest) = if is_group(first) {
-        match split_verb(rest) {
-            None | Some(("help" | "--help", None)) => {
+        match (split_verb(rest), group_default(first)) {
+            (Some(("help" | "--help", None)), _) | (None, None) => {
                 out_text(&render_group_help(first));
                 return Ok(());
             }
-            Some((verb, rest)) => (first, verb, rest),
+            (None, Some(default)) => (first, default, None),
+            (Some((word, _)), Some(default)) if word.starts_with("--") => (first, default, rest),
+            (Some((verb, rest)), _) => (first, verb, rest),
         }
     } else if first == "--help" && rest.is_none() {
         out_text(&render_help());
@@ -803,6 +859,9 @@ async fn run_verb(
         Verb::AccessForget => forget(ctx, rest),
         Verb::AccessRequests => knocks(ctx),
         Verb::AccessAsk => knock(ctx, &abort_signal, rest).await,
+        Verb::InviteCreate => invite_create(ctx, rest),
+        Verb::InviteList => invite_list(ctx, rest),
+        Verb::InviteCancel => invite_cancel(ctx, rest),
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -834,6 +893,14 @@ async fn run_verb(
 
 pub(crate) fn is_group(word: &str) -> bool {
     GROUPS.iter().any(|group| group.name == word)
+}
+
+/// The verb `group` runs when typed alone or followed straight by a flag.
+pub(crate) fn group_default(group: &str) -> Option<&'static str> {
+    GROUPS
+        .iter()
+        .find(|spec| spec.name == group)
+        .and_then(|spec| spec.default)
 }
 
 fn unknown_command_error(group: &str, verb: &str) -> String {
@@ -4228,6 +4295,7 @@ mod tests {
         for GroupSpec {
             name: group,
             summary,
+            ..
         } in GROUPS
         {
             assert!(help.contains(&format!("│ .mesh {group} ")), "{help}");
@@ -5264,7 +5332,7 @@ mod tests {
             use super::*;
 
             /// Every flag `parse_mutation_args` knows how to read.
-            const KNOWN_FLAGS: [&str; 19] = [
+            const KNOWN_FLAGS: [&str; 24] = [
                 "--yes",
                 "--dry-run",
                 "--stale",
@@ -5284,11 +5352,16 @@ mod tests {
                 "--silent",
                 "--prefix",
                 "--next",
+                "--user",
+                "--session",
+                "--expires",
+                "--uses",
+                "--label",
             ];
 
             /// The verbs read through `parse_mutation_args` and every flag each accepts,
             /// refused-with-teaching ones included.
-            const ACCEPTED: [(&str, &str, &[&str]); 14] = [
+            const ACCEPTED: [(&str, &str, &[&str]); 15] = [
                 (
                     "messaging",
                     "inbox",
@@ -5350,6 +5423,11 @@ mod tests {
                     "grant",
                     &["--standing", "--for", "--global", "--workspace"],
                 ),
+                (
+                    "invite",
+                    "create",
+                    &["--user", "--session", "--expires", "--uses", "--label"],
+                ),
             ];
 
             /// `files grant` reads its flags after the request id.
@@ -5363,10 +5441,10 @@ mod tests {
 
             fn with_value(flag: &str) -> String {
                 match flag {
-                    "--older-than" | "--for" => format!("{flag} 30m"),
-                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next" => {
-                        format!("{flag} x")
-                    }
+                    "--older-than" | "--for" | "--expires" => format!("{flag} 30m"),
+                    "--uses" => format!("{flag} 2"),
+                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
+                    | "--label" => format!("{flag} x"),
                     _ => flag.to_string(),
                 }
             }
@@ -5598,6 +5676,177 @@ mod tests {
                 run_async(run(&mut ctx, ".mesh access revoke session --yes --dry-run"))
                     .expect("with no target the usage is printed instead");
                 assert!(!stdout_lines().is_empty());
+            }
+        }
+
+        mod invite_verbs {
+            use super::*;
+            use crate::mesh::invite::ReplyCode;
+            use crate::mesh::invites::{InviteScope, InviteStore, NewInvite};
+
+            #[test]
+            fn every_group_default_names_a_command_of_its_own_group() {
+                for group in GROUPS {
+                    if let Some(verb) = group.default {
+                        assert!(
+                            verb_spec(group.name, verb).is_some(),
+                            "{} runs `{verb}`, which is no command of the group",
+                            group.name
+                        );
+                    }
+                }
+                assert_eq!(group_default("invite"), Some("create"));
+                assert_eq!(group_default("people"), None);
+                assert_eq!(group_default("bogus"), None);
+            }
+
+            /// The mesh is off, so every line that reaches `create` is refused with the
+            /// mesh-off text once its flags have been read. The lines no command row names
+            /// get their `.mesh` when they run, so the literal-path hygiene pin skips them.
+            #[test]
+            #[serial]
+            fn invite_alone_or_with_a_flag_first_runs_create_and_help_still_shows_the_group() {
+                let _env = MeshTestEnv::new("repl-mesh-invite-routing").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let mesh = |words: &str| format!(".mesh {words}");
+
+                for line in [
+                    ".mesh invite",
+                    ".mesh invite create",
+                    ".mesh invite --user",
+                    ".mesh invite --session --expires 7d --uses 3 --label \"for Bob\"",
+                    ".mesh invite create --expires 30d --uses 100",
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), MESH_OFF, "{line}");
+                }
+                assert_eq!(
+                    err_of(&mut ctx, &mesh("invite bogus")),
+                    unknown_command_error("invite", "bogus")
+                );
+                assert_eq!(
+                    err_of(&mut ctx, &mesh("people --yes")),
+                    unknown_command_error("people", "--yes")
+                );
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+
+                let group = render_group_help("invite");
+                for words in ["invite help", "invite --help", "help invite"] {
+                    assert_eq!(
+                        run_async(out_of(&mut ctx, &mesh(words))).unwrap(),
+                        group,
+                        "{words}"
+                    );
+                }
+                assert_eq!(
+                    run_async(out_of(&mut ctx, ".mesh people")).unwrap(),
+                    render_group_help("people")
+                );
+                for verb in ["create", "list", "cancel"] {
+                    assert_eq!(
+                        run_async(out_of(&mut ctx, &format!(".mesh invite {verb} --help")))
+                            .unwrap(),
+                        render_verb_help("invite", verb)
+                    );
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn create_refuses_bad_arguments_before_it_checks_the_mesh() {
+                let _env = MeshTestEnv::new("repl-mesh-invite-refusals").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let usage = render_verb_help("invite", "create");
+                let not_uses = |text: &str| {
+                    format!("'{text}' is not a number of uses: use a whole number from 1 to 100.")
+                };
+
+                for (line, expected) in [
+                    (".mesh invite --uses 0", not_uses("0")),
+                    (".mesh invite --uses 101", not_uses("101")),
+                    (".mesh invite create --uses x", not_uses("x")),
+                    (".mesh invite --uses -1", not_uses("-1")),
+                    (
+                        ".mesh invite --expires 60d",
+                        "'60d' is too long: an invite lasts at most 30d.".to_string(),
+                    ),
+                    (
+                        ".mesh invite --expires 721h",
+                        "'721h' is too long: an invite lasts at most 30d.".to_string(),
+                    ),
+                    (
+                        ".mesh invite --expires soon",
+                        "'soon' is not a duration: use a whole number of days, hours or minutes, such as 30d, 12h or 90m.".to_string(),
+                    ),
+                    (
+                        ".mesh invite --user --session",
+                        format!(
+                            "`--user` trusts every session of their user and `--session` the one session that answers; pass one or neither. {usage}"
+                        ),
+                    ),
+                    (
+                        ".mesh invite create bob",
+                        unexpected("bob", "invite", "create").to_string(),
+                    ),
+                    (
+                        ".mesh invite --label",
+                        format!("'--label' needs a value. {usage}"),
+                    ),
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), expected, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn list_and_cancel_work_with_the_mesh_off() {
+                let _env = MeshTestEnv::new("repl-mesh-invite-off").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let out =
+                    |ctx: &mut RequestContext, line: &str| run_async(out_of(ctx, line)).unwrap();
+
+                assert_eq!(out(&mut ctx, ".mesh invite list"), NO_OPEN_INVITES);
+                let code = InviteStore::new(&MeshPaths::from_env().cache_dir)
+                    .create(
+                        [7; 16],
+                        NewInvite {
+                            scope: InviteScope::User,
+                            lifetime: Duration::from_secs(3_600),
+                            uses: 2,
+                            label: Some("for Bob".to_string()),
+                        },
+                        SystemTime::now(),
+                    )
+                    .unwrap();
+                let list = out(&mut ctx, ".mesh invite list");
+                assert!(
+                    list.contains("for Bob") && list.contains("every session of their user"),
+                    "{list}"
+                );
+
+                assert_eq!(
+                    out(&mut ctx, ".mesh invite cancel"),
+                    render_verb_help("invite", "cancel")
+                );
+                let reply = ReplyCode::new([7; 16], [1; 10]);
+                assert_eq!(
+                    err_of(&mut ctx, &format!(".mesh invite cancel {reply}")),
+                    "This is a reply code, not an invite code."
+                );
+                let pasted = code.to_string().replace('-', " ");
+                assert_eq!(
+                    out(&mut ctx, &format!(".mesh invite cancel {pasted}")),
+                    INVITE_CANCELLED
+                );
+                assert_eq!(
+                    err_of(&mut ctx, &format!(".mesh invite cancel {code}")),
+                    INVITE_NOT_FOUND
+                );
+                assert_eq!(out(&mut ctx, ".mesh invite list"), NO_OPEN_INVITES);
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh invite list --all"),
+                    unexpected("--all", "invite", "list").to_string()
+                );
             }
         }
 
@@ -7346,11 +7595,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "7814ec1530193ddb246786a4167e1ee5dbc7bb9ee7e6802f5cba2f9abebbb5fa",
+                "00e776a8f4463172f3c9f0e9cba8e71557e4c306b36ddb85d8cfe1c5b51c6724",
             ),
             (
                 "help",
-                "7814ec1530193ddb246786a4167e1ee5dbc7bb9ee7e6802f5cba2f9abebbb5fa",
+                "00e776a8f4463172f3c9f0e9cba8e71557e4c306b36ddb85d8cfe1c5b51c6724",
             ),
             (
                 "people",
@@ -7383,6 +7632,18 @@ mod tests {
             (
                 "help access",
                 "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
+            ),
+            (
+                "invite help",
+                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+            ),
+            (
+                "invite --help",
+                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+            ),
+            (
+                "help invite",
+                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
             ),
             (
                 "messaging",
@@ -7454,7 +7715,7 @@ mod tests {
             ),
             (
                 "on --help",
-                "314c406155ab0479a7505dbaf8e109b19c7f670d431c480436c20257e5b29d47",
+                "f01b16331896a1919914a9373418f5054537876e5b8193b45234d7841deb3035",
             ),
             (
                 "off --help",
@@ -7519,6 +7780,18 @@ mod tests {
             (
                 "access ask --help",
                 "9314918f853154bddd1f73c036bea897e6d29dc0d067d152e982d7ee45772876",
+            ),
+            (
+                "invite create --help",
+                "0872692f6ea7e955b069883ff32d7fb1a94acc5690b015eccd460c926ac19b8f",
+            ),
+            (
+                "invite list --help",
+                "7ceb20eee7415c8badc8f070f6786d0e41483c17fd4867aaef19b79c8e545f64",
+            ),
+            (
+                "invite cancel --help",
+                "a10921729558b8d8338f5387782b8473dd28d2a8b6aefdee471adb59477e70fb",
             ),
             (
                 "messaging send --help",
@@ -7673,16 +7946,22 @@ mod tests {
             );
             let group_rows = GROUPS
                 .iter()
-                .filter(|GroupSpec { name: group, .. }| {
-                    [
-                        group.to_string(),
-                        format!("{group} help"),
-                        format!("{group} --help"),
-                        format!("help {group}"),
-                    ]
-                    .into_iter()
-                    .all(pinned)
-                })
+                .filter(
+                    |GroupSpec {
+                         name: group,
+                         default,
+                         ..
+                     }| {
+                        [
+                            format!("{group} help"),
+                            format!("{group} --help"),
+                            format!("help {group}"),
+                        ]
+                        .into_iter()
+                        .chain(default.is_none().then(|| group.to_string()))
+                        .all(pinned)
+                    },
+                )
                 .count();
             assert_eq!(group_rows, GROUPS.len(), "every group's help is pinned");
 
@@ -8206,7 +8485,9 @@ mod tests {
             let mut list = run_async(out_of(&mut ctx, ".mesh help")).unwrap();
             for GroupSpec { name: group, .. } in GROUPS {
                 list.push('\n');
-                list.push_str(&run_async(out_of(&mut ctx, &format!(".mesh {group}"))).unwrap());
+                list.push_str(
+                    &run_async(out_of(&mut ctx, &format!(".mesh {group} help"))).unwrap(),
+                );
             }
             let rows: Vec<&str> = list
                 .lines()
@@ -8922,6 +9203,7 @@ mod tests {
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
             use crate::mesh::idle::{IdleNotify, Origin};
+            use crate::mesh::invite::{CodeError, CodeKind, InviteCode, ReplyCode};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
@@ -11924,6 +12206,118 @@ mod tests {
 
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
                     assert!(slot.get().is_none());
+                    relay_handle.abort();
+                });
+            }
+
+            /// The code alone on its indented line, from what `.mesh invite` printed.
+            fn printed_code(out: &str) -> InviteCode {
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("  mesh-"))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{out}");
+                assert!(!lines[0].contains(' '), "{out}");
+                InviteCode::decode(&format!("mesh-{}", lines[0])).unwrap()
+            }
+
+            #[test]
+            #[serial]
+            fn invite_prints_a_code_naming_this_session_that_list_and_cancel_find() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-invite-create");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-invite-create").await;
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+                    let out = out_of(&mut ctx, ".mesh invite --uses 2 --label \"for Bob\"")
+                        .await
+                        .unwrap();
+
+                    assert!(
+                        out.starts_with("Invite code for for Bob (2 uses, expires in 24h at "),
+                        "{out}"
+                    );
+                    let code = printed_code(&out);
+                    assert_eq!(
+                        hex_lower(code.session_address()),
+                        started.runtime.current_destination_hash()
+                    );
+                    let list = out_of(&mut ctx, ".mesh invite list").await.unwrap();
+                    let row = list
+                        .lines()
+                        .find(|line| line.contains("for Bob"))
+                        .unwrap_or_else(|| panic!("{list}"));
+                    assert!(
+                        row.contains("one session") && row.contains("in 23h"),
+                        "{list}"
+                    );
+
+                    let cancel = format!(".mesh invite cancel {code}");
+                    assert_eq!(out_of(&mut ctx, &cancel).await.unwrap(), INVITE_CANCELLED);
+                    assert_eq!(
+                        run(&mut ctx, &cancel).await.unwrap_err().to_string(),
+                        INVITE_NOT_FOUND
+                    );
+                    let reply = ReplyCode::new(*code.session_address(), *code.token());
+                    assert_eq!(
+                        run(&mut ctx, &format!(".mesh invite cancel {reply}"))
+                            .await
+                            .unwrap_err()
+                            .to_string(),
+                        CodeError::WrongKind {
+                            found: CodeKind::Reply
+                        }
+                        .to_string()
+                    );
+                    started.relay_handle.abort();
+                });
+            }
+
+            /// A code names the session address it was made under, so after `--fresh` it
+            /// names the old one; the invite itself stays open and can still be cancelled.
+            #[test]
+            #[serial]
+            fn invite_codes_made_before_a_fresh_start_name_the_old_address() {
+                let env = MeshTestEnv::new("repl-mesh-invite-fresh").with_capture();
+                env.run(async {
+                    let (addr, relay_handle, _) = loopback_relay().await;
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
+                    ctx.session = Some(Session::default());
+                    run(&mut ctx, ".mesh on --yes").await.unwrap();
+                    let old = ctx.app.mesh.get().unwrap().current_destination_hash();
+                    let code = printed_code(&out_of(&mut ctx, ".mesh invite").await.unwrap());
+                    assert_eq!(hex_lower(code.session_address()), old);
+                    run(&mut ctx, ".mesh off --yes").await.unwrap();
+
+                    run(&mut ctx, ".mesh on --fresh --yes").await.unwrap();
+
+                    let new = ctx.app.mesh.get().unwrap().current_destination_hash();
+                    assert_ne!(new, old);
+                    assert_ne!(hex_lower(code.session_address()), new);
+                    let list = out_of(&mut ctx, ".mesh invite list").await.unwrap();
+                    assert!(list.contains("(no label)"), "{list}");
+                    assert_eq!(
+                        out_of(&mut ctx, &format!(".mesh invite cancel {code}"))
+                            .await
+                            .unwrap(),
+                        INVITE_CANCELLED
+                    );
+                    for (line, says) in [
+                        (
+                            ".mesh on --help",
+                            "invite codes made before it name the old one",
+                        ),
+                        (
+                            ".mesh invite create --help",
+                            "`.mesh on --fresh` leaves codes made before it naming the old one",
+                        ),
+                    ] {
+                        let help = out_of(&mut ctx, line).await.unwrap();
+                        assert!(help.contains(says), "{line}: {help}");
+                    }
+                    run(&mut ctx, ".mesh off --yes").await.unwrap();
                     relay_handle.abort();
                 });
             }
@@ -27528,8 +27922,11 @@ mod tests {
                     let mut listing = out.clone();
                     for GroupSpec { name: group, .. } in GROUPS {
                         listing.push('\n');
-                        listing
-                            .push_str(&out_of(&mut ctx, &format!(".mesh {group}")).await.unwrap());
+                        listing.push_str(
+                            &out_of(&mut ctx, &format!(".mesh {group} help"))
+                                .await
+                                .unwrap(),
+                        );
                     }
                     let paths: Vec<String> = listing
                         .lines()

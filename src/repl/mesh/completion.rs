@@ -46,6 +46,7 @@ mod mesh_path {
     pub(super) const ACCESS_UNBLOCK: (&str, &str) = ("access", "unblock");
     pub(super) const ACCESS_FORGET: (&str, &str) = ("access", "forget");
     pub(super) const ACCESS_ASK: (&str, &str) = ("access", "ask");
+    pub(super) const INVITE_CREATE: (&str, &str) = ("invite", "create");
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
@@ -80,6 +81,7 @@ mod mesh_path {
         ACCESS_UNBLOCK,
         ACCESS_FORGET,
         ACCESS_ASK,
+        INVITE_CREATE,
         MESSAGING_SEND,
         MESSAGING_BROADCAST,
         MESSAGING_INBOX,
@@ -120,6 +122,29 @@ fn access_reach_values(verb: &str) -> Vec<(String, Option<String>)> {
         ],
         _ => vec![user, session],
     }
+}
+
+/// Words for `.mesh invite create`, `rest` being everything after the verb: the flags not
+/// yet given, `--user` and `--session` both dropping once either is present, and after
+/// `--expires` a few lifetimes. `--uses` and `--label` take a value nothing suggests.
+fn mesh_completion_invite_create(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    match prior.last() {
+        Some(&"--expires") => return map_completion_values(vec!["1h", "24h", "7d"]),
+        Some(&("--uses" | "--label")) => return Vec::new(),
+        _ => {}
+    }
+    let scoped = prior.contains(&"--user") || prior.contains(&"--session");
+    ["--user", "--session", "--expires ", "--uses ", "--label "]
+        .into_iter()
+        .filter(|flag| match *flag {
+            "--user" | "--session" => !scoped,
+            flag => !prior.contains(&flag.trim_end()),
+        })
+        .map(|flag| (flag.to_string(), None))
+        .collect()
 }
 
 /// Words for `.mesh messaging inbox`, `rest` being everything after the verb: `clear` and
@@ -898,18 +923,27 @@ impl RequestContext {
     }
 
     /// Completions after `.mesh`, `args` ending with the token being typed: a group's
-    /// verbs right after the group, then the arguments of the command its path names.
+    /// verbs right after the group, with its default command's flags when it has one, then
+    /// the arguments of the command its path names. A flag right after such a group is
+    /// read as the default command's.
     pub(crate) fn mesh_completion(&self, args: &[&str]) -> Vec<(String, Option<String>)> {
         let ((group, verb), rest) = match args {
             [group, _] if crate::repl::mesh::is_group(group) => {
-                return crate::repl::mesh::COMMANDS
+                let mut values: Vec<(String, Option<String>)> = crate::repl::mesh::COMMANDS
                     .iter()
                     .filter(|spec| spec.group == *group)
                     .map(|spec| (format!("{} ", spec.verb), Some(spec.summary.to_string())))
                     .collect();
+                if let Some(default) = crate::repl::mesh::group_default(group) {
+                    values.extend(self.mesh_completion(&[*group, default, ""]));
+                }
+                return values;
             }
             [group, verb, rest @ ..] if crate::repl::mesh::is_group(group) => {
-                ((*group, *verb), rest)
+                match crate::repl::mesh::group_default(group) {
+                    Some(default) if verb.starts_with("--") => ((*group, default), &args[1..]),
+                    _ => ((*group, *verb), rest),
+                }
             }
             [verb, rest @ ..] => (("", *verb), rest),
             [] => return Vec::new(),
@@ -961,6 +995,7 @@ impl RequestContext {
             (mesh_path::FILES_FETCH, [_, ..]) => self.mesh_completion_fetch(rest),
             (mesh_path::FILES_REQUEST, [_, ..]) => self.mesh_completion_request(rest),
             (mesh_path::MESSAGING_INBOX, [_, ..]) => mesh_completion_inbox(rest),
+            (mesh_path::INVITE_CREATE, [_, ..]) => mesh_completion_invite_create(rest),
             (mesh_path::ENVOY_MEMORY, [_]) => map_completion_values(vec!["forget "]),
             (mesh_path::ENVOY_MEMORY, ["forget", forget @ ..]) if !forget.is_empty() => {
                 self.mesh_completion_memory_forget(forget)
@@ -2419,6 +2454,41 @@ mod tests {
                 "`{group} {verb}` completes but is no row of the command table"
             );
         }
+    }
+
+    #[test]
+    fn repl_complete_mesh_invite_offers_its_commands_then_the_create_flags() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        let flags = ["--user", "--session", "--expires ", "--uses ", "--label "];
+
+        let mut bare = vec!["create ", "list ", "cancel "];
+        bare.extend(flags);
+        assert_eq!(values(&["invite", ""]), bare);
+        assert_eq!(values(&["invite", "create", ""]), flags);
+        assert_eq!(
+            values(&["invite", "--user", ""]),
+            ["--expires ", "--uses ", "--label "],
+            "a flag first reads as `create`'s, and one scope drops both"
+        );
+        assert_eq!(
+            values(&["invite", "create", "--session", "--uses", "2", ""]),
+            ["--expires ", "--label "]
+        );
+        assert_eq!(values(&["invite", "--expires", ""]), ["1h", "24h", "7d"]);
+        assert!(values(&["invite", "--uses", ""]).is_empty());
+        assert!(values(&["invite", "create", "--label", ""]).is_empty());
+        assert!(values(&["invite", "cancel", ""]).is_empty());
+        assert!(values(&["invite", "list", ""]).is_empty());
+        assert!(
+            values(&["people", "--yes", ""]).is_empty(),
+            "a group without a default command reads no flag first"
+        );
     }
 
     /// The flat verbs the grouped paths replaced, each of which used to complete flags or
