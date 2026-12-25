@@ -663,7 +663,6 @@ pub(crate) fn allow_confirm(app: &AppState, args: &FilesAllowArgs) -> Result<Sha
 
 /// Writes the allow rule when `consent` carries the token of the share files as they
 /// are now; a stale or missing token writes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn allow_core(
     cx: &CoreCx<'_>,
     args: FilesAllowArgs,
@@ -965,7 +964,6 @@ pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<Share
 
 /// Writes the deny rule when `consent` carries the token of the share files as they are
 /// now; a stale or missing token writes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn deny_core(
     cx: &CoreCx<'_>,
     args: FilesDenyArgs,
@@ -1160,7 +1158,6 @@ pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result
 
 /// Removes the rules when `consent` carries the token of the share files as they are
 /// now; a stale or missing token removes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn unshare_core(
     cx: &CoreCx<'_>,
     args: FilesUnshareArgs,
@@ -2786,6 +2783,32 @@ fn describe_matches(
             root.display()
         ),
         words,
+    })
+}
+
+/// What a share pattern reaches under the root, counted as `.mesh files allow` counts
+/// it, and the first of the files it reaches in path order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShareMatches {
+    pub(crate) words: String,
+    pub(crate) paths: Vec<String>,
+}
+
+/// `pattern`'s matches with up to `sample` of their paths, read without writing anything.
+/// A walk of the share root, so a screen loads it apart from the rest of its view.
+pub(crate) fn share_matches(app: &AppState, pattern: &str, sample: usize) -> Result<ShareMatches> {
+    let (root, set) = loaded_for_writing(app)?;
+    let case_insensitive = root_case_of(app, &root)?.unwrap_or(false);
+    let (count, paths) = set.sample_matches(
+        pattern,
+        case_insensitive,
+        DEFAULT_LIST_WALK_BOUND,
+        BROAD_MATCH_LIMIT + 1,
+        sample,
+    )?;
+    Ok(ShareMatches {
+        words: breadth_words(&count),
+        paths,
     })
 }
 

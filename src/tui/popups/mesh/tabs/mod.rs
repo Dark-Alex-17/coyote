@@ -29,6 +29,9 @@ pub(super) struct TabSpec {
     /// The reading pane for the highlighted row, its pieces coloured by the
     /// style the area gives each `Tone`; `None` shows the row's text alone.
     pub(super) detail: fn(&Target<'_>, &dyn Fn(Tone) -> Style) -> Option<DetailPane>,
+    /// The key `load_detail` takes for what the highlighted row's pane waits
+    /// on, while the view does not hold it yet.
+    pub(super) detail_key: fn(&Target<'_>) -> Option<String>,
     /// What Enter does on a row with nothing to fold, besides giving the
     /// reading pane the keys.
     pub(super) on_enter: fn(&Target<'_>) -> Option<Enter>,
@@ -79,6 +82,7 @@ impl TabSpec {
         },
         hints: ON_HINTS,
         detail: |_, _| None,
+        detail_key: |_| None,
         on_enter: |_| None,
         on_tick: |_, _| PopupOutcome::None,
         menu: None,

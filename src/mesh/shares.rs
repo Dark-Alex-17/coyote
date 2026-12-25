@@ -1074,6 +1074,19 @@ impl ShareSet {
         walk_bound: usize,
         cap: usize,
     ) -> Result<MatchCount> {
+        self.sample_matches(pattern, case_insensitive, walk_bound, cap, 0)
+            .map(|(count, _)| count)
+    }
+
+    /// `count_matches`, with the first `sample` of the matched paths in path order.
+    pub(crate) fn sample_matches(
+        &self,
+        pattern: &str,
+        case_insensitive: bool,
+        walk_bound: usize,
+        cap: usize,
+        sample: usize,
+    ) -> Result<(MatchCount, Vec<String>)> {
         validate_pattern(pattern)?;
         let rules = ShareRules {
             allow: compile([pattern], case_insensitive)?,
@@ -1086,11 +1099,18 @@ impl ShareSet {
         };
         let mut walk = Walk::new(&rules, walk_bound, cap);
         walk.run_from([pattern]);
-        Ok(MatchCount {
+        let count = MatchCount {
             files: walk.candidates.len(),
             capped: walk.capped,
             truncated: walk.truncated,
-        })
+        };
+        let paths = walk
+            .sorted()
+            .into_iter()
+            .take(sample)
+            .map(|candidate| candidate.path)
+            .collect();
+        Ok((count, paths))
     }
 
     /// The directory nothing may serve out of that `pattern` names or lands in, so
