@@ -56,16 +56,26 @@ fn relay_scripts_default_to_the_dockerfile_rns_version() {
     let version = dockerfile_rns_version();
     let spec = format!("rns=={version}");
     let version_literal = Regex::new(r"\d+\.\d+\.\d+").unwrap();
-    for name in RELAY_SCRIPTS {
+    let assignments = [
+        ("mesh-relay.sh", format!("DEFAULT_RNS_SPEC=\"{spec}\"")),
+        ("mesh-relay.ps1", format!("$DefaultRnsSpec = '{spec}'")),
+    ];
+    assert_eq!(assignments.each_ref().map(|(name, _)| *name), RELAY_SCRIPTS);
+    for (name, assignment) in assignments {
         let script = read(scripts_dir().join(name));
         assert!(
             script.contains(&spec),
             "{name} must install `{spec}`: the root Dockerfile says `ARG RNS_VERSION={version}` and that is the version the interop harness verified; bump both together"
         );
+        let assigned = script.lines().filter(|line| *line == assignment).count();
+        assert_eq!(
+            assigned, 1,
+            "{name} must assign its default rns version once, on the line `{assignment}`"
+        );
         for (line_no, line) in script.lines().enumerate() {
             for found in version_literal.find_iter(line) {
                 let found = found.unwrap().as_str();
-                let is_the_spec = line.contains(&spec) && found == version;
+                let is_the_spec = line == assignment && found == version;
                 let is_loopback = found == "127.0.0" && line.contains("127.0.0.1");
                 let is_any_address = found == "0.0.0" && line.contains("0.0.0.0");
                 assert!(
