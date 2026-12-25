@@ -203,7 +203,7 @@ pub(super) async fn invite_accept(
         );
     }
     if runtime.peer_row(&destination).is_none() {
-        match heard_or_missed(&runtime, &destination, INFO_REFUSAL_TAIL, abort_signal).await? {
+        match heard_or_missed(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal).await? {
             Ok(Some(_)) => {}
             Ok(None) => return Ok(()),
             Err(FirstContactMiss::NoAnswer) => bail!(

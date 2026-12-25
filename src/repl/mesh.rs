@@ -7710,15 +7710,15 @@ mod tests {
             ),
             (
                 "invite help",
-                "8b07680906851a777764e73da235fba426a337901bd42b5edaa10e3af2535a62",
+                "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
             ),
             (
                 "invite --help",
-                "8b07680906851a777764e73da235fba426a337901bd42b5edaa10e3af2535a62",
+                "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
             ),
             (
                 "help invite",
-                "8b07680906851a777764e73da235fba426a337901bd42b5edaa10e3af2535a62",
+                "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
             ),
             (
                 "messaging",
@@ -28219,6 +28219,7 @@ mod tests {
                         .lines()
                         .filter_map(|line| line.strip_prefix("│ "))
                         .filter_map(|cells| cells.split(" ┆").next())
+                        .filter_map(|cell| cell.split(" <").next())
                         .map(str::trim_end)
                         .filter(|cell| cell.starts_with(".mesh "))
                         .filter(|cell| {

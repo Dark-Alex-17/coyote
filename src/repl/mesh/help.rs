@@ -432,7 +432,7 @@ mod help_output_tests {
                 ".mesh invite create | Make an invite code to send to someone; `.mesh invite` alone does the same",
                 ".mesh invite list | List your open invites: whom each is for, its uses left and when it expires",
                 ".mesh invite cancel | Cancel an open invite so its code stops working",
-                ".mesh invite accept | Accept the code someone sent back for your invite, trusting the session that answered",
+                ".mesh invite accept <reply-code> | Accept the code someone sent back for your invite, trusting the session that answered",
                 "`.mesh invite` alone, or followed by flags, runs `.mesh invite create`.",
                 "`.mesh invite <command> --help` shows a command's usage.",
                 "What the words mean:",
@@ -1289,6 +1289,15 @@ fn group_heading(group: &str) -> String {
     format!("{group}: {summary}")
 }
 
+/// The argument a listing row spells out after the command. Rows name the bare command,
+/// but accept is only ever typed with the code someone sent back.
+fn listing_argument(group: &str, verb: &str) -> &'static str {
+    match (group, verb) {
+        ("invite", "accept") => " <reply-code>",
+        _ => "",
+    }
+}
+
 /// `group`'s name and summary, then its commands as a table, each with its summary, the
 /// line naming the command the group runs alone when it has one, and the line naming
 /// `--help` for the usage.
@@ -1296,7 +1305,11 @@ fn render_group_listing(group: &str) -> String {
     let mut table = mesh_table(&["command", "what it does"]);
     for spec in COMMANDS.iter().filter(|spec| spec.group == group) {
         table.add_row([
-            format!(".mesh {group} {}", spec.verb),
+            format!(
+                ".mesh {group} {}{}",
+                spec.verb,
+                listing_argument(group, spec.verb)
+            ),
             spec.summary.to_string(),
         ]);
     }

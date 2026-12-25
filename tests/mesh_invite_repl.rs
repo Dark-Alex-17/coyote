@@ -11,7 +11,19 @@
 //!   never kept, so only whoever holds one can cancel it.
 //! - `.mesh invite cancel <code>` cancels a matching code; a code that matches nothing
 //!   (including one already cancelled) is an error.
-//! - `.mesh invite accept` alone prints its usage, and a mistyped reply code is an error.
+//! - `.mesh invite accept` alone prints its usage, and a mistyped reply code is refused
+//!   with the code's decode error, before the mesh check.
+//! - Creating names the accept step, `.mesh invite accept <reply-code>`.
+//! - Accept refuses an invite code pasted in place of a reply, a reply naming this
+//!   session, and a reply from a session you blocked; none of them trusts anyone or
+//!   spends a use.
+//! - A reply from a session not yet seen is refused as not reachable yet, trusting no
+//!   one and spending no use.
+//! - A reply for an invite this session never made and one for a cancelled invite get
+//!   the same refusal.
+//! - With the mesh off, a well-formed reply code is refused, naming `.mesh on`.
+//! - A reply from a seen session for an open invite trusts that session and spends
+//!   exactly one use.
 //! - `.mesh invite help` prints the group's help, which says `.mesh on --fresh` leaves
 //!   older codes naming the old address; the `.mesh on --fresh` preview says the same.
 //! - No retired mesh term appears in any of it.
@@ -25,11 +37,16 @@
 
 mod support;
 
+use std::fs;
 use std::io::Read;
 use std::net::TcpListener;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
 use std::thread;
+use std::time::{Duration, Instant, SystemTime};
 
 use expectrl::{Any, Eof, Expect, Regex};
+use sha2::{Digest, Sha256};
 
 use support::bin::{DryRunConfig, coyote_command};
 use support::pty::{
@@ -285,9 +302,9 @@ fn with_the_mesh_off_create_is_refused_but_list_and_cancel_work() {
             "bare accept does not print its usage: {accept_bare}"
         ));
     }
-    if !accept_typo.starts_with("Error:") {
+    if !accept_typo.starts_with("Error:") || !accept_typo.contains("This code cannot contain 'u'") {
         failures.push(format!(
-            "accept of a mistyped code is not an error: {accept_typo}"
+            "accept of a mistyped code is not the decode error: {accept_typo}"
         ));
     }
     for (name, text) in all {
@@ -479,6 +496,450 @@ fn invite_help_and_the_fresh_preview_say_old_codes_name_the_old_address() {
         if text.to_ascii_lowercase().contains("person") {
             failures.push(format!("{name}: says \"person\""));
         }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+// Reply codes for `.mesh invite accept` are built here from the code layout in
+// `src/mesh/invite.rs` (version, 16-byte session address, 10-byte token, base32 in
+// groups of four, two GF(32) check symbols, the reply offset folded into the check).
+// The token is read back from the invite code a real `.mesh invite create` printed. A
+// replying session counts as seen once a peer-table row is planted before a cold start.
+
+/// The name hash every coyote session address is derived under.
+const NAME_HASH: &str = "ea4f596696414cef9e38";
+const ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+const PAYLOAD_LEN: usize = 1 + 16 + 10;
+const DATA_SYMBOLS: usize = (PAYLOAD_LEN * 8).div_ceil(5);
+const REPLY_OFFSET: [u8; 2] = [1, 0b1_0010];
+/// The refusal for a reply from a session this one has not seen.
+const NOT_REACHABLE: &str = "not reachable yet; try again once both sessions are on the mesh";
+
+fn gf_mul(mut a: u8, mut b: u8) -> u8 {
+    let mut product = 0;
+    while b != 0 {
+        if b & 1 != 0 {
+            product ^= a;
+        }
+        b >>= 1;
+        a <<= 1;
+        if a & 0b10_0000 != 0 {
+            a ^= 0b10_0101;
+        }
+    }
+    product
+}
+
+fn checksum(reply: bool, data: &[u8]) -> [u8; 2] {
+    let (mut c1, mut c2, mut weight) = (0, 0, 1);
+    for (i, &value) in data.iter().enumerate() {
+        if i % 30 == 0 {
+            weight = 1;
+        }
+        c1 ^= value;
+        c2 ^= gf_mul(weight, value);
+        weight = gf_mul(weight, 2);
+    }
+    if reply {
+        [c1 ^ REPLY_OFFSET[0], c2 ^ REPLY_OFFSET[1]]
+    } else {
+        [c1, c2]
+    }
+}
+
+fn encode(reply: bool, address: &[u8], token: &[u8]) -> String {
+    let mut payload = vec![1u8];
+    payload.extend_from_slice(address);
+    payload.extend_from_slice(token);
+    let bit = |i: usize| {
+        if i < PAYLOAD_LEN * 8 {
+            (payload[i / 8] >> (7 - i % 8)) & 1
+        } else {
+            0
+        }
+    };
+    let data: Vec<u8> = (0..DATA_SYMBOLS)
+        .map(|k| (0..5).fold(0, |acc, j| (acc << 1) | bit(k * 5 + j)))
+        .collect();
+    let symbols: Vec<char> = data
+        .iter()
+        .chain(&checksum(reply, &data))
+        .map(|&v| char::from(ALPHABET[usize::from(v)]))
+        .collect();
+    let groups: Vec<String> = symbols.chunks(4).map(|g| g.iter().collect()).collect();
+    format!("mesh-{}", groups.join("-"))
+}
+
+/// The token an invite code carries, when it checks out as an invite code.
+fn invite_token(code: &str) -> Vec<u8> {
+    let values: Vec<u8> = code["mesh-".len()..]
+        .chars()
+        .filter(|&c| c != '-')
+        .map(|c| {
+            ALPHABET
+                .iter()
+                .position(|&s| char::from(s) == c)
+                .map(|v| v as u8)
+                .unwrap_or_else(|| panic!("not a code symbol {c:?} in {code}"))
+        })
+        .collect();
+    assert_eq!(values.len(), DATA_SYMBOLS + 2, "not a whole code: {code}");
+    let (data, sent) = values.split_at(DATA_SYMBOLS);
+    assert_eq!(
+        checksum(false, data),
+        [sent[0], sent[1]],
+        "not an invite code: {code}"
+    );
+    let mut payload = [0u8; PAYLOAD_LEN];
+    for i in 0..PAYLOAD_LEN * 8 {
+        let bit = (data[i / 5] >> (4 - i % 5)) & 1;
+        payload[i / 8] |= bit << (7 - i % 8);
+    }
+    payload[17..].to_vec()
+}
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+fn hex_bytes(text: &str) -> Vec<u8> {
+    (0..text.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+        .collect()
+}
+
+/// A user ID and the session address derived from it, as a peer's session would carry them.
+struct Replier {
+    user: String,
+    session: String,
+}
+
+impl Replier {
+    fn new() -> Self {
+        let user = uuid::Uuid::new_v4().simple().to_string();
+        let mut hasher = Sha256::new();
+        hasher.update(hex_bytes(NAME_HASH));
+        hasher.update(hex_bytes(&user));
+        let session = hex(&hasher.finalize()[..16]);
+        Self { user, session }
+    }
+
+    /// The reply code this session would send back for the invite `token`.
+    fn reply(&self, token: &[u8]) -> String {
+        encode(true, &hex_bytes(&self.session), token)
+    }
+}
+
+fn identity_log(probe: &Probe) -> PathBuf {
+    probe.config_dir.join("mesh-own-identity.log")
+}
+
+/// `new_probe` plus a `mesh.started` hook that records this session's address.
+fn accept_probe(label: &str, mesh_on: bool) -> Probe {
+    let probe = Probe::fresh("coyote-mesh-accept", label);
+    let started = format!(
+        r#"echo "$COYOTE_MESH_DESTINATION" > "{}""#,
+        identity_log(&probe).display()
+    );
+    DryRunConfig::default()
+        .vault_password_file(&probe.vault_pass())
+        .setting("function_calling_support: true")
+        .append(&format!(
+            "save_session: false\n\
+             hooks:\n\
+             \x20 mesh.started:\n\
+             \x20   - name: mark\n\
+             \x20     command: '{started}'\n\
+             mesh:\n\
+             \x20 enabled: {mesh_on}\n\
+             \x20 announce: false\n\
+             \x20 rnsd: {{port: {}}}\n",
+            silent_relay()
+        ))
+        .write(&probe.config_dir);
+    probe
+}
+
+fn own_session(probe: &Probe) -> String {
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        if let Ok(text) = fs::read_to_string(identity_log(probe)) {
+            let id = text.trim();
+            if id.len() == 32 {
+                return id.to_string();
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "mesh.started never wrote the session"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// Plants a peer-table row for each replier, seen just now, before the session starts.
+fn plant_heard(probe: &Probe, repliers: &[&Replier]) {
+    let mesh = probe.dirs().cache.join("mesh");
+    fs::create_dir_all(&mesh).unwrap();
+    for dir in [probe.dirs().cache, mesh.clone()] {
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let now = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let rows: Vec<String> = repliers
+        .iter()
+        .map(|p| {
+            format!(
+                r#"{{"destination_hash":"{}","identity_hash":"{}","name_hash":"{NAME_HASH}","public_key":null,"display_name":null,"protocol_version":1,"compatibility":"compatible","first_seen":{{"secs_since_epoch":{now},"nanos_since_epoch":0}},"last_seen":{{"secs_since_epoch":{now},"nanos_since_epoch":0}}}}"#,
+                p.session, p.user
+            )
+        })
+        .collect();
+    let path = mesh.join("peers.json");
+    fs::write(
+        &path,
+        format!(r#"{{"version":2,"peers":[{}]}}"#, rows.join(",")),
+    )
+    .unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+}
+
+fn trust_file(probe: &Probe) -> String {
+    fs::read_to_string(probe.config_dir.join("mesh").join("trust.yaml")).unwrap_or_default()
+}
+
+/// The "uses left" cell of the invite row labelled `label`, if listed.
+fn uses_left(list: &str, label: &str) -> Option<String> {
+    list.lines()
+        .find(|l| {
+            l.trim_start_matches(['\u{2502}', ' '])
+                .split('\u{2506}')
+                .next()
+                .is_some_and(|c| c.trim() == label)
+        })
+        .and_then(|row| row.split('\u{2506}').nth(2))
+        .map(|c| c.trim().to_string())
+}
+
+/// Create names the accept step; an invite code, this session's own reply code, and a
+/// session you blocked are each refused, with nothing trusted and no use spent.
+#[test]
+fn accept_refuses_an_invite_code_its_own_session_and_a_blocked_session() {
+    let blocked = Replier::new();
+    let probe = accept_probe("accept-refusals", true);
+    plant_heard(&probe, &[&blocked]);
+    let mut session = start(&probe, true);
+    let own = own_session(&probe);
+
+    let create = run(&mut session, ".mesh invite --uses 2 --label acc");
+    let code = code_in(&create);
+    let token = invite_token(&code);
+    let as_invite = run(&mut session, &format!(".mesh invite accept {code}"));
+    let own_reply = encode(true, &hex_bytes(&own), &token);
+    let as_own = run(&mut session, &format!(".mesh invite accept {own_reply}"));
+    let block = run(
+        &mut session,
+        &format!(".mesh access block session {} --yes", blocked.session),
+    );
+    let trust_before = trust_file(&probe);
+    let as_blocked = run(
+        &mut session,
+        &format!(".mesh invite accept {}", blocked.reply(&token)),
+    );
+    let list = run(&mut session, ".mesh invite list");
+    exit_clean(&mut session);
+
+    let all = [
+        ("create", &create),
+        ("as_invite", &as_invite),
+        ("as_own", &as_own),
+        ("block", &block),
+        ("as_blocked", &as_blocked),
+        ("list", &list),
+    ];
+    for (name, text) in all {
+        eprintln!("--- {name}\n{text}");
+    }
+    let mut failures = Vec::new();
+    if !create.contains(".mesh invite accept <reply-code>") {
+        failures.push(format!("create does not name the accept step: {create}"));
+    }
+    if !as_invite.starts_with("Error:") || !as_invite.contains("reply code") {
+        failures.push(format!("an invite code is not refused as one: {as_invite}"));
+    }
+    if !as_own.starts_with("Error:") || !as_own.contains("names this session") {
+        failures.push(format!("this session's own reply is not refused: {as_own}"));
+    }
+    if trust_file(&probe).contains(&own) {
+        failures.push("this session was trusted".to_string());
+    }
+    if !as_blocked.starts_with("Error:") || !as_blocked.contains("blocked") {
+        failures.push(format!("a blocked session is not refused: {as_blocked}"));
+    }
+    if trust_file(&probe) != trust_before {
+        failures.push("the blocked refusal changed the trust list".to_string());
+    }
+    if uses_left(&list, "acc").as_deref() != Some("2") {
+        failures.push(format!("a refusal spent a use:\n{list}"));
+    }
+    for (name, text) in all {
+        let retired = retired_terms_in(text);
+        if !retired.is_empty() {
+            failures.push(format!("{name}: retired terms {retired:?}"));
+        }
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A reply from a session not seen on a silent relay is refused as not reachable yet;
+/// nothing is trusted and the invite keeps its uses.
+#[test]
+fn accept_from_an_unheard_session_is_not_reachable_and_spends_no_use() {
+    let replier = Replier::new();
+    let probe = accept_probe("accept-unheard", true);
+    let mut session = start(&probe, true);
+
+    let create = run(&mut session, ".mesh invite --uses 1 --label acc");
+    let token = invite_token(&code_in(&create));
+    let started = Instant::now();
+    let out = run(
+        &mut session,
+        &format!(".mesh invite accept {}", replier.reply(&token)),
+    );
+    let took = started.elapsed();
+    let list = run(&mut session, ".mesh invite list");
+    exit_clean(&mut session);
+
+    eprintln!("--- accept ({took:?})\n{out}\n--- list\n{list}");
+    let mut failures = Vec::new();
+    if !out.contains("Error:") {
+        failures.push(format!("an unheard reply is not an error: {out}"));
+    }
+    if !out.contains(NOT_REACHABLE) {
+        failures.push(format!("the refusal is not the not-reachable text: {out}"));
+    }
+    if trust_file(&probe).contains(&replier.session) {
+        failures.push(format!(
+            "an unheard replier was trusted: {}",
+            trust_file(&probe)
+        ));
+    }
+    if uses_left(&list, "acc").as_deref() != Some("1") {
+        failures.push(format!("the unheard reply spent a use:\n{list}"));
+    }
+    let retired = retired_terms_in(&out);
+    if !retired.is_empty() {
+        failures.push(format!("retired terms {retired:?}"));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// A heard session's reply for an invite this store never made, or one already
+/// cancelled, is refused the same way; nothing is trusted.
+#[test]
+fn accept_for_an_unknown_or_cancelled_invite_is_refused() {
+    let replier = Replier::new();
+    let probe = accept_probe("accept-unknown", true);
+    plant_heard(&probe, &[&replier]);
+    let mut session = start(&probe, true);
+
+    let unknown = run(
+        &mut session,
+        &format!(".mesh invite accept {}", replier.reply(b"nosuchtokn")),
+    );
+    let create = run(&mut session, ".mesh invite --label gone");
+    let code = code_in(&create);
+    let token = invite_token(&code);
+    let cancel = run(&mut session, &format!(".mesh invite cancel {code}"));
+    let cancelled = run(
+        &mut session,
+        &format!(".mesh invite accept {}", replier.reply(&token)),
+    );
+    exit_clean(&mut session);
+
+    eprintln!("--- unknown\n{unknown}\n--- cancel\n{cancel}\n--- cancelled\n{cancelled}");
+    let mut failures = Vec::new();
+    for (name, text) in [("unknown", &unknown), ("cancelled", &cancelled)] {
+        if !text.starts_with("Error:") {
+            failures.push(format!("{name}: not an error: {text}"));
+        }
+        let retired = retired_terms_in(text);
+        if !retired.is_empty() {
+            failures.push(format!("{name}: retired terms {retired:?}"));
+        }
+    }
+    if unknown.trim() != cancelled.trim() {
+        failures.push(format!(
+            "an unknown and a cancelled invite are refused differently:\n{unknown}\nvs\n{cancelled}"
+        ));
+    }
+    if trust_file(&probe).contains(&replier.session) {
+        failures.push(format!("the replier was trusted: {}", trust_file(&probe)));
+    }
+    assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// With the mesh off a well-formed reply code is refused, naming the way on.
+#[test]
+fn accept_with_the_mesh_off_is_refused() {
+    let replier = Replier::new();
+    let probe = accept_probe("accept-off", false);
+    let mut session = start(&probe, false);
+    let out = run(
+        &mut session,
+        &format!(".mesh invite accept {}", replier.reply(b"sometoken0")),
+    );
+    exit_clean(&mut session);
+    eprintln!("--- accept\n{out}");
+    assert!(out.starts_with("Error:"), "{out}");
+    assert!(
+        out.contains(".mesh on"),
+        "the refusal names the way on: {out}"
+    );
+    assert!(retired_terms_in(&out).is_empty(), "{out}");
+}
+
+/// A heard session's reply for an open invite trusts that one session and spends one
+/// use of the invite.
+#[test]
+fn accept_from_a_heard_session_trusts_it_and_spends_one_use() {
+    let replier = Replier::new();
+    let probe = accept_probe("accept-heard", true);
+    plant_heard(&probe, &[&replier]);
+    let mut session = start(&probe, true);
+
+    let create = run(&mut session, ".mesh invite --uses 2 --label acc");
+    let token = invite_token(&code_in(&create));
+    let out = run(
+        &mut session,
+        &format!(".mesh invite accept {}", replier.reply(&token)),
+    );
+    let list = run(&mut session, ".mesh invite list");
+    exit_clean(&mut session);
+
+    eprintln!(
+        "--- accept\n{out}\n--- list\n{list}\n--- trust\n{}",
+        trust_file(&probe)
+    );
+    let mut failures = Vec::new();
+    if out.contains("Error:") {
+        failures.push(format!("accepting a heard reply failed: {out}"));
+    }
+    if !trust_file(&probe).contains(&replier.session) {
+        failures.push(format!(
+            "the replier was not trusted: {}",
+            trust_file(&probe)
+        ));
+    }
+    if uses_left(&list, "acc").as_deref() != Some("1") {
+        failures.push(format!("the accept did not spend exactly one use:\n{list}"));
+    }
+    let retired = retired_terms_in(&out);
+    if !retired.is_empty() {
+        failures.push(format!("retired terms {retired:?}"));
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }

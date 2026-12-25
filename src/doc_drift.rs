@@ -13304,8 +13304,9 @@ mod mesh_docs {
     }
 
     /// A REPL verb typed with this session's own hash is refused at once with the
-    /// own-session sentence: the contact verbs through `heard_or_asked`, and `.mesh people
-    /// info` and `.mesh access trust session` before their cached row or knock answers.
+    /// own-session sentence: the contact verbs through `heard_or_asked`, which delegates to
+    /// `heard_or_missed`, the function read here; and `.mesh people info` and `.mesh access
+    /// trust session` before their cached row or knock answers.
     /// The pages quote that sentence with `<own8>` for the short hash.
     #[test]
     fn the_pages_say_a_typed_own_hash_is_refused_at_once() {
