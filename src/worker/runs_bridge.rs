@@ -18,7 +18,7 @@ use crate::runs::submit::{EnvBase, SubmitRequest};
 use crate::runs::watcher::run_events;
 use crate::utils::get_env_name;
 use crate::worker_run::protocol::{
-    RunOutcome, RunPlan, WorkerRunInvocation, WorkerRunStage, WorkerTaskId, outcome_rel_path,
+    RunOutcome, RunPlan, TaskRun, WorkerRunInvocation, WorkerTaskId, outcome_rel_path,
 };
 use anyhow::{Context, Result, anyhow, bail};
 use log::warn;
@@ -91,11 +91,10 @@ impl WorkerRunSpec {
     /// The peer's text travels only in the plan on stdin, never as a prompt or an
     /// argument, so `runs list` never shows it.
     pub(crate) fn submit_request(&self, env: WorkerEnv) -> Result<SubmitRequest> {
-        let argv = WorkerRunInvocation {
-            stage: WorkerRunStage::Launch,
-            task: Some(self.task.clone()),
-            isolation: Some(self.isolation.clone()),
-        }
+        let argv = WorkerRunInvocation::Launch(TaskRun {
+            task: self.task.clone(),
+            isolation: self.isolation.clone(),
+        })
         .to_argv()
         .into_iter()
         .map(|arg| {
@@ -295,7 +294,7 @@ fn removed_task(run: &RunRecord) -> Option<WorkerTaskId> {
     }
     let args: Vec<OsString> = run.argv.iter().map(OsString::from).collect();
     match WorkerRunInvocation::parse(&args) {
-        Ok(invocation) => invocation?.task,
+        Ok(invocation) => invocation?.task().cloned(),
         Err(error) => {
             let id = run.id;
             warn!("Removed run {id} is not observed, its worker argv is malformed: {error:#}");
@@ -365,6 +364,7 @@ mod tests {
                 session: "w-0123456789abcdef01234567".to_string(),
                 interaction: InteractionPolicy::Deny,
                 expires_at_secs: None,
+                path_params: BTreeMap::new(),
             },
             session_dir: session_dir.to_path_buf(),
         }

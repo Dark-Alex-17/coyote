@@ -2,12 +2,13 @@
 //! stage of a work task instead of the interactive client.
 
 mod exec;
+mod launch;
 pub(crate) mod protocol;
 
 pub(crate) use protocol::is_worker_flag;
 
-use anyhow::{Result, bail};
-use protocol::{PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage};
+use anyhow::Result;
+use protocol::{PROTOCOL_VERSION, WorkerRunInvocation};
 use std::ffi::OsString;
 
 const HEADLESS_FLAG: &str = "--headless";
@@ -53,13 +54,10 @@ pub(crate) fn split_worker_run_args(args: &[OsString]) -> Result<Option<WorkerRu
 /// The probe prints the protocol version alone, for the host to compare with its own;
 /// exec prints nothing and leaves its outcome in a file.
 pub(crate) async fn run(invocation: &WorkerRunInvocation) -> Result<String> {
-    match invocation.stage {
-        WorkerRunStage::Probe => Ok(PROTOCOL_VERSION.to_string()),
-        WorkerRunStage::Exec => exec::run(invocation).await.map(|()| String::new()),
-        WorkerRunStage::Launch => bail!(
-            "This build of coyote cannot run the {} stage of a worker run.",
-            invocation.stage.as_str()
-        ),
+    match invocation {
+        WorkerRunInvocation::Probe => Ok(PROTOCOL_VERSION.to_string()),
+        WorkerRunInvocation::Launch(run) => launch::run(run),
+        WorkerRunInvocation::Exec(run) => exec::run(run).await.map(|()| String::new()),
     }
 }
 
@@ -72,7 +70,7 @@ mod tests {
     use crate::runs::records::{self, RunMeta};
     use crate::runs::submit::{EnvBase, SubmitRequest};
     use crate::testing::TestConfigDirGuard;
-    use protocol::WorkerTaskId;
+    use protocol::{TaskRun, WorkerRunStage, WorkerTaskId};
     use serial_test::serial;
 
     const BOX: &str = "coyote-work-0123456789abcdef01234567";
@@ -88,11 +86,14 @@ mod tests {
     }
 
     fn invocation(stage: WorkerRunStage) -> WorkerRunInvocation {
-        let task_run = stage != WorkerRunStage::Probe;
-        WorkerRunInvocation {
-            stage,
-            task: task_run.then(|| WorkerTaskId::parse("t1").unwrap()),
-            isolation: task_run.then(|| Isolation::Box(WorkerBoxName::parse(BOX).unwrap())),
+        let run = || TaskRun {
+            task: WorkerTaskId::parse("t1").unwrap(),
+            isolation: Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+        };
+        match stage {
+            WorkerRunStage::Probe => WorkerRunInvocation::Probe,
+            WorkerRunStage::Launch => WorkerRunInvocation::Launch(run()),
+            WorkerRunStage::Exec => WorkerRunInvocation::Exec(run()),
         }
     }
 
@@ -169,17 +170,8 @@ mod tests {
         );
     }
 
-    #[tokio::test]
-    async fn launch_is_refused_by_name_in_this_build() {
-        let err = run(&invocation(WorkerRunStage::Launch))
-            .await
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot run the launch stage"), "{err}");
-    }
-
-    /// Exec reads the test's stdin and silences its stdout, so its arm is covered by
-    /// the binary suite; here the queued argv only has to claim the exec stage.
+    /// Launch and exec are left out of the run: they would read this process's stdin and
+    /// write run state into its cwd. `launch`, `exec` and the binary suite cover them.
     #[tokio::test]
     async fn a_queued_child_argv_reaches_the_arm_of_its_stage() {
         for stage in STAGES {
@@ -189,19 +181,9 @@ mod tests {
             ]
             .concat();
             let claimed = split_worker_run_args(&args).unwrap().unwrap();
-            assert_eq!(claimed.invocation.stage, stage);
-            match stage {
-                WorkerRunStage::Probe => {
-                    assert_eq!(run(&claimed.invocation).await.unwrap(), "1")
-                }
-                WorkerRunStage::Launch => assert!(
-                    run(&claimed.invocation)
-                        .await
-                        .unwrap_err()
-                        .to_string()
-                        .contains("the launch stage")
-                ),
-                WorkerRunStage::Exec => {}
+            assert_eq!(claimed.invocation.stage(), stage);
+            if claimed.invocation == WorkerRunInvocation::Probe {
+                assert_eq!(run(&claimed.invocation).await.unwrap(), "1");
             }
         }
     }

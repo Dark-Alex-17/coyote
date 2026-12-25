@@ -1,7 +1,8 @@
 //! Black-box coverage of the hidden `--worker-run` flag: the probe prints the protocol
 //! version and touches no state, a malformed worker-run argv fails before clap, the flag
-//! stays out of help and completion, a queued invocation may not carry it, and the exec
-//! stage runs a plan read from stdin into an outcome file with nothing on stdout.
+//! stays out of help and completion, a queued invocation may not carry it, the exec
+//! stage runs a plan read from stdin into an outcome file with nothing on stdout, and
+//! the launch stage runs it and leaves its outcome and the run's usage.
 
 mod support;
 
@@ -12,7 +13,7 @@ mod support;
 mod fake_llm;
 
 use std::fs;
-use std::io::Write;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -68,43 +69,42 @@ impl Sandbox {
         self.command().args(args).output().unwrap()
     }
 
-    /// Runs the exec stage in the `work` dir, the session dir it writes its outcome
-    /// under, with `plan` on stdin.
-    fn exec(&self, plan: &Value) -> Output {
+    fn run_in(&self, cwd: &Path, args: &[&str], stdin: &[u8]) -> Output {
         let mut child = self
             .command()
-            .args([
-                "--worker-run=exec",
-                "--worker-task",
-                TASK,
-                "--worker-box",
-                BOX,
-            ])
-            .current_dir(self.root.join("work"))
+            .args(args)
+            .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
             .spawn()
             .unwrap();
-        child
-            .stdin
-            .take()
-            .unwrap()
-            .write_all(plan.to_string().as_bytes())
-            .unwrap();
+        // A child that fails before reading all of stdin closes the pipe; its own
+        // output is the failure worth reporting.
+        if let Err(err) = child.stdin.take().unwrap().write_all(stdin) {
+            assert_eq!(err.kind(), io::ErrorKind::BrokenPipe, "{err}");
+        }
         child.wait_with_output().unwrap()
     }
 
-    fn outcome(&self, output: &Output) -> Value {
-        let path = self
-            .root
-            .join("work")
-            .join(".coyote-work")
-            .join(TASK)
-            .join("outcome.json");
-        let bytes = fs::read(&path)
-            .unwrap_or_else(|err| panic!("{}: {err}\n{}", path.display(), describe(output)));
-        serde_json::from_slice(&bytes).unwrap()
+    /// Runs the exec stage in the `work` dir, the session dir it writes its outcome
+    /// under, with `plan` on stdin.
+    fn exec(&self, plan: &Value) -> Output {
+        self.run_in(
+            &self.root.join("work"),
+            &[
+                "--worker-run=exec",
+                "--worker-task",
+                TASK,
+                "--worker-box",
+                BOX,
+            ],
+            plan.to_string().as_bytes(),
+        )
+    }
+
+    fn exec_outcome(&self, output: &Output) -> Value {
+        outcome(&self.root.join("work"), output)
     }
 
     fn assert_state_dirs_empty(&self, output: &Output) {
@@ -148,8 +148,16 @@ fn plan(steps: Value) -> Value {
         "steps": steps,
         "session": SESSION,
         "interaction": "deny",
-        "expires_at_secs": null
+        "expires_at_secs": null,
+        "path_params": {}
     })
+}
+
+fn outcome(session: &Path, output: &Output) -> Value {
+    let path = session.join(".coyote-work").join(TASK).join("outcome.json");
+    let bytes = fs::read(&path)
+        .unwrap_or_else(|err| panic!("{}: {err}\n{}", path.display(), describe(output)));
+    serde_json::from_slice(&bytes).unwrap()
 }
 
 fn dry_run_config(sandbox: &Sandbox) {
@@ -289,26 +297,6 @@ fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
 }
 
 #[test]
-fn worker_run_launch_names_the_stage_this_build_cannot_run() {
-    let sandbox = Sandbox::new("stages");
-    let output = sandbox.run(&[
-        "--worker-run=launch",
-        "--worker-task",
-        "t1",
-        "--worker-box",
-        BOX,
-    ]);
-
-    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
-    assert!(
-        text(&output.stderr).contains("cannot run the launch stage"),
-        "{}",
-        describe(&output)
-    );
-    sandbox.assert_state_dirs_empty(&output);
-}
-
-#[test]
 fn worker_run_exec_answers_its_plan_in_the_outcome_file_and_prints_nothing() {
     let sandbox = Sandbox::new("exec");
     dry_run_config(&sandbox);
@@ -320,7 +308,7 @@ fn worker_run_exec_answers_its_plan_in_the_outcome_file_and_prints_nothing() {
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "", "{}", describe(&output));
-    let outcome = sandbox.outcome(&output);
+    let outcome = sandbox.exec_outcome(&output);
     assert_eq!(outcome["status"], "answered", "{outcome}");
     assert!(
         outcome["content"]
@@ -348,7 +336,7 @@ fn worker_run_exec_writes_a_failed_outcome_for_a_plan_it_cannot_read() {
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "", "{}", describe(&output));
-    assert_eq!(sandbox.outcome(&output)["status"], "failed");
+    assert_eq!(sandbox.exec_outcome(&output)["status"], "failed");
 }
 
 /// The same config and agent serve a plain headless prompt first, which shows the
@@ -396,7 +384,7 @@ fn worker_run_exec_withholds_tools_and_denies_a_question_that_ends_the_run() {
     let names = tool_names(&fake.bodies()[0]);
     assert!(names.iter().any(|name| name == "user__select"), "{names:?}");
     assert!(!names.iter().any(|name| withheld(name)), "{names:?}");
-    let outcome = sandbox.outcome(&output);
+    let outcome = sandbox.exec_outcome(&output);
     assert_eq!(outcome["status"], "answered", "{outcome}");
     assert_eq!(
         outcome["interaction_question"], "which branch? q7w",
@@ -408,6 +396,102 @@ fn worker_run_exec_withholds_tools_and_denies_a_question_that_ends_the_run() {
         "{}",
         describe(&output)
     );
+}
+
+fn launch_plan(expires_at_secs: Option<u64>) -> Vec<u8> {
+    let mut plan = plan(json!([{ "kind": "prompt", "text": "Review the diff r4d." }]));
+    plan["expires_at_secs"] = json!(expires_at_secs);
+    serde_json::to_vec(&plan).unwrap()
+}
+
+fn launch_args(state: &Path) -> Vec<String> {
+    [
+        "--headless",
+        "--runs-child-of",
+        "7",
+        "--worker-run=launch",
+        "--worker-task",
+        TASK,
+        "--worker-local",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .chain([state.to_str().unwrap().to_string()])
+    .collect()
+}
+
+/// The local inner stage is this binary, run with the state dir as its config dir, so
+/// the dry-run config written there answers the plan's prompt.
+#[test]
+fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage() {
+    let sandbox = Sandbox::new("launch");
+    let session = sandbox.root.join("session");
+    let state = sandbox.root.join("state");
+    for dir in [&session, &state] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let vault_pass = state.join("vault-pass");
+    fs::write(&vault_pass, "test-password\n").unwrap();
+    DryRunConfig::default()
+        .vault_password_file(&vault_pass)
+        .write(&state);
+    let args = launch_args(&state);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = sandbox.run_in(&session, &args, &launch_plan(None));
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
+    assert!(
+        !text(&output.stderr).contains("r4d"),
+        "{}",
+        describe(&output)
+    );
+    let outcome = outcome(&session, &output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert!(
+        outcome["content"].as_str().unwrap().contains("r4d"),
+        "{outcome}"
+    );
+    assert!(
+        state.join("sessions").join(format!("{SESSION}.yaml")).is_file(),
+        "{}",
+        describe(&output)
+    );
+    let usage_file = sandbox
+        .dirs()
+        .cache
+        .join("runs")
+        .join("records")
+        .join("7")
+        .join("usage.json");
+    let usage: Value = serde_json::from_slice(&fs::read(&usage_file).unwrap()).unwrap();
+    assert_eq!(usage["turns"], 1, "{usage}");
+    assert_eq!(usage["tool_calls"], 0, "{usage}");
+}
+
+#[test]
+fn worker_run_launch_of_an_expired_plan_prints_expired_and_exits_zero() {
+    let sandbox = Sandbox::new("launch-expired");
+    let session = sandbox.root.join("session");
+    let state = sandbox.root.join("state");
+    for dir in [&session, &state] {
+        fs::create_dir_all(dir).unwrap();
+    }
+    let args = launch_args(&state);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let output = sandbox.run_in(&session, &args, &launch_plan(Some(1)));
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "expired\n", "{}", describe(&output));
+    assert!(
+        !text(&output.stderr).contains("r4d"),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(outcome(&session, &output)["status"], "expired");
+    assert_eq!(entries(&state), Vec::<PathBuf>::new());
 }
 
 #[test]

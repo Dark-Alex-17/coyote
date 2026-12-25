@@ -10,7 +10,9 @@ use crate::mesh::{CappedReadError, read_capped_nofollow};
 use anyhow::{Context, Result, anyhow, bail};
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
 use std::ffi::{OsStr, OsString};
+use std::io::Read;
 use std::path::{Component, Path, PathBuf};
 
 /// Bumped on any change a coyote of the previous version would misread, so a box running
@@ -18,6 +20,10 @@ use std::path::{Component, Path, PathBuf};
 pub(crate) const PROTOCOL_VERSION: u32 = 1;
 
 pub(crate) const OUTCOME_FILE_MAX_BYTES: u64 = 64 * 1024;
+
+/// One peer message is at most 128 KiB (`MAX_FETCHED_MESSAGE_BYTES`) and its content at
+/// most 4000 characters, so twice the message cap leaves room for the profile's templates.
+pub(crate) const PLAN_MAX_BYTES: u64 = 256 * 1024;
 
 const OUTCOME_FILE_NAME: &str = "outcome.json";
 
@@ -41,6 +47,10 @@ pub(crate) struct RunPlan {
     /// The key itself is required, so a plan that forgot it fails instead of never expiring.
     #[serde(deserialize_with = "Option::deserialize")]
     pub(crate) expires_at_secs: Option<u64>,
+    /// Each path param the profile declared and the task set, by name, as its `/`-joined
+    /// path relative to the session directory. The launch stage confines each one again
+    /// right before the run starts, since the tree may have changed since rendering.
+    pub(crate) path_params: BTreeMap<String, String>,
 }
 
 /// A run never blocks on human input: a request for it is denied and the question ends
@@ -119,6 +129,7 @@ pub(crate) enum ProtocolError {
         path: PathBuf,
         source: CappedReadError,
     },
+    Stdin(CappedReadError),
 }
 
 impl std::fmt::Display for ProtocolError {
@@ -134,6 +145,9 @@ impl std::fmt::Display for ProtocolError {
                 "Failed to read the worker-run outcome '{}': {source}",
                 path.display()
             ),
+            Self::Stdin(source) => {
+                write!(f, "Failed to read the worker-run plan from stdin: {source}")
+            }
         }
     }
 }
@@ -143,7 +157,7 @@ impl std::error::Error for ProtocolError {
         match self {
             Self::VersionMismatch { .. } => None,
             Self::Malformed(err) => Some(err),
-            Self::Unreadable { source, .. } => Some(source),
+            Self::Unreadable { source, .. } | Self::Stdin(source) => Some(source),
         }
     }
 }
@@ -171,8 +185,31 @@ impl RunPlan {
         from_versioned_json(bytes)
     }
 
+    /// Reads at most `PLAN_MAX_BYTES` from `input`, so a plan larger than that is
+    /// refused without being buffered whole.
+    pub(crate) fn read_capped(input: impl Read) -> Result<Self, ProtocolError> {
+        let mut bytes = Vec::new();
+        input
+            .take(PLAN_MAX_BYTES + 1)
+            .read_to_end(&mut bytes)
+            .map_err(|err| ProtocolError::Stdin(CappedReadError::Io(err)))?;
+        if bytes.len() as u64 > PLAN_MAX_BYTES {
+            return Err(ProtocolError::Stdin(CappedReadError::TooLarge {
+                cap: PLAN_MAX_BYTES,
+            }));
+        }
+        Self::from_json(&bytes)
+    }
+
     pub(crate) fn to_json(&self) -> Result<Vec<u8>> {
-        serde_json::to_vec(self).context("Failed to serialize the worker-run plan")
+        let bytes = serde_json::to_vec(self).context("Failed to serialize the worker-run plan")?;
+        if bytes.len() as u64 > PLAN_MAX_BYTES {
+            bail!(
+                "The worker-run plan is {} bytes, over the {PLAN_MAX_BYTES}-byte limit the launch stage reads.",
+                bytes.len()
+            );
+        }
+        Ok(bytes)
     }
 }
 
@@ -198,7 +235,7 @@ impl RunOutcome {
 /// Where a task's outcome lives, relative to the session directory.
 pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
     Path::new(RUN_STATE_DIR)
-        .join(task.as_str())
+        .join(task.as_segment())
         .join(OUTCOME_FILE_NAME)
 }
 
@@ -206,25 +243,29 @@ pub(crate) fn outcome_rel_path(task: &WorkerTaskId) -> PathBuf {
 /// session directory, so it must also be a one-segment wire path: that refuses `.`, `..`,
 /// a trailing dot and Windows device names on every platform.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
-pub(crate) struct WorkerTaskId(String);
+pub(crate) struct WorkerTaskId(WirePath);
 
 impl WorkerTaskId {
     pub(crate) fn parse(id: &str) -> Result<Self> {
-        let valid = id.len() <= TASK_ID_MAX_BYTES
+        let in_alphabet = id.len() <= TASK_ID_MAX_BYTES
             && id
                 .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'))
-            && WirePath::parse(id).is_ok_and(|path| path.segments().count() == 1);
-        if !valid {
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
+        let Some(segment) = WirePath::parse_segment(id).filter(|_| in_alphabet) else {
             bail!(
                 "A worker task id is 1 to {TASK_ID_MAX_BYTES} characters from [0-9A-Za-z_.-], not only dots, not ending in `.`, and not a Windows device name such as CON or COM0; refusing {id:?}."
             );
-        }
-        Ok(Self(id.to_string()))
+        };
+        Ok(Self(segment))
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        &self.0
+        self.0.as_str()
+    }
+
+    /// The id as one path component, to join onto a directory.
+    pub(crate) fn as_segment(&self) -> PathBuf {
+        self.0.to_relative_path()
     }
 }
 
@@ -254,29 +295,49 @@ impl WorkerRunStage {
     }
 }
 
+/// The task a launch or exec stage runs and where it runs it.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct WorkerRunInvocation {
-    pub(crate) stage: WorkerRunStage,
-    /// Set for launch and exec, never for probe, which runs no task.
-    pub(crate) task: Option<WorkerTaskId>,
-    pub(crate) isolation: Option<Isolation>,
+pub(crate) struct TaskRun {
+    pub(crate) task: WorkerTaskId,
+    pub(crate) isolation: Isolation,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WorkerRunInvocation {
+    Probe,
+    Launch(TaskRun),
+    Exec(TaskRun),
 }
 
 impl WorkerRunInvocation {
+    pub(crate) fn stage(&self) -> WorkerRunStage {
+        match self {
+            Self::Probe => WorkerRunStage::Probe,
+            Self::Launch(_) => WorkerRunStage::Launch,
+            Self::Exec(_) => WorkerRunStage::Exec,
+        }
+    }
+
+    pub(crate) fn task(&self) -> Option<&WorkerTaskId> {
+        match self {
+            Self::Probe => None,
+            Self::Launch(run) | Self::Exec(run) => Some(&run.task),
+        }
+    }
+
     pub(crate) fn to_argv(&self) -> Vec<OsString> {
         let mut argv = vec![OsString::from(format!(
             "{RUN_FLAG}={}",
-            self.stage.as_str()
+            self.stage().as_str()
         ))];
-        if let Some(task) = &self.task {
-            argv.extend([TASK_FLAG.into(), task.as_str().into()]);
-        }
-        match &self.isolation {
-            Some(Isolation::Box(name)) => argv.extend([BOX_FLAG.into(), name.as_str().into()]),
-            Some(Isolation::Local(dir)) => {
-                argv.extend([LOCAL_FLAG.into(), dir.clone().into_os_string()])
+        if let Self::Launch(run) | Self::Exec(run) = self {
+            argv.extend([TASK_FLAG.into(), run.task.as_str().into()]);
+            match &run.isolation {
+                Isolation::Box(name) => argv.extend([BOX_FLAG.into(), name.as_str().into()]),
+                Isolation::Local(dir) => {
+                    argv.extend([LOCAL_FLAG.into(), dir.clone().into_os_string()])
+                }
             }
-            None => {}
         }
         argv
     }
@@ -337,24 +398,24 @@ impl WorkerRunInvocation {
             }
         }
         let stage = stage.ok_or_else(|| anyhow!("{RUN_FLAG}=<stage> is missing."))?;
-        if stage == WorkerRunStage::Probe {
-            if task.is_some() || isolation.is_some() {
-                bail!("{RUN_FLAG}=probe runs no task, so it takes no other argument.");
+        Ok(Some(match stage {
+            WorkerRunStage::Probe => {
+                if task.is_some() || isolation.is_some() {
+                    bail!("{RUN_FLAG}=probe runs no task, so it takes no other argument.");
+                }
+                Self::Probe
             }
-        } else {
-            if task.is_none() {
-                bail!("{TASK_FLAG} <id> is missing.");
-            }
-            if isolation.is_none() {
-                bail!("One of {BOX_FLAG} or {LOCAL_FLAG} is missing.");
-            }
-        }
-        Ok(Some(Self {
-            stage,
-            task,
-            isolation,
+            WorkerRunStage::Launch => Self::Launch(task_run(task, isolation)?),
+            WorkerRunStage::Exec => Self::Exec(task_run(task, isolation)?),
         }))
     }
+}
+
+fn task_run(task: Option<WorkerTaskId>, isolation: Option<Isolation>) -> Result<TaskRun> {
+    let task = task.ok_or_else(|| anyhow!("{TASK_FLAG} <id> is missing."))?;
+    let isolation =
+        isolation.ok_or_else(|| anyhow!("One of {BOX_FLAG} or {LOCAL_FLAG} is missing."))?;
+    Ok(TaskRun { task, isolation })
 }
 
 /// `--worker` alone is a different flag, so only the exact names, or a name followed by
@@ -424,6 +485,7 @@ mod tests {
             session: "w-0123456789abcdef01234567".to_string(),
             interaction: InteractionPolicy::Deny,
             expires_at_secs,
+            path_params: BTreeMap::from([("src".to_string(), "data/in.csv".to_string())]),
         }
     }
 
@@ -465,17 +527,21 @@ mod tests {
     fn argv_round_trips_for_every_stage_and_isolation() {
         for id in ["01J9.task-1_b", "--abc", "-", "---", "--worker-box"] {
             let task = WorkerTaskId::parse(id).unwrap();
-            for stage in [WorkerRunStage::Launch, WorkerRunStage::Exec] {
-                assert_eq!(WorkerRunStage::parse(stage.as_str()).unwrap(), stage);
-                for isolation in [
-                    Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
-                    Isolation::Local(state_dir()),
+            for isolation in [
+                Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+                Isolation::Local(state_dir()),
+            ] {
+                let run = TaskRun {
+                    task: task.clone(),
+                    isolation,
+                };
+                for inv in [
+                    WorkerRunInvocation::Launch(run.clone()),
+                    WorkerRunInvocation::Exec(run),
                 ] {
-                    let inv = WorkerRunInvocation {
-                        stage,
-                        task: Some(task.clone()),
-                        isolation: Some(isolation),
-                    };
+                    let stage = inv.stage();
+                    assert_eq!(WorkerRunStage::parse(stage.as_str()).unwrap(), stage);
+                    assert_eq!(inv.task(), Some(&task));
                     assert_eq!(
                         WorkerRunInvocation::parse(&inv.to_argv()).unwrap(),
                         Some(inv)
@@ -483,15 +549,12 @@ mod tests {
                 }
             }
         }
-        let probe = WorkerRunInvocation {
-            stage: WorkerRunStage::Probe,
-            task: None,
-            isolation: None,
-        };
+        let probe = WorkerRunInvocation::Probe;
         assert_eq!(
-            WorkerRunStage::parse(probe.stage.as_str()).unwrap(),
-            probe.stage
+            WorkerRunStage::parse(probe.stage().as_str()).unwrap(),
+            probe.stage()
         );
+        assert_eq!(probe.task(), None);
         assert_eq!(
             WorkerRunInvocation::parse(&probe.to_argv()).unwrap(),
             Some(probe)
@@ -500,11 +563,10 @@ mod tests {
 
     #[test]
     fn to_argv_writes_the_stage_with_equals_and_values_as_separate_arguments() {
-        let inv = WorkerRunInvocation {
-            stage: WorkerRunStage::Exec,
-            task: Some(WorkerTaskId::parse("t1").unwrap()),
-            isolation: Some(Isolation::Box(WorkerBoxName::parse(BOX).unwrap())),
-        };
+        let inv = WorkerRunInvocation::Exec(TaskRun {
+            task: WorkerTaskId::parse("t1").unwrap(),
+            isolation: Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+        });
         assert_eq!(
             inv.to_argv(),
             os(&[
@@ -519,12 +581,10 @@ mod tests {
 
     #[test]
     fn to_argv_writes_only_the_stage_for_a_probe() {
-        let probe = WorkerRunInvocation {
-            stage: WorkerRunStage::Probe,
-            task: None,
-            isolation: None,
-        };
-        assert_eq!(probe.to_argv(), os(&["--worker-run=probe"]));
+        assert_eq!(
+            WorkerRunInvocation::Probe.to_argv(),
+            os(&["--worker-run=probe"])
+        );
     }
 
     #[test]
@@ -538,8 +598,13 @@ mod tests {
         ]))
         .unwrap()
         .unwrap();
-        assert_eq!(parsed.stage, WorkerRunStage::Launch);
-        assert_eq!(parsed.task.unwrap().as_str(), "t1");
+        assert_eq!(
+            parsed,
+            WorkerRunInvocation::Launch(TaskRun {
+                task: WorkerTaskId::parse("t1").unwrap(),
+                isolation: Isolation::Box(WorkerBoxName::parse(BOX).unwrap()),
+            })
+        );
     }
 
     #[test]
@@ -569,11 +634,10 @@ mod tests {
     fn a_non_utf8_local_dir_round_trips() {
         use std::os::unix::ffi::OsStringExt;
         let dir = PathBuf::from(OsString::from_vec(b"/tmp/st\xffate".to_vec()));
-        let inv = WorkerRunInvocation {
-            stage: WorkerRunStage::Launch,
-            task: Some(WorkerTaskId::parse("t1").unwrap()),
-            isolation: Some(Isolation::Local(dir)),
-        };
+        let inv = WorkerRunInvocation::Launch(TaskRun {
+            task: WorkerTaskId::parse("t1").unwrap(),
+            isolation: Isolation::Local(dir),
+        });
         assert_eq!(
             WorkerRunInvocation::parse(&inv.to_argv()).unwrap(),
             Some(inv)
@@ -982,6 +1046,43 @@ mod tests {
         assert_eq!(json["steps"][0]["kind"], "prompt");
         assert_eq!(json["steps"][1]["kind"], "command");
         assert!(json["expires_at_secs"].is_null());
+        assert_eq!(json["path_params"]["src"], "data/in.csv");
+    }
+
+    #[test]
+    fn a_plan_without_path_params_is_refused() {
+        let mut plan = serde_json::to_value(plan(None)).unwrap();
+        plan.as_object_mut().unwrap().remove("path_params");
+        assert_malformed(
+            RunPlan::from_json(&serde_json::to_vec(&plan).unwrap()),
+            "missing path_params",
+        );
+    }
+
+    #[test]
+    fn read_capped_takes_a_plan_of_exactly_the_cap_and_refuses_one_byte_more() {
+        let mut bytes = plan(None).to_json().unwrap();
+        bytes.resize(PLAN_MAX_BYTES as usize, b' ');
+        assert_eq!(RunPlan::read_capped(&bytes[..]).unwrap(), plan(None));
+
+        bytes.push(b' ');
+        assert!(matches!(
+            RunPlan::read_capped(&bytes[..]),
+            Err(ProtocolError::Stdin(CappedReadError::TooLarge {
+                cap: PLAN_MAX_BYTES
+            }))
+        ));
+        assert_malformed(RunPlan::read_capped(&b"{\"v\":1"[..]), "truncated");
+    }
+
+    #[test]
+    fn to_json_refuses_a_plan_the_launch_stage_would_not_read() {
+        let mut big = plan(None);
+        big.steps = vec![Step::Prompt {
+            text: "x".repeat(PLAN_MAX_BYTES as usize),
+        }];
+        let err = big.to_json().unwrap_err().to_string();
+        assert!(err.contains("byte limit"), "{err}");
     }
 
     #[test]

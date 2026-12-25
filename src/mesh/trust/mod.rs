@@ -77,6 +77,7 @@ mod key_change;
 mod names;
 mod reload;
 mod steering;
+mod work;
 
 use events::TrustMutation;
 pub(crate) use events::{RevokeReason, Tier, TrustGranted, TrustObserver, TrustRevoked};
@@ -145,6 +146,9 @@ pub(crate) const MESH_OFF: &str =
 
 /// The label `seed_self_trust` gives the node's own identity.
 pub(crate) const SELF_TRUST_LABEL: &str = "this node";
+
+/// The longest label or note the trust list takes, in characters.
+pub(crate) const TRUST_TEXT_MAX_CHARS: usize = 256;
 
 /// What a trust mutation needs from a running mesh: proof it is on, and the peer table
 /// that turns a destination into its announced identity, with the knock cache as the
@@ -1061,7 +1065,6 @@ impl TrustStore {
             .binding_conflicts(&identity_hash.to_ascii_lowercase(), name_hash)
     }
 
-    #[cfg(test)]
     pub(crate) fn is_trusted_destination(
         &self,
         identity_hash: &str,
@@ -1689,11 +1692,11 @@ impl TrustStore {
     /// twin), so the identity is known but not trusted: each of its destinations is
     /// refused by default, while its requests to be trusted are still filed. Denies on its
     /// destinations, its names in the people section and the envoy memory of it all stay;
-    /// `forget_identity` is the sweep. Its steering grant and exclusions go in the same
-    /// write. Refused when the list holds no identity record and no destination bound to
-    /// it, and when the record grants nothing, nothing is bound and it holds no steering
-    /// record: there is nothing to take back. `dry_run` reports what would go and writes
-    /// nothing.
+    /// `forget_identity` is the sweep. Its steering and work grants and its steering
+    /// exclusions go in the same write. Refused when the list holds no identity record and
+    /// no destination bound to it, and when the record grants nothing, nothing is bound and
+    /// it holds no delegation or exclusion: there is nothing to take back. `dry_run`
+    /// reports what would go and writes nothing.
     pub(crate) fn untrust_identity(
         &self,
         mesh: &dyn LiveMesh,
@@ -1785,8 +1788,8 @@ impl TrustStore {
     /// a key-change mark naming it as the one seen stands until the new destination is
     /// trusted. Every presence memo naming it, as holder or as a refused presenter, is
     /// cleared: the human has answered the collision it stood for. Whatever the envoy
-    /// remembered of the identity's conversations goes too, and its steering grant and
-    /// exclusions go in the same write as the block.
+    /// remembered of the identity's conversations goes too, and its steering and work
+    /// grants and steering exclusions go in the same write as the block.
     pub(crate) fn block_identity(
         &self,
         mesh: &dyn LiveMesh,
@@ -1995,10 +1998,10 @@ impl TrustStore {
     /// its record, every destination record bound to it, every deny on a destination of
     /// its (bound by record, by session twin, or by a verified peer table row), its block,
     /// its names in the people section (which revoke and block leave in place), its
-    /// steering grant and exclusions, and the presence memos naming it. Whatever the envoy
-    /// remembered of its conversations goes too. Never refuses for want of something to
-    /// erase: the caller holds the knocks, which the list knows nothing of. `dry_run`
-    /// reports what would go and writes nothing.
+    /// steering and work grants and steering exclusions, and the presence memos naming
+    /// it. Whatever the envoy remembered of its conversations goes too. Never refuses for
+    /// want of something to erase: the caller holds the knocks, which the list knows
+    /// nothing of. `dry_run` reports what would go and writes nothing.
     pub(crate) fn forget_identity(
         &self,
         mesh: &dyn LiveMesh,
@@ -2372,8 +2375,8 @@ fn check_options(opts: &TrustOptions) -> Result<()> {
 /// The trust list is shown back to the user, so a label or note must not be able to carry a
 /// terminal control sequence or a direction override into that listing, nor flood it.
 fn check_text(field: &str, text: Option<&str>) -> Result<()> {
-    if text.is_some_and(|text| text.chars().count() > 256) {
-        bail!("The {field} is longer than 256 characters; nothing was changed.");
+    if text.is_some_and(|text| text.chars().count() > TRUST_TEXT_MAX_CHARS) {
+        bail!("The {field} is longer than {TRUST_TEXT_MAX_CHARS} characters; nothing was changed.");
     }
     if text.is_some_and(|text| text.chars().any(is_control_or_invisible)) {
         bail!("The {field} contains control or invisible characters; nothing was changed.");
@@ -2684,6 +2687,10 @@ mod tests {
     };
     use crate::mesh::knock::RecordingSurface;
     use crate::mesh::peers::{PEER_TTL, PeerSighting};
+    use crate::mesh::work::constants::{WORK_PROFILE_MAX_CHARS, WORK_PROFILES_MAX};
+    use crate::mesh::work::grant::{
+        Acceptance, BudgetOverrides, ProfileScope, Why, WorkGrant, work_acceptance,
+    };
     use crate::mesh::{parse_rfc3339, rfc3339_utc, session_destination_name};
     use crate::source_scan;
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
@@ -6251,6 +6258,299 @@ mod tests {
             assert_eq!(fx.store.steering_grant(identity), None);
         }
         assert_eq!(fx.file_bytes(), before);
+    }
+
+    fn work_grant(profiles: ProfileScope, at: SystemTime) -> WorkGrant {
+        WorkGrant::new(
+            profiles,
+            BudgetOverrides::default(),
+            Some("owner-only-label".to_string()),
+            Some("owner-only-note".to_string()),
+            at,
+        )
+    }
+
+    fn named(names: &[&str]) -> ProfileScope {
+        ProfileScope::Named(names.iter().map(|name| name.to_string()).collect())
+    }
+
+    /// A trusted instance whose identity holds a work grant over every profile.
+    fn worked(fx: &Fixture) -> (Announced, WorkGrant) {
+        let peer = announced("alpha");
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
+        let grant = work_grant(ProfileScope::All, t_epoch(3_000));
+        fx.store
+            .set_work_grant(&peer.identity_hash, grant.clone())
+            .unwrap();
+        (peer, grant)
+    }
+
+    #[test]
+    fn a_work_grant_and_a_steering_grant_are_kept_side_by_side() {
+        let fx = Fixture::new("trust-work-beside-steering");
+        let identity = fake_hash(0x11);
+        fx.trust_identity(&identity, t_epoch(2_000));
+        let grant = work_grant(named(&["coding"]), t_epoch(3_000));
+
+        fx.store.set_work_grant(&identity, grant.clone()).unwrap();
+
+        assert_eq!(fx.store.steering_grant(&identity), None);
+        fx.store
+            .grant_steering(&identity, Some(4), t_epoch(3_000))
+            .unwrap();
+        let steering = SteeringGrant {
+            granted_at: t_epoch(3_000),
+            max_per_hour: Some(4),
+        };
+        let reopened = fx.reopen();
+        assert_eq!(reopened.steering_grant(&identity), Some(steering));
+        assert_eq!(reopened.work_grant(&identity), Some(grant.clone()));
+        let yaml = saved_yaml(&fx);
+        assert!(yaml.contains("- coding\n"), "{yaml}");
+
+        let regrant = work_grant(ProfileScope::All, t_epoch(4_000));
+        fx.store
+            .set_work_grant(&identity.to_uppercase(), regrant.clone())
+            .unwrap();
+        let yaml = saved_yaml(&fx);
+        assert_eq!(yaml.matches("kind: work").count(), 1, "{yaml}");
+        assert!(yaml.contains("profiles: all"), "{yaml}");
+        assert_eq!(fx.reopen().steering_grant(&identity), Some(steering));
+
+        fx.store.revoke_steering(&identity).unwrap();
+        assert_eq!(fx.reopen().work_grant(&identity), Some(regrant.clone()));
+        fx.store
+            .grant_steering(&identity, None, t_epoch(5_000))
+            .unwrap();
+        fx.store.remove_work_grant(&identity).unwrap();
+        let reopened = fx.reopen();
+        assert_eq!(reopened.work_grant(&identity), None);
+        assert!(reopened.steering_grant(&identity).is_some());
+        let err = fx
+            .store
+            .remove_work_grant(&identity)
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("holds no work grant"), "{err}");
+        assert!(err.contains(&identity), "{err}");
+    }
+
+    #[test]
+    fn setting_a_work_grant_refuses_what_the_list_would_not_load_and_who_it_cannot_hold() {
+        let fx = Fixture::new("trust-work-refused");
+        let known = fake_hash(0x11);
+        let stranger = fake_hash(0x5a);
+        let blocked = fake_hash(0x5b);
+        fx.trust_identity(&known, t_epoch(2_000));
+        fx.store
+            .block_identity(&fx.mesh, &blocked, None, t_epoch(2_000))
+            .unwrap();
+        let before = fx.file_bytes();
+        let all = || work_grant(ProfileScope::All, t_epoch(3_000));
+
+        for (identity, says) in [
+            (&stranger, "not on your trust list"),
+            (&blocked, "is blocked"),
+        ] {
+            let err = fx
+                .store
+                .set_work_grant(identity, all())
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(identity.as_str()), "{err}");
+            assert!(err.contains(says), "{err}");
+        }
+
+        let too_many: Vec<String> = (0..=WORK_PROFILES_MAX).map(|n| format!("p{n}")).collect();
+        let mut long_label = all();
+        long_label.label = Some("l".repeat(TRUST_TEXT_MAX_CHARS + 1));
+        for (grant, says) in [
+            (work_grant(named(&[]), t_epoch(3_000)), "grant all of them"),
+            (
+                work_grant(ProfileScope::Named(too_many), t_epoch(3_000)),
+                "at most",
+            ),
+            (
+                work_grant(
+                    named(&["x".repeat(WORK_PROFILE_MAX_CHARS + 1).as_str()]),
+                    t_epoch(3_000),
+                ),
+                "longer than",
+            ),
+            (long_label, "label is longer than"),
+        ] {
+            let err = fx
+                .store
+                .set_work_grant(&known, grant)
+                .unwrap_err()
+                .to_string();
+            assert!(err.contains(says), "{err}");
+        }
+        assert_eq!(fx.store.work_grant(&known), None);
+        assert_eq!(fx.file_bytes(), before);
+    }
+
+    #[test]
+    fn a_work_grant_write_logs_the_identity_but_never_the_grant() {
+        install_log_collector();
+        let fx = Fixture::new("trust-work-log");
+        let identity = fake_hash(0xe7);
+        fx.trust_identity(&identity, t_epoch(2_000));
+        let before = writes_naming(&identity);
+
+        fx.store
+            .set_work_grant(&identity, work_grant(ProfileScope::All, t_epoch(3_000)))
+            .unwrap();
+
+        assert_eq!(writes_naming(&identity), before + 1);
+        for line in debug_snapshot() {
+            assert!(
+                !line.contains("owner-only-label") && !line.contains("owner-only-note"),
+                "{line}"
+            );
+        }
+    }
+
+    #[test]
+    fn work_acceptance_names_each_refusal_in_order_and_accepts_with_the_grant() {
+        let fx = Fixture::new("trust-work-acceptance");
+        let peer = announced("alpha");
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
+        let (identity, destination) = (&peer.identity_hash, &peer.destination_hash);
+        let elsewhere = fake_hash(0x99);
+        let verdict =
+            |destination: &str, enabled| work_acceptance(&fx.store, identity, destination, enabled);
+
+        assert_eq!(
+            verdict(elsewhere.as_str(), false),
+            Acceptance::NotAccepting(Why::WorkOff)
+        );
+        assert_eq!(
+            verdict(elsewhere.as_str(), true),
+            Acceptance::NotAccepting(Why::DestinationNotTrusted)
+        );
+        assert_eq!(
+            verdict(destination, true),
+            Acceptance::NotAccepting(Why::NoGrant)
+        );
+
+        let grant = work_grant(named(&["coding"]), t_epoch(3_000));
+        fx.store.set_work_grant(identity, grant.clone()).unwrap();
+
+        assert_eq!(verdict(destination, true), Acceptance::Accept(grant));
+        assert_eq!(
+            verdict(destination, false),
+            Acceptance::NotAccepting(Why::WorkOff)
+        );
+        assert_eq!(
+            verdict(elsewhere.as_str(), true),
+            Acceptance::NotAccepting(Why::DestinationNotTrusted)
+        );
+    }
+
+    #[test]
+    fn a_work_grant_another_process_writes_is_accepted_here_without_a_restart() {
+        let fx = Fixture::new("trust-work-live");
+        let peer = announced("alpha");
+        fx.announce(&peer, t_epoch(2_000));
+        fx.trust_destination(&peer, t_epoch(2_000));
+        let (identity, destination) = (&peer.identity_hash, &peer.destination_hash);
+        let other = fx.reopen();
+        assert_eq!(
+            work_acceptance(&other, identity, destination, true),
+            Acceptance::NotAccepting(Why::NoGrant)
+        );
+
+        let grant = work_grant(ProfileScope::All, t_epoch(3_000));
+        fx.store.set_work_grant(identity, grant.clone()).unwrap();
+
+        assert_eq!(
+            work_acceptance(&other, identity, destination, true),
+            Acceptance::Accept(grant)
+        );
+
+        fx.store.remove_work_grant(identity).unwrap();
+
+        assert_eq!(
+            work_acceptance(&other, identity, destination, true),
+            Acceptance::NotAccepting(Why::NoGrant)
+        );
+    }
+
+    #[test]
+    fn forget_block_and_revoke_of_an_identity_take_its_work_grant_in_their_one_write() {
+        install_log_collector();
+        type Sweep = fn(&Fixture, &str);
+        let sweeps: [(&str, Sweep); 3] = [
+            ("forget", |fx, identity| {
+                fx.store.forget_identity(&fx.mesh, identity, false).unwrap();
+            }),
+            ("block", |fx, identity| {
+                fx.store
+                    .block_identity(&fx.mesh, identity, None, t_epoch(4_000))
+                    .unwrap();
+            }),
+            ("revoke", |fx, identity| {
+                fx.store
+                    .untrust_identity(&fx.mesh, identity, false)
+                    .unwrap();
+            }),
+        ];
+        for (verb, sweep) in sweeps {
+            let fx = Fixture::new(&format!("trust-work-{verb}"));
+            let (peer, _) = worked(&fx);
+            let identity = &peer.identity_hash;
+            let before = writes_naming(identity);
+
+            sweep(&fx, identity);
+
+            assert_eq!(writes_naming(identity), before + 1, "{verb}");
+            assert_eq!(fx.reopen().work_grant(identity), None, "{verb}");
+            let yaml = saved_yaml(&fx);
+            assert!(!yaml.contains("delegations"), "{verb} left it: {yaml}");
+        }
+    }
+
+    /// A known identity that holds nothing but a work grant still has it to revoke.
+    #[test]
+    fn revoking_an_untrusted_identity_takes_its_work_grant() {
+        let fx = Fixture::new("trust-work-untrusted");
+        let identity = fake_hash(0x11);
+        fx.trust_identity(&identity, t_epoch(2_000));
+        fx.store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+        fx.store
+            .set_work_grant(&identity, work_grant(ProfileScope::All, t_epoch(3_000)))
+            .unwrap();
+
+        let revoked = fx
+            .store
+            .untrust_identity(&fx.mesh, &identity, false)
+            .unwrap();
+
+        assert!(!revoked.was_granting && revoked.removed.is_empty());
+        assert_eq!(fx.reopen().work_grant(&identity), None);
+        assert!(
+            fx.store
+                .untrust_identity(&fx.mesh, &identity, false)
+                .is_err(),
+            "nothing is left to revoke"
+        );
+    }
+
+    #[test]
+    fn untrusting_a_destination_leaves_its_identitys_work_grant() {
+        let fx = Fixture::new("trust-work-untrust-destination");
+        let (peer, grant) = worked(&fx);
+
+        fx.store
+            .untrust_destination(&fx.mesh, &peer.destination_hash, false)
+            .unwrap();
+
+        assert_eq!(fx.reopen().work_grant(&peer.identity_hash), Some(grant));
     }
 
     /// A blocked identity the list never trusted is forgotten too: the block goes, so does

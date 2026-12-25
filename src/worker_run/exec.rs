@@ -4,14 +4,16 @@
 
 use super::protocol::{
     OUTCOME_FILE_MAX_BYTES, PROTOCOL_VERSION, RunOutcome, RunOutcomeStatus, RunPlan, RunUsage,
-    Step, WorkerRunInvocation, outcome_rel_path,
+    Step, TaskRun, outcome_rel_path,
 };
 use crate::config::{
-    AppConfig, AppState, Config, Input, RenderMode, RequestContext, RunStatsSnapshot, WorkingMode,
+    AppConfig, AppState, Config, Input, MacroModeGuard, RenderMode, RequestContext,
+    RunStatsSnapshot, WorkingMode,
 };
 use crate::function::user_interaction::{take_worker_denied_question, worker_denied_question};
 use crate::graph::llm::CompletionRunner;
 use crate::hooks;
+use crate::mesh::work::area::confine_in;
 use crate::mesh::write_atomically;
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, TurnBracket, run_repl_command_with_prefix,
@@ -25,42 +27,20 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
-use tokio::io::AsyncReadExt;
 
-/// The largest run plan read from stdin; a plan is a few steps of prompt text.
-const PLAN_MAX_BYTES: u64 = 1024 * 1024;
-
-pub(super) async fn run(invocation: &WorkerRunInvocation) -> Result<()> {
-    let task = invocation
-        .task
-        .as_ref()
-        .context("The exec stage of a worker run needs a task id")?;
+pub(super) async fn run(run: &TaskRun) -> Result<()> {
     let session_dir = env::current_dir().context("Failed to read the work session directory")?;
-    let plan = match silence_stdout().context("Failed to silence stdout for the worker run") {
-        Ok(()) => read_plan().await,
-        Err(err) => Err(err),
-    };
+    let plan = silence_stdout()
+        .context("Failed to silence stdout for the worker run")
+        .and_then(|()| Ok(RunPlan::read_capped(io::stdin().lock())?));
     let outcome = match plan {
-        Ok(plan) => run_plan(&plan).await,
+        Ok(plan) => run_plan(&plan, &session_dir).await,
         Err(err) => failed(err, RunUsage::default(), None),
     };
-    write_outcome(&session_dir.join(outcome_rel_path(task)), outcome)
+    write_outcome(&session_dir.join(outcome_rel_path(&run.task)), outcome)
 }
 
-async fn read_plan() -> Result<RunPlan> {
-    let mut bytes = Vec::new();
-    tokio::io::stdin()
-        .take(PLAN_MAX_BYTES + 1)
-        .read_to_end(&mut bytes)
-        .await
-        .context("Failed to read the worker-run plan from stdin")?;
-    if bytes.len() as u64 > PLAN_MAX_BYTES {
-        bail!("The worker-run plan is larger than {PLAN_MAX_BYTES} bytes");
-    }
-    Ok(RunPlan::from_json(&bytes)?)
-}
-
-async fn run_plan(plan: &RunPlan) -> RunOutcome {
+async fn run_plan(plan: &RunPlan, session_dir: &Path) -> RunOutcome {
     let log_path = match crate::setup_logger(true) {
         Ok(log_path) => log_path,
         Err(err) => return failed(err, RunUsage::default(), None),
@@ -74,7 +54,7 @@ async fn run_plan(plan: &RunPlan) -> RunOutcome {
         Err(err) => return failed(err, RunUsage::default(), None),
     };
     let mut runner = crate::headless_completion_runner(false);
-    execute(&mut ctx, plan, abort, &mut runner).await
+    execute(&mut ctx, plan, session_dir, abort, &mut runner).await
 }
 
 /// The context a headless directive would get, with every bit of turn output dropped.
@@ -110,10 +90,11 @@ async fn load_context(
 async fn execute(
     ctx: &mut RequestContext,
     plan: &RunPlan,
+    session_dir: &Path,
     abort: AbortSignal,
     runner: &mut CompletionRunner<'_>,
 ) -> RunOutcome {
-    let steps = run_steps(ctx, plan, abort.clone(), runner).await;
+    let steps = run_steps(ctx, plan, session_dir, abort.clone(), runner).await;
     ctx.top_level_agent_finished(steps.as_ref().err(), Some(&abort));
     ctx.cancel_background_tasks_and_wait(EXIT_CANCEL_WAIT).await;
     let question = take_worker_denied_question();
@@ -153,13 +134,16 @@ async fn execute(
 async fn run_steps(
     ctx: &mut RequestContext,
     plan: &RunPlan,
+    session_dir: &Path,
     abort: AbortSignal,
     runner: &mut CompletionRunner<'_>,
 ) -> Result<()> {
     let (session_line, steps) = session_step(plan);
+    recheck_path_params(session_dir, plan)?;
     run_command(ctx, abort.clone(), &session_line).await?;
     ctx.top_level_agent_started();
     for step in steps {
+        recheck_path_params(session_dir, plan)?;
         match step {
             Step::Command { verb, args } => {
                 let line = format!(".{verb} {}", args.join(" "));
@@ -169,6 +153,18 @@ async fn run_steps(
         }
         if worker_denied_question().is_some() {
             break;
+        }
+    }
+    Ok(())
+}
+
+/// The steps name path params as plain text and open them as they run, so each param is
+/// confined again before every step: a step may have replaced a path with a link since
+/// the launch stage checked it.
+fn recheck_path_params(session_dir: &Path, plan: &RunPlan) -> Result<()> {
+    for (param, path) in &plan.path_params {
+        if let Err(err) = confine_in(session_dir, path) {
+            bail!("Path param `{param}` no longer confines: {err}");
         }
     }
     Ok(())
@@ -194,15 +190,13 @@ fn session_step(plan: &RunPlan) -> (String, &[Step]) {
 }
 
 /// A command step runs as a non-isolated macro step would: in the run's own context,
-/// with the steps' guards that refuse to open an editor or nest a macro. The flags are
-/// set and restored by hand because the macro module keeps its guard private.
+/// with the steps' guards that refuse to open an editor or nest a macro.
 async fn run_command(ctx: &mut RequestContext, abort: AbortSignal, line: &str) -> Result<()> {
     let prefix = ctx.command_prefix().with_dot();
-    let previous = (ctx.macro_flag, ctx.macro_non_isolated);
-    (ctx.macro_flag, ctx.macro_non_isolated) = (true, true);
-    let result = run_repl_command_with_prefix(ctx, abort, line, prefix).await;
-    (ctx.macro_flag, ctx.macro_non_isolated) = previous;
-    result.map(drop)
+    let mut live = MacroModeGuard::new(ctx);
+    run_repl_command_with_prefix(&mut live, abort, line, prefix)
+        .await
+        .map(drop)
 }
 
 /// A prompt step is only ever text for the model, whatever it starts with.
@@ -316,6 +310,7 @@ mod tests {
     use crate::worker_run::protocol::{InteractionPolicy, WorkerTaskId};
     use serde_json::json;
     use serial_test::serial;
+    use std::collections::BTreeMap;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
 
@@ -326,6 +321,7 @@ mod tests {
     /// that name and the model resolves by name through it.
     struct TestBox {
         config: TestConfigDirGuard,
+        session_dir: ScratchDirGuard,
         _worker: WorkerRunGuard,
     }
 
@@ -364,6 +360,7 @@ mod tests {
             )
             .unwrap();
             Self {
+                session_dir: ScratchDirGuard::new(label),
                 config,
                 _worker: WorkerRunGuard::set(true),
             }
@@ -393,13 +390,16 @@ mod tests {
         }
 
         fn run_with(&self, steps: Vec<Step>, runner: &mut CompletionRunner<'_>) -> RunOutcome {
-            let plan = plan(steps);
+            self.run_plan(&plan(steps), runner)
+        }
+
+        fn run_plan(&self, plan: &RunPlan, runner: &mut CompletionRunner<'_>) -> RunOutcome {
             run_async(async {
                 let abort = create_abort_signal();
-                let mut ctx = load_context(None, starts_with_agent(&plan), abort.clone())
+                let mut ctx = load_context(None, starts_with_agent(plan), abort.clone())
                     .await
                     .unwrap();
-                execute(&mut ctx, &plan, abort, runner).await
+                execute(&mut ctx, plan, &self.session_dir.path, abort, runner).await
             })
         }
 
@@ -446,6 +446,7 @@ mod tests {
             session: SESSION.to_string(),
             interaction: InteractionPolicy::Deny,
             expires_at_secs: None,
+            path_params: BTreeMap::new(),
         }
     }
 
@@ -608,6 +609,32 @@ mod tests {
 
         assert_eq!(outcome.status, RunOutcomeStatus::Failed, "{outcome:?}");
         assert_eq!(outcome.usage.turns, 0, "{outcome:?}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn a_path_param_through_a_symlink_fails_the_run_before_any_step() {
+        let run = TestBox::dry_run("worker-exec-symlinked-param");
+        let session_dir = &run.session_dir.path;
+        fs::create_dir(session_dir.join("real")).unwrap();
+        std::os::unix::fs::symlink(session_dir.join("real"), session_dir.join("link")).unwrap();
+        let mut runner = crate::headless_completion_runner(false);
+        let mut plan = plan(vec![prompt("never sent")]);
+        plan.path_params = BTreeMap::from([
+            ("notes".to_string(), "real/notes.md".to_string()),
+            ("target".to_string(), "link/notes.md".to_string()),
+        ]);
+
+        let outcome = run.run_plan(&plan, &mut runner);
+
+        assert_eq!(outcome.status, RunOutcomeStatus::Failed, "{outcome:?}");
+        assert!(outcome.content.contains("`target`"), "{outcome:?}");
+        assert!(!outcome.content.contains("`notes`"), "{outcome:?}");
+        assert_eq!(outcome.usage.turns, 0, "{outcome:?}");
+
+        plan.path_params.remove("target");
+        assert_answered(&run.run_plan(&plan, &mut runner));
     }
 
     #[test]

@@ -2,14 +2,6 @@
 //! takes a [`WorkerBoxName`], so a box outside the `coyote-work-` namespace cannot be
 //! named here.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker's box lifecycle uses it"
-    )
-)]
-
 use super::mesh::MeshSandboxPlan;
 use super::mixins::{self, DiscoveredKit};
 use super::{
@@ -20,7 +12,7 @@ use super::{
 use crate::config::paths;
 use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName};
 use crate::runs::format::strip_control;
-use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage};
+use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation};
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::BTreeMap;
@@ -131,6 +123,13 @@ fn sandbox_plan(kind: IsolationKind) -> Option<(CopyPolicy, MeshSandboxPlan)> {
 }
 
 /// The worker's startup check: unlike the interactive launch, it fails closed.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until worker startup checks sbx with it"
+    )
+)]
 pub(crate) fn ensure_sbx_ready() -> Result<()> {
     bail_if_nested()?;
     Sbx::default().ensure_ready()
@@ -394,15 +393,10 @@ impl Sbx {
     }
 
     fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome> {
-        let invocation = WorkerRunInvocation {
-            stage: WorkerRunStage::Probe,
-            task: None,
-            isolation: None,
-        };
         let output = self.exec_inner(
             name,
             workspace,
-            &invocation.to_argv(),
+            &WorkerRunInvocation::Probe.to_argv(),
             &[],
             Some(PROBE_TIMEOUT),
         )?;
