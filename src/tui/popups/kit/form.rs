@@ -1323,8 +1323,9 @@ enum WellRow {
 impl FormState {
     /// Lays the form out as a box shows it, `width` columns wide: each
     /// input a blank row from the next, a focused pick field with the rows
-    /// its query finds under it instead.
-    fn well_rows(&self, width: u16) -> Vec<WellRow> {
+    /// its query finds under it instead, as many as fit under the field in
+    /// `height` rows and with the highlighted one among them.
+    fn well_rows(&self, width: u16, height: usize) -> Vec<WellRow> {
         let mut rows = Vec::new();
         for (field, entry) in self.fields.iter().enumerate() {
             let focused = self.focus.is_some_and(|stop| stop.field == field);
@@ -1342,9 +1343,17 @@ impl FormState {
                 }
                 Kind::Pick(pick) if focused => {
                     rows.push(WellRow::Value(field));
+                    let shown = pick.shown();
+                    let room = height.saturating_sub(1).max(1);
+                    let at = pick
+                        .highlighted
+                        .and_then(|highlighted| shown.iter().position(|&row| row == highlighted))
+                        .unwrap_or(0);
                     rows.extend(
-                        pick.shown()
+                        shown
                             .into_iter()
+                            .skip(window_start(at, room))
+                            .take(room)
                             .map(|row| WellRow::Pick { field, row }),
                     );
                 }
@@ -1359,6 +1368,44 @@ impl FormState {
             }
         }
         rows
+    }
+
+    /// The first of `rows` shown in `height` rows: far enough down to show
+    /// the focused field from its label to its cursor's line or its pick
+    /// highlight, and the error under it.
+    fn well_top(&self, rows: &[WellRow], height: usize) -> usize {
+        let Some(focus) = self.focus else {
+            return 0;
+        };
+        let field = focus.field;
+        let Some(start) = rows
+            .iter()
+            .position(|row| matches!(row, WellRow::Value(at) | WellRow::Label(at) if *at == field))
+        else {
+            return 0;
+        };
+        let (cursor, highlighted) = match &self.fields[field].kind {
+            Kind::Lines(input) => (Some(input.cursor().0), None),
+            Kind::Pick(pick) => (None, pick.highlighted),
+            _ => (None, None),
+        };
+        let anchor = rows
+            .iter()
+            .rposition(|row| match row {
+                WellRow::Line { field: at, line } => *at == field && Some(*line) == cursor,
+                WellRow::Pick { field: at, row } => *at == field && Some(*row) == highlighted,
+                _ => false,
+            })
+            .unwrap_or(start);
+        let errors = rows[anchor + 1..]
+            .iter()
+            .take_while(|row| matches!(row, WellRow::Error(_)))
+            .count();
+        let bottom = rows.len().saturating_sub(height);
+        window_start(anchor + errors, height)
+            .min(start)
+            .min(bottom)
+            .max(window_start(anchor, height))
     }
 }
 
@@ -1393,11 +1440,14 @@ impl Widget for FormDialogView<'_> {
             return;
         }
         let text_width = width - BOX_CHROME;
-        let rows = dialog.state.well_rows(text_width);
+        let rows = dialog
+            .state
+            .well_rows(text_width, usize::from(room.height - 2));
         let height = u16::try_from(rows.len())
             .unwrap_or(u16::MAX)
             .saturating_add(2)
             .min(room.height);
+        let top = dialog.state.well_top(&rows, usize::from(height - 2));
         let area = Rect {
             x: upper.x + (upper.width - width) / 2,
             y: room.y,
@@ -1427,7 +1477,7 @@ impl Widget for FormDialogView<'_> {
             theme,
         };
         let x = area.x + 2;
-        for (y, row) in (area.y + 1..area.bottom() - 1).zip(&rows) {
+        for (y, row) in (area.y + 1..area.bottom() - 1).zip(&rows[top..]) {
             view.draw_well_row(row, Rect::new(x, y, text_width, 1), buf);
         }
     }
@@ -2004,6 +2054,104 @@ mod tests {
             let fg = style_at(&terminal, needle).fg;
             assert!(fg.is_some(), "{needle:?} has no colour");
             assert_eq!(fg, role.fg, "{needle:?}");
+        }
+    }
+
+    struct Numbered(Vec<String>);
+
+    impl PickRows for Numbered {
+        fn count(&self) -> usize {
+            self.0.len()
+        }
+
+        fn key(&self, row: usize) -> Option<&str> {
+            Some(&self.0[row])
+        }
+
+        fn depth(&self, _row: usize) -> u16 {
+            0
+        }
+
+        fn search(&self, row: usize) -> &str {
+            &self.0[row]
+        }
+
+        fn picked(&self, row: usize) -> (&str, Option<&str>) {
+            (&self.0[row], None)
+        }
+
+        fn draw(&self, row: usize, _theme: &Theme) -> (Line<'static>, Option<Span<'static>>) {
+            (Line::from(self.0[row].clone()), None)
+        }
+    }
+
+    fn numbered(count: usize) -> Box<dyn PickRows> {
+        Box::new(Numbered(
+            (0..count).map(|row| format!("peer {row:02}")).collect(),
+        ))
+    }
+
+    fn draw_dialog(state: FormState, width: u16, height: u16) -> Terminal<TestBackend> {
+        let dialog = FormDialog::new("Write", "", state, &[&["Esc cancel"]]);
+        let theme = Theme::fallback(false);
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal
+            .draw(|frame| {
+                let view = FormDialogView {
+                    dialog: &dialog,
+                    theme: &theme,
+                };
+                frame.render_widget(view, frame.area());
+            })
+            .unwrap();
+        terminal
+    }
+
+    #[test]
+    fn a_short_box_keeps_the_focused_field_in_view() {
+        let mut fields: Vec<Field> = (0..8)
+            .map(|at| Field::text(&format!("Field {at}"), ""))
+            .collect();
+        fields.push(Field::lines("Message", "last words"));
+        let mut state = FormState::new(fields);
+        focus(&mut state, "Message", 0);
+
+        let shown = text(&draw_dialog(state, 60, 12));
+
+        assert!(shown.contains("Message"), "{shown}");
+        assert!(shown.contains("last words"), "{shown}");
+    }
+
+    #[test]
+    fn a_short_box_keeps_the_pick_highlight_in_view() {
+        let mut state = FormState::new(vec![Field::pick("To", numbered(30), None)]);
+        for _ in 0..20 {
+            assert!(state.handle(PopupKey::Down));
+        }
+        let Kind::Pick(pick) = &state.fields[0].kind else {
+            unreachable!("the only field is a pick");
+        };
+        let highlighted = pick.rows.search(pick.highlighted.unwrap()).to_string();
+
+        let shown = text(&draw_dialog(state, 60, 12));
+
+        assert!(shown.contains("To"), "{shown}");
+        assert!(shown.contains(&highlighted), "{highlighted} in {shown}");
+    }
+
+    #[test]
+    fn a_tiny_terminal_draws_the_dialog_without_panicking() {
+        for width in 1..24 {
+            for height in 1..10 {
+                let mut pick = FormState::new(vec![Field::pick("To", numbered(12), None)]);
+                assert!(pick.handle(PopupKey::Down));
+                draw_dialog(pick, width, height);
+                let lines = FormState::new(vec![
+                    Field::text("Subject", "hi"),
+                    Field::lines("Message", "one\ntwo\nthree"),
+                ]);
+                draw_dialog(lines, width, height);
+            }
         }
     }
 }

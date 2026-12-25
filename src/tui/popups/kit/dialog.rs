@@ -155,6 +155,7 @@ impl Dialog {
 
     fn drawn_as_menu(&mut self) -> &mut Menu {
         let options = self.options.len();
+        debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
         self.menu.get_or_insert_with(|| {
             Box::new(Menu {
                 details: vec![None; options],
@@ -230,20 +231,37 @@ impl Dialog {
     }
 
     /// The body, each option with its detail under it, then the note, in at
-    /// most `height` rows; the body is cut first.
+    /// most `height` rows. The body is cut first, then the note and then the
+    /// details are left out, and options that still do not fit are windowed
+    /// to keep the selected one shown.
     fn menu_rows<'a>(&'a self, menu: &'a Menu, width: u16, height: usize) -> Vec<Row<'a>> {
+        let mut note: Vec<Row> = Vec::new();
+        if !menu.note.is_empty() {
+            note.push(Row::Text(String::new()));
+            note.extend(wrapped(&menu.note, width).into_iter().map(Row::Note));
+        }
+        let with_details = self.options.len() + menu.details.iter().flatten().count();
+        let details = with_details <= height;
+        if with_details + note.len() > height {
+            note.clear();
+        }
+        let options = self.options.len().min(height);
         let mut tail: Vec<Row> = Vec::new();
-        for (option, (index, detail)) in self.options.iter().zip(menu.details.iter().enumerate()) {
+        for (index, (option, detail)) in self
+            .options
+            .iter()
+            .zip(&menu.details)
+            .enumerate()
+            .skip(window_start(self.selected, options))
+            .take(options)
+        {
             tail.push(Row::Option(option, index == self.selected));
-            if let Some(detail) = detail {
+            if let Some(detail) = detail.as_ref().filter(|_| details) {
                 tail.push(Row::Note(format!("{DETAIL_INDENT}{detail}")));
             }
         }
-        if !menu.note.is_empty() {
-            tail.push(Row::Text(String::new()));
-            tail.extend(wrapped(&menu.note, width).into_iter().map(Row::Note));
-        }
-        let room = height.saturating_sub(tail.len());
+        tail.extend(note);
+        let room = height - tail.len();
         let mut rows = lead_rows(
             &self.body,
             self.preview.as_ref(),
@@ -252,7 +270,6 @@ impl Dialog {
             room,
         );
         rows.extend(tail);
-        rows.truncate(height);
         rows
     }
 }
@@ -909,6 +926,60 @@ mod tests {
         assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(1)));
         assert_eq!(dialog.on_key(PopupKey::Up), None);
         assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(0)));
+    }
+
+    fn three_way_menu() -> Dialog {
+        let option = |label: &str| DialogOption {
+            label: label.to_string(),
+            danger: false,
+        };
+        Dialog::new(
+            "Send it?",
+            vec!["To Ann over the mesh.".to_string()],
+            vec![option("Send"), option("Edit"), option("Cancel")],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .detail(0, "send detail")
+        .detail(1, "edit detail")
+        .detail(2, "cancel detail")
+        .note(vec!["The note.".to_string()])
+    }
+
+    #[test]
+    fn a_menu_digit_chooses_its_option_and_others_do_nothing() {
+        for digit in 1..=3 {
+            let mut menu = three_way_menu();
+            let key = PopupKey::Act(char::from_digit(digit, 10).unwrap());
+            let index = usize::try_from(digit).unwrap() - 1;
+            assert_eq!(menu.on_key(key), Some(DialogAnswer::Chose(index)));
+        }
+        let mut menu = three_way_menu();
+        assert_eq!(menu.on_key(PopupKey::Act('0')), None);
+        assert_eq!(menu.on_key(PopupKey::Act('4')), None);
+        let mut plain = delete_docs_token();
+        assert_eq!(plain.on_key(PopupKey::Act('1')), None);
+    }
+
+    #[test]
+    fn a_short_menu_drops_the_note_then_the_details_before_any_option() {
+        let menu = three_way_menu().selected(2);
+        let shown = |height| described(menu.rows(40, height));
+        let details = [
+            "> Send",
+            "    send detail",
+            "> Edit",
+            "    edit detail",
+            "> Cancel",
+            "    cancel detail",
+        ];
+        assert_eq!(shown(8), [&details[..], &["", "The note."]].concat());
+        assert_eq!(shown(6), details);
+        assert_eq!(
+            shown(4),
+            ["To Ann over the mesh.", "> Send", "> Edit", "> Cancel"]
+        );
+        assert_eq!(shown(2), ["> Edit", "> Cancel"]);
     }
 
     #[test]

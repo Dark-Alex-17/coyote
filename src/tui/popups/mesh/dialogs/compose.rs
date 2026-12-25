@@ -337,15 +337,20 @@ async fn send_message(cx: &CoreCx<'_>, destination: &str, text: &str) -> Result<
     let Some((confirm, mut message)) =
         prepare_message(cx, destination, destination, text, |_| Ok(None)).await?
     else {
-        return Ok(CoreOutcome {
-            text: "".into(),
-            warnings: Vec::new(),
-        });
+        return Ok(nothing_sent());
     };
     confirmed(cx, confirm, move |consent| async move {
         message_core(cx, message.take_send(), consent).await
     })
     .await
+}
+
+/// What the area says when Ctrl-C ended the wait for an unheard peer.
+fn nothing_sent() -> CoreOutcome {
+    CoreOutcome {
+        text: "Nothing was sent.".into(),
+        warnings: Vec::new(),
+    }
 }
 
 fn broadcast(text: String) -> CoreJob {
@@ -702,6 +707,13 @@ mod tests {
         );
         harness.draw();
         (harness, answers)
+    }
+
+    #[test]
+    fn a_cancelled_wait_still_says_something() {
+        let outcome = nothing_sent();
+        assert!(!outcome.text.plain().trim().is_empty());
+        assert!(outcome.warnings.is_empty());
     }
 
     #[test]
