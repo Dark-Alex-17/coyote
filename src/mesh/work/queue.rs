@@ -340,10 +340,6 @@ impl WorkQueue {
     }
 
     /// Retires a task whose reply went out, keeping its id for `WORK_TOMBSTONE_KEEP_SECS`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker sends replies")
-    )]
     pub(crate) fn tombstone(&mut self, task: &str, now: u64) -> Result<(), QueueError> {
         let until = now.saturating_add(WORK_TOMBSTONE_KEEP_SECS);
         self.transition(task, TaskEvent::Tombstone { until }, now)

@@ -5,7 +5,7 @@
 use super::{TempDir, TestNode, TrustList, fake_hash, t_epoch};
 use crate::config::Config;
 use crate::config::mesh_config::WorkerConfig;
-use crate::mesh::message::{Origin, PeerKind, PeerMessage, PeerVia};
+use crate::mesh::message::{Origin, PeerKind, PeerMessage, PeerVia, WorkRequester};
 use crate::mesh::trust::TrustStore;
 use crate::mesh::work::fields::CancelNotice;
 use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, UsdAmount, WorkGrant};
@@ -56,6 +56,15 @@ impl WorkPeer {
         Self {
             identity: fake_hash(fill),
             destination: fake_hash(fill.wrapping_add(1)),
+        }
+    }
+
+    /// This peer as the requester of a task that arrived by `via`.
+    pub(crate) fn requester(&self, via: PeerVia) -> WorkRequester {
+        WorkRequester {
+            identity: self.identity.clone(),
+            destination: self.destination.clone(),
+            via,
         }
     }
 }

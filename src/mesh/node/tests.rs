@@ -1736,6 +1736,8 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
         RefusalPath::Link,
         RefusalPath::Filed(PeerVia::Direct),
         RefusalPath::Filed(PeerVia::StoreAndForward),
+        RefusalPath::Task(PeerVia::Direct),
+        RefusalPath::Task(PeerVia::StoreAndForward),
     ] {
         for reason in RefusalReason::ALL {
             let lines = fold_lines("cdcdcdcd", reason, path, &first);
@@ -1747,8 +1749,15 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
                     "arrived store-and-forward, the sender is told once an hour"
                 }
                 (_, RefusalPath::Filed(_)) => "filed in the inbox",
+                (_, RefusalPath::Task(PeerVia::Direct)) => "; the sender is told by reply",
+                (_, RefusalPath::Task(PeerVia::StoreAndForward)) => {
+                    "; arrived store-and-forward, the sender is told once per window"
+                }
             };
             assert!(lines[0].contains(became), "{}", lines[0]);
+            if let RefusalPath::Task(_) = path {
+                assert!(lines[0].starts_with("cdcdcdcd: a task "), "{}", lines[0]);
+            }
             assert!(
                 lines[0].contains(&format!("further {} refusals", reason.as_str())),
                 "{}",
@@ -1788,6 +1797,17 @@ fn fold_lines_report_rolled_counts_then_the_first_refusal_of_the_hour() {
         ),
         [
             "alice: already has a message with the envoy, refused on its link; further peer_concurrency refusals from this session are folded for the hour"
+        ]
+    );
+    assert_eq!(
+        fold_lines(
+            "alice",
+            RefusalReason::TokenCeiling,
+            RefusalPath::Task(PeerVia::StoreAndForward),
+            &first
+        ),
+        [
+            "alice: a task was refused, over its daily token ceiling; arrived store-and-forward, the sender is told once per window; further token_ceiling refusals from this session are folded for the hour"
         ]
     );
 }
@@ -1888,6 +1908,26 @@ fn admitted_request(
         body_bytes: crate::mesh::test_support::packed(&body),
         body,
     }
+}
+
+/// A slot nobody installed a work inbox on has none, and refuses a task over a link as an
+/// unknown kind without counting it against the sender.
+#[tokio::test]
+async fn a_slot_without_a_work_inbox_refuses_a_task_uncounted() {
+    let slot = Arc::new(MeshSlot::default());
+    assert!(PeerSurface::work_inbox(&*slot).is_none());
+    let identity = TransportIdentity::new_from_rand(OsRng);
+    let identity_hex = identity.address_hash().to_hex_string();
+    let origin = OriginName([7u8; NAME_HASH_LEN]);
+    let destination = destination_address(&origin.0, identity.address_hash()).to_hex_string();
+    let handler = PeerMessageHandler::new(Arc::downgrade(&slot) as Weak<dyn PeerSurface>);
+    let task = OutboundPeer::new(PeerKind::Task, "build it", None, None, None).unwrap();
+
+    let reply = handler
+        .handle(admitted_request(&identity, &destination, &task))
+        .await;
+    assert!(matches!(reply, Reply::Code(RefusalCode::InvalidData)));
+    assert_eq!(slot.limits().window_of(&identity_hex, Instant::now()), None);
 }
 
 /// A third message in an hour from one identity is refused on its link with

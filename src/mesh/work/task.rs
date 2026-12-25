@@ -58,10 +58,6 @@ impl TaskRecord {
 
     /// The reply a restart still owes: `Some` only for `Terminal` with `sent: false`, under
     /// the reply id the task was first given, so the receiver dedups the resend.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker resends replies")
-    )]
     pub(crate) fn pending_reply(&self) -> Option<TerminalReply> {
         match &self.state {
             TaskState::Terminal { reply, sent: false } => {
@@ -412,18 +408,10 @@ impl TerminalReply {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker sends replies")
-    )]
     pub(crate) fn task_id(&self) -> &str {
         &self.task_id
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker sends replies")
-    )]
     pub(crate) fn reply_id(&self) -> &str {
         &self.reply_id
     }

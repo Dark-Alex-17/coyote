@@ -10,12 +10,6 @@ use serde_json::Value;
 
 const ACCEPTED_TEXT: &str = "This session took on the task; its result follows in a later reply.";
 
-/// Sends a reply built here to the requester instance `destination`, lowercase hex.
-#[expect(dead_code, reason = "no caller until the worker sends its replies")]
-pub(crate) trait ReplySender: Send + Sync {
-    fn send(&self, destination: &str, reply: OutboundPeer) -> anyhow::Result<()>;
-}
-
 pub(crate) fn accepted_reply(
     task_id: &str,
     thread: &str,
