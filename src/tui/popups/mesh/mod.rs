@@ -85,8 +85,16 @@ const STRIP: [(&str, Tab); 5] = [
     ("Files", Tab::Files),
     ("Me", Tab::Me),
 ];
-/// The two views of the Inbox tab, which `v` switches between.
-const VIEWS: [(&str, Tab); 2] = [("Received", Tab::Inbox), ("Sent", Tab::Sent)];
+/// The views of the Inbox tab and of the Files tab, in the order `v` steps
+/// through them.
+const VIEWS: [&[(&str, Tab)]; 2] = [
+    &[("Received", Tab::Inbox), ("Sent", Tab::Sent)],
+    &[
+        ("Their files", Tab::Files),
+        ("Downloaded", Tab::Downloaded),
+        ("My shares", Tab::Shares),
+    ],
+];
 const SWITCH_HINT: &str = "v switches";
 const SEARCH_HINT: &str = "/ search";
 /// Rows the views or a tab's heading take over the list: a row and a rule.
@@ -146,20 +154,29 @@ enum Tab {
     Requests,
     Contacts,
     Files,
+    Downloaded,
     Shares,
     Me,
 }
 
 impl Tab {
-    /// The tab's other view, which `v` switches to.
+    /// The views of the tab this is one view of; `None` for a tab of one view.
+    fn views(self) -> Option<&'static [(&'static str, Tab)]> {
+        VIEWS
+            .into_iter()
+            .find(|views| views.iter().any(|(_, tab)| *tab == self))
+    }
+
+    /// The tab's next view, which `v` switches to.
     fn other_view(self) -> Self {
-        match self {
-            Tab::Inbox => Tab::Sent,
-            Tab::Sent => Tab::Inbox,
-            Tab::Files => Tab::Shares,
-            Tab::Shares => Tab::Files,
-            tab => tab,
-        }
+        let Some(views) = self.views() else {
+            return self;
+        };
+        let at = views
+            .iter()
+            .position(|(_, tab)| *tab == self)
+            .expect("views() returns the group holding the tab");
+        views[(at + 1) % views.len()].1
     }
 }
 
@@ -459,9 +476,9 @@ impl State {
         } else {
             PLAIN_PANE_HINTS
         };
-        let views = VIEWS.iter().any(|(_, tab)| *tab == self.tab);
+        let views = self.tab.views();
         let heading = self.spec().header;
-        let headed = views || heading.is_some();
+        let headed = views.is_some() || heading.is_some();
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
@@ -509,9 +526,10 @@ impl State {
         drop(hub);
         *self.pane.borrow_mut() = shown.zip(drawn.pane);
         if let Some(header) = drawn.list_header {
-            match heading {
-                Some(heading) if !views => draw_heading(header, buf, heading, theme),
-                _ => draw_views(header, buf, self.tab, theme),
+            match (views, heading) {
+                (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
+                (None, Some(heading)) => draw_heading(header, buf, heading, theme),
+                (None, None) => {}
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
@@ -917,12 +935,12 @@ fn frame_state(view: &MeshView) -> String {
     }
 }
 
-/// Draws the tab's views on the top row of `header`, over the list, the
-/// one `shown` in the accent and `v switches` at the right edge.
-fn draw_views(header: Rect, buf: &mut Buffer, shown: Tab, theme: &Theme) {
+/// Draws `views` on the top row of `header`, over the list, the one
+/// `shown` in the accent and `v switches` at the right edge.
+fn draw_views(header: Rect, buf: &mut Buffer, views: &[(&str, Tab)], shown: Tab, theme: &Theme) {
     let right = header.right();
     let mut x = header.x + 2;
-    for (label, tab) in VIEWS {
+    for &(label, tab) in views {
         let style = if tab == shown {
             theme.your_turn.add_modifier(Modifier::BOLD)
         } else {
@@ -1593,12 +1611,13 @@ mod tests {
         ));
     }
 
-    const TABS: [Tab; 7] = [
+    const TABS: [Tab; 8] = [
         Tab::Inbox,
         Tab::Sent,
         Tab::Requests,
         Tab::Contacts,
         Tab::Files,
+        Tab::Downloaded,
         Tab::Shares,
         Tab::Me,
     ];
@@ -1990,7 +2009,10 @@ mod tests {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
-                !matches!(tab, Tab::Inbox | Tab::Sent | Tab::Contacts),
+                !matches!(
+                    tab,
+                    Tab::Inbox | Tab::Sent | Tab::Contacts | Tab::Files | Tab::Downloaded
+                ),
                 "{tab:?}"
             );
         }
@@ -2062,14 +2084,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_inbox_and_sent_views_draw_their_switch_over_the_list() {
+    fn only_the_inbox_and_files_views_draw_their_switch_over_the_list() {
         for tab in TABS {
             let mut harness = open_on(120, 36, fixtures::view());
             let state = state_of(&mut harness);
             state.tab = tab;
             state.rebuild();
             let screen = harness.draw();
-            let views = matches!(tab, Tab::Inbox | Tab::Sent);
+            let views = matches!(
+                tab,
+                Tab::Inbox | Tab::Sent | Tab::Files | Tab::Downloaded | Tab::Shares
+            );
             assert_eq!(screen.contains(SWITCH_HINT), views, "{tab:?}:\n{screen}");
         }
     }

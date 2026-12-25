@@ -4,6 +4,8 @@ use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
 use crate::config::mesh_pins::MeshPinStore;
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
+pub(crate) use crate::mesh::human_size;
+use crate::mesh::inbox::{StagedFile, StagedFiles};
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
 pub(crate) use crate::mesh::pending::SentBy;
@@ -20,6 +22,7 @@ use crate::supervisor::mailbox::EnvelopePayload;
 pub(crate) use crate::mesh::say_progress;
 use rns_transport::hash::AddressHash;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -35,6 +38,11 @@ pub(crate) struct SessionId(String);
 /// A peer message, by the id it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct MessageId(String);
+
+/// A downloaded file, by where it sits in the download folder:
+/// `<session's destination hash>/<path>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DownloadId(String);
 
 impl UserId {
     pub(crate) fn new(hash: &str) -> Self {
@@ -74,6 +82,16 @@ impl MessageId {
     }
 }
 
+impl DownloadId {
+    pub(crate) fn new(path: &str) -> Self {
+        Self(path.to_string())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// What a request is filed under: an escalated question or access request by its
 /// message id, a knock by the session that knocked.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -100,6 +118,9 @@ pub(crate) struct MeshView {
     /// Why the pin file could not be read, when it could not: nothing is
     /// shown pinned and the file must not be saved over.
     pub(crate) pins_refusal: Option<String>,
+    /// The files fetched from other sessions, by session then path.
+    pub(crate) downloaded: Vec<Downloaded>,
+    pub(crate) downloads: DownloadsRead,
 }
 
 impl MeshView {
@@ -171,6 +192,17 @@ pub(crate) enum EnvoyMemory {
         conversations: usize,
         users: usize,
     },
+    Unreadable,
+}
+
+/// How much of the download folder `downloaded` holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DownloadsRead {
+    #[default]
+    Whole,
+    /// The read stopped at its bound, so only part of the folder is listed.
+    Partial,
+    /// The folder could not be read, so nothing is listed whatever it holds.
     Unreadable,
 }
 
@@ -372,6 +404,18 @@ pub(crate) enum ShareWith {
     Unknown(String),
 }
 
+/// A file fetched from a session, waiting in this session's download folder.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Downloaded {
+    pub(crate) id: DownloadId,
+    /// The session whose folder holds it; the folder is named for its destination.
+    pub(crate) from: SessionId,
+    /// Where it sits in that folder, `/`-separated, as the peer named it.
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
+}
+
 /// Reads the mesh as it stands without changing it: no read mark moves and no
 /// store is pruned. The file reads run off the async runtime.
 pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
@@ -555,6 +599,7 @@ fn on_view(
         .collect();
     let shares = read_shares(slot, config, &people);
     let (pinned, pins_refusal) = pins_of(MeshPinStore::load(), &people);
+    let (downloaded, downloads) = downloaded_from(runtime.inbox_staging().staged_files(), now);
     Ok(MeshView {
         on: true,
         me,
@@ -565,6 +610,8 @@ fn on_view(
         shares,
         pinned,
         pins_refusal,
+        downloaded,
+        downloads,
     })
 }
 
@@ -882,6 +929,42 @@ fn share_with(hash: String, people: &[Person]) -> ShareWith {
     ShareWith::Unknown(hash)
 }
 
+/// What a read of the download folder found, and how much of it that is.
+fn downloaded_from(
+    read: io::Result<StagedFiles>,
+    now: SystemTime,
+) -> (Vec<Downloaded>, DownloadsRead) {
+    let staged = match read {
+        Ok(staged) => staged,
+        Err(err) => {
+            warn!("Failed to read the mesh download folder: {err}");
+            return (Vec::new(), DownloadsRead::Unreadable);
+        }
+    };
+    let files = staged
+        .files
+        .into_iter()
+        .map(|file| downloaded_of(file, now))
+        .collect();
+    let downloads = if staged.truncated {
+        DownloadsRead::Partial
+    } else {
+        DownloadsRead::Whole
+    };
+    (files, downloads)
+}
+
+/// `now` stands in for a modified time the filesystem does not keep.
+fn downloaded_of(file: StagedFile, now: SystemTime) -> Downloaded {
+    Downloaded {
+        id: DownloadId::new(&format!("{}/{}", file.peer_dir, file.path)),
+        from: SessionId::new(&file.peer_dir),
+        path: file.path,
+        size: file.size,
+        modified: file.modified.unwrap_or(now),
+    }
+}
+
 /// Delivers a direct message with id `id` to `app`'s peer inbox, unread by
 /// the user and by the model, for tabs' tests that need a real inbox.
 #[cfg(test)]
@@ -902,10 +985,12 @@ mod tests {
     use crate::mesh::PEER_STALE_AFTER;
     use crate::mesh::Rfc3339;
     use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_UNKNOWN};
+    use crate::mesh::inbox::InboxStaging;
     use crate::mesh::message::PeerInbox;
     use crate::mesh::pending::PendingRecord;
-    use crate::mesh::test_support::TrustList;
+    use crate::mesh::test_support::{TempDir, TrustList};
     use std::collections::BTreeSet;
+    use std::fs;
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -1273,5 +1358,73 @@ mod tests {
         let (pinned, refusal) = pins_of(Err(anyhow::anyhow!("unreadable")), &people);
         assert!(pinned.is_empty());
         assert!(refusal.is_some());
+    }
+
+    #[test]
+    fn a_staged_file_maps_to_the_session_its_folder_is_named_for() {
+        let destination = hash("a7");
+        let staged = StagedFile {
+            peer_dir: destination.clone(),
+            path: "docs/notes.md".to_string(),
+            size: 4_096,
+            modified: Some(at(1_000)),
+        };
+        let undated = StagedFile {
+            modified: None,
+            ..staged.clone()
+        };
+
+        let file = downloaded_of(staged, at(2_000));
+
+        assert_eq!(file.from, SessionId::new(&destination));
+        assert_eq!(file.path, "docs/notes.md");
+        assert_eq!(file.size, 4_096);
+        assert_eq!(file.modified, at(1_000));
+        assert_eq!(
+            file.id,
+            DownloadId::new(&format!("{destination}/docs/notes.md"))
+        );
+        assert_eq!(downloaded_of(undated, at(2_000)).modified, at(2_000));
+    }
+
+    #[test]
+    fn the_download_folder_reads_whole_partial_or_unreadable() {
+        let tmp = TempDir::new("view-downloads");
+        let destination = hash("a7");
+        let root = tmp.path.join("inbox");
+        fs::create_dir_all(root.join(&destination).join("docs")).unwrap();
+        fs::write(
+            root.join(&destination).join("docs").join("notes.md"),
+            "notes",
+        )
+        .unwrap();
+
+        let (files, read) = downloaded_from(InboxStaging::new(root).staged_files(), at(2_000));
+
+        assert_eq!(read, DownloadsRead::Whole);
+        let listed: Vec<(&SessionId, &str, u64)> = files
+            .iter()
+            .map(|file| (&file.from, file.path.as_str(), file.size))
+            .collect();
+        assert_eq!(
+            listed,
+            [(&SessionId::new(&destination), "docs/notes.md", 5)]
+        );
+
+        let cut = StagedFiles {
+            files: Vec::new(),
+            truncated: true,
+        };
+        assert_eq!(
+            downloaded_from(Ok(cut), at(2_000)).1,
+            DownloadsRead::Partial
+        );
+
+        let not_a_folder = tmp.path.join("not-a-folder");
+        fs::write(&not_a_folder, "a file where the folder should be").unwrap();
+        let (files, read) =
+            downloaded_from(InboxStaging::new(not_a_folder).staged_files(), at(2_000));
+        assert_eq!(read, DownloadsRead::Unreadable);
+        assert!(files.is_empty());
     }
 }
