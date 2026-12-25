@@ -262,6 +262,284 @@ fn worker_run_probe_prints_the_protocol_version_and_leaves_the_state_dirs_empty(
     }
 }
 
+fn usage_reply(text: &str, prompt_tokens: u64, completion_tokens: u64) -> Reply {
+    Reply::WithUsage {
+        reply: Box::new(Reply::Text(text.to_string())),
+        usage: json!({
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens,
+        }),
+    }
+}
+
+fn write_agent(sandbox: &Sandbox) {
+    let agent = sandbox.dirs().config.join("agents").join("probe");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("config.yaml"),
+        "name: probe\ninstructions: Do what the user asks.\n",
+    )
+    .unwrap();
+}
+
+#[test]
+fn worker_run_exec_runs_command_and_prompt_steps_into_an_answered_outcome_with_token_usage() {
+    let sandbox = Sandbox::new("exec-usage");
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![
+        usage_reply("first reply a3c", 10, 2),
+        usage_reply("final reply z8k", 20, 3),
+    ]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "command", "verb": "model", "args": ["fake:fake-model"] },
+        { "kind": "prompt", "text": "one" },
+        { "kind": "prompt", "text": "two" },
+    ])));
+
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    assert_eq!(fake.served(), 2, "{}", describe(&output));
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["v"], 1, "{outcome}");
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert_eq!(outcome["content"], "final reply z8k", "{outcome}");
+    assert_eq!(outcome["interaction_question"], Value::Null, "{outcome}");
+    assert_eq!(outcome["usage"]["turns"], 2, "{outcome}");
+    assert_eq!(outcome["usage"]["input_tokens"], 30, "{outcome}");
+    assert_eq!(outcome["usage"]["output_tokens"], 5, "{outcome}");
+}
+
+#[test]
+fn worker_run_exec_twice_on_one_session_continues_the_conversation() {
+    let sandbox = Sandbox::new("exec-resume");
+    let route = sandbox.root.join("route");
+    let config = sandbox.dirs().config;
+
+    let first = FakeLlm::start(vec![Reply::Text("noted p4q".to_string())]);
+    write_fake_config(&config, &first, &route);
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "prompt", "text": "remember m2n" },
+    ])));
+    assert_eq!(sandbox.exec_outcome(&output)["status"], "answered");
+
+    let second = FakeLlm::start(vec![Reply::Text("recalled".to_string())]);
+    write_fake_config(&config, &second, &route);
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "prompt", "text": "what did I say?" },
+    ])));
+
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert_eq!(outcome["content"], "recalled", "{outcome}");
+    let body = &second.bodies()[0];
+    assert!(body.contains("remember m2n"), "{body}");
+    assert!(body.contains("noted p4q"), "{body}");
+}
+
+#[test]
+fn worker_run_exec_twice_through_an_agent_resumes_that_agents_session() {
+    let sandbox = Sandbox::new("exec-agent-resume");
+    let route = sandbox.root.join("route");
+    let config = sandbox.dirs().config;
+    write_agent(&sandbox);
+    let steps = |text: &str| {
+        plan(json!([
+            { "kind": "command", "verb": "agent", "args": ["probe"] },
+            { "kind": "prompt", "text": text },
+        ]))
+    };
+
+    let first = FakeLlm::start(vec![Reply::Text("noted k5r".to_string())]);
+    write_fake_config(&config, &first, &route);
+    let output = sandbox.exec(&steps("remember j6t"));
+    assert_eq!(sandbox.exec_outcome(&output)["status"], "answered");
+
+    let second = FakeLlm::start(vec![Reply::Text("recalled".to_string())]);
+    write_fake_config(&config, &second, &route);
+    let output = sandbox.exec(&steps("what did I say?"));
+
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    let body = &second.bodies()[0];
+    assert!(body.contains("Do what the user asks."), "{body}");
+    assert!(body.contains("remember j6t"), "{body}");
+    assert!(body.contains("noted k5r"), "{body}");
+}
+
+#[test]
+fn worker_run_exec_carries_the_last_model_text_and_the_question_in_content() {
+    let sandbox = Sandbox::new("exec-question-content");
+    write_agent(&sandbox);
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![
+        Reply::TextAndToolCall {
+            reasoning: None,
+            text: "looking first h2w".to_string(),
+            name: "user__input".to_string(),
+            arguments: r#"{"question":"which file? f3e"}"#.to_string(),
+        },
+        Reply::Text("never sent".to_string()),
+    ]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "command", "verb": "agent", "args": ["probe"] },
+        { "kind": "prompt", "text": "go" },
+        { "kind": "prompt", "text": "never sent" },
+    ])));
+
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(
+        fake.served(),
+        1,
+        "{outcome}\n{:?}\n{}",
+        fake.bodies(),
+        describe(&output)
+    );
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert_eq!(
+        outcome["interaction_question"], "which file? f3e",
+        "{outcome}"
+    );
+    let content = outcome["content"].as_str().unwrap();
+    assert!(content.contains("looking first h2w"), "{outcome}");
+    assert!(content.contains("which file? f3e"), "{outcome}");
+}
+
+#[test]
+fn worker_run_exec_question_content_carries_the_denying_turns_text_not_an_earlier_reply() {
+    let sandbox = Sandbox::new("exec-question-stale");
+    write_agent(&sandbox);
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![
+        Reply::Text("step one s1r".to_string()),
+        Reply::TextAndToolCall {
+            reasoning: None,
+            text: "step two s2t".to_string(),
+            name: "user__input".to_string(),
+            arguments: r#"{"question":"which file? g4u"}"#.to_string(),
+        },
+        Reply::Text("never sent".to_string()),
+    ]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "command", "verb": "agent", "args": ["probe"] },
+        { "kind": "prompt", "text": "one" },
+        { "kind": "prompt", "text": "two" },
+    ])));
+
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(fake.served(), 2, "{outcome}\n{}", describe(&output));
+    assert_eq!(
+        outcome["interaction_question"], "which file? g4u",
+        "{outcome}"
+    );
+    let content = outcome["content"].as_str().unwrap();
+    assert!(content.ends_with("which file? g4u"), "{outcome}");
+    assert!(content.contains("step two s2t"), "{outcome}");
+    assert!(!content.contains("step one s1r"), "{outcome}");
+}
+
+#[test]
+fn worker_run_exec_names_the_action_when_a_denied_question_has_no_text() {
+    let sandbox = Sandbox::new("exec-question-missing");
+    write_agent(&sandbox);
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![
+        Reply::ToolCall {
+            name: "user__confirm".to_string(),
+            arguments: "{}".to_string(),
+        },
+        Reply::Text("never sent".to_string()),
+    ]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "command", "verb": "agent", "args": ["probe"] },
+        { "kind": "prompt", "text": "go" },
+    ])));
+
+    let outcome = sandbox.exec_outcome(&output);
+    let question = outcome["interaction_question"].as_str().unwrap_or("");
+    assert!(
+        question.contains("confirm"),
+        "{outcome}\n{}",
+        describe(&output)
+    );
+    assert_eq!(fake.served(), 1, "{}", describe(&output));
+}
+
+#[test]
+fn worker_run_exec_writes_a_failed_outcome_when_the_model_is_unreachable() {
+    let sandbox = Sandbox::new("exec-unreachable");
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(Vec::new());
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+    drop(fake);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "prompt", "text": "hello" },
+        { "kind": "prompt", "text": "again" },
+    ])));
+
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["interaction_question"], Value::Null, "{outcome}");
+}
+
+#[test]
+fn worker_run_exec_writes_a_failed_outcome_when_a_command_step_fails() {
+    let sandbox = Sandbox::new("exec-bad-agent");
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![Reply::Text("never sent".to_string())]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "command", "verb": "agent", "args": ["no-such-agent"] },
+        { "kind": "prompt", "text": "never sent" },
+    ])));
+
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    assert_eq!(fake.served(), 0, "{}", describe(&output));
+    assert_eq!(sandbox.exec_outcome(&output)["status"], "failed");
+}
+
+#[test]
+fn worker_run_exec_writes_a_failed_outcome_for_a_plan_over_the_size_cap() {
+    let sandbox = Sandbox::new("exec-oversized");
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![Reply::Text("never sent".to_string())]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let big = "x".repeat(300 * 1024);
+    let output = sandbox.exec(&plan(json!([{ "kind": "prompt", "text": big }])));
+
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    assert_eq!(fake.served(), 0, "{}", describe(&output));
+    assert_eq!(sandbox.exec_outcome(&output)["status"], "failed");
+}
+
+#[test]
+fn worker_run_exec_sends_dotted_prompt_text_to_the_model_verbatim() {
+    let sandbox = Sandbox::new("exec-dotted");
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![Reply::Text("ok".to_string())]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "prompt", "text": ".exit session now" },
+    ])));
+
+    assert_eq!(fake.served(), 1, "{}", describe(&output));
+    assert!(fake.bodies()[0].contains(".exit session now"));
+    assert_eq!(sandbox.exec_outcome(&output)["status"], "answered");
+}
+
 #[test]
 fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
     let sandbox = Sandbox::new("malformed");
@@ -337,6 +615,26 @@ fn worker_run_exec_writes_a_failed_outcome_for_a_plan_it_cannot_read() {
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "", "{}", describe(&output));
     assert_eq!(sandbox.exec_outcome(&output)["status"], "failed");
+}
+
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_fails_on_stderr_rather_than_write_through_a_symlinked_state_dir() {
+    let sandbox = Sandbox::new("exec-linked-state");
+    dry_run_config(&sandbox);
+    let outside = sandbox.root.join("outside");
+    fs::create_dir(&outside).unwrap();
+    std::os::unix::fs::symlink(&outside, sandbox.root.join("work").join(".coyote-work")).unwrap();
+
+    let output = sandbox.exec(&plan(json!([{ "kind": "prompt", "text": "hello" }])));
+
+    assert!(!output.status.success(), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("not a real directory"),
+        "{}",
+        describe(&output)
+    );
+    assert_eq!(entries(&outside), Vec::<PathBuf>::new());
 }
 
 /// The same config and agent serve a plain headless prompt first, which shows the

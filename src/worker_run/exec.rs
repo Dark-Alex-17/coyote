@@ -2,18 +2,19 @@
 //! in one work session with nothing on stdout, saves the session and leaves the run
 //! outcome in the session directory, on every path that can still write a file.
 
+use super::launch::{is_real_dir, outcome_dir};
 use super::protocol::{
     OUTCOME_FILE_MAX_BYTES, PROTOCOL_VERSION, RunOutcome, RunOutcomeStatus, RunPlan, RunUsage,
-    Step, TaskRun, outcome_rel_path,
+    Step, TaskRun, WorkerTaskId, outcome_rel_path,
 };
 use crate::config::{
     AppConfig, AppState, Config, Input, MacroModeGuard, RenderMode, RequestContext,
     RunStatsSnapshot, WorkingMode,
 };
 use crate::function::user_interaction::{take_worker_denied_question, worker_denied_question};
-use crate::graph::llm::CompletionRunner;
+use crate::graph::llm::{CompletionFuture, CompletionRunner};
 use crate::hooks;
-use crate::mesh::work::area::confine_in;
+use crate::mesh::work::area::{RUN_STATE_DIR, confine_in};
 use crate::mesh::write_atomically;
 use crate::repl::{
     EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, TurnBracket, run_repl_command_with_prefix,
@@ -22,7 +23,9 @@ use crate::turn::{SilentSink, TurnDriver, TurnMode};
 use crate::utils::{AbortSignal, HEADLESS, create_abort_signal};
 
 use anyhow::{Context, Result, bail};
+use parking_lot::Mutex;
 use std::env;
+use std::fs;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -37,7 +40,7 @@ pub(super) async fn run(run: &TaskRun) -> Result<()> {
         Ok(plan) => run_plan(&plan, &session_dir).await,
         Err(err) => failed(err, RunUsage::default(), None),
     };
-    write_outcome(&session_dir.join(outcome_rel_path(&run.task)), outcome)
+    write_outcome(&session_dir, &run.task, outcome)
 }
 
 async fn run_plan(plan: &RunPlan, session_dir: &Path) -> RunOutcome {
@@ -94,7 +97,9 @@ async fn execute(
     abort: AbortSignal,
     runner: &mut CompletionRunner<'_>,
 ) -> RunOutcome {
-    let steps = run_steps(ctx, plan, session_dir, abort.clone(), runner).await;
+    let call_text = Arc::new(Mutex::new(String::new()));
+    let mut tapped = tap_call_text(runner, Arc::clone(&call_text));
+    let steps = run_steps(ctx, plan, session_dir, abort.clone(), &mut tapped).await;
     ctx.top_level_agent_finished(steps.as_ref().err(), Some(&abort));
     ctx.cancel_background_tasks_and_wait(EXIT_CANCEL_WAIT).await;
     let question = take_worker_denied_question();
@@ -108,11 +113,15 @@ async fn execute(
         None => Ok(()),
     };
     let usage = run_usage(&ctx.run_stats.snapshot());
-    let reply = ctx
-        .last_message
-        .as_ref()
-        .map(|message| message.output.clone())
-        .unwrap_or_default();
+    // The turn a denied question cuts short never records a `last_message`.
+    let reply = if question.is_some() {
+        call_text.lock().clone()
+    } else {
+        ctx.last_message
+            .as_ref()
+            .map(|message| message.output.clone())
+            .unwrap_or_default()
+    };
     let exited = ctx.exit_session();
     hooks::drain_pending(EXIT_HOOK_DRAIN_TIMEOUT).await;
     match steps.and(saved).and(exited) {
@@ -156,6 +165,27 @@ async fn run_steps(
         }
     }
     Ok(())
+}
+
+/// Wraps `runner` so `text` holds the model text of the latest call, or nothing when
+/// that call failed.
+fn tap_call_text<'r>(
+    runner: &'r mut CompletionRunner<'_>,
+    text: Arc<Mutex<String>>,
+) -> impl for<'a> FnMut(&'a Input, &'a mut RequestContext, AbortSignal) -> CompletionFuture<'a> + Send + 'r
+{
+    move |input, ctx, abort| {
+        text.lock().clear();
+        let call = runner(input, ctx, abort);
+        let text = Arc::clone(&text);
+        Box::pin(async move {
+            let result = call.await;
+            if let Ok((output, _)) = &result {
+                output.clone_into(&mut text.lock());
+            }
+            result
+        })
+    }
 }
 
 /// The steps name path params as plain text and open them as they run, so each param is
@@ -252,8 +282,30 @@ fn failed(err: anyhow::Error, usage: RunUsage, question: Option<String>) -> RunO
     }
 }
 
-fn write_outcome(path: &Path, outcome: RunOutcome) -> Result<()> {
-    write_atomically(path, &outcome_json(outcome)?)
+/// A step may have replaced the run state dir or the task dir with a link out of the
+/// session dir, so the outcome is written only through real directories. Failing that
+/// there is no safe place for it, and the error goes to the caller instead.
+fn write_outcome(session_dir: &Path, task: &WorkerTaskId, outcome: RunOutcome) -> Result<()> {
+    for dir in [
+        session_dir.join(RUN_STATE_DIR),
+        outcome_dir(session_dir, task),
+    ] {
+        if let Err(err) = fs::create_dir(&dir)
+            && err.kind() != io::ErrorKind::AlreadyExists
+        {
+            return Err(err).with_context(|| format!("Failed to create '{}'", dir.display()));
+        }
+        if !is_real_dir(&dir) {
+            bail!(
+                "Refusing to write the worker-run outcome: '{}' is not a real directory",
+                dir.display()
+            );
+        }
+    }
+    write_atomically(
+        &session_dir.join(outcome_rel_path(task)),
+        &outcome_json(outcome)?,
+    )
 }
 
 /// The host refuses an outcome file past `OUTCOME_FILE_MAX_BYTES`, so a long reply is
@@ -591,6 +643,37 @@ mod tests {
         }
     }
 
+    #[test]
+    #[serial]
+    fn a_denied_question_carries_the_denying_turns_text_ahead_of_the_question() {
+        let run = TestBox::dry_run("worker-exec-denied-text");
+        let calls = Arc::new(AtomicUsize::new(0));
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            let call = calls.fetch_add(1, Ordering::SeqCst);
+            boxed_completion(async move {
+                if call == 0 {
+                    return Ok(("step one s1r".to_string(), Vec::new()));
+                }
+                let args = json!({ "question": "which file? g4u" });
+                let output = handle_user_tool(ctx, "user__input", &args).await?;
+                let call = ToolCall::new("user__input".to_string(), args, Some("c1".into()));
+                Ok((
+                    "step two s2t".to_string(),
+                    vec![ToolResult::new(call, output)],
+                ))
+            })
+        });
+
+        let outcome = run.run_with(vec![prompt("one"), prompt("two")], &mut runner);
+
+        assert_eq!(outcome.status, RunOutcomeStatus::Answered, "{outcome:?}");
+        assert_eq!(outcome.content, "step two s2t\n\nwhich file? g4u");
+        assert_eq!(
+            outcome.interaction_question.as_deref(),
+            Some("which file? g4u")
+        );
+    }
+
     /// The child stops only when cancelled, so the run can only end answered with the
     /// child's signal set if teardown cancelled it.
     #[test]
@@ -775,10 +858,36 @@ mod tests {
             interaction_question: None,
         };
 
-        write_outcome(&scratch.path.join(outcome_rel_path(&task)), outcome.clone()).unwrap();
+        write_outcome(&scratch.path, &task, outcome.clone()).unwrap();
 
         let dir = scratch.path.join(".coyote-work").join("t1");
         assert_eq!(RunOutcome::read_from(&dir).unwrap(), outcome);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_outcome_is_not_written_through_a_symlinked_state_or_task_dir() {
+        let task = WorkerTaskId::parse("t1").unwrap();
+        let outcome = RunOutcome {
+            v: PROTOCOL_VERSION,
+            status: RunOutcomeStatus::Answered,
+            content: "done".to_string(),
+            usage: RunUsage::default(),
+            interaction_question: None,
+        };
+        for linked in [".coyote-work", ".coyote-work/t1"] {
+            let scratch = ScratchDirGuard::new("worker-exec-outcome-link");
+            let outside = ScratchDirGuard::new("worker-exec-outcome-outside");
+            fs::create_dir(scratch.path.join(".coyote-work")).unwrap();
+            let link = scratch.path.join(linked);
+            fs::remove_dir(&link).ok();
+            std::os::unix::fs::symlink(&outside.path, &link).unwrap();
+
+            let err = write_outcome(&scratch.path, &task, outcome.clone()).unwrap_err();
+
+            assert!(err.to_string().contains("not a real directory"), "{err:#}");
+            assert_eq!(fs::read_dir(&outside.path).unwrap().count(), 0, "{linked}");
+        }
     }
 
     #[test]

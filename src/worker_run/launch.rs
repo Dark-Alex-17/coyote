@@ -130,13 +130,13 @@ fn launch(
     }
 }
 
-fn outcome_dir(session_dir: &Path, task: &WorkerTaskId) -> PathBuf {
+pub(super) fn outcome_dir(session_dir: &Path, task: &WorkerTaskId) -> PathBuf {
     let mut dir = session_dir.join(outcome_rel_path(task));
     dir.pop();
     dir
 }
 
-fn is_real_dir(path: &Path) -> bool {
+pub(super) fn is_real_dir(path: &Path) -> bool {
     fs::symlink_metadata(path).is_ok_and(|metadata| metadata.is_dir())
 }
 
