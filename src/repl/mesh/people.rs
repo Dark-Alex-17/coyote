@@ -162,26 +162,36 @@ fn people_subject(
 const PEOPLE_NAME_NAMES_USERS: &str = "`.mesh people name` names a user; to label one of their sessions run `.mesh session name <user>/<session> \"label\"`.";
 
 /// The `<who> "name"` or `<who> --clear` a naming verb takes, as the one to name and the
-/// name, `None` for `--clear`. Bare, the verb's usage is printed and nothing is returned.
+/// name, `None` for `--clear`.
 fn naming_args(
-    rest: Option<&str>,
+    rest: &str,
     group: &str,
     verb: &str,
     takes: &str,
-) -> Result<Option<(String, Option<String>)>> {
+) -> Result<(String, Option<String>)> {
     let usage = || NoticeText::from(render_verb_help(group, verb)).render(live_prefix());
-    let Some(rest) = rest else {
-        out_path_text(&usage());
-        return Ok(None);
-    };
     let tokens = split_tokens(rest);
     let [who, value] = tokens.as_slice() else {
         bail!("{takes} {}", usage());
     };
-    Ok(Some((
-        who.clone(),
-        (value != "--clear").then(|| value.clone()),
-    )))
+    Ok((who.clone(), (value != "--clear").then(|| value.clone())))
+}
+
+/// The one to name, picked from `choices`, and the name, typed, for a naming verb typed
+/// bare. `None` once the usage is printed, or when either question is dismissed or the
+/// name left empty.
+fn picked_naming(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    pick: &str,
+    name: &str,
+    choices: impl FnOnce(&MeshRuntime) -> Vec<(String, String)>,
+) -> Result<Option<(String, Option<String>)>> {
+    let Some(who) = pick_missing(ctx, group, verb, pick, choices)? else {
+        return Ok(None);
+    };
+    Ok(typed_answer(ctx, group, verb, name)?.map(|name| (who, Some(name))))
 }
 
 /// `.mesh people name <user> "name"` gives a user the name you call them; `--clear` takes
@@ -189,13 +199,23 @@ fn naming_args(
 /// access decision reads it and nothing sent carries it. A session is refused: `.mesh
 /// session name` labels those.
 pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some((who, alias)) = naming_args(
-        rest,
-        "people",
-        "name",
-        "`.mesh people name` takes who to name and one name; quote a name with spaces in it.",
-    )?
-    else {
+    let named = match rest {
+        None => picked_naming(
+            ctx,
+            "people",
+            "name",
+            "Name which user?",
+            "Name to call them:",
+            |runtime| user_choices(&runtime.namer(), &user_standings(runtime), |_| true),
+        )?,
+        Some(rest) => Some(naming_args(
+            rest,
+            "people",
+            "name",
+            "`.mesh people name` takes who to name and one name; quote a name with spaces in it.",
+        )?),
+    };
+    let Some((who, alias)) = named else {
         return Ok(());
     };
     if who.contains('/') {
@@ -219,13 +239,30 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
 /// user's name; the label of one of your own sessions shows on every session of yours on
 /// this config dir, and goes on that session's status card.
 pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some((who, alias)) = naming_args(
-        rest,
-        "",
-        "session",
-        "`.mesh session name` takes the session to label and one label; quote a label with spaces in it.",
-    )?
-    else {
+    let named = match rest {
+        None => picked_naming(
+            ctx,
+            "",
+            "session",
+            "Label which session?",
+            "Label for this session:",
+            |runtime| {
+                session_choices(
+                    &runtime.namer(),
+                    &session_standings(runtime),
+                    |session| session.last_seen.is_some(),
+                    SystemTime::now(),
+                )
+            },
+        )?,
+        Some(rest) => Some(naming_args(
+            rest,
+            "",
+            "session",
+            "`.mesh session name` takes the session to label and one label; quote a label with spaces in it.",
+        )?),
+    };
+    let Some((who, alias)) = named else {
         return Ok(());
     };
     let runtime = live(ctx)?;
@@ -457,29 +494,19 @@ pub(super) async fn info(
 }
 
 fn info_target(ctx: &RequestContext) -> Result<Option<String>> {
-    if !can_ask() {
-        MeshOutput.usage("people", "info");
-        return Ok(None);
-    }
-    let choices = ctx
-        .app
-        .mesh
-        .get()
-        .map(|runtime| {
-            info_choices(
-                &runtime.namer(),
-                &session_standings(&runtime),
-                &user_standings(&runtime),
-                SystemTime::now(),
-            )
-        })
-        .unwrap_or_default();
-    pick_target(
+    pick_missing(
         ctx,
         "people",
         "info",
         "Show which session or user?",
-        choices,
+        |runtime| {
+            info_choices(
+                &runtime.namer(),
+                &session_standings(runtime),
+                &user_standings(runtime),
+                SystemTime::now(),
+            )
+        },
     )
 }
 

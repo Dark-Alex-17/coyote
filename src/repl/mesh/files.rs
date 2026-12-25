@@ -30,13 +30,17 @@ pub(super) async fn request(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("files", "request");
-        return Ok(());
-    };
-    let Some(args) = parse_request_args(rest)? else {
-        MeshOutput.usage("files", "request");
-        return Ok(());
+    let rest = rest.unwrap_or("");
+    let args = match parse_request_args(rest)? {
+        Some(args) => args,
+        None if has_positional(rest, &["--reason"]) => {
+            MeshOutput.usage("files", "request");
+            return Ok(());
+        }
+        None => match picked_request(ctx, rest)? {
+            Some(args) => args,
+            None => return Ok(()),
+        },
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let runtime = live(ctx)?;
@@ -87,6 +91,31 @@ pub(super) async fn request(
         reason,
     )
     .await
+}
+
+/// `.mesh files request` typed with no session: the session is picked and the paths are
+/// typed, split as the line splits them, and the line is read again with both in front.
+fn picked_request(ctx: &RequestContext, rest: &str) -> Result<Option<RequestArgs>> {
+    let Some(target) = pick_missing(
+        ctx,
+        "files",
+        "request",
+        "Ask which session for files?",
+        contactable_choices,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(paths) = typed_answer(
+        ctx,
+        "files",
+        "request",
+        "Paths to ask for (separated by spaces):",
+    )?
+    else {
+        return Ok(None);
+    };
+    parse_request_args(&format!("{target} {paths} {rest}"))
 }
 
 pub(crate) const REQUEST_NOT_A_WIRE_PATH: &str = "The access request was not sent: a path is not a wire path. Spell each path relative to that session's share root, /-separated, as mesh__list shows it or that session's own .mesh files list --effective --all prints it.";
@@ -240,13 +269,17 @@ pub(super) async fn fetch(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("files", "fetch");
-        return Ok(());
-    };
-    let Some(args) = parse_fetch_args(rest)? else {
-        MeshOutput.usage("files", "fetch");
-        return Ok(());
+    let rest = rest.unwrap_or("");
+    let args = match parse_fetch_args(rest)? {
+        Some(args) => args,
+        None if has_positional(rest, &["--if-sha256"]) => {
+            MeshOutput.usage("files", "fetch");
+            return Ok(());
+        }
+        None => match picked_fetch(ctx, rest)? {
+            Some(args) => args,
+            None => return Ok(()),
+        },
     };
     let destination = destination_hash(ctx, &args.destination)?;
     let runtime = live(ctx)?;
@@ -371,6 +404,27 @@ pub(super) async fn fetch(
         Err(err) => return Err(quoted_fetch_failure(err, &who)),
     }
     Ok(())
+}
+
+/// `.mesh files fetch` typed with no session: the session is picked and the path typed,
+/// and the line is read again with both in front. The path stays one token as typed.
+fn picked_fetch(ctx: &RequestContext, rest: &str) -> Result<Option<FetchArgs>> {
+    let Some(target) = pick_missing(
+        ctx,
+        "files",
+        "fetch",
+        "Fetch from which session?",
+        contactable_choices,
+    )?
+    else {
+        return Ok(None);
+    };
+    let Some(path) = typed_answer(ctx, "files", "fetch", "Path to fetch:")? else {
+        return Ok(None);
+    };
+    let mut tokens = vec![target, path];
+    tokens.extend(split_tokens(rest));
+    parse_fetch_tokens(tokens)
 }
 
 pub(crate) const FETCH_PROGRESS_LEAD: &str = "Fetching `";
