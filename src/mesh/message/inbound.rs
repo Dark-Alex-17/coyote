@@ -94,6 +94,10 @@ pub(crate) struct WorkRequester {
 /// admitted. Runs on a blocking thread on a link and in place on the fetch task.
 pub(crate) trait WorkInbox: Send + Sync {
     fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision;
+    /// Whether the reply `reply_id` to `task_id` is still owed, asked just before it is
+    /// sent: a terminal reply only while its task still holds it unsent, any other reply
+    /// always. Runs on a blocking thread.
+    fn reply_owed(&self, task_id: &str, reply_id: &str) -> bool;
     /// Nothing more is owed for the reply `reply_id` to `task_id`: it went out, or the
     /// store-and-forward cap withheld it. Runs on a blocking thread.
     fn reply_settled(&self, task_id: &str, reply_id: &str);

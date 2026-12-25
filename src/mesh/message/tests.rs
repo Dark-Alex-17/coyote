@@ -3827,6 +3827,10 @@ impl WorkInbox for RecordingWorkInbox {
         self.decision.clone()
     }
 
+    fn reply_owed(&self, _task_id: &str, _reply_id: &str) -> bool {
+        true
+    }
+
     fn reply_settled(&self, _task_id: &str, _reply_id: &str) {}
 }
 

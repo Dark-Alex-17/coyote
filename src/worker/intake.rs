@@ -20,7 +20,9 @@ use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey};
 use crate::mesh::work::profile::{CompiledProfile, ProfileSet};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
 use crate::mesh::work::sessions::{Evicted, OpenedSession, WorkSessions};
-use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState, TerminalOutcome};
+use crate::mesh::work::task::{
+    TaskEvent, TaskRecord, TaskState, TerminalOutcome, TerminalReply, terminal_reply_id,
+};
 use crate::utils::fs::create_private_dir_all;
 
 use anyhow::Context;
@@ -364,6 +366,16 @@ impl<R: BoxRuntime> WorkIntake<R> {
     }
 }
 
+/// The terminal reply `task_id` still holds unsent, when the queue can be read.
+fn pending_reply(queue: &WorkQueue, task_id: &str) -> Option<TerminalReply> {
+    let snapshot = queue.snapshot().ok()?;
+    snapshot
+        .records()
+        .iter()
+        .find(|record| record.id == task_id)
+        .and_then(TaskRecord::pending_reply)
+}
+
 impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
     fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision {
         let cancel = message.fields.as_ref().and_then(CancelNotice::read);
@@ -376,6 +388,12 @@ impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
         }
     }
 
+    fn reply_owed(&self, task_id: &str, reply_id: &str) -> bool {
+        reply_id != terminal_reply_id(task_id)
+            || pending_reply(&self.queue(), task_id)
+                .is_some_and(|token| token.reply_id() == reply_id)
+    }
+
     /// Only the terminal reply a task still owes is settled; the accepted reply, a reply
     /// already settled and a repeat call change nothing. The reply is marked sent and
     /// then retired as its own commits, so a crash between the two leaves it sent and
@@ -383,14 +401,9 @@ impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
     fn reply_settled(&self, task_id: &str, reply_id: &str) {
         let now = unix_secs(SystemTime::now());
         let mut queue = self.queue();
-        let owed = queue.snapshot().ok().and_then(|snapshot| {
-            snapshot
-                .records()
-                .iter()
-                .find(|record| record.id == task_id)
-                .and_then(TaskRecord::pending_reply)
-        });
-        let Some(token) = owed.filter(|token| token.reply_id() == reply_id) else {
+        let Some(token) =
+            pending_reply(&queue, task_id).filter(|token| token.reply_id() == reply_id)
+        else {
             return;
         };
         let task = token.task_id();
@@ -480,7 +493,7 @@ mod tests {
     use super::*;
     use crate::mesh::idle::IdleSink;
     use crate::mesh::limits::{RefusalReason, RefusalWindow};
-    use crate::mesh::message::{OutboundPeer, PeerSurface, PeerVia, WorkRequester};
+    use crate::mesh::message::{OutboundPeer, PeerSurface, PeerVia, ReplySender, WorkRequester};
     use crate::mesh::MeshSlot;
     use crate::mesh::request::short;
     use crate::mesh::test_support::work::{
@@ -1530,6 +1543,36 @@ mod tests {
         drop(runtime);
     }
 
+    /// Every reply id it is handed, each send succeeding.
+    #[derive(Default)]
+    struct RecordingSender {
+        sent: Mutex<Vec<String>>,
+    }
+
+    impl ReplySender for RecordingSender {
+        fn send(&self, _destination: &str, reply: OutboundPeer) -> anyhow::Result<()> {
+            self.sent.lock().unwrap().push(reply.id);
+            Ok(())
+        }
+    }
+
+    /// `carry_out` with each reply sent through `sender`.
+    fn carry_out_through(
+        slot: &MeshSlot,
+        sender: &Arc<RecordingSender>,
+        followups: Vec<(WorkRequester, Followup)>,
+    ) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        {
+            let _entered = runtime.enter();
+            for (requester, followup) in followups {
+                let sender = Arc::clone(sender) as Arc<dyn ReplySender>;
+                slot.send_work_followup_via(requester, followup, Instant::now(), sender);
+            }
+        }
+        drop(runtime);
+    }
+
     /// The replies to `tasks` the slot tried to send, read from their warns: a slot with
     /// the mesh off fails every send, after the point where a reply is owed.
     fn reply_attempts(fixture: &WorkerFixture, tasks: &[&str]) -> Vec<String> {
@@ -1722,5 +1765,58 @@ mod tests {
             intake.reply_settled(TASK, &reply);
             assert_eq!(fixture.state(TASK), accepted);
         }
+    }
+
+    #[test]
+    fn a_terminal_followup_carried_out_twice_is_sent_once() {
+        let fixture = fixture();
+        let intake = Arc::new(intake(&fixture));
+        let (slot, _idle) = worker_slot(Arc::clone(&intake));
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": UNGRANTED_PROFILE}),
+        );
+        let followup = owed(intake.route(task, fixture.origin(PeerVia::Direct)));
+        let requester = fixture.requester.requester(PeerVia::Direct);
+        let sender = Arc::new(RecordingSender::default());
+
+        carry_out_through(&slot, &sender, vec![(requester.clone(), followup.clone())]);
+        let settled = fixture.state(TASK);
+        assert!(is_tombstone(settled.clone()), "{settled:?}");
+        let file = fs::read(fixture.queue().path()).unwrap();
+
+        carry_out_through(&slot, &sender, vec![(requester, followup)]);
+        assert_eq!(*sender.sent.lock().unwrap(), [terminal_reply_id(TASK)]);
+        assert_eq!(fixture.state(TASK), settled);
+        assert_eq!(fs::read(fixture.queue().path()).unwrap(), file);
+    }
+
+    #[test]
+    fn a_stored_task_resent_after_its_terminal_reply_settled_is_not_answered_again() {
+        let fixture = fixture();
+        let intake = Arc::new(intake(&fixture));
+        let (slot, _idle) = worker_slot(Arc::clone(&intake));
+        let requester = fixture.requester.requester(PeerVia::StoreAndForward);
+        let sender = Arc::new(RecordingSender::default());
+        let refused = || {
+            fixture.task(
+                &fixture.requester,
+                TASK,
+                json!({"profile": UNGRANTED_PROFILE}),
+            )
+        };
+        let followup = owed(intake.route(refused(), fixture.origin(PeerVia::StoreAndForward)));
+        carry_out_through(&slot, &sender, vec![(requester.clone(), followup)]);
+        assert!(is_tombstone(fixture.state(TASK)));
+
+        let resent = intake.route(refused(), fixture.origin(PeerVia::StoreAndForward));
+        let IntakeDecision::Acked { followup, .. } = resent else {
+            panic!("the resend is not acknowledged: {resent:?}");
+        };
+        let again = followup.map(|followup| (requester, *followup));
+        carry_out_through(&slot, &sender, again.into_iter().collect());
+        assert_eq!(*sender.sent.lock().unwrap(), [terminal_reply_id(TASK)]);
+        assert!(is_tombstone(fixture.state(TASK)));
     }
 }

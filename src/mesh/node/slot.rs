@@ -1033,7 +1033,13 @@ impl MeshSlot {
         let via = original.via;
         self.deliver_to_inbox(original, None);
         let who = || self.who(&identity, &destination);
-        self.surface_refusal(&identity, refusal, who, RefusalPath::Filed(via));
+        self.surface_refusal(
+            &identity,
+            refusal,
+            who,
+            RefusalPath::Filed(via),
+            Instant::now(),
+        );
     }
 
     /// `record_envoy_refusal` plus the correlated reply that tells the peer why, sent
@@ -1113,12 +1119,27 @@ impl MeshSlot {
     /// fold, and by store-and-forward it goes to the requester once per identity, reason
     /// and window, on the claim an admission refusal spends: a worker runs no envoy, so
     /// nothing else spends it. A reply withheld that way is settled at once; one that is
-    /// sent is settled once the send succeeds, so one that fails stays owed.
+    /// sent is settled once the send succeeds, so one that fails stays owed. A
+    /// store-and-forward refusal whose send fails has already spent its claim, so it is
+    /// not sent again within the window. Just before the send the inbox is asked whether
+    /// the reply is still owed, so a followup carried out twice sends once.
     pub(crate) fn send_work_followup_at(
         self: Arc<Self>,
         requester: WorkRequester,
         followup: Followup,
         now: Instant,
+    ) {
+        let sender = Arc::clone(&self) as Arc<dyn ReplySender>;
+        self.send_work_followup_via(requester, followup, now, sender);
+    }
+
+    /// `send_work_followup_at` with the reply sent through `sender`.
+    pub(crate) fn send_work_followup_via(
+        &self,
+        requester: WorkRequester,
+        followup: Followup,
+        now: Instant,
+        sender: Arc<dyn ReplySender>,
     ) {
         let WorkRequester {
             identity,
@@ -1130,7 +1151,7 @@ impl MeshSlot {
             None => true,
             Some(refusal) => {
                 let who = || self.who(&identity, &destination);
-                self.surface_refusal(&identity, refusal, who, RefusalPath::Task(via));
+                self.surface_refusal(&identity, refusal, who, RefusalPath::Task(via), now);
                 via == PeerVia::Direct
                     || self
                         .limits
@@ -1148,12 +1169,20 @@ impl MeshSlot {
         let task = reply.in_reply_to.clone().unwrap_or_default();
         let inbox = self.work_inbox();
         handle.spawn_blocking(move || {
-            if owed && let Err(err) = ReplySender::send(&*self, &destination, reply) {
-                warn!(
-                    "Mesh work reply {id} to instance {dest8} could not be sent: {}",
-                    redact_hashes(&err.to_string())
-                );
-                return;
+            if owed {
+                if inbox
+                    .as_ref()
+                    .is_some_and(|inbox| !inbox.reply_owed(&task, &id))
+                {
+                    return;
+                }
+                if let Err(err) = sender.send(&destination, reply) {
+                    warn!(
+                        "Mesh work reply {id} to instance {dest8} could not be sent: {}",
+                        redact_hashes(&err.to_string())
+                    );
+                    return;
+                }
             }
             if let Some(inbox) = inbox {
                 inbox.reply_settled(&task, &id);
@@ -1199,10 +1228,9 @@ impl MeshSlot {
         refusal: &PeerRefusal,
         who: impl FnOnce() -> String,
         path: RefusalPath,
+        now: Instant,
     ) {
-        let notice = self
-            .limits
-            .note_refusal(identity, refusal.reason, Instant::now());
+        let notice = self.limits.note_refusal(identity, refusal.reason, now);
         if notice.surface || !notice.reports.is_empty() {
             self.push_peer_lines(identity, fold_lines(&who(), refusal.reason, path, &notice));
         }
@@ -2175,7 +2203,7 @@ impl PeerSurface for MeshSlot {
                     PeerVia::Direct => RefusalPath::Link,
                     PeerVia::StoreAndForward => RefusalPath::Filed(PeerVia::StoreAndForward),
                 };
-                self.surface_refusal(identity, &refusal, who, path);
+                self.surface_refusal(identity, &refusal, who, path, Instant::now());
                 if request.via == PeerVia::StoreAndForward
                     && request.in_reply_to.is_none()
                     && self
