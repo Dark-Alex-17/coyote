@@ -684,8 +684,8 @@ impl InboundRecord {
         }
     }
 
-    /// `fixture` filed as a proposal under `id`, from `identity` at `destination`,
-    /// carrying an untitled steer with no step taken.
+    /// A proposal record from `identity` at `destination` under `id`, carrying an
+    /// untitled steer with no step taken.
     pub(crate) fn steer_fixture(identity: &str, destination: &str, id: &str) -> InboundRecord {
         let proposal = SteerProposal {
             title: None,
