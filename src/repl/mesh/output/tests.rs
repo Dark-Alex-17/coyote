@@ -22,6 +22,18 @@ fn no_terminal_and_no_flag_is_an_error_naming_the_flag() {
 }
 
 #[test]
+fn no_terminal_without_a_flag_is_an_error_naming_no_flag() {
+    let err = confirm_without_flag_with("Go?", false, |_| Some(true))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("--"), "{err}");
+    assert!(err.contains("not a terminal"), "{err}");
+    assert!(err.starts_with("Go?"), "{err}");
+    assert!(confirm_without_flag_with("Go?", true, |_| Some(true)).unwrap());
+    assert!(!confirm_without_flag_with("Go?", true, |_| None).unwrap());
+}
+
+#[test]
 fn a_terminal_answer_is_taken_as_given() {
     assert!(confirm_or_flag_with("Go?", "--yes", false, true, |_| Some(true)).unwrap());
     assert!(!confirm_or_flag_with("Go?", "--yes", false, true, |_| Some(false)).unwrap());

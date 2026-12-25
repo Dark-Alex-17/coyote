@@ -67,12 +67,14 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
     let current = mesh_block::current(&original)?;
     let now = mesh_setup::effective(&current)?;
 
-    let Some(answers) = ask_answers(ctx.prompter.as_ref(), &now)? else {
-        // Without a terminal the first question has printed the usage instead.
-        if can_ask() {
+    let answers = match ask_answers(ctx.prompter.as_ref(), &now)? {
+        Asked::Answered(answers) => answers,
+        // The first question has printed the usage instead.
+        Asked::NoTerminal => return Ok(()),
+        Asked::Cancelled => {
             out_text(NOTHING_CHANGED);
+            return Ok(());
         }
-        return Ok(());
     };
     let service = service_seen(ctx, &answers.rnsd).await;
     let plan = mesh_setup::plan(
@@ -91,13 +93,7 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
     // hint rewrite could take for commands.
     let preview = render_changes(&plan.changes);
     out_path_text(&preview);
-    if !confirm_preview_or_flag(
-        ctx.prompter.as_ref(),
-        &preview,
-        CONFIRM_QUESTION,
-        "--yes",
-        false,
-    )? {
+    if !confirm_preview(ctx.prompter.as_ref(), &preview, CONFIRM_QUESTION)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
@@ -107,30 +103,46 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
     Ok(())
 }
 
-/// The answers in question order; `None` once any question is closed with Esc.
-fn ask_answers(prompter: &dyn Prompter, now: &MeshConfig) -> Result<Option<SetupAnswers>> {
+enum Asked {
+    Answered(SetupAnswers),
+    NoTerminal,
+    Cancelled,
+}
+
+/// Why a question gave no answer: with no terminal the first one prints the usage and
+/// asks nothing, otherwise the human closed it with Esc.
+fn unanswered() -> Asked {
+    if can_ask() {
+        Asked::Cancelled
+    } else {
+        Asked::NoTerminal
+    }
+}
+
+/// The answers in question order, until a question goes unanswered.
+fn ask_answers(prompter: &dyn Prompter, now: &MeshConfig) -> Result<Asked> {
     let Some(display_name) =
         ask_name(prompter, DISPLAY_NAME_QUESTION, now.display_name.as_deref())?
     else {
-        return Ok(None);
+        return Ok(unanswered());
     };
     let Some(person_name) = ask_name(prompter, PERSON_NAME_QUESTION, now.person_name.as_deref())?
     else {
-        return Ok(None);
+        return Ok(unanswered());
     };
     let Some(rnsd) = ask_service(prompter, &now.rnsd)? else {
-        return Ok(None);
+        return Ok(unanswered());
     };
     let Some(join_at_startup) = ask_join(prompter, now.enabled)? else {
-        return Ok(None);
+        return Ok(unanswered());
     };
     let Some(brief) = ask_brief(prompter, now.brief)? else {
-        return Ok(None);
+        return Ok(unanswered());
     };
     let Some(mailbox_server) = ask_mailbox(prompter, &now.propagation_nodes)? else {
-        return Ok(None);
+        return Ok(unanswered());
     };
-    Ok(Some(SetupAnswers {
+    Ok(Asked::Answered(SetupAnswers {
         display_name,
         person_name,
         rnsd,
@@ -209,11 +221,7 @@ enum ServiceChoice {
 
 fn ask_service(prompter: &dyn Prompter, now: &MeshRnsd) -> Result<Option<MeshRnsd>> {
     let configured = *now != MeshRnsd::default();
-    let shown = match (configured, now.port) {
-        (false, _) => DEFAULT_SERVICE.to_string(),
-        (true, Some(port)) => format!("{}:{port}", now.instance()),
-        (true, None) => now.instance().to_string(),
-    };
+    let shown = service_text(now);
     let mut choices = Vec::new();
     if configured {
         choices.push((ServiceChoice::Keep, format!("Keep \"{shown}\"")));
@@ -235,6 +243,20 @@ fn ask_service(prompter: &dyn Prompter, now: &MeshRnsd) -> Result<Option<MeshRns
         ServiceChoice::Default => Ok(Some(MeshRnsd::default())),
         ServiceChoice::Named => ask_instance(prompter, &shown),
         ServiceChoice::Tcp => ask_port(prompter, &shown),
+    }
+}
+
+fn service_text(rnsd: &MeshRnsd) -> String {
+    let name = rnsd
+        .instance
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (name, rnsd.port) {
+        (Some(name), Some(port)) => format!("{name} on port {port}"),
+        (None, Some(port)) => format!("port {port}"),
+        (Some(name), None) => name.to_string(),
+        (None, None) => DEFAULT_SERVICE.to_string(),
     }
 }
 
@@ -487,7 +509,7 @@ clients:
                 &[Some(" Ada's laptop "), Some("Ada")],
                 &[
                     selected(TYPE_A_NEW_NAME),
-                    keep(&format!("default:{port}")),
+                    keep(&format!("port {port}")),
                     selected("Yes"),
                     selected(BRIEF_OPTIONS[1].1),
                     keep_list(0),
@@ -557,12 +579,13 @@ clients:
         assert_eq!(
             requests[3].options,
             [
-                format!("Keep \"default:{port}\""),
+                format!("Keep \"port {port}\""),
                 DEFAULT_SERVICE.to_string(),
                 NAMED_SERVICE.to_string(),
                 TCP_SERVICE.to_string(),
             ]
         );
+        assert_eq!(requests[3].help, Some(format!("Now: port {port}")));
         assert_eq!(requests[4].options, ["No", "Yes"]);
         assert_eq!(requests[5].options[0], BRIEF_OPTIONS[0].1);
         let confirm = requests.last().unwrap();
@@ -637,7 +660,7 @@ clients:
                 &[false],
                 &[Some("Ada"), Some("")],
                 &[
-                    keep(&format!("default:{port}")),
+                    keep(&format!("port {port}")),
                     selected("No"),
                     selected(BRIEF_OPTIONS[0].1),
                     keep_list(0),
@@ -686,7 +709,7 @@ clients:
                 &[Some("  ")],
                 &[
                     keep("old"),
-                    keep(&format!("default:{port}")),
+                    keep(&format!("port {port}")),
                     selected("Yes"),
                     selected(BRIEF_OPTIONS[0].1),
                     keep_list(1),
@@ -861,6 +884,25 @@ clients:
                 format!("  {}", mesh_setup::INSTALL_COMMAND_WINDOWS),
             ]
         );
+    }
+
+    #[test]
+    fn the_mesh_service_is_named_by_its_name_and_port() {
+        let rnsd = |instance: Option<&str>, port: Option<u16>| MeshRnsd {
+            instance: instance.map(str::to_string),
+            port,
+        };
+        for (instance, port, shown) in [
+            (None, Some(4242), "port 4242"),
+            (Some("work"), Some(4242), "work on port 4242"),
+            (Some("work"), None, "work"),
+            (None, None, DEFAULT_SERVICE),
+            (Some(" "), None, DEFAULT_SERVICE),
+        ] {
+            let text = service_text(&rnsd(instance, port));
+            assert_eq!(text, shown);
+            assert_glossary(&text);
+        }
     }
 
     #[test]

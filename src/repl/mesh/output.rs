@@ -48,11 +48,31 @@ pub(super) fn confirm_preview_or_flag(
     confirm_or_flag_showing(prompter, question, Some(preview), flag, flag_given)
 }
 
+/// `confirm_preview_or_flag` for a verb that takes no confirming flag: with no terminal
+/// on stdin the error names none.
+pub(super) fn confirm_preview(
+    prompter: &dyn Prompter,
+    preview: &str,
+    question: &str,
+) -> Result<bool> {
+    confirm_showing(prompter, question, Some(preview), None, false)
+}
+
 pub(super) fn confirm_or_flag_showing(
     prompter: &dyn Prompter,
     question: &str,
     preview: Option<&str>,
     flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    confirm_showing(prompter, question, preview, Some(flag), flag_given)
+}
+
+fn confirm_showing(
+    prompter: &dyn Prompter,
+    question: &str,
+    preview: Option<&str>,
+    flag: Option<&str>,
     flag_given: bool,
 ) -> Result<bool> {
     #[cfg(test)]
@@ -67,7 +87,7 @@ pub(super) fn confirm_or_flag_showing(
         return Ok(answer.unwrap_or_else(|err| {
             // The question can carry a peer's name, which mesh log lines never do.
             debug!(
-                "mesh confirmation for {flag} read as no: {}",
+                "mesh confirmation read as no: {}",
                 redact_hashes(&format!("{err:#}"))
             );
             false
@@ -76,10 +96,10 @@ pub(super) fn confirm_or_flag_showing(
     confirm_on_terminal(question, flag, flag_given)
 }
 
-fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+fn confirm_on_terminal(question: &str, flag: Option<&str>, flag_given: bool) -> Result<bool> {
     // A test never opens a prompt on the terminal it was started from.
     let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
-    confirm_or_flag_with(question, flag, flag_given, stdin_is_tty, |question| {
+    let ask = |question: &str| {
         let req = PromptRequest {
             default: Some(serde_json::json!(false)),
             ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
@@ -88,7 +108,11 @@ fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<b
             Some(PromptAnswer::Confirmed(yes)) => Some(yes),
             _ => None,
         }
-    })
+    };
+    match flag {
+        Some(flag) => confirm_or_flag_with(question, flag, flag_given, stdin_is_tty, ask),
+        None => confirm_without_flag_with(question, stdin_is_tty, ask),
+    }
 }
 
 /// The prompter a `.mesh` question is drawn by when the full-screen UI does not take it,
@@ -129,6 +153,17 @@ pub(crate) fn confirm_or_flag_with(
         bail!(
             "{question} Standard input is not a terminal, so there is no prompt to answer; pass {flag} to confirm."
         );
+    }
+    Ok(prompt(question).unwrap_or(false))
+}
+
+pub(super) fn confirm_without_flag_with(
+    question: &str,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(&str) -> Option<bool>,
+) -> Result<bool> {
+    if !stdin_is_tty {
+        bail!("{question} Standard input is not a terminal, so there is no prompt to answer.");
     }
     Ok(prompt(question).unwrap_or(false))
 }
