@@ -39,11 +39,12 @@ const DISMISS: usize = 2;
 const CHOICE_WIDTH: u16 = 78;
 /// The question's lines past the borders, the blanks inside them and the bar.
 const BODY_WIDTH: usize = 72;
-/// The question as the write box names it, cut to one row of its value column.
-const ANSWERING_WIDTH: usize = 48;
+/// The write box's To and Answering values, cut to one row of their column.
+const VALUE_WIDTH: usize = 48;
 /// The label column of the write box's To and Answering rows. They are
 /// notes rather than locked fields because a form in a box puts a blank row
-/// after every input, and the two rows read as one block over the answer.
+/// after every input, and the two rows read as one block over the answer;
+/// as notes, their values draw faded with their labels.
 const HEADER_LABEL_WIDTH: usize = 14;
 const BAR: &str = "▌ "; // debris-exempt: the bar is drawn
 const ANSWER_LINE: &str = ".mesh envoy answer";
@@ -272,10 +273,11 @@ fn write_box(target: &Target<'_>) -> OpenModal {
     };
     let answering = cut(
         &format!("{}: {}", printable(question.id), printable(question.text)),
-        ANSWERING_WIDTH,
+        VALUE_WIDTH,
     );
+    let asker = cut(&question.asker(), VALUE_WIDTH);
     let mut fields = vec![
-        Field::note(&format!("{TO:<HEADER_LABEL_WIDTH$}{}", question.asker())),
+        Field::note(&format!("{TO:<HEADER_LABEL_WIDTH$}{asker}")),
         Field::note(&format!("{ANSWERING:<HEADER_LABEL_WIDTH$}{answering}")),
         Field::note(""),
         Field::lines(YOUR_ANSWER, "").required(),
@@ -651,6 +653,33 @@ mod tests {
         let outcome = state.on_key(PopupKey::Text(ctrl_s()), &CX);
         assert!(matches!(outcome, PopupOutcome::None));
         assert!(written_text(state).is_some());
+    }
+
+    #[test]
+    fn a_long_asker_stays_on_the_to_row() {
+        let long = "ephemeris-".repeat(10);
+        let view = fixtures::view_with(|view| {
+            for session in view
+                .people
+                .iter_mut()
+                .flat_map(|person| &mut person.sessions)
+            {
+                if session.name == "ephemeris" {
+                    session.name = long.clone();
+                }
+            }
+        });
+        let mut harness = open_on(120, 36, view);
+        select(state_of(&mut harness), &question());
+        press(&mut harness, KeyCode::Char('a'));
+        press(&mut harness, KeyCode::Enter);
+        let screen = harness.draw();
+        let rows: Vec<&str> = screen.lines().collect();
+        let to = rows
+            .iter()
+            .position(|row| row.contains(&format!("│ {TO:<HEADER_LABEL_WIDTH$}ephemeris")))
+            .unwrap_or_else(|| panic!("{screen}"));
+        assert!(rows[to + 1].contains(ANSWERING), "{screen}");
     }
 
     #[test]
