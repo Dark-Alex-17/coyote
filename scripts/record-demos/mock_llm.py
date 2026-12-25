@@ -26,6 +26,11 @@ with "repeat": true stays available after use. `delay_ms` holds the answer
 back before the first byte, and `pace_ms` (default 20) spaces the word-sized
 chunks of a streamed text reply.
 
+A reply with a `capture` regex fits only a request where the regex is found
+in the text of some message, and `{captured}` in its tool-call arguments is
+replaced with what the regex matched. That lets a scripted tool call pass on
+a value the run made up, such as the handle of a steer.
+
 The log gets a `request` and a `reply` line per chat request. A request no
 reply fits is answered with a fixed fallback text and logged as
 `reply <FALLBACK>`, and on SIGTERM every reply that was never used is logged
@@ -79,14 +84,27 @@ class Scenario:
         if role != "tool":
             text = content_text(last_with_role(messages, "user").get("content"))
         key = "match_tool" if role == "tool" else "match"
+        everything = "\n".join(content_text(message.get("content")) for message in messages)
         with self.lock:
             for i, reply in enumerate(self.replies):
                 if self.available(i) and key in reply and reply[key] in text:
-                    return self.take(i)
+                    captured = self.captured(reply, everything)
+                    if captured is not None:
+                        return self.take(i), captured
             for i, reply in enumerate(self.replies):
                 if self.available(i) and "match" not in reply and "match_tool" not in reply:
-                    return self.take(i)
-        return None
+                    captured = self.captured(reply, everything)
+                    if captured is not None:
+                        return self.take(i), captured
+        return None, None
+
+    @staticmethod
+    def captured(reply, text):
+        """What the reply's `capture` regex matched in `text`, "" without one, None when it finds nothing."""
+        if "capture" not in reply:
+            return ""
+        found = re.search(reply["capture"], text)
+        return found.group(0) if found else None
 
     def available(self, i):
         return not self.used[i] or self.replies[i].get("repeat")
@@ -100,12 +118,14 @@ class Scenario:
         with self.lock:
             return [reply for reply, used in zip(self.replies, self.used) if not used]
 
-    def tool_calls(self, reply):
+    def tool_calls(self, reply, captured=""):
         calls = []
         for call in reply.get("tool_calls", []):
             arguments = call.get("arguments", {})
             if not isinstance(arguments, str):
                 arguments = json.dumps(arguments)
+            # The arguments are JSON, so the value goes in escaped as a JSON string's insides.
+            arguments = arguments.replace("{captured}", json.dumps(captured)[1:-1])
             with self.lock:
                 call_id = f"call_{next(self.call_ids)}"
             calls.append(
@@ -196,12 +216,12 @@ class Handler(BaseHTTPRequestHandler):
         if embeddings:
             self.send_embeddings(body)
             return
-        reply = self.scenario.pick(body.get("messages", []))
+        reply, captured = self.scenario.pick(body.get("messages", []))
         self.log_body(body, reply)
         if reply is None:
             reply = {"text": FALLBACK_TEXT}
         time.sleep(reply.get("delay_ms", 0) / 1000)
-        calls = self.scenario.tool_calls(reply)
+        calls = self.scenario.tool_calls(reply, captured or "")
         if body.get("stream") is True:
             self.send_stream(reply, calls)
         else:

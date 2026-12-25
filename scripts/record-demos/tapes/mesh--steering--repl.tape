@@ -18,12 +18,6 @@ Type "y"
 Sleep 500ms
 Enter
 Wait+Screen /Granted you steering/
-Wait+Screen /asks:/
-Sleep 3s
-Type ".mesh envoy questions"
-Sleep 500ms
-Enter
-Wait+Screen /Waiting for YOU \(1\)/
 Sleep 3s
 
 Hide
@@ -32,18 +26,26 @@ Sleep 1s
 Show
 
 Sleep 500ms
-Type ".mesh envoy answer "
-Tab
-Sleep 500ms
-Type ` "Yes, go ahead."`
+Type ".mesh steering autonomous on"
 Sleep 500ms
 Enter
-Wait+Screen /Answered /
-Sleep 3s
+Wait+Screen /Autonomous turns are on/
+Wait+Screen /Steer from/
+Wait+Screen /go ahead with the shared fixtures\./
+Wait+Screen /your model answered/
+Wait+Screen /steered this session/
+Sleep 4s
+
+Hide
+Ctrl+L
+Sleep 1s
+Show
+
+Sleep 500ms
 Type ".mesh steering log"
 Sleep 500ms
 Enter
-Wait+Screen /answered by you/
+Wait+Screen /answered by your model/
 Sleep 4s
 
 Hide
