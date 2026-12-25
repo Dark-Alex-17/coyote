@@ -985,8 +985,13 @@ async fn two_answers_to_one_steer_arriving_together_send_the_asker_one_reply() {
     let refused = answer_as_model!(owner, &owner_first.id, "model words");
     assert_eq!(refused["status"], "error", "{refused}");
 
-    // Every send above was made before its closer returned; one more proposal heard
-    // after them puts any late second reply ahead of it on node B's link.
+    // A losing closer is refused at `close_inbound`, before it sends anything, and the
+    // winner's `send_peer_lending_reference` returns only on node B's acknowledgement,
+    // which the recorder gives after filing the reply. So once every closer above has
+    // returned and its reply is heard, no second reply is still in flight.
+    for ask in [&raced, &model_first, &owner_first] {
+        owner.answered(&ask.id).await;
+    }
     owner.propose("settling-probe").await;
     for ask in [&raced, &model_first, &owner_first] {
         let answers = owner.replies_with(&ask.id, Disposition::Answered);

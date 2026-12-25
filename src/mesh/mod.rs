@@ -330,10 +330,11 @@ mod tests {
             (knock_tag, never),
         ];
         let mut hits = Vec::new();
+        let (_, shared_steering_files) = steering_scan_files();
         for path in &sources {
-            // A file shared with the rest of the program is held to this at its production
-            // code only: its tests may name the program's own config directory.
-            let lines: Vec<String> = if literal_markers(path).is_some() {
+            // A steering file shared with the rest of the program is held to this at its
+            // production code only: its tests may name the program's own config directory.
+            let lines: Vec<String> = if shared_steering_files.contains(path) {
                 production_code(path)
             } else {
                 fs::read_to_string(path)
@@ -601,6 +602,9 @@ mod tests {
     /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl/mesh
     /// hosts the completion helpers among sinks the redaction rule does not govern, and
     /// the steering code outside src/mesh lives in files shared with the rest of a turn.
+    /// In those four steering files only log invocations whose literal says `steer` or
+    /// `Steer` are read, so a proposal logged under a literal without that word is not
+    /// caught there.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
         let completion_file = Path::new("repl").join("mesh").join("completion.rs");
         let steering: &'static [&'static str] = &["steer", "Steer"];
