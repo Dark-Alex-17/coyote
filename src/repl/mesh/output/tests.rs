@@ -22,6 +22,18 @@ fn no_terminal_and_no_flag_is_an_error_naming_the_flag() {
 }
 
 #[test]
+fn no_terminal_without_a_flag_is_an_error_naming_no_flag() {
+    let err = confirm_without_flag_with("Go?", false, |_| Some(true))
+        .unwrap_err()
+        .to_string();
+    assert!(!err.contains("--"), "{err}");
+    assert!(err.contains("not a terminal"), "{err}");
+    assert!(err.starts_with("Go?"), "{err}");
+    assert!(confirm_without_flag_with("Go?", true, |_| Some(true)).unwrap());
+    assert!(!confirm_without_flag_with("Go?", true, |_| None).unwrap());
+}
+
+#[test]
 fn a_terminal_answer_is_taken_as_given() {
     assert!(confirm_or_flag_with("Go?", "--yes", false, true, |_| Some(true)).unwrap());
     assert!(!confirm_or_flag_with("Go?", "--yes", false, true, |_| Some(false)).unwrap());
@@ -316,6 +328,132 @@ fn under_the_tui_the_prompter_asks_the_pick() {
     let failing = ScriptedPrompter::failing("the terminal went away");
     let err = pick_one(&failing, access_trust_pick()).unwrap_err();
     assert_eq!(err.to_string(), "the terminal went away");
+}
+
+fn access_trust_typed() -> Typed<'static> {
+    Typed {
+        group: "access",
+        verb: "trust",
+        question: "Which peer?",
+        help: Some("Esc leaves it".to_string()),
+    }
+}
+
+#[test]
+fn the_typed_core_hands_back_the_text_as_typed() {
+    use crate::prompt::{PromptAnswer, PromptCancelled};
+    let typed =
+        |answer: PromptAnswer| type_one_with(access_trust_typed(), true, move |_| Ok(answer));
+    assert_eq!(
+        typed(PromptAnswer::Text(" bravo ".to_string())).unwrap(),
+        Some(" bravo ".to_string())
+    );
+    assert_eq!(
+        typed(PromptAnswer::Text(String::new())).unwrap(),
+        Some(String::new())
+    );
+    assert_eq!(typed(PromptAnswer::Cancelled).unwrap(), None);
+    let err = typed(PromptAnswer::Interrupted).unwrap_err();
+    assert!(PromptCancelled::interrupted(&err), "{err}");
+    let err = type_one_with(access_trust_typed(), true, |_| {
+        Err(anyhow::anyhow!("the terminal went away"))
+    })
+    .unwrap_err();
+    assert_eq!(err.to_string(), "the terminal went away");
+}
+
+#[test]
+#[serial_test::serial]
+fn the_typed_core_prints_the_usage_without_a_terminal() {
+    let expected = access_trust_usage();
+    let _cap = capture::install();
+    let typed = type_one_with(access_trust_typed(), false, |_| {
+        panic!("the prompt must not run")
+    })
+    .unwrap();
+    assert_eq!(typed, None);
+    assert_eq!(capture::stdout_lines(), expected);
+}
+
+#[test]
+#[serial_test::serial]
+fn a_scripted_terminal_asks_the_typed_question_as_an_input() {
+    use crate::prompt::PromptAction;
+    let _script = prompt_script::install_answers(&[], &[Some("alpha"), None], &[]);
+    let scripted = crate::prompt::ScriptedPrompter::refusing();
+    assert_eq!(
+        type_one(&scripted, access_trust_typed()).unwrap(),
+        Some("alpha".to_string())
+    );
+    assert_eq!(type_one(&scripted, access_trust_typed()).unwrap(), None);
+    assert!(scripted.requests().is_empty());
+    let [req, _] = prompt_script::requests().try_into().unwrap();
+    assert_eq!(req.action, PromptAction::Input);
+    assert_eq!(req.question, "Which peer?");
+    assert_eq!(req.help.as_deref(), Some("Esc leaves it"));
+}
+
+#[test]
+#[serial_test::serial]
+fn a_scripted_non_terminal_typed_question_prints_the_usage_without_asking() {
+    let expected = access_trust_usage();
+    let _script = prompt_script::install_non_interactive();
+    let _cap = capture::install();
+    let scripted = crate::prompt::ScriptedPrompter::refusing();
+    assert_eq!(type_one(&scripted, access_trust_typed()).unwrap(), None);
+    assert_eq!(prompt_script::prompts_asked(), 0);
+    assert!(scripted.requests().is_empty());
+    assert_eq!(capture::stdout_lines(), expected);
+}
+
+#[test]
+#[serial_test::serial]
+fn under_the_tui_the_prompter_asks_the_typed_question() {
+    use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
+    let _tui_on = crate::tui::OwnerGuard::tui_for_test();
+    for (answer, typed) in [
+        (
+            PromptAnswer::Text("bravo".to_string()),
+            Some("bravo".to_string()),
+        ),
+        (PromptAnswer::Cancelled, None),
+    ] {
+        let scripted = ScriptedPrompter::new(vec![answer.clone()]);
+        assert_eq!(
+            type_one(&scripted, access_trust_typed()).unwrap(),
+            typed,
+            "{answer:?}"
+        );
+        let [req] = scripted.requests().try_into().unwrap();
+        assert_eq!(req.action, PromptAction::Input);
+        assert_eq!(req.question, "Which peer?");
+        assert_eq!(req.help.as_deref(), Some("Esc leaves it"));
+    }
+}
+
+/// One script answers a verb that asks a select, a text prompt and a confirm in turn.
+#[test]
+#[serial_test::serial]
+fn one_script_answers_every_kind_of_question() {
+    use crate::prompt::PromptAnswer;
+    let _script = prompt_script::install_answers(
+        &[true],
+        &[Some("typed")],
+        &[PromptAnswer::Selected("bravo".to_string())],
+    );
+    let scripted = crate::prompt::ScriptedPrompter::refusing();
+    assert_eq!(
+        pick_one(&scripted, access_trust_pick()).unwrap().as_deref(),
+        Some("bravo")
+    );
+    assert_eq!(
+        type_one(&scripted, access_trust_typed())
+            .unwrap()
+            .as_deref(),
+        Some("typed")
+    );
+    assert!(confirm_or_flag(&scripted, "Go?", "--yes", false).unwrap());
+    assert_eq!(prompt_script::prompts_asked(), 3);
 }
 
 #[test]

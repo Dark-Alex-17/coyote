@@ -59,10 +59,6 @@ mod routes;
 pub(crate) mod schema;
 mod sent_threads;
 mod session_directory;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the mesh setup wizard will call it")
-)]
 pub(crate) mod setup;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
