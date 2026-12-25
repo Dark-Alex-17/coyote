@@ -1,12 +1,13 @@
 //! The hidden `--worker-run` branch point: a coyote started with these arguments runs one
 //! stage of a work task instead of the interactive client.
 
+mod exec;
 mod launch;
 pub(crate) mod protocol;
 
 pub(crate) use protocol::is_worker_flag;
 
-use anyhow::{Result, bail};
+use anyhow::Result;
 use protocol::{PROTOCOL_VERSION, WorkerRunInvocation};
 use std::ffi::OsString;
 
@@ -49,15 +50,14 @@ pub(crate) fn split_worker_run_args(args: &[OsString]) -> Result<Option<WorkerRu
     )
 }
 
-/// Runs the selected stage and returns the line it prints on stdout. The probe prints
-/// the protocol version alone, for the host to compare with its own.
-pub(crate) fn run(invocation: &WorkerRunInvocation) -> Result<String> {
+/// Runs the selected stage and returns the line it prints on stdout, empty for none.
+/// The probe prints the protocol version alone, for the host to compare with its own;
+/// exec prints nothing and leaves its outcome in a file.
+pub(crate) async fn run(invocation: &WorkerRunInvocation) -> Result<String> {
     match invocation {
         WorkerRunInvocation::Probe => Ok(PROTOCOL_VERSION.to_string()),
         WorkerRunInvocation::Launch(run) => launch::run(run),
-        WorkerRunInvocation::Exec(_) => {
-            bail!("This build of coyote cannot run the exec stage of a worker run.")
-        }
+        WorkerRunInvocation::Exec(run) => exec::run(run).await.map(|()| String::new()),
     }
 }
 
@@ -162,26 +162,18 @@ mod tests {
         }
     }
 
-    #[test]
-    fn the_probe_prints_the_protocol_version_alone() {
+    #[tokio::test]
+    async fn the_probe_prints_the_protocol_version_alone() {
         assert_eq!(
-            run(&invocation(WorkerRunStage::Probe)).unwrap(),
+            run(&invocation(WorkerRunStage::Probe)).await.unwrap(),
             PROTOCOL_VERSION.to_string()
         );
     }
 
-    #[test]
-    fn exec_is_refused_by_name_in_this_build() {
-        let err = run(&invocation(WorkerRunStage::Exec))
-            .unwrap_err()
-            .to_string();
-        assert!(err.contains("cannot run the exec stage"), "{err}");
-    }
-
-    /// Launch is left out of the run: it would read this process's stdin and write run
-    /// state into its cwd. `launch` covers it with a session dir of its own.
-    #[test]
-    fn a_queued_child_argv_reaches_the_arm_of_its_stage() {
+    /// Launch and exec are left out of the run: they would read this process's stdin and
+    /// write run state into its cwd. `launch`, `exec` and the binary suite cover them.
+    #[tokio::test]
+    async fn a_queued_child_argv_reaches_the_arm_of_its_stage() {
         for stage in STAGES {
             let args = [
                 os(&["--headless", "--runs-child-of", "3"]),
@@ -190,15 +182,8 @@ mod tests {
             .concat();
             let claimed = split_worker_run_args(&args).unwrap().unwrap();
             assert_eq!(claimed.invocation.stage(), stage);
-            match claimed.invocation {
-                WorkerRunInvocation::Probe => assert_eq!(run(&claimed.invocation).unwrap(), "1"),
-                WorkerRunInvocation::Exec(_) => assert!(
-                    run(&claimed.invocation)
-                        .unwrap_err()
-                        .to_string()
-                        .contains("the exec stage")
-                ),
-                WorkerRunInvocation::Launch(_) => {}
+            if claimed.invocation == WorkerRunInvocation::Probe {
+                assert_eq!(run(&claimed.invocation).await.unwrap(), "1");
             }
         }
     }

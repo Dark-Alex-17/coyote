@@ -13,6 +13,7 @@ use crate::mesh::{
 };
 use crate::sandbox::{bail_if_nested, ensure_sbx_installed};
 use crate::utils::fs::{ExclusiveLock, create_private_dir_all};
+use crate::utils::worker_run_exec;
 use anyhow::{Context, Result, bail};
 use std::future::Future;
 use std::path::Path;
@@ -121,13 +122,17 @@ fn check_startup(
 }
 
 /// Starts the node on a session that lives only in memory and installs it in `slot`.
-/// The slot's hook handle goes to the node, as the REPL's join passes it.
+/// The slot's hook handle goes to the node, as the REPL's join passes it. A worker-run
+/// exec process keeps off the mesh, so it is refused here before anything starts.
 async fn start(
     slot: &Arc<MeshSlot>,
     config: &MeshConfig,
     function_calling_support: bool,
     paths: MeshPaths,
 ) -> Result<Arc<MeshRuntime>> {
+    if worker_run_exec() {
+        bail!("A worker run's exec stage never starts a mesh node");
+    }
     let mut session = Session::default();
     let runtime = MeshRuntime::start(
         config,
@@ -203,12 +208,14 @@ impl StopSignals {
 mod tests {
     use super::*;
     use crate::config::mesh_config::ProfileConfig;
+    use crate::function::user_interaction::WorkerRunGuard;
     use crate::mesh::message::PeerKind;
     use crate::mesh::test_support::{
         TempDir, loopback_relay, mesh_paths, peer_message, rnsd_config,
     };
     use crate::supervisor::mailbox::EnvelopePayload;
     use indexmap::IndexMap;
+    use serial_test::serial;
     use tokio::sync::oneshot;
 
     fn enabled(profiles: Vec<ProfileConfig>) -> WorkerConfig {
@@ -457,6 +464,24 @@ mod tests {
             .await
             .unwrap();
         (slot, tmp, relay)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_exec_process_never_starts_the_node() {
+        let _worker = WorkerRunGuard::set(true);
+        let tmp = TempDir::new("worker-exec-no-node");
+        let slot = Arc::new(MeshSlot::default());
+
+        let Err(error) = start(&slot, &MeshConfig::default(), true, mesh_paths(&tmp)).await else {
+            panic!("a worker-run exec process started a mesh node");
+        };
+
+        assert!(
+            error.to_string().contains("never starts a mesh node"),
+            "{error:#}"
+        );
+        assert!(slot.get().is_none());
     }
 
     #[tokio::test]

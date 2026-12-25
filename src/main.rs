@@ -159,7 +159,10 @@ async fn async_main() -> Result<()> {
         ) {
             setup_logger(true)?;
         }
-        println!("{}", worker_run::run(&worker_run.invocation)?);
+        let line = worker_run::run(&worker_run.invocation).await?;
+        if !line.is_empty() {
+            println!("{line}");
+        }
         return Ok(());
     }
     CompleteEnv::with_factory(Cli::command).complete();
