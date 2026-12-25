@@ -2467,7 +2467,7 @@ mod tests {
         };
         let flags = ["--user", "--session", "--expires ", "--uses ", "--label "];
 
-        let mut bare = vec!["create ", "list ", "cancel "];
+        let mut bare = vec!["create ", "list ", "cancel ", "accept "];
         bare.extend(flags);
         assert_eq!(values(&["invite", ""]), bare);
         assert_eq!(values(&["invite", "create", ""]), flags);
@@ -2484,6 +2484,7 @@ mod tests {
         assert!(values(&["invite", "--uses", ""]).is_empty());
         assert!(values(&["invite", "create", "--label", ""]).is_empty());
         assert!(values(&["invite", "cancel", ""]).is_empty());
+        assert!(values(&["invite", "accept", ""]).is_empty());
         assert!(values(&["invite", "list", ""]).is_empty());
         assert!(
             values(&["people", "--yes", ""]).is_empty(),

@@ -355,10 +355,6 @@ impl ReplyCode {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "until the mesh invite accept command decodes it")
-    )]
     pub(crate) fn decode(text: &str) -> Result<Self, CodeError> {
         let (session_address, token) = decode(CodeKind::Reply, text)?;
         Ok(Self::new(session_address, token))
@@ -424,10 +420,6 @@ impl fmt::Display for AcceptRefusal {
 /// accepts of a last use cannot both trust; a trust that fails spends nothing and its
 /// error comes back unchanged. A trust that succeeds stands even when the invite file
 /// cannot then be written: the error comes back and no use is spent.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "until the mesh invite accept command calls it")
-)]
 pub(crate) fn accept_reply(
     invites: &InviteStore,
     trust: &TrustStore,
