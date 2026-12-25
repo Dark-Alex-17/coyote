@@ -1,13 +1,16 @@
 use super::*;
 use crate::config::ExitedSession;
+use crate::hooks::{HookDef, HooksMap, test_sink};
 #[cfg(unix)]
 use crate::testing::{capture_stdout_and_stderr, read_all};
+use crate::tui::cells::RewindBarrier;
 #[cfg(unix)]
 use crate::tui::lend::remember_tty;
 use crate::tui::run_loop::{
-    AfterTurn, ImmediateCommands, Join, TYPEAHEAD_LIMIT, Task, cancel_command, editor_can_open,
-    editor_waits_notice, finish_turn, flush_typeahead, join_unattended, purge_turn_queue,
-    queue_or_hold_back, quit_abort, restore_held_back, saved_session_line, unqueue_held,
+    AfterTurn, ImmediateCommands, Join, TYPEAHEAD_LIMIT, Task, TurnLine, TurnOrigin,
+    cancel_command, editor_can_open, editor_waits_notice, finish_turn, flush_typeahead,
+    join_unattended, purge_turn_queue, queue_or_hold_back, quit_abort, restore_held_back,
+    saved_session_line, start_turn, unqueue_held,
 };
 #[cfg(unix)]
 use crate::tui::run_loop::{Termination, edit_in_editor};
@@ -26,7 +29,7 @@ async fn purging_the_turn_queue_takes_only_the_users_lines() {
     ));
     let task = Some(Task::Turn {
         handle: tokio::spawn(std::future::pending()),
-        command: false,
+        origin: TurnOrigin::Composer { command: false },
         queue: Arc::clone(&queue),
     });
     purge_turn_queue(&task);
@@ -564,7 +567,7 @@ fn lines_held_back_by_esc_run_next_in_the_order_typed() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -629,7 +632,7 @@ fn alt_up_after_esc_takes_the_line_back_and_the_older_one_still_runs_next() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -663,7 +666,7 @@ fn a_finished_turn_hands_its_settings_to_the_next_held_line() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -692,7 +695,7 @@ fn a_finished_turn_parks_its_context_with_the_settings() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &NotificationQueue::new(),
             false,
@@ -726,7 +729,7 @@ fn a_setting_the_returned_context_refuses_says_it_did_not_apply() {
             &mut harness.app,
             &mut immediate,
             returned,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &NotificationQueue::new(),
             false,
@@ -774,7 +777,7 @@ fn a_quit_drops_the_settings_taken_during_the_turn() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &NotificationQueue::new(),
             true,
@@ -829,7 +832,7 @@ fn a_turn_end_waits_for_a_setting_still_being_checked() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -882,7 +885,7 @@ fn a_turn_end_waits_for_a_setting_queued_behind_another_command() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -922,7 +925,7 @@ fn a_held_line_runs_next_with_its_pasted_images() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -985,7 +988,7 @@ fn an_image_draft_set_aside_by_alt_up_while_stopping_runs_next_with_its_images()
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -1034,7 +1037,7 @@ fn an_image_line_held_back_by_esc_runs_next_with_its_images() {
             &mut harness.app,
             &mut immediate,
             ctx,
-            false,
+            TurnOrigin::Composer { command: false },
             &TurnOutcome::default(),
             &queue,
             false,
@@ -1093,4 +1096,93 @@ fn esc_cancels_a_command_left_running_after_the_turn() {
     assert_eq!(harness.press(KeyCode::Esc), Some(Command::Cancel));
     harness.app.command_running = false;
     assert_eq!(harness.press(KeyCode::Esc), None);
+}
+
+const SESSION_STARTED_HOOK: &str = "t_tui_popup_command_session_started";
+
+/// Runs `line` as the loop does, from `start_turn` to `finish_turn`, on a
+/// slash-prefix context with a `session.started` hook, and returns the
+/// command cell's name and rewind barrier and how often the hook fired.
+async fn slash_command_turn(line: TurnLine) -> (String, Option<RewindBarrier>, usize) {
+    let mut ctx = chat_ctx();
+    let mut state = (*ctx.app).clone();
+    state.config = Arc::new(AppConfig {
+        command_prefix: CommandPrefix::Slash,
+        hooks: HooksMap::from([(
+            "session.started".to_string(),
+            vec![HookDef {
+                name: SESSION_STARTED_HOOK.to_string(),
+                command: "true".to_string(),
+            }],
+        )]),
+        ..(*state.config).clone()
+    });
+    ctx.app = Arc::new(state);
+    let (tx, mut rx) = seat_tui(&mut ctx);
+    let mut harness = Harness::for_ctx(&ctx);
+    let mut immediate = ImmediateCommands::default();
+    let abort = create_abort_signal();
+    let Task::Turn {
+        handle,
+        origin,
+        queue,
+    } = start_turn(&mut harness.app, ctx, &mut immediate, &abort, &tx, line)
+    else {
+        panic!("the line did not start a turn");
+    };
+    assert_eq!(origin, TurnOrigin::Composer { command: true });
+    let (returned, outcome) = handle.await.unwrap();
+    while let Ok(msg) = rx.try_recv() {
+        harness.app.handle_msg(msg);
+    }
+    assert_eq!(outcome.error, None);
+    finish_turn(
+        &mut harness.app,
+        &mut immediate,
+        returned,
+        origin,
+        &outcome,
+        &queue,
+        false,
+    )
+    .await;
+    let fired = test_sink::drain()
+        .into_iter()
+        .filter(|capture| capture.hook_name == SESSION_STARTED_HOOK)
+        .count();
+    let Some(Cell::Command {
+        name,
+        rewind_barrier,
+        ..
+    }) = harness
+        .app
+        .transcript
+        .cells()
+        .iter()
+        .find(|cell| matches!(cell, Cell::Command { .. }))
+    else {
+        panic!("the turn left no command cell");
+    };
+    (name.clone(), *rewind_barrier, fired)
+}
+
+/// Under the slash prefix a pop-up's `.session` runs the same turn as a
+/// typed `/session`: the cell reads `/session`, the rewind picker stops at
+/// it, and `session.started` fires once.
+#[test]
+#[serial]
+fn a_popup_command_turn_matches_the_typed_command_under_the_slash_prefix() {
+    let _guard = TestConfigDirGuard::new("tui-popup-command-turn");
+    let _sink = test_sink::install();
+    test_sink::drain();
+    let expected = ("/session".to_string(), Some(RewindBarrier::Session), 1);
+    let popup = run_async(slash_command_turn(TurnLine::Command(
+        ".session".to_string(),
+    )));
+    assert_eq!(popup, expected);
+    let typed = run_async(slash_command_turn(TurnLine::Typed {
+        line: "/session".to_string(),
+        images: Vec::new(),
+    }));
+    assert_eq!(typed, expected);
 }

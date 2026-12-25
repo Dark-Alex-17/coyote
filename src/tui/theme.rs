@@ -4,6 +4,7 @@
 //! is loaded. Under `NO_COLOR` every style keeps its attributes and loses
 //! its colours.
 
+use super::composer_markdown::Mark;
 use crate::events::NoticeKind;
 use crate::render::MarkdownRender;
 use crate::utils::{tool_dim_color, tool_fn_color, tool_key_color};
@@ -281,6 +282,7 @@ pub(super) fn heading_color(markdown: &MarkdownRender) -> Color {
 /// How the composer paints the markdown in a draft, in the colours the
 /// transcript shows the same markdown in, or the UI's own where the theme
 /// gives none.
+#[derive(Clone, Copy)]
 pub(super) struct ComposerMarkdown {
     /// Inline code and the text inside a fenced block.
     pub(super) code: Style,
@@ -316,6 +318,19 @@ impl ComposerMarkdown {
             list: DIM.patch(themed(markdown.list_bullet_color(), list_fallback)),
         }
     }
+
+    /// The style text marked `mark` is painted in.
+    pub(super) fn style(&self, mark: Mark) -> Style {
+        match mark {
+            Mark::Code => self.code,
+            Mark::Bold => self.bold,
+            Mark::Italic => self.italic,
+            Mark::Heading => self.heading,
+            Mark::Marker => self.marker,
+            Mark::Link => self.link,
+            Mark::List => self.list,
+        }
+    }
 }
 
 /// Every style the chrome draws with, built with the renderer so a theme
@@ -343,6 +358,8 @@ pub(super) struct Theme {
     pub(super) queued_text: Style,
     pub(super) todo_done: Style,
     pub(super) todo_open: Style,
+    /// Struck through, so a removed item reads as dropped, not done.
+    pub(super) todo_removed: Style,
     /// The key help's title and section headings, and the todo goal.
     pub(super) heading: Style,
     /// A question's text where its markdown sets no colour of its own,
@@ -378,6 +395,21 @@ pub(super) struct Theme {
     pub(super) thread_running: Style,
     pub(super) thread_completed: Style,
     pub(super) thread_failed: Style,
+    /// A notice's kind wherever it is drawn: the toast, the list row and
+    /// the opened notice. A request waiting on the user, a finished job or
+    /// a mesh event (and a kind this version does not know), a message or
+    /// a reply, a failed job; mail syncs and connection changes
+    /// (`Propagation`, `Relay`) are drawn in `faded`.
+    pub(super) notice_attention: Style,
+    pub(super) notice_event: Style,
+    pub(super) notice_message: Style,
+    pub(super) notice_failed: Style,
+    /// The notification list's selection mark and the opened notice's
+    /// border.
+    pub(super) notice_frame: Style,
+    /// The dot that marks notices waiting on an answer, in the toast and
+    /// the footer.
+    pub(super) notice_needs_you: Style,
     /// Text selected with the mouse; reversed under `NO_COLOR`.
     pub(super) selection: Style,
     /// The welcome wordmark's colours, from the running thread colour on
@@ -435,6 +467,7 @@ impl Theme {
             queued_text: faded,
             todo_done: paint(DIM, TODO_DONE),
             todo_open: paint(Style::new(), TODO_OPEN),
+            todo_removed: paint(DIM.add_modifier(Modifier::CROSSED_OUT), TODO_DONE),
             heading: paint(BOLD, heading),
             question: paint(Style::new(), heading),
             option_highlight: paint(BOLD, HIGHLIGHT),
@@ -454,6 +487,12 @@ impl Theme {
             thread_running: thread(threads.running),
             thread_completed: thread(threads.completed),
             thread_failed: thread(threads.failed),
+            notice_attention: thread(threads.running),
+            notice_event: thread(threads.completed),
+            notice_message: thread(your_turn.accent),
+            notice_failed: thread(threads.failed),
+            notice_frame: thread(your_turn.accent),
+            notice_needs_you: paint(BOLD, rgb(threads.running)),
             selection: if no_color {
                 Style::new().add_modifier(Modifier::REVERSED)
             } else {
@@ -565,6 +604,7 @@ mod tests {
                 Style::new().fg(rgb(threads.completed))
             );
             assert_eq!(theme.thread_failed, Style::new().fg(rgb(threads.failed)));
+            assert_eq!(theme.notice_failed, theme.thread_failed);
             let plain = Theme::new(truecolor.markdown_render(), true, light);
             for style in [
                 plain.thread_running,
@@ -664,6 +704,7 @@ mod tests {
             (coloured.queued_header, plain.queued_header),
             (coloured.todo_done, plain.todo_done),
             (coloured.todo_open, plain.todo_open),
+            (coloured.todo_removed, plain.todo_removed),
             (coloured.heading, plain.heading),
             (coloured.question, plain.question),
             (coloured.option_highlight, plain.option_highlight),
@@ -672,6 +713,12 @@ mod tests {
             (coloured.user_prompt_tint, plain.user_prompt_tint),
             (coloured.user_prompt_bar, plain.user_prompt_bar),
             (coloured.image_placeholder, plain.image_placeholder),
+            (coloured.notice_attention, plain.notice_attention),
+            (coloured.notice_event, plain.notice_event),
+            (coloured.notice_message, plain.notice_message),
+            (coloured.notice_failed, plain.notice_failed),
+            (coloured.notice_frame, plain.notice_frame),
+            (coloured.notice_needs_you, plain.notice_needs_you),
         ];
         for (coloured, plain) in pairs {
             assert_eq!((plain.fg, plain.bg), (None, None), "{plain:?}");
@@ -707,6 +754,30 @@ mod tests {
         assert_eq!(plain.user_prompt_bar, Style::new());
         assert!(coloured.image_placeholder.fg.is_some());
         assert_eq!(plain.image_placeholder, Style::new());
+        for notice in [
+            coloured.notice_attention,
+            coloured.notice_event,
+            coloured.notice_message,
+            coloured.notice_failed,
+            coloured.notice_frame,
+            coloured.notice_needs_you,
+        ] {
+            assert!(notice.fg.is_some(), "{notice:?}");
+        }
+        assert_eq!(plain.notice_needs_you, BOLD);
+        assert_eq!(coloured.notice_failed, coloured.thread_failed);
+        assert_eq!(plain.notice_failed, plain.thread_failed);
+    }
+
+    #[test]
+    fn a_removed_todo_is_struck_through_with_or_without_colour() {
+        for no_color in [false, true] {
+            let removed = Theme::fallback(no_color).todo_removed;
+            assert!(
+                removed.add_modifier.contains(Modifier::CROSSED_OUT),
+                "{removed:?}"
+            );
+        }
     }
 
     /// The box waits on the user whenever no turn runs or a question is

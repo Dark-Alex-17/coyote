@@ -200,9 +200,13 @@ pub struct Pty {
     child: std::process::Child,
     raw: Vec<u8>,
     answers_keyboard_probe: bool,
-    keyboard_probe_answered: usize,
+    /// Where the next search for the keyboard probe starts: past the last
+    /// one answered, or past what was already searched less a probe's
+    /// length, so each read searches only its own bytes.
+    keyboard_probe_scanned: usize,
     answers_cursor_position_query: bool,
-    cursor_position_query_answered: usize,
+    /// The same for cursor-position queries.
+    cursor_position_query_scanned: usize,
     /// Fields drop after `Drop::drop` and in declaration order, so the slot
     /// frees only once the child is reaped and the master closed.
     _slot: Option<PtySlot>,
@@ -302,9 +306,9 @@ impl Pty {
             child,
             raw: Vec::new(),
             answers_keyboard_probe: true,
-            keyboard_probe_answered: 0,
+            keyboard_probe_scanned: 0,
             answers_cursor_position_query: true,
-            cursor_position_query_answered: 0,
+            cursor_position_query_scanned: 0,
             _slot: slot,
         })
     }
@@ -559,10 +563,12 @@ impl Pty {
         if !self.answers_keyboard_probe {
             return Ok(());
         }
-        while let Some(at) = find_bytes(&self.raw[self.keyboard_probe_answered..], KEYBOARD_PROBE) {
-            self.keyboard_probe_answered += at + KEYBOARD_PROBE.len();
+        while let Some(at) = find_bytes(&self.raw[self.keyboard_probe_scanned..], KEYBOARD_PROBE) {
+            self.keyboard_probe_scanned += at + KEYBOARD_PROBE.len();
             self.send(KEYBOARD_PROBE_REPLY)?;
         }
+        self.keyboard_probe_scanned =
+            searched_up_to(self.raw.len(), KEYBOARD_PROBE, self.keyboard_probe_scanned);
         Ok(())
     }
 
@@ -571,15 +577,20 @@ impl Pty {
             return Ok(());
         }
         while let Some(at) = find_bytes(
-            &self.raw[self.cursor_position_query_answered..],
+            &self.raw[self.cursor_position_query_scanned..],
             CURSOR_POSITION_QUERY,
         ) {
-            let start = self.cursor_position_query_answered + at;
-            self.cursor_position_query_answered = start + CURSOR_POSITION_QUERY.len();
+            let start = self.cursor_position_query_scanned + at;
+            self.cursor_position_query_scanned = start + CURSOR_POSITION_QUERY.len();
             let col = column_moved_to(&self.raw[..start]).unwrap_or(1);
             let row = self.rows()?;
             self.send(format!("\x1b[{row};{col}R").as_bytes())?;
         }
+        self.cursor_position_query_scanned = searched_up_to(
+            self.raw.len(),
+            CURSOR_POSITION_QUERY,
+            self.cursor_position_query_scanned,
+        );
         Ok(())
     }
 
@@ -815,6 +826,16 @@ fn find_bytes(haystack: &[u8], needle: &[u8]) -> Option<usize> {
         return Some(0);
     }
     haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+/// Where a search for `needle` resumes once `len` bytes were searched from
+/// `scanned` and nothing more was found: the last `needle.len() - 1` bytes
+/// stay, since a needle split across two reads starts among them. Without
+/// this every read searches again everything since the last match, and a
+/// long session costs more per read the more it has painted.
+#[cfg(unix)]
+fn searched_up_to(len: usize, needle: &[u8], scanned: usize) -> usize {
+    scanned.max(len.saturating_sub(needle.len().saturating_sub(1)))
 }
 
 /// The 1-based column of the `ESC [ <n> G` that `bytes` ends with, if any.

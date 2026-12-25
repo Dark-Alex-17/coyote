@@ -630,7 +630,7 @@ fn confirm_and_password_modals_draw_their_help_under_the_question() {
 }
 
 /// A help text broken over lines, with a blank line in it and a
-/// trailing newline, is one dimmed paragraph under the question: no
+/// trailing newline, keeps a row for each line under the question: no
 /// row of the modal is left empty, and whitespace-only help adds none.
 #[test]
 fn a_modal_paints_no_empty_help_row() {
@@ -649,7 +649,7 @@ fn a_modal_paints_no_empty_help_row() {
     let texts: Vec<String> = lines.iter().map(Line::to_string).collect();
     assert_eq!(
         texts,
-        ["Continue?", "Overwrites the macros. Keeps the roles."]
+        ["Continue?", "Overwrites the macros.", "Keeps the roles."]
     );
     assert!(
         texts.iter().all(|text| !text.trim().is_empty()),
@@ -661,6 +661,26 @@ fn a_modal_paints_no_empty_help_row() {
     assert_eq!(texts, ["Continue?"]);
 }
 
+/// A two-line help, as a printed preview passes it, paints as two rows.
+#[test]
+fn a_two_line_help_paints_two_rows() {
+    let (reply, _answers) = mpsc::channel();
+    let prompt = PendingPrompt::new(
+        0,
+        PromptRequest {
+            help: Some("Will dismiss 2 envoys:\n  alice\n".to_string()),
+            ..PromptRequest::new(PromptAction::Confirm, "Dismiss?", Origin::detached())
+        },
+        reply,
+    );
+    let texts: Vec<String> = prompt
+        .question_lines(80)
+        .iter()
+        .map(Line::to_string)
+        .collect();
+    assert_eq!(texts, ["Dismiss?", "Will dismiss 2 envoys:", "  alice"]);
+}
+
 /// An input's default sits dimmed in the empty field as a placeholder,
 /// so Enter alone accepts it and typing replaces it; its help line
 /// sits dimmed between the question and the field.
@@ -669,7 +689,7 @@ fn an_input_modal_shows_its_default_as_a_placeholder_and_typing_replaces_it() {
     let mut harness = Harness::standalone(80, 24);
     let req = PromptRequest {
         default: Some(serde_json::json!("us-east-1")),
-        help: Some("Where your secrets live\n(e.g. us-east-1, eu-west-2)".to_string()),
+        help: Some("Where your secrets live (e.g. us-east-1, eu-west-2)".to_string()),
         ..PromptRequest::new(PromptAction::Input, "AWS region:", Origin::detached())
     };
     let asker = ask_on_a_thread(&mut harness, req);
@@ -907,8 +927,10 @@ fn a_prompt_is_cancelled_when_its_asker_ends() {
     fn job_finished(job_id: &str) -> UiMsg {
         UiMsg::JobFinished {
             job_id: job_id.to_string(),
+            tool: "execute_command".to_string(),
             ok: false,
             error: Some("boom".to_string()),
+            root: true,
         }
     }
     fn job_cancelled(job_id: &str) -> UiMsg {

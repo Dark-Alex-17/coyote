@@ -23,7 +23,9 @@
 //! `src/config/request_context.rs`, the clap flag names in `src/cli/mod.rs`,
 //! the generated kit name in `src/sandbox/mcp_credentials.rs`, the override env
 //! var in `src/config/paths.rs` (through `get_env_name` in `src/utils/mod.rs`
-//! and the binary name in `Cargo.toml`) and the shipped kits under `assets/`.
+//! and the binary name in `Cargo.toml`), the mesh warnings in
+//! `src/sandbox/mesh.rs` and `src/config/mesh_config.rs`, and the shipped kits
+//! under `assets/`.
 //! The literal scraper reads plain `"..."` strings only: a `"` inside a line
 //! comment, a `'"'` char or a raw string in a scraped body would desync it, so
 //! keep those out of the bodies named here.
@@ -822,7 +824,9 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let order = [
         "ensure_sbx_installed()",
         "resolve_kit_path()",
-        "plan_mcp_mixin()",
+        "mesh::plan(",
+        "plan_generated_mixin(",
+        "launch_warnings(",
         "sandbox_exists(",
         "check_composition(",
         "Vault::init(",
@@ -866,6 +870,7 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
     let page_order = [
         "sbx version",
         &cache_base,
+        "host rnsd",
         "sbx ls",
         "composition checks",
         "before any secret is registered",
@@ -888,6 +893,35 @@ fn usage_probe_launch_steps_follow_the_order_of_launch() {
             "`coyote --info` prints the cache root as {info_row}"
         )),
         "the steps block names the --info row"
+    );
+}
+
+/// The mesh section quotes the launch warnings as `src/sandbox/mesh.rs` spells
+/// the text around their placeholders.
+#[test]
+fn mesh_section_quotes_the_sandbox_mesh_warnings() {
+    let mesh = src(&["sandbox", "mesh.rs"]);
+    let port_zero = const_str(&src(&["config", "mesh_config.rs"]), "RNSD_PORT_ZERO");
+    let needles = [
+        const_str(&mesh, "ABSTRACT_SOCKET_SKIP_LEAD"),
+        format!("Warning: {port_zero}"),
+        const_str(&mesh, "UNREACHABLE_LEAD"),
+        const_str(&mesh, "UNREACHABLE_FIX"),
+        const_str(&mesh, "UNREACHABLE_TAIL"),
+        const_str(&mesh, "TCP_INSTANCE_FIX"),
+    ]
+    .map(|needle| needle.trim().to_string());
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(PAGE));
+    let mesh_section = flat(&section(&page, "## Mesh inside a sandbox"));
+    let missing: Vec<&String> = needles
+        .iter()
+        .filter(|needle| !mesh_section.contains(needle.as_str()))
+        .collect();
+    assert!(
+        missing.is_empty(),
+        "the mesh section does not quote these warning pieces: {missing:#?}"
     );
 }
 
@@ -1403,7 +1437,6 @@ fn usage_probe_built_in_kit_bullets_describe_the_kits_they_name() {
         ("perplexity", "perplexity"),
         ("tavily", "tavily"),
         ("twilio", "twilio"),
-        ("github mcp", "githubcopilot"),
         ("atlassian mcp", "atlassian"),
         ("ddg-search mcp", "duckduckgo"),
         ("npm registry", "npmjs"),
@@ -1874,11 +1907,93 @@ fn usage_probe_unattended_page_runs_headless_through_the_sandbox_flag() {
     );
 }
 
+/// The subcommand names clap derives from `enum CommandGroup` in
+/// `src/cli/commands/mod.rs`: an explicit `#[command(name = "...")]`, or the
+/// variant name in kebab-case.
+fn command_names() -> Vec<String> {
+    let commands = src(&["cli", "commands", "mod.rs"]);
+    let start = commands
+        .find("enum CommandGroup {")
+        .expect("the CLI declares enum CommandGroup");
+    let body = &commands[start..];
+    let body = &body[body.find('{').unwrap() + 1..body.find("\n}").expect("a closed enum")];
+    let mut names = Vec::new();
+    let mut explicit = None;
+    for line in body.lines().map(str::trim) {
+        if line.is_empty() || line.starts_with("//") {
+            continue;
+        }
+        if let Some(rest) = line.strip_prefix("#[command(") {
+            if let Some(name) = rest.split("name = \"").nth(1) {
+                explicit = Some(name[..name.find('"').expect("a closed name")].to_string());
+            }
+            continue;
+        }
+        if line.starts_with("#[") {
+            continue;
+        }
+        let variant: String = line
+            .chars()
+            .take_while(char::is_ascii_alphanumeric)
+            .collect();
+        let kebab = variant
+            .chars()
+            .enumerate()
+            .fold(String::new(), |mut out, (i, c)| {
+                if c.is_ascii_uppercase() && i > 0 {
+                    out.push('-');
+                }
+                out.push(c.to_ascii_lowercase());
+                out
+            });
+        names.push(explicit.take().unwrap_or(kebab));
+    }
+    names
+}
+
+/// Whether `next`, the text right after `coyote --sandbox `, starts with a
+/// flag or a whole subcommand name rather than a positional sandbox name.
+fn sandbox_follower_ok(next: &str, names: &[String]) -> bool {
+    let next = next.trim_start_matches('[');
+    if next.starts_with('-') {
+        return true;
+    }
+    let word: String = next
+        .chars()
+        .take_while(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .collect();
+    names.contains(&word)
+}
+
+#[test]
+fn sandbox_follower_accepts_flags_and_subcommands_only() {
+    let names = command_names();
+    for expected in ["vault", "mcp", "runs"] {
+        assert!(
+            names.iter().any(|name| name == expected),
+            "{expected} is a subcommand: {names:?}"
+        );
+    }
+    let needle = format!("coyote {} ", clap_long("sandbox"));
+    let ok = |usage: &str| {
+        let next = usage.strip_prefix(&needle).expect("a sandbox usage line");
+        sandbox_follower_ok(next, &names)
+    };
+    assert!(ok(&format!("{needle}--sandbox-name x")));
+    assert!(ok(&format!("{needle}[--sandbox-name NAME]")));
+    assert!(ok(&format!("{needle}runs submit")));
+    assert!(!ok(&format!("{needle}my-box ...")));
+    assert!(!ok(&format!("{needle}runsx submit")));
+    assert!(!ok(&format!("{needle}runs-box submit")));
+}
+
 /// `--sandbox` takes no value, so a word right after it on any page is the
-/// retired positional sandbox name.
+/// retired positional sandbox name, unless it is a flag or a subcommand name
+/// (`coyote --sandbox runs submit`).
 #[test]
 fn usage_probe_no_page_passes_the_sandbox_name_positionally() {
     let sandbox = clap_long("sandbox");
+    let names = command_names();
 
     let Some(wiki) = wiki_dir() else { return };
     let needle = format!("coyote {sandbox} ");
@@ -1886,9 +2001,8 @@ fn usage_probe_no_page_passes_the_sandbox_name_positionally() {
         let file = path.file_name().unwrap().to_string_lossy().into_owned();
         for line in read(&path).lines() {
             for (at, _) in line.match_indices(&needle) {
-                let next = line[at + needle.len()..].trim_start_matches('[');
                 assert!(
-                    next.starts_with('-'),
+                    sandbox_follower_ok(&line[at + needle.len()..], &names),
                     "{file} passes a positional sandbox name: {line}"
                 );
             }

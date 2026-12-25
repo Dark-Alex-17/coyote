@@ -1,0 +1,28 @@
+---
+source: src/tui/tests/runs.rs
+expression: harness.draw()
+---
+"                                                                                "
+" ┌Runs────────────────────────────────────── 3 running · 1 paused · 3 waiting ┐ "
+" │  GROUPS   RUNS   LOG                                                       │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+" │ run 56 · triage bug 4823 · triage ────────────────────────────── following │ "
+" │ 13:05:52 Call fs_grep "ledger_id" in migrations/ (pass 12)                 │ "
+" │ 13:05:53 Call fs_grep "ledger_id" in migrations/ (pass 13)                 │ "
+" │ 13:05:54 Call fs_grep "ledger_id" in migrations/ (pass 14)                 │ "
+" │ 13:05:55 Call fs_grep "ledger_id" in migrations/ (pass 15)                 │ "
+" │ 13:05:56 Call fs_grep "ledger_id" in migrations/ (pass 16)                 │ "
+" │ 13:05:57 Call fs_grep "ledger_id" in migrations/ (pass 17)                 │ "
+" │ 13:06:12 The migration adds a NOT NULL column without a default.           │ "
+" │ 13:06:20 tool warning: slack_ping: rate limited, retrying in 5s            │ "
+" │ 13:06:24 Call execute_command gh pr diff 1690 -- migrations/               │ "
+" └j/k move  Space actions  n new  / filter  ? keys  q/Esc close───────────────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"                                                                                "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0 . runs ⠋3 ⏸1 ◦2              "

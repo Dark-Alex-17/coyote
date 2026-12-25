@@ -1,5 +1,6 @@
 use super::{emit_assistant_text, emit_notice};
-use crate::config::{AppConfig, Input, RequestContext, Session, TURN_INTERRUPTED_TEXT};
+use crate::config::todo_state::TodoState;
+use crate::config::{AppConfig, Input, RequestContext, RoleLike, Session, TURN_INTERRUPTED_TEXT};
 use crate::events::{NoticeKind, Origin};
 use crate::function::agents::{GuardrailAction, check_pending_tasks_guardrail, pending_tasks};
 use crate::graph;
@@ -7,9 +8,11 @@ use crate::graph::dispatch::{GraphTurn, run_graph_turn};
 use crate::graph::llm::CompletionRunner;
 use crate::graph::route::Branch;
 use crate::hooks::{self, HookEvent};
-use crate::repl::{DEFAULT_CONTINUATION_PROMPT, EXIT_CANCEL_WAIT, latch_prompt_interrupt};
+use crate::repl::{EXIT_CANCEL_WAIT, latch_prompt_interrupt, provider_refusal};
 use crate::supervisor::TaskKind;
-use crate::utils::{AbortSignal, TaskCancelGuard, json_output, wait_user_interrupt};
+use crate::utils::{
+    AbortSignal, TaskCancelGuard, json_output, strip_think_tag, wait_user_interrupt,
+};
 use anyhow::{Error, Result};
 use std::future::Future;
 use std::pin::Pin;
@@ -100,6 +103,7 @@ impl TurnDriver<'_> {
         // with `routed` set, so a chat turn's tool rounds are never
         // re-classified and the graph never runs mid tool-loop.
         let mut routed = false;
+        let mut mid_turn: Option<MidTurnReply> = None;
         ctx.last_graph_branch = None;
         let ui = Arc::clone(&ctx.ui);
         let _sigint_bridge = spawn_turn_interrupt_bridge(&abort_signal);
@@ -168,7 +172,7 @@ impl TurnDriver<'_> {
                 }
             }
 
-            let (output, tool_results) = {
+            let (output, mut tool_results) = {
                 let result = (self.runner)(&input, ctx, abort_signal.clone()).await;
                 match result {
                     Ok(v) => v,
@@ -190,6 +194,17 @@ impl TurnDriver<'_> {
                             retried_after_compress = true;
                             continue;
                         }
+                        // A refused turn with no tool round to keep has nothing to recover,
+                        // so the session keeps no interrupted marker for it, and the input
+                        // the runner left as the last message is not offered to `.regenerate`.
+                        if input.tool_calls().is_none()
+                            && let Some(refusal) = provider_refusal(&err)
+                        {
+                            debug!("provider refusal explanation: {:?}", refusal.explanation);
+                            ctx.discontinuous_last_message();
+                            return Err(err);
+                        }
+                        input.set_reply_only(false);
                         // A request aborted by Ctrl-C without streamed text ends
                         // here rather than in the interrupted arm below, and gets
                         // the same notice.
@@ -201,6 +216,18 @@ impl TurnDriver<'_> {
                     }
                 }
             };
+            // Cleared before anything stores `input`: `.regenerate` and
+            // `.continue` must not resend a forced request text-only.
+            let forced = input.reply_only();
+            input.set_reply_only(false);
+            if forced && tool_results.is_empty() && !abort_signal.aborted_ctrlc() {
+                if has_visible_text(&output) {
+                    input.attach_forced_reply(output);
+                }
+                // An empty forced reply attaches nothing: the same rounds go
+                // again with tools allowed.
+                continue;
+            }
             ctx.after_chat_completion(app.as_ref(), &input, &output, &tool_results)?;
             let interrupted = abort_signal.aborted_ctrlc();
             if !tool_results.is_empty() {
@@ -223,7 +250,47 @@ impl TurnDriver<'_> {
                         last.output.clear();
                     }
                 } else {
+                    if let Some(state) = mid_turn.as_mut() {
+                        if has_visible_text(&output) {
+                            mid_turn = None;
+                        } else if state.reminders < MAX_UNANSWERED_REMINDERS {
+                            let accepts = input.role().model().accepts_user_after_tool();
+                            if let Some(last) = tool_results.last_mut() {
+                                last.remind_unanswered(&state.messages, accepts);
+                            }
+                            state.reminders += 1;
+                        } else {
+                            debug!(
+                                "mid-turn message still unanswered after {MAX_UNANSWERED_REMINDERS} reminders"
+                            );
+                            mid_turn = None;
+                        }
+                    }
+                    let delivered = tool_results
+                        .last()
+                        .map(|r| r.user_messages.clone())
+                        .unwrap_or_default();
                     input = input.merge_tool_results(output, tool_results);
+                    if !delivered.is_empty() {
+                        let model = input.role().model();
+                        let forces = model.forces_mid_turn_reply() && !app.dry_run;
+                        let reminds = model.reminds_unanswered_mid_turn_messages();
+                        // The forced request goes out before any checkpoint:
+                        // its reply has to land on the round still in flight.
+                        if forces {
+                            input.set_reply_only(true);
+                            continue;
+                        }
+                        if reminds {
+                            let mut messages =
+                                mid_turn.take().map(|s| s.messages).unwrap_or_default();
+                            messages.extend(delivered);
+                            mid_turn = Some(MidTurnReply {
+                                messages,
+                                reminders: 0,
+                            });
+                        }
+                    }
                     let (next, checkpoint) = ctx.maybe_checkpoint_tool_loop(input)?;
                     input = next;
                     if let Some(checkpoint) = checkpoint {
@@ -268,38 +335,26 @@ impl TurnDriver<'_> {
                     GuardrailAction::NoAction => {}
                 }
             }
-            let do_continue = should_continue(ctx) && !abort_signal.aborted_ctrlc();
-
-            if do_continue {
-                let full_prompt = {
-                    let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo_list.render_for_model();
-                    let remaining = ctx.todo_list.incomplete_count();
-                    ctx.set_last_continuation_response(output.clone());
-                    ctx.increment_auto_continue_count();
-                    let count = ctx.auto_continue_count;
-                    let max = config.max_continues;
-
-                    let prompt = config
-                        .continuation_prompt
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
-                    emit_notice(
-                        ui.as_ref(),
-                        NoticeKind::AutoContinue,
-                        format!(
-                            "\n📋 {}",
-                            dim_notice_color(app.as_ref()).italic().paint(format!(
-                                "Auto-continuing ({count}/{max}): {remaining} incomplete todo(s) remain"
-                            ))
-                        ),
-                        Origin::from(&*ctx),
-                    );
-
-                    format!("{prompt}\n\n{todo_state}")
-                };
-                input = Input::from_str(ctx, &full_prompt, None)?;
+            let policy = ctx.continue_policy();
+            let next = if abort_signal.aborted_ctrlc() {
+                None
+            } else {
+                ctx.edit_todos(|t| t.next_continuation(&policy))
+            };
+            if let Some(next) = next {
+                emit_notice(
+                    ui.as_ref(),
+                    NoticeKind::AutoContinue,
+                    format!(
+                        "\n📋 {}",
+                        dim_notice_color(app.as_ref()).italic().paint(format!(
+                            "Auto-continuing ({}/{}): {} incomplete todo(s) remain",
+                            next.count, policy.max, next.remaining
+                        ))
+                    ),
+                    Origin::from(&*ctx),
+                );
+                input = Input::from_str(ctx, &next.text, None)?;
                 retried_after_compress = false;
                 continue;
             }
@@ -307,7 +362,7 @@ impl TurnDriver<'_> {
             settle_turn(ctx, app.as_ref()).await;
 
             let agent_can_continue_after_compress =
-                should_continue(ctx) && !abort_signal.aborted_ctrlc();
+                ctx.todo().would_continue(&ctx.continue_policy()) && !abort_signal.aborted_ctrlc();
 
             // Auto-continue keys off the compression CONDITION, not the outcome:
             // a transiently failed compression retries at the next turn end, and
@@ -315,36 +370,24 @@ impl TurnDriver<'_> {
             // banner with incomplete todos.
             let compression = maybe_auto_compress(ctx, app.as_ref()).await;
             if compression.fired && agent_can_continue_after_compress {
-                let full_prompt = {
-                    let config = ctx.auto_continue_config();
-                    let todo_state = ctx.todo_list.render_for_model();
-                    let remaining = ctx.todo_list.incomplete_count();
-                    ctx.increment_auto_continue_count();
-                    let count = ctx.auto_continue_count;
-                    let max = config.max_continues;
-
-                    let prompt = config
-                        .continuation_prompt
-                        .as_deref()
-                        .unwrap_or(DEFAULT_CONTINUATION_PROMPT);
-
+                let policy = ctx.continue_policy();
+                if let Some(next) = ctx.edit_todos(|t| t.next_continuation(&policy)) {
                     emit_notice(
                         ui.as_ref(),
                         NoticeKind::AutoContinue,
                         format!(
                             "\n📋 {}",
                             dim_notice_color(app.as_ref()).italic().paint(format!(
-                                "Auto-continuing after compression ({count}/{max}): {remaining} incomplete todo(s) remain"
+                                "Auto-continuing after compression ({}/{}): {} incomplete todo(s) remain",
+                                next.count, policy.max, next.remaining
                             ))
                         ),
                         Origin::from(&*ctx),
                     );
-
-                    format!("{prompt}\n\n{todo_state}")
-                };
-                input = Input::from_str(ctx, &full_prompt, None)?;
-                retried_after_compress = false;
-                continue;
+                    input = Input::from_str(ctx, &next.text, None)?;
+                    retried_after_compress = false;
+                    continue;
+                }
             }
 
             ui.turn_divider();
@@ -421,18 +464,31 @@ fn repl_outcome(abort_signal: &AbortSignal) -> TurnOutcome {
     }
 }
 
+/// Messages delivered mid-turn that the model has not yet answered in
+/// visible text.
+struct MidTurnReply {
+    messages: Vec<String>,
+    reminders: u8,
+}
+
+const MAX_UNANSWERED_REMINDERS: u8 = 2;
+
+fn has_visible_text(output: &str) -> bool {
+    !strip_think_tag(output).trim().is_empty()
+}
+
 /// The end-of-turn bookkeeping every completed turn shares, graph run or
 /// chat: the continuation counter resets, the pause banner is emitted and a
 /// temp session gets its autoname.
 async fn settle_turn(ctx: &mut RequestContext, app: &AppConfig) {
-    reset_continuation(ctx);
+    ctx.edit_todos(TodoState::end_turn);
     emit_pause_banner(ctx);
     autoname_with_notice(ctx, app).await;
 }
 
 /// Names a temp session that is due for it, announcing the request on
-/// `ctx.ui` first. A failed autoname is logged and otherwise swallowed; the
-/// session keeps its temp name.
+/// `ctx.ui` first. A failed autoname is logged and not retried in this
+/// process; the session keeps its temp name.
 pub(crate) async fn autoname_with_notice(ctx: &mut RequestContext, app: &AppConfig) {
     if !ctx.maybe_autoname_session() {
         return;
@@ -448,11 +504,15 @@ pub(crate) async fn autoname_with_notice(ctx: &mut RequestContext, app: &AppConf
         ),
         Origin::from(&*ctx),
     );
-    if let Err(err) = ctx.autoname_session(app).await {
-        warn!("Failed to autoname the session: {err:#}");
-    }
+    let result = ctx.autoname_session(app).await;
     if let Some(session) = ctx.session.as_mut() {
         session.set_autonaming(false);
+        if result.is_err() {
+            session.mark_autoname_failed();
+        }
+    }
+    if let Err(err) = result {
+        warn!("Failed to autoname the session: {err:#}");
     }
 }
 
@@ -576,30 +636,17 @@ pub(crate) fn dim_notice_color(app: &AppConfig) -> nu_ansi_term::Color {
     }
 }
 
-fn should_continue(ctx: &RequestContext) -> bool {
-    let config = ctx.auto_continue_config();
-    ctx.app.config.function_calling_support
-        && config.enabled
-        && ctx.auto_continue_count < config.max_continues
-        && ctx.todo_list.has_incomplete()
-        && ctx.auto_continue_paused.is_none()
-}
-
-pub(crate) fn reset_continuation(ctx: &mut RequestContext) {
-    ctx.reset_continuation_count();
-}
-
 pub(crate) fn spawn_turn_interrupt_bridge(abort_signal: &AbortSignal) -> TaskCancelGuard {
     let signal = abort_signal.clone();
     TaskCancelGuard::spawn_one(async move { wait_user_interrupt(Some(&signal)).await })
 }
 
 pub(crate) fn pause_banner_text(ctx: &RequestContext) -> Option<String> {
-    let reason = ctx.auto_continue_paused.as_deref()?;
-    if !ctx.todo_list.has_incomplete() {
+    let reason = ctx.todo().paused()?;
+    if !ctx.todo().list().has_incomplete() {
         return None;
     }
-    let remaining = ctx.todo_list.incomplete_count();
+    let remaining = ctx.todo().list().incomplete_count();
     Some(format!(
         "Auto-continue paused, awaiting user ({remaining} incomplete todo(s) preserved): {reason}"
     ))
@@ -794,16 +841,17 @@ mod tests {
     use super::*;
     use crate::client::test_fakes::{FixedReplyClient, RecordingChatClient};
     use crate::client::{
-        ChatCompletionsOutput, Model, ModelData, call_chat_completions,
-        call_chat_completions_streaming,
+        ChatCompletionsOutput, MessageContent, MessageRole, Model, ModelData,
+        call_chat_completions, call_chat_completions_streaming,
     };
     use crate::config::{AppState, WorkingMode};
     use crate::events::{Event, RecordingSink};
     use crate::function::jobs::RingBuf;
-    use crate::function::{ToolCall, eval_tool_calls};
+    use crate::function::{ToolCall, ToolResult, eval_tool_calls};
+    use crate::graph::llm::CompletionFuture;
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
     use crate::supervisor::mailbox::Inbox;
-    use crate::supervisor::notification::SystemNotification;
+    use crate::supervisor::notification::{FORCED_REPLY_RESUME_TEXT, SystemNotification};
     use crate::supervisor::{AgentHandle, JobHandle, JobResult, JobState, JobStatus, Supervisor};
     use crate::utils::create_abort_signal;
     use parking_lot::{Mutex, RwLock};
@@ -850,8 +898,8 @@ mod tests {
     #[serial]
     fn pause_banner_is_published_as_an_auto_continue_notice() {
         let mut ctx = silent_ctx();
-        ctx.add_todo("pending work");
-        ctx.pause_auto_continue("probe-pause-x7x");
+        ctx.edit_todos(|t| t.add("pending work", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("probe-pause-x7x"));
         let sink = RecordingSink::install();
 
         emit_pause_banner(&ctx);
@@ -878,8 +926,8 @@ mod tests {
     #[serial]
     fn a_child_context_notice_carries_its_agent_id_and_depth() {
         let mut ctx = silent_child_ctx("child-notice-x7x");
-        ctx.add_todo("pending work");
-        ctx.pause_auto_continue("probe-child-pause-x7x");
+        ctx.edit_todos(|t| t.add("pending work", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("probe-child-pause-x7x"));
         let sink = RecordingSink::install();
 
         emit_pause_banner(&ctx);
@@ -898,11 +946,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_failed_autoname_is_not_retried_on_the_next_turn() {
+        let mut ctx = silent_ctx();
+        let input = Input::from_str(&ctx, "hi", None).unwrap();
+        let mut session = Session::default();
+        session.set_name(crate::config::TEMP_SESSION_NAME.to_string());
+        session.set_save_session(Some(true));
+        session.add_message(&input, "hello").unwrap();
+        ctx.session = Some(session);
+        let app = Arc::clone(&ctx.app.config);
+        assert!(ctx.session.as_ref().unwrap().need_autoname());
+
+        autoname_with_notice(&mut ctx, &app).await;
+
+        assert_eq!(ctx.session.as_ref().unwrap().autoname(), None);
+        assert!(!ctx.maybe_autoname_session());
+    }
+
+    #[tokio::test]
     #[serial]
     async fn repl_turn_publishes_the_pause_banner_when_auto_continue_is_paused() {
         let mut ctx = silent_ctx();
-        ctx.add_todo("pending work");
-        ctx.pause_auto_continue("probe-driver-pause-x7x");
+        ctx.edit_todos(|t| t.add("pending work", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("probe-driver-pause-x7x"));
         let mut runner = completion_runner(|_input, _ctx, _abort| {
             boxed_completion(async { Ok(("done".to_string(), vec![])) })
         });
@@ -926,6 +992,115 @@ mod tests {
                 ..
             }
         ));
+    }
+
+    fn auto_continue_ctx(max: usize) -> RequestContext {
+        let mut ctx = silent_ctx();
+        ctx.update_app_config(|app| {
+            app.function_calling_support = true;
+            app.auto_continue = true;
+            app.max_auto_continues = max;
+            app.dry_run = true;
+        });
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Write tests", None)).unwrap();
+        ctx
+    }
+
+    fn auto_continue_notices(sink: &RecordingSink) -> Vec<String> {
+        sink.drain()
+            .into_iter()
+            .filter_map(|event| match event {
+                Event::Notice {
+                    kind: NoticeKind::AutoContinue,
+                    text,
+                    ..
+                } if text.contains("Auto-continuing") => Some(text),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn incomplete_todos_continue_the_turn_until_the_max() {
+        let mut ctx = auto_continue_ctx(2);
+        let expected = format!(
+            "{}\n\n{}",
+            ctx.continue_policy().prompt,
+            ctx.todo().list().render_for_model()
+        );
+        let inputs = Arc::new(Mutex::new(Vec::new()));
+        let seen = Arc::clone(&inputs);
+        let mut runner = completion_runner(move |input, _ctx, _abort| {
+            seen.lock().push(input.text());
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let sink = RecordingSink::install();
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(
+            *inputs.lock(),
+            vec!["hi".to_string(), expected.clone(), expected]
+        );
+        let notices = auto_continue_notices(&sink);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].contains("Auto-continuing (1/2): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1].contains("Auto-continuing (2/2): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert_eq!(ctx.todo().continues(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_compression_at_turn_end_buys_exactly_one_more_continue() {
+        let mut ctx = auto_continue_ctx(1);
+        ctx.update_app_config(|app| {
+            app.compression_threshold = 1000;
+            app.compression_keep_last = 1;
+        });
+        let mut session = Session::default();
+        session.set_model(Model::new("openai", "test-compress-model"));
+        ctx.session = Some(session);
+        ctx.test_summary_fetch = Some(Arc::new(|_: &str| "summary".to_string()));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        // The history only outgrows the threshold during the final request,
+        // so the loop-top compression cannot fold it before the turn ends.
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            if seen.fetch_add(1, Ordering::SeqCst) == 1 {
+                let bulk = Input::from_str(ctx, &"word ".repeat(5000), None).unwrap();
+                let session = ctx.session.as_mut().unwrap();
+                session.add_message(&bulk, "ok").unwrap();
+                session.update_tokens();
+            }
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let sink = RecordingSink::install();
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        let notices = auto_continue_notices(&sink);
+        assert_eq!(notices.len(), 2, "{notices:?}");
+        assert!(
+            notices[0].contains("Auto-continuing (1/1): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
+        assert!(
+            notices[1]
+                .contains("Auto-continuing after compression (1/1): 2 incomplete todo(s) remain"),
+            "{notices:?}"
+        );
     }
 
     #[tokio::test]
@@ -1106,6 +1281,450 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
+    /// One tool round through `eval_tool_calls`, so a queued user line is
+    /// delivered on its last result.
+    fn tool_round<'a>(ctx: &'a mut RequestContext, text: &str) -> CompletionFuture<'a> {
+        let text = text.to_string();
+        boxed_completion(async move {
+            let call = ToolCall::new(
+                "unknown_tool".to_string(),
+                json!({}),
+                Some("id-1".to_string()),
+            );
+            let results = eval_tool_calls(ctx, vec![call]).await?;
+            Ok((text, results))
+        })
+    }
+
+    fn sent_messages(input: &Input) -> Vec<crate::client::Message> {
+        input
+            .prepare_completion_data(input.role().model(), false)
+            .unwrap()
+            .messages
+    }
+
+    fn last_result(input: &Input) -> ToolResult {
+        input
+            .tool_calls()
+            .as_ref()
+            .expect("the input carries the tool rounds")
+            .tool_results
+            .last()
+            .unwrap()
+            .clone()
+    }
+
+    async fn drive_scripted(
+        ctx: &mut RequestContext,
+        runner: &mut CompletionRunner<'_>,
+    ) -> TurnOutcome {
+        tokio::time::timeout(
+            Duration::from_secs(5),
+            drive(ctx, TurnMode::Repl, "hi", runner),
+        )
+        .await
+        .expect("the scripted turn did not finish within 5s")
+    }
+
+    fn claude_ctx() -> RequestContext {
+        let mut ctx = silent_ctx();
+        ctx.model = Model::new("claude", "claude-sonnet-4-5");
+        ctx
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_delivered_message_gets_a_text_only_request_and_its_reply_is_kept() {
+        let mut ctx = claude_ctx();
+        let mut session = Session::default();
+        session.set_model(ctx.model.clone());
+        ctx.session = Some(session);
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => {
+                    assert!(!input.reply_only());
+                    tool_round(ctx, "")
+                }
+                2 => {
+                    assert!(input.reply_only());
+                    boxed_completion(async { Ok(("Working on it.".to_string(), vec![])) })
+                }
+                _ => {
+                    assert!(!input.reply_only());
+                    let tail: Vec<_> = sent_messages(input)
+                        .iter()
+                        .rev()
+                        .take(2)
+                        .map(|m| (m.role, m.content.to_text()))
+                        .collect();
+                    assert_eq!(
+                        tail,
+                        vec![
+                            (MessageRole::User, FORCED_REPLY_RESUME_TEXT.to_string()),
+                            (MessageRole::Assistant, "Working on it.".to_string()),
+                        ]
+                    );
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(ctx.todo().continues(), 0);
+        let session = ctx.session.as_ref().unwrap();
+        let [user, tool, closing] = session.messages() else {
+            panic!("one exchange: {:?}", session.messages());
+        };
+        assert_eq!(user.content.to_text(), "hi");
+        let MessageContent::ToolCalls(tool_calls) = &tool.content else {
+            panic!("{tool:?}");
+        };
+        let result = tool_calls.tool_results.last().unwrap();
+        assert_eq!(result.user_messages, vec!["status?".to_string()]);
+        assert_eq!(result.forced_reply.as_deref(), Some("Working on it."));
+        assert_eq!(closing.content.to_text(), "done");
+        let saved = serde_yaml::to_string(session.messages()).unwrap();
+        assert!(!saved.contains(FORCED_REPLY_RESUME_TEXT), "{saved}");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ctrl_c_during_the_text_only_request_ends_the_turn() {
+        let mut ctx = claude_ctx();
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |_input, ctx, abort| {
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => tool_round(ctx, ""),
+                _ => boxed_completion(async move {
+                    abort.set_ctrlc();
+                    Ok(("Work".to_string(), vec![]))
+                }),
+            }
+        });
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Interrupted);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+        let kept = ctx
+            .last_message
+            .as_ref()
+            .expect("the interrupted turn is kept");
+        assert!(last_result(&kept.input).forced_reply.is_none());
+        assert!(!kept.input.reply_only());
+    }
+
+    /// A tool round large enough that an 8k-window session checkpoints it.
+    fn big_tool_round<'a>(ctx: &'a mut RequestContext) -> CompletionFuture<'a> {
+        boxed_completion(async move {
+            let call = ToolCall::new(
+                "unknown_tool".to_string(),
+                json!({}),
+                Some("id-1".to_string()),
+            );
+            let mut results = eval_tool_calls(ctx, vec![call]).await?;
+            for result in &mut results {
+                result.output = json!("x".repeat(20_000));
+            }
+            Ok((String::new(), results))
+        })
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_text_only_request_goes_out_before_a_due_checkpoint() {
+        let mut ctx = silent_ctx();
+        let mut data = ModelData::new("small-window");
+        data.max_input_tokens = Some(8_000);
+        let model = Model::from_config("claude", &[data]).remove(0);
+        ctx.model = model.clone();
+        let mut session = Session::default();
+        session.set_model(model);
+        ctx.session = Some(session);
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let committed = ctx.session.as_ref().unwrap().messages().len();
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => big_tool_round(ctx),
+                2 => {
+                    assert!(input.reply_only());
+                    assert_eq!(committed, 0, "no checkpoint before the forced request");
+                    assert_eq!(
+                        last_result(input).user_messages,
+                        vec!["status?".to_string()]
+                    );
+                    boxed_completion(async { Ok(("Working on it.".to_string(), vec![])) })
+                }
+                3 => {
+                    assert!(!input.reply_only());
+                    assert_eq!(committed, 0);
+                    assert_eq!(
+                        last_result(input).forced_reply.as_deref(),
+                        Some("Working on it.")
+                    );
+                    big_tool_round(ctx)
+                }
+                4 => {
+                    assert!(input.tool_calls().is_none(), "the later round checkpointed");
+                    let messages = ctx.session.as_ref().unwrap().messages();
+                    let [_, tool, _] = messages else {
+                        panic!("one checkpointed exchange: {messages:?}");
+                    };
+                    let MessageContent::ToolCalls(tool_calls) = &tool.content else {
+                        panic!("{tool:?}");
+                    };
+                    assert_eq!(
+                        tool_calls.tool_results[0].forced_reply.as_deref(),
+                        Some("Working on it.")
+                    );
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+                n => panic!("unexpected call {n}"),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_empty_forced_reply_is_retried_with_tools_and_not_reminded() {
+        let mut ctx = claude_ctx();
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => tool_round(ctx, ""),
+                2 => {
+                    assert!(input.reply_only());
+                    boxed_completion(async { Ok(("<think>hidden</think>".to_string(), vec![])) })
+                }
+                3 => {
+                    assert!(!input.reply_only());
+                    assert!(last_result(input).forced_reply.is_none());
+                    assert!(
+                        sent_messages(input)
+                            .iter()
+                            .all(|m| m.content.to_text() != FORCED_REPLY_RESUME_TEXT)
+                    );
+                    tool_round(ctx, "")
+                }
+                4 => {
+                    assert!(!input.reply_only());
+                    assert!(last_result(input).unanswered_user_messages.is_empty());
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+                n => panic!("unexpected call {n}"),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 4);
+    }
+
+    fn bedrock_ctx() -> RequestContext {
+        let mut ctx = silent_ctx();
+        ctx.model = Model::new("bedrock", "anthropic.claude-sonnet-4-5-20250929-v1:0");
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        ctx
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn claude_on_bedrock_gets_at_most_two_reminders_over_tool_only_rounds() {
+        let mut ctx = bedrock_ctx();
+        let reminded = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&reminded);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let call = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            assert!(!input.reply_only());
+            if call > 1 {
+                record
+                    .lock()
+                    .push(last_result(input).unanswered_user_messages.len());
+            }
+            match call {
+                1..=4 => tool_round(ctx, ""),
+                _ => boxed_completion(async { Ok(("done".to_string(), vec![])) }),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+        assert_eq!(*reminded.lock(), vec![0, 1, 1, 0]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn claude_on_bedrock_stops_being_reminded_after_a_visible_reply() {
+        let mut ctx = bedrock_ctx();
+        let reminded = Arc::new(Mutex::new(Vec::new()));
+        let record = Arc::clone(&reminded);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let call = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            if call > 1 {
+                record
+                    .lock()
+                    .push(last_result(input).unanswered_user_messages.len());
+            }
+            match call {
+                1 => tool_round(ctx, ""),
+                2 => tool_round(ctx, "Working on it."),
+                3 => tool_round(ctx, ""),
+                _ => boxed_completion(async { Ok(("done".to_string(), vec![])) }),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(*reminded.lock(), vec![0, 0, 0]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_openai_model_gets_neither_a_forced_request_nor_reminders() {
+        let mut ctx = silent_ctx();
+        ctx.model = Model::new("openai", "gpt-4o");
+        ctx.notification_queue
+            .push(SystemNotification::user_message("status?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            assert!(!input.reply_only());
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => tool_round(ctx, ""),
+                2 => {
+                    assert_eq!(
+                        last_result(input).user_messages,
+                        vec!["status?".to_string()]
+                    );
+                    tool_round(ctx, "")
+                }
+                3 => {
+                    assert!(last_result(input).unanswered_user_messages.is_empty());
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+                n => panic!("unexpected call {n}"),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_message_queued_during_the_forced_request_is_forced_at_the_next_round() {
+        let mut ctx = claude_ctx();
+        ctx.notification_queue
+            .push(SystemNotification::user_message("first?"));
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => tool_round(ctx, ""),
+                2 => {
+                    assert!(input.reply_only());
+                    ctx.notification_queue
+                        .push(SystemNotification::user_message("second?"));
+                    boxed_completion(async { Ok(("reply one".to_string(), vec![])) })
+                }
+                3 => {
+                    assert!(!input.reply_only());
+                    tool_round(ctx, "")
+                }
+                4 => {
+                    assert!(input.reply_only());
+                    assert_eq!(
+                        last_result(input).user_messages,
+                        vec!["second?".to_string()]
+                    );
+                    boxed_completion(async { Ok(("reply two".to_string(), vec![])) })
+                }
+                5 => {
+                    let replies: Vec<_> = input
+                        .tool_calls()
+                        .as_ref()
+                        .unwrap()
+                        .tool_results
+                        .iter()
+                        .map(|r| r.forced_reply.clone())
+                        .collect();
+                    assert_eq!(
+                        replies,
+                        vec![Some("reply one".to_string()), Some("reply two".to_string())]
+                    );
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+                n => panic!("unexpected call {n}"),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 5);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn two_messages_in_one_round_get_one_forced_request() {
+        let mut ctx = claude_ctx();
+        ctx.notification_queue
+            .push(SystemNotification::user_message("first?"));
+        ctx.notification_queue
+            .push(SystemNotification::user_message("second?"));
+        let forced = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&forced);
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            if input.reply_only() {
+                counted.fetch_add(1, Ordering::SeqCst);
+                assert_eq!(last_result(input).user_messages.len(), 2);
+            }
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => tool_round(ctx, ""),
+                _ => boxed_completion(async { Ok(("both answered".to_string(), vec![])) }),
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        assert_eq!(forced.load(Ordering::SeqCst), 1);
+    }
+
     /// Registers a job that runs for a minute unless aborted.
     fn register_running_job(ctx: &mut RequestContext, id: &str) -> tokio::task::AbortHandle {
         let join_handle = tokio::spawn(async {
@@ -1194,7 +1813,9 @@ mod tests {
                 text: String::new(),
                 tool_calls: vec![wait],
                 thinking: vec![],
+                display_thinking: vec![],
                 usage: None,
+                refusal: None,
             }],
         ));
         let recorded = Arc::clone(&client);

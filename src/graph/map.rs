@@ -12,8 +12,9 @@ use anyhow::{Context, Result, anyhow, bail};
 use futures_util::future::{BoxFuture, join_all};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::future::Future;
 use std::sync::Arc;
-use tokio::sync::Semaphore;
+use tokio::sync::{Semaphore, watch};
 
 pub(super) struct MapNodeExecutor;
 
@@ -29,6 +30,39 @@ impl MapNodeExecutor {
     ) -> BoxFuture<'a, Result<()>> {
         Box::pin(run_map(node, state, ctx, step_ctx, node_id))
     }
+}
+
+tokio::task_local! {
+    /// The gate of a `warm_start` map, set only on its first item's task.
+    /// Tokio task locals do not cross `tokio::spawn`, so a map nested under that
+    /// item never sees it.
+    static MAP_WARM_GATE: WarmGate;
+}
+
+/// Holds back a `warm_start` map's other items until it opens. Dropping it
+/// (the first item finished, failed, panicked or was aborted without opening
+/// it) closes the channel, which releases the waiters too.
+pub(super) struct WarmGate(watch::Sender<bool>);
+
+pub(super) fn warm_gate() -> (WarmGate, watch::Receiver<bool>) {
+    let (open, waiters) = watch::channel(false);
+    (WarmGate(open), waiters)
+}
+
+pub(super) async fn with_warm_gate<F: Future>(gate: Option<WarmGate>, work: F) -> F::Output {
+    match gate {
+        Some(gate) => MAP_WARM_GATE.scope(gate, work).await,
+        None => work.await,
+    }
+}
+
+/// Opens the current task's warm-start gate, if it has one.
+pub(super) fn open_warm_gate() {
+    let _ = MAP_WARM_GATE.try_with(|gate| gate.0.send_replace(true));
+}
+
+pub(super) async fn wait_for_warm_gate(mut gate: watch::Receiver<bool>) {
+    let _ = gate.wait_for(|open| *open).await;
 }
 
 async fn run_map(
@@ -72,6 +106,13 @@ async fn run_map(
     let mut sub_tasks = Vec::with_capacity(items.len());
 
     let peers = provision_map_peers(&step_ctx.graph, &subgraph, &node.branch, items.len());
+    let (mut first_item_gate, later_items_wait) = match node.warm_start {
+        Some(true) => {
+            let (gate, waiters) = warm_gate();
+            (Some(gate), Some(waiters))
+        }
+        _ => (None, None),
+    };
 
     for (idx, item) in items.iter().enumerate() {
         let item = item.clone();
@@ -94,6 +135,12 @@ async fn run_map(
         let max_concurrency = step_ctx.max_concurrency;
         let sem = semaphore.clone();
         let abort = step_ctx.abort_signal.clone();
+        let warm_gate = first_item_gate.take();
+        let warm_wait = if idx > 0 {
+            later_items_wait.clone()
+        } else {
+            None
+        };
 
         // Cancellation net behind the chain runner's own retirement: a task
         // aborted before or during its chain still leaves the item's identity
@@ -109,6 +156,10 @@ async fn run_map(
             });
         let task = tokio::spawn(async move {
             let _retire = retire;
+            // Waiting before the permit leaves item 0 a free slot.
+            if let Some(wait) = warm_wait {
+                wait_for_warm_gate(wait).await;
+            }
             let _permit = sem
                 .acquire()
                 .await
@@ -130,7 +181,11 @@ async fn run_map(
                 idx,
                 peers: item_peers.as_ref(),
             };
-            let result = run_item_chain(&chain, &mut state, &mut ctx, &step_ctx).await;
+            let result = with_warm_gate(
+                warm_gate,
+                run_item_chain(&chain, &mut state, &mut ctx, &step_ctx),
+            )
+            .await;
             (idx, state, result)
         });
         sub_tasks.push(task);
@@ -602,6 +657,45 @@ mod tests {
         assert!(!registry.is_finished(&assignments[1].0));
     }
 
+    /// A first item that fails before any model call never opens the gate;
+    /// its scope ending drops the gate, which releases the others anyway.
+    #[tokio::test(start_paused = true)]
+    async fn warm_gate_releases_waiters_when_the_first_item_ends_without_opening_it() {
+        let (gate, waiters) = warm_gate();
+        let started = tokio::time::Instant::now();
+        let waiter = tokio::spawn(async move {
+            wait_for_warm_gate(waiters).await;
+            started.elapsed()
+        });
+
+        let result = with_warm_gate(Some(gate), async {
+            tokio::time::sleep(std::time::Duration::from_secs(3)).await;
+            Err::<(), _>(anyhow::anyhow!("script failed"))
+        })
+        .await;
+
+        assert!(result.is_err());
+        assert_eq!(waiter.await.unwrap(), std::time::Duration::from_secs(3));
+    }
+
+    #[tokio::test]
+    async fn warm_gate_does_not_reach_a_task_spawned_under_it() {
+        let (gate, waiters) = warm_gate();
+
+        let nested_sees_gate = with_warm_gate(Some(gate), async {
+            tokio::spawn(async {
+                open_warm_gate();
+                MAP_WARM_GATE.try_with(|_| ()).is_ok()
+            })
+            .await
+            .unwrap()
+        })
+        .await;
+
+        assert!(!nested_sees_gate);
+        assert!(!*waiters.borrow(), "the nested task could not open it");
+    }
+
     fn map_with_cap(cap: Option<ConcurrencyCap>) -> MapNode {
         MapNode {
             over: "{{items}}".into(),
@@ -610,6 +704,7 @@ mod tests {
             output_key: "output".into(),
             collect_into: "results".into(),
             max_concurrency: cap,
+            warm_start: None,
         }
     }
 
@@ -906,6 +1001,66 @@ nodes:
                 "item chain {n} kept running after the abort cancelled the map task"
             );
         }
+    }
+
+    /// A script branch never makes a model call, so the first item holds
+    /// the gate for its whole chain and the second starts only after it.
+    #[tokio::test]
+    async fn map_warm_start_holds_later_items_until_the_first_chain_ends() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let ws = TestWorkspace::new();
+        let log = ws.dir.join("order.log");
+        ws.write_script(
+            "mark.sh",
+            &format!(
+                "#!/bin/bash\n\
+                 t=${{GRAPH_STATE#*'\"item\":'}}\n\
+                 n=${{t%%[!0-9]*}}\n\
+                 echo \"start $n\" >> '{log}'\n\
+                 if [ \"$n\" = 1 ]; then sleep 0.5; fi\n\
+                 echo \"end $n\" >> '{log}'\n\
+                 echo '{{\"output\": 1}}'\n",
+                log = log.display()
+            ),
+        );
+
+        let yaml = r#"
+name: map_warm_start_test
+start: fan_out
+settings:
+  validate_before_run: false
+initial_state:
+  items: [1, 2]
+nodes:
+  fan_out:
+    type: map
+    over: "{{items}}"
+    as: item
+    branch: mark
+    collect_into: results
+    max_concurrency: 2
+    warm_start: true
+    next: done
+  mark:
+    type: script
+    script: mark.sh
+  done:
+    type: end
+    output: "{{results}}"
+"#;
+        let result = run_graph(yaml, &ws).await.unwrap();
+
+        assert_eq!(collected(&result).len(), 2);
+        assert_eq!(
+            fs::read_to_string(&log)
+                .unwrap()
+                .lines()
+                .collect::<Vec<_>>(),
+            vec!["start 1", "end 1", "start 2", "end 2"]
+        );
     }
 
     /// With validation off, the collision is still caught before any item

@@ -6,14 +6,18 @@
 //! error text and never panics. Every run uses a fresh fake HOME and a
 //! scrubbed sandbox/provider env so host state cannot leak in.
 
+mod support;
+
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use std::{env, process};
+
+use support::bin::{Dirs, coyote_command};
 
 struct TempDirGuard(PathBuf);
 
@@ -25,9 +29,17 @@ impl Drop for TempDirGuard {
 
 const AGENT: &str = "echo-graph";
 
-/// The built binary every run here spawns; the one place the harness
-/// names it, so a test that needs its directory reads it from here.
-const COYOTE_BIN: &str = env!("CARGO_BIN_EXE_coyote");
+/// The tail of the deny sentence for every refused family but the mesh one.
+const FAMILIES_REFUSED: &str =
+    "(the agent__, job__, todo__, user__, memory__ and mesh__ built-in families are refused)";
+
+/// The tail of the deny sentence for a `mesh__*` entry, which points at the
+/// command that does declare the mesh tools.
+const MESH_REFUSED: &str = "(the mesh tools follow .mesh on and .mesh off, not session.chat.tools); drop it from the list and run .mesh on";
+
+fn denied_message(tool: &str, tail: &str) -> String {
+    format!("session.chat.tools entry '{tool}' is not allowed in the chat turn {tail}")
+}
 
 /// The workspace-memory root override the unit-test guards set; it mirrors
 /// `WORKSPACE_MEMORY_ROOT_TEST_ENV` in `src/config/memory.rs`, which an
@@ -156,29 +168,22 @@ fn run_with_env(dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output
 /// dir, for cases where the directory the binary runs from is the lever
 /// (workspace discovery walks up from it).
 fn run_from(cwd: &Path, dir: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
-    let home = dir.join("home");
-    let binary = Path::new(COYOTE_BIN);
-    Command::new(binary)
-        .args(args)
-        .current_dir(cwd)
-        .env("COYOTE_CONFIG_DIR", dir)
-        .env("COYOTE_CACHE_DIR", dir.join("cache"))
-        .env("HOME", &home)
-        .env("USERPROFILE", &home)
-        .env("NO_COLOR", "1")
-        .env("PATH", pinned_path(binary.parent().unwrap()))
-        .env_remove("COYOTE_LOG_PATH")
-        .env_remove("COYOTE_WORKSPACE_CONFIG_DIR")
-        .env_remove("IS_SANDBOX")
-        .env_remove("COYOTE_PROVIDER")
-        .env_remove("COYOTE_PLATFORM")
-        // The unit-test guard's workspace-memory pin; a shipped binary
-        // ignores it, and a run here starts without it unless a case sets it.
-        .env_remove(TEST_WORKSPACE_MEMORY_ROOT_ENV)
-        .envs(extra_env.iter().copied())
-        .stdin(Stdio::null())
-        .output()
-        .unwrap()
+    let binary = Path::new(support::bin::path());
+    coyote_command(&Dirs {
+        config: dir.to_path_buf(),
+        cache: dir.join("cache"),
+        home: dir.join("home"),
+        temp: env::temp_dir(),
+    })
+    .args(args)
+    .current_dir(cwd)
+    .env("NO_COLOR", "1")
+    .env("PATH", pinned_path(binary.parent().unwrap()))
+    .env_remove("IS_SANDBOX")
+    .envs(extra_env.iter().copied())
+    .stdin(Stdio::null())
+    .output()
+    .unwrap()
 }
 
 /// A PATH holding only `bin_dir` (the built binary's own directory) and the
@@ -1193,7 +1198,7 @@ fn every_documented_session_block_mistake_fails_at_graph_load() {
             "denied tool in chat.tools",
             "session:\n  chat:\n    instructions: Answer.\n    tools: [agent__spawn]\n",
             &[
-                "session.chat.tools entry 'agent__spawn' is not allowed in the chat turn (the agent__, job__, todo__, user__ and memory__ built-in families are refused)",
+                "session.chat.tools entry 'agent__spawn' is not allowed in the chat turn (the agent__, job__, todo__, user__, memory__ and mesh__ built-in families are refused)",
             ],
         ),
         (
@@ -1267,18 +1272,19 @@ fn count_lines_starting_with(text: &str, prefix: &str) -> usize {
 }
 
 /// One sample per denied prefix is refused at graph load with the one
-/// documented sentence, the entry echoed verbatim, and nothing printed to
-/// stdout.
+/// documented sentence for its family, the entry echoed verbatim, and
+/// nothing printed to stdout.
 #[test]
 fn usage_probe_every_denied_chat_tool_is_refused_before_any_prompt() {
-    const DENIED: &[&str] = &[
-        "agent__spawn",
-        "job__start",
-        "todo__add",
-        "user__select",
-        "memory__read",
+    const DENIED: &[(&str, &str)] = &[
+        ("agent__spawn", FAMILIES_REFUSED),
+        ("job__start", FAMILIES_REFUSED),
+        ("todo__add", FAMILIES_REFUSED),
+        ("user__select", FAMILIES_REFUSED),
+        ("memory__read", FAMILIES_REFUSED),
+        ("mesh__send", MESH_REFUSED),
     ];
-    for tool in DENIED {
+    for (tool, tail) in DENIED {
         let dir = fresh_config_dir("deny");
         let _guard = TempDirGuard(dir.clone());
         // A denied name placed second: the sweep must not stop at an allowed
@@ -1290,13 +1296,7 @@ fn usage_probe_every_denied_chat_tool_is_refused_before_any_prompt() {
             ),
         );
         let output = run_echo(&dir);
-        assert_fails_at_graph_load(
-            tool,
-            &output,
-            &[&format!(
-                "session.chat.tools entry '{tool}' is not allowed in the chat turn (the agent__, job__, todo__, user__ and memory__ built-in families are refused)"
-            )],
-        );
+        assert_fails_at_graph_load(tool, &output, &[&denied_message(tool, tail)]);
         assert!(
             stdout_of(&output).trim().is_empty(),
             "{tool}: a refused engage must print nothing to stdout:\n{}",
@@ -1313,34 +1313,37 @@ fn usage_probe_every_denied_chat_tool_is_refused_before_any_prompt() {
 #[test]
 fn usage_probe_denied_prefix_wins_at_load_whatever_else_the_list_holds() {
     const GLOBAL: &str = "must name a GLOBAL tool declared for this agent";
-    for (label, block, denied) in [
+    for (label, block, denied, tail) in [
         (
             "unknown name under a denied family",
             "global_tools: [fs_read.sh]\nsession:\n  chat:\n    instructions: Answer.\n    tools: [agent__does_not_exist]\n",
             "agent__does_not_exist",
+            FAMILIES_REFUSED,
         ),
         (
             "undeclared plain name ahead of a denied one",
             "session:\n  chat:\n    instructions: Answer.\n    tools: [not_a_tool, user__anything]\n",
             "user__anything",
+            FAMILIES_REFUSED,
         ),
         (
             "bare family prefix as the whole name",
             "global_tools: [fs_read.sh]\nsession:\n  chat:\n    instructions: Answer.\n    tools: [fs_read, memory__]\n",
             "memory__",
+            FAMILIES_REFUSED,
+        ),
+        (
+            "unknown name under the mesh family",
+            "session:\n  chat:\n    instructions: Answer.\n    tools: [mesh__does_not_exist]\n",
+            "mesh__does_not_exist",
+            MESH_REFUSED,
         ),
     ] {
         let dir = fresh_config_dir("deny-prefix");
         let _guard = TempDirGuard(dir.clone());
         write_fixture(&dir, block);
         let output = run_echo(&dir);
-        assert_fails_at_graph_load(
-            label,
-            &output,
-            &[&format!(
-                "session.chat.tools entry '{denied}' is not allowed in the chat turn (the agent__, job__, todo__, user__ and memory__ built-in families are refused)"
-            )],
-        );
+        assert_fails_at_graph_load(label, &output, &[&denied_message(denied, tail)]);
         let stderr = stderr_of(&output);
         assert!(
             !stderr.contains(GLOBAL) && !stderr.contains("Graph validation failed with"),
@@ -2604,10 +2607,7 @@ const UNCOMMENTED_CARRY: &str = "\ncarry:\n  - final_report\n";
 
 /// Read the shipped `graph.example.yaml` as LF text.
 fn example_graph_text() -> String {
-    lf_text(
-        &fs::read_to_string(Path::new(env!("CARGO_MANIFEST_DIR")).join("graph.example.yaml"))
-            .unwrap(),
-    )
+    support::repo::read("graph.example.yaml")
 }
 
 /// The copy of the example the carry test boots: the commented `carry:`
@@ -3142,7 +3142,7 @@ fn usage_probe_a_script_node_runs_with_only_the_binary_dir_and_the_system_shells
         "path run: exit {:?}\n{text}",
         output.status
     );
-    let bin_dir = Path::new(COYOTE_BIN).parent().unwrap();
+    let bin_dir = Path::new(support::bin::path()).parent().unwrap();
     let line = stdout_of(&output)
         .lines()
         .rev()

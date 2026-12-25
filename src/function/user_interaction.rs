@@ -141,32 +141,64 @@ pub async fn handle_user_tool(
             .unwrap_or(cmd_name),
     )?;
 
-    if ACP_SERVER.load(Ordering::SeqCst) {
-        let result = headless_value(ctx, headless_request(ctx, action, args))?;
-        queue_acp_permission(json!({
-            "action": action.name(),
-            "question": result["question"],
-            "options": result["options"],
-        }));
+    match UserInteractionRoute::at_depth(ctx.current_depth) {
+        UserInteractionRoute::Acp => {
+            let result = headless_value(ctx, headless_request(ctx, action, args))?;
+            queue_acp_permission(json!({
+                "action": action.name(),
+                "question": result["question"],
+                "options": result["options"],
+            }));
 
-        return Ok(result);
+            Ok(result)
+        }
+        UserInteractionRoute::Headless => {
+            emit_headless_default(
+                None,
+                &format!("{USER_FUNCTION_PREFIX}{}", action.name()),
+                None,
+            );
+            headless_value(ctx, headless_request(ctx, action, args))
+        }
+        UserInteractionRoute::Human => handle_direct(ctx, action, args),
+        UserInteractionRoute::Parent => handle_escalated(ctx, action, args).await,
+    }
+}
+
+/// Who answers a `user__*` call, exported to tool hooks as `ENV` so a hook
+/// sees the same decision `handle_user_tool` dispatches on.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum UserInteractionRoute {
+    Acp,
+    Headless,
+    Human,
+    Parent,
+}
+
+impl UserInteractionRoute {
+    pub(crate) const ENV: &'static str = "COYOTE_USER_INTERACTION_ROUTE";
+
+    /// ACP is checked before `HEADLESS` because an ACP server sets both and
+    /// relays questions to its client instead of answering with defaults.
+    pub(crate) fn at_depth(depth: usize) -> Self {
+        if ACP_SERVER.load(Ordering::SeqCst) {
+            Self::Acp
+        } else if HEADLESS.load(Ordering::SeqCst) {
+            Self::Headless
+        } else if depth == 0 {
+            Self::Human
+        } else {
+            Self::Parent
+        }
     }
 
-    if HEADLESS.load(Ordering::SeqCst) {
-        emit_headless_default(
-            None,
-            &format!("{USER_FUNCTION_PREFIX}{}", action.name()),
-            None,
-        );
-        return headless_value(ctx, headless_request(ctx, action, args));
-    }
-
-    let depth = ctx.current_depth;
-
-    if depth == 0 {
-        handle_direct(ctx, action, args)
-    } else {
-        handle_escalated(ctx, action, args).await
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Acp => "acp",
+            Self::Headless => "headless",
+            Self::Human => "human",
+            Self::Parent => "parent",
+        }
     }
 }
 
@@ -994,6 +1026,130 @@ mod tests {
             queued,
             vec![json!({ "action": "select", "question": question, "options": ["a", "b"] })]
         );
+        assert!(take_captured_headless_lines().is_empty());
+    }
+
+    fn attach_escalation_queue(ctx: &mut RequestContext, depth: usize) -> Arc<EscalationQueue> {
+        let queue = Arc::new(EscalationQueue::new());
+        ctx.current_depth = depth;
+        ctx.escalation_queue = Some(Arc::clone(&queue));
+        queue
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_prefers_acp_over_headless_and_the_parent() {
+        let _mode = HeadlessModeGuard::set(true, true);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let mut ctx = cmd_ctx();
+        let queue = attach_escalation_queue(&mut ctx, 1);
+        let args = json!({ "question": "dispatch acp-r4m", "options": ["a", "b"] });
+
+        let result = handle_user_tool(&mut ctx, "user__select", &args)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            headless_json("select", "dispatch acp-r4m", json!(["a", "b"]))
+        );
+        assert_eq!(
+            drain_acp_permissions(),
+            vec![
+                json!({ "action": "select", "question": "dispatch acp-r4m", "options": ["a", "b"] })
+            ]
+        );
+        assert!(take_captured_headless_lines().is_empty());
+        assert!(queue.pending_summary().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_without_acp_answers_headless_with_a_default_line() {
+        let _mode = HeadlessModeGuard::set(true, false);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let mut ctx = cmd_ctx();
+        let queue = attach_escalation_queue(&mut ctx, 1);
+        let args = json!({ "question": "dispatch hl-r4m", "options": ["a", "b"] });
+
+        let result = handle_user_tool(&mut ctx, "user__select", &args)
+            .await
+            .unwrap();
+
+        assert_eq!(
+            result,
+            headless_json("select", "dispatch hl-r4m", json!(["a", "b"]))
+        );
+        assert_eq!(
+            take_captured_headless_lines(),
+            vec!["[headless-default] node=- type=user__select answer=null"]
+        );
+        assert!(drain_acp_permissions().is_empty());
+        assert!(queue.pending_summary().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_at_depth_zero_asks_the_prompter_not_the_queue() {
+        let _mode = HeadlessModeGuard::set(false, false);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let (mut ctx, prompter) = scripted_ctx(vec![PromptAnswer::Selected("b".to_string())]);
+        let queue = attach_escalation_queue(&mut ctx, 0);
+        let args = json!({ "question": "dispatch root-r4m", "options": ["a", "b"] });
+
+        let result = handle_user_tool(&mut ctx, "user__select", &args)
+            .await
+            .unwrap();
+
+        assert_eq!(result, json!({ "answer": "b" }));
+        let [req] = prompter.requests().try_into().unwrap();
+        assert_eq!(req.question, "dispatch root-r4m");
+        assert!(queue.pending_summary().is_empty());
+        assert!(drain_acp_permissions().is_empty());
+        assert!(take_captured_headless_lines().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn dispatch_below_the_root_escalates_to_the_queue_not_the_prompter() {
+        let _mode = HeadlessModeGuard::set(false, false);
+        take_captured_headless_lines();
+        drain_acp_permissions();
+        let (mut ctx, prompter) = scripted_ctx(vec![]);
+        let queue = attach_escalation_queue(&mut ctx, 1);
+        let args = json!({ "question": "dispatch sub-r4m", "options": ["a", "b"] });
+
+        let raise = handle_user_tool(&mut ctx, "user__select", &args);
+        let reply = async {
+            let mut request = None;
+            for _ in 0..1000 {
+                if let Some(entry) = queue.pending_summary().first() {
+                    let id = entry["escalation_id"].as_str().unwrap().to_string();
+                    request = queue.take(&id);
+                    break;
+                }
+                tokio::task::yield_now().await;
+            }
+            let request = request.expect("escalation must reach the queue");
+            let asked = (request.question.clone(), request.options.clone());
+            request.reply_tx.send("a".to_string()).unwrap();
+            asked
+        };
+        let (result, asked) = tokio::join!(raise, reply);
+
+        assert_eq!(result.unwrap(), json!({ "answer": "a" }));
+        assert_eq!(
+            asked,
+            (
+                "[select] dispatch sub-r4m".to_string(),
+                Some(vec!["a".to_string(), "b".to_string()])
+            )
+        );
+        assert!(prompter.requests().is_empty());
+        assert!(drain_acp_permissions().is_empty());
         assert!(take_captured_headless_lines().is_empty());
     }
 

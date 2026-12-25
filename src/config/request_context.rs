@@ -1,53 +1,63 @@
 use super::bundles::installed_bundle_names;
 use super::child_sessions::{self, ChildSessionRoot, RootFile};
+use super::cost_report::{CacheHitWindow, cache_hit_warning, render_cost_report};
 use super::input::TOOL_LOOP_CHECKPOINT_TEXT;
 use super::mcp_tool_policy::{McpToolPolicy, SkillMcpLayer, ToolFilter, expand_mcp_server_alias};
+use super::mesh_config::{MeshBrief, render_mesh_info};
+use super::notices::{NoticeChange, NoticeStore};
 use super::rag_cache::{RagCache, RagKey};
-use super::run_stats::{RunCallOutcome, RunStats};
+use super::run_stats::{RunCallOutcome, RunStats, UsageEntry, record_by_key};
 use super::session::{
-    AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession,
+    AUTONAME_LABEL_PREFIX, AUTONAME_PLACEHOLDER, CompressionInfo, ExitedSession, ForkRekey,
     INTERRUPTED_RESPONSE_TEXT, KeepPolicy, Session, SessionScope, SystemPromptSplit,
     keep_token_budget, labeled_session_names, list_session_names, merged_session_names,
     min_reclaim_tokens, session_scope_dirs, valve_limit,
 };
 use super::skill::{SKILL_SCAFFOLD, Skill};
 use super::skill_policy::SkillPolicy;
-use super::skill_registry::{AgentToolGate, SkillRegistry};
-use super::todo::TodoList;
+use super::skill_registry::{
+    AgentToolGate, SkillBodyMode, SkillRegistry, grants_cover_tool, skill_instructions_block,
+    strip_skill_blocks,
+};
+use super::todo_state::{ContinuePolicy, TodoState};
 use super::tool_scope::{
     McpPromptCompletion, McpRuntime, ToolScope, format_prompt_arguments, sanitize_display_text,
 };
+use super::usage_ledger::{self, UsagePurpose, UsageRecord, UsageTags};
 use super::{
     AGENTS_DIR_NAME, Agent, AgentVariables, AppConfig, AppState, AssetCategory, CREATE_TITLE_ROLE,
-    CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
+    ChatText, CommandPrefix, Input, InstallFilter, LEFT_PROMPT, LastMessage, MESSAGES_FILE_NAME,
     MacroAllowlistLevel, MacroPolicy, MacroSource, MacroState, RESERVED_MACRO_NAMES, RIGHT_PROMPT,
     ResolvedMacro, Role, RoleLike, SESSIONS_DIR_NAME, SUMMARIZATION_PROMPT, SUMMARY_CONTEXT_PROMPT,
-    StateFlags, TEMP_ROLE_NAME, TEMP_SESSION_NAME, UiKind, UiMode, WORKSPACE_COYOTE_DIR_NAME,
-    WorkingMode, bundles, ensure_parent_exists, list_agents_with_descriptions, memory, paths,
+    StateFlags, TEMP_ROLE_NAME, TEMP_SESSION_NAME, UiKind, UiMode, WorkingMode, bundles,
+    ensure_parent_exists, list_agents_for_humans, memory, paths,
 };
 use super::{MessageContentToolCalls, prompts};
 use crate::client::native_format::NativeFormatState;
 use crate::client::{
-    Message, MessageContent, MessageRole, Model, ModelType, ThinkingBlock, TokenUsage, list_models,
+    Message, MessageContent, MessageRole, Model, ModelType, RunUsage, ThinkingBlock, TokenUsage,
+    UsageEstimate, list_models,
 };
-use crate::events::{self, AgentOutcome, Event, Origin};
+use crate::events::{self, AgentOutcome, Event, NoticeKind, Origin};
 use crate::function::{
     FunctionDeclaration, Functions, ToolCall, ToolCallTracker, ToolResult,
     agents::{AGENT_FUNCTION_PREFIX, is_spawn_tool},
     jobs::{DEFAULT_MAX_CONCURRENT_JOBS, JOB_FUNCTION_PREFIX, is_backgroundable_tool},
     memory::MEMORY_FUNCTION_PREFIX,
+    mesh::MESH_FUNCTION_PREFIX,
     rag_query::RAG_FUNCTION_PREFIX,
     skill::{SKILL_FUNCTION_PREFIX, report_withheld_tools},
-    todo::TODO_FUNCTION_PREFIX,
+    todo::{TODO_FUNCTION_PREFIX, TodoAccess, TodoFacts},
     undeclared_mcp_server_error,
     user_interaction::USER_FUNCTION_PREFIX,
 };
 use crate::graph::route::Branch;
 use crate::mcp::{
     CatalogItem, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpAuthReason, McpAuthRequired,
-    McpMissingSecrets, McpServerFeatures, McpServersConfig, McpTransportType,
-    is_auth_required_error, is_mcp_meta_function, mcp_meta_function_names,
+    McpMissingSecrets, McpServersConfig, is_auth_required_error, is_mcp_meta_function,
+    mcp_meta_function_names,
 };
+use crate::mesh::MeshSlot;
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
     PromptRequest, Prompter, human_present,
@@ -57,7 +67,7 @@ use crate::supervisor::Supervisor;
 use crate::supervisor::escalation::EscalationQueue;
 use crate::supervisor::mailbox::{Inbox, PeerRegistry};
 use crate::supervisor::notification::NotificationQueue;
-use crate::turn::{StdoutSink, UiSink};
+use crate::turn::{StdoutSink, UiSink, emit_notice};
 use crate::utils::fs::refuse_symlinked_dir;
 use crate::utils::process::ProcessStamp;
 use crate::utils::{
@@ -78,7 +88,7 @@ use crate::hooks::{self, HookEvent};
 use anyhow::{Context, Error, Result, anyhow, bail};
 use colored::Colorize;
 use gman::providers::SupportedProvider;
-use hooks::{McpServerHooks, RagSyncHooks};
+use hooks::{McpServerHooks, RagSyncHooks, SessionDeletedHooks};
 use indexmap::IndexMap;
 use indoc::formatdoc;
 use log::warn;
@@ -94,6 +104,22 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 use std::{env, fs, slice};
 use uuid::Uuid;
+
+mod overview_agents;
+mod overview_mcp;
+mod overview_models;
+mod overview_rags;
+mod overview_roles;
+mod overview_sessions;
+mod overview_skills;
+mod overview_tools;
+
+#[cfg(test)]
+pub(crate) use overview_mcp::McpToolDetail;
+pub(crate) use overview_mcp::{McpListing, McpServerDetail, McpServerRow, McpToolAccess};
+pub(crate) use overview_tools::{ToolRow, ToolSource};
+#[cfg(test)]
+pub(crate) use tests::{HelperConfigDirGuard, create_test_ctx};
 
 /// How often `cancel_background_tasks_and_wait` re-checks the supervisor
 /// for agents still running after the cancel.
@@ -218,6 +244,27 @@ pub struct SkillInstructionsConfig {
     pub instructions: Option<String>,
 }
 
+/// A fork written to disk but not yet switched to. The context still holds the original so
+/// the caller can re-key the mesh node first and only commit once that succeeded.
+#[derive(Debug)]
+#[must_use = "commit or abandon the fork; otherwise its file lingers and the context is unchanged"]
+pub struct PendingFork {
+    pub from: String,
+    pub to: String,
+    pub rekey: ForkRekey,
+    fork_path: PathBuf,
+    fork: Session,
+    /// The child-session directory copied for the fork, removed again if it is abandoned.
+    child_root: Option<ChildSessionRoot>,
+}
+
+/// A committed fork: both sessions are on disk and the context now holds the fork.
+#[derive(Debug, Clone)]
+pub struct ForkedSession {
+    pub from: String,
+    pub to: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct MemoryConfig {
     pub enabled: bool,
@@ -251,6 +298,23 @@ pub fn effective_max_concurrent_jobs(agent: Option<&Agent>, app: &AppConfig) -> 
 
 pub fn jobs_enabled(agent: Option<&Agent>, app: &AppConfig) -> bool {
     app.function_calling_support && effective_max_concurrent_jobs(agent, app) > 0
+}
+
+/// A spawned child gets a fresh, empty slot, so this is false for every child even when
+/// the parent's is on.
+pub fn mesh_tools_available(app: &AppConfig, mesh: &MeshSlot) -> bool {
+    app.function_calling_support && app.mesh.enabled && mesh.get().is_some()
+}
+
+fn check_builtin_session_name(agent: &Agent, name: Option<&str>) -> Result<()> {
+    if agent.is_builtin() && name.is_some_and(|n| n != TEMP_SESSION_NAME) {
+        bail!(
+            "Built-in agent '{}' does not keep sessions: its files live in a per-process \
+             temp dir that is removed on exit; re-run without a session name.",
+            agent.name()
+        );
+    }
+    Ok(())
 }
 
 /// Whether `spawned`, when run as a child, gets a persisted session of its
@@ -384,6 +448,46 @@ fn chat_agent_engage_failure(delegate_name: &str, graph_agent: &str) -> String {
     format!("Failed to engage chat agent '{delegate_name}' for graph agent '{graph_agent}'")
 }
 
+/// The smallest prompt Anthropic caches on most models; a shorter prompt
+/// writes nothing, so it is never flagged as a cache miss.
+const CACHE_MISS_MIN_PROMPT_TOKENS: u64 = 1024;
+
+/// One greppable line per request. The trailing `cache_miss` marks a prompt
+/// that wrote more to the cache than it read back.
+fn token_usage_log_line(
+    agent: &str,
+    model_id: &str,
+    usage: &TokenUsage,
+    cost: Option<f64>,
+) -> String {
+    let prompt = usage.total_prompt_tokens();
+    let cache_read = usage.cache_read_input_tokens.unwrap_or(0);
+    let write_5m = usage.cache_creation_5m_input_tokens();
+    let write_1h = usage.cache_creation_1h_input_tokens.unwrap_or(0);
+    let cache_hit = match prompt {
+        0 => 0.0,
+        prompt => cache_read as f64 * 100.0 / prompt as f64,
+    };
+    let cost = cost.map_or_else(|| "unpriced".to_string(), |cost| format!("${cost:.4}"));
+    let mut line = format!(
+        "token-usage: agent={agent} model={model_id} prompt={prompt} input={} cache_read={cache_read} cache_write_5m={write_5m} cache_write_1h={write_1h} output={} cache_hit={cache_hit:.1}% cost={cost}",
+        usage.input_tokens.unwrap_or(0),
+        usage.output_tokens.unwrap_or(0),
+    );
+    if write_5m.saturating_add(write_1h) > cache_read && prompt >= CACHE_MISS_MIN_PROMPT_TOKENS {
+        line.push_str(" cache_miss");
+    }
+    line
+}
+
+fn token_usage_log_level(app: &AppConfig) -> log::Level {
+    if app.log_token_usage {
+        log::Level::Info
+    } else {
+        log::Level::Debug
+    }
+}
+
 /// Seeds a delegate's shared variables from the session block's
 /// `chat.variables`, prompting for whatever the block and the declared
 /// defaults leave unset. A no-op when the delegate declares no variables or
@@ -477,6 +581,17 @@ fn fitted_table(header: &[&str], width: Option<u16>) -> Table {
     table
 }
 
+// Never empty: the built-ins are always listed after the user agents.
+fn agents_table_rows() -> Vec<[String; 2]> {
+    list_agents_for_humans()
+        .into_iter()
+        .map(|listing| {
+            let help = listing.help_text();
+            [listing.name, help]
+        })
+        .collect()
+}
+
 fn mcp_prompt_rows(items: &[CatalogItem]) -> Vec<[String; 4]> {
     items
         .iter()
@@ -504,7 +619,7 @@ fn complete_skills_with_descriptions(names: Vec<String>) -> Vec<(String, Option<
         .collect()
 }
 
-const SET_COMPLETION_KEYS: [&str; 29] = [
+const SET_COMPLETION_KEYS: [&str; 30] = [
     "auto_continue",
     "command_prefix",
     "continuation_prompt",
@@ -534,6 +649,7 @@ const SET_COMPLETION_KEYS: [&str; 29] = [
     "save",
     "highlight",
     "raw_markdown",
+    "tui_command_hints",
 ];
 
 fn toggled_enabled_macros(
@@ -664,6 +780,16 @@ pub struct RequestContext {
     pub last_token_usage: Option<TokenUsage>,
     pub last_cost: Option<f64>,
 
+    /// Cumulative usage for the whole run, shared with branch forks so a caller holding
+    /// the handle can read the total after every context in the run is gone.
+    pub run_usage: Arc<RunUsage>,
+
+    /// A child's graph-branch usage, by model, shared with its branch forks.
+    /// A branch's session is a clone that is never written back, so the child
+    /// folds this into its own session once its graph run ends. `None` on a
+    /// root context, whose branch usage reaches its session as descendants.
+    branch_usage: Option<Arc<parking_lot::Mutex<IndexMap<String, UsageEntry>>>>,
+
     /// Prompt-side tokens from the most recent request that reported usage.
     /// Unlike `last_token_usage`, this is never clobbered by requests that
     /// report nothing (e.g. a stream rejected before `message_start`), so the
@@ -712,6 +838,9 @@ pub struct RequestContext {
     /// the "tools unavailable" warning prints once per RequestContext; reset
     /// on use_session/exit_session (and on use_agent/exit_agent).
     pub graph_chat_fc_warned: bool,
+    /// This context's own prompt-cache hit rate; forks and children start
+    /// their own, since each sends a different prompt.
+    pub(crate) cache_hit_window: CacheHitWindow,
     /// Branch taken by the most recent graph turn and whether the caller forced it.
     pub last_graph_branch: Option<(Branch, bool)>,
     /// The config agent engaged for the session's chat turns, when
@@ -742,17 +871,21 @@ pub struct RequestContext {
     /// will run, consumed by `run_agent_for_graph`.
     pub peer_assignment: Option<(String, Arc<Inbox>)>,
     pub escalation_queue: Option<Arc<EscalationQueue>>,
+    /// The reason the envoy's `envoy__refuse` call gave, which the envoy runner reads
+    /// when the run ends; the first call wins. Only the runner sets one; branches share
+    /// it and children start without.
+    pub refusal: Option<Arc<parking_lot::Mutex<Option<String>>>>,
     /// Usage accumulator for the whole run, shared with every branch fork
-    /// and spawned child. `None` unless a caller began one on the root.
-    pub run_stats: Option<Arc<RunStats>>,
+    /// and spawned child.
+    pub run_stats: Arc<RunStats>,
     pub notification_queue: Arc<NotificationQueue>,
     pub current_depth: usize,
-    pub auto_continue_count: usize,
     pub pending_tasks_guardrail_count: u32,
-    pub todo_list: TodoList,
+    pub(in crate::config) todo: TodoState,
+    /// The notices the full-screen UI filed, kept in the session as the
+    /// todo list is.
+    pub notices: NoticeStore,
     pub skill_registry: SkillRegistry,
-    pub last_continuation_response: Option<String>,
-    pub auto_continue_paused: Option<String>,
     pub pending_prefill: Option<String>,
     /// The images `pending_prefill`'s `[Image #N]` placeholders name. The
     /// REPL drops them when it takes the text: only the TUI sends image
@@ -764,6 +897,12 @@ pub struct RequestContext {
     pub pasted_images: Vec<String>,
 
     pub session_abort: Option<AbortSignal>,
+
+    /// `mesh.enabled` as config.yaml loaded it. `.mesh on` / `.mesh off` rewrite the
+    /// in-memory copy for the rest of the run, so this one is what tells the REPL whether
+    /// entering a session should join: only a config that asked for it does. Never
+    /// written after construction, never persisted, and false for every spawned child.
+    pub mesh_enabled_in_config: bool,
 
     /// The signal a child agent's run is under. For a background child it is
     /// the one `agent__spawn` registers with the supervisor, so `agent__cancel`
@@ -802,6 +941,7 @@ pub struct RequestContext {
 
 impl RequestContext {
     pub fn new(app: Arc<AppState>, working_mode: WorkingMode) -> Self {
+        let mesh_enabled_in_config = app.config.mesh.enabled;
         let prompt_memory = Arc::new(PromptMemory::default());
         let prompter = default_prompter(&prompt_memory);
         Self {
@@ -822,6 +962,8 @@ impl RequestContext {
             last_message: None,
             last_token_usage: None,
             last_cost: None,
+            run_usage: Arc::new(RunUsage::default()),
+            branch_usage: None,
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -833,6 +975,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: None,
@@ -845,20 +988,20 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            run_stats: None,
+            refusal: None,
+            run_stats: Arc::new(RunStats::default()),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: TodoList::default(),
+            todo: TodoState::default(),
+            notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
-            last_continuation_response: None,
-            auto_continue_paused: None,
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: None,
+            mesh_enabled_in_config,
             task_abort: None,
             top_level_agent_id: None,
             render_mode: RenderMode::default(),
@@ -898,6 +1041,7 @@ impl RequestContext {
             mcp_runtime.sync_from_registry(registry);
         }
 
+        let mesh_enabled_in_config = app.config.mesh.enabled;
         let prompt_memory = Arc::new(PromptMemory::default());
         let prompter = default_prompter(&prompt_memory);
         let mut ctx = Self {
@@ -918,6 +1062,8 @@ impl RequestContext {
             last_message: None,
             last_token_usage: None,
             last_cost: None,
+            run_usage: Arc::new(RunUsage::default()),
+            branch_usage: None,
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -933,6 +1079,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: None,
@@ -945,20 +1092,20 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: None,
-            run_stats: None,
+            run_stats: Arc::new(RunStats::default()),
+            refusal: None,
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth: 0,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: TodoList::default(),
+            todo: TodoState::default(),
+            notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
-            last_continuation_response: None,
-            auto_continue_paused: None,
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: None,
+            mesh_enabled_in_config,
             task_abort: None,
             top_level_agent_id: None,
             render_mode: RenderMode::default(),
@@ -968,6 +1115,7 @@ impl RequestContext {
             #[cfg(test)]
             test_summary_fetch: None,
         };
+
         ctx.refresh_mcp_tool_filters();
         Ok(ctx)
     }
@@ -1055,6 +1203,8 @@ impl RequestContext {
             last_message: self.last_message.clone(),
             last_token_usage: self.last_token_usage.clone(),
             last_cost: self.last_cost,
+            run_usage: Arc::clone(&self.run_usage),
+            branch_usage: self.branch_usage.clone(),
             last_prompt_token_usage: self.last_prompt_token_usage,
             valve_checkpoint_floor: self.valve_checkpoint_floor,
             system_prompt_split: parking_lot::Mutex::new(*self.system_prompt_split.lock()),
@@ -1066,6 +1216,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: false,
             graph_chat_fc_warned: self.graph_chat_fc_warned,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: self.last_graph_branch,
             delegate,
             child_session_root: self.child_session_root.clone(),
@@ -1078,20 +1229,20 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: self.escalation_queue.clone(),
+            refusal: self.refusal.clone(),
             run_stats: self.run_stats.clone(),
             notification_queue: self.notification_queue.clone(),
             current_depth: self.current_depth,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: self.todo_list.clone(),
+            todo: self.todo.for_branch(),
+            notices: self.notices.clone(),
             skill_registry: self.skill_registry.clone(),
-            last_continuation_response: None,
-            auto_continue_paused: self.auto_continue_paused.clone(),
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: self.session_abort.clone(),
+            mesh_enabled_in_config: false,
             task_abort: self.task_abort.clone(),
             // Branches never own the top-level `agent.*` bracket; only the
             // root flow that opened it may fire its terminal event.
@@ -1112,6 +1263,10 @@ impl RequestContext {
         inbox: Arc<Inbox>,
         self_agent_id: String,
     ) -> Self {
+        debug_assert!(
+            app.mesh.get().is_none(),
+            "a child context must be built on an AppState whose mesh slot is empty"
+        );
         let tool_call_tracker = ToolCallTracker::new(4, 10);
 
         Self {
@@ -1132,6 +1287,8 @@ impl RequestContext {
             last_message: None,
             last_token_usage: None,
             last_cost: None,
+            run_usage: Arc::new(RunUsage::default()),
+            branch_usage: Some(Arc::default()),
             last_prompt_token_usage: None,
             valve_checkpoint_floor: None,
             system_prompt_split: parking_lot::Mutex::default(),
@@ -1147,6 +1304,7 @@ impl RequestContext {
             native_format: NativeFormatState::default(),
             persists_session: true,
             graph_chat_fc_warned: false,
+            cache_hit_window: CacheHitWindow::default(),
             last_graph_branch: None,
             delegate: None,
             child_session_root: parent.child_session_root.clone(),
@@ -1159,20 +1317,20 @@ impl RequestContext {
             peer_registry: None,
             peer_assignment: None,
             escalation_queue: parent.escalation_queue.clone(),
+            refusal: None,
             run_stats: parent.run_stats.clone(),
             notification_queue: Arc::new(NotificationQueue::new()),
             current_depth,
-            auto_continue_count: 0,
             pending_tasks_guardrail_count: 0,
-            todo_list: TodoList::default(),
+            todo: TodoState::default(),
+            notices: NoticeStore::default(),
             skill_registry: SkillRegistry::default(),
-            last_continuation_response: None,
-            auto_continue_paused: None,
             pending_prefill: None,
             pending_prefill_images: Vec::new(),
             pending_images: Vec::new(),
             pasted_images: Vec::new(),
             session_abort: None,
+            mesh_enabled_in_config: false,
             task_abort: None,
             top_level_agent_id: None,
             render_mode: parent.render_mode,
@@ -1212,13 +1370,17 @@ impl RequestContext {
         }
     }
 
-    fn update_app_config(&mut self, update: impl FnOnce(&mut AppConfig)) {
+    pub(crate) fn update_app_config(&mut self, update: impl FnOnce(&mut AppConfig)) {
         let mut app_config = (*self.app.config).clone();
         update(&mut app_config);
 
         let mut app_state = (*self.app).clone();
         app_state.config = Arc::new(app_config);
         self.app = Arc::new(app_state);
+        self.app
+            .mesh
+            .command_prefix()
+            .store(self.app.config.command_prefix);
     }
 
     pub fn command_prefix(&self) -> CommandPrefix {
@@ -1301,30 +1463,13 @@ impl RequestContext {
             .clone()
     }
 
-    /// The supervisor, made for jobs alone when no engaged agent needed one.
-    pub fn ensure_supervisor(&mut self) -> Arc<RwLock<Supervisor>> {
-        if let Some(supervisor) = &self.supervisor {
-            return Arc::clone(supervisor);
-        }
-        let max_jobs = effective_max_concurrent_jobs(self.agent.as_ref(), &self.app.config);
-        let supervisor = Arc::new(RwLock::new(
-            Supervisor::new(0, 0).with_max_concurrent_jobs(max_jobs),
-        ));
-        self.supervisor = Some(Arc::clone(&supervisor));
-        supervisor
-    }
-
     pub fn begin_run_stats(&mut self) -> Arc<RunStats> {
-        self.run_stats
-            .get_or_insert_with(|| Arc::new(RunStats::default()))
-            .clone()
+        self.run_stats.clone()
     }
 
-    /// Records one attempted model call on the run's accumulator, if any.
+    /// Records one attempted model call on the run's accumulator.
     pub fn record_run_call(&self, outcome: RunCallOutcome) {
-        if let Some(stats) = &self.run_stats {
-            stats.record_outcome(outcome);
-        }
+        self.run_stats.record_outcome(outcome);
     }
 
     pub fn ensure_inbox(&mut self) -> Arc<Inbox> {
@@ -1333,58 +1478,52 @@ impl RequestContext {
             .clone()
     }
 
+    /// The supervisor this context holds, installing a budget-less one when it has none:
+    /// no agent spawns, jobs capped as the config for this context allows. That is the
+    /// shape a top-level context gets the first time it backgrounds a job.
+    pub fn ensure_supervisor(&mut self) -> Arc<RwLock<Supervisor>> {
+        self.ensure_supervisor_with_jobs_cap(None)
+    }
+
+    /// `max_jobs` is for a caller that has already resolved the cap, as the driver has for
+    /// a child whose agent config it holds; `None` falls back to this context's own config.
+    pub fn ensure_supervisor_with_jobs_cap(
+        &mut self,
+        max_jobs: Option<usize>,
+    ) -> Arc<RwLock<Supervisor>> {
+        if let Some(sup) = self.supervisor.as_ref() {
+            return Arc::clone(sup);
+        }
+        let max_jobs = max_jobs.unwrap_or_else(|| {
+            effective_max_concurrent_jobs(self.agent.as_ref(), &self.app.config)
+        });
+        let sup = Arc::new(RwLock::new(
+            Supervisor::new(0, 0).with_max_concurrent_jobs(max_jobs),
+        ));
+        self.supervisor = Some(Arc::clone(&sup));
+        sup
+    }
+
     pub fn rag_cache(&self) -> &Arc<RagCache> {
         &self.app.rag_cache
     }
 
-    pub fn init_todo_list(&mut self, goal: &str) {
-        self.todo_list = TodoList::new(goal);
-        self.auto_continue_paused = None;
-        self.sync_todo_state_to_session();
-        self.publish_todo_update();
+    pub fn todo(&self) -> &TodoState {
+        &self.todo
     }
 
-    pub fn add_todo(&mut self, task: &str) -> usize {
-        let id = self.todo_list.add(task);
+    /// The only way to change todo state. Afterwards it always mirrors the
+    /// state into the session (Session::sync_todo_state is equality-guarded,
+    /// so an unchanged state never dirties it), and publishes TodoUpdated
+    /// (root context only) when the list changed.
+    pub fn edit_todos<R>(&mut self, f: impl FnOnce(&mut TodoState) -> R) -> R {
+        let before = self.todo.list_rev();
+        let out = f(&mut self.todo);
         self.sync_todo_state_to_session();
-        self.publish_todo_update();
-        id
-    }
-
-    pub fn mark_todo_done(&mut self, id: usize) -> bool {
-        let marked = self.todo_list.mark_done(id);
-        self.sync_todo_state_to_session();
-        if marked {
+        if self.todo.list_rev() != before {
             self.publish_todo_update();
         }
-        marked
-    }
-
-    pub fn clear_todo_list(&mut self) {
-        self.todo_list.clear();
-        self.auto_continue_count = 0;
-        self.auto_continue_paused = None;
-        self.sync_todo_state_to_session();
-        self.publish_todo_update();
-    }
-
-    pub(crate) fn replace_todo_list(&mut self, list: TodoList) {
-        self.todo_list = list;
-        self.publish_todo_update();
-    }
-
-    pub fn increment_auto_continue_count(&mut self) {
-        self.auto_continue_count += 1;
-    }
-
-    pub fn pause_auto_continue(&mut self, reason: &str) {
-        self.auto_continue_paused = Some(reason.to_string());
-        self.sync_todo_state_to_session();
-    }
-
-    pub fn resume_auto_continue(&mut self) {
-        self.auto_continue_paused = None;
-        self.sync_todo_state_to_session();
+        out
     }
 
     /// Eagerly mirrors todo state into the session copy so every save path
@@ -1392,7 +1531,33 @@ impl RequestContext {
     /// state without each needing its own sync step.
     fn sync_todo_state_to_session(&mut self) {
         if let Some(session) = self.session.as_mut() {
-            session.sync_todo_state(&self.todo_list, self.auto_continue_paused.as_deref());
+            session.sync_todo_state(&self.todo);
+        }
+    }
+
+    /// A read or dismiss that changed the store marks the session
+    /// incidentally dirty: it reaches a file the session already has on the
+    /// next flush or exit, but never asks to save or creates a file on its
+    /// own. A notice that only arrived rides along with whatever saves the
+    /// session next.
+    pub(crate) fn apply_notice_changes(&mut self, changes: impl IntoIterator<Item = NoticeChange>) {
+        let mut changed = false;
+        let mut user_changed = false;
+        for change in changes {
+            let filed = matches!(change, NoticeChange::Filed(_));
+            if self.notices.apply(change) {
+                changed = true;
+                user_changed |= !filed;
+            }
+        }
+        if !changed {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.sync_notices(&self.notices);
+            if user_changed {
+                session.mark_incidental_dirty();
+            }
         }
     }
 
@@ -1401,18 +1566,9 @@ impl RequestContext {
     fn publish_todo_update(&self) {
         if self.self_agent_id.is_none() {
             events::bus().publish(Event::TodoUpdated {
-                items: self.todo_list.todos.clone(),
+                list: self.todo.list().clone(),
             });
         }
-    }
-
-    pub fn reset_continuation_count(&mut self) {
-        self.auto_continue_count = 0;
-        self.last_continuation_response = None;
-    }
-
-    pub fn set_last_continuation_response(&mut self, response: String) {
-        self.last_continuation_response = Some(response);
     }
 
     pub fn state(&self) -> StateFlags {
@@ -1483,6 +1639,13 @@ impl RequestContext {
         match scope {
             SessionScope::Workspace => workspace,
             SessionScope::Global => global,
+        }
+    }
+
+    fn refuse_builtin_named_session(&self, name: Option<&str>) -> Result<()> {
+        match &self.agent {
+            Some(agent) => check_builtin_session_name(agent, name),
+            None => Ok(()),
         }
     }
 
@@ -1557,7 +1720,7 @@ impl RequestContext {
         }
     }
 
-    pub fn todo_info(&self) -> Result<String> {
+    fn ensure_auto_continue_enabled(&self) -> Result<()> {
         if !self.auto_continue_config().enabled {
             bail!(
                 "{}",
@@ -1566,12 +1729,29 @@ impl RequestContext {
                 )
             );
         }
+        Ok(())
+    }
 
-        if self.todo_list.is_empty() {
+    pub fn todo_info(&self) -> Result<String> {
+        self.ensure_auto_continue_enabled()?;
+
+        if self.todo.list().model_view_is_empty() {
             return Ok("No todos in the running list.\n".to_string());
         }
 
-        let mut out = self.todo_list.render_for_model();
+        let mut out = self.todo.list().render_for_model();
+        out.push('\n');
+        Ok(out)
+    }
+
+    pub fn todo_markdown(&self) -> Result<String> {
+        self.ensure_auto_continue_enabled()?;
+
+        if self.todo.list().is_empty() {
+            return Ok("No todos in the running list.\n".to_string());
+        }
+
+        let mut out = self.todo.list().render_markdown();
         out.push('\n');
         Ok(out)
     }
@@ -1585,8 +1765,7 @@ impl RequestContext {
                 )
             );
         }
-        let (role, _) = self.extract_role_impl(&self.app.config, false)?;
-        match self.select_functions(&role) {
+        match self.next_request_tools()? {
             None => Ok("No tools enabled for the next request.\n".to_string()),
             Some(functions) => {
                 let mut names: Vec<&str> = functions.iter().map(|f| f.name.as_str()).collect();
@@ -1607,72 +1786,39 @@ impl RequestContext {
         }
     }
 
-    pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
-        if let Some(secrets) = self
-            .app
-            .mcp_config
-            .as_ref()
-            .and_then(|config| config.blocked.get(name))
-        {
-            bail!("{}", self.mcp_missing_secrets_message(name, secrets));
-        }
-        let Some(spec) = self
-            .app
-            .mcp_config
-            .as_ref()
-            .and_then(|config| config.mcp_servers.get(name))
-        else {
-            bail!(
-                "MCP server '{name}' is not configured. Run `{}` to see what's available",
-                self.render_hints(".list mcp-servers")
-            );
-        };
-        let Some(handle) = self.tool_scope.mcp_runtime.servers.get(name).cloned() else {
-            bail!(
-                "MCP server '{name}' is not running. Enable it with `{} {name}`.",
-                self.render_hints(".mcp enable")
-            );
-        };
+    /// The tools the next request declares, as `.info tools` lists them.
+    fn next_request_tools(&self) -> Result<Option<Vec<FunctionDeclaration>>> {
+        let (role, _) = self.extract_role_impl(&self.app.config, false)?;
+        Ok(self.select_functions(&role))
+    }
 
-        let transport = match spec.transport_type {
-            McpTransportType::Stdio => "stdio",
-            McpTransportType::Http => "http",
-            McpTransportType::Sse => "sse",
-        };
-        let info = handle.peer_info();
-        let features =
-            McpServerFeatures::from_capabilities(name, info.as_ref().map(|i| &i.capabilities));
+    pub async fn mcp_server_info(&self, name: &str) -> Result<String> {
+        let detail = self.mcp_server_detail(name).await?;
         let mut capabilities: Vec<String> = vec![];
-        if features.tools {
+        if detail.serves_tools {
             capabilities.push("tools".to_string());
         }
-        if features.resources {
-            let resources = handle.list_all_resources().await;
-            let templates = handle.list_all_resource_templates().await;
-            let any_failed = resources.is_err() || templates.is_err();
-            let count = resources.map(|r| r.len()).unwrap_or_default()
-                + templates.map(|t| t.len()).unwrap_or_default();
+        if detail.resources != McpListing::NotDeclared {
+            let count = detail.resources.count() + detail.resource_templates.count();
+            let any_failed =
+                [detail.resources, detail.resource_templates].contains(&McpListing::Failed);
             if count > 0 {
                 capabilities.push(format!("resources ({count})"));
             } else if any_failed {
                 capabilities.push("resources (declared, list failed)".to_string());
             }
         }
-        if features.prompts {
-            match handle.list_all_prompts().await {
-                Ok(prompts) if prompts.is_empty() => {}
-                Ok(prompts) => capabilities.push(format!("prompts ({})", prompts.len())),
-                Err(_) => {
-                    capabilities.push("prompts (declared, list failed)".to_string());
-                }
-            }
+        match detail.prompts {
+            McpListing::NotDeclared | McpListing::Listed(0) => {}
+            McpListing::Listed(count) => capabilities.push(format!("prompts ({count})")),
+            McpListing::Failed => capabilities.push("prompts (declared, list failed)".to_string()),
         }
 
         const INFO_LABEL_WIDTH: usize = 15;
         let mut out = String::new();
         out.push_str(&format!(
-            "{:<INFO_LABEL_WIDTH$}{name} ({transport}, connected)\n",
-            "server"
+            "{:<INFO_LABEL_WIDTH$}{name} ({}, connected)\n",
+            "server", detail.transport
         ));
         out.push_str(&format!(
             "{:<INFO_LABEL_WIDTH$}{}\n",
@@ -1680,14 +1826,11 @@ impl RequestContext {
             capabilities.join(", ")
         ));
 
-        let filter = self.tool_scope.mcp_runtime.tool_filters.get(name);
-        let layers: Vec<(String, String)> = filter
-            .map(|f| {
-                f.layers()
-                    .map(|(source, patterns)| (format!("{source}:"), patterns.join(" | ")))
-                    .collect()
-            })
-            .unwrap_or_default();
+        let layers: Vec<(String, String)> = detail
+            .filter_layers
+            .iter()
+            .map(|(source, patterns)| (format!("{source}:"), patterns.join(" | ")))
+            .collect();
         if layers.is_empty() {
             out.push_str(&format!(
                 "{:<INFO_LABEL_WIDTH$}(none, all tools allowed)\n",
@@ -1710,58 +1853,48 @@ impl RequestContext {
             }
         }
 
-        let tools = handle
-            .list_all_tools()
-            .await
-            .with_context(|| format!("Failed to list tools on MCP server '{name}'"))?;
-        let mut names: Vec<String> = tools.iter().map(|tool| tool.name.to_string()).collect();
-        names.sort_unstable();
-        let allowed = names
+        let allowed = detail
+            .tools
             .iter()
-            .filter(|tool| filter.is_none_or(|f| f.allows(tool)))
+            .filter(|tool| matches!(tool.access, McpToolAccess::Allowed(_)))
             .count();
         out.push_str(&format!(
             "\ntools ({allowed} allowed / {} total)\n",
-            names.len()
+            detail.tools.len()
         ));
-        let name_width = names
+        let name_width = detail
+            .tools
             .iter()
-            .map(|tool| tool.chars().count())
+            .map(|tool| tool.name.chars().count())
             .max()
             .unwrap_or_default();
         let allowed_marker = "✓".green().bold().to_string();
         let hidden_marker = "✗".red().bold().to_string();
-        for tool in &names {
-            let explained = filter.map(|f| f.allows_explain(tool));
-            match explained {
-                None => out.push_str(&format!("  {allowed_marker} {tool}\n")),
-                Some(Ok(matches)) => {
+        for tool in &detail.tools {
+            let name = &tool.name;
+            match &tool.access {
+                McpToolAccess::Allowed(matches) if matches.is_empty() => {
+                    out.push_str(&format!("  {allowed_marker} {name}\n"));
+                }
+                McpToolAccess::Allowed(matches) => {
                     let chain: Vec<String> = matches
                         .iter()
-                        .map(|(source, pattern)| format!("{pattern} ({})", source.short_label()))
+                        .map(|(pattern, layer)| format!("{pattern} ({layer})"))
                         .collect();
-                    if chain.is_empty() {
-                        out.push_str(&format!("  {allowed_marker} {tool}\n"));
-                    } else {
-                        out.push_str(&format!(
-                            "  {allowed_marker} {tool:<name_width$}  {}\n",
-                            chain.join(" ∧ ")
-                        ));
-                    }
+                    out.push_str(&format!(
+                        "  {allowed_marker} {name:<name_width$}  {}\n",
+                        chain.join(" ∧ ")
+                    ));
                 }
-                Some(Err(source)) => out.push_str(&format!(
-                    "  {hidden_marker} {tool:<name_width$}  hidden by {} layer\n",
-                    source.short_label()
+                McpToolAccess::Hidden(layer) => out.push_str(&format!(
+                    "  {hidden_marker} {name:<name_width$}  hidden by {layer} layer\n"
                 )),
             }
         }
-        if let Some(f) = filter {
-            for (source, pattern) in f.dead_context_patterns(&names) {
-                out.push_str(&format!(
-                    "⚠ {} pattern '{pattern}' matches no allowed tools\n",
-                    source.short_label()
-                ));
-            }
+        for (layer, pattern) in &detail.dead_patterns {
+            out.push_str(&format!(
+                "⚠ {layer} pattern '{pattern}' matches no allowed tools\n"
+            ));
         }
 
         Ok(out)
@@ -1834,6 +1967,17 @@ impl RequestContext {
             .as_ref()
             .and_then(|a| a.compression_model().map(|s| s.to_string()))
             .or_else(|| self.app.config.compression_model.clone())
+    }
+
+    pub fn brief_model(&self) -> Option<String> {
+        self.agent
+            .as_ref()
+            .and_then(|a| a.brief_model().map(|s| s.to_string()))
+            .or_else(|| self.app.config.mesh.brief_model.clone())
+    }
+
+    pub fn envoy_model(&self) -> Option<String> {
+        self.app.config.mesh.envoy_model.clone()
     }
 
     pub fn compression_info(&self, app: &AppConfig) -> Result<CompressionInfo> {
@@ -1924,11 +2068,19 @@ impl RequestContext {
                 None,
             );
         }
+        self.absorb_descendant_usage();
         let mut taken = self.session.take();
+        // A built-in's sessions dir is inside its per-process temp dir, so a saved
+        // file would vanish moments later; the session is discarded outright.
+        let builtin = self.agent.as_ref().is_some_and(Agent::is_builtin);
         let exited = taken.as_mut().map(|session| {
+            if builtin {
+                return Ok(None);
+            }
             let sessions_dir = self.sessions_dir_for(session.scope());
             session.exit(
                 &sessions_dir,
+                self.app.config.save_session,
                 self.working_mode.is_repl(),
                 self.prompter.as_ref(),
                 Origin::from(&*self),
@@ -1945,12 +2097,13 @@ impl RequestContext {
             // so the message that belonged to it stops being continuous
             // either way, and the turn state it scoped goes with it: a todo
             // list or pause left behind would steer continuation in the now
-            // sessionless context.
+            // sessionless context. Its notices go too, or the next new
+            // session would carry them in as its own.
             self.discontinuous_last_message();
             self.last_graph_branch = None;
             self.graph_chat_fc_warned = false;
-            self.replace_todo_list(TodoList::default());
-            self.auto_continue_paused = None;
+            self.edit_todos(TodoState::reset);
+            self.notices = NoticeStore::default();
             if let Some(delegate) = self.delegate_agent_mut() {
                 delegate.exit_session();
             }
@@ -1959,7 +2112,7 @@ impl RequestContext {
         // succeeded and even with no session attached: a sessionless process
         // root still has a directory to drop.
         if let Some(root) = self.child_session_root.as_ref() {
-            child_sessions::settle_parent_exit(root, taken.as_ref());
+            child_sessions::settle_parent_exit(root, taken.as_ref(), self.app.config.save_session);
         }
         // The next session engaged in this context resolves its own root;
         // keeping this one would file its children under the exited uid.
@@ -1987,6 +2140,12 @@ impl RequestContext {
         self.self_agent_id.is_none() && !in_isolated_macro
     }
 
+    /// Saving under a new name (`.save session <name>`) deliberately copies the mesh lineage
+    /// id, `mesh_instance_id`, into the copy, so two saved sessions can share a lineage id.
+    /// Two processes opening both copies with the mesh on are serialised by `InstanceLock`:
+    /// the second acquire is refused, and that process has to run `.mesh on --fresh` to mint
+    /// its own id. Only `.fork` gives the new session a lineage of its own. The node keeps
+    /// serving this context, so its instance-registry row is filed under the new name.
     pub fn save_session(&mut self, name: Option<&str>, scope: Option<SessionScope>) -> Result<()> {
         let Some(session) = self.session.as_ref() else {
             bail!("No session");
@@ -1999,6 +2158,7 @@ impl RequestContext {
             }
             .to_string(),
         };
+        self.refuse_builtin_named_session(Some(&session_name))?;
         let scope = scope.unwrap_or_else(|| session.scope());
         if scope == SessionScope::Workspace && session_name == TEMP_SESSION_NAME {
             bail!(
@@ -2008,9 +2168,11 @@ impl RequestContext {
         }
         let session_path = self.session_file_for(&session_name, scope);
         let is_repl = self.working_mode.is_repl();
+        self.absorb_descendant_usage();
         let session = self.session.as_mut().unwrap();
         session.save(&session_name, &session_path, is_repl)?;
         session.set_scope(scope);
+        self.app.mesh.rename_session(&session_name);
         let (resolved_path, resolved_scope) = self.resolve_session_file(&session_name);
         if is_repl && resolved_path != session_path {
             println!(
@@ -2025,7 +2187,10 @@ impl RequestContext {
         Ok(())
     }
 
-    pub fn fork_session(&mut self, fork_name: Option<&str>) -> Result<()> {
+    /// Saves the active session and writes the fork to disk without switching to it, so a
+    /// caller can re-key the mesh node first and `commit_fork` only once that succeeded, or
+    /// `abandon_fork` if it did not.
+    pub fn prepare_fork(&mut self, fork_name: Option<&str>) -> Result<PendingFork> {
         let (current_name, scope) = match &self.session {
             Some(s) => (s.name().to_string(), s.scope()),
             None => bail!("No active session to fork"),
@@ -2041,7 +2206,11 @@ impl RequestContext {
                     .unwrap()
             }
         };
+        self.refuse_builtin_named_session(Some(&fork_name))?;
 
+        if fork_name == current_name {
+            bail!("Cannot fork '{current_name}' onto its own name; pick a different fork name");
+        }
         if fork_name == TEMP_SESSION_NAME {
             bail!("'{TEMP_SESSION_NAME}' is a reserved session name");
         }
@@ -2053,11 +2222,7 @@ impl RequestContext {
         self.save_session(None, None)?;
 
         let session = self.session.as_ref().unwrap();
-        let mut fork = session.clone();
-        fork.set_name(fork_name.clone());
-        fork.clear_autoname();
-        // A fork is a session of its own, not the old one renamed.
-        fork.new_instance();
+        let (mut fork, rekey) = session.fork(fork_name.clone());
         // The fresh root below is removed without the root lock on failure:
         // its uid was minted a few lines above, no parent file names it,
         // and nothing else can learn of it before the fork is attached.
@@ -2097,7 +2262,20 @@ impl RequestContext {
             return Err(error);
         }
 
-        self.session = Some(fork);
+        Ok(PendingFork {
+            from: current_name,
+            to: fork_name,
+            rekey,
+            fork_path,
+            fork,
+            child_root: new_root,
+        })
+    }
+
+    /// Cannot fail, so it is safe to run after the mesh node has already been re-keyed onto
+    /// the fork.
+    pub fn commit_fork(&mut self, pending: PendingFork) -> ForkedSession {
+        self.session = Some(pending.fork);
         // The fork owns its own child directory: its next spawn derives
         // the root from the fork's uid, never from the original's. A
         // process root inherited from before the session was attached
@@ -2109,12 +2287,27 @@ impl RequestContext {
             .child_session_root
             .take_if(|root| matches!(**root, ChildSessionRoot::Proc { .. }))
         {
-            child_sessions::settle_parent_exit(&root, None);
+            child_sessions::settle_parent_exit(&root, None, None);
         }
         self.child_session_root = None;
-        println!("Forked '{current_name}' → '{fork_name}'");
+        ForkedSession {
+            from: pending.from,
+            to: pending.to,
+        }
+    }
 
-        Ok(())
+    /// Best effort: a leftover file only makes the name unavailable until it is deleted by hand.
+    /// The child sessions copied for the fork go with it.
+    pub fn abandon_fork(&self, pending: PendingFork) {
+        if let Some(child_root) = pending.child_root.as_ref() {
+            child_sessions::remove_dir(&child_root.dir(), "fork abandoned");
+        }
+        if let Err(err) = remove_file(&pending.fork_path) {
+            warn!(
+                "Failed to remove the abandoned fork file '{}': {err}",
+                pending.fork_path.display()
+            );
+        }
     }
 
     /// The uid directory goes under its root lock, like every other
@@ -2296,11 +2489,13 @@ impl RequestContext {
         if dry_run || !self.persists_session {
             return Ok(());
         }
+        self.absorb_descendant_usage();
         let is_child = self.self_agent_id.is_some();
+        let save_default = self.app.config.save_session;
         let Some(session) = self.session.as_mut() else {
             return Ok(());
         };
-        if session.effective_save_session() != Some(true) {
+        if session.resolved_save_session(save_default) != Some(true) {
             return Ok(());
         }
         match session.flush() {
@@ -2695,11 +2890,8 @@ impl RequestContext {
     ) -> Result<(Role, Option<SystemPromptSplit>)> {
         let mut role = self.base_role(app);
 
-        if self.agent.is_none() && self.app.config.function_calling_support {
-            let config = self.auto_continue_config();
-            if config.enabled && config.inject_instructions {
-                role.append_to_prompt(prompts::DEFAULT_TODO_INSTRUCTIONS);
-            }
+        if self.agent.is_none() && TodoAccess::of(self).instructions {
+            role.append_to_prompt(prompts::DEFAULT_TODO_INSTRUCTIONS);
         }
 
         let policy = SkillPolicy::effective(
@@ -2710,6 +2902,7 @@ impl RequestContext {
         )?;
 
         if app.workspace_instructions.unwrap_or(true)
+            && !self.agent.as_ref().is_some_and(Agent::is_builtin)
             && let Ok(cwd) = env::current_dir()
         {
             let file_names = app
@@ -2782,9 +2975,14 @@ impl RequestContext {
         }
 
         let agent_gate = self.agent_tool_gate(app);
+        let body_mode = if self.session.is_some() {
+            SkillBodyMode::Omit
+        } else {
+            SkillBodyMode::Append
+        };
         Ok((
             self.skill_registry
-                .effective_role(&role, &policy, agent_gate.as_ref()),
+                .effective_role(&role, &policy, agent_gate.as_ref(), body_mode),
             prompt_split,
         ))
     }
@@ -2850,8 +3048,9 @@ impl RequestContext {
     /// without a block) memory is off regardless of the cascade.
     pub fn memory_config(&self) -> MemoryConfig {
         if let Some(agent) = self.chat_agent()
-            && graph::agent_has_graph(agent.name())
-            && !agent.graph_session().is_some_and(|b| b.chat.memory)
+            && (agent.is_builtin()
+                || (graph::agent_has_graph(agent.name())
+                    && !agent.graph_session().is_some_and(|b| b.chat.memory)))
         {
             return MemoryConfig::disabled();
         }
@@ -2944,6 +3143,17 @@ impl RequestContext {
         }
     }
 
+    pub fn continue_policy(&self) -> ContinuePolicy {
+        let config = self.auto_continue_config();
+        ContinuePolicy {
+            enabled: self.app.config.function_calling_support && config.enabled,
+            max: config.max_continues,
+            prompt: config
+                .continuation_prompt
+                .unwrap_or_else(|| prompts::DEFAULT_CONTINUATION_PROMPT.to_string()),
+        }
+    }
+
     pub fn set_temperature_on_role_like(&mut self, value: Option<f64>) -> bool {
         match self.role_like_mut() {
             Some(role_like) => {
@@ -3030,6 +3240,7 @@ impl RequestContext {
                     && !v.name.starts_with("skill__")
                     && !v.name.starts_with("rag__")
                     && !v.name.starts_with("job__")
+                    && !v.name.starts_with(MESH_FUNCTION_PREFIX)
             })
             .map(|v| v.name.clone())
             .collect()
@@ -3073,8 +3284,13 @@ impl RequestContext {
     /// with no chat delegate engaged, in the root context. Graph agents,
     /// delegates and spawned children keep only the servers they declare.
     fn agent_accepting_mcp_additions(&self) -> Option<&Agent> {
+        // A built-in agent's tool set is part of what it is, so the user never
+        // adds servers to it or takes them away.
         self.agent.as_ref().filter(|agent| {
-            !agent.is_graph() && self.delegate.is_none() && self.self_agent_id.is_none()
+            !agent.is_graph()
+                && !agent.is_builtin()
+                && self.delegate.is_none()
+                && self.self_agent_id.is_none()
         })
     }
 
@@ -3117,7 +3333,41 @@ impl RequestContext {
         }
     }
 
+    /// The enabled-tools list of the layer `.tool` writes to.
+    fn layer_enabled_tools(&self) -> Option<Vec<String>> {
+        if let Some(session) = &self.session {
+            session.enabled_tools()
+        } else if let Some(agent) = &self.agent {
+            agent.enabled_tools()
+        } else if let Some(role) = &self.role {
+            role.enabled_tools()
+        } else {
+            self.app.config.enabled_tools.clone()
+        }
+    }
+
+    /// Why `.tool disable` refuses `name`: `list` turns it on only through
+    /// an alias in `mapping_tools`.
+    fn tool_alias_refusal(&self, list: &[String], name: &str) -> Option<String> {
+        let named = list
+            .iter()
+            .any(|s| matches!(s.trim(), "all") || s.trim() == name);
+        (!named && self.tool_list_covers(list, name)).then(|| {
+            format!(
+                "Tool '{name}' is enabled via an alias in 'mapping_tools'. \
+                 Disable the alias instead, or set the list explicitly with `{}`.",
+                self.render_hints(".set enabled_tools")
+            )
+        })
+    }
+
     pub fn toggle_tool(&mut self, action: &str, name: &str) -> Result<()> {
+        println!("{}", self.toggle_tool_message(action, name)?);
+        Ok(())
+    }
+
+    /// Runs `.tool <action> <name>` and gives back what it reports.
+    pub(crate) fn toggle_tool_message(&mut self, action: &str, name: &str) -> Result<String> {
         let name = name.trim();
         let enable = match action {
             "enable" => true,
@@ -3153,26 +3403,17 @@ impl RequestContext {
             );
         }
 
-        let current: Option<Vec<String>> = if let Some(session) = &self.session {
-            session.enabled_tools()
-        } else if let Some(agent) = &self.agent {
-            agent.enabled_tools()
-        } else if let Some(role) = &self.role {
-            role.enabled_tools()
-        } else {
-            self.app.config.enabled_tools.clone()
-        };
+        let current = self.layer_enabled_tools();
         let layer = self.write_layer_label();
 
+        let mut note = None;
         let new_list: Vec<String> = if enable {
             match current {
                 Some(list) if list.iter().any(|s| s.trim() == "all") => {
-                    println!("Tool '{name}' is already enabled ('all' is set).");
-                    return Ok(());
+                    return Ok(format!("Tool '{name}' is already enabled ('all' is set)."));
                 }
                 Some(list) if self.tool_list_covers(&list, name) => {
-                    println!("Tool '{name}' is already enabled.");
-                    return Ok(());
+                    return Ok(format!("Tool '{name}' is already enabled."));
                 }
                 Some(mut list) => {
                     list.push(name.to_string());
@@ -3180,10 +3421,9 @@ impl RequestContext {
                 }
                 None => {
                     if self.agent.is_some() {
-                        println!(
+                        return Ok(format!(
                             "Tool '{name}' is already enabled (no filter is set; the agent's full tool pool is active)."
-                        );
-                        return Ok(());
+                        ));
                     }
                     vec![name.to_string()]
                 }
@@ -3194,28 +3434,30 @@ impl RequestContext {
                     if self.agent.is_some() {
                         let mut materialized = pool;
                         materialized.retain(|v| v != name);
-                        println!(
+                        note = Some(format!(
                             "Note: no filter was set; materialized the agent's pool into {} concrete tools.",
                             materialized.len()
-                        );
+                        ));
 
                         materialized
                     } else {
-                        println!("No tools are enabled in this context; nothing to disable.");
-                        return Ok(());
+                        return Ok(
+                            "No tools are enabled in this context; nothing to disable.".to_string()
+                        );
                     }
                 }
                 Some(list) if list.is_empty() => {
-                    println!("No tools are enabled in this context; nothing to disable.");
-                    return Ok(());
+                    return Ok(
+                        "No tools are enabled in this context; nothing to disable.".to_string()
+                    );
                 }
                 Some(list) if list.iter().any(|s| s.trim() == "all") => {
                     let mut materialized = pool;
                     materialized.retain(|v| v != name);
-                    println!(
+                    note = Some(format!(
                         "Note: expanded 'all' into {} concrete tools.",
                         materialized.len()
-                    );
+                    ));
 
                     materialized
                 }
@@ -3223,15 +3465,10 @@ impl RequestContext {
                     if list.iter().any(|s| s.trim() == name) {
                         list.retain(|s| s.trim() != name);
                         list
-                    } else if self.tool_list_covers(&list, name) {
-                        bail!(
-                            "Tool '{name}' is enabled via an alias in 'mapping_tools'. \
-                             Disable the alias instead, or set the list explicitly with `{}`.",
-                            self.render_hints(".set enabled_tools")
-                        );
+                    } else if let Some(refusal) = self.tool_alias_refusal(&list, name) {
+                        bail!("{refusal}");
                     } else {
-                        println!("Tool '{name}' is not enabled; nothing to do.");
-                        return Ok(());
+                        return Ok(format!("Tool '{name}' is not enabled; nothing to do."));
                     }
                 }
             }
@@ -3244,9 +3481,11 @@ impl RequestContext {
         }
 
         let verb = if enable { "Enabled" } else { "Disabled" };
-        println!("✓ {verb} tool '{name}' ({layer}).");
-
-        Ok(())
+        let done = format!("✓ {verb} tool '{name}' ({layer})."); // debris-exempt: the command's own output glyph
+        Ok(match note {
+            Some(note) => format!("{note}\n{done}"),
+            None => done,
+        })
     }
 
     pub async fn toggle_mcp_server(
@@ -3255,7 +3494,7 @@ impl RequestContext {
         name: &str,
         abort_signal: AbortSignal,
     ) -> Result<()> {
-        let name = name.trim();
+        let name = crate::repl::unquote_word(name.trim());
         let enable = match action {
             "enable" => true,
             "disable" => false,
@@ -3265,6 +3504,12 @@ impl RequestContext {
             ),
         };
 
+        if let Some(agent) = self.agent.as_ref().filter(|agent| agent.is_builtin()) {
+            bail!(
+                "Agent '{}' is built in, so its MCP servers cannot be enabled or disabled.",
+                agent.name()
+            );
+        }
         if self.agent.is_some() && self.agent_accepting_mcp_additions().is_none() {
             bail!(
                 "User-enabled MCP servers are only available to a top-level agent; this agent's MCP servers come from its config. \
@@ -3977,10 +4222,12 @@ impl RequestContext {
             ("theme", super::format_option_value(&app.theme)),
             ("tui_chart_height", app.tui_chart_height.to_string()),
             ("tui_chart_hint", app.tui_chart_hint.to_string()),
+            ("tui_command_hints", app.tui_command_hints.to_string()),
             (
                 "tui_composer_markdown",
                 app.tui_composer_markdown.to_string(),
             ),
+            ("auto_expand_thinking", app.auto_expand_thinking.to_string()),
             ("config_dir", display_path(&paths::config_dir())),
             ("config_file", display_path(&paths::config_file())),
             ("env_file", display_path(&paths::env_file())),
@@ -4057,11 +4304,13 @@ impl RequestContext {
         if let Ok((_, Some(log_path))) = paths::log_config() {
             items.push(("log_path", display_path(&log_path)));
         }
-        let output = items
+        let mut output = items
             .iter()
             .map(|(name, value)| format!("{name:<30}{value}\n"))
             .collect::<Vec<String>>()
             .join("");
+        output.push_str("mesh:\n");
+        output.push_str(&render_mesh_info(&app.mesh));
         Ok(output)
     }
 
@@ -4113,27 +4362,118 @@ impl RequestContext {
         }
     }
 
+    #[cfg(test)]
     pub fn record_token_usage(&mut self, usage: Option<TokenUsage>, model: &Model) {
+        self.record_token_usage_estimated(usage, model, UsageEstimate::default());
+    }
+
+    /// Records one chat call of this context's turn. An estimated prompt is
+    /// a guess with no cache reads in it, so it neither feeds the cache
+    /// hit-rate window nor replaces the last measured prompt size that
+    /// compression decisions read.
+    pub fn record_token_usage_estimated(
+        &mut self,
+        usage: Option<TokenUsage>,
+        model: &Model,
+        estimate: UsageEstimate,
+    ) {
         let cost = usage.as_ref().and_then(|u| u.cost_usd(model));
         if let Some(usage) = &usage {
-            debug!("token-usage: {usage:?}");
-            if let Some(session) = self.session.as_mut() {
-                session.accumulate_token_usage(usage);
-                if let Some(cost) = cost {
-                    session.accumulate_cost(cost);
+            let label = if self.records_own_usage() {
+                "root".to_string()
+            } else {
+                self.usage_label()
+            };
+            let billed = usage.billed_cost_usd(model);
+            self.account_usage(label, &model.id(), usage, cost, billed, estimate);
+            if !estimate.prompt {
+                self.observe_cache_hit_rate(usage);
+                // Partial usage from an aborted stream lands here on purpose:
+                // it is a genuine API-reported prompt measurement, not noise.
+                // Only usage-less recordings (failed requests) leave the
+                // previous measurement in place.
+                let prompt_tokens = usage.total_prompt_tokens();
+                if prompt_tokens > 0 {
+                    self.last_prompt_token_usage = Some(prompt_tokens as usize);
                 }
-            }
-            // Partial usage from an aborted stream lands here on purpose:
-            // it is a genuine API-reported prompt measurement, not noise.
-            // Only usage-less recordings (failed requests) leave the
-            // previous measurement in place.
-            let prompt_tokens = usage.total_prompt_tokens();
-            if prompt_tokens > 0 {
-                self.last_prompt_token_usage = Some(prompt_tokens as usize);
             }
         }
         self.last_token_usage = usage;
         self.last_cost = cost;
+        self.publish_usage_updated();
+    }
+
+    /// Records a call made on the context's behalf outside its turn, such as
+    /// a compression fold or a session title. It counts toward the session
+    /// and run cost but is not a turn: the last-call readings, the cache
+    /// window and the run's call count stay as they were.
+    pub fn record_side_call_usage(
+        &mut self,
+        purpose: UsagePurpose,
+        model: &Model,
+        usage: Option<TokenUsage>,
+        estimate: UsageEstimate,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        let cost = usage.cost_usd(model);
+        let billed = usage.billed_cost_usd(model);
+        self.account_usage(
+            purpose.label().to_string(),
+            &model.id(),
+            &usage,
+            cost,
+            billed,
+            estimate,
+        );
+        self.publish_usage_updated();
+    }
+
+    /// Adds one call's usage to the log, the ledger, the session (or the
+    /// run's descendant and sessionless totals) and the run usage. Those
+    /// totals take the billed cost, so a call with no price is counted as
+    /// unpriced rather than free.
+    fn account_usage(
+        &mut self,
+        ledger_label: String,
+        model_id: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+        billed: Option<f64>,
+        estimate: UsageEstimate,
+    ) {
+        let agent = self.self_agent_id.as_deref().unwrap_or("root");
+        log!(
+            token_usage_log_level(&self.app.config),
+            "{}",
+            token_usage_log_line(agent, model_id, usage, billed)
+        );
+        let record = UsageRecord {
+            label: ledger_label,
+            estimated: estimate.any(),
+            ..UsageRecord::new(model_id, usage, cost, billed).tagged(&self.usage_tags())
+        };
+        usage_ledger::write(&self.app.config, &record);
+        if let Some(session) = self.session.as_mut() {
+            session.accumulate_model_usage(model_id, usage, billed);
+            if !self.persists_session
+                && let Some(branch_usage) = &self.branch_usage
+            {
+                record_by_key(&mut branch_usage.lock(), model_id, usage, billed);
+            }
+        }
+        if !self.records_own_usage() {
+            self.run_stats
+                .record_descendant(&self.usage_label(), model_id, usage, billed);
+        } else if self.session.is_none() {
+            self.run_stats
+                .record_sessionless_own(model_id, usage, billed);
+        }
+        self.run_usage.record(usage, billed);
+    }
+
+    fn publish_usage_updated(&self) {
         // Only the session-owning root context feeds the footer. A child
         // agent or a graph branch (which clones the session but never writes
         // it back) would otherwise overwrite the user's totals with its own.
@@ -4141,8 +4481,122 @@ impl RequestContext {
             let right_prompt = self.render_prompt_right(&self.app.config);
             events::bus().publish(Event::UsageUpdated {
                 right_prompt,
-                origin: Origin::from(&*self),
+                origin: Origin::from(self),
             });
+        }
+    }
+
+    /// Whether this context's model calls are the root's own usage. A child,
+    /// a branch fork or the isolated macro context reports its calls to the
+    /// run's descendant ledger instead, which the root's session absorbs.
+    fn records_own_usage(&self) -> bool {
+        self.self_agent_id.is_none() && self.persists_session && !self.in_isolated_macro()
+    }
+
+    /// The name a descendant context's usage is totalled under: the graph
+    /// node it runs, else the agent it runs.
+    fn usage_label(&self) -> String {
+        if let Some(node) = &self.graph_node {
+            return node.clone();
+        }
+        if self.self_agent_id.is_none() && self.in_isolated_macro() {
+            return "macro".to_string();
+        }
+        self.agent
+            .as_ref()
+            .map(|agent| agent.name().to_string())
+            .or_else(|| self.self_agent_id.clone())
+            .unwrap_or_else(|| "branch".to_string())
+    }
+
+    pub(crate) fn usage_tags(&self) -> UsageTags {
+        UsageTags {
+            session: self
+                .session
+                .as_ref()
+                .map(|session| session.name().to_string()),
+            agent: self.agent.as_ref().map(|agent| agent.name().to_string()),
+            agent_id: self.self_agent_id.clone(),
+            node: self.graph_node.clone(),
+        }
+    }
+
+    fn observe_cache_hit_rate(&mut self, usage: &TokenUsage) {
+        let threshold = self.app.config.cache_hit_warn_threshold;
+        let Some(rate) =
+            self.cache_hit_window
+                .observe(usage, CACHE_MISS_MIN_PROMPT_TOKENS, threshold)
+        else {
+            return;
+        };
+        if self.records_own_usage() {
+            let agent = self.agent.as_ref().map_or("root", |agent| agent.name());
+            emit_notice(
+                self.ui.as_ref(),
+                NoticeKind::ToolWarning,
+                cache_hit_warning(agent, rate, threshold),
+                Origin::from(&*self),
+            );
+        } else {
+            warn!(
+                "{}",
+                cache_hit_warning(&self.usage_label(), rate, threshold)
+            );
+        }
+    }
+
+    /// Moves the usage the run's other contexts reported into the root's
+    /// session, so the session file carries it. Only the root drains: the
+    /// ledger is shared by every context in the run.
+    fn absorb_descendant_usage(&mut self) {
+        if !self.records_own_usage() {
+            return;
+        }
+        if let Some(session) = self.session.as_mut() {
+            session.absorb_descendants(self.run_stats.take_descendants());
+        }
+    }
+
+    /// Folds the usage this child's graph branches recorded into its own
+    /// session. The run's descendant ledger already counts those calls, so
+    /// this only moves them into the child's session file.
+    pub(crate) fn absorb_branch_usage(&mut self) {
+        let (Some(branch_usage), Some(session)) = (&self.branch_usage, self.session.as_mut())
+        else {
+            return;
+        };
+        session.absorb_own_usage(std::mem::take(&mut *branch_usage.lock()));
+    }
+
+    /// What `.cost` prints: the session's usage and its descendants', or
+    /// this run's when no session holds it. Descendant usage not yet
+    /// absorbed into the session is counted too.
+    pub fn cost_report(&self) -> String {
+        let pending = self.run_stats.descendants();
+        match &self.session {
+            Some(session) => {
+                let mut descendants = session.descendants().clone();
+                descendants.merge(&pending);
+                let own = UsageEntry {
+                    calls: session.usage_by_model().values().map(|e| e.calls).sum(),
+                    tokens: session.token_usage().clone(),
+                    cost_usd: session.cost(),
+                    unpriced_calls: session
+                        .usage_by_model()
+                        .values()
+                        .map(|e| e.unpriced_calls)
+                        .sum(),
+                };
+                render_cost_report(&own, session.usage_by_model(), &descendants, true)
+            }
+            None => {
+                let own_by_model = self.run_stats.sessionless_own();
+                let mut own = UsageEntry::default();
+                for entry in own_by_model.values() {
+                    own.merge(entry);
+                }
+                render_cost_report(&own, &own_by_model, &pending, false)
+            }
         }
     }
 
@@ -4304,6 +4758,7 @@ impl RequestContext {
 
     pub fn select_enabled_functions(&self, role: &Role) -> Vec<FunctionDeclaration> {
         let app = self.app.config.as_ref();
+        let builtin_agent = self.agent.as_ref().is_some_and(Agent::is_builtin);
         let mut functions = vec![];
         if app.function_calling_support {
             // Compute the set of tool names enabled by the role filter, drawn
@@ -4356,14 +4811,20 @@ impl RequestContext {
                 tool_names
             });
 
-            if let Some(ref tool_names) = role_filter {
+            // A built-in agent's catalog is its whole tool surface; the
+            // top-level pool must never leak into it.
+            if let Some(ref tool_names) = role_filter
+                && !builtin_agent
+            {
                 functions = self
                     .tool_scope
                     .functions
                     .declarations()
                     .iter()
                     .filter_map(|v| {
-                        if tool_names.contains(&v.name) {
+                        if !(self.in_graph_llm_node && v.name.starts_with(MESH_FUNCTION_PREFIX))
+                            && tool_names.contains(&v.name)
+                        {
                             Some(v.clone())
                         } else {
                             None
@@ -4383,11 +4844,11 @@ impl RequestContext {
                         ((!self.in_graph_llm_node && v.name.starts_with(USER_FUNCTION_PREFIX))
                             || (!matches!(role.skills_enabled(), Some(false))
                                 && v.name.starts_with(SKILL_FUNCTION_PREFIX))
-                            || (!self.in_graph_llm_node
-                                && self.auto_continue_config().enabled
-                                && v.name.starts_with(TODO_FUNCTION_PREFIX))
+                            || v.name.starts_with(TODO_FUNCTION_PREFIX)
                             || v.name.starts_with(RAG_FUNCTION_PREFIX)
-                            || v.name.starts_with(JOB_FUNCTION_PREFIX))
+                            || v.name.starts_with(JOB_FUNCTION_PREFIX)
+                            || (!self.in_graph_llm_node
+                                && v.name.starts_with(MESH_FUNCTION_PREFIX)))
                             && !existing.contains(&v.name)
                     })
                     .cloned()
@@ -4406,17 +4867,19 @@ impl RequestContext {
 
                 if let Some(ref tool_names) = role_filter {
                     agent_functions.retain(|v| {
-                        !(self.in_graph_llm_node && v.name.starts_with(TODO_FUNCTION_PREFIX))
+                        !(self.in_graph_llm_node && v.name.starts_with(MESH_FUNCTION_PREFIX))
                             && (tool_names.contains(&v.name)
                                 || (!matches!(agent.skills_enabled(), Some(false))
                                     && v.name.starts_with(SKILL_FUNCTION_PREFIX))
                                 || (!self.in_graph_llm_node
-                                    && (v.name.starts_with(USER_FUNCTION_PREFIX)
-                                        || v.name.starts_with(TODO_FUNCTION_PREFIX)))
+                                    && v.name.starts_with(USER_FUNCTION_PREFIX))
+                                || v.name.starts_with(TODO_FUNCTION_PREFIX)
                                 || v.name.starts_with(AGENT_FUNCTION_PREFIX)
                                 || v.name.starts_with(MEMORY_FUNCTION_PREFIX)
                                 || v.name.starts_with(RAG_FUNCTION_PREFIX)
-                                || v.name.starts_with(JOB_FUNCTION_PREFIX))
+                                || v.name.starts_with(JOB_FUNCTION_PREFIX)
+                                || (!self.in_graph_llm_node
+                                    && v.name.starts_with(MESH_FUNCTION_PREFIX)))
                     });
                 }
 
@@ -4441,6 +4904,9 @@ impl RequestContext {
             if matches!(role.can_spawn_agents(), Some(false)) {
                 functions.retain(|v| !is_spawn_tool(&v.name));
             }
+
+            let todo_access = TodoAccess::of(self);
+            functions.retain(|v| todo_access.offers(&v.name));
         }
 
         functions
@@ -4449,6 +4915,9 @@ impl RequestContext {
     pub fn select_enabled_mcp_servers(&self, role: &Role) -> Vec<FunctionDeclaration> {
         let app = self.app.config.as_ref();
         let mut mcp_functions = vec![];
+        if self.agent.as_ref().is_some_and(Agent::is_builtin) {
+            return mcp_functions;
+        }
         if app.mcp_server_support {
             let role_filter: Option<HashSet<String>> =
                 role.enabled_mcp_servers().map(|enabled_mcp_servers| {
@@ -4550,25 +5019,137 @@ impl RequestContext {
     }
 
     pub fn select_functions(&self, role: &Role) -> Option<Vec<FunctionDeclaration>> {
+        let declared = self.role_with_skill_tools_declared(role);
+        let role = declared.as_ref().unwrap_or(role);
         let mut functions = vec![];
         functions.extend(self.select_enabled_functions(role));
         functions.extend(self.select_enabled_mcp_servers(role));
         self.apply_job_tool_visibility(&mut functions);
 
-        // Pausing only makes sense with cross-turn history to resume from;
-        // without a session the user's answer would arrive with no context,
-        // so the declaration is withheld (handle_todo_tool also rejects).
-        // Macro contexts are deliberately sessionless, so pause is stripped
-        // inside isolated macros by design.
-        if self.session.is_none() {
-            let pause_name = format!("{TODO_FUNCTION_PREFIX}pause");
-            functions.retain(|f| f.name != pause_name);
-        }
-
         if functions.is_empty() {
             None
         } else {
             Some(functions)
+        }
+    }
+
+    /// `role` with the tools of the allowed but unloaded skills declared up
+    /// front, or `None` when the skill policy does not declare them.
+    fn role_with_skill_tools_declared(&self, role: &Role) -> Option<Role> {
+        let app = self.app.config.as_ref();
+        if !app.function_calling_support || self.agent.as_ref().is_some_and(Agent::is_builtin) {
+            return None;
+        }
+        let policy = SkillPolicy::effective(
+            app,
+            self.role.as_ref(),
+            self.chat_agent(),
+            self.session.as_ref(),
+        )
+        .ok()?;
+        let gate = self.agent_tool_gate(app);
+        self.skill_registry
+            .declare_unloaded_skill_tools(role, &policy, gate.as_ref(), |name| {
+                Skill::load(name).ok()
+            })
+    }
+
+    /// The skill a call to `tool` has to wait for: the tool is declared only
+    /// because an allowed skill that is not loaded grants it. A tool no
+    /// indexed skill grants is answered without reading any skill file, and
+    /// so is one an indexed skill grants, through the index's policy.
+    pub(crate) fn skill_required_for_tool(&self, tool: &str) -> Option<String> {
+        use super::skill_registry::GrantLookup;
+
+        let app = self.app.config.as_ref();
+        let gate = self.agent_tool_gate(app);
+        let (skill, policy) = match self.skill_registry.grant_lookup(tool, &app.mapping_tools) {
+            GrantLookup::NotGranted => return None,
+            GrantLookup::Granted { skill, policy } => (skill, policy),
+            GrantLookup::NoIndex => {
+                let policy = SkillPolicy::effective(
+                    app,
+                    self.role.as_ref(),
+                    self.chat_agent(),
+                    self.session.as_ref(),
+                )
+                .ok()?;
+                let (skill, _) = self
+                    .skill_registry
+                    .unloaded_skill_grants(&policy, gate.as_ref(), |name| Skill::load(name).ok())
+                    .into_iter()
+                    .find(|(_, granted)| grants_cover_tool(granted, tool, &app.mapping_tools))?;
+                (skill, policy)
+            }
+        };
+        // An llm node runs under the role it composed, not the base role.
+        let base = match self.role.as_ref().filter(|_| self.in_graph_llm_node) {
+            Some(role) => role.clone(),
+            None => self.base_role(app),
+        };
+        let role =
+            self.skill_registry
+                .effective_role(&base, &policy, gate.as_ref(), SkillBodyMode::Omit);
+        let offered = self
+            .select_enabled_functions(&role)
+            .iter()
+            .any(|function| function.name == tool);
+        (!offered).then_some(skill)
+    }
+
+    /// Records the loaded skills on the session, so a resume restores them,
+    /// and drops the queued instructions of any skill no longer loaded.
+    pub(crate) fn sync_session_loaded_skills(&mut self) {
+        let names = self.restorable_skill_names();
+        if let Some(session) = self.session.as_mut() {
+            session.set_loaded_skills(names);
+            session.retain_skill_instructions(|name| self.skill_registry.is_loaded(name));
+        }
+    }
+
+    /// An `auto_unload` skill lasts one turn and is never restored.
+    fn restorable_skill_names(&self) -> Vec<String> {
+        self.skill_registry
+            .loaded_skills()
+            .filter(|skill| !skill.auto_unload())
+            .map(|skill| skill.name().to_string())
+            .collect()
+    }
+
+    /// Loads the skills a resumed session recorded, so the tool-pool rebuild
+    /// that follows offers what they grant. A recorded skill's instructions
+    /// are already in the history, the compressed system message or the
+    /// saved queue. A session never writes skill instructions into its
+    /// prompt, so those of a skill loaded before the session was entered
+    /// are queued for the next user turn.
+    fn restore_session_skills(&mut self, app: &AppConfig, session: &mut Session) {
+        if !session.loaded_skills().is_empty() {
+            match SkillPolicy::effective(app, self.role.as_ref(), self.chat_agent(), Some(session))
+            {
+                Ok(policy) => {
+                    for name in session.loaded_skills() {
+                        if self.skill_registry.is_loaded(name) || !policy.allows(name) {
+                            continue;
+                        }
+                        if let Err(e) =
+                            Skill::load(name).and_then(|skill| self.skill_registry.insert(skill))
+                        {
+                            warn!("Failed to restore skill '{name}' for the session: {e}");
+                        }
+                    }
+                }
+                Err(e) => warn!("Failed to restore the session's skills: {e}"),
+            }
+        }
+        session.retain_skill_instructions(|name| self.skill_registry.is_loaded(name));
+        for skill in self.skill_registry.loaded_skills() {
+            let recorded = session
+                .loaded_skills()
+                .iter()
+                .any(|name| name == skill.name());
+            if !skill.body().is_empty() && !recorded {
+                session.seat_skill_instructions(skill.name(), skill_instructions_block(skill));
+            }
         }
     }
 
@@ -4925,6 +5506,10 @@ impl RequestContext {
         self.macro_flag && self.macro_non_isolated
     }
 
+    fn in_isolated_macro(&self) -> bool {
+        self.macro_flag && !self.macro_non_isolated
+    }
+
     pub fn macro_policy(&self) -> MacroPolicy {
         MacroPolicy::effective(
             &self.app.config,
@@ -4951,7 +5536,11 @@ impl RequestContext {
         {
             return vec![];
         }
-        match Macro::load(name, self.app.config.no_workspace_macros) {
+        match Macro::load(
+            name,
+            self.app.config.no_workspace_macros,
+            self.command_prefix(),
+        ) {
             Ok(macro_value) => macro_value.variable_completions(completed_args),
             Err(_) => vec![],
         }
@@ -5096,14 +5685,9 @@ impl RequestContext {
                 Ok(format!("Macros:\n{table}\n"))
             }
             "agents" => {
-                let entries = list_agents_with_descriptions();
-                if entries.is_empty() {
-                    return Ok("No agents found.\n".to_string());
-                }
-
                 let mut table = asset_table(&["name", "description"]);
-                for (name, description) in entries {
-                    table.add_row(vec![name, description]);
+                for row in agents_table_rows() {
+                    table.add_row(row.to_vec());
                 }
 
                 Ok(format!("Agents:\n{table}\n"))
@@ -5311,37 +5895,8 @@ impl RequestContext {
         if kind == "session" {
             return self.delete_sessions();
         }
-        let (dir, file_ext) = match kind {
-            "role" => (paths::roles_dir(), Some(".md")),
-            "rag" => (paths::rags_dir(), Some(".yaml")),
-            "macro" => (paths::macros_dir(), Some(".yaml")),
-            "skill" => (paths::skills_dir(), None),
-            "agent-data" => (paths::agents_data_dir(), None),
-            _ => bail!("Unknown kind '{kind}'"),
-        };
-        let names = match read_dir(&dir) {
-            Ok(rd) => {
-                let mut names = vec![];
-                for entry in rd.flatten() {
-                    let name = entry.file_name();
-                    match file_ext {
-                        Some(file_ext) => {
-                            if let Some(name) = name.to_string_lossy().strip_suffix(file_ext) {
-                                names.push(name.to_string());
-                            }
-                        }
-                        None => {
-                            if entry.path().is_dir() {
-                                names.push(name.to_string_lossy().to_string());
-                            }
-                        }
-                    }
-                }
-                names.sort_unstable();
-                names
-            }
-            Err(_) => vec![],
-        };
+        let (dir, file_ext) = Self::deletable_dir(kind)?;
+        let names = Self::deletable_names(&dir, file_ext);
         let names = if kind == "agent-data" {
             let candidates = self.agent_data_delete_candidates(&dir, names);
             if candidates.offered.is_empty()
@@ -5381,31 +5936,85 @@ impl RequestContext {
             self.delete_agent_data_selection(&dir, &select_names)?;
         } else {
             for name in select_names {
-                match file_ext {
-                    Some(ext) => {
-                        let path = dir.join(format!("{name}{ext}"));
-                        // Sidecars FIRST. If this fails, the .yaml is still on disk, the
-                        // RAG is still listed, and the user can retry. Unlinking the .yaml
-                        // first would make the deletion unretryable while leaving an
-                        // orphaned kit that whitelists a host once a sandbox picks it up.
-                        if kind == "rag" {
-                            paths::remove_rag_sidecars(&dir, &name)?;
-                        }
-                        remove_file(&path).with_context(|| {
-                            format!("Failed to delete {kind} at '{}'", path.display())
-                        })?;
-                    }
-                    None => {
-                        let path = dir.join(name);
-                        remove_dir_all(&path).with_context(|| {
-                            format!("Failed to delete {kind} at '{}'", path.display())
-                        })?;
-                    }
-                }
+                Self::delete_one(kind, &name)?;
             }
         }
         println!("✓ Successfully deleted {kind}.");
         Ok(())
+    }
+
+    /// Removes the one `kind` named `name` that `.delete <kind>` would
+    /// offer. Agent data is refused, because what of it is in use depends
+    /// on the context. Takes no context, so a pop-up job can run it while a
+    /// turn holds the context.
+    pub(crate) fn delete_one(kind: &str, name: &str) -> Result<()> {
+        if kind == "agent-data" {
+            bail!("Unknown kind '{kind}'");
+        }
+        let (dir, file_ext) = Self::deletable_dir(kind)?;
+        if !Self::deletable_names(&dir, file_ext)
+            .iter()
+            .any(|offered| offered == name)
+        {
+            bail!("Unknown {kind} '{name}'");
+        }
+        match file_ext {
+            Some(ext) => {
+                let path = dir.join(format!("{name}{ext}"));
+                // Sidecars FIRST. If this fails, the .yaml is still on disk, the
+                // RAG is still listed, and the user can retry. Unlinking the .yaml
+                // first would make the deletion unretryable while leaving an
+                // orphaned kit that whitelists a host once a sandbox picks it up.
+                if kind == "rag" {
+                    paths::remove_rag_sidecars(&dir, name)?;
+                }
+                remove_file(&path)
+                    .with_context(|| format!("Failed to delete {kind} at '{}'", path.display()))?;
+            }
+            None => {
+                let path = dir.join(name);
+                remove_dir_all(&path)
+                    .with_context(|| format!("Failed to delete {kind} at '{}'", path.display()))?;
+            }
+        }
+        Ok(())
+    }
+
+    /// The dir `.delete <kind>` lists, and the extension of its files; a
+    /// kind kept as one dir per item has none.
+    fn deletable_dir(kind: &str) -> Result<(PathBuf, Option<&'static str>)> {
+        Ok(match kind {
+            "role" => (paths::roles_dir(), Some(".md")),
+            "rag" => (paths::rags_dir(), Some(".yaml")),
+            "macro" => (paths::macros_dir(), Some(".yaml")),
+            "skill" => (paths::skills_dir(), None),
+            "agent-data" => (paths::agents_data_dir(), None),
+            _ => bail!("Unknown kind '{kind}'"),
+        })
+    }
+
+    fn deletable_names(dir: &Path, file_ext: Option<&str>) -> Vec<String> {
+        let Ok(rd) = read_dir(dir) else {
+            return vec![];
+        };
+        let mut names = vec![];
+        for entry in rd.flatten() {
+            let name = entry.file_name();
+            match file_ext {
+                Some(file_ext) => {
+                    if let Some(name) = name.to_string_lossy().strip_suffix(file_ext) {
+                        names.push(name.to_string());
+                    }
+                }
+                None => {
+                    if entry.path().is_dir() {
+                        names.push(name.to_string_lossy().to_string());
+                    }
+                }
+            }
+        }
+        names.sort_unstable();
+        names
     }
 
     fn attached_session_file(&self) -> Option<PathBuf> {
@@ -5668,22 +6277,34 @@ impl RequestContext {
     }
 
     fn delete_session_at(&self, name: &str, scope: SessionScope) -> Result<()> {
-        let path = self.session_file_for(name, scope);
-        let shown = sanitize_display_text(name);
         if self.is_attached_session(name, scope) {
             bail!("{}", self.session_in_use_message(name, scope));
         }
-        child_sessions::unlink_parent_yaml(&path).with_context(|| {
+        let path = self.session_file_for(name, scope);
+        let deleted =
+            Self::delete_session_file(&path, name, scope, &SessionDeletedHooks::resolve(self))?;
+        println!("{deleted}");
+        Ok(())
+    }
+
+    /// Removes a session file and the child sessions only it kept, fires
+    /// `session.deleted`, and returns the line that reports it. Takes no
+    /// context so a pop-up job can run it while a turn holds the context.
+    pub(crate) fn delete_session_file(
+        path: &Path,
+        name: &str,
+        scope: SessionScope,
+        hooks: &SessionDeletedHooks,
+    ) -> Result<String> {
+        let shown = sanitize_display_text(name);
+        child_sessions::unlink_parent_yaml(path).with_context(|| {
             format!(
                 "Failed to delete {scope} session '{shown}' at '{}'",
                 path.display()
             )
         })?;
-        let mut extras = hooks::role_extras(self);
-        extras.push(("COYOTE_SESSION_PATH", path.display().to_string()));
-        hooks::fire(HookEvent::SessionDeleted, self, &extras, None);
-        println!("Deleted {scope} session '{shown}'");
-        Ok(())
+        hooks.fire(path);
+        Ok(format!("Deleted {scope} session '{shown}'"))
     }
 
     pub fn rag_sources(&self) -> Result<String> {
@@ -6045,9 +6666,19 @@ impl RequestContext {
                 self.update_app_config(|app| app.dry_run = value);
             }
             "function_calling_support" => {
-                let value = value.parse().with_context(|| "Invalid value")?;
+                let value: bool = value.parse().with_context(|| "Invalid value")?;
                 if value && self.tool_scope.functions.is_empty() {
                     bail!("Function calling cannot be enabled because no functions are installed.")
+                }
+                if !value && self.app.mesh.get().is_some() {
+                    bail!(
+                        "Cannot disable function calling: the mesh is running and sends and receives messages through tools. Run .mesh off first, then .set function_calling_support false."
+                    );
+                }
+                if !value && self.app.config.mesh.enabled {
+                    bail!(
+                        "Cannot disable function calling: mesh.enabled is true and the mesh needs function calling. Run .mesh off first (or set mesh.enabled: false in config.yaml for the next start), then .set function_calling_support false."
+                    );
                 }
                 self.update_app_config(|app| app.function_calling_support = value);
             }
@@ -6074,6 +6705,10 @@ impl RequestContext {
                 let value = value.parse().with_context(|| "Invalid value")?;
                 self.update_app_config(|app| app.raw_markdown = value);
             }
+            "tui_command_hints" => {
+                let value = value.parse().with_context(|| "Invalid value")?;
+                self.update_app_config(|app| app.tui_command_hints = value);
+            }
             "command_prefix" => {
                 let value = value.parse()?;
                 self.update_app_config(|app| app.command_prefix = value);
@@ -6090,9 +6725,7 @@ impl RequestContext {
                 } else {
                     self.update_app_config(|app| app.auto_continue = value);
                 }
-                let should_register = self.agent.is_none()
-                    && self.app.config.function_calling_support
-                    && self.auto_continue_config().enabled;
+                let should_register = self.agent.is_none() && TodoAccess::of(self).tools.is_ok();
                 let already_registered = self.tool_scope.functions.contains("todo__init");
 
                 if should_register && !already_registered {
@@ -6250,9 +6883,15 @@ impl RequestContext {
                     }
                 }
                 ".rag" => super::map_completion_values(paths::list_rags()),
-                ".agent" => list_agents_with_descriptions()
+                ".authenticate" => super::map_completion_values(
+                    crate::client::oauth::list_oauth_capable_clients(&app.clients),
+                ),
+                ".agent" => list_agents_for_humans()
                     .into_iter()
-                    .map(|(name, desc)| (name, if desc.is_empty() { None } else { Some(desc) }))
+                    .map(|listing| {
+                        let help = listing.help_option();
+                        (listing.name, help)
+                    })
                     .collect(),
                 ".install" => {
                     let mut names: Vec<String> =
@@ -6372,6 +7011,8 @@ impl RequestContext {
                     "tools",
                     "mcp-servers",
                     "bundles",
+                    "todo",
+                    "runs",
                 ]),
                 ".vault" => {
                     let mut values = vec!["add", "get", "update", "delete", "list"];
@@ -6382,6 +7023,7 @@ impl RequestContext {
                         .collect()
                 }
                 ".client" => super::map_completion_values(vec!["add"]),
+                ".runs" => crate::repl::runs::completions(args),
                 _ => self.macro_variable_completions(cmd, &[]),
             };
         } else if cmd == ".mcp" && args.first() == Some(&"auth") && args.len() == 2 {
@@ -6395,6 +7037,12 @@ impl RequestContext {
                         .collect(),
                 );
             }
+        } else if cmd == ".mesh" && args.len() >= 2 {
+            values = self.mesh_completion(args);
+        } else if cmd == ".runs" && args.len() >= 2 {
+            values = crate::repl::runs::completions(args);
+        } else if cmd == ".list" && args.first() == Some(&"runs") && args.len() == 2 {
+            values = super::map_completion_values(crate::runs::completion::group_names());
         } else if cmd == ".info" && args.first() == Some(&"mcp-server") && args.len() == 2 {
             let mut names: Vec<String> = self
                 .tool_scope
@@ -6555,7 +7203,9 @@ impl RequestContext {
             && args.first() != Some(&"enable")
             && args.first() != Some(&"disable")
         {
-            if let Ok(macro_value) = Macro::load(args[0], app.no_workspace_macros) {
+            if let Ok(macro_value) =
+                Macro::load(args[0], app.no_workspace_macros, app.command_prefix)
+            {
                 values = macro_value.variable_completions(&args[1..args.len() - 1]);
             }
         } else if (cmd == ".edit" && args.first() == Some(&"skill") && args.len() == 2)
@@ -6674,7 +7324,7 @@ impl RequestContext {
                 }
                 "save_session" => {
                     let save_session = if let Some(session) = &self.session {
-                        session.save_session()
+                        session.resolved_save_session(app.save_session)
                     } else {
                         app.save_session
                     };
@@ -6686,6 +7336,7 @@ impl RequestContext {
                     .collect(),
                 "highlight" => super::complete_bool(app.highlight),
                 "raw_markdown" => super::complete_bool(app.raw_markdown),
+                "tui_command_hints" => super::complete_bool(app.tui_command_hints),
                 "auto_continue" => {
                     let config = self.auto_continue_config();
                     super::complete_bool(config.enabled)
@@ -6726,7 +7377,8 @@ impl RequestContext {
                 values.push((
                     "--workspace".to_string(),
                     Some(format!(
-                        "Save the session under {WORKSPACE_COYOTE_DIR_NAME}/ in the current workspace"
+                        "Save the session under {}/ in the current workspace",
+                        paths::workspace_config_dir_name()
                     )),
                 ));
                 values.push((
@@ -6922,8 +7574,12 @@ impl RequestContext {
             functions.append_user_interaction_functions();
         }
         if self.agent.is_none()
-            && app.function_calling_support
-            && self.auto_continue_config().enabled
+            && TodoAccess::from_facts(TodoFacts {
+                function_calling: app.function_calling_support,
+                ..TodoFacts::of(self)
+            })
+            .tools
+            .is_ok()
         {
             functions.append_todo_functions();
         }
@@ -6936,14 +7592,22 @@ impl RequestContext {
         if self.should_register_memory_tools() {
             functions.append_memory_functions();
         }
+        // `select_enabled_functions` is the authoritative barrier for
+        // built-ins; this gate covers the later scope refreshes.
         if self.rag.is_some()
             && app.function_calling_support
-            && !self.agent.as_ref().is_some_and(|a| a.is_graph())
+            && !self
+                .agent
+                .as_ref()
+                .is_some_and(|a| a.is_graph() || a.is_builtin())
         {
             functions.append_rag_query_functions();
         }
         if self.agent.is_none() && jobs_enabled(None, app) {
             functions.append_job_functions();
+        }
+        if self.agent.is_none() && mesh_tools_available(app, &self.app.mesh) {
+            functions.append_mesh_functions();
         }
 
         let tool_tracker = self.tool_scope.tool_tracker.clone();
@@ -6963,6 +7627,59 @@ impl RequestContext {
     /// detach and unload paths need no layer-removal logic.
     pub fn refresh_mcp_tool_filters(&mut self) {
         self.tool_scope.mcp_runtime.tool_filters = self.compute_mcp_tool_filters();
+    }
+
+    /// Reconciles the catalogs with `mesh_tools_available` after the runtime slot changed
+    /// underneath them. The catalog only consults the predicate when it is built, so
+    /// `.mesh on` / `.mesh off` call this instead of rebuilding. The tools are added to
+    /// the active catalog only, but removed from both: `use_agent` builds the top-level
+    /// one before the agent is set, so it may still carry them while the agent is active.
+    /// The chat agent a graph agent delegates to is reconciled from whichever slot holds
+    /// it, so the delegated chat turn follows the mesh state like any other session.
+    pub fn refresh_mesh_tools(&mut self, app: &AppConfig) {
+        let available = mesh_tools_available(app, &self.app.mesh);
+        let reconcile = |functions: &mut Functions, builtin: bool| {
+            let want = available && !builtin;
+            if want && !functions.has_mesh_functions() {
+                functions.append_mesh_functions();
+            } else if !want {
+                functions.remove_mesh_functions();
+            }
+            want
+        };
+        let want = match self.agent.as_mut() {
+            Some(agent) => {
+                let builtin = agent.is_builtin();
+                reconcile(agent.functions_mut(), builtin)
+            }
+            None => reconcile(&mut self.tool_scope.functions, false),
+        };
+        if !want {
+            self.tool_scope.functions.remove_mesh_functions();
+        }
+        if let Some(delegate) = self.delegate.as_mut() {
+            let builtin = delegate.agent.is_builtin();
+            reconcile(delegate.agent.functions_mut(), builtin);
+        }
+    }
+
+    /// Session-scoped: the in-memory config only, never `config.yaml`.
+    pub(crate) fn set_mesh_enabled_for_session(&mut self, enabled: bool) {
+        self.update_app_config(|app| app.mesh.enabled = enabled);
+    }
+
+    /// Session-scoped: the in-memory config only, never `config.yaml`.
+    pub(crate) fn set_mesh_brief_for_session(&mut self, brief: MeshBrief) {
+        self.update_app_config(|app| app.mesh.brief = brief);
+    }
+
+    /// The share root and its two share files, the configured inbox protected whether or
+    /// not a node is running; `None` before a snapshot names the root. The inbox is
+    /// resolved from config only when no node is running to protect its own.
+    pub(crate) fn share_locations(&self) -> Option<(PathBuf, crate::mesh::shares::ShareLocations)> {
+        self.app
+            .mesh
+            .share_locations(|| self.app.config.mesh.fetch.inbox_dir())
     }
 
     fn compute_mcp_tool_filters(&self) -> HashMap<String, ToolFilter> {
@@ -7135,6 +7852,7 @@ impl RequestContext {
                 self.render_hints(".exit session")
             );
         }
+        self.refuse_builtin_named_session(session_name)?;
         let mut session;
         let mut created_new_session = false;
         match session_name {
@@ -7200,18 +7918,23 @@ impl RequestContext {
                 }
             }
 
+            self.restore_session_skills(app, session);
+            session.seat_loaded_skills(self.restorable_skill_names());
+
             self.rebuild_tool_scope(app, mcp_servers.clone(), abort_signal.clone())
                 .await?;
             *rebuilt = Some(SessionRebuild { mcp_servers });
 
             if session.is_empty() {
                 new_session = true;
-                if let Some(LastMessage {
-                    input,
-                    output,
-                    continuous,
-                }) = &self.last_message
-                    && (*continuous && !output.is_empty())
+                if let Some(
+                    last_message @ LastMessage {
+                        input,
+                        output,
+                        continuous,
+                    },
+                ) = &self.last_message
+                    && (*continuous && last_message.has_reply())
                     && self.agent.is_some() == input.with_agent()
                 {
                     let ans = self
@@ -7244,22 +7967,22 @@ impl RequestContext {
             .child_session_root
             .take_if(|root| matches!(**root, ChildSessionRoot::Proc { .. }))
         {
-            child_sessions::settle_parent_exit(&root, None);
+            child_sessions::settle_parent_exit(&root, None, None);
         }
         self.graph_chat_fc_warned = false;
         // Adopt the session's todo state wholesale: a session without any todo
         // state resets ctx to defaults, so nothing leaks across a session switch.
-        let (todo_list, auto_continue_paused) = match &self.session {
-            Some(session) => (
-                session.todo_list().clone(),
-                session.auto_continue_paused().map(str::to_string),
-            ),
-            // Structurally unreachable today (both arms above assign Some);
-            // kept so the no-leakage reset stays explicit.
-            None => (TodoList::default(), None),
-        };
-        self.replace_todo_list(todo_list);
-        self.auto_continue_paused = auto_continue_paused;
+        let saved = self
+            .session
+            .as_ref()
+            .map(Session::saved_todo_state)
+            .unwrap_or_default();
+        self.edit_todos(|t| t.adopt(saved));
+        self.notices = self
+            .session
+            .as_ref()
+            .map(|session| session.notices().clone())
+            .unwrap_or_default();
         self.refresh_mcp_tool_filters();
         self.init_agent_session_variables(new_session)?;
         if created_new_session {
@@ -7311,6 +8034,9 @@ impl RequestContext {
         .await?;
         ensure_reasoning_effort_supported(&agent)?;
 
+        // A reserved agent is known by its canonical name from here on, so
+        // every lookup and message below reads `agent.name()`.
+        let agent_name = agent.name();
         let mut validator_warned_about_memory = false;
         if agent.graph_session().is_some() || agent.graph_carries() {
             let graph = graph::GraphParser::new(paths::agent_data_dir(agent_name))
@@ -7339,6 +8065,7 @@ impl RequestContext {
         if is_graph_agent && session_name.is_some() && !supports_sessions {
             bail!("{}", graph::no_session_block_text(agent_name));
         }
+        check_builtin_session_name(&agent, session_name)?;
 
         if self.session.is_some() {
             bail!(
@@ -7355,6 +8082,7 @@ impl RequestContext {
         let session_name = session_name.map(|v| v.to_string()).or_else(|| {
             if (self.macro_flag && !self.macro_non_isolated)
                 || (is_graph_agent && !supports_sessions)
+                || agent.is_builtin()
             {
                 None
             } else {
@@ -7463,12 +8191,7 @@ impl RequestContext {
         self.self_agent_id = None;
         self.parent_supervisor = None;
         self.current_depth = 0;
-        self.auto_continue_count = 0;
-        self.replace_todo_list(TodoList::default());
-        self.auto_continue_paused = None;
-        // Defensive: the already-in-a-session bail above guarantees no session
-        // is attached here; this sync only matters if that bail is relaxed.
-        self.sync_todo_state_to_session();
+        self.edit_todos(TodoState::reset);
 
         let mut session_rebuild = None;
         let seated = if let Some(session_name) = session_name.as_deref() {
@@ -7655,6 +8378,9 @@ impl RequestContext {
         if jobs_enabled(None, app) {
             functions.append_job_functions();
         }
+        if mesh_tools_available(app, &self.app.mesh) {
+            functions.append_mesh_functions();
+        }
         let tool_tracker = self.tool_scope.tool_tracker.clone();
         self.tool_scope = ToolScope {
             functions,
@@ -7681,10 +8407,8 @@ impl RequestContext {
             self.escalation_queue = None;
             self.notification_queue = Arc::new(NotificationQueue::new());
             self.current_depth = 0;
-            self.auto_continue_count = 0;
             self.pending_tasks_guardrail_count = 0;
-            self.replace_todo_list(TodoList::default());
-            self.auto_continue_paused = None;
+            self.edit_todos(TodoState::reset);
             self.last_graph_branch = None;
             self.graph_chat_fc_warned = false;
             // The values the agent was started with stay seated for its
@@ -7813,6 +8537,54 @@ impl RequestContext {
         Ok(format!("✓ {verb} skill at '{}'.\n", path.display()))
     }
 
+    /// Loads `skill` and rebuilds the tool scope around it, unloading it
+    /// again when the rebuild fails. Callers run their own pre-checks and
+    /// deliver the instructions.
+    pub(crate) async fn activate_skill(
+        &mut self,
+        skill: Skill,
+        abort_signal: AbortSignal,
+    ) -> Result<super::skill_registry::ActivatedSkill> {
+        let name = skill.name().to_string();
+        let warnings = self
+            .agent_tool_gate(&self.app.config)
+            .map(|gate| gate.warnings(&skill))
+            .unwrap_or_default();
+        let instructions = skill_instructions_block(&skill);
+        self.skill_registry.insert(skill)?;
+        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
+            if let Err(unload_err) = self.skill_registry.unload(&name) {
+                warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
+            }
+            bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
+        }
+        self.sync_session_loaded_skills();
+        Ok(super::skill_registry::ActivatedSkill {
+            instructions,
+            warnings,
+        })
+    }
+
+    /// Unloads skill `name` and rebuilds the tool scope without it, loading
+    /// it back when the rebuild fails.
+    pub(crate) async fn deactivate_skill(
+        &mut self,
+        name: &str,
+        abort_signal: AbortSignal,
+    ) -> Result<()> {
+        let skill = self.skill_registry.unload(name)?;
+        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
+            if let Err(restore_err) = self.skill_registry.insert(skill) {
+                warn!(
+                    "Failed to restore skill '{name}' after tool-scope refresh failure: {restore_err}"
+                );
+            }
+            bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
+        }
+        self.sync_session_loaded_skills();
+        Ok(())
+    }
+
     pub async fn load_skill_repl(&mut self, name: &str, abort_signal: AbortSignal) -> Result<()> {
         paths::validate_skill_name(name)?;
         if !self.app.config.function_calling_support {
@@ -7853,35 +8625,21 @@ impl RequestContext {
             bail!("Skill '{name}' requires MCP servers, which are disabled");
         }
 
-        let warnings = self
-            .agent_tool_gate(&self.app.config)
-            .map(|gate| gate.warnings(&skill))
-            .unwrap_or_default();
-        self.skill_registry.insert(skill)?;
-        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
-            if let Err(unload_err) = self.skill_registry.unload(name) {
-                warn!("Failed to unload skill '{name}' during error recovery: {unload_err}");
-            }
-            bail!("Loaded skill '{name}' but failed to refresh tool scope: {e}");
+        let has_body = !skill.body().is_empty();
+        let activated = self.activate_skill(skill, abort_signal).await?;
+        // A session sends its first system message for good, so the
+        // instructions ride on the next user turn instead.
+        if let Some(session) = self.session.as_mut().filter(|_| has_body) {
+            session.queue_skill_instructions(name, activated.instructions);
         }
 
         OutputSink::diagnostic().println(format_args!("✓ Loaded skill '{name}'."));
-        report_withheld_tools(&warnings, true);
+        report_withheld_tools(&activated.warnings, true);
         Ok(())
     }
 
     pub async fn unload_skill_repl(&mut self, name: &str, abort_signal: AbortSignal) -> Result<()> {
-        let skill = self.skill_registry.unload(name)?;
-
-        if let Err(e) = self.refresh_tool_scope(abort_signal).await {
-            if let Err(restore_err) = self.skill_registry.insert(skill) {
-                warn!(
-                    "Failed to restore skill '{name}' after tool-scope refresh failure: {restore_err}"
-                );
-            }
-            bail!("Unloaded skill '{name}' but failed to refresh tool scope; restored: {e}");
-        }
-
+        self.deactivate_skill(name, abort_signal).await?;
         println!("✓ Unloaded skill '{name}'.");
         Ok(())
     }
@@ -7952,7 +8710,9 @@ impl RequestContext {
     }
 
     pub fn maybe_autoname_session(&mut self) -> bool {
+        let save_default = self.app.config.save_session;
         if let Some(session) = self.session.as_mut()
+            && session.resolved_save_session(save_default) == Some(true)
             && session.need_autoname()
         {
             session.set_autonaming(true);
@@ -8003,7 +8763,7 @@ impl RequestContext {
     /// for this one compression, so an operator can fold away a tail the
     /// configured policy would keep.
     pub async fn compress_session_with(&mut self, keep_last_override: Option<usize>) -> Result<()> {
-        async fn timed_fetch(input: Input) -> Result<String> {
+        async fn timed_fetch(input: Input) -> Result<ChatText> {
             tokio::time::timeout(Duration::from_secs(120), input.fetch_chat_text())
                 .await
                 .map_err(|_| anyhow!("Compression LLM call timed out after 120 s"))?
@@ -8012,7 +8772,7 @@ impl RequestContext {
         #[cfg(test)]
         if let Some(fetch) = self.test_summary_fetch.clone() {
             let fetch = move |input: Input| {
-                let summary = fetch(&input.text());
+                let summary = ChatText::text_only(fetch(&input.text()));
                 async move { Ok(summary) }
             };
             return self.compress_session_impl(keep_last_override, fetch).await;
@@ -8030,7 +8790,7 @@ impl RequestContext {
     ) -> Result<()>
     where
         F: Fn(Input) -> Fut,
-        Fut: Future<Output = Result<String>>,
+        Fut: Future<Output = Result<ChatText>>,
     {
         let Some(session) = self.session.as_ref() else {
             bail!("No session")
@@ -8039,13 +8799,6 @@ impl RequestContext {
             bail!("No need to compress since there are no messages in the session")
         }
         let session_window = session.model().max_input_tokens();
-
-        let prompt = self
-            .app
-            .config
-            .summarization_prompt
-            .clone()
-            .unwrap_or_else(|| SUMMARIZATION_PROMPT.into());
 
         let compression_model = match self
             .compression_model()
@@ -8105,21 +8858,112 @@ impl RequestContext {
             bail!(message);
         }
 
-        // Fold forward, oldest chunk first: each call carries the summary of
-        // everything before it, and the summarization prompt instructs the
-        // model to merge that prior summary into the new one.
-        //
-        // The chunk budget is an estimate; the summarizer's tokenizer has the
-        // last word. When it rejects a chunk as too long, halve the budget
-        // and re-slice from the first message of the rejected chunk (the
-        // summary folded so far stays) rather than failing a compression
-        // that was only ever going to get harder to run.
-        //
-        // One halving may not change the slice at all: a message that fit
-        // whole at the old budget still fits whole at the new one. Such a
-        // re-render is not sent again (it can only repeat the rejection);
-        // instead the budget halves once more, until the message splits
-        // into parts or a tool result gets truncated for the summarizer.
+        let mut spent = Vec::new();
+        let folded = self
+            .fold_summary(
+                session.model(),
+                foldable,
+                chunk_budget,
+                compression_model.as_ref(),
+                &fetch,
+                &mut spent,
+            )
+            .await;
+        // Every answered chunk was billed, so its usage counts even when a
+        // later chunk fails the compression.
+        for chat in spent {
+            self.record_side_call_usage(
+                UsagePurpose::Compression,
+                &chat.model,
+                chat.usage,
+                chat.estimate,
+            );
+        }
+        let summary = folded?;
+
+        let summary_context_prompt = self
+            .app
+            .config
+            .summary_context_prompt
+            .clone()
+            .unwrap_or_else(|| SUMMARY_CONTEXT_PROMPT.into());
+
+        let todo_prefix =
+            if self.auto_continue_config().enabled && !self.todo.list().model_view_is_empty() {
+                format!(
+                    "[ACTIVE TODO LIST]\n{}\n\n",
+                    self.todo.list().render_for_model()
+                )
+            } else {
+                String::new()
+            };
+
+        let loaded_before = self.skill_registry.loaded_names();
+        let skills_section = self
+            .skill_registry
+            .fit_loaded_skills_for_compression(COMPRESSED_SKILLS_MAX_CHARS)
+            .map(|section| format!("\n\n{section}"))
+            .unwrap_or_default();
+        if self.skill_registry.loaded_names() != loaded_before {
+            self.sync_session_loaded_skills();
+        }
+
+        if let Some(session) = self.session.as_mut() {
+            // The rebuilt system message carries the instructions of every
+            // loaded skill except auto_unload ones, whose queued blocks must
+            // still reach the next turn.
+            let registry = &self.skill_registry;
+            session.retain_skill_instructions(|name| {
+                registry
+                    .loaded_skills()
+                    .any(|skill| skill.name() == name && skill.auto_unload())
+            });
+            session.compress(
+                format!("{todo_prefix}{summary_context_prompt}{summary}{skills_section}"),
+                keep,
+            );
+        }
+        self.last_prompt_token_usage = None;
+        self.valve_checkpoint_floor = None;
+        self.discontinuous_last_message();
+        Ok(())
+    }
+
+    /// Folds `foldable` forward, oldest chunk first: each call carries the
+    /// summary of everything before it, and the summarization prompt
+    /// instructs the model to merge that prior summary into the new one.
+    /// Every answered call is pushed onto `spent`, whatever the outcome.
+    ///
+    /// The chunk budget is an estimate; the summarizer's tokenizer has the
+    /// last word. When it rejects a chunk as too long, halve the budget and
+    /// re-slice from the first message of the rejected chunk (the summary
+    /// folded so far stays) rather than failing a compression that was only
+    /// ever going to get harder to run.
+    ///
+    /// One halving may not change the slice at all: a message that fit whole
+    /// at the old budget still fits whole at the new one. Such a re-render is
+    /// not sent again (it can only repeat the rejection); instead the budget
+    /// halves once more, until the message splits into parts or a tool
+    /// result gets truncated for the summarizer.
+    async fn fold_summary<F, Fut>(
+        &self,
+        session_model: &Model,
+        foldable: &[Message],
+        chunk_budget: usize,
+        compression_model: Option<&Model>,
+        fetch: &F,
+        spent: &mut Vec<ChatText>,
+    ) -> Result<String>
+    where
+        F: Fn(Input) -> Fut,
+        Fut: Future<Output = Result<ChatText>>,
+    {
+        let prompt = self
+            .app
+            .config
+            .summarization_prompt
+            .clone()
+            .unwrap_or_else(|| SUMMARIZATION_PROMPT.into());
         let mut summary = String::new();
         let mut budget = chunk_budget;
         let mut start = 0;
@@ -8133,9 +8977,11 @@ impl RequestContext {
             ))
         };
         'fold: loop {
-            let chunks = plan_summarization_chunks(session.model(), &foldable[start..], budget);
+            let chunks = plan_summarization_chunks(session_model, &foldable[start..], budget);
             for (first_message, units) in &chunks {
-                let chunk = render_summarization_chunk(units);
+                // Loaded skills come back whole in the rebuilt system
+                // message, so the summary need not carry their instructions.
+                let chunk = strip_skill_blocks(&render_summarization_chunk(units));
                 if let Some((rejected_chunk, err)) = rejected.take()
                     && chunk == rejected_chunk
                 {
@@ -8148,11 +8994,11 @@ impl RequestContext {
                     continue 'fold;
                 }
                 let request = compose_summarization_request(&prompt, &summary, &chunk);
-                match self
-                    .fetch_summary(compression_model.as_ref(), &request, &fetch)
-                    .await
-                {
-                    Ok(next) => summary = next,
+                match self.fetch_summary(compression_model, &request, fetch).await {
+                    Ok(next) => {
+                        summary = next.text.clone();
+                        spent.push(next);
+                    }
                     Err(err)
                         if halvings < SUMMARIZATION_BUDGET_HALVINGS
                             && graph::is_context_overflow_error(&err) =>
@@ -8173,35 +9019,8 @@ impl RequestContext {
                     Err(err) => return Err(err),
                 }
             }
-            break;
+            return Ok(summary);
         }
-
-        let summary_context_prompt = self
-            .app
-            .config
-            .summary_context_prompt
-            .clone()
-            .unwrap_or_else(|| SUMMARY_CONTEXT_PROMPT.into());
-
-        let todo_prefix = if self.auto_continue_config().enabled && !self.todo_list.is_empty() {
-            format!(
-                "[ACTIVE TODO LIST]\n{}\n\n",
-                self.todo_list.render_for_model()
-            )
-        } else {
-            String::new()
-        };
-
-        if let Some(session) = self.session.as_mut() {
-            session.compress(
-                format!("{todo_prefix}{summary_context_prompt}{summary}"),
-                keep,
-            );
-        }
-        self.last_prompt_token_usage = None;
-        self.valve_checkpoint_floor = None;
-        self.discontinuous_last_message();
-        Ok(())
     }
 
     /// One summarization request: the configured compression model first,
@@ -8218,10 +9037,10 @@ impl RequestContext {
         compression_model: Option<&Model>,
         request: &str,
         fetch: &F,
-    ) -> Result<String>
+    ) -> Result<ChatText>
     where
         F: Fn(Input) -> Fut,
-        Fut: Future<Output = Result<String>>,
+        Fut: Future<Output = Result<ChatText>>,
     {
         let Some(model) = compression_model else {
             return fetch(Input::detached_text(self, request)).await;
@@ -8298,9 +9117,15 @@ impl RequestContext {
         };
         let role = self.retrieve_role(app, CREATE_TITLE_ROLE)?;
         let input = Input::from_str(self, &text, Some(role))?;
-        let text = input.fetch_chat_text().await?;
+        let chat = input.fetch_chat_text().await?;
+        self.record_side_call_usage(
+            UsagePurpose::Autoname,
+            &chat.model,
+            chat.usage,
+            chat.estimate,
+        );
         if let Some(session) = self.session.as_mut() {
-            session.set_autoname(&text);
+            session.set_autoname(&chat.text);
         }
         Ok(())
     }
@@ -8664,18 +9489,22 @@ fn session_delete_label(name: &str, scope: SessionScope) -> String {
 
 /// Assumed summarizer window when neither the compression model nor the
 /// session model declares `max_input_tokens`.
-const SUMMARIZATION_WINDOW_FALLBACK_TOKENS: usize = 200_000;
+pub(super) const SUMMARIZATION_WINDOW_FALLBACK_TOKENS: usize = 200_000;
 /// Share of the model window the in-flight tool rounds may reach before
 /// they are committed to the session mid-loop.
 const TOOL_LOOP_CHECKPOINT_WINDOW_RATIO: f32 = 0.25;
 /// Floor below which a mid-loop checkpoint never fires, so short tool
 /// loops on small-window models keep their single-turn shape.
 const TOOL_LOOP_CHECKPOINT_MIN_TOKENS: usize = 2_000;
+/// Ceiling on the checkpoint size, so large-window models still commit
+/// tool rounds before they grow the uncached tail of every request.
+const TOOL_LOOP_CHECKPOINT_MAX_TOKENS: usize = 40_000;
 
 /// In-flight tool-round size at which a mid-loop checkpoint commits them.
 fn tool_loop_checkpoint_tokens(window: Option<usize>) -> usize {
-    (window.unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS) as f32
-        * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize
+    let share = (window.unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS) as f32
+        * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize;
+    share.min(TOOL_LOOP_CHECKPOINT_MAX_TOKENS)
 }
 
 /// Which bound the in-flight tool rounds crossed.
@@ -8694,13 +9523,17 @@ pub struct ToolLoopCheckpoint {
 /// Share of the summarizer's window a single history chunk may occupy; the
 /// rest is headroom for the summarization prompt, the folded-forward prior
 /// summary, and the response.
-const SUMMARIZATION_CHUNK_BUDGET_RATIO: f32 = 0.6;
+pub(super) const SUMMARIZATION_CHUNK_BUDGET_RATIO: f32 = 0.6;
 
 /// How many times the chunk budget is halved after the summarizer rejects a
 /// chunk as too long before compression gives up. Four halvings take the
 /// budget to 1/16 of its start, far below any realistic gap between the
 /// local chars/4 estimate and a provider's tokenizer.
 const SUMMARIZATION_BUDGET_HALVINGS: u32 = 4;
+
+/// Room for loaded skills' instructions in the system message a compression
+/// rebuilds, about 25k tokens.
+const COMPRESSED_SKILLS_MAX_CHARS: usize = 100_000;
 
 /// Room reserved inside a truncated result's budget for the omission marker
 /// and JSON escaping of the kept prefix.
@@ -8710,7 +9543,7 @@ const SUMMARY_TRUNCATION_RESERVE_TOKENS: usize = 16;
 /// budget travels whole; one that does not is split along tool-call rounds,
 /// then results, then characters, so that a single tool-loop message can
 /// never make a summarization request larger than its window.
-enum SummaryUnit<'a> {
+pub(super) enum SummaryUnit<'a> {
     Message(&'a Message),
     ToolPart {
         role: MessageRole,
@@ -8738,7 +9571,7 @@ enum SummaryUnit<'a> {
 /// message at a smaller budget; a message split across chunks therefore has
 /// its earlier parts re-sent, which the merge-into-prior-summary prompt
 /// absorbs.
-fn plan_summarization_chunks<'a>(
+pub(super) fn plan_summarization_chunks<'a>(
     model: &Model,
     messages: &'a [Message],
     budget: usize,
@@ -9004,6 +9837,8 @@ struct SummaryToolResult<'a> {
     thinking: Vec<Cow<'a, str>>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     images: Vec<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    reply: Option<&'a str>,
 }
 
 impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
@@ -9017,6 +9852,8 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             user_messages: _,
             user_images: _,
             user_message_images: _,
+            forced_reply,
+            unanswered_user_messages: _,
         } = result;
         let thinking = thinking
             .iter()
@@ -9034,6 +9871,7 @@ impl<'a> From<&'a ToolResult> for SummaryToolResult<'a> {
             text: text.as_deref(),
             thinking,
             images: attachments.iter().map(|a| a.source.as_str()).collect(),
+            reply: forced_reply.as_deref(),
         }
     }
 }
@@ -9125,7 +9963,7 @@ fn summary_tool_calls_tokens(tool_calls: &MessageContentToolCalls) -> usize {
 /// transcripts are serialized rather than dropped (their results often carry
 /// the facts the summary must preserve), but through `SummaryToolResult`, so
 /// opaque reasoning payloads never reach the prompt.
-fn render_summarization_chunk(units: &[SummaryUnit<'_>]) -> String {
+pub(super) fn render_summarization_chunk(units: &[SummaryUnit<'_>]) -> String {
     units
         .iter()
         .map(|unit| match unit {
@@ -9181,7 +10019,11 @@ fn render_summarization_chunk(units: &[SummaryUnit<'_>]) -> String {
         .join("\n\n")
 }
 
-fn compose_summarization_request(prompt: &str, prior_summary: &str, chunk: &str) -> String {
+pub(super) fn compose_summarization_request(
+    prompt: &str,
+    prior_summary: &str,
+    chunk: &str,
+) -> String {
     if prior_summary.is_empty() {
         format!("{chunk}\n\n{prompt}")
     } else {
@@ -9234,8 +10076,13 @@ mod tests {
     use crate::config::child_sessions::ChildMeta;
     use crate::config::conflict::InstallMode;
     use crate::config::mcp_tool_policy::LayerSource;
+    use crate::config::mesh_config::MeshConfig;
+    use crate::config::reserved_agents::{
+        BuiltinAgentUnavailable, BuiltinSourceGuard, FixedDirSource,
+    };
+    use crate::config::todo::{TodoError, TodoList};
     use crate::config::tool_scope::test_fixtures::{FixtureServer, fixture_runtime};
-    use crate::config::{AppState, StubSpawnsGuard, WORKSPACE_COYOTE_DIR_NAME};
+    use crate::config::{AppState, SESSIONS_DIR_NAME, StubSpawnsGuard, WORKSPACE_COYOTE_DIR_NAME};
     use crate::function::jobs::RingBuf;
     use crate::function::{ToolCall, skill};
     use crate::graph::{GraphRunResult, LastRun};
@@ -9346,13 +10193,13 @@ mod tests {
     /// The shared config dir guard with the `helper` fixture agent's
     /// `HELPER_DATA_DIR` override cleared too, so that agent's Global-scope
     /// writes cannot escape into the developer's real sessions dir either.
-    struct HelperConfigDirGuard {
+    pub(crate) struct HelperConfigDirGuard {
         config: TestConfigDirGuard,
         _helper_data_env: EnvVarGuard,
     }
 
     impl HelperConfigDirGuard {
-        fn new() -> Self {
+        pub(crate) fn new() -> Self {
             Self {
                 config: TestConfigDirGuard::new("request-context-tests"),
                 _helper_data_env: EnvVarGuard::unset(helper_data_dir_env()),
@@ -9464,8 +10311,28 @@ mod tests {
         Arc::new(AppState::test_default())
     }
 
-    fn create_test_ctx() -> RequestContext {
+    pub(crate) fn create_test_ctx() -> RequestContext {
         RequestContext::new(default_app_state(), WorkingMode::Cmd)
+    }
+
+    #[test]
+    fn sysinfo_appends_mesh_section_after_the_flat_rows() {
+        let ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+
+        let info = ctx.sysinfo(&app).unwrap();
+
+        let (flat, mesh) = info.split_once("\nmesh:\n").expect("mesh: header present");
+        assert!(flat.contains("function_calling_support"), "{flat}");
+        assert!(
+            mesh.starts_with("  enabled                               false\n"),
+            "{mesh}"
+        );
+        assert!(
+            mesh.contains("  rnsd.instance                         default\n"),
+            "{mesh}"
+        );
+        assert!(!mesh.contains("interfaces["), "{mesh}");
     }
 
     /// The split estimates each part on its own while the prompt joins them
@@ -9556,6 +10423,46 @@ mod tests {
     }
 
     #[test]
+    fn token_usage_log_line_reports_every_bucket_and_the_cache_hit_rate() {
+        let usage = TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(50),
+            cache_creation_input_tokens: Some(300),
+            cache_read_input_tokens: Some(1_600),
+            cache_creation_1h_input_tokens: Some(200),
+        };
+        assert_eq!(
+            token_usage_log_line("root", "claude:sonnet", &usage, Some(0.012_34)),
+            "token-usage: agent=root model=claude:sonnet prompt=2000 input=100 cache_read=1600 cache_write_5m=100 cache_write_1h=200 output=50 cache_hit=80.0% cost=$0.0123"
+        );
+    }
+
+    #[test]
+    fn token_usage_log_line_flags_a_cache_miss_on_a_cacheable_prompt() {
+        let usage = TokenUsage {
+            input_tokens: Some(4),
+            output_tokens: Some(1),
+            cache_creation_input_tokens: Some(1_020),
+            cache_creation_1h_input_tokens: Some(1_020),
+            ..Default::default()
+        };
+        assert_eq!(
+            token_usage_log_line("agent_1", "m", &usage, None),
+            "token-usage: agent=agent_1 model=m prompt=1024 input=4 cache_read=0 cache_write_5m=0 cache_write_1h=1020 output=1 cache_hit=0.0% cost=unpriced cache_miss"
+        );
+
+        let short = TokenUsage {
+            cache_creation_input_tokens: Some(1_023),
+            ..Default::default()
+        };
+        assert!(!token_usage_log_line("root", "m", &short, None).ends_with("cache_miss"));
+        assert_eq!(
+            token_usage_log_line("root", "m", &TokenUsage::default(), Some(0.0)),
+            "token-usage: agent=root model=m prompt=0 input=0 cache_read=0 cache_write_5m=0 cache_write_1h=0 output=0 cache_hit=0.0% cost=$0.0000"
+        );
+    }
+
+    #[test]
     fn generate_prompt_context_emits_token_usage_vars() {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
@@ -9565,6 +10472,7 @@ mod tests {
                 output_tokens: Some(8),
                 cache_creation_input_tokens: None,
                 cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -9574,6 +10482,7 @@ mod tests {
                 output_tokens: Some(2),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -9644,6 +10553,7 @@ mod tests {
                 output_tokens: Some(5),
                 cache_creation_input_tokens: Some(40),
                 cache_read_input_tokens: Some(60),
+                cache_creation_1h_input_tokens: None,
             }),
             &priced_model(),
         );
@@ -9657,6 +10567,292 @@ mod tests {
 
         assert!(ctx.last_token_usage.is_none());
         assert_eq!(ctx.last_prompt_token_usage, Some(200));
+    }
+
+    #[test]
+    fn record_token_usage_feeds_the_run_usage_accumulator() {
+        let mut ctx = create_test_ctx();
+        ctx.record_token_usage(
+            Some(TokenUsage {
+                input_tokens: Some(120),
+                output_tokens: Some(8),
+                cache_creation_input_tokens: None,
+                cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
+            }),
+            &priced_model(),
+        );
+        ctx.record_token_usage(
+            Some(TokenUsage {
+                input_tokens: Some(30),
+                output_tokens: Some(2),
+                cache_creation_input_tokens: Some(40),
+                cache_read_input_tokens: None,
+                cache_creation_1h_input_tokens: None,
+            }),
+            &priced_model(),
+        );
+        ctx.record_token_usage(None, &priced_model());
+
+        let snapshot = ctx.run_usage.snapshot();
+        assert_eq!(
+            snapshot.tokens,
+            TokenUsage {
+                input_tokens: Some(150),
+                output_tokens: Some(10),
+                cache_creation_input_tokens: Some(40),
+                cache_read_input_tokens: Some(100),
+                cache_creation_1h_input_tokens: None,
+            }
+        );
+        assert_eq!(snapshot.total_tokens(), 300);
+        // 0.0021 from the first call plus 0.0013 from the second.
+        assert!((snapshot.cost_usd.unwrap() - 0.0034).abs() < 1e-9);
+        assert_eq!(snapshot.calls, 2);
+        assert_eq!(snapshot.unpriced_calls, 0);
+    }
+
+    #[test]
+    fn record_token_usage_counts_unpriced_calls_in_run_usage() {
+        let mut ctx = create_test_ctx();
+        let unpriced = Model::from_config("provider", &[ModelData::new("test")]).remove(0);
+        ctx.record_token_usage(
+            Some(TokenUsage {
+                input_tokens: Some(5),
+                ..Default::default()
+            }),
+            &unpriced,
+        );
+
+        let snapshot = ctx.run_usage.snapshot();
+        assert_eq!(snapshot.cost_usd, None);
+        assert_eq!(snapshot.calls, 1);
+        assert_eq!(snapshot.unpriced_calls, 1);
+        assert_eq!(snapshot.tokens.input_tokens, Some(5));
+    }
+
+    #[test]
+    #[serial]
+    fn record_token_usage_appends_each_call_to_the_usage_ledger_unless_dry_run() {
+        let guard = TestConfigDirGuard::new("usage-ledger");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session = Some(Session::default());
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        child.record_token_usage(Some(usage_call(40)), &priced_model());
+        ctx.record_token_usage(None, &priced_model());
+        ctx.update_app_config(|app| app.dry_run = true);
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let lines: Vec<serde_json::Value> = std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(lines.len(), 2, "{lines:?}");
+        assert_eq!(lines[0]["label"], "root");
+        assert_eq!(lines[0]["agent_id"], serde_json::Value::Null);
+        assert_eq!(lines[0]["model"], priced_model().id());
+        assert_eq!(lines[0]["input"], 100);
+        assert!(
+            lines[0]["cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| (cost - 0.002).abs() < 1e-12)
+        );
+        assert_eq!(lines[1]["label"], "agent_test_1");
+        assert_eq!(lines[1]["agent_id"], "agent_test_1");
+        assert_eq!(lines[1]["cache_read"], 40);
+    }
+
+    #[test]
+    #[serial]
+    fn usage_ledger_line_names_the_session_agent_and_graph_node_it_ran_under() {
+        let guard = TestConfigDirGuard::new("usage-ledger-context");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        let mut session = Session::default();
+        session.set_name("ledger-session".to_string());
+        ctx.session = Some(session);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "ledger-agent".to_string(),
+            ..AgentConfig::default()
+        }));
+        ctx.graph_node = Some("plan".to_string());
+
+        ctx.record_token_usage(
+            Some(TokenUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(10),
+                cache_read_input_tokens: Some(40),
+                cache_creation_input_tokens: Some(50),
+                ..Default::default()
+            }),
+            &priced_model(),
+        );
+
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        let contents = std::fs::read_to_string(&files[0]).unwrap();
+        let lines: Vec<&str> = contents.lines().collect();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        let line: serde_json::Value = serde_json::from_str(lines[0]).unwrap();
+        assert_eq!(line["session"], "ledger-session");
+        assert_eq!(line["agent"], "ledger-agent");
+        assert_eq!(line["node"], "plan");
+        assert_eq!(line["pid"], std::process::id());
+        assert_eq!(line["model"], priced_model().id());
+        assert_eq!(line["input"], 100);
+        assert_eq!(line["output"], 10);
+        assert_eq!(line["cache_read"], 40);
+        assert_eq!(line["cache_write_5m"], 50);
+        assert_eq!(line["cache_write_1h"], 0);
+        assert!(
+            line["cost_usd"]
+                .as_f64()
+                .is_some_and(|cost| (cost - 0.00304).abs() < 1e-12),
+            "{line}"
+        );
+    }
+
+    fn ledger_lines(guard: &TestConfigDirGuard) -> Vec<serde_json::Value> {
+        let files: Vec<PathBuf> = std::fs::read_dir(guard.cache_root().join("usage"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        assert_eq!(files.len(), 1, "{files:?}");
+        std::fs::read_to_string(&files[0])
+            .unwrap()
+            .lines()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect()
+    }
+
+    #[test]
+    #[serial]
+    fn a_side_call_adds_to_the_session_cost_and_ledger_without_counting_as_a_turn() {
+        let guard = TestConfigDirGuard::new("usage-ledger-side-call");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.session = Some(Session::default());
+        ctx.last_prompt_token_usage = Some(123);
+        let calls_before = ctx.run_stats.snapshot().model_calls;
+        let window_before = format!("{:?}", ctx.cache_hit_window);
+
+        ctx.record_side_call_usage(
+            UsagePurpose::Autoname,
+            &priced_model(),
+            Some(usage_call(0)),
+            UsageEstimate::default(),
+        );
+
+        let session = ctx.session.as_ref().unwrap();
+        // 100 input at 10/M plus 10 output at 100/M.
+        assert!((session.cost() - 0.002).abs() < 1e-12, "{}", session.cost());
+        assert_eq!(session.token_usage().input_tokens, Some(100));
+        assert_eq!(ctx.last_prompt_token_usage, Some(123));
+        assert!(ctx.last_token_usage.is_none());
+        assert_eq!(format!("{:?}", ctx.cache_hit_window), window_before);
+        assert_eq!(ctx.run_stats.snapshot().model_calls, calls_before);
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "autoname");
+        assert_eq!(lines[0]["estimated"], false);
+        assert_eq!(lines[0]["input"], 100);
+    }
+
+    #[test]
+    #[serial]
+    fn an_estimated_prompt_moves_neither_the_prompt_reading_nor_the_cache_window() {
+        let guard = TestConfigDirGuard::new("usage-ledger-estimated");
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.usage_ledger = true);
+        ctx.last_prompt_token_usage = Some(123);
+        let window_before = format!("{:?}", ctx.cache_hit_window);
+
+        ctx.record_token_usage_estimated(
+            Some(usage_call(0)),
+            &priced_model(),
+            UsageEstimate {
+                prompt: true,
+                output: true,
+            },
+        );
+
+        assert_eq!(ctx.last_prompt_token_usage, Some(123));
+        assert_eq!(format!("{:?}", ctx.cache_hit_window), window_before);
+        assert_eq!(ctx.last_token_usage, Some(usage_call(0)));
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "root");
+        assert_eq!(lines[0]["estimated"], true);
+
+        ctx.record_token_usage_estimated(
+            Some(usage_call(0)),
+            &priced_model(),
+            UsageEstimate {
+                prompt: false,
+                output: true,
+            },
+        );
+        assert_eq!(ctx.last_prompt_token_usage, Some(100));
+        assert_ne!(format!("{:?}", ctx.cache_hit_window), window_before);
+    }
+
+    #[test]
+    fn a_free_call_is_priced_and_a_call_without_prices_is_unpriced() {
+        let mut free = ModelData::new("free");
+        free.input_price = Some(0.0);
+        free.output_price = Some(0.0);
+        let free = Model::from_config("provider", &[free]).remove(0);
+        let unpriced = Model::from_config("provider", &[ModelData::new("unpriced")]).remove(0);
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+
+        ctx.record_token_usage(Some(usage_call(0)), &free);
+        ctx.record_token_usage(Some(usage_call(0)), &unpriced);
+
+        let by_model = ctx.session.as_ref().unwrap().usage_by_model();
+        assert_eq!(by_model[&free.id()].unpriced_calls, 0);
+        assert_eq!(by_model[&unpriced.id()].unpriced_calls, 1);
+        let run = ctx.run_usage.snapshot();
+        assert_eq!((run.calls, run.unpriced_calls), (2, 1));
+        assert_eq!(run.cost_usd, Some(0.0));
+        assert!(
+            ctx.cost_report()
+                .contains("+? = 1 call(s) had no catalog price")
+        );
+    }
+
+    #[test]
+    fn run_usage_is_shared_with_branches_but_not_children() {
+        let ctx = create_test_ctx();
+        let branch = ctx.fork_for_branch();
+        assert!(Arc::ptr_eq(&ctx.run_usage, &branch.run_usage));
+
+        let child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        assert!(!Arc::ptr_eq(&ctx.run_usage, &child.run_usage));
     }
 
     #[test]
@@ -9769,6 +10965,203 @@ mod tests {
         assert!(branch.last_prompt_token_usage.is_some());
     }
 
+    /// 100 input tokens at $10/1M plus 10 output tokens at $100/1M on
+    /// `priced_model`: $0.002 a call.
+    fn usage_call(cache_read: u64) -> TokenUsage {
+        TokenUsage {
+            input_tokens: Some(100),
+            output_tokens: Some(10),
+            cache_read_input_tokens: Some(cache_read),
+            ..Default::default()
+        }
+    }
+
+    fn root_with_run_stats() -> RequestContext {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.begin_run_stats();
+        ctx
+    }
+
+    #[test]
+    fn root_own_usage_stays_out_of_descendants() {
+        let mut ctx = root_with_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        assert!(ctx.run_stats.descendants().is_empty());
+        let session = ctx.session.as_ref().unwrap();
+        let by_model = &session.usage_by_model()[&priced_model().id()];
+        assert_eq!(by_model.calls, 2);
+        assert_eq!(&by_model.tokens, session.token_usage());
+        assert!((by_model.cost_usd - session.cost()).abs() < 1e-12);
+        assert!((session.cost() - 0.004).abs() < 1e-12);
+    }
+
+    #[test]
+    fn descendant_usage_of_a_child_a_two_branch_fork_and_a_map_sums_into_the_root_session() {
+        let mut ctx = root_with_run_stats();
+        let model = priced_model();
+        ctx.record_token_usage(Some(usage_call(0)), &model);
+        let own_tokens = ctx.session.as_ref().unwrap().token_usage().clone();
+        let own_cost = ctx.session.as_ref().unwrap().cost();
+
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        for _ in 0..3 {
+            child.record_token_usage(Some(usage_call(50)), &model);
+        }
+        for node in ["left", "right"] {
+            let mut branch = ctx.fork_for_branch();
+            branch.graph_node = Some(node.to_string());
+            branch.record_token_usage(Some(usage_call(20)), &model);
+        }
+        for _ in 0..2 {
+            let mut item = ctx.fork_for_branch();
+            item.record_token_usage(Some(usage_call(0)), &model);
+        }
+
+        ctx.absorb_descendant_usage();
+
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.token_usage(), &own_tokens);
+        assert_eq!(session.cost(), own_cost);
+        let descendants = session.descendants();
+        let total = descendants.total();
+        assert_eq!(total.calls, 7);
+        assert_eq!(total.tokens.input_tokens, Some(700));
+        assert_eq!(total.tokens.output_tokens, Some(70));
+        assert_eq!(total.tokens.cache_read_input_tokens, Some(190));
+        assert!((total.cost_usd - 7.0 * 0.002 - 190.0 / 1_000_000.0).abs() < 1e-12);
+        let calls: Vec<(&str, u64)> = descendants
+            .by_agent()
+            .iter()
+            .map(|(agent, entry)| (agent.as_str(), entry.calls))
+            .collect();
+        assert_eq!(
+            calls,
+            [
+                ("agent_test_1", 3),
+                ("left", 1),
+                ("right", 1),
+                ("branch", 2)
+            ]
+        );
+        assert_eq!(descendants.by_model()[&model.id()], total);
+        assert!(ctx.run_stats.descendants().is_empty());
+    }
+
+    #[test]
+    fn descendant_usage_reaches_a_bootstrapped_root_without_begin_run_stats() {
+        let mut ctx = RequestContext::bootstrap(default_app_state(), WorkingMode::Cmd, true)
+            .expect("an empty model_id with info_flag bootstraps on the default model");
+        ctx.session = Some(Session::default());
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent_test_1".to_string(),
+        );
+        child.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        ctx.absorb_descendant_usage();
+
+        let descendants = ctx.session.as_ref().unwrap().descendants();
+        assert_eq!(descendants.by_agent()["agent_test_1"].calls, 1);
+    }
+
+    #[test]
+    fn isolated_macro_usage_is_descendant_usage() {
+        let mut ctx = root_with_run_stats();
+        ctx.macro_flag = true;
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let ledger = ctx.run_stats.descendants();
+        assert_eq!(ledger.by_agent()["macro"].calls, 1);
+        ctx.absorb_descendant_usage();
+        assert!(
+            !ctx.run_stats.descendants().is_empty(),
+            "only the root drains the shared ledger"
+        );
+    }
+
+    #[test]
+    fn descendant_cost_report_counts_usage_not_yet_absorbed() {
+        let mut ctx = root_with_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+        let mut branch = ctx.fork_for_branch();
+        branch.graph_node = Some("left".to_string());
+        branch.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let report = ctx.cost_report();
+
+        assert!(report.starts_with("Cost of this session\n"), "{report}");
+        assert!(report.contains("\nchildren      1    100"), "{report}");
+        assert!(report.contains("\ntotal         2    200"), "{report}");
+        assert!(report.contains("\nleft "), "{report}");
+    }
+
+    #[test]
+    fn descendant_cost_report_without_a_session_shows_the_run_unpersisted() {
+        let mut ctx = create_test_ctx();
+        ctx.begin_run_stats();
+        ctx.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        let report = ctx.cost_report();
+
+        assert!(
+            report.starts_with("Cost of this run (not persisted)\n"),
+            "{report}"
+        );
+        assert!(report.contains("\nown           1    100"), "{report}");
+    }
+
+    #[test]
+    fn log_token_usage_flag_selects_info() {
+        let mut app = AppConfig::default();
+        assert_eq!(token_usage_log_level(&app), log::Level::Debug);
+        app.log_token_usage = true;
+        assert_eq!(token_usage_log_level(&app), log::Level::Info);
+    }
+
+    #[test]
+    #[serial]
+    fn low_cache_hit_warns_once_at_the_root_and_forks_start_their_own_window() {
+        let mut ctx = root_with_run_stats();
+        let recording = crate::events::RecordingSink::install();
+        let low_hit = TokenUsage {
+            input_tokens: Some(7_000),
+            cache_read_input_tokens: Some(3_000),
+            ..Default::default()
+        };
+        for _ in 0..20 {
+            ctx.record_token_usage(Some(low_hit.clone()), &priced_model());
+        }
+
+        let warnings = recording
+            .drain()
+            .into_iter()
+            .filter(|event| {
+                matches!(event, Event::Notice { text, .. } if text.contains("prompt-cache hit rate is 30%"))
+            })
+            .count();
+        assert_eq!(warnings, 1);
+        let mut fork = ctx.fork_for_branch();
+        let fresh = (0..12)
+            .filter_map(|_| {
+                fork.cache_hit_window
+                    .observe(&low_hit, CACHE_MISS_MIN_PROMPT_TOKENS, 0.6)
+            })
+            .count();
+        assert_eq!(fresh, 1);
+    }
+
     fn todo_updates_bearing(
         recording: &crate::events::RecordingSink,
         desc: &str,
@@ -9777,8 +11170,8 @@ mod tests {
             .drain()
             .into_iter()
             .filter_map(|event| match event {
-                Event::TodoUpdated { items } if items.iter().any(|item| item.desc == desc) => {
-                    Some(items)
+                Event::TodoUpdated { list } if list.todos.iter().any(|item| item.desc == desc) => {
+                    Some(list.todos)
                 }
                 _ => None,
             })
@@ -9787,28 +11180,69 @@ mod tests {
 
     #[test]
     #[serial]
-    fn replace_todo_list_publishes_on_root_and_not_on_child() {
-        let mut root = create_test_ctx();
-        let mut replacement = TodoList::new("g");
-        replacement.add("replace-probe-x7x");
+    fn edit_todos_publishes_root_list_changes_and_syncs_saved_changes() {
+        const PROBE: &str = "edit-todos-probe-x7x";
+        type Edit = fn(&mut TodoState) -> Result<(), TodoError>;
+        type Case = (&'static str, Edit, Result<(), TodoError>, bool, bool);
+        let edits: [Case; 4] = [
+            (
+                "list change",
+                |t| t.add("edit-todos-added-x7x", None).map(|_| ()),
+                Ok(()),
+                true,
+                true,
+            ),
+            (
+                "rejected edit",
+                |t| t.add("edit-todos-added-x7x", Some(99)).map(|_| ()),
+                Err(TodoError::ParentNotFound(99)),
+                false,
+                false,
+            ),
+            (
+                "pause-only change",
+                |t| {
+                    t.pause("why");
+                    Ok(())
+                },
+                Ok(()),
+                false,
+                true,
+            ),
+            ("no change", |_| Ok(()), Ok(()), false, false),
+        ];
         let recording = crate::events::RecordingSink::install();
+        for child in [false, true] {
+            for with_session in [false, true] {
+                for (name, edit, expected, list_changed, saved_changed) in &edits {
+                    let case = format!("child={child} session={with_session} {name}");
+                    let mut ctx = create_test_ctx();
+                    if child {
+                        ctx.self_agent_id = Some("agent-todo-x7x".into());
+                    }
+                    let mut list = TodoList::new("g");
+                    list.add(PROBE, None).unwrap();
+                    ctx.edit_todos(|t| t.adopt(TodoState::from_saved(list, None)));
+                    if with_session {
+                        // A YAML round trip yields a clean session that already
+                        // mirrors the context's state.
+                        let mut session = Session::default();
+                        session.sync_todo_state(ctx.todo());
+                        let yaml = serde_yaml::to_string(&session).unwrap();
+                        ctx.session = Some(serde_yaml::from_str(&yaml).unwrap());
+                    }
+                    todo_updates_bearing(&recording, PROBE);
 
-        root.replace_todo_list(replacement.clone());
+                    let result = ctx.edit_todos(*edit);
 
-        let updates = todo_updates_bearing(&recording, "replace-probe-x7x");
-        assert_eq!(updates.len(), 1);
-        assert_eq!(updates[0], replacement.todos);
-        assert_eq!(root.todo_list, replacement);
-
-        let mut child = create_test_ctx();
-        child.self_agent_id = Some("agent-todo-x7x".into());
-        let mut replacement = TodoList::new("g");
-        replacement.add("replace-child-probe-x7x");
-
-        child.replace_todo_list(replacement.clone());
-
-        assert!(todo_updates_bearing(&recording, "replace-child-probe-x7x").is_empty());
-        assert_eq!(child.todo_list, replacement);
+                    assert_eq!(&result, expected, "{case}");
+                    let published = !todo_updates_bearing(&recording, PROBE).is_empty();
+                    assert_eq!(published, !child && *list_changed, "{case}");
+                    let dirty = ctx.session.as_ref().is_some_and(Session::dirty);
+                    assert_eq!(dirty, with_session && *saved_changed, "{case}");
+                }
+            }
+        }
     }
 
     #[test]
@@ -10401,6 +11835,71 @@ mod tests {
         );
     }
 
+    #[test]
+    fn brief_model_none_when_unset() {
+        let ctx = create_test_ctx();
+        assert_eq!(ctx.brief_model(), None);
+    }
+
+    #[test]
+    fn brief_model_uses_app_config_without_agent() {
+        let mut ctx = create_test_ctx();
+        ctx.app = Arc::new(AppState {
+            config: Arc::new(AppConfig {
+                mesh: MeshConfig {
+                    brief_model: Some("openai:app-model".to_string()),
+                    ..MeshConfig::default()
+                },
+                ..(*ctx.app.config).clone()
+            }),
+            ..(*ctx.app).clone()
+        });
+        assert_eq!(ctx.brief_model(), Some("openai:app-model".to_string()));
+    }
+
+    #[test]
+    fn brief_model_agent_overrides_app_config() {
+        let mut ctx = create_test_ctx();
+        ctx.app = Arc::new(AppState {
+            config: Arc::new(AppConfig {
+                mesh: MeshConfig {
+                    brief_model: Some("openai:app-model".to_string()),
+                    ..MeshConfig::default()
+                },
+                ..(*ctx.app.config).clone()
+            }),
+            ..(*ctx.app).clone()
+        });
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: "test-agent".to_string(),
+            brief_model: Some("openai:agent-model".to_string()),
+            ..AgentConfig::default()
+        }));
+        assert_eq!(ctx.brief_model(), Some("openai:agent-model".to_string()));
+    }
+
+    #[test]
+    fn envoy_model_none_when_unset() {
+        let ctx = create_test_ctx();
+        assert_eq!(ctx.envoy_model(), None);
+    }
+
+    #[test]
+    fn envoy_model_uses_app_config_without_agent() {
+        let mut ctx = create_test_ctx();
+        ctx.app = Arc::new(AppState {
+            config: Arc::new(AppConfig {
+                mesh: MeshConfig {
+                    envoy_model: Some("openai:app-model".to_string()),
+                    ..MeshConfig::default()
+                },
+                ..(*ctx.app.config).clone()
+            }),
+            ..(*ctx.app).clone()
+        });
+        assert_eq!(ctx.envoy_model(), Some("openai:app-model".to_string()));
+    }
+
     fn windowed_model(max_input_tokens: usize) -> Model {
         let mut data = ModelData::new("test-window");
         data.max_input_tokens = Some(max_input_tokens);
@@ -10834,6 +12333,28 @@ mod tests {
         assert!(rendered.contains("the file contents"));
     }
 
+    #[test]
+    fn render_summarization_chunk_keeps_a_forced_reply() {
+        let mut result = ToolResult::new(
+            ToolCall::new("fs_cat".to_string(), json!({}), Some("call-1".to_string())),
+            json!("the file contents"),
+        );
+        result.user_messages = vec!["status?".into()];
+        result.forced_reply = Some("Halfway through the file.".into());
+        let messages = [Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(MessageContentToolCalls::new(vec![result], String::new())),
+        )];
+        let units: Vec<SummaryUnit<'_>> = messages.iter().map(SummaryUnit::Message).collect();
+
+        let rendered = render_summarization_chunk(&units);
+
+        assert!(
+            rendered.contains("\"reply\":\"Halfway through the file.\""),
+            "{rendered}"
+        );
+    }
+
     /// A tool message carrying reasoning payloads, as a long Claude session
     /// stores them: empty thinking text, a large base64 signature, a redacted
     /// block, a Gemini thought signature on the call and a Responses-API
@@ -11127,6 +12648,31 @@ mod tests {
     }
 
     #[test]
+    #[serial]
+    fn compressing_a_session_writes_a_compression_ledger_line() {
+        let guard = TestConfigDirGuard::new("usage-ledger-compression");
+        let mut ctx = ctx_with_text_exchanges(1, 10);
+        ctx.update_app_config(|app| app.usage_ledger = true);
+
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText {
+                text: "summary".to_string(),
+                usage: Some(usage_call(0)),
+                estimate: UsageEstimate::default(),
+                model: priced_model(),
+            })
+        }))
+        .unwrap();
+
+        let lines = ledger_lines(&guard);
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert_eq!(lines[0]["label"], "compression");
+        assert_eq!(lines[0]["model"], priced_model().id());
+        assert_eq!(lines[0]["input"], 100);
+        assert_eq!(lines[0]["estimated"], false);
+    }
+
+    #[test]
     fn compress_session_halves_chunk_budget_when_summarizer_rejects_a_chunk() {
         // ~8 x 150 estimated tokens: one or two chunks at the 1_200 budget,
         // several at 600.
@@ -11148,7 +12694,10 @@ mod tests {
                     if requests.len() == 1 {
                         return Err(prompt_too_long_error());
                     }
-                    Ok(format!("folded-summary-{}", requests.len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests.len()
+                    )))
                 }),
             )
             .unwrap();
@@ -11203,7 +12752,10 @@ mod tests {
                     let mut requests = requests_ref.borrow_mut();
                     requests.push(input.text());
                     fetch_ref(&requests)?;
-                    Ok(format!("folded-summary-{}", requests.len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests.len()
+                    )))
                 }),
             );
         outcome.map(|()| requests.into_inner())
@@ -11415,7 +12967,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 }),
             )
             .unwrap_err();
@@ -11447,7 +12999,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 }),
             )
             .unwrap_err();
@@ -11484,7 +13036,7 @@ mod tests {
             .block_on(
                 ctx.compress_session_impl(Some(0), move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 }),
             )
             .unwrap_err();
@@ -11495,6 +13047,40 @@ mod tests {
             "a non-overflow failure is not blamed on the budget: {err:#}"
         );
         assert_eq!(calls.get(), 1, "only an overflow earns a re-chunk");
+    }
+
+    #[test]
+    fn compression_records_the_answered_chunks_when_a_later_chunk_fails() {
+        let mut ctx = ctx_with_text_exchanges(4, 600);
+        let calls = std::cell::Cell::new(0usize);
+        let calls_ref = &calls;
+
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(
+                ctx.compress_session_impl(Some(0), move |_: Input| async move {
+                    calls_ref.set(calls_ref.get() + 1);
+                    if calls_ref.get() > 1 {
+                        return Err(anyhow!("rate limit reached"));
+                    }
+                    Ok(ChatText {
+                        usage: Some(usage_call(0)),
+                        model: priced_model(),
+                        ..ChatText::text_only("summary of chunk 1")
+                    })
+                }),
+            )
+            .unwrap_err();
+
+        assert!(err.to_string().contains("rate limit reached"));
+        assert_eq!(calls.get(), 2, "the fold reached a second chunk");
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.compressed_messages().is_empty());
+        assert_eq!(session.usage_by_model()[&priced_model().id()].calls, 1);
+        assert_eq!(session.token_usage().input_tokens, Some(100));
+        assert!((session.cost() - 0.002).abs() < 1e-12, "{}", session.cost());
     }
 
     #[test]
@@ -11516,7 +13102,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 },
             ))
             .unwrap_err();
@@ -11532,7 +13118,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 },
             ))
             .unwrap_err();
@@ -11557,7 +13143,7 @@ mod tests {
                 "request",
                 &move |_: Input| async move {
                     calls_ref.set(calls_ref.get() + 1);
-                    Err::<String, _>(prompt_too_long_error())
+                    Err::<ChatText, _>(prompt_too_long_error())
                 },
             ))
             .unwrap_err();
@@ -11591,9 +13177,9 @@ mod tests {
             ..(*ctx.app).clone()
         });
         runtime
-            .block_on(
-                ctx.compress_session_impl(Some(0), |_: Input| async { Ok("summary".to_string()) }),
-            )
+            .block_on(ctx.compress_session_impl(Some(0), |_: Input| async {
+                Ok(ChatText::text_only("summary"))
+            }))
             .unwrap();
 
         // ~8 x 150 estimated tokens against the 1_200-token budget; the
@@ -11610,7 +13196,7 @@ mod tests {
                     if calls_ref.get() == 1 {
                         return Err(anyhow!("{overflow_ref}"));
                     }
-                    Ok("summary".to_string())
+                    Ok(ChatText::text_only("summary"))
                 }),
             )
             .unwrap();
@@ -11621,7 +13207,7 @@ mod tests {
         runtime
             .block_on(
                 ctx.fetch_summary(Some(&failing), "request", &|_: Input| async {
-                    Err::<String, _>(anyhow!("rate limit reached"))
+                    Err::<ChatText, _>(anyhow!("rate limit reached"))
                 }),
             )
             .unwrap_err();
@@ -12106,6 +13692,32 @@ mod tests {
             );
         }
         assert!(ctx.agent_mcp_additions.is_empty());
+    }
+
+    /// A built-in agent's MCP servers are fixed: neither verb adds to or takes
+    /// from them, and nothing is kept for a later session.
+    #[test]
+    #[serial]
+    fn mcp_enable_and_disable_are_refused_under_a_builtin_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = RequestContext::new(mcp_app_state(&["othersrv"]), WorkingMode::Cmd);
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            name: crate::config::reserved_agents::ENVOY_AGENT_NAME.into(),
+            ..Default::default()
+        }));
+
+        for action in ["enable", "disable"] {
+            let err =
+                run_async(ctx.toggle_mcp_server(action, "othersrv", utils::create_abort_signal()))
+                    .unwrap_err()
+                    .to_string();
+            assert_eq!(
+                err,
+                "Agent 'envoy' is built in, so its MCP servers cannot be enabled or disabled."
+            );
+        }
+        assert!(ctx.agent_mcp_additions.is_empty());
+        assert!(ctx.agent_accepting_mcp_additions().is_none());
     }
 
     #[test]
@@ -13538,12 +15150,8 @@ mod tests {
 
     #[test]
     fn compress_session_impl_bails_when_kept_tail_covers_session() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 10,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 10);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         let input = Input::from_str(&ctx, "hello", Some(Role::new("", ""))).unwrap();
         ctx.session
@@ -13555,7 +15163,7 @@ mod tests {
             .enable_all()
             .build()
             .unwrap();
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
 
         let err = runtime
             .block_on(ctx.compress_session_impl(None, fetch))
@@ -13601,16 +15209,14 @@ mod tests {
         create_dir_all(index.parent().unwrap()).unwrap();
         let fact = format!("- {}\n", "x".repeat(158));
         write(&index, fact.repeat(10_000)).unwrap();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_threshold: 0,
-            compression_keep_last: 10,
-            memory: Some(true),
-            memory_facts_cap: Some(2_000_000),
-            memory_drill_cap: Some(2_000_000),
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.compression_threshold = 0;
+            config.compression_keep_last = 10;
+            config.memory = Some(true);
+            config.memory_facts_cap = Some(2_000_000);
+            config.memory_drill_cap = Some(2_000_000);
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         let app = ctx.app.config.clone();
         let role = ctx.extract_role(&app).unwrap();
         let memory_tokens = ctx.system_prompt_split.lock().unwrap().memory_tokens;
@@ -13621,7 +15227,7 @@ mod tests {
         assert_eq!(session.messages()[0].role, MessageRole::System);
         ctx.session = Some(session);
 
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
         let err = run_async(ctx.compress_session_impl(None, fetch)).unwrap_err();
         assert_eq!(
             err.to_string(),
@@ -13637,14 +15243,12 @@ mod tests {
     {
         let _guard = HelperConfigDirGuard::new();
         write_global_memory_store();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_threshold: 0,
-            compression_keep_last: 10,
-            memory: Some(true),
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.compression_threshold = 0;
+            config.compression_keep_last = 10;
+            config.memory = Some(true);
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Repl);
+        let mut ctx = RequestContext::new(app, WorkingMode::Repl);
         let app = ctx.app.config.clone();
         let role = ctx.extract_role(&app).unwrap();
         assert!(ctx.system_prompt_split.lock().unwrap().memory_tokens > 0);
@@ -13654,7 +15258,7 @@ mod tests {
         assert_eq!(session.messages()[0].role, MessageRole::System);
         ctx.session = Some(session);
 
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
         let err = run_async(ctx.compress_session_impl(None, fetch)).unwrap_err();
         assert!(
             err.to_string()
@@ -13704,12 +15308,8 @@ mod tests {
     fn extract_role_records_a_memoryless_split_when_memory_is_off() {
         let _guard = HelperConfigDirGuard::new();
         write_global_memory_store();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            memory: Some(false),
-            ..AppConfig::default()
-        });
-        let ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.memory = Some(false));
+        let ctx = RequestContext::new(app, WorkingMode::Cmd);
         let app = ctx.app.config.clone();
 
         ctx.extract_role(&app).unwrap();
@@ -13721,14 +15321,12 @@ mod tests {
     #[serial]
     fn memory_role_tokens_pins_the_role_prompt_estimate() {
         let _guard = HelperConfigDirGuard::new();
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            memory: Some(false),
-            workspace_instructions: Some(false),
-            function_calling_support: false,
-            ..AppConfig::default()
+        let app = AppState::test_with(|config| {
+            config.memory = Some(false);
+            config.workspace_instructions = Some(false);
+            config.function_calling_support = false;
         });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let prompt = "You are a careful reviewer of pull requests.";
         ctx.role = Some(Role::new("pinned", prompt));
         let app = ctx.app.config.clone();
@@ -13918,12 +15516,8 @@ mod tests {
 
     #[test]
     fn compress_session_impl_clears_runtime_readings_on_success() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 1,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 1);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         ctx.session = Some(Session::default());
         for text in ["first", "second"] {
             let input = Input::from_str(&ctx, text, Some(Role::new("", ""))).unwrap();
@@ -13935,7 +15529,7 @@ mod tests {
         }
         ctx.last_prompt_token_usage = Some(90_000);
         ctx.valve_checkpoint_floor = Some(123);
-        let fetch = |_: Input| async { Ok("summary".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("summary")) };
 
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
@@ -13953,12 +15547,8 @@ mod tests {
     /// client the config does not declare fails before any network round trip.
     #[test]
     fn compress_session_uses_the_test_summary_fetch_when_set() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 2);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         session.set_model(Model::from_config("test-seeded", &[ModelData::new("chat")]).remove(0));
         ctx.session = Some(session);
@@ -14043,7 +15633,10 @@ mod tests {
                     // The real request pipeline, guard_max_input_tokens included.
                     input.prepare_completion_data(input.role().model(), false)?;
                     requests_ref.borrow_mut().push(input.text());
-                    Ok(format!("folded-summary-{}", requests_ref.borrow().len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests_ref.borrow().len()
+                    )))
                 }),
             )
             .unwrap();
@@ -14074,9 +15667,8 @@ mod tests {
     /// A ctx holding a session whose model declares `window` as
     /// `max_input_tokens`, or no window at all for `None`.
     fn checkpoint_ctx(window: Option<usize>, config: AppConfig) -> RequestContext {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(config);
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|app_config| *app_config = config);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         if let Some(window) = window {
             session.set_model(windowed_model(window));
@@ -14145,19 +15737,42 @@ mod tests {
                 .max_input_tokens()
                 .is_none()
         );
-        let quarter = (SUMMARIZATION_WINDOW_FALLBACK_TOKENS as f32
-            * TOOL_LOOP_CHECKPOINT_WINDOW_RATIO) as usize;
+        // A quarter of the 200_000 fallback window is above the cap.
+        assert_eq!(tool_loop_checkpoint_tokens(None), 40_000);
 
         let small = in_flight_input(&ctx, 3, 400);
         assert!(in_flight_tokens(&small) >= TOOL_LOOP_CHECKPOINT_MIN_TOKENS);
         assert_eq!(ctx.tool_loop_checkpoint_due(&small), None);
 
         let large = in_flight_input(&ctx, 5, 4_000);
-        assert!(in_flight_tokens(&large) >= quarter);
+        assert!(in_flight_tokens(&large) >= 40_000);
         assert_eq!(
             ctx.tool_loop_checkpoint_due(&large),
             Some(CheckpointTrigger::InFlightShare)
         );
+    }
+
+    #[test]
+    fn tool_loop_checkpoint_tokens_caps_window_share() {
+        assert_eq!(tool_loop_checkpoint_tokens(Some(100_000)), 25_000);
+        assert_eq!(tool_loop_checkpoint_tokens(Some(160_000)), 40_000);
+        assert_eq!(tool_loop_checkpoint_tokens(Some(1_000_000)), 40_000);
+    }
+
+    #[test]
+    fn tool_loop_checkpoint_due_at_cap_on_million_token_window() {
+        let ctx = checkpoint_ctx(Some(1_000_000), AppConfig::default());
+        let large = in_flight_input(&ctx, 5, 4_000);
+        let tokens = in_flight_tokens(&large);
+        assert!((40_000..250_000).contains(&tokens));
+        assert_eq!(
+            ctx.tool_loop_checkpoint_due(&large),
+            Some(CheckpointTrigger::InFlightShare)
+        );
+
+        let below_cap = in_flight_input(&ctx, 3, 4_000);
+        assert!(in_flight_tokens(&below_cap) < 40_000);
+        assert_eq!(ctx.tool_loop_checkpoint_due(&below_cap), None);
     }
 
     #[test]
@@ -14347,7 +15962,7 @@ mod tests {
         // A compression folds the history and releases the latch. The next
         // request still reports a valve-level prompt: the valve branch is
         // live again.
-        let fetch = |_: Input| async { Ok("recap".to_string()) };
+        let fetch = |_: Input| async { Ok(ChatText::text_only("recap")) };
         tokio::runtime::Builder::new_current_thread()
             .enable_all()
             .build()
@@ -14443,12 +16058,8 @@ mod tests {
 
     #[test]
     fn compress_session_folds_forward_across_chunks() {
-        let mut app = AppState::test_default();
-        app.config = Arc::new(AppConfig {
-            compression_keep_last: 2,
-            ..AppConfig::default()
-        });
-        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        let app = AppState::test_with(|config| config.compression_keep_last = 2);
+        let mut ctx = RequestContext::new(app, WorkingMode::Cmd);
         let mut session = Session::default();
         // A 2_000-token window gives a 1_200-token chunk budget; the session
         // built below estimates past the window itself.
@@ -14481,7 +16092,10 @@ mod tests {
                     requests_ref
                         .borrow_mut()
                         .push((input.text(), data.messages, data.functions));
-                    Ok(format!("folded-summary-{}", requests_ref.borrow().len()))
+                    Ok(ChatText::text_only(format!(
+                        "folded-summary-{}",
+                        requests_ref.borrow().len()
+                    )))
                 }),
             )
             .unwrap();
@@ -14537,6 +16151,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -14553,6 +16168,7 @@ mod tests {
             skills_enabled: false,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -14570,6 +16186,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: Default::default(),
+            explicit_allowlist: false,
         };
 
         assert!(!should_inject_skill_instructions(&app, &policy));
@@ -14586,6 +16203,7 @@ mod tests {
             skills_enabled: true,
             enabled: ["a".to_string()].into_iter().collect(),
             compatible_enabled: ["a".to_string()].into_iter().collect(),
+            explicit_allowlist: false,
         };
 
         assert!(should_inject_skill_instructions(&app, &policy));
@@ -14830,6 +16448,174 @@ mod tests {
 
         let names: Vec<&str> = values.iter().map(|(name, _, _)| name.as_str()).collect();
         assert_eq!(names, ["add"]);
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_agent_offers_builtin_envoy_with_marker() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = create_test_ctx();
+
+        let values = ctx.repl_complete(".agent", &[""], "");
+
+        let (_, help, _) = values
+            .iter()
+            .find(|(name, _, _)| name == "envoy")
+            .unwrap_or_else(|| panic!("missing envoy; got: {values:?}"));
+        assert!(
+            help.as_deref().is_some_and(|h| h.contains("(built-in)")),
+            "got: {help:?}"
+        );
+    }
+
+    #[test]
+    fn repl_complete_authenticate_offers_only_the_oauth_clients() {
+        let mut ctx = create_test_ctx();
+        let clients = ["work", "keyed", "home"].map(|name| {
+            let auth = if name == "keyed" { "" } else { "auth: oauth\n" };
+            serde_yaml::from_str(&format!("type: claude\nname: {name}\n{auth}")).unwrap()
+        });
+        ctx.app = Arc::new(AppState {
+            config: Arc::new(AppConfig {
+                clients: clients.to_vec(),
+                ..(*ctx.app.config).clone()
+            }),
+            ..(*ctx.app).clone()
+        });
+
+        let names: Vec<String> = ctx
+            .repl_complete(".authenticate", &[""], "")
+            .into_iter()
+            .map(|(name, _, _)| name)
+            .collect();
+
+        assert_eq!(names, ["work", "home"]);
+    }
+
+    #[test]
+    #[serial]
+    fn agents_table_rows_include_builtin_envoy() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_dir = paths::agents_data_dir().join("other");
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            "name: other\ninstructions: hi\ndescription: other-desc\n",
+        )
+        .unwrap();
+
+        let rows = agents_table_rows();
+
+        assert!(rows.contains(&["other".to_string(), "other-desc".to_string()]));
+        let envoy = rows.iter().find(|row| row[0] == "envoy").unwrap();
+        assert!(envoy[1].starts_with("(built-in) "), "got: {envoy:?}");
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_agent_session_never_lists_shadow_reserved_dir() {
+        let _guard = HelperConfigDirGuard::new();
+        let shadow_sessions = paths::agents_data_dir()
+            .join("envoy")
+            .join(SESSIONS_DIR_NAME);
+        create_dir_all(&shadow_sessions).unwrap();
+        write(shadow_sessions.join("leak.yaml"), "").unwrap();
+        let ctx = create_test_ctx();
+
+        let values = ctx.repl_complete(".agent", &["envoy", ""], "");
+
+        assert!(
+            !values.iter().any(|(name, _, _)| name == "leak"),
+            "got: {values:?}"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_agent_session_lists_registered_builtin_sessions() {
+        let guard = HelperConfigDirGuard::new();
+        let shadow_sessions = paths::agents_data_dir()
+            .join("envoy")
+            .join(SESSIONS_DIR_NAME);
+        create_dir_all(&shadow_sessions).unwrap();
+        write(shadow_sessions.join("leak.yaml"), "").unwrap();
+        let dir = guard.path.join("builtin-envoy");
+        create_dir_all(dir.join(SESSIONS_DIR_NAME)).unwrap();
+        write(dir.join(SESSIONS_DIR_NAME).join("real.yaml"), "").unwrap();
+        let _source = BuiltinSourceGuard::new(Arc::new(FixedDirSource(dir)));
+        let ctx = create_test_ctx();
+
+        let values = ctx.repl_complete(".agent", &["envoy", ""], "");
+
+        let names: Vec<&str> = values.iter().map(|(name, _, _)| name.as_str()).collect();
+        assert_eq!(names, vec!["real"]);
+    }
+
+    #[test]
+    #[serial]
+    fn use_agent_surfaces_unavailable_builtin_without_shadow_config() {
+        let _guard = HelperConfigDirGuard::new();
+        let _data_dir = EnvVarGuard::unset("ENVOY_DATA_DIR");
+        let _config_file = EnvVarGuard::unset("ENVOY_CONFIG_FILE");
+        let shadow = paths::agents_data_dir().join("envoy");
+        create_dir_all(&shadow).unwrap();
+        write(
+            shadow.join("config.yaml"),
+            "name: envoy\ninstructions: hi\nmodel: shadow-model-XYZ\n",
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+        assert!(app.function_calling_support);
+
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ctx.use_agent(&app, "envoy", None, utils::create_abort_signal()))
+            .expect_err("an unregistered built-in must not load");
+
+        assert!(
+            err.downcast_ref::<BuiltinAgentUnavailable>().is_some(),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("built in"), "{err}");
+        assert!(!err.to_string().contains("reserved"), "{err}");
+        assert!(!format!("{err:?}").contains("shadow-model-XYZ"), "{err:?}");
+        assert!(ctx.agent.is_none());
+    }
+
+    #[test]
+    #[serial]
+    fn use_agent_reports_canonical_name_for_aliased_builtin() {
+        let _guard = HelperConfigDirGuard::new();
+        let _data_dir = EnvVarGuard::unset("ENVOY_DATA_DIR");
+        let _config_file = EnvVarGuard::unset("ENVOY_CONFIG_FILE");
+        let shadow = paths::agents_data_dir().join("envoy");
+        create_dir_all(&shadow).unwrap();
+        write(
+            shadow.join("config.yaml"),
+            "name: envoy\ninstructions: hi\nmodel: shadow-model-XYZ\n",
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(ctx.use_agent(&app, "En-Voy", None, utils::create_abort_signal()))
+            .expect_err("an unregistered built-in must not load");
+
+        assert!(
+            err.downcast_ref::<BuiltinAgentUnavailable>().is_some(),
+            "{err:?}"
+        );
+        assert!(err.to_string().contains("'envoy'"), "{err}");
+        assert!(!err.to_string().contains("En-Voy"), "{err}");
+        assert!(!format!("{err:?}").contains("shadow-model-XYZ"), "{err:?}");
+        assert!(ctx.agent.is_none());
     }
 
     #[test]
@@ -15838,13 +17624,13 @@ mod tests {
     }
 
     #[test]
-    fn begin_run_stats_is_idempotent_on_the_root() {
+    fn begin_run_stats_hands_out_the_contexts_own_stats() {
         let mut ctx = create_test_ctx();
-        assert!(ctx.run_stats.is_none());
 
         let first = ctx.begin_run_stats();
         let second = ctx.begin_run_stats();
 
+        assert!(Arc::ptr_eq(&ctx.run_stats, &first));
         assert!(Arc::ptr_eq(&first, &second));
     }
 
@@ -15861,8 +17647,8 @@ mod tests {
             "agent_test_1".to_string(),
         );
 
-        assert!(Arc::ptr_eq(&stats, branch.run_stats.as_ref().unwrap()));
-        assert!(Arc::ptr_eq(&stats, child.run_stats.as_ref().unwrap()));
+        assert!(Arc::ptr_eq(&stats, &branch.run_stats));
+        assert!(Arc::ptr_eq(&stats, &child.run_stats));
 
         let usage = TokenUsage {
             input_tokens: Some(1),
@@ -15875,25 +17661,10 @@ mod tests {
             });
         }
 
-        let snapshot = parent.run_stats.as_ref().unwrap().snapshot();
+        let snapshot = parent.run_stats.snapshot();
         assert_eq!(snapshot.model_calls, 3);
         assert_eq!(snapshot.input_tokens, Some(3));
         assert_eq!(snapshot.total_cost_usd, Some(1.5));
-    }
-
-    #[test]
-    fn record_run_call_without_run_stats_is_a_no_op() {
-        let ctx = create_test_ctx();
-
-        ctx.record_run_call(RunCallOutcome::Failed);
-        ctx.record_run_call(RunCallOutcome::Succeeded {
-            usage: None,
-            cost: None,
-        });
-
-        assert!(ctx.run_stats.is_none());
-        assert!(ctx.last_token_usage.is_none());
-        assert!(ctx.last_cost.is_none());
     }
 
     #[test]
@@ -15945,8 +17716,8 @@ mod tests {
         assert!(ctx.last_message.as_ref().unwrap().continuous);
         ctx.set_last_graph_branch(graph::route::Branch::Chat, false);
         ctx.graph_chat_fc_warned = true;
-        ctx.init_todo_list("Ship feature");
-        ctx.auto_continue_paused = Some("Which database?".to_string());
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.pause("Which database?"));
 
         let err = ctx.exit_session().unwrap_err();
 
@@ -15958,8 +17729,8 @@ mod tests {
         assert!(!ctx.last_message.as_ref().unwrap().continuous);
         assert_eq!(ctx.last_graph_branch, None);
         assert!(!ctx.graph_chat_fc_warned);
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
     }
 
     /// `last_message` keeps the request-only patch and preamble, but leaving
@@ -16282,6 +18053,86 @@ mod tests {
         assert!(role_path.exists());
     }
 
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn delete_role_prints_one_success_line_for_every_pick() {
+        let _guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        for name in ["first-role-8p", "second-role-8p"] {
+            fs::write(roles_dir.join(format!("{name}.md")), "---\n---\nPrompt").unwrap();
+        }
+        let mut ctx = create_test_ctx();
+        ctx.prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "first-role-8p".to_string(),
+            "second-role-8p".to_string(),
+        ])]));
+
+        let (saved, mut reader) = crate::testing::capture_stdout();
+        let result = ctx.delete("role");
+        drop(saved);
+        let out = crate::testing::read_all(&mut reader);
+
+        result.unwrap();
+        assert_eq!(out, "✓ Successfully deleted role.\n");
+        assert!(paths::list_roles(false).is_empty());
+    }
+
+    #[test]
+    #[serial]
+    fn delete_skill_removes_only_the_picked_skill_dir() {
+        let guard = HelperConfigDirGuard::new();
+        let _skills = EnvVarGuard::set(get_env_name("skills_dir"), guard.path.join("skills"));
+        for name in ["doomed-skill-3k", "kept-skill-3k"] {
+            let file = paths::skill_file(name);
+            create_dir_all(file.parent().unwrap()).unwrap();
+            fs::write(&file, "---\ndescription: d\n---\nBody.\n").unwrap();
+        }
+        fs::write(paths::skills_dir().join("stray.md"), "not a skill").unwrap();
+        let mut ctx = create_test_ctx();
+        let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Checked(vec![
+            "doomed-skill-3k".to_string(),
+        ])]));
+        ctx.prompter = prompter.clone();
+
+        ctx.delete("skill").unwrap();
+
+        let requests = prompter.requests();
+        assert_eq!(requests[0].question, "Select skill to delete:");
+        assert_eq!(
+            requests[0].options,
+            vec!["doomed-skill-3k".to_string(), "kept-skill-3k".to_string()]
+        );
+        assert!(!paths::skill_dir("doomed-skill-3k").exists());
+        assert!(paths::skill_file("kept-skill-3k").exists());
+    }
+
+    #[test]
+    #[serial]
+    fn delete_one_removes_the_named_role_and_refuses_one_delete_would_not_offer() {
+        let guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        let doomed = roles_dir.join("doomed-role-5t.md");
+        let kept = roles_dir.join("kept-role-5t.md");
+        for path in [&doomed, &kept] {
+            fs::write(path, "---\n---\nPrompt").unwrap();
+        }
+        let outside = guard.path.join("outside.md");
+        fs::write(&outside, "Prompt").unwrap();
+
+        RequestContext::delete_one("role", "doomed-role-5t").unwrap();
+
+        assert!(!doomed.exists());
+        assert!(kept.exists());
+        let err = RequestContext::delete_one("role", "../outside").unwrap_err();
+        assert_eq!(err.to_string(), "Unknown role '../outside'");
+        assert!(outside.exists());
+        let err = RequestContext::delete_one("agent-data", "kept-role-5t").unwrap_err();
+        assert_eq!(err.to_string(), "Unknown kind 'agent-data'");
+    }
+
     #[test]
     #[serial]
     fn delete_sessions_removes_only_the_picked_session() {
@@ -16507,6 +18358,120 @@ mod tests {
     }
 
     #[test]
+    fn fork_for_branch_keeps_mesh_instance_id_same_session() {
+        let mut ctx = create_test_ctx();
+        let mut session = Session::default();
+        let id = session.ensure_mesh_instance_id().to_string();
+        ctx.session = Some(session);
+
+        let branch = ctx.fork_for_branch();
+
+        assert_eq!(
+            branch.session.as_ref().unwrap().mesh_instance_id(),
+            Some(id.as_str()),
+            "a parallel branch runs the same session, not a new lineage"
+        );
+    }
+
+    #[test]
+    fn prepare_fork_refuses_forking_onto_own_name() {
+        let mut ctx = create_test_ctx();
+        let mut session = Session::default();
+        session.set_name("same".to_string());
+        ctx.session = Some(session);
+
+        let err = ctx.prepare_fork(Some("same")).unwrap_err().to_string();
+
+        assert!(
+            err.contains("Cannot fork 'same' onto its own name"),
+            "{err}"
+        );
+        assert_eq!(ctx.session.as_ref().unwrap().mesh_instance_id(), None);
+    }
+
+    #[test]
+    #[serial]
+    fn prepare_fork_leaves_context_on_original_until_commit_and_gives_fork_fresh_id() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sessions_dir = env::temp_dir().join(format!("coyote-fork-session-mesh-{unique}"));
+        let _env = crate::testing::EnvVarGuard::set(get_env_name("sessions_dir"), &sessions_dir);
+
+        let mut ctx = create_test_ctx();
+        let mut session = Session::default();
+        session.set_name("original".to_string());
+        let original_id = session.ensure_mesh_instance_id().to_string();
+        ctx.session = Some(session);
+
+        let pending = ctx.prepare_fork(Some("forked")).unwrap();
+
+        let still_live = ctx.session.as_ref().unwrap();
+        assert_eq!(still_live.name(), "original");
+        assert_eq!(still_live.mesh_instance_id(), Some(original_id.as_str()));
+        assert!(sessions_dir.join("forked.yaml").exists());
+        let rekey = pending.rekey.clone();
+
+        let forked = ctx.commit_fork(pending);
+
+        let live = ctx.session.as_ref().unwrap();
+        assert_eq!(live.name(), "forked");
+        assert_eq!(forked.from, "original");
+        assert_eq!(forked.to, "forked");
+        assert_eq!(
+            rekey.original_instance_id.as_deref(),
+            Some(original_id.as_str())
+        );
+        assert_eq!(
+            Some(rekey.fork_instance_id.as_str()),
+            live.mesh_instance_id()
+        );
+        assert_ne!(rekey.fork_instance_id, original_id);
+
+        let on_disk = |name: &str| -> Session {
+            let yaml = std::fs::read_to_string(sessions_dir.join(format!("{name}.yaml"))).unwrap();
+            serde_yaml::from_str(&yaml).unwrap()
+        };
+        assert_eq!(
+            on_disk("original").mesh_instance_id(),
+            Some(original_id.as_str())
+        );
+        assert_eq!(
+            on_disk("forked").mesh_instance_id(),
+            Some(rekey.fork_instance_id.as_str())
+        );
+
+        remove_dir_all(&sessions_dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn abandon_fork_removes_the_fork_file_and_leaves_context_on_original() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sessions_dir = env::temp_dir().join(format!("coyote-abandon-fork-{unique}"));
+        let _env = crate::testing::EnvVarGuard::set(get_env_name("sessions_dir"), &sessions_dir);
+
+        let mut ctx = create_test_ctx();
+        let mut session = Session::default();
+        session.set_name("original".to_string());
+        ctx.session = Some(session);
+        let pending = ctx.prepare_fork(Some("forked")).unwrap();
+        assert!(sessions_dir.join("forked.yaml").exists());
+
+        ctx.abandon_fork(pending);
+
+        assert!(!sessions_dir.join("forked.yaml").exists());
+        assert!(sessions_dir.join("original.yaml").exists());
+        assert_eq!(ctx.session.as_ref().unwrap().name(), "original");
+
+        remove_dir_all(&sessions_dir).unwrap();
+    }
+
+    #[test]
     fn fork_for_branch_carries_valve_readings() {
         let mut ctx = create_test_ctx();
         ctx.last_prompt_token_usage = Some(90_000);
@@ -16572,6 +18537,7 @@ mod tests {
             mcp_log_path: None,
             mcp_registry: None,
             functions: Functions::default(),
+            mesh: Default::default(),
         })
     }
 
@@ -16621,6 +18587,43 @@ mod tests {
         assert!(
             ctx.role.is_none(),
             "role must be rolled back when MCP startup fails"
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn use_role_rollback_snapshot_keeps_mesh_instance_id_same_session() {
+        let _guard = HelperConfigDirGuard::new();
+        let roles_dir = paths::roles_dir();
+        create_dir_all(&roles_dir).unwrap();
+        write(
+            roles_dir.join("broken_mcp.md"),
+            "---\nenabled_mcp_servers: failing\n---\nYou use MCP servers.",
+        )
+        .unwrap();
+
+        let app_state =
+            app_state_with_mcp_command(true, &["failing"], "/nonexistent/coyote-test-mcp-binary");
+        let mut ctx = RequestContext::new(app_state, WorkingMode::Cmd);
+        let mut session = Session::default();
+        let id = session.ensure_mesh_instance_id().to_string();
+        ctx.session = Some(session);
+        let app = ctx.app.config.clone();
+        let abort = utils::create_abort_signal();
+
+        let result = run_async(ctx.use_role(&app, "broken_mcp", abort));
+
+        assert!(result.is_err());
+        let restored = ctx.session.as_ref().unwrap();
+        assert_eq!(
+            restored.role_name(),
+            None,
+            "the pre-role snapshot must be restored when MCP startup fails"
+        );
+        assert_eq!(
+            restored.mesh_instance_id(),
+            Some(id.as_str()),
+            "the rollback snapshot is the same session and keeps its id"
         );
     }
 
@@ -16775,22 +18778,7 @@ mod tests {
 
     #[test]
     fn select_functions_returns_none_when_function_calling_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
@@ -16850,6 +18838,28 @@ mod tests {
         ctx.tool_scope.functions.append_job_functions();
 
         assert!(ctx.concrete_tool_names().is_empty());
+    }
+
+    #[test]
+    fn concrete_tool_names_excludes_mesh_functions() {
+        let mut ctx = create_test_ctx();
+        declare_mesh_tools(&mut ctx);
+
+        assert!(ctx.concrete_tool_names().is_empty());
+    }
+
+    #[test]
+    fn select_enabled_functions_passes_the_mesh_tools_through_by_default() {
+        let mut ctx = create_test_ctx();
+        declare_mesh_tools(&mut ctx);
+
+        let selected: Vec<String> = ctx
+            .select_enabled_functions(&Role::new("r", "p"))
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+
+        assert_eq!(selected, ALL_MESH_TOOLS);
     }
 
     #[test]
@@ -16919,6 +18929,51 @@ mod tests {
         );
     }
 
+    fn yaml_rag(label: &str) -> Arc<Rag> {
+        let dir = std::env::temp_dir().join(format!(
+            "coyote-{label}-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("kb.yaml");
+        std::fs::write(
+            &path,
+            "driver: yaml\nembedding_model: test-seeded:test-embedder\nchunk_size: 1000\nchunk_overlap: 100\ntop_k: 5\n",
+        )
+        .unwrap();
+        let rag = run_async(Rag::load(&AppConfig::default(), "kb", &path)).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
+        Arc::new(rag)
+    }
+
+    #[test]
+    #[serial]
+    fn rebuild_tool_scope_withholds_the_rag_tools_from_a_builtin_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let app_state = app_state_with_mcp_config(false, &[]);
+        let mut ctx = RequestContext::new(app_state, WorkingMode::Cmd);
+        let app = ctx.app.config.clone();
+        ctx.rag = Some(yaml_rag("rag-gate"));
+
+        for (name, expected) in [("plain", true), ("envoy", false)] {
+            ctx.agent = Some(Agent::test_new(AgentConfig {
+                name: name.into(),
+                ..Default::default()
+            }));
+            run_async(ctx.rebuild_tool_scope(&app, None, utils::create_abort_signal())).unwrap();
+            let has_rag = ctx
+                .tool_scope
+                .functions
+                .declarations()
+                .iter()
+                .any(|f| f.name.starts_with(RAG_FUNCTION_PREFIX));
+            assert_eq!(has_rag, expected, "{name}");
+        }
+    }
+
     #[test]
     #[serial]
     fn exit_agent_rebuild_retains_job_functions_when_enabled() {
@@ -16940,6 +18995,7 @@ mod tests {
     #[test]
     fn select_functions_all_enabled_tools_returns_all_non_mcp() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_todo_functions();
         ctx.tool_scope.functions.append_user_interaction_functions();
 
@@ -16955,24 +19011,25 @@ mod tests {
     #[test]
     fn select_functions_comma_separated_filters() {
         let mut ctx = create_test_ctx();
-        ctx.tool_scope.functions.append_todo_functions();
+        ctx.tool_scope.functions.append_memory_functions();
 
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec![
-            "todo__init".to_string(),
-            "todo__add".to_string(),
+            "memory__read".to_string(),
+            "memory__write".to_string(),
         ]));
 
         let fns = ctx.select_functions(&role).unwrap();
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
-        assert!(names.contains(&"todo__init"));
-        assert!(names.contains(&"todo__add"));
-        assert!(!names.contains(&"todo__done"));
+        assert!(names.contains(&"memory__read"));
+        assert!(names.contains(&"memory__write"));
+        assert!(!names.contains(&"memory__list"));
     }
 
     #[test]
     fn select_functions_strips_todo_pause_without_session() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_todo_functions();
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
@@ -16986,6 +19043,26 @@ mod tests {
         let fns = ctx.select_functions(&role).unwrap();
         let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
         assert!(names.contains(&"todo__pause"));
+    }
+
+    #[test]
+    fn select_functions_offers_no_todo_tools_while_auto_continue_is_off() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = false);
+        ctx.tool_scope.functions.append_todo_functions();
+        ctx.tool_scope.functions.append_user_interaction_functions();
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["all".to_string()]));
+
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"user__select"));
+        assert!(!names.iter().any(|name| name.starts_with("todo__")));
+
+        ctx.update_app_config(|app| app.auto_continue = true);
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"todo__init"));
     }
 
     #[test]
@@ -17006,6 +19083,7 @@ mod tests {
     #[test]
     fn select_functions_suppresses_skill_tools_when_role_skills_enabled_false() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_skill_functions();
         ctx.tool_scope.functions.append_todo_functions();
 
@@ -17451,6 +19529,134 @@ mod tests {
     }
 
     #[test]
+    fn select_functions_graph_llm_node_drops_todo_tools_named_through_a_tool_alias() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| {
+            app.mapping_tools
+                .insert("planning".to_string(), "todo__init,todo__add".to_string());
+        });
+        ctx.agent = Some(Agent::test_new(AgentConfig {
+            auto_continue: true,
+            ..AgentConfig::default()
+        }));
+        ctx.tool_scope.functions.append_todo_functions();
+        ctx.tool_scope.functions.append_user_interaction_functions();
+
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec![
+            "planning".to_string(),
+            "user__select".to_string(),
+        ]));
+
+        ctx.in_graph_llm_node = true;
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(TODO_FUNCTION_PREFIX)),
+            "{names:?}"
+        );
+        assert!(names.contains(&"user__select"), "{names:?}");
+
+        ctx.in_graph_llm_node = false;
+        let fns = ctx.select_functions(&role).unwrap();
+        let names: Vec<&str> = fns.iter().map(|f| f.name.as_str()).collect();
+        assert!(names.contains(&"todo__init"), "{names:?}");
+    }
+
+    #[test]
+    fn select_functions_offers_a_builtin_agent_no_todo_tools() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        let mut agent = Agent::test_new(AgentConfig {
+            name: "envoy".into(),
+            auto_continue: true,
+            ..AgentConfig::default()
+        });
+        assert!(agent.is_builtin());
+        agent.functions_mut().append_todo_functions();
+        agent.functions_mut().append_user_interaction_functions();
+        ctx.agent = Some(agent);
+        ctx.session = Some(Session::default());
+
+        let names: Vec<String> = ctx
+            .select_functions(&Role::new("r", "p"))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert!(
+            !names.iter().any(|n| n.starts_with(TODO_FUNCTION_PREFIX)),
+            "{names:?}"
+        );
+        assert!(names.iter().any(|n| n == "user__select"), "{names:?}");
+    }
+
+    #[test]
+    fn select_functions_graph_llm_node_suppresses_mesh_tools_without_agent() {
+        let mut ctx = create_test_ctx();
+        declare_mesh_tools(&mut ctx);
+
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["foo".to_string()]));
+
+        ctx.in_graph_llm_node = true;
+        assert!(
+            ctx.select_functions(&role).is_none(),
+            "mesh__ tools must not leak into a graph llm node without an agent"
+        );
+
+        ctx.in_graph_llm_node = false;
+        let names: Vec<String> = ctx
+            .select_functions(&role)
+            .unwrap()
+            .into_iter()
+            .map(|f| f.name)
+            .collect();
+        assert_eq!(names, ALL_MESH_TOOLS);
+    }
+
+    #[test]
+    #[serial]
+    fn select_functions_graph_llm_node_suppresses_mesh_tools_under_agent_filter() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+        let agent_name = format!(
+            "test_node_mesh_agent_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {agent_name}\ninstructions: hi\n"),
+        )
+        .unwrap();
+
+        let abort = utils::create_abort_signal();
+        run_async(ctx.use_agent(&app, &agent_name, None, abort)).unwrap();
+        let agent_functions = ctx.agent.as_mut().unwrap().functions_mut();
+        for declaration in crate::function::mesh::mesh_function_declarations() {
+            agent_functions.append_declaration(declaration);
+        }
+
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["foo".to_string()]));
+
+        ctx.in_graph_llm_node = true;
+        assert!(
+            selected_mesh_tools_for(&ctx, &role).is_empty(),
+            "mesh__ tools must not leak into a graph llm node under an agent filter"
+        );
+
+        ctx.in_graph_llm_node = false;
+        assert_eq!(selected_mesh_tools_for(&ctx, &role), ALL_MESH_TOOLS);
+    }
+
+    #[test]
     #[serial]
     fn select_functions_preserves_job_tools_under_agent_filter() {
         let _guard = HelperConfigDirGuard::new();
@@ -17735,23 +19941,61 @@ mod tests {
     }
 
     #[test]
-    fn select_enabled_mcp_servers_returns_empty_when_mcp_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                mcp_server_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-            })
+    #[serial]
+    fn an_enabled_skill_granting_a_subset_keeps_the_agents_own_and_global_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        write_global_tool_stubs(&["fs_read", "execute_command"]);
+        let skill_file = paths::skill_file("reads-only");
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            "---\ndescription: D\nenabled_tools: fs_read\n---\nRead.\n",
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        ctx.model = fc_model("agent-model");
+        let app = ctx.app.config.clone();
+        let agent_name = unique_name("test_skill_subset_agent");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!(
+                "name: {agent_name}\ninstructions: hi\nskills_enabled: true\nenabled_skills:\n  - reads-only\nglobal_tools:\n  - fs_read.sh\n  - execute_command.sh\n"
+            ),
+        )
+        .unwrap();
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+        ctx.agent
+            .as_mut()
+            .unwrap()
+            .functions_mut()
+            .append_declaration(test_decl("get_diff"));
+        let assert_all_offered = |ctx: &RequestContext, when: &str| {
+            let offered = offered_tool_names(ctx);
+            for tool in ["get_diff", "fs_read", "execute_command"] {
+                assert!(
+                    offered.iter().any(|name| name == tool),
+                    "{when}: {tool}: {offered:?}"
+                );
+                assert_eq!(ctx.skill_required_for_tool(tool), None, "{when}: {tool}");
+            }
         };
+
+        assert_all_offered(&ctx, "before the load");
+        let result = run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__load",
+            &json!({"name": "reads-only"}),
+        ))
+        .unwrap();
+        assert_eq!(result["status"], "ok", "{result}");
+        assert_all_offered(&ctx, "after the load");
+    }
+
+    #[test]
+    fn select_enabled_mcp_servers_returns_empty_when_mcp_disabled() {
+        let app_state = AppState::test_with(|config| config.mcp_server_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         let mut role = Role::new("r", "p");
         role.set_enabled_mcp_servers(Some(vec!["all".to_string()]));
@@ -17875,22 +20119,7 @@ mod tests {
 
     #[test]
     fn state_omits_function_calling_when_app_disables_it() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
 
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
@@ -17936,6 +20165,41 @@ mod tests {
     }
 
     #[test]
+    fn continue_policy_needs_function_calling_and_auto_continue() {
+        let cases = [
+            ("function calling off", false, true, false),
+            ("auto_continue off", true, false, false),
+            ("both on", true, true, true),
+        ];
+        for (name, function_calling, auto_continue, enabled) in cases {
+            let mut ctx = create_test_ctx();
+            ctx.update_app_config(|app| {
+                app.function_calling_support = function_calling;
+                app.auto_continue = auto_continue;
+                app.max_auto_continues = 7;
+            });
+
+            let policy = ctx.continue_policy();
+
+            assert_eq!(policy.enabled, enabled, "{name}");
+            assert_eq!(policy.max, 7, "{name}");
+        }
+    }
+
+    #[test]
+    fn continue_policy_prompt_falls_back_to_the_default() {
+        let mut ctx = create_test_ctx();
+        assert_eq!(
+            ctx.continue_policy().prompt,
+            prompts::DEFAULT_CONTINUATION_PROMPT
+        );
+
+        ctx.update_app_config(|app| app.continuation_prompt = Some("Keep going".to_string()));
+
+        assert_eq!(ctx.continue_policy().prompt, "Keep going");
+    }
+
+    #[test]
     fn todo_info_returns_empty_message_when_list_is_empty() {
         let mut ctx = create_test_ctx();
 
@@ -17949,14 +20213,26 @@ mod tests {
     }
 
     #[test]
+    fn todo_info_returns_empty_message_when_every_item_is_removed() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Map Labs"));
+        ctx.edit_todos(|t| t.add("Discover columns", None)).unwrap();
+        ctx.edit_todos(|t| t.remove(1, "not needed")).unwrap();
+
+        assert!(!ctx.todo().list().is_empty());
+        assert_eq!(ctx.todo_info().unwrap(), "No todos in the running list.\n");
+    }
+
+    #[test]
     fn todo_info_renders_running_list() {
         let mut ctx = create_test_ctx();
         ctx.update_app_config(|app| app.auto_continue = true);
-        ctx.init_todo_list("Map Labs");
-        ctx.add_todo("Discover columns");
-        ctx.add_todo("Write report");
+        ctx.edit_todos(|t| t.init("Map Labs"));
+        ctx.edit_todos(|t| t.add("Discover columns", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Write report", None)).unwrap();
 
-        ctx.mark_todo_done(1);
+        ctx.edit_todos(|t| t.mark_done(1)).unwrap();
 
         let info = ctx.todo_info().unwrap();
         assert!(
@@ -17978,6 +20254,71 @@ mod tests {
     }
 
     #[test]
+    fn todo_markdown_errors_like_todo_info_when_auto_continue_disabled() {
+        let ctx = create_test_ctx();
+
+        assert_eq!(
+            ctx.todo_markdown().unwrap_err().to_string(),
+            ctx.todo_info().unwrap_err().to_string()
+        );
+    }
+
+    #[test]
+    fn todo_markdown_returns_empty_message_when_list_is_empty() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+
+        assert_eq!(
+            ctx.todo_markdown().unwrap(),
+            "No todos in the running list.\n"
+        );
+    }
+
+    #[test]
+    fn todo_markdown_prints_a_list_of_only_removed_items() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Map Labs"));
+        ctx.edit_todos(|t| t.add("Discover columns", None)).unwrap();
+        ctx.edit_todos(|t| t.remove(1, "not needed")).unwrap();
+
+        assert_eq!(
+            ctx.todo_markdown().unwrap(),
+            "**Goal:** Map Labs\n\nProgress: 0/0 completed\n\n- ~~1. Discover columns~~ (removed: not needed)\n"
+        );
+    }
+
+    #[test]
+    fn todo_markdown_renders_nested_list_with_removed_subtree() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
+        ctx.edit_todos(|t| t.init("Ship X"));
+        ctx.edit_todos(|t| t.add("Design", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Implement", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Parser", Some(2))).unwrap();
+        ctx.edit_todos(|t| t.add("Old approach", None)).unwrap();
+        ctx.edit_todos(|t| t.add("Prototype", Some(4))).unwrap();
+        ctx.edit_todos(|t| t.mark_done(1)).unwrap();
+        ctx.edit_todos(|t| t.remove(4, "switched to the event bus"))
+            .unwrap();
+
+        let markdown = ctx.todo_markdown().unwrap();
+
+        assert_eq!(
+            markdown,
+            format!("{}\n", ctx.todo().list().render_markdown())
+        );
+        assert!(
+            markdown.contains("- ~~4. Old approach~~ (removed: switched to the event bus)\n"),
+            "{markdown}"
+        );
+        assert!(
+            markdown.contains("  - ~~5. Prototype~~ (removed with todo 4)\n"),
+            "{markdown}"
+        );
+    }
+
+    #[test]
     fn tools_info_returns_message_when_no_tools_enabled() {
         let ctx = create_test_ctx();
 
@@ -17992,6 +20333,7 @@ mod tests {
     #[test]
     fn tools_info_lists_enabled_tool_names_alphabetically() {
         let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.auto_continue = true);
         ctx.tool_scope.functions.append_todo_functions();
         let mut role = Role::new("r", "p");
         role.set_enabled_tools(Some(vec!["all".to_string()]));
@@ -18032,23 +20374,31 @@ mod tests {
     }
 
     #[test]
+    fn tools_info_lists_exactly_the_role_selection() {
+        let mut ctx = create_test_ctx();
+        for name in ["web_search", "fs_read", "execute_command"] {
+            ctx.tool_scope
+                .functions
+                .append_declaration(FunctionDeclaration {
+                    name: name.to_string(),
+                    description: String::new(),
+                    parameters: Default::default(),
+                    agent: false,
+                });
+        }
+        let mut role = Role::new("r", "p");
+        role.set_enabled_tools(Some(vec!["web_search".to_string(), "fs_read".to_string()]));
+        ctx.role = Some(role);
+
+        assert_eq!(
+            ctx.tools_info().unwrap(),
+            "Tools enabled for the next request: 2\n\n  fs_read\n  web_search\n"
+        );
+    }
+
+    #[test]
     fn tools_info_errors_when_function_calling_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                function_calling_support: false,
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.function_calling_support = false);
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
         let err = ctx.tools_info().unwrap_err();
@@ -18313,6 +20663,531 @@ mod tests {
             ctx.skill_registry.is_loaded("ephemeral"),
             "auto_unload skills must persist through tool-using rounds"
         );
+    }
+
+    const ECHO_SKILL_BODY: &str = "Answer through echo_tool every time.";
+    const ECHO_SKILL_REFUSAL: &str =
+        "tool echo_tool requires skill grants-echo; call skill__load first";
+
+    fn write_skill(name: &str, frontmatter: &str, body: &str) {
+        let skill_file = paths::skill_file(name);
+        create_dir_all(skill_file.parent().unwrap()).unwrap();
+        write(
+            &skill_file,
+            format!("---\ndescription: D\n{frontmatter}\n---\n{body}\n"),
+        )
+        .unwrap();
+    }
+
+    /// A session-backed context whose policy allowlists `grants-echo`, the
+    /// skill that grants `echo_tool`.
+    fn allowlisted_skill_session_ctx() -> RequestContext {
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            enabled_skills: Some(vec!["grants-echo".to_string()]),
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.model = fc_model("skill-model");
+        run_async(ctx.refresh_tool_scope(utils::create_abort_signal())).unwrap();
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo_tool"));
+        let app = ctx.app.config.clone();
+        ctx.session = Some(Session::new_from_ctx(&ctx, &app, "skills").unwrap());
+        ctx
+    }
+
+    fn claude_body(input: &Input) -> serde_json::Value {
+        let model = input.role().model().clone();
+        let data = input.prepare_completion_data(&model, false).unwrap();
+        crate::client::claude_build_chat_completions_body(data, &model, false).unwrap()
+    }
+
+    fn load_skill_tool_result(ctx: &mut RequestContext, name: &str) -> ToolResult {
+        let args = json!({"name": name});
+        let result = run_async(skill::handle_skill_tool(ctx, "skill__load", &args)).unwrap();
+        let call = crate::function::ToolCall::new(
+            "skill__load".to_string(),
+            args,
+            Some(format!("call-{name}")),
+        );
+        ToolResult::new(call, result)
+    }
+
+    /// Loads `grants-echo` into an `allowlisted_skill_session_ctx`. The load
+    /// rebuilds the tool pool from disk, where `echo_tool` is not installed,
+    /// so its declaration is put back the way an installed tool would be.
+    fn load_echo_skill(ctx: &mut RequestContext) -> ToolResult {
+        let load = load_skill_tool_result(ctx, "grants-echo");
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo_tool"));
+        load
+    }
+
+    fn echo_tool_call() -> Vec<crate::function::ToolCall> {
+        vec![crate::function::ToolCall::new(
+            "echo_tool".to_string(),
+            json!({}),
+            Some("call-echo".to_string()),
+        )]
+    }
+
+    #[test]
+    #[serial]
+    fn session_skill_load_on_turn_three_arrives_as_the_tool_result_with_system_and_tools_unchanged()
+    {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let mut first_turn = None;
+        for text in ["turn one", "turn two"] {
+            let input = Input::from_str(&ctx, text, None).unwrap();
+            first_turn.get_or_insert_with(|| claude_body(&input));
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "reply")
+                .unwrap();
+        }
+        let first_turn = first_turn.unwrap();
+        assert!(
+            first_turn["tools"].to_string().contains("\"echo_tool\""),
+            "an allowlisted skill's tools are declared before it loads: {}",
+            first_turn["tools"]
+        );
+
+        let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
+        let before_load = claude_body(&turn_three);
+        let load = load_echo_skill(&mut ctx);
+        let next = turn_three.merge_tool_results(String::new(), vec![load]);
+        let after_load = claude_body(&next);
+
+        assert_eq!(
+            after_load["system"].to_string(),
+            first_turn["system"].to_string()
+        );
+        assert!(!after_load["system"].to_string().contains(ECHO_SKILL_BODY));
+        assert_eq!(
+            after_load["tools"].to_string(),
+            before_load["tools"].to_string()
+        );
+        assert_eq!(
+            before_load["tools"].to_string(),
+            first_turn["tools"].to_string()
+        );
+        assert_eq!(
+            after_load["messages"]
+                .to_string()
+                .matches(ECHO_SKILL_BODY)
+                .count(),
+            1,
+            "{}",
+            after_load["messages"]
+        );
+
+        let turn_four = Input::from_str(&ctx, "turn four", None).unwrap();
+        let turn_four = claude_body(&turn_four);
+        assert_eq!(
+            turn_four["system"].to_string(),
+            first_turn["system"].to_string()
+        );
+        assert_eq!(
+            turn_four["tools"].to_string(),
+            first_turn["tools"].to_string()
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_only_tool_is_refused_until_its_skill_loads_and_again_after_unload() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+
+        let refused =
+            run_async(crate::function::eval_tool_calls(&mut ctx, echo_tool_call())).unwrap();
+        assert_eq!(refused[0].output["error"], ECHO_SKILL_REFUSAL);
+        assert!(refused[0].output.get("tool_call_error").is_none());
+
+        load_echo_skill(&mut ctx);
+        assert_eq!(ctx.skill_required_for_tool("echo_tool"), None);
+
+        let unloaded = run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__unload",
+            &json!({"name": "grants-echo"}),
+        ))
+        .unwrap();
+        assert_eq!(
+            unloaded["message"],
+            "<skill name=\"grants-echo\"> unloaded: its instructions no longer apply </skill>"
+        );
+        let refused =
+            run_async(crate::function::eval_tool_calls(&mut ctx, echo_tool_call())).unwrap();
+        assert_eq!(refused[0].output["error"], ECHO_SKILL_REFUSAL);
+    }
+
+    #[test]
+    #[serial]
+    fn skill_required_for_tool_answers_from_the_grant_index_without_reading_skill_files() {
+        let _guard = HelperConfigDirGuard::new();
+        let ctx = allowlisted_skill_session_ctx();
+        let role = ctx.extract_role(&ctx.app.config).unwrap();
+        let declared = ctx.select_functions(&role).unwrap();
+        assert!(declared.iter().any(|function| function.name == "echo_tool"));
+
+        remove_dir_all(paths::skill_dir("grants-echo")).unwrap();
+
+        assert_eq!(ctx.skill_required_for_tool("fs_cat"), None);
+        assert_eq!(
+            ctx.skill_required_for_tool("echo_tool").as_deref(),
+            Some("grants-echo")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_twice_returns_already_loaded_without_a_second_copy_of_the_body() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+
+        let first = load_echo_skill(&mut ctx).output;
+        let second = load_skill_tool_result(&mut ctx, "grants-echo").output;
+
+        let instructions = first["instructions"].as_str().unwrap();
+        assert!(
+            instructions.starts_with("<skill name=\"grants-echo\">\nInstructions you loaded."),
+            "{instructions}"
+        );
+        assert!(instructions.contains(ECHO_SKILL_BODY));
+        assert_eq!(second["status"], "ok");
+        assert!(second.get("instructions").is_none(), "{second}");
+        assert!(!second.to_string().contains(ECHO_SKILL_BODY), "{second}");
+        assert!(
+            second["message"]
+                .as_str()
+                .unwrap()
+                .contains("already loaded")
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_result_keeps_a_43_kb_body_under_a_25000_char_result_cap() {
+        let _guard = HelperConfigDirGuard::new();
+        let body = "Follow this line exactly.\n".repeat(1654);
+        assert!(body.len() > 43_000);
+        write_skill("big-skill", "", &body);
+        let mut app = AppState::test_default();
+        app.config = Arc::new(AppConfig {
+            max_tool_result_chars: Some(25_000),
+            ..(*app.config).clone()
+        });
+        let mut ctx = RequestContext::new(Arc::new(app), WorkingMode::Cmd);
+        ctx.tool_scope.functions.append_skill_functions();
+        let call = crate::function::ToolCall::new(
+            "skill__load".to_string(),
+            json!({"name": "big-skill"}),
+            Some("call-big".to_string()),
+        );
+
+        let results = run_async(crate::function::eval_tool_calls(&mut ctx, vec![call])).unwrap();
+
+        let instructions = results[0].output["instructions"].as_str().unwrap();
+        assert!(instructions.contains(body.trim()));
+    }
+
+    #[test]
+    #[serial]
+    fn sessionless_skill_load_appends_the_body_to_the_next_system_prompt() {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut ctx = create_test_ctx();
+
+        let load = load_skill_tool_result(&mut ctx, "grants-echo");
+
+        assert!(
+            load.output["instructions"]
+                .as_str()
+                .unwrap()
+                .contains(ECHO_SKILL_BODY)
+        );
+        let app = ctx.app.config.clone();
+        assert!(
+            ctx.extract_role(&app)
+                .unwrap()
+                .prompt()
+                .contains(ECHO_SKILL_BODY)
+        );
+    }
+
+    #[test]
+    #[serial]
+    fn session_compression_carries_loaded_skills_and_keeps_them_out_of_the_summary_input() {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("kept-skill", "", "KEPT-SKILL-BODY");
+        write_skill("dropped-skill", "", "DROPPED-SKILL-BODY");
+        write_skill("brief-skill", "auto_unload: true", "BRIEF-SKILL-BODY");
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        for name in ["kept-skill", "dropped-skill", "brief-skill"] {
+            let input =
+                Input::from_str(&ctx, &format!("load {name}"), Some(Role::new("", ""))).unwrap();
+            let load = load_skill_tool_result(&mut ctx, name);
+            let input = input.merge_tool_results(String::new(), vec![load]);
+            ctx.session
+                .as_mut()
+                .unwrap()
+                .add_message(&input, "loaded")
+                .unwrap();
+        }
+        run_async(skill::handle_skill_tool(
+            &mut ctx,
+            "skill__unload",
+            &json!({"name": "dropped-skill"}),
+        ))
+        .unwrap();
+        let requests = std::cell::RefCell::new(Vec::new());
+        let requests_ref = &requests;
+
+        run_async(
+            ctx.compress_session_impl(Some(0), move |input: Input| async move {
+                requests_ref.borrow_mut().push(input.text());
+                Ok(ChatText::text_only("summary"))
+            }),
+        )
+        .unwrap();
+
+        let requests = requests.into_inner();
+        assert!(!requests.is_empty());
+        for request in &requests {
+            assert!(!request.contains("<skill name="), "{request}");
+            assert!(!request.contains("KEPT-SKILL-BODY"), "{request}");
+        }
+        let system = ctx.session.as_ref().unwrap().messages()[0]
+            .content
+            .to_text();
+        assert!(system.contains("<skill name=\"kept-skill\">"), "{system}");
+        assert!(system.contains("KEPT-SKILL-BODY"), "{system}");
+        assert!(!system.contains("DROPPED-SKILL-BODY"), "{system}");
+        assert!(!system.contains("BRIEF-SKILL-BODY"), "{system}");
+    }
+
+    #[test]
+    #[serial]
+    fn resuming_a_session_restores_its_loaded_skills_without_writing_their_bodies_into_the_prompt()
+    {
+        let _guard = HelperConfigDirGuard::new();
+        write_skill("grants-echo", "enabled_tools: echo_tool", ECHO_SKILL_BODY);
+        let mut ctx = create_test_ctx();
+        write_session_file(
+            &ctx,
+            "resumed",
+            SessionScope::Global,
+            "loaded_skills:\n- grants-echo\nmessages: []\n",
+        );
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
+
+        assert!(ctx.skill_registry.is_loaded("grants-echo"));
+        assert_eq!(
+            ctx.session.as_ref().unwrap().loaded_skills(),
+            ["grants-echo"]
+        );
+        let role = ctx.extract_role(&app).unwrap();
+        assert!(
+            role.enabled_tools()
+                .unwrap_or_default()
+                .contains(&"echo_tool".to_string())
+        );
+        assert!(!role.prompt().contains(ECHO_SKILL_BODY));
+    }
+
+    fn body_copies(body: &serde_json::Value) -> usize {
+        body["messages"]
+            .to_string()
+            .matches(ECHO_SKILL_BODY)
+            .count()
+    }
+
+    fn add_turn(ctx: &mut RequestContext, input: &Input) {
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .add_message(input, "reply")
+            .unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn repl_skill_load_in_a_session_carries_the_body_once_on_the_next_turn() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn_one = Input::from_str(&ctx, "turn one", None).unwrap();
+        let system = claude_body(&turn_one)["system"].to_string();
+        add_turn(&mut ctx, &turn_one);
+
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+        let turn_two = Input::from_str(&ctx, "turn two", None).unwrap();
+        let sent = claude_body(&turn_two);
+        assert_eq!(body_copies(&sent), 1, "{}", sent["messages"]);
+        assert_eq!(sent["system"].to_string(), system);
+        add_turn(&mut ctx, &turn_two);
+
+        let turn_three = Input::from_str(&ctx, "turn three", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&turn_three)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn skill_load_after_an_undelivered_repl_load_returns_the_body() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        let load = load_skill_tool_result(&mut ctx, "grants-echo").output;
+        assert!(
+            load["instructions"]
+                .as_str()
+                .is_some_and(|text| text.contains(ECHO_SKILL_BODY)),
+            "{load}"
+        );
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 0);
+
+        let again = load_skill_tool_result(&mut ctx, "grants-echo").output;
+        assert!(again.get("instructions").is_none(), "{again}");
+    }
+
+    #[test]
+    #[serial]
+    fn compression_keeps_the_queued_body_of_a_repl_loaded_auto_unload_skill() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        write_skill("grants-echo", "auto_unload: true", ECHO_SKILL_BODY);
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText::text_only("summary"))
+        }))
+        .unwrap();
+
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+    }
+
+    /// Saves the session to a file, leaves it, and resumes it from the file.
+    /// The model line is dropped for the one `write_session_file` writes.
+    fn save_and_resume(ctx: &mut RequestContext) {
+        let yaml = serde_yaml::to_string(ctx.session.as_ref().unwrap())
+            .unwrap()
+            .lines()
+            .filter(|line| !line.starts_with("model: "))
+            .collect::<Vec<_>>()
+            .join("\n");
+        ctx.session = None;
+        write_session_file(ctx, "resumed", SessionScope::Global, &yaml);
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("resumed"), utils::create_abort_signal())).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn compression_keeps_a_delivered_skill_body_across_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let input = Input::from_str(&ctx, "load it", None).unwrap();
+        let load = load_echo_skill(&mut ctx);
+        add_turn(
+            &mut ctx,
+            &input.merge_tool_results(String::new(), vec![load]),
+        );
+        let later = Input::from_str(&ctx, "later", None).unwrap();
+        add_turn(&mut ctx, &later);
+        run_async(ctx.compress_session_impl(Some(0), |_: Input| async {
+            Ok(ChatText::text_only("summary"))
+        }))
+        .unwrap();
+
+        save_and_resume(&mut ctx);
+
+        assert!(ctx.skill_registry.is_loaded("grants-echo"));
+        let session = ctx.session.as_ref().unwrap();
+        let system = session.messages()[0].content.to_text();
+        assert!(system.contains("<skill name=\"grants-echo\">"), "{system}");
+        assert!(system.contains(ECHO_SKILL_BODY), "{system}");
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        let sent = claude_body(&next).to_string();
+        assert_eq!(sent.matches(ECHO_SKILL_BODY).count(), 1, "{sent}");
+    }
+
+    #[test]
+    #[serial]
+    fn an_undelivered_repl_skill_load_reaches_the_model_after_save_and_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+
+        save_and_resume(&mut ctx);
+
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+        add_turn(&mut ctx, &next);
+
+        save_and_resume(&mut ctx);
+
+        let after = Input::from_str(&ctx, "after", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&after)), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn resuming_drops_the_queued_body_of_a_skill_the_policy_no_longer_allows() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        add_turn(&mut ctx, &turn);
+        run_async(ctx.load_skill_repl("grants-echo", utils::create_abort_signal())).unwrap();
+        ctx.skill_registry = SkillRegistry::default();
+        ctx.update_app_config(|app| app.enabled_skills = Some(Vec::new()));
+
+        save_and_resume(&mut ctx);
+
+        assert!(!ctx.skill_registry.is_loaded("grants-echo"));
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 0);
+    }
+
+    #[test]
+    #[serial]
+    fn restoring_skills_queues_only_a_body_the_history_lacks() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = allowlisted_skill_session_ctx();
+        let app = ctx.app.config.clone();
+        let turn = Input::from_str(&ctx, "turn", None).unwrap();
+        let load = load_echo_skill(&mut ctx);
+        add_turn(
+            &mut ctx,
+            &turn.merge_tool_results(String::new(), vec![load]),
+        );
+
+        let mut session = ctx.session.take().unwrap();
+        ctx.restore_session_skills(&app, &mut session);
+        ctx.session = Some(session);
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
+
+        let mut fresh = Session::new_from_ctx(&ctx, &app, "fresh").unwrap();
+        ctx.restore_session_skills(&app, &mut fresh);
+        ctx.session = Some(fresh);
+        let next = Input::from_str(&ctx, "next", None).unwrap();
+        assert_eq!(body_copies(&claude_body(&next)), 1);
     }
 
     #[test]
@@ -18650,6 +21525,14 @@ mod tests {
         write(&path, format!("model: test-seeded:test-chat\n{body}")).unwrap();
     }
 
+    /// The fork is `prepare_fork` + `commit_fork` so the REPL can re-key the mesh node
+    /// between the two; these tests only care about the committed end state.
+    fn fork_session(ctx: &mut RequestContext, fork_name: Option<&str>) -> Result<()> {
+        let pending = ctx.prepare_fork(fork_name)?;
+        ctx.commit_fork(pending);
+        Ok(())
+    }
+
     #[test]
     #[serial]
     fn use_session_prefers_workspace_file_over_global() {
@@ -18730,7 +21613,7 @@ mod tests {
         run_async(ctx.use_session(&app, Some("base"), utils::create_abort_signal())).unwrap();
         let base = ctx.session.as_ref().unwrap().instance();
 
-        ctx.fork_session(None).unwrap();
+        fork_session(&mut ctx, None).unwrap();
 
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.name(), "base-fork-1");
@@ -18755,7 +21638,7 @@ mod tests {
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("ws-exit"), utils::create_abort_signal())).unwrap();
         ctx.set_save_session_this_time().unwrap();
-        ctx.init_todo_list("persist me");
+        ctx.edit_todos(|t| t.init("persist me"));
 
         ctx.exit_session().unwrap();
 
@@ -18795,6 +21678,33 @@ mod tests {
 
         assert!(read_to_string(&path).unwrap().contains("reply"));
         assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn drain_before_checkpoint_persists_descendants() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-descendants");
+        ctx.session.as_mut().unwrap().set_save_session(Some(true));
+        ctx.begin_run_stats();
+        let mut child = RequestContext::new_for_child(
+            Arc::clone(&ctx.app),
+            &ctx,
+            1,
+            Arc::new(Inbox::new()),
+            "agent-descendant-x7x".to_string(),
+        );
+        child.record_token_usage(Some(usage_call(0)), &priced_model());
+
+        complete_turn(&mut ctx, "hello", "reply");
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("descendants:"), "{saved}");
+        assert!(saved.contains("agent-descendant-x7x"), "{saved}");
+        let reloaded: Session = serde_yaml::from_str(&saved).unwrap();
+        assert_eq!(reloaded.descendants().total().calls, 1);
+        assert_eq!(reloaded.cost(), 0.0);
+        assert!(ctx.run_stats.descendants().is_empty());
     }
 
     fn flushed_sessions(recording: &crate::events::RecordingSink) -> Vec<String> {
@@ -19826,7 +22736,7 @@ mod tests {
         let proc_root = proc_root_with_dir();
         ctx.child_session_root = Some(Arc::new(proc_root.clone()));
 
-        ctx.fork_session(Some("fork-from-proc-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-from-proc-fork")).unwrap();
 
         assert!(!proc_root.dir().exists());
         assert!(ctx.child_session_root.is_none());
@@ -19873,7 +22783,7 @@ mod tests {
         assert!(ctx.child_session_root.is_none());
 
         remove_file(&old_path).unwrap();
-        child_sessions::settle_parent_exit(&root, None);
+        child_sessions::settle_parent_exit(&root, None, None);
         assert!(
             !root.dir().exists(),
             "with both copies gone the root has no parent left"
@@ -20041,7 +22951,7 @@ mod tests {
         let before: Vec<_> = children.iter().map(|sid| child_bytes(&root, sid)).collect();
         let names_before = sorted_child_names(&root);
 
-        ctx.fork_session(Some("fork-children-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-children-fork")).unwrap();
 
         let fork_path = ctx.session_file_for("fork-children-fork", SessionScope::Workspace);
         let on_disk: Session = serde_yaml::from_str(&read_to_string(&fork_path).unwrap()).unwrap();
@@ -20093,6 +23003,32 @@ mod tests {
 
     #[test]
     #[serial]
+    fn abandon_fork_removes_the_copied_children_and_leaves_the_original_alone() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("abandon-children");
+        let root = attach_uid_root(&mut ctx, &path, Some(retention_time()));
+        let old_uid = root_uid(&root);
+        let sid = "sess_coder_0123456789ab";
+        write_child(&root, sid, retention_time());
+        let before = child_bytes(&root, sid);
+
+        let pending = ctx.prepare_fork(Some("abandon-children-fork")).unwrap();
+        let fork_path = ctx.session_file_for("abandon-children-fork", SessionScope::Workspace);
+        let on_disk: Session = serde_yaml::from_str(&read_to_string(&fork_path).unwrap()).unwrap();
+        let new_root = ChildSessionRoot::Uid(on_disk.uid().expect("the fork carries a new uid"));
+        assert!(new_root.dir().is_dir());
+
+        ctx.abandon_fork(pending);
+
+        assert!(!fork_path.exists());
+        assert!(!new_root.dir().exists());
+        assert_eq!(child_bytes(&root, sid), before);
+        assert_eq!(session_uid(&ctx), Some(old_uid));
+        assert!(ctx.child_session_root.is_some());
+    }
+
+    #[test]
+    #[serial]
     fn fork_session_of_a_session_without_children_drops_the_uid_and_creates_no_dir() {
         let _config = HelperConfigDirGuard::new();
         let (mut ctx, path) = loaded_session_ctx("fork-childless");
@@ -20100,7 +23036,7 @@ mod tests {
         let old_uid = root_uid(&root);
         let roots_before = read_dir(child_sessions::sessions_root()).unwrap().count();
 
-        ctx.fork_session(Some("fork-childless-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-childless-fork")).unwrap();
 
         let fork_path = ctx.session_file_for("fork-childless-fork", SessionScope::Workspace);
         let text = read_to_string(&fork_path).unwrap();
@@ -20130,7 +23066,7 @@ mod tests {
         assert!(root.list_children().unwrap().is_empty());
         let before = child_bytes(&root, sid);
 
-        ctx.fork_session(Some("fork-corrupt-child-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-corrupt-child-fork")).unwrap();
 
         let new_uid = session_uid(&ctx).expect("a session with children forks under its own uid");
         assert_ne!(new_uid, old_uid);
@@ -20153,7 +23089,7 @@ mod tests {
         let names_before = sorted_child_names(&root);
         assert_eq!(names_before.len(), 3);
 
-        ctx.fork_session(Some("fork-tmp-sibling-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-tmp-sibling-fork")).unwrap();
 
         let new_uid = session_uid(&ctx).expect("a session with children forks under its own uid");
         let new_root = ChildSessionRoot::Uid(new_uid);
@@ -20177,7 +23113,7 @@ mod tests {
         write(root.children_dir().join("only.yaml.1.0.tmp"), "half").unwrap();
         let roots_before = read_dir(child_sessions::sessions_root()).unwrap().count();
 
-        ctx.fork_session(Some("fork-only-tmp-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-only-tmp-fork")).unwrap();
 
         let fork_path = ctx.session_file_for("fork-only-tmp-fork", SessionScope::Workspace);
         let text = read_to_string(&fork_path).unwrap();
@@ -20233,9 +23169,7 @@ mod tests {
         let names_before = sorted_child_names(&root);
         let roots_before = read_dir(child_sessions::sessions_root()).unwrap().count();
 
-        let err = ctx
-            .fork_session(Some("fork-unreadable-child-fork"))
-            .unwrap_err();
+        let err = fork_session(&mut ctx, Some("fork-unreadable-child-fork")).unwrap_err();
 
         assert!(
             format!("{err:#}").contains(&root.child_session_file(sid).display().to_string()),
@@ -20284,7 +23218,7 @@ mod tests {
         assert!(!fork_path.exists());
         let roots_before = read_dir(child_sessions::sessions_root()).unwrap().count();
 
-        let err = ctx.fork_session(Some("blocked/fork")).unwrap_err();
+        let err = fork_session(&mut ctx, Some("blocked/fork")).unwrap_err();
 
         assert!(
             format!("{err:#}").contains(&fork_path.display().to_string()),
@@ -20315,7 +23249,7 @@ mod tests {
         let (mut ctx, _) = loaded_session_ctx("fork-no-uid");
         assert_eq!(session_uid(&ctx), None);
 
-        ctx.fork_session(Some("fork-no-uid-fork")).unwrap();
+        fork_session(&mut ctx, Some("fork-no-uid-fork")).unwrap();
 
         let fork_path = ctx.session_file_for("fork-no-uid-fork", SessionScope::Workspace);
         let text = read_to_string(&fork_path).unwrap();
@@ -21915,6 +24849,48 @@ mod tests {
         }
     }
 
+    /// The `.save session` completer describes `--workspace` by the workspace config
+    /// directory the process runs with, so an override renames it in the completion
+    /// popup too; `--global` keeps its own wording and nothing offered spells the default.
+    #[test]
+    #[serial]
+    fn save_session_completion_describes_workspace_by_the_runtime_config_dir() {
+        let ctx = create_test_ctx();
+        let describe = |ctx: &RequestContext, flag: &str| -> String {
+            ctx.repl_complete(".save", &["session", ""], "")
+                .into_iter()
+                .find(|(name, _, _)| name == flag)
+                .unwrap_or_else(|| panic!("{flag} is not offered"))
+                .1
+                .unwrap_or_else(|| panic!("{flag} has no description"))
+        };
+        {
+            let _unset = EnvVarGuard::unset(get_env_name("workspace_config_dir"));
+            assert_eq!(
+                describe(&ctx, "--workspace"),
+                format!(
+                    "Save the session under {WORKSPACE_COYOTE_DIR_NAME}/ in the current workspace"
+                )
+            );
+        }
+        let _override = EnvVarGuard::set(get_env_name("workspace_config_dir"), ".cfg-complete");
+        assert_eq!(
+            describe(&ctx, "--workspace"),
+            "Save the session under .cfg-complete/ in the current workspace"
+        );
+        assert_eq!(
+            describe(&ctx, "--global"),
+            "Save the session under the global config dir"
+        );
+        for (name, description, _) in ctx.repl_complete(".save", &["session", ""], "") {
+            let description = description.unwrap_or_default();
+            assert!(
+                !description.contains(WORKSPACE_COYOTE_DIR_NAME),
+                "{name}'s description spells the default under an override: {description}"
+            );
+        }
+    }
+
     #[test]
     #[serial]
     fn save_session_failed_write_leaves_scope_and_path_untouched() {
@@ -22040,11 +25016,11 @@ mod tests {
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("base"), utils::create_abort_signal())).unwrap();
 
-        let err = ctx.fork_session(Some("taken")).unwrap_err();
+        let err = fork_session(&mut ctx, Some("taken")).unwrap_err();
         assert_eq!(err.to_string(), "Session 'taken' already exists");
         assert!(!ctx.session_file_for("taken", SessionScope::Global).exists());
 
-        ctx.fork_session(None).unwrap();
+        fork_session(&mut ctx, None).unwrap();
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.name(), "base-fork-2");
         assert_eq!(session.scope(), SessionScope::Global);
@@ -22059,7 +25035,7 @@ mod tests {
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("base"), utils::create_abort_signal())).unwrap();
 
-        let err = ctx.fork_session(Some(TEMP_SESSION_NAME)).unwrap_err();
+        let err = fork_session(&mut ctx, Some(TEMP_SESSION_NAME)).unwrap_err();
         assert_eq!(
             err.to_string(),
             format!("'{TEMP_SESSION_NAME}' is a reserved session name")
@@ -22283,7 +25259,7 @@ mod tests {
         assert!(row("compression_keep_last").ends_with('7'));
         assert!(row("compression_valve_limit").ends_with("160000"));
         assert!(row("compression_keep_tokens").ends_with("40000"));
-        assert!(row("compression_checkpoint_tokens").ends_with("50000"));
+        assert!(row("compression_checkpoint_tokens").ends_with("40000"));
         assert!(row("compression_min_reclaim").ends_with("24691"));
         for key in [
             "system_prompt_role_tokens",
@@ -22378,7 +25354,7 @@ mod tests {
         assert_eq!(info.model, None);
         assert_eq!(info.valve_limit, Some(160_000));
         assert_eq!(info.keep_tokens, 40_000);
-        assert_eq!(info.checkpoint_tokens, 50_000);
+        assert_eq!(info.checkpoint_tokens, 40_000);
         assert_eq!(info.min_reclaim, Some(20_000));
         assert_eq!(info.last_prompt_tokens, None);
         assert_eq!(info.reclaimable_tokens, None);
@@ -22388,11 +25364,11 @@ mod tests {
         assert_eq!(info.rows().len(), 13);
     }
 
-    // --- usage coverage for the workspace-sessions surface ---
+    // ---- workspace-sessions surface ----
 
     #[test]
     #[serial]
-    fn usage_probe_sessions_dir_for_is_agent_aware_in_both_scopes() {
+    fn sessions_dir_for_is_agent_aware_in_both_scopes() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         ctx.agent = Some(Agent::test_new(AgentConfig {
@@ -22433,7 +25409,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn usage_probe_agent_session_loads_and_autosaves_in_workspace_scope() {
+    fn agent_session_loads_and_autosaves_in_workspace_scope() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         ctx.agent = Some(Agent::test_new(AgentConfig {
@@ -22455,7 +25431,7 @@ mod tests {
             SessionScope::Workspace
         );
         ctx.set_save_session_this_time().unwrap();
-        ctx.init_todo_list("agent persist");
+        ctx.edit_todos(|t| t.init("agent persist"));
 
         ctx.exit_agent_session().unwrap();
 
@@ -22479,7 +25455,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn usage_probe_save_session_global_flag_rehomes_workspace_session_back() {
+    fn save_session_global_flag_rehomes_workspace_session_back() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         write_session_file(&ctx, "notes", SessionScope::Workspace, "messages: []\n");
@@ -22515,7 +25491,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn usage_probe_save_session_rename_without_flag_keeps_workspace_scope() {
+    fn save_session_rename_without_flag_keeps_workspace_scope() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         write_session_file(&ctx, "draft", SessionScope::Workspace, "messages: []\n");
@@ -22546,7 +25522,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn usage_probe_no_workspace_dir_behaves_like_before_and_creates_none() {
+    fn no_workspace_dir_behaves_like_before_and_creates_none() {
         let _config = HelperConfigDirGuard::new();
         let ctx_probe = create_test_ctx();
         write_session_file(&ctx_probe, "solo", SessionScope::Global, "messages: []\n");
@@ -22580,7 +25556,7 @@ mod tests {
         run_async(ctx.use_session(&app, Some("fresh"), utils::create_abort_signal())).unwrap();
         assert_eq!(ctx.session.as_ref().unwrap().scope(), SessionScope::Global);
         ctx.save_session(None, None).unwrap();
-        ctx.fork_session(None).unwrap();
+        fork_session(&mut ctx, None).unwrap();
         ctx.exit_session().unwrap();
         run_async(ctx.use_session(&app, None, utils::create_abort_signal())).unwrap();
         ctx.exit_session().unwrap();
@@ -22599,7 +25575,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn usage_probe_session_info_reports_scope() {
+    fn session_info_reports_scope() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         write_session_file(&ctx, "ws-info", SessionScope::Workspace, "messages: []\n");
@@ -22631,7 +25607,7 @@ mod tests {
 
     #[test]
     #[serial]
-    fn usage_probe_workspace_temp_twin_is_ignored_and_untouched_on_exit() {
+    fn workspace_temp_twin_is_ignored_and_untouched_on_exit() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         write_session_file(
@@ -22644,7 +25620,7 @@ mod tests {
 
         run_async(ctx.use_session(&app, None, utils::create_abort_signal())).unwrap();
         ctx.set_save_session_this_time().unwrap();
-        ctx.init_todo_list("temp global");
+        ctx.edit_todos(|t| t.init("temp global"));
         ctx.exit_session().unwrap();
 
         let workspace_temp = ctx.session_file_for(TEMP_SESSION_NAME, SessionScope::Workspace);
@@ -22670,14 +25646,13 @@ mod tests {
         assert!(ctx.session.as_ref().unwrap().todo_list().goal.is_empty());
     }
 
-    // The reserved `temp` name can
-    // never land in Workspace scope — not via the bare flag, and not by
-    // spelling the name out either. The rejection is a no-op: no workspace
-    // `temp.yaml`, and the live session keeps its Global scope/path so a
-    // later re-home under a real name still works.
+    // The reserved `temp` name can never land in Workspace scope, not via the bare flag
+    // and not by spelling the name out either. The rejection is a no-op: no workspace
+    // `temp.yaml`, and the live session keeps its Global scope/path so a later re-home
+    // under a real name still works.
     #[test]
     #[serial]
-    fn usage_probe_explicit_temp_name_into_workspace_is_rejected_without_side_effects() {
+    fn explicit_temp_name_into_workspace_is_rejected_without_side_effects() {
         let _config = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
         let app = ctx.app.config.clone();
@@ -22770,6 +25745,74 @@ mod tests {
                 .exists()
         );
         assert!(ctx.session_file_for("both", SessionScope::Global).exists());
+    }
+
+    /// What the envoy remembers of a peer's thread lives under the cache dir, keyed by
+    /// a digest, and is not a session of the owner's: no REPL session verb lists it,
+    /// offers it for deletion or resolves its key to a file that exists.
+    #[test]
+    #[serial]
+    fn an_envoy_sessions_record_is_never_a_repl_session() {
+        use crate::config::mesh_config::EnvoyMemoryConfig;
+        use crate::mesh::envoy_sessions::{EnvoyRole, EnvoySessions, EnvoyTurn, session_key};
+
+        let _config = HelperConfigDirGuard::new();
+        let cache = _config.path.join("cache");
+        let _cache = EnvVarGuard::set(get_env_name("cache_dir"), &cache);
+        let ctx = create_test_ctx();
+        write_session_file(&ctx, "mine", SessionScope::Global, "messages: []\n");
+        let identity = "0123456789abcdef0123456789abcdef";
+        let store = EnvoySessions::open(
+            &paths::cache_dir(),
+            "inst",
+            &EnvoyMemoryConfig {
+                enabled: true,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        store
+            .save(
+                identity,
+                crate::mesh::envoy_sessions::TEST_DESTINATION,
+                "t-1",
+                vec![
+                    EnvoyTurn {
+                        role: EnvoyRole::User,
+                        text: "where were we?".into(),
+                    },
+                    EnvoyTurn {
+                        role: EnvoyRole::Assistant,
+                        text: "the build".into(),
+                    },
+                ],
+                SystemTime::now(),
+            )
+            .unwrap();
+        let key = session_key(
+            identity,
+            crate::mesh::envoy_sessions::TEST_DESTINATION,
+            "t-1",
+        )
+        .unwrap();
+        assert!(
+            cache
+                .join("mesh")
+                .join("envoy-sessions")
+                .join("inst")
+                .join(format!("{key}.yaml"))
+                .exists()
+        );
+
+        assert_eq!(ctx.list_sessions(), vec!["mine"]);
+        assert_eq!(
+            ctx.session_delete_entries(),
+            vec![("mine".to_string(), SessionScope::Global)]
+        );
+        let (path, scope) = ctx.resolve_session_file(&key);
+        assert_eq!(scope, SessionScope::Global);
+        assert!(path.starts_with(ctx.sessions_dir_for(SessionScope::Global)));
+        assert!(!path.exists());
     }
 
     #[test]
@@ -23310,14 +26353,15 @@ mod tests {
         let heads = [
             "\n    pub fn empty_session(",
             "\n    fn delete_agent_data_selection(",
-            "\n    fn delete_session_at(",
         ];
-        for head in heads {
+        let body_of = |head: &str| {
             let start = production.find(head).unwrap();
             let body = &production[start..];
-            let body = &body[..body.find("\n    }\n").unwrap()];
+            &body[..body.find("\n    }\n").unwrap()]
+        };
+        for head in heads {
             assert_eq!(
-                body.matches("HookEvent::SessionDeleted").count(),
+                body_of(head).matches("HookEvent::SessionDeleted").count(),
                 1,
                 "{head}"
             );
@@ -23326,6 +26370,13 @@ mod tests {
             production.matches("HookEvent::SessionDeleted").count(),
             heads.len()
         );
+        assert_eq!(
+            body_of("\n    pub(crate) fn delete_session_file(")
+                .matches("hooks.fire(")
+                .count(),
+            1
+        );
+        assert!(body_of("\n    fn delete_session_at(").contains("Self::delete_session_file("));
     }
 
     #[test]
@@ -23729,8 +26780,8 @@ mod tests {
         let mut ctx = create_test_ctx();
         ctx.session = Some(Session::default());
 
-        ctx.init_todo_list("Ship feature");
-        let id = ctx.add_todo("Write code");
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        let id = ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
         {
             let session = ctx.session.as_ref().unwrap();
             assert_eq!(session.todo_list().goal, "Ship feature");
@@ -23738,16 +26789,16 @@ mod tests {
             assert!(session.dirty());
         }
 
-        ctx.mark_todo_done(id);
+        ctx.edit_todos(|t| t.mark_done(id)).unwrap();
         assert!(ctx.session.as_ref().unwrap().todo_list().todos[0].done);
 
-        ctx.pause_auto_continue("Need credentials");
+        ctx.edit_todos(|t| t.pause("Need credentials"));
         assert_eq!(
             ctx.session.as_ref().unwrap().auto_continue_paused(),
             Some("Need credentials")
         );
 
-        ctx.resume_auto_continue();
+        ctx.edit_todos(TodoState::resume);
         assert!(
             ctx.session
                 .as_ref()
@@ -23756,7 +26807,7 @@ mod tests {
                 .is_none()
         );
 
-        ctx.clear_todo_list();
+        ctx.edit_todos(TodoState::clear);
         assert!(ctx.session.as_ref().unwrap().todo_list().is_default());
     }
 
@@ -23765,16 +26816,43 @@ mod tests {
     fn use_session_adopts_persisted_todo_state() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("stale goal");
-        ctx.pause_auto_continue("stale question");
+        ctx.edit_todos(|t| t.init("stale goal"));
+        ctx.edit_todos(|t| t.pause("stale question"));
         write_paused_todo_session(&ctx, "with-todos");
         let app = ctx.app.config.clone();
 
         run_async(ctx.use_session(&app, Some("with-todos"), utils::create_abort_signal())).unwrap();
 
-        assert_eq!(ctx.todo_list.goal, "Ship feature");
-        assert_eq!(ctx.todo_list.todos.len(), 1);
-        assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
+        assert_eq!(ctx.todo().list().goal, "Ship feature");
+        assert_eq!(ctx.todo().list().todos.len(), 1);
+        assert_eq!(ctx.todo().paused(), Some("Which database?"));
+    }
+
+    #[test]
+    #[serial]
+    fn use_session_with_the_same_todo_state_leaves_it_clean_and_publishes_once() {
+        const PROBE: &str = "switch-probe-x7x";
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add(PROBE, None)).unwrap();
+        ctx.edit_todos(|t| t.pause("Which database?"));
+        let session_path = ctx.session_file("same-todos");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            format!(
+                "model: test-seeded:test-chat\nmessages: []\ntodo_list:\n  goal: Ship feature\n  todos:\n    - id: 1\n      desc: {PROBE}\n      done: false\nauto_continue_paused: Which database?\n"
+            ),
+        )
+        .unwrap();
+        let app = ctx.app.config.clone();
+        let recording = crate::events::RecordingSink::install();
+
+        run_async(ctx.use_session(&app, Some("same-todos"), utils::create_abort_signal())).unwrap();
+
+        assert_eq!(todo_updates_bearing(&recording, PROBE).len(), 1);
+        assert!(!ctx.session.as_ref().unwrap().dirty());
     }
 
     #[test]
@@ -23782,9 +26860,9 @@ mod tests {
     fn use_session_without_todo_state_resets_ctx() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("stale goal");
-        ctx.add_todo("stale task");
-        ctx.pause_auto_continue("stale question");
+        ctx.edit_todos(|t| t.init("stale goal"));
+        ctx.edit_todos(|t| t.add("stale task", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("stale question"));
         let session_path = ctx.session_file("plain");
         ensure_parent_exists(&session_path).unwrap();
         write(
@@ -23796,8 +26874,8 @@ mod tests {
 
         run_async(ctx.use_session(&app, Some("plain"), utils::create_abort_signal())).unwrap();
 
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
     }
 
     #[test]
@@ -23805,15 +26883,15 @@ mod tests {
     fn use_session_new_session_carries_in_flight_todo_state() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
-        ctx.init_todo_list("Ship feature");
-        ctx.add_todo("Write code");
-        ctx.pause_auto_continue("Which database?");
+        ctx.edit_todos(|t| t.init("Ship feature"));
+        ctx.edit_todos(|t| t.add("Write code", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("Which database?"));
         let app = ctx.app.config.clone();
 
         run_async(ctx.use_session(&app, Some("mid-task"), utils::create_abort_signal())).unwrap();
 
-        assert_eq!(ctx.todo_list.goal, "Ship feature");
-        assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
+        assert_eq!(ctx.todo().list().goal, "Ship feature");
+        assert_eq!(ctx.todo().paused(), Some("Which database?"));
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.todo_list().goal, "Ship feature");
         assert_eq!(session.auto_continue_paused(), Some("Which database?"));
@@ -23827,12 +26905,12 @@ mod tests {
         write_paused_todo_session(&ctx, "paused");
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("paused"), utils::create_abort_signal())).unwrap();
-        assert_eq!(ctx.auto_continue_paused.as_deref(), Some("Which database?"));
-        assert!(ctx.todo_list.has_incomplete());
+        assert_eq!(ctx.todo().paused(), Some("Which database?"));
+        assert!(ctx.todo().list().has_incomplete());
 
-        ctx.resume_auto_continue();
+        ctx.edit_todos(TodoState::resume);
 
-        assert!(ctx.auto_continue_paused.is_none());
+        assert!(ctx.todo().paused().is_none());
         assert!(
             ctx.session
                 .as_ref()
@@ -23852,13 +26930,393 @@ mod tests {
         let app = ctx.app.config.clone();
         run_async(ctx.use_session(&app, Some("paused-exit"), utils::create_abort_signal()))
             .unwrap();
-        assert!(ctx.auto_continue_paused.is_some());
+        assert!(ctx.todo().paused().is_some());
 
         ctx.exit_session().unwrap();
 
         assert!(ctx.session.is_none());
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
+    }
+
+    fn knock_filed() -> NoticeChange {
+        NoticeChange::Filed(crate::config::notices::Notice::new(
+            crate::config::notices::NoticeSource::Knock,
+            "Jo",
+            "Jo wants to message you",
+            "",
+            1,
+        ))
+    }
+
+    #[test]
+    fn filed_notices_sync_to_the_session_without_dirtying_it() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+
+        ctx.apply_notice_changes([knock_filed()]);
+
+        let session = ctx.session.as_ref().unwrap();
+        assert_eq!(session.notices(), &ctx.notices);
+        assert_eq!(session.notices().unread(), 1);
+        assert!(!session.dirty());
+    }
+
+    #[test]
+    fn a_read_or_dismiss_marks_the_session_incidentally_and_its_yaml_keeps_it() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.apply_notice_changes([knock_filed(), knock_filed()]);
+        let ids = ctx.notices.ids();
+
+        ctx.apply_notice_changes([NoticeChange::read(ids[0].clone())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
+        let yaml = serde_yaml::to_string(session).unwrap();
+        assert!(yaml.contains("read: true"), "{yaml}");
+
+        ctx.session = Some(Session::default());
+        ctx.apply_notice_changes([NoticeChange::dismissed(ids[1].clone())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
+        let yaml = serde_yaml::to_string(session).unwrap();
+        assert!(!yaml.contains(&ids[1]), "{yaml}");
+        assert!(yaml.contains(&ids[0]), "{yaml}");
+    }
+
+    #[test]
+    fn a_read_or_dismiss_that_changes_nothing_leaves_the_session_clean() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.apply_notice_changes([knock_filed()]);
+        let ids = ctx.notices.ids();
+        ctx.apply_notice_changes([NoticeChange::read(ids[0].clone())]);
+        ctx.session = Some(Session::default());
+
+        ctx.apply_notice_changes([
+            NoticeChange::read(ids[0].clone()),
+            NoticeChange::Read(ids),
+            NoticeChange::dismissed("no-such-id"),
+            NoticeChange::Dismissed(vec!["no-such-id".to_string()]),
+        ]);
+
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert!(!session.incidental_dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn an_unset_session_whose_only_change_is_a_notice_read_exits_without_asking() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        ctx.session = Some(session);
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        assert_eq!(ctx.exited_session, None);
+        assert!(!ctx.sessions_dir().exists());
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_sessions_notice_read_reaches_its_file_on_exit() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        let session_path = ctx.session_file("read-kept");
+        let mut session = Session::default();
+        session.save("read-kept", &session_path, false).unwrap();
+        ctx.session = Some(session);
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = std::fs::read_to_string(&session_path).unwrap();
+        assert!(saved.contains("read: true"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn exit_session_follows_the_configs_save_session_for_a_session_without_its_own() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let session_path = ctx.session_file("follows-config");
+        let mut session = Session::default();
+        session
+            .save("follows-config", &session_path, false)
+            .unwrap();
+        session.set_skills_enabled(Some(false));
+        ctx.session = Some(session);
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = std::fs::read_to_string(&session_path).unwrap();
+        assert!(saved.contains("skills_enabled: false"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn a_new_session_under_the_configs_save_session_saves_on_exit_without_taking_it() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("new-follows"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        complete_turn(&mut ctx, "hello", "reply");
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(ctx.session_file("new-follows")).unwrap();
+        assert!(saved.contains("reply"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_writes_every_turn_when_the_config_says_true_for_a_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-follows");
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        ctx.update_app_config(|app| app.save_session = Some(true));
+
+        complete_turn(&mut ctx, "first", "reply one");
+        assert!(read_to_string(&path).unwrap().contains("reply one"));
+        complete_turn(&mut ctx, "second", "reply two");
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("reply two"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_leaves_the_file_alone_when_the_config_says_false_for_a_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-follows-off");
+        let before = read_to_string(&path).unwrap();
+        ctx.update_app_config(|app| app.save_session = Some(false));
+
+        complete_turn(&mut ctx, "hello", "reply");
+
+        assert_eq!(read_to_string(&path).unwrap(), before);
+        assert!(ctx.session.as_ref().unwrap().dirty());
+    }
+
+    #[test]
+    #[serial]
+    fn checkpoint_writes_an_autosaving_sessions_incidental_change_to_its_file() {
+        let _config = HelperConfigDirGuard::new();
+        let (mut ctx, path) = loaded_session_ctx("per-turn-incidental");
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        ctx.apply_notice_changes([knock_filed()]);
+        ctx.apply_notice_changes([NoticeChange::Read(ctx.notices.ids())]);
+        let session = ctx.session.as_ref().unwrap();
+        assert!(!session.dirty());
+        assert!(session.incidental_dirty());
+        assert!(ctx.persists_session);
+
+        ctx.checkpoint_session_to_disk(false).unwrap();
+
+        let saved = read_to_string(&path).unwrap();
+        assert!(saved.contains("read: true"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert!(!ctx.session.as_ref().unwrap().incidental_dirty());
+    }
+
+    fn temp_session_after_one_exchange(ctx: &RequestContext) -> Session {
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        let input = Input::from_str(ctx, "hello", None).unwrap();
+        session.add_message(&input, "reply").unwrap();
+        session
+    }
+
+    #[test]
+    #[serial]
+    fn maybe_autoname_session_follows_the_config_for_a_temp_session_without_its_own() {
+        let _config = HelperConfigDirGuard::new();
+        for (save_default, autonames) in [(Some(true), true), (None, false), (Some(false), false)] {
+            let mut ctx = create_test_ctx();
+            ctx.update_app_config(|app| app.save_session = save_default);
+            ctx.session = Some(temp_session_after_one_exchange(&ctx));
+
+            assert_eq!(
+                ctx.maybe_autoname_session(),
+                autonames,
+                "config save_session {save_default:?}"
+            );
+            let session = ctx.session.as_ref().unwrap();
+            assert!(session.chat_history_for_autonaming().is_some());
+            assert_eq!(session.need_autoname(), !autonames);
+        }
+    }
+
+    #[test]
+    #[serial]
+    fn set_save_session_null_makes_a_session_follow_the_config_on_exit() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.working_mode = WorkingMode::Repl;
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        let session_path = ctx.session_file("set-null");
+        let mut session = Session::default();
+        session.set_save_session(Some(false));
+        session.save("set-null", &session_path, false).unwrap();
+        assert!(
+            read_to_string(&session_path)
+                .unwrap()
+                .contains("save_session: false")
+        );
+        ctx.session = Some(session);
+        run_async(ctx.update("save_session null", utils::create_abort_signal())).unwrap();
+        assert_eq!(ctx.session.as_ref().unwrap().save_session(), None);
+        assert_eq!(ctx.app.config.save_session, Some(true));
+        let prompter = Arc::new(ScriptedPrompter::refusing());
+        ctx.prompter = prompter.clone();
+
+        ctx.exit_session().unwrap();
+
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&session_path).unwrap();
+        assert!(!saved.contains("save_session"), "{saved}");
+    }
+
+    #[test]
+    #[serial]
+    fn set_save_session_completion_offers_against_the_resolved_value() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.save_session = Some(true));
+        ctx.session = Some(Session::default());
+
+        let values = ctx.repl_complete(".set", &["save_session", ""], "save_session ");
+
+        let names: Vec<&str> = values.iter().map(|(v, _, _)| v.as_str()).collect();
+        assert_eq!(names, ["false", "null"]);
+    }
+
+    #[test]
+    #[serial]
+    fn a_filed_notice_rides_along_with_the_next_save_and_comes_back_on_resume() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let session_path = ctx.session_file("rides-along");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            "model: test-seeded:test-chat\nmessages: []\n",
+        )
+        .unwrap();
+        let app = ctx.app.config.clone();
+        run_async(ctx.use_session(&app, Some("rides-along"), utils::create_abort_signal()))
+            .unwrap();
+
+        ctx.apply_notice_changes([knock_filed()]);
+        assert!(!ctx.session.as_ref().unwrap().dirty());
+        ctx.session
+            .as_mut()
+            .unwrap()
+            .save("rides-along", &session_path, false)
+            .unwrap();
+        assert!(
+            std::fs::read_to_string(&session_path)
+                .unwrap()
+                .contains("notifications:")
+        );
+
+        ctx.exit_session().unwrap();
+        assert!(ctx.notices.is_empty());
+        run_async(ctx.use_session(&app, Some("rides-along"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.notices.unread(), 1);
+        assert_eq!(ctx.notices.unread_needing_you(), 1);
+    }
+
+    #[test]
+    #[serial]
+    fn use_session_adopts_its_notices_and_a_plain_one_resets_them() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let session_path = ctx.session_file("with-notices");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            "model: test-seeded:test-chat\nmessages: []\nnotifications:\n- id: n1\n  source: job\n  who: job_1\n  summary: execute_command finished\n  received: 7\n",
+        )
+        .unwrap();
+        let plain_path = ctx.session_file("no-notices");
+        write(&plain_path, "model: test-seeded:test-chat\nmessages: []\n").unwrap();
+        ctx.apply_notice_changes([knock_filed()]);
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("with-notices"), utils::create_abort_signal()))
+            .unwrap();
+        assert_eq!(ctx.notices.unread(), 1);
+        assert_eq!(ctx.notices.unread_needing_you(), 0);
+
+        ctx.exit_session().unwrap();
+        assert!(ctx.notices.is_empty());
+
+        ctx.apply_notice_changes([knock_filed()]);
+        run_async(ctx.use_session(&app, Some("no-notices"), utils::create_abort_signal())).unwrap();
+        assert!(ctx.notices.is_empty());
+    }
+
+    /// A read-all or dismiss-all the UI made before a session switch names
+    /// the notices it saw, so the session switched to keeps its own.
+    #[test]
+    #[serial]
+    fn read_all_and_dismiss_all_from_before_a_switch_leave_the_new_sessions_notices() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let session_path = ctx.session_file("other-notices");
+        ensure_parent_exists(&session_path).unwrap();
+        write(
+            &session_path,
+            "model: test-seeded:test-chat\nmessages: []\nnotifications:\n- id: n1\n  source: job\n  who: job_1\n  summary: execute_command finished\n  received: 7\n",
+        )
+        .unwrap();
+        ctx.apply_notice_changes([knock_filed()]);
+        let seen = ctx.notices.ids();
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_session(&app, Some("other-notices"), utils::create_abort_signal()))
+            .unwrap();
+        ctx.apply_notice_changes([
+            NoticeChange::Read(seen.clone()),
+            NoticeChange::Dismissed(seen),
+        ]);
+        assert_eq!(ctx.notices.ids(), ["n1"]);
+        assert_eq!(ctx.notices.unread(), 1);
     }
 
     #[test]
@@ -23938,6 +27396,945 @@ mod tests {
         let names = paths::list_rags();
         assert_eq!(names, vec!["docs".to_string(), "v2.docs".to_string()]);
         assert!(!names.contains(&"kits".to_string()));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn mesh_runtime_survives_use_agent_and_exit_agent() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-agent").await;
+        let mut ctx = create_test_ctx();
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let runtime_before = ctx.app.mesh.get().unwrap();
+        let slot_before = Arc::clone(&ctx.app.mesh);
+
+        let app = ctx.app.config.clone();
+        let agent_name = format!(
+            "test_mesh_agent_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {agent_name}\ninstructions: hi\n"),
+        )
+        .unwrap();
+
+        ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())
+            .await
+            .unwrap();
+        assert!(ctx.agent.is_some());
+        ctx.exit_agent(&app).unwrap();
+        assert!(ctx.agent.is_none());
+
+        assert!(Arc::ptr_eq(&runtime_before, &ctx.app.mesh.get().unwrap()));
+        assert!(Arc::ptr_eq(&slot_before, &ctx.app.mesh));
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// `.save session <name>` switches the context to the new name while the node keeps
+    /// serving it, as a fork does, so the instance registry files the row under it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn save_session_under_a_new_name_files_the_mesh_row_under_it() {
+        use crate::mesh::test_support::{TempDir, loopback_relay, mesh_paths, rnsd_config};
+        use crate::mesh::{MeshRuntime, NodeOptions};
+
+        let sessions = TempDir::new("rc-save-session-sessions");
+        let _sessions_dir = EnvVarGuard::set(get_env_name("sessions_dir"), &sessions.path);
+        let (addr, relay_handle, _) = loopback_relay().await;
+        let tmp = TempDir::new("rc-save-session-rows");
+        let mut started_for = Session::default();
+        started_for.set_name("orig".to_string());
+        let node = MeshRuntime::start(
+            &rnsd_config(addr.port()),
+            true,
+            &mut started_for,
+            mesh_paths(&tmp),
+            NodeOptions {
+                agent: Some("coder".to_string()),
+                ..NodeOptions::default()
+            },
+        )
+        .await
+        .unwrap();
+        let mut ctx = RequestContext::new(
+            Arc::new(AppState::test_default()),
+            crate::config::WorkingMode::Cmd,
+        );
+        ctx.app.mesh.install(node.clone()).unwrap();
+        let mut session = Session::default();
+        session.set_name("orig".to_string());
+        ctx.session = Some(session);
+        let destination = node.current_destination_hash();
+
+        ctx.save_session(None, None).unwrap();
+        assert_eq!(node.own_sessions()[&destination], "orig");
+        ctx.save_session(Some("renamed"), None).unwrap();
+
+        assert_eq!(node.own_sessions()[&destination], "renamed");
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn mesh_runtime_survives_set_and_update_app_config() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-set").await;
+        let mut ctx = create_test_ctx();
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let runtime_before = ctx.app.mesh.get().unwrap();
+        let slot_before = Arc::clone(&ctx.app.mesh);
+        let app_before = Arc::clone(&ctx.app);
+
+        ctx.update("temperature 0.5", utils::create_abort_signal())
+            .await
+            .unwrap();
+        ctx.update_app_config(|app| app.save = true);
+
+        assert!(
+            !Arc::ptr_eq(&app_before, &ctx.app),
+            "the AppState must have been replaced for this test to prove anything"
+        );
+        assert_eq!(ctx.app.config.temperature, Some(0.5));
+        assert!(ctx.app.config.save);
+        assert!(Arc::ptr_eq(&runtime_before, &ctx.app.mesh.get().unwrap()));
+        assert!(Arc::ptr_eq(&slot_before, &ctx.app.mesh));
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn set_function_calling_false_refuses_while_mesh_runtime_is_live() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-fc-refuse").await;
+        let mut ctx = create_test_ctx();
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        assert!(ctx.app.config.function_calling_support);
+        let app_before = Arc::clone(&ctx.app);
+
+        let err = ctx
+            .update(
+                "function_calling_support false",
+                utils::create_abort_signal(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+
+        assert!(err.contains("the mesh is running"), "{err}");
+        assert!(err.contains(".mesh off"), "{err}");
+        assert!(ctx.app.config.function_calling_support);
+        assert!(
+            Arc::ptr_eq(&app_before, &ctx.app),
+            "a refused .set must leave the AppState untouched"
+        );
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    #[test]
+    fn set_function_calling_false_refuses_when_mesh_enabled_in_config_without_a_runtime() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        assert!(ctx.app.mesh.get().is_none());
+        assert!(ctx.app.config.function_calling_support);
+
+        let err = run_async(ctx.update(
+            "function_calling_support false",
+            utils::create_abort_signal(),
+        ))
+        .unwrap_err()
+        .to_string();
+
+        assert!(err.contains("mesh.enabled is true"), "{err}");
+        assert!(err.contains(".mesh off"), "{err}");
+        assert!(ctx.app.config.function_calling_support);
+        assert!(ctx.app.config.mesh.enabled);
+    }
+
+    #[test]
+    fn set_function_calling_false_succeeds_while_mesh_is_off() {
+        let mut ctx = create_test_ctx();
+        assert!(ctx.app.mesh.get().is_none());
+        assert!(!ctx.app.config.mesh.enabled);
+        assert!(ctx.app.config.function_calling_support);
+
+        run_async(ctx.update(
+            "function_calling_support false",
+            utils::create_abort_signal(),
+        ))
+        .unwrap();
+
+        assert!(!ctx.app.config.function_calling_support);
+        assert!(!ctx.app.config.mesh.enabled);
+    }
+
+    #[test]
+    fn set_function_calling_true_is_unaffected_by_the_mesh_guard() {
+        let mut ctx = create_test_ctx();
+        assert!(ctx.tool_scope.functions.is_empty());
+
+        let err = run_async(ctx.update(
+            "function_calling_support true",
+            utils::create_abort_signal(),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no functions are installed"), "{err}");
+        assert!(!err.contains(".mesh off"), "{err}");
+
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        let err = run_async(ctx.update(
+            "function_calling_support true",
+            utils::create_abort_signal(),
+        ))
+        .unwrap_err()
+        .to_string();
+        assert!(err.contains("no functions are installed"), "{err}");
+        assert!(!err.contains(".mesh off"), "{err}");
+    }
+
+    fn mesh_tool_names(ctx: &RequestContext) -> Vec<&str> {
+        ctx.tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|name| name.starts_with("mesh__"))
+            .collect()
+    }
+
+    const ALL_MESH_TOOLS: [&str; 10] = [
+        "mesh__peers",
+        "mesh__send",
+        "mesh__ask",
+        "mesh__collect",
+        "mesh__check_inbox",
+        "mesh__broadcast",
+        "mesh__list",
+        "mesh__fetch",
+        "mesh__request_access",
+        "mesh__whoami",
+    ];
+
+    /// Puts the mesh declarations in the pool the way an installed node would, with no
+    /// node: the tests of what the pool does with them need only the names.
+    fn declare_mesh_tools(ctx: &mut RequestContext) {
+        for declaration in crate::function::mesh::mesh_function_declarations() {
+            ctx.tool_scope.functions.append_declaration(declaration);
+        }
+    }
+
+    fn selected_mesh_tools(ctx: &RequestContext) -> Vec<String> {
+        selected_mesh_tools_for(ctx, &Role::new("r", "p"))
+    }
+
+    fn selected_mesh_tools_for(ctx: &RequestContext, role: &Role) -> Vec<String> {
+        ctx.select_enabled_functions(role)
+            .into_iter()
+            .map(|f| f.name)
+            .filter(|name| name.starts_with("mesh__"))
+            .collect()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_spawned_child_declares_no_mesh_tools_while_the_parent_does() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-child-fence").await;
+        let mut parent = create_test_ctx();
+        parent.update_app_config(|app| app.mesh.enabled = true);
+        parent.app.mesh.install(started.runtime.clone()).unwrap();
+        let app = parent.app.config.clone();
+        let abort = utils::create_abort_signal();
+
+        parent
+            .rebuild_tool_scope(&app, None, abort.clone())
+            .await
+            .unwrap();
+        assert_eq!(mesh_tool_names(&parent), ALL_MESH_TOOLS);
+        assert_eq!(selected_mesh_tools(&parent), ALL_MESH_TOOLS);
+
+        let child_app = crate::function::agents::child_app_state(&parent.app);
+        let mut child = RequestContext::new_for_child(
+            child_app,
+            &parent,
+            1,
+            Arc::new(Inbox::new()),
+            "child".into(),
+        );
+        assert!(
+            child.app.config.mesh.enabled,
+            "the child sees the same config"
+        );
+        assert!(!mesh_tools_available(&app, &child.app.mesh));
+
+        child.rebuild_tool_scope(&app, None, abort).await.unwrap();
+        assert!(
+            mesh_tool_names(&child).is_empty(),
+            "{:?}",
+            mesh_tool_names(&child)
+        );
+        let child_tools: Vec<&str> = child
+            .tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.as_str())
+            .collect();
+        for reader in ["mesh__list", "mesh__fetch", "mesh__request_access"] {
+            assert!(
+                !child_tools.contains(&reader),
+                "{reader} reached a child: {child_tools:?}"
+            );
+        }
+        assert!(selected_mesh_tools(&child).is_empty());
+
+        assert!(parent.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    #[test]
+    #[serial]
+    fn a_child_ctx_over_an_enabled_mesh_config_declares_no_mesh_tools() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut parent =
+            RequestContext::new(app_state_with_mcp_config(false, &[]), WorkingMode::Cmd);
+        parent.update_app_config(|app| app.mesh.enabled = true);
+        let child_app = crate::function::agents::child_app_state(&parent.app);
+        let mut child = RequestContext::new_for_child(
+            child_app,
+            &parent,
+            1,
+            Arc::new(Inbox::new()),
+            "child".into(),
+        );
+        let app = child.app.config.clone();
+        assert!(app.mesh.enabled);
+        assert!(!mesh_tools_available(&app, &child.app.mesh));
+
+        run_async(child.rebuild_tool_scope(&app, None, utils::create_abort_signal())).unwrap();
+
+        assert!(mesh_tool_names(&child).is_empty());
+        assert!(selected_mesh_tools(&child).is_empty());
+    }
+
+    fn all_tool_names(ctx: &RequestContext) -> Vec<String> {
+        ctx.tool_scope
+            .functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect()
+    }
+
+    #[test]
+    fn refresh_mesh_tools_removes_exactly_the_mesh_tools_over_an_empty_slot() {
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        ctx.tool_scope.functions.append_job_functions();
+        ctx.tool_scope
+            .functions
+            .append_declaration(test_decl("echo"));
+        let app = ctx.app.config.clone();
+        assert!(!mesh_tools_available(&app, &ctx.app.mesh));
+        let before = all_tool_names(&ctx);
+        declare_mesh_tools(&mut ctx);
+        assert_eq!(mesh_tool_names(&ctx), ALL_MESH_TOOLS);
+
+        ctx.refresh_mesh_tools(&app);
+
+        assert_eq!(all_tool_names(&ctx), before);
+    }
+
+    #[test]
+    fn refresh_mesh_tools_leaves_a_catalog_without_them_unchanged() {
+        let mut ctx = create_test_ctx();
+        ctx.tool_scope.functions.append_job_functions();
+        let app = ctx.app.config.clone();
+        assert!(!mesh_tools_available(&app, &ctx.app.mesh));
+        let before = all_tool_names(&ctx);
+
+        ctx.refresh_mesh_tools(&app);
+
+        assert_eq!(all_tool_names(&ctx), before);
+    }
+
+    #[test]
+    #[serial]
+    fn refresh_mesh_tools_reconciles_the_active_agent_catalog() {
+        let _guard = HelperConfigDirGuard::new();
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+        let agent_name = format!(
+            "test_refresh_mesh_agent_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        );
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {agent_name}\ninstructions: hi\n"),
+        )
+        .unwrap();
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+        let top_level_before = all_tool_names(&ctx);
+        let agent_functions = ctx.agent.as_mut().unwrap().functions_mut();
+        let agent_before: Vec<String> = agent_functions
+            .declarations()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        for declaration in crate::function::mesh::mesh_function_declarations() {
+            agent_functions.append_declaration(declaration);
+        }
+        assert!(agent_functions.has_mesh_functions());
+        assert!(!mesh_tools_available(&app, &ctx.app.mesh));
+
+        ctx.refresh_mesh_tools(&app);
+
+        let agent_after: Vec<String> = ctx
+            .agent
+            .as_ref()
+            .unwrap()
+            .functions()
+            .declarations()
+            .iter()
+            .map(|f| f.name.clone())
+            .collect();
+        assert_eq!(agent_after, agent_before);
+        assert_eq!(all_tool_names(&ctx), top_level_before);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn refresh_mesh_tools_follows_a_runtime_installed_and_stopped_after_the_build() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-refresh").await;
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        let app = ctx.app.config.clone();
+        ctx.rebuild_tool_scope(&app, None, utils::create_abort_signal())
+            .await
+            .unwrap();
+        assert!(mesh_tool_names(&ctx).is_empty());
+        let before = all_tool_names(&ctx);
+
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        ctx.refresh_mesh_tools(&app);
+        assert_eq!(mesh_tool_names(&ctx), ALL_MESH_TOOLS);
+        assert_eq!(selected_mesh_tools(&ctx), ALL_MESH_TOOLS);
+
+        ctx.refresh_mesh_tools(&app);
+        assert_eq!(mesh_tool_names(&ctx), ALL_MESH_TOOLS, "idempotent");
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        ctx.refresh_mesh_tools(&app);
+        assert_eq!(all_tool_names(&ctx), before);
+        started.relay_handle.abort();
+    }
+
+    /// Read by a test that starts a node, which the tests only do on unix.
+    #[cfg(unix)]
+    fn agent_mesh_tools(agent: &Agent) -> Vec<&str> {
+        agent
+            .functions()
+            .declarations()
+            .iter()
+            .map(|f| f.name.as_str())
+            .filter(|name| name.starts_with("mesh__"))
+            .collect()
+    }
+
+    /// The chat agent a graph agent delegates to follows the mesh state like any
+    /// other session: a node installed after the engage puts the mesh tools on the
+    /// parked chat agent, the delegated chat turn declares them, and a node stopped
+    /// while the chat agent is swapped in takes them off both agents.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn refresh_mesh_tools_reaches_the_chat_agent_from_either_slot() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-delegate").await;
+        let agent_name = unique_name("test_delegating_graph_agent");
+        let chat_agent = unique_name("test_chat_agent");
+        write_chat_agent(&chat_agent, "instructions: hi\n");
+        write_graph_agent(&agent_name, &delegating_graph("", &chat_agent, ""));
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        ctx.model = fc_model("agent-model");
+        let app = ctx.app.config.clone();
+        ctx.use_agent(&app, &agent_name, Some("s"), utils::create_abort_signal())
+            .await
+            .unwrap();
+        let parked_chat_agent = |ctx: &RequestContext| -> Vec<String> {
+            agent_mesh_tools(&ctx.delegate.as_ref().unwrap().agent)
+                .into_iter()
+                .map(str::to_string)
+                .collect()
+        };
+        assert!(agent_mesh_tools(ctx.agent.as_ref().unwrap()).is_empty());
+        assert!(parked_chat_agent(&ctx).is_empty());
+
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        ctx.refresh_mesh_tools(&app);
+        assert_eq!(
+            agent_mesh_tools(ctx.agent.as_ref().unwrap()),
+            ALL_MESH_TOOLS
+        );
+        assert_eq!(parked_chat_agent(&ctx), ALL_MESH_TOOLS);
+
+        assert!(ctx.enter_delegate_turn());
+        assert_eq!(ctx.agent.as_ref().unwrap().name(), chat_agent);
+        assert_eq!(
+            selected_mesh_tools(&ctx),
+            ALL_MESH_TOOLS,
+            "the delegated chat turn declares the mesh tools"
+        );
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        ctx.refresh_mesh_tools(&app);
+        assert!(selected_mesh_tools(&ctx).is_empty());
+        assert!(agent_mesh_tools(ctx.agent.as_ref().unwrap()).is_empty());
+        assert!(
+            parked_chat_agent(&ctx).is_empty(),
+            "the parked graph agent loses them in the same refresh"
+        );
+        ctx.leave_delegate_turn();
+        assert_eq!(ctx.agent.as_ref().unwrap().name(), agent_name);
+        assert!(selected_mesh_tools(&ctx).is_empty());
+        started.relay_handle.abort();
+    }
+
+    /// The tool handlers against a running node A with no second node: the peer table is
+    /// seeded with an unheard, untrusted B, so the send and ask paths prove the trust
+    /// refusal shape, the collect path is fed B's reply through the slot, and a
+    /// broadcast finds nobody to send to.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn mesh_tool_handlers_run_against_an_installed_node() {
+        use crate::function::mesh::{PEER_TEXT_IS_DATA, handle_mesh_tool};
+        use crate::mesh::Rfc3339;
+        use crate::mesh::hex_lower;
+        use crate::mesh::message::{PeerKind, PeerMessage};
+        use crate::mesh::pending::{
+            CorrelationKind, DEFAULT_COLLECT_TIMEOUT, PENDING_RECORD_VERSION, PendingRecord,
+            PendingState,
+        };
+        use crate::mesh::test_support::PeerSighting;
+        use crate::utils::untrusted_content::wrap_short;
+
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-mesh-tools").await;
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let b_dest = hex_lower(&[0xb0; 16]);
+        let b_identity = hex_lower(&[0xb1; 16]);
+        started.runtime.peers().observe(
+            PeerSighting {
+                destination_hash: b_dest.clone(),
+                identity_hash: b_identity.clone(),
+                name_hash: String::new(),
+                public_key: None,
+                display_name: Some("Bea".into()),
+                protocol_version: 1,
+            },
+            SystemTime::now(),
+        );
+
+        let peers = handle_mesh_tool(&mut ctx, "mesh__peers", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(peers["count"], 1, "{peers}");
+        assert_eq!(peers["peers"][0]["destination"], b_dest);
+        assert_eq!(peers["peers"][0]["identity"], b_identity);
+        assert_eq!(peers["peers"][0]["display_name"], "Bea");
+        assert_eq!(peers["peers"][0]["trust"], "untrusted");
+        assert_eq!(peers["peers"][0]["compatibility"], "compatible", "{peers}");
+        assert!(
+            peers["peers"][0].get("compatibility_note").is_none(),
+            "a compatible peer carries no note, {peers}"
+        );
+        assert_eq!(peers["peers"][0]["reachable"], false);
+
+        for tool in ["mesh__send", "mesh__ask"] {
+            let refused = handle_mesh_tool(&mut ctx, tool, &json!({"to": b_dest, "message": "hi"}))
+                .await
+                .unwrap();
+            assert_eq!(refused["status"], "error", "{tool}: {refused}");
+            assert_eq!(refused["kind"], "not_trusted", "{tool}: {refused}");
+            let text = refused["message"].as_str().unwrap();
+            assert!(
+                text.contains(&format!(".mesh access trust session {b_dest}")),
+                "{tool}: {text}"
+            );
+            assert!(text.contains(".mesh people list"), "{tool}: {text}");
+        }
+        assert!(
+            ctx.app.mesh.correlations().list().is_empty(),
+            "a refused ask opens no question"
+        );
+
+        let now = SystemTime::now();
+        ctx.app
+            .mesh
+            .correlations()
+            .open(PendingRecord {
+                version: PENDING_RECORD_VERSION,
+                id: "q1".into(),
+                peer_destination: b_dest.clone(),
+                peer_identity: b_identity.clone(),
+                thread: "q1".into(),
+                question: "what now?".into(),
+                sent_at: Rfc3339::at(now),
+                timeout_at: Rfc3339::at(now + DEFAULT_COLLECT_TIMEOUT),
+                state: PendingState::Open,
+                reply: None,
+                kind: CorrelationKind::Ask,
+            })
+            .unwrap();
+        ctx.app.mesh.deliver_peer(
+            PeerMessage::fixture()
+                .with_source_identity(b_identity.clone())
+                .with_source_destination(b_dest.clone())
+                .with_destination(started.runtime.current_destination_hash())
+                .with_content("all good here")
+                .with_message_id("r1")
+                .with_in_reply_to(Some("q1".into()))
+                .with_kind(PeerKind::Reply),
+        );
+        let replied = handle_mesh_tool(
+            &mut ctx,
+            "mesh__collect",
+            &json!({"id": "q1", "timeout_secs": 5}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replied["status"], "replied", "{replied}");
+        assert_eq!(replied["from"], b_dest);
+        assert_eq!(
+            replied["reply"]["text"],
+            wrap_short(crate::mesh::request::short(&b_dest), "all good here")
+        );
+        assert_eq!(replied["note"], PEER_TEXT_IS_DATA);
+
+        let inbox = handle_mesh_tool(&mut ctx, "mesh__check_inbox", &json!({}))
+            .await
+            .unwrap();
+        assert_eq!(inbox["count"], 1, "{inbox}");
+        assert_eq!(inbox["messages"][0]["payload"]["message_id"], "r1");
+        assert_eq!(inbox["note"], PEER_TEXT_IS_DATA);
+
+        let broadcast = handle_mesh_tool(
+            &mut ctx,
+            "mesh__broadcast",
+            &json!({"message": "all hands"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(broadcast["status"], "sent", "{broadcast}");
+        assert_eq!(broadcast["count"], 0);
+        assert_eq!(broadcast["recipients"], json!([]));
+        assert!(
+            broadcast["message"]
+                .as_str()
+                .unwrap()
+                .starts_with("No session you trust is reachable right now;"),
+            "{broadcast}"
+        );
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// The tool handlers' success paths against a trusted peer node A can reach: a
+    /// `PeerStub` behind the real dispatcher over TCP. Sends and asks land as the kinds the
+    /// tool built, an ask opens a correlation the stub's reply resolves, a waited ask
+    /// with no reply stays open, a broadcast reaches the one peer, and an ask to a trusted
+    /// peer with no path fails and abandons its correlation.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn mesh_ask_and_send_succeed_against_a_trusted_reachable_peer() {
+        use crate::function::mesh::handle_mesh_tool;
+        use crate::mesh::message::{PeerKind, PeerMessage};
+        use crate::mesh::test_support::{PeerStub, derived_sighting, started_runtime_on};
+        use crate::mesh::trust::TrustOptions;
+        use crate::utils::untrusted_content::wrap_short;
+        use rns_transport::iface::tcp_server::TcpServer;
+
+        let _guard = HelperConfigDirGuard::new();
+        let stub = PeerStub::listen("rc-peer-stub", TcpServer::DEFAULT_CLIENT_MTU).await;
+        let started = started_runtime_on("rc-peer-stub-a", stub.port()).await;
+        let runtime = started.runtime.clone();
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        ctx.app.mesh.install(runtime.clone()).unwrap();
+
+        stub.trust(&runtime.current_destination_hash(), runtime.fingerprint());
+        stub.announce(Some("Stub")).await;
+        let to = stub.destination_hex();
+        let peers = runtime.peers();
+        stub.wait_to_be_filed(&peers, &to).await;
+        runtime
+            .trust()
+            .trust_destination(
+                ctx.app.mesh.as_ref(),
+                &to,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        stub.wait_until_reachable(&runtime).await;
+
+        let sent = handle_mesh_tool(&mut ctx, "mesh__send", &json!({"to": to, "message": "hi"}))
+            .await
+            .unwrap();
+        assert_eq!(sent["status"], "sent", "{sent}");
+        assert_eq!(sent["via"], "direct", "{sent}");
+        assert_eq!(sent["to"], to);
+        let seen = stub.seen();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert_eq!(seen[0].kind, PeerKind::Message);
+        assert_eq!(seen[0].content, "hi");
+        assert_eq!(sent["id"], seen[0].id);
+
+        let replied = handle_mesh_tool(
+            &mut ctx,
+            "mesh__send",
+            &json!({"to": to, "message": "yes", "in_reply_to": "q1"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(replied["status"], "sent", "{replied}");
+        assert_eq!(replied["kind"], "reply", "{replied}");
+        let seen = stub.seen();
+        assert_eq!(seen.len(), 2, "{seen:?}");
+        assert_eq!(seen[1].kind, PeerKind::Reply);
+        assert_eq!(seen[1].in_reply_to.as_deref(), Some("q1"));
+
+        let asked = handle_mesh_tool(
+            &mut ctx,
+            "mesh__ask",
+            &json!({"to": to, "message": "when?"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(asked["status"], "asked", "{asked}");
+        assert_eq!(asked["via"], "direct", "{asked}");
+        let id = asked["id"].as_str().unwrap().to_string();
+        assert_eq!(asked["next_action"], format!("mesh__collect --id {id}"));
+        let seen = stub.seen();
+        assert_eq!(seen.len(), 3, "{seen:?}");
+        assert_eq!(seen[2].kind, PeerKind::Ask);
+        assert_eq!(seen[2].id, id);
+        let question = ctx
+            .app
+            .mesh
+            .correlations()
+            .get(&id)
+            .expect("the ask opens a correlation");
+        assert_eq!(question.record.peer_destination, to);
+        assert_eq!(question.record.peer_identity, stub.identity_hex());
+        ctx.app.mesh.deliver_peer(
+            PeerMessage::fixture()
+                .with_source_identity(stub.identity_hex())
+                .with_source_destination(to.clone())
+                .with_destination(runtime.current_destination_hash())
+                .with_content("soon")
+                .with_message_id("r1")
+                .with_in_reply_to(Some(id.clone()))
+                .with_kind(PeerKind::Reply),
+        );
+        let collected = handle_mesh_tool(
+            &mut ctx,
+            "mesh__collect",
+            &json!({"id": id, "timeout_secs": 5}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(collected["status"], "replied", "{collected}");
+        assert_eq!(collected["from"], to);
+        assert_eq!(
+            collected["reply"]["text"],
+            wrap_short(crate::mesh::request::short(&to), "soon")
+        );
+        assert!(ctx.app.mesh.correlations().get(&id).is_none());
+
+        let pending = handle_mesh_tool(
+            &mut ctx,
+            "mesh__ask",
+            &json!({"to": to, "message": "still there?", "wait": true, "timeout_secs": 1}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(pending["status"], "pending", "{pending}");
+        let waited_id = pending["id"].as_str().unwrap();
+        assert_eq!(
+            pending["next_action"],
+            format!("mesh__collect --id {waited_id}")
+        );
+        assert_eq!(stub.seen().len(), 4);
+        assert!(
+            ctx.app.mesh.correlations().get(waited_id).is_some(),
+            "an unanswered waited ask stays open"
+        );
+
+        let broadcast = handle_mesh_tool(
+            &mut ctx,
+            "mesh__broadcast",
+            &json!({"message": "all hands"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(broadcast["status"], "sent", "{broadcast}");
+        assert_eq!(broadcast["count"], 1, "{broadcast}");
+        assert_eq!(broadcast["delivered"], 1, "{broadcast}");
+        assert_eq!(broadcast["recipients"][0]["destination"], to);
+        assert_eq!(broadcast["recipients"][0]["outcome"], "delivered");
+        let seen = stub.seen();
+        assert_eq!(seen.len(), 5, "{seen:?}");
+        assert_eq!(seen[4].kind, PeerKind::Bulletin);
+
+        let unheard = derived_sighting("rc-unheard", Some("Ghost"));
+        let ghost = unheard.destination_hash.clone();
+        peers.observe(unheard, SystemTime::now());
+        runtime
+            .trust()
+            .trust_destination(
+                ctx.app.mesh.as_ref(),
+                &ghost,
+                TrustOptions::default(),
+                SystemTime::now(),
+            )
+            .unwrap();
+        let unreachable = handle_mesh_tool(
+            &mut ctx,
+            "mesh__ask",
+            &json!({"to": ghost, "message": "anyone?"}),
+        )
+        .await
+        .unwrap();
+        assert_eq!(unreachable["status"], "error", "{unreachable}");
+        assert_eq!(unreachable["kind"], "unknown_destination", "{unreachable}");
+        assert!(
+            ctx.app
+                .mesh
+                .correlations()
+                .list()
+                .iter()
+                .all(|correlation| correlation.record.peer_destination != ghost),
+            "a failed ask abandons its correlation"
+        );
+        assert_eq!(stub.seen().len(), 5, "nothing reached the stub");
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        stub.stop().await;
+        started.relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn exit_agent_keeps_the_mesh_tools_declared_at_top_level() {
+        let _guard = HelperConfigDirGuard::new();
+        let started = crate::mesh::test_support::started_runtime("rc-exit-mesh").await;
+        let mut ctx = create_test_ctx();
+        ctx.update_app_config(|app| app.mesh.enabled = true);
+        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+        let app = ctx.app.config.clone();
+
+        ctx.exit_agent(&app).unwrap();
+        assert_eq!(mesh_tool_names(&ctx), ALL_MESH_TOOLS);
+
+        let mesh_off = AppConfig {
+            mesh: crate::config::MeshConfig {
+                enabled: false,
+                ..app.mesh.clone()
+            },
+            ..(*app).clone()
+        };
+        ctx.exit_agent(&mesh_off).unwrap();
+        assert!(mesh_tool_names(&ctx).is_empty());
+
+        assert!(ctx.app.mesh.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    #[test]
+    fn mesh_slot_survives_update_app_config_without_a_runtime() {
+        let mut ctx = create_test_ctx();
+        let slot_before = Arc::clone(&ctx.app.mesh);
+        let app_before = Arc::clone(&ctx.app);
+
+        run_async(ctx.update("temperature 0.5", utils::create_abort_signal())).unwrap();
+        ctx.update_app_config(|app| app.save = true);
+
+        assert!(
+            !Arc::ptr_eq(&app_before, &ctx.app),
+            "the AppState must have been replaced for this test to prove anything"
+        );
+        assert_eq!(ctx.app.config.temperature, Some(0.5));
+        assert!(ctx.app.config.save);
+        assert!(Arc::ptr_eq(&slot_before, &ctx.app.mesh));
+        assert!(ctx.app.mesh.get().is_none());
+    }
+
+    /// A save-as copy shares the original's lineage id, and `InstanceLock` keeps two
+    /// processes from serving both copies at once.
+    #[test]
+    #[serial]
+    fn save_session_under_new_name_keeps_mesh_instance_id() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let sessions_dir = env::temp_dir().join(format!("coyote-save-as-mesh-{unique}"));
+        let _env = crate::testing::EnvVarGuard::set(get_env_name("sessions_dir"), &sessions_dir);
+
+        let mut ctx = create_test_ctx();
+        let mut session = Session::default();
+        session.set_name("orig".to_string());
+        let id = session.ensure_mesh_instance_id().to_string();
+        ctx.session = Some(session);
+
+        ctx.save_session(None, None).unwrap();
+        ctx.save_session(Some("copy"), None).unwrap();
+
+        for name in ["orig", "copy"] {
+            let yaml = std::fs::read_to_string(sessions_dir.join(format!("{name}.yaml"))).unwrap();
+            assert!(
+                yaml.contains(&format!("mesh_instance_id: {id}")),
+                "{name}.yaml must carry the id:\n{yaml}"
+            );
+            let on_disk: Session = serde_yaml::from_str(&yaml).unwrap();
+            assert_eq!(on_disk.mesh_instance_id(), Some(id.as_str()));
+        }
+        assert_eq!(
+            ctx.session.as_ref().unwrap().mesh_instance_id(),
+            Some(id.as_str())
+        );
+
+        remove_dir_all(&sessions_dir).unwrap();
     }
 
     #[test]
@@ -24066,6 +28463,34 @@ mod tests {
 
     #[test]
     #[serial]
+    fn use_agent_graph_session_error_names_canonical_reserved_agent() {
+        let guard = HelperConfigDirGuard::new();
+        let dir = guard.path.join("builtin-envoy");
+        create_dir_all(&dir).unwrap();
+        write(
+            dir.join("graph.yaml"),
+            "name: envoy\nversion: \"1.0\"\nstart: done\nnodes:\n  done:\n    type: end\n    output: ok\n",
+        )
+        .unwrap();
+        let _data_dir = EnvVarGuard::set("ENVOY_DATA_DIR", &dir);
+        let _config_file = EnvVarGuard::unset("ENVOY_CONFIG_FILE");
+        let _source = BuiltinSourceGuard::new(Arc::new(FixedDirSource(dir)));
+        let mut ctx = create_test_ctx();
+        let app = ctx.app.config.clone();
+
+        let abort = utils::create_abort_signal();
+        let err = run_async(ctx.use_agent(&app, "En-Voy", Some("sess"), abort))
+            .expect_err("graph agent with explicit session must be refused");
+
+        let msg = err.to_string();
+        assert!(msg.contains("has no `session:` block"), "{msg}");
+        assert!(msg.contains("'envoy'"), "{msg}");
+        assert!(!msg.contains("En-Voy"), "{msg}");
+        assert!(ctx.agent.is_none());
+    }
+
+    #[test]
+    #[serial]
     fn use_agent_skips_inherited_session_for_graph_agent() {
         let _guard = HelperConfigDirGuard::new();
         let mut ctx = create_test_ctx();
@@ -24149,6 +28574,41 @@ mod tests {
         assert_eq!(ctx.session.as_ref().map(|s| s.name()), Some("inherited"));
     }
 
+    #[test]
+    #[serial]
+    fn use_agent_with_a_temp_agent_session_answers_with_the_agents_own_model() {
+        let _guard = HelperConfigDirGuard::new();
+        let agent_name = unique_name("test_agent_own_model");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!(
+                "name: {agent_name}\nmodel: test-seeded:agent-own\ninstructions: hi\nagent_session: temp\nauto_continue: true\n"
+            ),
+        )
+        .unwrap();
+        let mut ctx = create_test_ctx();
+        assert_ne!(ctx.model.id(), "test-seeded:agent-own");
+        let app = ctx.app.config.clone();
+
+        run_async(ctx.use_agent(&app, &agent_name, None, utils::create_abort_signal())).unwrap();
+
+        assert_eq!(
+            ctx.session.as_ref().map(|s| s.name()),
+            Some(TEMP_SESSION_NAME)
+        );
+        assert_eq!(ctx.current_model().id(), "test-seeded:agent-own");
+        assert_eq!(
+            ctx.session.as_ref().unwrap().model().id(),
+            "test-seeded:agent-own"
+        );
+        assert_eq!(
+            ctx.extract_role(&app).unwrap().model().id(),
+            "test-seeded:agent-own"
+        );
+    }
+
     fn fc_model(name: &str) -> Model {
         let mut data = ModelData::new(name);
         data.supports_function_calling = true;
@@ -24193,7 +28653,7 @@ mod tests {
         );
         assert!(
             text.contains(
-                "session.chat.tools entry 'user__select' is not allowed in the chat turn (the agent__, job__, todo__, user__ and memory__ built-in families are refused)"
+                "session.chat.tools entry 'user__select' is not allowed in the chat turn (the agent__, job__, todo__, user__, memory__ and mesh__ built-in families are refused)"
             ),
             "{text}"
         );
@@ -27454,9 +31914,9 @@ mod tests {
         let mut ctx = create_test_ctx();
         // No session attached: use_agent bails on an existing one, so the
         // pre-agent state only ever lives on the bare ctx.
-        ctx.init_todo_list("pre-agent goal");
-        ctx.add_todo("pre-agent task");
-        ctx.pause_auto_continue("pre-agent question");
+        ctx.edit_todos(|t| t.init("pre-agent goal"));
+        ctx.edit_todos(|t| t.add("pre-agent task", None)).unwrap();
+        ctx.edit_todos(|t| t.pause("pre-agent question"));
 
         let app = ctx.app.config.clone();
         let agent_name = format!(
@@ -27477,8 +31937,8 @@ mod tests {
         let abort = utils::create_abort_signal();
         run_async(ctx.use_agent(&app, &agent_name, Some("agent_session"), abort)).unwrap();
 
-        assert_eq!(ctx.todo_list, TodoList::default());
-        assert!(ctx.auto_continue_paused.is_none());
+        assert_eq!(*ctx.todo().list(), TodoList::default());
+        assert!(ctx.todo().paused().is_none());
         let session = ctx.session.as_ref().expect("agent session should engage");
         assert!(
             session.todo_list().is_default(),
@@ -31166,51 +35626,129 @@ mod tests {
         }
     }
 
-    /// The dead personal GitHub MCP server is gone from the librarian:
-    /// the graph binds `github` (server list, the OSS node's `tools:`
-    /// entry, and the discovery tool names in its prose) and neither the
-    /// graph nor the README mention the old name. The README's routing
-    /// prose and mermaid describe the fail-closed paths.
+    /// The librarian's OSS branch finds repos with web search and reads
+    /// them with its own structured git tools from `tools.sh`, never the
+    /// free-form `git_command`, because `auto_confirm` defaults on and the
+    /// tool arguments come from untrusted web content. Only ddg-search is
+    /// bound as an MCP server, `search_oss` names the clone and `git -C`
+    /// steps the tools run, and `tools.sh` pins git to https without eval
+    /// and rejects any repo that is not a plain `owner/name` before git runs.
+    /// No GitHub MCP name survives in the graph or the README, whose
+    /// routing prose and mermaid describe the fail-closed paths.
     #[test]
-    fn usage_probe_librarian_assets_bind_the_github_mcp_server_and_document_fail_closed_routing() {
+    fn usage_probe_librarian_search_oss_uses_structured_git_tools_and_fail_closed_routing() {
         use crate::graph::NodeType;
 
         const GRAPH_YAML: &str = include_str!("../../assets/agents/librarian/graph.yaml");
         const README: &str = include_str!("../../assets/agents/librarian/README.md");
+        const TOOLS_SH: &str = include_str!("../../assets/agents/librarian/tools.sh");
 
         let graph = load_bundled_graph("librarian");
-        assert_eq!(graph.mcp_servers, ["ddg-search", "github"]);
+        assert_eq!(graph.mcp_servers, ["ddg-search"]);
+        assert!(
+            !graph.global_tools.iter().any(|t| t == "git_command.sh"),
+            "{:?}",
+            graph.global_tools
+        );
         let NodeType::Llm(search_oss) = &graph.nodes["search_oss"].node_type else {
             panic!("search_oss must be an llm node");
         };
-        // Assembled at run time so this file itself never carries the old
-        // server name: the acceptance check is a repo-wide grep for it.
-        let old_name = format!("personal-{}", "github");
+        // Assembled at run time so a repo-wide search for the old server
+        // names never matches this file.
+        let server = "github";
+        let old_name = format!("personal-{server}");
         let tools = search_oss.tools.clone().unwrap_or_default();
-        assert!(tools.iter().any(|t| t == "mcp:github"), "{tools:?}");
-        assert!(!tools.iter().any(|t| t.contains(&old_name)), "{tools:?}");
-        let instructions = search_oss.instructions.as_deref().unwrap_or_default();
         for tool in [
-            "mcp_search_github",
-            "mcp_describe_github",
-            "mcp_invoke_github",
+            "web_search_coyote",
+            "oss_repo_exists",
+            "oss_clone",
+            "oss_grep",
+            "oss_log",
+        ] {
+            assert!(tools.iter().any(|t| t == tool), "{tools:?}");
+        }
+        assert!(!tools.iter().any(|t| t == "git_command"), "{tools:?}");
+        assert!(!tools.iter().any(|t| t.contains(server)), "{tools:?}");
+        let instructions = search_oss.instructions.as_deref().unwrap_or_default();
+        for step in [
+            "git clone",
+            "git -C",
+            "git ls-remote https://github.com/<owner>/<name> HEAD",
+            "site:github.com",
+            "git clone --depth 1 --single-branch",
+            "/tmp/coyote-librarian/<owner>-<name>",
+            "log -n 5 --format=%H",
+            "grep -n -I -e <pattern>",
+            "stars: unknown",
+            "NO_OSS_EXAMPLES_FOUND",
         ] {
             assert!(
-                instructions.contains(tool),
-                "search_oss instructions must name the {tool} discovery tool"
+                instructions.contains(step),
+                "search_oss instructions must name the {step:?} step"
+            );
+        }
+        let auto_confirm = graph
+            .variables
+            .iter()
+            .find(|v| v.name == "auto_confirm")
+            .expect("librarian must declare auto_confirm");
+        assert_eq!(auto_confirm.default.as_deref(), Some("1"));
+        for function in [
+            "oss_repo_exists()",
+            "oss_clone()",
+            "oss_grep()",
+            "oss_log()",
+        ] {
+            assert!(
+                TOOLS_SH.contains(function),
+                "tools.sh must define {function}"
+            );
+        }
+        assert!(TOOLS_SH.contains("GIT_ALLOW_PROTOCOL=https"));
+        assert!(!TOOLS_SH.contains("eval"), "tools.sh must not eval");
+        let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents/librarian/tools.sh");
+        let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        for repo in [
+            "--upload-pack=touch /tmp/x",
+            "ext::sh -c id",
+            "a/b;id",
+            "a/b/c",
+            "../etc",
+            "-x/y",
+            "a/.git",
+        ] {
+            let out = Command::new(&bash)
+                .arg("-c")
+                .arg("source \"$0\"; oss_repo_exists")
+                .arg(&tools_path)
+                .env("argc_repo", repo)
+                .output()
+                .expect("bash runs tools.sh");
+            assert!(!out.status.success(), "oss_repo_exists accepted {repo:?}");
+            assert!(
+                String::from_utf8_lossy(&out.stderr).contains("error: repo"),
+                "oss_repo_exists must reject {repo:?} before git runs: {}",
+                String::from_utf8_lossy(&out.stderr)
             );
         }
 
+        let mcp_needles = ["search", "describe", "invoke"]
+            .map(|verb| format!("mcp_{verb}_{server}"))
+            .into_iter()
+            .chain([format!("mcp:{server}"), format!("{server} MCP"), old_name]);
         for (label, text) in [("graph.yaml", GRAPH_YAML), ("README.md", README)] {
-            assert!(
-                !text.contains(&old_name),
-                "librarian {label} still mentions {old_name}"
-            );
+            for needle in mcp_needles.clone() {
+                assert!(
+                    !text.contains(&needle),
+                    "librarian {label} still mentions {needle}"
+                );
+            }
         }
         for needle in [
             "synthesize -.->|\"fallback\"| end_failure",
             "final_format -->|\"empty\"| end_failure",
-            "github MCP",
+            "oss_clone",
         ] {
             assert!(
                 README.contains(needle),
@@ -31223,6 +35761,112 @@ mod tests {
                 "README prose must describe the {needle} route"
             );
         }
+    }
+
+    /// Drives `oss_clone`, `oss_grep` and `oss_log` from the librarian's
+    /// `tools.sh` against a repo seeded at the real clone root, so no network
+    /// is needed: a clone whose origin matches is reused, grep output keeps
+    /// git's `path:line:` form and stops at 200 lines, a pattern with no hit
+    /// still succeeds, the log lists the seeded commit, and a directory whose
+    /// origin names another repo is refused.
+    #[test]
+    fn librarian_tools_sh_reuses_a_seeded_clone_and_greps_and_logs_it() {
+        const SCRIPT: &str = r#"
+source "$0"
+fixture="$CLONE_ROOT/$OWNER-fixture"
+other="$CLONE_ROOT/$OWNER-other"
+trap 'rm -rf "$fixture" "$other"' EXIT
+_prepare_clone_root
+git init -q "$fixture"
+mkdir "$fixture/src"
+printf 'fn needle() {}\n' > "$fixture/src/lib.rs"
+for i in $(seq 1 1000); do printf 'hit %s\n' "$i"; done > "$fixture/src/many.txt"
+git -C "$fixture" add src
+git -C "$fixture" -c user.name=t -c user.email=t@t commit -q -m seed
+git -C "$fixture" remote add origin "https://github.com/$OWNER/fixture"
+git init -q "$other"
+git -C "$other" remote add origin "https://github.com/$OWNER/elsewhere"
+{
+printf 'seeded %s\n' "$(git -C "$fixture" rev-parse HEAD)"
+echo '== clone'
+argc_repo="$OWNER/fixture" oss_clone
+echo '== grep'
+argc_repo="$OWNER/fixture" argc_pattern=needle oss_grep
+echo '== miss'
+argc_repo="$OWNER/fixture" argc_pattern=absent_pattern oss_grep
+echo '== cap'
+argc_repo="$OWNER/fixture" argc_pattern='^hit' oss_grep
+echo '== log'
+argc_repo="$OWNER/fixture" oss_log
+echo '== other'
+if (argc_repo="$OWNER/other" oss_clone 2>&1); then echo accepted; else echo refused; fi
+} >> "$LLM_OUTPUT"
+"#;
+        let owner = format!(
+            "coyote-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .subsec_nanos()
+        );
+        let tools_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("assets/agents/librarian/tools.sh");
+        let bash = crate::testing::bash_program().expect("bash is required to exercise tools.sh");
+        let output_file = crate::utils::temp_file("librarian-tools-out", ".txt");
+        let out = Command::new(&bash)
+            .arg("-c")
+            .arg(SCRIPT)
+            .arg(&tools_path)
+            .env("OWNER", &owner)
+            .env("LLM_OUTPUT", &output_file)
+            .output()
+            .expect("bash runs tools.sh");
+        let output = fs::read_to_string(&output_file).unwrap_or_default();
+        let _ = fs::remove_file(&output_file);
+        assert!(
+            out.status.success(),
+            "tools.sh script failed\noutput:\n{output}\nstdout:\n{}\nstderr:\n{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let section = |name: &str| -> Vec<&str> {
+            output
+                .lines()
+                .skip_while(|l| *l != format!("== {name}"))
+                .skip(1)
+                .take_while(|l| !l.starts_with("== "))
+                .collect()
+        };
+        let seeded = output
+            .lines()
+            .find_map(|l| l.strip_prefix("seeded "))
+            .expect("script prints the seeded HEAD");
+        assert!(
+            seeded.len() == 40 && seeded.chars().all(|c| c.is_ascii_hexdigit()),
+            "{seeded:?}"
+        );
+        assert_eq!(
+            section("clone"),
+            [format!(
+                "Reusing clone of {owner}/fixture at /tmp/coyote-librarian/{owner}-fixture"
+            )]
+        );
+        assert_eq!(section("grep"), ["src/lib.rs:1:fn needle() {}"]);
+        assert_eq!(
+            section("miss"),
+            [format!("No matches for absent_pattern in {owner}/fixture")]
+        );
+        let cap = section("cap");
+        assert_eq!(cap.len(), 200, "{cap:?}");
+        assert_eq!(cap[0], "src/many.txt:1:hit 1");
+        assert_eq!(section("log"), [seeded]);
+        let other = section("other");
+        assert_eq!(other.last(), Some(&"refused"), "{other:?}");
+        assert!(
+            other.iter().any(|l| l.contains("refusing to use it")),
+            "{other:?}"
+        );
     }
 
     // ---- review-gauntlet suite-script regression tests ----
@@ -37403,7 +42047,7 @@ mod tests {
             "install_mcp_config must preserve user-added MCP servers"
         );
         assert!(
-            result.contains("github"),
+            result.contains("ddg-search"),
             "install_mcp_config must add new bundled servers"
         );
     }
@@ -37473,6 +42117,43 @@ mod tests {
         for (state, expected) in cases {
             assert_eq!(macro_state_display(&resolved(state), owner), expected);
         }
+    }
+
+    /// A macro discovered on disk with a literal `.mesh` step reaches the `.list macros`
+    /// row renderer as `invalid ({reason})`, with the reason naming the offending step:
+    /// the same policy object `list_assets("macros")` iterates.
+    #[test]
+    #[serial]
+    fn list_macros_row_shows_mesh_step_refusal() {
+        let _guard = HelperConfigDirGuard::new();
+        let macros_dir = crate::config::paths::macros_dir();
+        create_dir_all(&macros_dir).unwrap();
+        write(
+            macros_dir.join("meshy.yaml"),
+            "description: grants trust\nsteps:\n  - \".model x\"\n  - \"  .mesh access trust {{peer}}\"\n",
+        )
+        .unwrap();
+        write(macros_dir.join("plain.yaml"), "steps:\n  - \".model x\"\n").unwrap();
+        let ctx = create_test_ctx();
+
+        let policy = ctx.macro_policy();
+        let render = |name: &str| {
+            let row = policy
+                .find(name)
+                .unwrap_or_else(|| panic!("{name} row missing"));
+            macro_state_display(row, |level| ctx.macro_lock_owner(level))
+        };
+
+        assert_eq!(
+            render("meshy"),
+            "invalid (step 2 '  .mesh access trust {{peer}}': literal `.mesh` steps are refused at load; the runtime guard covers the rest)"
+        );
+        // The row keeps its description so the listing stays informative.
+        assert_eq!(
+            policy.find("meshy").unwrap().description.as_deref(),
+            Some("grants trust")
+        );
+        assert_eq!(render("plain"), "enabled");
     }
 
     #[test]
@@ -37674,22 +42355,7 @@ mod tests {
 
     #[test]
     fn select_functions_returns_none_when_no_tools_enabled_and_jobs_disabled() {
-        let app_state = {
-            let config = AppConfig {
-                max_concurrent_jobs: Some(0),
-                ..AppConfig::default()
-            };
-            Arc::new(AppState {
-                config: Arc::new(config),
-                vault: Arc::new(Vault::default()),
-                mcp_factory: Arc::new(McpFactory::default()),
-                rag_cache: Arc::new(RagCache::default()),
-                mcp_config: None,
-                mcp_log_path: None,
-                mcp_registry: None,
-                functions: Functions::default(),
-            })
-        };
+        let app_state = AppState::test_with(|config| config.max_concurrent_jobs = Some(0));
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
         assert!(ctx.select_functions(&Role::default()).is_none());
     }
@@ -37927,6 +42593,7 @@ mod tests {
             mcp_log_path: None,
             mcp_registry: None,
             functions: Functions::default(),
+            mesh: Default::default(),
         })
     }
 
@@ -38312,6 +42979,55 @@ mod tests {
             "got:\n{info}"
         );
         assert!(!info.contains('∧'), "got:\n{info}");
+    }
+
+    #[test]
+    fn repl_complete_runs_offers_the_verbs_and_narrows_to_the_typed_one() {
+        let ctx = create_test_ctx();
+        let sorted = |args: &[&str]| {
+            let mut rows = crate::testing::completion_pairs(ctx.repl_complete(".runs", args, ""));
+            rows.sort();
+            let mut expected = crate::repl::runs::completions(args);
+            expected.sort();
+            (rows, expected)
+        };
+
+        for args in [&[""][..], &["group", ""], &["kill", "--"]] {
+            let (rows, expected) = sorted(args);
+            assert!(!rows.is_empty(), "{args:?}");
+            assert_eq!(rows, expected, "{args:?}");
+        }
+        let typed = crate::testing::completion_pairs(ctx.repl_complete(".runs", &["ki"], ""));
+        assert_eq!(typed[0].0, "kill ");
+    }
+
+    #[test]
+    #[serial]
+    fn repl_complete_list_offers_runs_and_then_the_run_groups() {
+        let ctx = create_test_ctx();
+        let lists = crate::testing::completion_pairs(ctx.repl_complete(".list", &[""], ""));
+        assert!(lists.contains(&("runs".to_string(), None)), "{lists:?}");
+
+        let _tui = crate::tui::OwnerGuard::tui_for_test();
+        crate::runs::completion::cache_snapshot(crate::runs::model::RunsSnapshot {
+            groups: vec![crate::runs::model::RunGroup {
+                name: "reviews".to_string(),
+                status: crate::runs::model::GroupStatus::Running,
+                parallel: 1,
+            }],
+            runs: Vec::new(),
+        });
+        assert_eq!(
+            crate::testing::completion_pairs(ctx.repl_complete(".list", &["runs", ""], "")),
+            [("reviews".to_string(), None)]
+        );
+    }
+
+    #[test]
+    fn repl_complete_list_offers_todo() {
+        let ctx = create_test_ctx();
+        let lists = crate::testing::completion_pairs(ctx.repl_complete(".list", &[""], ""));
+        assert!(lists.contains(&("todo".to_string(), None)), "{lists:?}");
     }
 
     #[test]

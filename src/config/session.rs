@@ -1,6 +1,9 @@
 use super::input::*;
 use super::memory::Truncated;
+use super::notices::NoticeStore;
+use super::run_stats::{merge_by_key, record_by_key};
 use super::todo::TodoList;
+use super::todo_state::TodoState;
 use super::*;
 
 use crate::client::{Message, MessageContent, MessageContentPart, MessageRole, TokenUsage};
@@ -16,8 +19,10 @@ use crate::utils::{image_marker, is_url, sha256};
 
 use anyhow::{Context, Result, bail};
 use fancy_regex::Regex;
+use serde::de::IgnoredAny;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use std::cmp::Reverse;
 use std::collections::HashMap;
 use std::fmt;
 use std::fs::{OpenOptions, read_to_string, remove_file, rename};
@@ -25,6 +30,7 @@ use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 use uuid::Uuid;
 
 static RE_AUTONAME_PREFIX: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\d{8}T\d{6}-").unwrap());
@@ -264,6 +270,18 @@ fn cost_is_zero(v: &f64) -> bool {
     *v == 0.0
 }
 
+fn mint_mesh_instance_id() -> String {
+    uuid::Uuid::new_v4().simple().to_string()
+}
+
+/// What the mesh runtime needs to move the live destination from the original session to its fork.
+#[derive(Debug, Clone)]
+#[must_use = "the mesh runtime must re-key the live destination"]
+pub struct ForkRekey {
+    pub original_instance_id: Option<String>,
+    pub fork_instance_id: String,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum SessionScope {
     #[default]
@@ -347,6 +365,70 @@ pub fn merged_session_names(workspace_dir: &Path, global_dir: &Path) -> Vec<Stri
         .collect();
     names.sort_unstable();
     names
+}
+
+/// A saved session file as its directory lists it, the file left unread.
+#[derive(Debug, Clone)]
+pub struct SavedSessionFile {
+    /// The name `.agent <agent> <session>` resumes it by.
+    pub name: String,
+    pub path: PathBuf,
+    pub modified: Option<SystemTime>,
+}
+
+/// Agent `agent`'s saved sessions in both scopes, as `labeled_session_names`
+/// finds them, newest first. Only directory metadata is read, so a listing
+/// stays quick however large the session files grow.
+pub fn saved_session_files(agent: &str) -> Vec<SavedSessionFile> {
+    let (workspace, global) = session_scope_dirs(Some(agent));
+    let mut files: Vec<SavedSessionFile> = labeled_session_names(&workspace, &global)
+        .into_iter()
+        .map(|(name, scope)| {
+            let dir = match scope {
+                SessionScope::Workspace => &workspace,
+                SessionScope::Global => &global,
+            };
+            let path = dir.join(format!("{name}.yaml"));
+            SavedSessionFile {
+                modified: std::fs::metadata(&path)
+                    .and_then(|meta| meta.modified())
+                    .ok(),
+                name,
+                path,
+            }
+        })
+        .collect();
+    files.sort_by_key(|file| Reverse(file.modified));
+    files
+}
+
+/// What a listing shows of one saved session's contents.
+#[derive(Debug, Default)]
+pub struct SessionSummary {
+    pub messages: usize,
+    pub agent_variables: AgentVariables,
+}
+
+#[derive(Deserialize)]
+struct SessionSummaryFile {
+    #[serde(default)]
+    messages: Vec<IgnoredAny>,
+    #[serde(default)]
+    agent_variables: AgentVariables,
+}
+
+/// The summary of the session file at `path`, `None` when it is not a
+/// regular file or can't be read or parsed.
+pub fn read_session_summary(path: &Path) -> Option<SessionSummary> {
+    if !std::fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let contents = read_to_string(path).ok()?;
+    let file: SessionSummaryFile = serde_yaml::from_str(&contents).ok()?;
+    Some(SessionSummary {
+        messages: file.messages.len(),
+        agent_variables: file.agent_variables,
+    })
 }
 
 /// A session an exit left on disk, named the way the command line resumes
@@ -451,6 +533,8 @@ pub struct Session {
     explicit_variable_keys: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     agent_instructions: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    mesh_instance_id: Option<String>,
 
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     compressed_messages: Vec<Message>,
@@ -461,12 +545,33 @@ pub struct Session {
     data_urls: HashMap<String, String>,
     #[serde(default, skip_serializing_if = "TodoList::is_default")]
     todo_list: TodoList,
+    /// The skills loaded when the session was last saved, in load order, so a
+    /// resume restores the tools they grant. Their instructions are already
+    /// in the history as `skill__load` results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    loaded_skills: Vec<String>,
+    /// Instruction blocks of skills loaded outside a `skill__load` call, by
+    /// skill, that the next user turn carries to the model and into history.
+    /// Saved, so blocks still undelivered at save time reach the model after
+    /// a resume.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    pending_skill_instructions: IndexMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     auto_continue_paused: Option<String>,
+    #[serde(default, skip_serializing_if = "NoticeStore::is_empty")]
+    notifications: NoticeStore,
     #[serde(default, skip_serializing_if = "TokenUsage::is_empty")]
     token_usage: TokenUsage,
     #[serde(default, skip_serializing_if = "cost_is_zero")]
     cost: f64,
+    /// The session's own usage split by model; sums to `token_usage` and
+    /// `cost` for every call recorded since the split was introduced.
+    #[serde(default, skip_serializing_if = "IndexMap::is_empty")]
+    usage_by_model: IndexMap<String, UsageEntry>,
+    /// Usage of the children, graph branches and isolated macros this
+    /// session's runs started, kept apart from its own `token_usage`.
+    #[serde(default, skip_serializing_if = "UsageLedger::is_empty")]
+    descendants: UsageLedger,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     last_run: Option<LastRun>,
     /// Stable identity of the directory this session's child sessions live
@@ -499,6 +604,11 @@ pub struct Session {
     scope: SessionScope,
     #[serde(skip)]
     dirty: bool,
+    /// Changes worth keeping in a file the session already has, but not
+    /// worth a save prompt or a new file: notice reads and dismissals and
+    /// the mesh instance id.
+    #[serde(skip)]
+    incidental_dirty: bool,
     #[serde(skip)]
     save_session_this_time: bool,
     #[serde(skip)]
@@ -548,22 +658,83 @@ impl Session {
         }
     }
 
+    pub fn loaded_skills(&self) -> &[String] {
+        &self.loaded_skills
+    }
+
+    pub fn set_loaded_skills(&mut self, names: Vec<String>) {
+        if self.loaded_skills != names {
+            self.loaded_skills = names;
+            self.dirty = true;
+        }
+    }
+
+    /// Sets the skills loaded while seating the session, which is not a
+    /// change the user made, so the session stays clean.
+    pub(super) fn seat_loaded_skills(&mut self, names: Vec<String>) {
+        self.loaded_skills = names;
+    }
+
+    pub fn queue_skill_instructions(&mut self, name: &str, block: String) {
+        self.seat_skill_instructions(name, block);
+        self.dirty = true;
+    }
+
+    /// Queues instructions while seating the session, which is not a change
+    /// the user made, so the session stays clean.
+    pub(super) fn seat_skill_instructions(&mut self, name: &str, block: String) {
+        self.pending_skill_instructions
+            .insert(name.to_string(), block);
+    }
+
+    /// Takes the queued instructions of `name`, which then travel some other
+    /// way than the next user turn.
+    pub fn take_skill_instructions(&mut self, name: &str) -> Option<String> {
+        self.pending_skill_instructions.shift_remove(name)
+    }
+
+    pub fn retain_skill_instructions(&mut self, keep: impl Fn(&str) -> bool) {
+        self.pending_skill_instructions.retain(|name, _| keep(name));
+    }
+
+    /// Prepends the queued skill instructions to the newest user message.
+    fn carry_skill_instructions(pending: &IndexMap<String, String>, messages: &mut [Message]) {
+        if pending.is_empty() {
+            return;
+        }
+        let Some(message) = messages.iter_mut().rev().find(|message| {
+            message.role == MessageRole::User
+                && !matches!(message.content, MessageContent::ToolCalls(_))
+        }) else {
+            return;
+        };
+        let blocks = pending.values().cloned().collect::<Vec<_>>().join("\n\n");
+        match &mut message.content {
+            MessageContent::Text(text) => *text = format!("{blocks}\n\n{text}"),
+            MessageContent::Array(parts) => {
+                parts.insert(0, MessageContentPart::Text { text: blocks });
+            }
+            MessageContent::ToolCalls(_) => {}
+        }
+    }
+
     pub fn new_from_ctx(ctx: &RequestContext, app: &AppConfig, name: &str) -> Result<Self> {
         // The user's MCP additions are kept apart in `mcp_server_additions`,
         // so the `enabled_mcp_servers` snapshot holds only the agent's own.
         let role = ctx.base_role_before_mcp_additions(app);
         let mut session = Self {
             name: name.to_string(),
-            save_session: app.save_session,
-            todo_list: ctx.todo_list.clone(),
-            auto_continue_paused: ctx.auto_continue_paused.clone(),
+            todo_list: ctx.todo().list().clone(),
+            auto_continue_paused: ctx.todo().paused().map(str::to_string),
+            notifications: ctx.notices.clone(),
             ..Default::default()
         };
         session.set_role(role);
         // Undo set_role's dirtying, but stay dirty when carrying in-flight
         // todo/pause state: `Session::exit` only saves dirty sessions, and a
         // create-then-exit must not destroy the sole copy of that state.
-        session.dirty = !ctx.todo_list.is_default() || ctx.auto_continue_paused.is_some();
+        // Notices alone never make a session worth saving.
+        session.dirty = ctx.todo().has_saved_state();
         Ok(session)
     }
 
@@ -667,6 +838,12 @@ impl Session {
         &self.compressed_messages
     }
 
+    /// The system prompt compression carried into the recap message, captured at the
+    /// first compression; `None` before any.
+    pub fn compressed_system_prompt(&self) -> Option<&str> {
+        self.compressed_system_prompt.as_deref()
+    }
+
     pub fn todo_list(&self) -> &TodoList {
         &self.todo_list
     }
@@ -675,15 +852,28 @@ impl Session {
         self.auto_continue_paused.as_deref()
     }
 
-    pub fn sync_todo_state(&mut self, todo_list: &TodoList, auto_continue_paused: Option<&str>) {
-        if self.todo_list == *todo_list
-            && self.auto_continue_paused.as_deref() == auto_continue_paused
-        {
+    pub fn saved_todo_state(&self) -> TodoState {
+        TodoState::from_saved(self.todo_list.clone(), self.auto_continue_paused.clone())
+    }
+
+    pub fn sync_todo_state(&mut self, todo: &TodoState) {
+        if self.todo_list() == todo.list() && self.auto_continue_paused() == todo.paused() {
             return;
         }
-        self.todo_list = todo_list.clone();
-        self.auto_continue_paused = auto_continue_paused.map(str::to_string);
+        self.todo_list = todo.list().clone();
+        self.auto_continue_paused = todo.paused().map(str::to_string);
         self.dirty = true;
+    }
+
+    pub fn notices(&self) -> &NoticeStore {
+        &self.notifications
+    }
+
+    /// Leaves the session's dirty flags alone; the caller marks it
+    /// incidentally dirty for a read or dismiss, and not at all for a
+    /// notice that only arrived.
+    pub fn sync_notices(&mut self, notices: &NoticeStore) {
+        self.notifications = notices.clone();
     }
 
     pub fn name(&self) -> &str {
@@ -726,6 +916,73 @@ impl Session {
         self.role_name.as_deref()
     }
 
+    pub fn mesh_instance_id(&self) -> Option<&str> {
+        self.mesh_instance_id.as_deref()
+    }
+
+    /// The id this session's mesh destination is derived from, minted lazily. Sessions that
+    /// never join the mesh and were never forked carry none; `fork` is the other minting path.
+    pub fn ensure_mesh_instance_id(&mut self) -> &str {
+        if self.mesh_instance_id.is_none() {
+            self.incidental_dirty = true;
+        }
+        self.mesh_instance_id
+            .get_or_insert_with(mint_mesh_instance_id)
+    }
+
+    /// Replaces the mesh instance id so this session stops sharing a destination with
+    /// another process that still holds the old one. `.mesh on --fresh` calls this on a
+    /// trial clone and copies only the id back, relying on `MeshRuntime::start` touching
+    /// nothing but `mesh_instance_id` on that clone.
+    pub fn remint_mesh_instance_id(&mut self) -> &str {
+        self.incidental_dirty = true;
+        self.mesh_instance_id.insert(mint_mesh_instance_id())
+    }
+
+    /// Adopts an id minted on a trial copy of this session once the mesh start it was
+    /// minted for succeeded, so a refused start leaves the live session untouched. This
+    /// is the only field carried back from the trial; see `remint_mesh_instance_id`.
+    pub fn set_mesh_instance_id(&mut self, id: String) {
+        debug_assert!(Session::is_valid_mesh_instance_id(&id));
+        if self.mesh_instance_id.as_deref() == Some(id.as_str()) {
+            return;
+        }
+        self.incidental_dirty = true;
+        self.mesh_instance_id = Some(id);
+    }
+
+    /// Whether `id` has the shape `mint_mesh_instance_id` produces: 32 lowercase hex chars.
+    /// Consumers that build filesystem paths from the id check this before touching disk.
+    pub fn is_valid_mesh_instance_id(id: &str) -> bool {
+        id.len() == 32
+            && id
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }
+
+    /// Copies this session into a new lineage named `fork_name`: the autoname is dropped and
+    /// the fork always gets its own mesh instance id, even when this session never used the
+    /// mesh. The fork is unsaved and dirty so it cannot be flushed over the original's file.
+    /// The returned `ForkRekey` tells the mesh runtime which destination moves where.
+    pub fn fork(&self, fork_name: String) -> (Session, ForkRekey) {
+        let mut fork = self.clone();
+        fork.set_name(fork_name);
+        fork.clear_autoname();
+        // A fork is a session of its own, not the old one renamed.
+        fork.new_instance();
+        fork.path = None;
+        fork.dirty = true;
+        let fork_instance_id = mint_mesh_instance_id();
+        fork.mesh_instance_id = Some(fork_instance_id.clone());
+        (
+            fork,
+            ForkRekey {
+                original_instance_id: self.mesh_instance_id().map(str::to_string),
+                fork_instance_id,
+            },
+        )
+    }
+
     /// Hooks of the role this session holds. `set_role` snapshots them
     /// because only the frontmatter-stripped role prompt is persisted;
     /// `load_from_ctx` restores them by re-reading the role file on resume.
@@ -741,6 +998,15 @@ impl Session {
         self.dirty = true;
     }
 
+    #[cfg(test)]
+    pub(crate) fn incidental_dirty(&self) -> bool {
+        self.incidental_dirty
+    }
+
+    pub fn mark_incidental_dirty(&mut self) {
+        self.incidental_dirty = true;
+    }
+
     pub fn save_session(&self) -> Option<bool> {
         self.save_session
     }
@@ -751,6 +1017,13 @@ impl Session {
         } else {
             self.save_session()
         }
+    }
+
+    /// The setting that governs this session: its own, or `app_default`
+    /// (the config's `save_session`) when it has none. The fallback is never
+    /// written back, so a file without the key keeps following the config.
+    pub fn resolved_save_session(&self, app_default: Option<bool>) -> Option<bool> {
+        self.effective_save_session().or(app_default)
     }
 
     pub fn tokens(&self) -> usize {
@@ -779,6 +1052,50 @@ impl Session {
 
     pub fn accumulate_cost(&mut self, cost: f64) {
         self.cost += cost;
+        self.dirty = true;
+    }
+
+    /// Records one call's usage against the session's totals and its
+    /// model's share of them.
+    pub fn accumulate_model_usage(
+        &mut self,
+        model_id: &str,
+        usage: &TokenUsage,
+        cost: Option<f64>,
+    ) {
+        self.accumulate_token_usage(usage);
+        if let Some(cost) = cost {
+            self.accumulate_cost(cost);
+        }
+        record_by_key(&mut self.usage_by_model, model_id, usage, cost);
+    }
+
+    pub fn usage_by_model(&self) -> &IndexMap<String, UsageEntry> {
+        &self.usage_by_model
+    }
+
+    /// Adds usage recorded elsewhere, by model, to the session's own totals.
+    pub fn absorb_own_usage(&mut self, by_model: IndexMap<String, UsageEntry>) {
+        if by_model.is_empty() {
+            return;
+        }
+        for entry in by_model.values() {
+            self.token_usage.accumulate(&entry.tokens);
+            self.cost += entry.cost_usd;
+        }
+        merge_by_key(&mut self.usage_by_model, &by_model);
+        self.dirty = true;
+    }
+
+    pub fn descendants(&self) -> &UsageLedger {
+        &self.descendants
+    }
+
+    pub fn absorb_descendants(&mut self, ledger: UsageLedger) {
+        if ledger.is_empty() {
+            return;
+        }
+        self.descendants.merge(&ledger);
         self.dirty = true;
     }
 
@@ -1225,6 +1542,7 @@ impl Session {
         &self.chat_agent_instructions
     }
 
+    /// `None` makes the session follow the config's `save_session`.
     pub fn set_save_session(&mut self, value: Option<bool>) {
         if self.save_session != value {
             self.save_session = value;
@@ -1507,6 +1825,14 @@ impl Session {
         }
     }
 
+    /// Stops further autoname attempts for this session in this process, so a
+    /// failing naming call is not retried on every turn.
+    pub fn mark_autoname_failed(&mut self) {
+        if let Some(v) = self.autoname.as_mut() {
+            v.failed = true;
+        }
+    }
+
     pub fn chat_history_for_autonaming(&self) -> Option<String> {
         self.autoname.as_ref().and_then(|v| v.chat_history.clone())
     }
@@ -1526,14 +1852,19 @@ impl Session {
     /// Saves the session the way the user or `save_session` decides and
     /// returns the name `coyote -s` resumes it by, when it ends up on disk.
     /// `None` when the save was declined, never written, or skipped.
+    /// `save_default` is the config's `save_session`, followed when the
+    /// session has no setting of its own. Incidental changes alone never
+    /// prompt and never create a file: they only reach a file the session
+    /// already has.
     pub fn exit(
         &mut self,
         session_dir: &Path,
+        save_default: Option<bool>,
         is_repl: bool,
         prompter: &dyn Prompter,
         origin: Origin,
     ) -> Result<Option<String>> {
-        let save_session = self.effective_save_session();
+        let save_session = self.resolved_save_session(save_default);
         // Unsaved changes under `save_session: false` mean the file on disk,
         // if any, is not what this exit leaves behind.
         if self.dirty && save_session == Some(false) {
@@ -1571,6 +1902,16 @@ impl Session {
             }
             let session_path = save_dir.join(format!("{session_name}.yaml"));
             self.save(&session_name, &session_path, is_repl)?;
+        } else if self.incidental_dirty
+            && save_session != Some(false)
+            && let Some(path) = self.path.clone()
+        {
+            let name = self.name.clone();
+            self.save(
+                &name,
+                Path::new(&path),
+                is_repl && save_session == Some(true),
+            )?;
         } else if is_repl
             && save_session == Some(true)
             && let Some(path) = &self.path
@@ -1690,12 +2031,13 @@ impl Session {
         }
 
         self.dirty = false;
+        self.incidental_dirty = false;
 
         Ok(())
     }
 
     pub fn flush(&mut self) -> Result<()> {
-        if !self.dirty {
+        if !self.dirty && !self.incidental_dirty {
             return Ok(());
         }
 
@@ -1731,8 +2073,12 @@ impl Session {
                 *text = output.to_string();
             }
         } else {
+            let first_new = self.messages.len();
             if self.messages.is_empty() {
-                if self.name == TEMP_SESSION_NAME && self.save_session == Some(true) {
+                // Recorded for every temp session:
+                // `RequestContext::maybe_autoname_session` names it only when
+                // the setting resolved against the config is true.
+                if self.name == TEMP_SESSION_NAME {
                     let raw_input = input.raw_without_image_slots();
                     let chat_history = format!("USER: {raw_input}\nASSISTANT: {output}\n");
                     self.autoname = Some(AutoName::new_from_chat_history(chat_history));
@@ -1742,6 +2088,11 @@ impl Session {
                 self.messages
                     .push(Message::new(MessageRole::User, input.message_content()));
             }
+            Self::carry_skill_instructions(
+                &self.pending_skill_instructions,
+                &mut self.messages[first_new..],
+            );
+            self.pending_skill_instructions.clear();
             self.data_urls.extend(input.data_urls());
             if let Some(tool_calls) = input.tool_calls() {
                 self.messages.push(Message::new(
@@ -1841,6 +2192,8 @@ impl Session {
         }
         let result = &mut calls.tool_results[result];
         let sent = std::mem::take(&mut result.user_messages);
+        result.forced_reply = None;
+        result.unanswered_user_messages.clear();
         let images = std::mem::take(&mut result.user_message_images);
         let user_images = std::mem::take(&mut result.user_images).len();
         let kept = result.attachments.len().saturating_sub(user_images);
@@ -1888,6 +2241,7 @@ impl Session {
         if need_add_msg {
             messages.push(Message::new(MessageRole::User, input.message_content()));
         }
+        Self::carry_skill_instructions(&self.pending_skill_instructions, &mut messages);
         messages
     }
 
@@ -2138,6 +2492,7 @@ impl RoleLike for Session {
 #[derive(Debug, Clone, Default)]
 struct AutoName {
     naming: bool,
+    failed: bool,
     chat_history: Option<String>,
     name: Option<String>,
 }
@@ -2156,7 +2511,7 @@ impl AutoName {
         }
     }
     pub fn need(&self) -> bool {
-        !self.naming && self.chat_history.is_some() && self.name.is_none()
+        !self.naming && !self.failed && self.chat_history.is_some() && self.name.is_none()
     }
 }
 
@@ -2200,7 +2555,7 @@ mod tests {
     use crate::config::{AppConfig, AppState, RequestContext, WorkingMode};
     use crate::function::{Functions, ImageAttachment, ToolCall, ToolResult};
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
-    use crate::supervisor::notification::MID_TURN_REPLY_RULE;
+    use crate::supervisor::notification::{FORCED_REPLY_RESUME_TEXT, MID_TURN_REPLY_RULE};
     use serial_test::serial;
     use std::sync::Arc;
 
@@ -2360,6 +2715,26 @@ mod tests {
                 .iter()
                 .any(|line| line.starts_with("compression_keep_last") && line.ends_with('3'))
         );
+    }
+
+    #[test]
+    fn session_loaded_skills_survive_yaml_round_trip_and_are_omitted_when_empty() {
+        let session: Session = serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
+        assert!(session.loaded_skills().is_empty());
+        assert!(
+            !serde_yaml::to_string(&session)
+                .unwrap()
+                .contains("loaded_skills")
+        );
+
+        let mut session = Session::default();
+        session.set_loaded_skills(vec!["alpha".to_string(), "beta".to_string()]);
+        assert!(session.dirty);
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.loaded_skills(), ["alpha", "beta"]);
     }
 
     #[test]
@@ -2664,6 +3039,155 @@ mod tests {
     }
 
     #[test]
+    fn session_without_mesh_instance_id_loads_and_mints_on_first_use() {
+        let mut session: Session =
+            serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
+        assert_eq!(session.mesh_instance_id(), None);
+        assert!(!session.dirty());
+
+        let minted = session.ensure_mesh_instance_id().to_string();
+
+        assert_eq!(minted.len(), 32);
+        assert!(minted.chars().all(|c| c.is_ascii_hexdigit()));
+        assert_eq!(session.mesh_instance_id(), Some(minted.as_str()));
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
+
+        session.incidental_dirty = false;
+        assert_eq!(
+            session.ensure_mesh_instance_id(),
+            minted,
+            "a second call must return the same id"
+        );
+        assert!(
+            !session.incidental_dirty(),
+            "returning an existing id must not dirty"
+        );
+    }
+
+    #[test]
+    fn remint_mesh_instance_id_changes_the_id_and_dirties_incidentally() {
+        let mut session = Session::default();
+        let first = session.ensure_mesh_instance_id().to_string();
+        session.incidental_dirty = false;
+
+        let second = session.remint_mesh_instance_id().to_string();
+
+        assert_ne!(first, second);
+        assert!(Session::is_valid_mesh_instance_id(&second));
+        assert_eq!(session.mesh_instance_id(), Some(second.as_str()));
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
+    }
+
+    #[test]
+    fn set_mesh_instance_id_adopts_a_new_id_and_dirties_only_on_change() {
+        let mut session = Session::default();
+        let first = session.ensure_mesh_instance_id().to_string();
+        session.incidental_dirty = false;
+
+        session.set_mesh_instance_id(first.clone());
+        assert_eq!(session.mesh_instance_id(), Some(first.as_str()));
+        assert!(!session.incidental_dirty());
+
+        let mut trial = session.clone();
+        let second = trial.remint_mesh_instance_id().to_string();
+        session.set_mesh_instance_id(second.clone());
+        assert_eq!(session.mesh_instance_id(), Some(second.as_str()));
+        assert_ne!(first, second);
+        assert!(session.incidental_dirty());
+        assert!(!session.dirty());
+    }
+
+    #[test]
+    fn session_mesh_instance_id_survives_yaml_round_trip() {
+        let mut session = Session::default();
+        let minted = session.ensure_mesh_instance_id().to_string();
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.mesh_instance_id(), Some(minted.as_str()));
+    }
+
+    #[test]
+    fn session_none_mesh_instance_id_is_not_serialized() {
+        let yaml = serde_yaml::to_string(&Session::default()).unwrap();
+        assert!(!yaml.contains("mesh_instance_id"), "{yaml}");
+    }
+
+    #[test]
+    fn session_fork_mints_fresh_id_and_reports_original() {
+        let mut original = Session::default();
+        original.set_name("orig".to_string());
+        original.set_autoname("topic");
+        let original_id = original.ensure_mesh_instance_id().to_string();
+
+        let (fork, rekey) = original.fork("orig-fork-1".to_string());
+
+        assert_eq!(fork.name(), "orig-fork-1");
+        assert_eq!(fork.autoname(), None);
+        assert_ne!(fork.mesh_instance_id(), Some(original_id.as_str()));
+        assert_eq!(
+            rekey.original_instance_id.as_deref(),
+            Some(original_id.as_str())
+        );
+        assert_eq!(
+            Some(rekey.fork_instance_id.as_str()),
+            fork.mesh_instance_id()
+        );
+        assert!(
+            fork.dirty(),
+            "an unsaved fork must be dirty or flush skips it"
+        );
+        assert_eq!(
+            fork.path, None,
+            "the fork must not inherit the original's file path"
+        );
+        assert_eq!(original.mesh_instance_id(), Some(original_id.as_str()));
+        assert_eq!(original.autoname(), Some("topic"));
+    }
+
+    #[test]
+    fn session_fork_of_session_without_id_still_mints() {
+        let original = Session::default();
+
+        let (fork, rekey) = original.fork("fork".to_string());
+
+        assert_eq!(rekey.original_instance_id, None);
+        assert_eq!(
+            Some(rekey.fork_instance_id.as_str()),
+            fork.mesh_instance_id()
+        );
+    }
+
+    #[test]
+    fn mesh_instance_id_validator_accepts_minted_ids_and_rejects_others() {
+        assert!(Session::is_valid_mesh_instance_id(&mint_mesh_instance_id()));
+        assert!(Session::is_valid_mesh_instance_id(
+            "0123456789abcdef0123456789abcdef"
+        ));
+
+        assert!(!Session::is_valid_mesh_instance_id(""));
+        assert!(!Session::is_valid_mesh_instance_id("../../escape"));
+        assert!(!Session::is_valid_mesh_instance_id(
+            "0123456789ABCDEF0123456789ABCDEF"
+        ));
+        assert!(!Session::is_valid_mesh_instance_id(
+            "0123456789abcdef0123456789abcde"
+        ));
+        assert!(!Session::is_valid_mesh_instance_id(
+            "0123456789abcdef0123456789abcdef0"
+        ));
+        assert!(!Session::is_valid_mesh_instance_id(
+            "0123456789abcdef0123456789abcdeg"
+        ));
+        assert!(!Session::is_valid_mesh_instance_id(
+            &uuid::Uuid::new_v4().hyphenated().to_string()
+        ));
+    }
+
+    #[test]
     fn session_token_usage_accumulates_and_survives_yaml_round_trip() {
         let mut session = Session::default();
         assert!(session.token_usage().is_empty());
@@ -2673,12 +3197,14 @@ mod tests {
             output_tokens: Some(10),
             cache_creation_input_tokens: Some(50),
             cache_read_input_tokens: None,
+            cache_creation_1h_input_tokens: Some(20),
         });
         session.accumulate_token_usage(&TokenUsage {
             input_tokens: Some(1),
             output_tokens: None,
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(90),
+            cache_creation_1h_input_tokens: None,
         });
         assert!(session.dirty());
         assert_eq!(session.token_usage().input_tokens, Some(101));
@@ -2690,6 +3216,10 @@ mod tests {
         let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
         assert_eq!(reloaded.token_usage().input_tokens, Some(101));
         assert_eq!(reloaded.token_usage().cache_read_input_tokens, Some(90));
+        assert_eq!(
+            reloaded.token_usage().cache_creation_1h_input_tokens,
+            Some(20)
+        );
     }
 
     #[test]
@@ -2791,6 +3321,57 @@ mod tests {
         let session = Session::default();
         let yaml = serde_yaml::to_string(&session).unwrap();
         assert!(!yaml.contains("cost"));
+    }
+
+    #[test]
+    fn session_usage_by_model_and_descendants_round_trip() {
+        let mut session = Session::default();
+        let usage = TokenUsage {
+            input_tokens: Some(10),
+            output_tokens: Some(5),
+            cache_read_input_tokens: Some(90),
+            ..Default::default()
+        };
+        session.accumulate_model_usage("claude:sonnet", &usage, Some(0.25));
+        session.accumulate_model_usage("claude:haiku", &usage, Some(0.5));
+        session.accumulate_model_usage("claude:haiku", &usage, None);
+        let mut ledger = UsageLedger::default();
+        ledger.record("explore", "claude:haiku", &usage, Some(0.125));
+        session.absorb_descendants(ledger);
+
+        let mut by_model_total = UsageEntry::default();
+        for entry in session.usage_by_model().values() {
+            by_model_total.merge(entry);
+        }
+        assert_eq!(&by_model_total.tokens, session.token_usage());
+        assert!((by_model_total.cost_usd - session.cost()).abs() < 1e-12);
+        assert_eq!(by_model_total.calls, 3);
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+        assert_eq!(reloaded.usage_by_model(), session.usage_by_model());
+        assert_eq!(reloaded.descendants(), session.descendants());
+        assert!((reloaded.cost() - 0.75).abs() < 1e-12);
+    }
+
+    #[test]
+    fn session_legacy_file_without_usage_splits_loads() {
+        let yaml = "model: ''\nmessages: []\ntoken_usage:\n  input_tokens: 10\n  output_tokens: 5\n  cache_creation_input_tokens: null\n  cache_read_input_tokens: null\ncost: 0.5\n";
+        let session: Session = serde_yaml::from_str(yaml).unwrap();
+        assert_eq!(session.token_usage().input_tokens, Some(10));
+        assert!((session.cost() - 0.5).abs() < 1e-12);
+        assert!(session.usage_by_model().is_empty());
+        assert!(session.descendants().is_empty());
+    }
+
+    #[test]
+    fn session_empty_usage_splits_are_not_serialized() {
+        let mut session = Session::default();
+        session.absorb_descendants(UsageLedger::default());
+        assert!(!session.dirty());
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        assert!(!yaml.contains("usage_by_model"));
+        assert!(!yaml.contains("descendants"));
     }
 
     fn sample_last_run(prompt: &str) -> LastRun {
@@ -3299,6 +3880,55 @@ last_run:
         assert_no_reply_rule(&calls.tool_results);
     }
 
+    #[test]
+    fn undo_after_a_forced_reply_drops_the_reply_and_the_later_rounds() {
+        let mut session = Session::default();
+        session.messages.push(text(MessageRole::User, "go"));
+        let mut asked = round_with(
+            "read",
+            json!({
+                "output": "ok",
+                "system_notifications": [mid_turn("status?")],
+                "notification_instruction": "read it",
+            }),
+            &["status?"],
+        );
+        asked.forced_reply = Some("Working on it.".into());
+        asked.unanswered_user_messages = vec!["earlier".into()];
+        let mut calls =
+            MessageContentToolCalls::new(vec![round("list", json!("files"))], String::new());
+        calls.merge(vec![asked], String::new());
+        calls.merge(vec![round("test", json!("passed"))], String::new());
+        session.messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(calls),
+        ));
+        session.messages.push(text(MessageRole::Assistant, "done"));
+        let saved = serde_yaml::to_string(&session.messages).unwrap();
+        assert!(saved.contains("Working on it."));
+        assert!(!saved.contains(FORCED_REPLY_RESUME_TEXT));
+
+        assert_eq!(undo_text(&mut session).as_deref(), Some("status?"));
+
+        let [_, tool, closing] = &session.messages[..] else {
+            panic!("{:?}", session.messages);
+        };
+        let MessageContent::ToolCalls(calls) = &tool.content else {
+            panic!("{tool:?}");
+        };
+        let names: Vec<&str> = calls
+            .tool_results
+            .iter()
+            .map(|r| r.call.name.as_str())
+            .collect();
+        assert_eq!(names, ["list", "read"]);
+        let read = &calls.tool_results[1];
+        assert!(read.forced_reply.is_none());
+        assert!(read.unanswered_user_messages.is_empty());
+        assert!(read.user_turn_text().is_none());
+        assert_eq!(closing.content.to_text(), TURN_INTERRUPTED_TEXT);
+    }
+
     fn assert_no_reply_rule(results: &[ToolResult]) {
         for result in results {
             assert!(
@@ -3756,6 +4386,7 @@ last_run:
             output_tokens: Some(7),
             cache_creation_input_tokens: None,
             cache_read_input_tokens: Some(3),
+            cache_creation_1h_input_tokens: None,
         });
         let exported = session.export(None).unwrap();
         assert!(exported.contains("scope: workspace"));
@@ -4274,6 +4905,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4323,6 +4955,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 false,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4342,7 +4975,7 @@ last_run:
         let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
 
         let name = session
-            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
             .unwrap();
 
         assert_eq!(name, None);
@@ -4374,7 +5007,7 @@ last_run:
             node: None,
         };
         let name = session
-            .exit(&sessions_dir, true, &prompter, origin.clone())
+            .exit(&sessions_dir, None, true, &prompter, origin.clone())
             .unwrap();
 
         assert_eq!(name.as_deref(), Some("my-sess-9z"));
@@ -4405,6 +5038,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4422,6 +5056,7 @@ last_run:
         let again = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4442,6 +5077,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4464,6 +5100,7 @@ last_run:
         let saved = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4476,6 +5113,7 @@ last_run:
         let name = session
             .exit(
                 &sessions_dir,
+                None,
                 true,
                 &ScriptedPrompter::refusing(),
                 Origin::detached(),
@@ -4495,12 +5133,267 @@ last_run:
             ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true), PromptAnswer::Cancelled]);
 
         let err = session
-            .exit(&sessions_dir, true, &prompter, Origin::detached())
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
             .unwrap_err();
 
         assert_eq!(err.to_string(), "Operation was canceled by the user");
         assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// A session saved to `notes.yaml` without a `save_session` of its own,
+    /// then given a message the exit has to decide about.
+    fn changed_session_saved_without_a_setting(sessions_dir: &Path) -> (Session, PathBuf) {
+        let destination = sessions_dir.join("notes.yaml");
+        let mut session = Session::default();
+        session.save("notes", &destination, false).unwrap();
+        session.messages.push(Message::new(
+            MessageRole::User,
+            MessageContent::Text("since the save".to_string()),
+        ));
+        session.mark_dirty();
+        assert_eq!(session.effective_save_session(), None);
+        (session, destination)
+    }
+
+    #[test]
+    #[serial]
+    fn exit_without_a_setting_of_its_own_follows_the_config() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-config-default");
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(true),
+                true,
+                &prompter,
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&destination).unwrap();
+        assert!(saved.contains("since the save"), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        assert_eq!(session.save_session(), None);
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let before = read_to_string(&destination).unwrap();
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(false),
+                true,
+                &prompter,
+                Origin::detached(),
+            )
+            .unwrap();
+        assert_eq!(name, None);
+        assert!(prompter.requests().is_empty());
+        assert_eq!(read_to_string(&destination).unwrap(), before);
+
+        let (mut session, destination) = changed_session_saved_without_a_setting(&sessions_dir);
+        let before = read_to_string(&destination).unwrap();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+        assert_eq!(name, None);
+        let questions: Vec<String> = prompter
+            .requests()
+            .into_iter()
+            .map(|req| req.question)
+            .collect();
+        assert_eq!(questions, vec!["Save session?"]);
+        assert_eq!(read_to_string(&destination).unwrap(), before);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_with_only_a_new_mesh_id_never_prompts() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-only");
+        for adopt in [false, true] {
+            let mut session = Session::default();
+            session.set_name(TEMP_SESSION_NAME.to_string());
+            if adopt {
+                let id = session.clone().remint_mesh_instance_id().to_string();
+                session.set_mesh_instance_id(id);
+            } else {
+                session.ensure_mesh_instance_id();
+            }
+            let prompter = ScriptedPrompter::refusing();
+
+            let name = session
+                .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+                .unwrap();
+
+            assert_eq!(name, None);
+            assert!(prompter.requests().is_empty());
+            assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn an_autosaving_temp_session_with_only_a_minted_mesh_id_writes_no_file() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-temp");
+        let mut session = Session::default();
+        session.set_name(TEMP_SESSION_NAME.to_string());
+        session.ensure_mesh_instance_id();
+
+        let name = session
+            .exit(
+                &sessions_dir,
+                Some(true),
+                true,
+                &ScriptedPrompter::refusing(),
+                Origin::detached(),
+            )
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert!(!sessions_dir.join(AUTONAME_PLACEHOLDER).exists());
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_saved_sessions_mesh_id_reaches_its_file_on_flush_and_exit() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-saved");
+        let destination = sessions_dir.join("notes.yaml");
+        let mut session = Session::default();
+        session.save("notes", &destination, false).unwrap();
+
+        let minted = session.ensure_mesh_instance_id().to_string();
+        session.flush().unwrap();
+        assert!(read_to_string(&destination).unwrap().contains(&minted));
+
+        let replaced = session.clone().remint_mesh_instance_id().to_string();
+        session.set_mesh_instance_id(replaced.clone());
+        let prompter = ScriptedPrompter::refusing();
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name.as_deref(), Some("notes"));
+        assert!(prompter.requests().is_empty());
+        let saved = read_to_string(&destination).unwrap();
+        assert!(saved.contains(&replaced), "{saved}");
+        assert!(!saved.contains("save_session"), "{saved}");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn a_real_change_beside_a_new_mesh_id_still_asks() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-mesh-id-and-change");
+        let mut session = dirty_unsaved_session();
+        session.ensure_mesh_instance_id();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+        let name = session
+            .exit(&sessions_dir, None, true, &prompter, Origin::detached())
+            .unwrap();
+
+        assert_eq!(name, None);
+        assert_eq!(prompter.requests().len(), 1);
+        assert!(std::fs::read_dir(&sessions_dir).unwrap().next().is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn exit_with_only_incidental_changes_under_save_session_false_leaves_the_file_alone() {
+        let (dir, sessions_dir) = unique_sessions_dir("exit-incidental-off");
+        for own_setting in [true, false] {
+            let destination = sessions_dir.join("notes.yaml");
+            let mut session = Session::default();
+            if own_setting {
+                session.set_save_session(Some(false));
+            }
+            session.save("notes", &destination, false).unwrap();
+            let before = std::fs::read(&destination).unwrap();
+            session.ensure_mesh_instance_id();
+            assert!(session.incidental_dirty());
+            assert!(!session.dirty());
+            let save_default = (!own_setting).then_some(false);
+            let prompter = ScriptedPrompter::refusing();
+
+            session
+                .exit(
+                    &sessions_dir,
+                    save_default,
+                    true,
+                    &prompter,
+                    Origin::detached(),
+                )
+                .unwrap();
+
+            assert!(prompter.requests().is_empty(), "own setting {own_setting}");
+            assert_eq!(
+                std::fs::read(&destination).unwrap(),
+                before,
+                "own setting {own_setting}"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn saving_clears_both_dirty_flags_so_a_second_flush_writes_nothing() {
+        let (dir, sessions_dir) = unique_sessions_dir("save-clears-flags");
+        let destination = sessions_dir.join("notes.yaml");
+        for via_flush in [false, true] {
+            let mut session = Session::default();
+            session.save("notes", &destination, false).unwrap();
+            session.mark_dirty();
+            let minted = session.ensure_mesh_instance_id().to_string();
+            assert!(session.dirty());
+            assert!(session.incidental_dirty());
+
+            if via_flush {
+                session.flush().unwrap();
+            } else {
+                session.save("notes", &destination, false).unwrap();
+            }
+
+            assert!(!session.dirty(), "via flush {via_flush}");
+            assert!(!session.incidental_dirty(), "via flush {via_flush}");
+            assert!(read_to_string(&destination).unwrap().contains(&minted));
+            let saves_before = Session::save_temp_seq();
+            session.flush().unwrap();
+            assert_eq!(
+                Session::save_temp_seq(),
+                saves_before,
+                "a clean flush must not write (via flush {via_flush})"
+            );
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    #[serial]
+    fn flush_with_only_incidental_changes_and_no_file_writes_nothing() {
+        let mut session = Session::default();
+        session.ensure_mesh_instance_id();
+        assert!(session.path().is_none());
+        let saves_before = Session::save_temp_seq();
+
+        session.flush().unwrap();
+
+        assert_eq!(Session::save_temp_seq(), saves_before);
+        assert!(session.path().is_none());
+        assert!(
+            session.incidental_dirty(),
+            "the change waits for a file to be given"
+        );
     }
 
     #[test]
@@ -4686,10 +5579,13 @@ last_run:
     fn session_todo_state_survives_yaml_round_trip() {
         let mut session = Session::default();
         let mut todo_list = TodoList::new("Ship feature");
-        todo_list.add("Write code");
-        todo_list.add("Write tests");
-        todo_list.mark_done(1);
-        session.sync_todo_state(&todo_list, Some("Which database should tests target?"));
+        todo_list.add("Write code", None).unwrap();
+        todo_list.add("Write tests", None).unwrap();
+        todo_list.mark_done(1).unwrap();
+        session.sync_todo_state(&TodoState::from_saved(
+            todo_list.clone(),
+            Some("Which database should tests target?".into()),
+        ));
         assert!(session.dirty());
 
         let yaml = serde_yaml::to_string(&session).unwrap();
@@ -4700,6 +5596,56 @@ last_run:
             reloaded.auto_continue_paused.as_deref(),
             Some("Which database should tests target?")
         );
+        let list_yaml = serde_yaml::to_string(&reloaded.todo_list).unwrap();
+        assert!(!list_yaml.contains("parent"), "{list_yaml}");
+        assert!(!list_yaml.contains("removed"), "{list_yaml}");
+    }
+
+    #[test]
+    fn session_todo_list_without_parent_or_removed_keys_loads() {
+        let yaml = "model: provider:test\nmessages: []\ntodo_list:\n  goal: Ship feature\n  todos:\n  - id: 1\n    desc: Write code\n    done: true\n  - id: 2\n    desc: Write tests\n    done: false\n";
+
+        let session: Session = serde_yaml::from_str(yaml).unwrap();
+
+        let todos = &session.todo_list.todos;
+        assert_eq!(todos.len(), 2);
+        assert!(
+            todos
+                .iter()
+                .all(|t| t.parent.is_none() && t.removed.is_none())
+        );
+        assert!(todos[0].done);
+        assert_eq!(
+            session.todo_list.render_for_model().lines().nth(1),
+            Some("Progress: 1/2 completed")
+        );
+    }
+
+    #[test]
+    fn session_nested_todo_list_with_a_removed_subtree_survives_yaml_round_trip() {
+        let mut session = Session::default();
+        let mut todo_list = TodoList::new("Ship feature");
+        todo_list.add("Write code", None).unwrap();
+        todo_list.add("Parser", Some(1)).unwrap();
+        todo_list.add("Old approach", None).unwrap();
+        todo_list.add("Prototype", Some(3)).unwrap();
+        todo_list.remove(3, "switched designs").unwrap();
+        session.sync_todo_state(&TodoState::from_saved(todo_list.clone(), None));
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.todo_list, todo_list);
+        assert!(yaml.contains("parent: 1"), "{yaml}");
+        assert!(yaml.contains("removed_with: 3"), "{yaml}");
+        assert_eq!(
+            reloaded.todo_list.todos[3]
+                .removed
+                .as_ref()
+                .unwrap()
+                .removed_with,
+            Some(3)
+        );
     }
 
     #[test]
@@ -4707,7 +5653,7 @@ last_run:
         // `todo__init` sets a goal before any items exist; the serde skip
         // predicate must not treat that as an empty list.
         let mut session = Session::default();
-        session.sync_todo_state(&TodoList::new("Ship feature"), None);
+        session.sync_todo_state(&TodoState::from_saved(TodoList::new("Ship feature"), None));
         assert!(session.dirty());
 
         let yaml = serde_yaml::to_string(&session).unwrap();
@@ -4727,6 +5673,45 @@ last_run:
         let yaml = serde_yaml::to_string(&session).unwrap();
         assert!(!yaml.contains("todo_list"));
         assert!(!yaml.contains("auto_continue_paused"));
+    }
+
+    #[test]
+    fn session_notices_survive_yaml_round_trip() {
+        use crate::config::notices::{Notice, NoticeChange, NoticeSource};
+        let mut session = Session::default();
+        let mut notices = NoticeStore::default();
+        notices.apply(NoticeChange::Filed(Notice::new(
+            NoticeSource::Escalation,
+            "Priya",
+            "Priya asks: share the plan?",
+            "Priya asks: share the plan?\nanswer with `.mesh envoy answer q-1`",
+            1_700_000_000,
+        )));
+        notices.apply(NoticeChange::Filed(Notice::new(
+            NoticeSource::Job,
+            "job_1",
+            "execute_command finished",
+            "",
+            1_700_000_060,
+        )));
+        session.sync_notices(&notices);
+        assert!(!session.dirty());
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        let reloaded: Session = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(reloaded.notices(), &notices);
+        assert_eq!(reloaded.notices().unread_needing_you(), 1);
+    }
+
+    #[test]
+    fn session_without_notifications_loads_an_empty_store_and_writes_none() {
+        let session: Session = serde_yaml::from_str("model: provider:test\nmessages: []").unwrap();
+
+        assert!(session.notices().is_empty());
+
+        let yaml = serde_yaml::to_string(&session).unwrap();
+        assert!(!yaml.contains("notifications"));
     }
 
     #[test]
@@ -4806,8 +5791,11 @@ last_run:
     }
 
     #[test]
-    fn session_new_from_ctx_captures_save_session() {
-        let app_config = Arc::new(AppConfig::default());
+    fn session_new_from_ctx_leaves_save_session_to_the_config() {
+        let app_config = Arc::new(AppConfig {
+            save_session: Some(true),
+            ..AppConfig::default()
+        });
         let app_state = Arc::new(AppState {
             config: app_config.clone(),
             vault: Arc::new(Vault::default()),
@@ -4817,13 +5805,18 @@ last_run:
             mcp_log_path: None,
             mcp_registry: None,
             functions: Functions::default(),
+            mesh: Default::default(),
         });
         let ctx = RequestContext::new(app_state, WorkingMode::Cmd);
 
         let session = Session::new_from_ctx(&ctx, &app_config, "test-session").unwrap();
 
         assert_eq!(session.name(), "test-session");
-        assert_eq!(session.save_session(), app_config.save_session);
+        assert_eq!(session.save_session(), None);
+        assert_eq!(
+            session.resolved_save_session(app_config.save_session),
+            Some(true)
+        );
         assert!(session.is_empty());
         assert!(!session.dirty());
     }
@@ -4832,7 +5825,7 @@ last_run:
     fn session_new_from_ctx_with_in_flight_todo_state_is_dirty() {
         let app_config = Arc::new(AppConfig::default());
         let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        ctx.init_todo_list("Ship feature");
+        ctx.edit_todos(|t| t.init("Ship feature"));
 
         let session = Session::new_from_ctx(&ctx, &app_config, "mid-task").unwrap();
 
@@ -4840,6 +5833,25 @@ last_run:
             session.dirty(),
             "carried-in todo state must mark the session dirty, or a create-then-exit skips the only save of it"
         );
+    }
+
+    #[test]
+    fn session_new_from_ctx_carries_the_notices_and_stays_clean() {
+        use crate::config::notices::{Notice, NoticeChange, NoticeSource};
+        let app_config = Arc::new(AppConfig::default());
+        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
+        ctx.apply_notice_changes([NoticeChange::Filed(Notice::new(
+            NoticeSource::Knock,
+            "Jo",
+            "Jo knocks",
+            "",
+            1,
+        ))]);
+
+        let session = Session::new_from_ctx(&ctx, &app_config, "with-notices").unwrap();
+
+        assert_eq!(session.notices(), &ctx.notices);
+        assert!(!session.dirty());
     }
 
     /// The prompt additions are layered on per request, so a new session
@@ -5654,5 +6666,120 @@ last_run:
         session.set_name("my-fork".to_string());
 
         assert_eq!(session.name(), "my-fork");
+    }
+
+    fn saved_ago(path: &Path, contents: &str, secs: u64) {
+        std::fs::write(path, contents).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(SystemTime::now() - std::time::Duration::from_secs(secs))
+            .unwrap();
+    }
+
+    /// A workspace session shadows the global one of the same name, and a
+    /// file that is not YAML lists like any other, as none is read.
+    #[test]
+    #[serial]
+    fn saved_session_files_lists_both_scopes_newest_first() {
+        let _guard = crate::testing::TestConfigDirGuard::new("saved-session-files");
+        let (workspace, global) = session_scope_dirs(Some("writer"));
+        std::fs::create_dir_all(&workspace).unwrap();
+        std::fs::create_dir_all(&global).unwrap();
+        saved_ago(&global.join("old.yaml"), "messages: []\n", 3 * 86_400);
+        saved_ago(&global.join("shared.yaml"), "messages: []\n", 2 * 86_400);
+        saved_ago(&global.join("torn.yaml"), "messages: [unclosed\n", 3_600);
+        saved_ago(&workspace.join("shared.yaml"), "messages: []\n", 0);
+
+        let files = saved_session_files("writer");
+
+        let listed: Vec<(&str, &Path)> = files
+            .iter()
+            .map(|file| (file.name.as_str(), file.path.as_path()))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                ("shared", workspace.join("shared.yaml").as_path()),
+                ("torn", global.join("torn.yaml").as_path()),
+                ("old", global.join("old.yaml").as_path()),
+            ]
+        );
+        assert!(files.iter().all(|file| file.modified.is_some()));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn saved_session_files_lists_a_named_pipe_without_opening_it() {
+        let _guard = crate::testing::TestConfigDirGuard::new("saved-session-pipe");
+        let global = paths::agent_sessions_dir("writer");
+        std::fs::create_dir_all(&global).unwrap();
+        let pipe = global.join("pipe.yaml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        let files = saved_session_files("writer");
+
+        assert_eq!(files.len(), 1);
+        assert_eq!(files[0].name, "pipe");
+        assert_eq!(files[0].path, pipe);
+        assert!(files[0].modified.is_some());
+    }
+
+    #[test]
+    #[serial]
+    fn read_session_summary_counts_messages_and_reads_agent_variables() {
+        let guard = crate::testing::TestConfigDirGuard::new("session-summary");
+        let path = guard.path.join("session.yaml");
+
+        std::fs::write(
+            &path,
+            "agent_variables:\n  audience: devs\n\
+             messages:\n  - role: user\n    content: a\n  - role: assistant\n    content: b\n",
+        )
+        .unwrap();
+        let summary = read_session_summary(&path).unwrap();
+        assert_eq!(summary.messages, 2);
+        assert_eq!(
+            summary.agent_variables.get("audience").map(String::as_str),
+            Some("devs")
+        );
+
+        std::fs::write(&path, "model: dryrun:dry-model\n").unwrap();
+        let summary = read_session_summary(&path).unwrap();
+        assert_eq!(summary.messages, 0);
+        assert!(summary.agent_variables.is_empty());
+
+        std::fs::write(&path, "messages: [unclosed\n").unwrap();
+        assert!(read_session_summary(&path).is_none());
+        assert!(read_session_summary(&guard.path.join("missing.yaml")).is_none());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn read_session_summary_skips_a_named_pipe() {
+        let guard = crate::testing::TestConfigDirGuard::new("session-summary-pipe");
+        let pipe = guard.path.join("pipe.yaml");
+        let made = std::process::Command::new("mkfifo")
+            .arg(&pipe)
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(read_session_summary(&pipe).is_none());
+        });
+
+        let skipped = receiver
+            .recv_timeout(std::time::Duration::from_secs(10))
+            .expect("reading the pipe's summary did not finish within 10 s");
+        assert!(skipped);
     }
 }

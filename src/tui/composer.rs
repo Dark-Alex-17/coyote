@@ -8,7 +8,7 @@
 use super::composer_markdown::{Mark, is_fence, line_marks};
 use super::context::context_title;
 use super::keys::ViMotion;
-use super::theme::{ComposerMarkdown, ComposerState, DIM, Theme};
+use super::theme::{ComposerState, DIM, Theme};
 use crate::config::CommandPrefix;
 use crate::repl::{
     CommandSpan, classify_command, placeholder_ending_at, placeholder_starting_at,
@@ -112,6 +112,15 @@ impl Composer {
         self.mouse_selecting = false;
     }
 
+    /// Like `set_text`, but a draft ending in an empty `""` gets the cursor
+    /// between the quotes, where the argument to type goes.
+    pub(super) fn set_text_to_fill_in(&mut self, text: &str) {
+        self.set_text(text);
+        if text.ends_with("\"\"") {
+            self.textarea.move_cursor(CursorMove::Back);
+        }
+    }
+
     pub(super) fn clear(&mut self) {
         self.textarea = Self::textarea(
             Vec::new(),
@@ -128,6 +137,23 @@ impl Composer {
 
     pub(super) fn lines(&self) -> &[String] {
         self.textarea.lines()
+    }
+
+    /// Lines here are the draft's own: a long line soft-wrapped over
+    /// several rows counts as one, as it does for the key map's one-line
+    /// test.
+    pub(super) fn cursor_on_first_line(&self) -> bool {
+        self.textarea.cursor().0 == 0
+    }
+
+    pub(super) fn cursor_on_last_line(&self) -> bool {
+        self.textarea.cursor().0 + 1 >= self.textarea.lines().len()
+    }
+
+    /// Puts the cursor before the draft's first character.
+    pub(super) fn move_cursor_to_start(&mut self) {
+        self.textarea.move_cursor(CursorMove::Top);
+        self.textarea.move_cursor(CursorMove::Head);
     }
 
     pub(super) fn input(&mut self, key: KeyEvent) {
@@ -673,7 +699,7 @@ impl ComposerView<'_> {
                     continue;
                 }
                 if let Some(mark) = marks[line - first].get(at).copied().flatten() {
-                    buf[(inner.x + x, inner.y + y)].set_style(mark_style(styles, mark));
+                    buf[(inner.x + x, inner.y + y)].set_style(styles.style(mark));
                 }
             }
         }
@@ -719,18 +745,6 @@ fn placeholder_window(text: &str, from: usize, to: usize) -> Range<usize> {
         end += 1;
     }
     start..end
-}
-
-fn mark_style(styles: &ComposerMarkdown, mark: Mark) -> Style {
-    match mark {
-        Mark::Code => styles.code,
-        Mark::Bold => styles.bold,
-        Mark::Italic => styles.italic,
-        Mark::Heading => styles.heading,
-        Mark::Marker => styles.marker,
-        Mark::Link => styles.link,
-        Mark::List => styles.list,
-    }
 }
 
 /// The field's rules, above and below its text.

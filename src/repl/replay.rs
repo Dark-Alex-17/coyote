@@ -129,33 +129,72 @@ pub(crate) fn render_messages(app: &AppConfig, messages: &[Message]) -> Result<(
 }
 
 fn render_tool_call_rounds(app: &AppConfig, tool_calls: &MessageContentToolCalls) -> Result<()> {
+    for line in tool_call_round_lines(tool_calls) {
+        match line {
+            RoundLine::AssistantLabel => println!("{}", replay_label_text("Assistant:")),
+            RoundLine::Markdown(text) => app.print_markdown(text)?,
+            RoundLine::Tool(name) => println!("{}", dimmed_text(&format!("⚙ {name}"))),
+            RoundLine::Gap => println!(),
+        }
+    }
+    Ok(())
+}
+
+#[derive(Debug, PartialEq)]
+enum RoundLine<'a> {
+    AssistantLabel,
+    Markdown(&'a str),
+    Tool(&'a str),
+    Gap,
+}
+
+fn tool_call_round_lines(tool_calls: &MessageContentToolCalls) -> Vec<RoundLine<'_>> {
+    let mut lines = Vec::new();
     let mut needs_gap_after_calls = false;
     if !tool_calls.text.trim().is_empty() {
-        println!("{}", replay_label_text("Assistant:"));
-        app.print_markdown(&tool_calls.text)?;
-        println!();
+        lines.extend([
+            RoundLine::AssistantLabel,
+            RoundLine::Markdown(&tool_calls.text),
+            RoundLine::Gap,
+        ]);
     }
 
     for result in &tool_calls.tool_results {
         if let Some(text) = result.text.as_deref().filter(|t| !t.trim().is_empty()) {
             if needs_gap_after_calls {
-                println!();
+                lines.push(RoundLine::Gap);
             }
 
-            println!("{}", replay_label_text("Assistant:"));
-            app.print_markdown(text)?;
-            println!();
+            lines.extend([
+                RoundLine::AssistantLabel,
+                RoundLine::Markdown(text),
+                RoundLine::Gap,
+            ]);
         }
 
-        println!("{}", dimmed_text(&format!("⚙ {}", result.call.name)));
+        lines.push(RoundLine::Tool(&result.call.name));
         needs_gap_after_calls = true;
+
+        if let Some(reply) = result
+            .forced_reply
+            .as_deref()
+            .filter(|t| !t.trim().is_empty())
+        {
+            lines.extend([
+                RoundLine::Gap,
+                RoundLine::AssistantLabel,
+                RoundLine::Markdown(reply),
+                RoundLine::Gap,
+            ]);
+            needs_gap_after_calls = false;
+        }
     }
 
     if needs_gap_after_calls {
-        println!();
+        lines.push(RoundLine::Gap);
     }
 
-    Ok(())
+    lines
 }
 
 #[cfg(test)]
@@ -256,5 +295,32 @@ mod tests {
         assert!(!out.contains("\x1b[J"));
         assert!(!out.contains("\x1b[2J"));
         assert!(!out.contains("\x1b[3J"));
+    }
+
+    #[test]
+    fn a_forced_reply_is_shown_after_its_tool_unless_blank() {
+        let result = |name: &str, reply: &str| {
+            let call = ToolCall::new(name.to_string(), json!({}), None);
+            let mut result = ToolResult::new(call, json!("ok"));
+            result.forced_reply = Some(reply.to_string());
+            result
+        };
+        let tool_calls = MessageContentToolCalls::new(
+            vec![result("fs_ls", "On it."), result("fs_cat", " \n")],
+            String::new(),
+        );
+
+        assert_eq!(
+            tool_call_round_lines(&tool_calls),
+            vec![
+                RoundLine::Tool("fs_ls"),
+                RoundLine::Gap,
+                RoundLine::AssistantLabel,
+                RoundLine::Markdown("On it."),
+                RoundLine::Gap,
+                RoundLine::Tool("fs_cat"),
+                RoundLine::Gap,
+            ]
+        );
     }
 }

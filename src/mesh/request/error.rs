@@ -1,0 +1,444 @@
+use crate::mesh::protocol::describe_version;
+use crate::mesh::request::left_mesh_hint_when;
+
+use std::fmt;
+use std::time::Duration;
+
+/// Callers match on this, so it is a closed set rather than `anyhow`; `?` into an
+/// `anyhow::Result` still works through `std::error::Error`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum RequestError {
+    /// The request went out on an active link and no part of a response arrived within
+    /// `after`; the link may still be up.
+    Timeout { path: String, after: Duration },
+    /// The link to the peer did not come up within `after`, so nothing was asked.
+    /// `recently_seen` is set by the caller that knows the peer table, when the peer had
+    /// announced within `PEER_STALE_AFTER`: the message then says it may have left.
+    /// `retried_to` names the destination when the link was tried a second time, on a
+    /// route just asked for or a first contact after a path request: the message then
+    /// says a far session can take longer, never that it may have left.
+    LinkActivationTimeout {
+        path: String,
+        after: Duration,
+        recently_seen: bool,
+        retried_to: Option<String>,
+    },
+    /// The first try's link did not come up in time, the retry put the request on a link
+    /// that did, and no answer came within `after`: the request left this node late and
+    /// may have arrived, so it is not handed to a propagation node as well.
+    LateLinkUnanswered { path: String, after: Duration },
+    /// This node's own wait ran out before the request left it: the link lock stayed
+    /// held, or the transport did not take the request, within `after`.
+    LocalTimeout { path: String, after: Duration },
+    /// The identity proof could not be put on the link within `after`, so the peer was
+    /// never asked.
+    IdentifyTimeout { path: String, after: Duration },
+    /// The peer began a response but it had not finished arriving within `after`.
+    ResponseIncomplete { path: String, after: Duration },
+    /// The request was too large for one packet and went out as a resource whose upload
+    /// had not completed within `after`, so the peer never had the whole request to answer.
+    RequestIncomplete { path: String, after: Duration },
+    /// The link was up but the request or its proof could not be put on it, or its
+    /// answer failed in a way other than the link dropping under it.
+    LinkFailed(String),
+    /// The answer had begun to arrive as a resource when the transfer failed, as it does
+    /// when the link to the peer drops mid-response; none of it was kept. Its own variant
+    /// so the REPL can say what was cut off without the transport's words.
+    LinkDropped,
+    /// The link was never established: no path to the peer, or the transport refused to
+    /// open or activate it. Reads as `LinkFailed` does; only callers that track whether
+    /// the peer is reachable tell the two apart.
+    LinkNotOpened(String),
+    /// The link closed while the request was pending, or was gone by the time we replied.
+    LinkClosed,
+    /// The encoded request frame exceeds `MAX_REQUEST_PAYLOAD_BYTES` and was not sent at
+    /// all, or the peer's response exceeds the path's response cap and the transport
+    /// refused it, at its advertisement or after assembly. The transport never reports
+    /// the refused size, so `len` for a response is one over `max`.
+    Oversize { len: usize, max: usize },
+    /// The peer's answer was refused because it would exceed `max`; the library does not
+    /// report how large the refused answer was.
+    ResponseOversize { max: usize },
+    /// Bytes that are not a well-formed request or response frame.
+    Decode(String),
+    /// The transport refused to build or hand over the packet or resource.
+    Send(String),
+    /// The responder answered with one of the LXMF refusal sentinels instead of a body.
+    Refused(RefusalCode),
+    /// One side does not speak the other's protocol version. `found` is the version the
+    /// refusing side saw from the other party (`None` when it saw none it could read) and
+    /// `min..=max` is the refusing side's window: from the wire the refusing side is the
+    /// peer, so `max` is the newest protocol it speaks; from this node's own pre-flight
+    /// gate it is this node, and `found` is what the peer announced.
+    UnsupportedVersion {
+        found: Option<u16>,
+        min: u16,
+        max: u16,
+    },
+    /// The mesh node has been stopped.
+    NotRunning,
+    /// The node stopped while the request was pending.
+    Shutdown,
+}
+
+impl RequestError {
+    /// `true` when the peer answered `NoAccess`, the one refusal byte every refused rule
+    /// shares, so the request was heard and turned away rather than lost. The wire does not
+    /// say which rule.
+    pub(crate) fn is_access_refusal(&self) -> bool {
+        matches!(self, Self::Refused(RefusalCode::NoAccess))
+    }
+
+    /// `true` for the link failures and the silent peer that send a direct attempt to the
+    /// propagation node. `LinkDropped` is one: an answer cut off on its way back is a link
+    /// failure, and storing the message keeps it from being lost at the price of a copy
+    /// the peer may already hold. A wait that ran out on this side or with the answer
+    /// still arriving is not.
+    pub(crate) fn falls_back_to_store(&self) -> bool {
+        matches!(
+            self,
+            Self::Timeout { .. }
+                | Self::RequestIncomplete { .. }
+                | Self::LinkActivationTimeout { .. }
+                | Self::LinkFailed(_)
+                | Self::LinkDropped
+                | Self::LinkNotOpened(_)
+                | Self::LinkClosed
+        )
+    }
+
+    /// `true` for a wait that ran out for a reason other than the peer's silence: the link
+    /// never came up, this node's own side was slow, the request or an answer was still
+    /// in transfer. None of these says anything about the peer's trust, and a retry is the
+    /// step.
+    pub(crate) fn is_retryable_wait(&self) -> bool {
+        matches!(
+            self,
+            Self::LinkActivationTimeout { .. }
+                | Self::LocalTimeout { .. }
+                | Self::IdentifyTimeout { .. }
+                | Self::ResponseIncomplete { .. }
+                | Self::RequestIncomplete { .. }
+        )
+    }
+}
+
+impl fmt::Display for RequestError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Timeout { path, after } => write!(
+                f,
+                "No response to the mesh request {path} within {:.1}s",
+                after.as_secs_f64()
+            ),
+            Self::LinkActivationTimeout {
+                after,
+                recently_seen,
+                retried_to,
+                ..
+            } => {
+                if let Some(who) = retried_to {
+                    // Every caller ends this message with its own full stop.
+                    return write!(
+                        f,
+                        "No mesh connection to {who} came up within {} s. Far sessions (several hops, a public gateway) can take longer; try once more",
+                        after.as_secs_f64().round()
+                    );
+                }
+                write!(
+                    f,
+                    "No mesh connection to that session came up within {:.1}s",
+                    after.as_secs_f64()
+                )?;
+                let hint = left_mesh_hint_when(*recently_seen).trim_end_matches('.');
+                if !hint.is_empty() {
+                    write!(f, ".{hint}")?;
+                }
+                Ok(())
+            }
+            Self::LateLinkUnanswered { after, .. } => write!(
+                f,
+                "The request went out on a mesh connection that came up late, and no answer came within {} s; it may have arrived",
+                after.as_secs_f64().round()
+            ),
+            Self::LocalTimeout { after, .. } => write!(
+                f,
+                "Your session could not hand the request to its own mesh connection within {:.1}s",
+                after.as_secs_f64()
+            ),
+            Self::IdentifyTimeout { after, .. } => write!(
+                f,
+                "Your session could not prove who it is to that session within {:.1}s",
+                after.as_secs_f64()
+            ),
+            Self::ResponseIncomplete { after, .. } => write!(
+                f,
+                "That session started to answer, but the answer had not finished arriving within {:.1}s",
+                after.as_secs_f64()
+            ),
+            Self::RequestIncomplete { after, .. } => write!(
+                f,
+                "The request was too large for one packet, and its upload to that session had not finished within {:.1}s, so it never had all of it to answer",
+                after.as_secs_f64()
+            ),
+            Self::LinkFailed(reason) | Self::LinkNotOpened(reason) => {
+                write!(f, "The mesh connection failed: {reason}")
+            }
+            Self::LinkDropped => write!(
+                f,
+                "The mesh connection dropped before the answer finished arriving, so nothing of it was kept"
+            ),
+            Self::LinkClosed => {
+                write!(f, "The mesh connection closed before the request completed")
+            }
+            Self::Oversize { len, max } => write!(
+                f,
+                "The mesh request payload is {len} bytes, above the {max}-byte limit"
+            ),
+            Self::ResponseOversize { max } => write!(
+                f,
+                "That session's answer is larger than the {max}-byte limit for this request"
+            ),
+            Self::Decode(reason) => write!(f, "Malformed mesh request frame: {reason}"),
+            Self::Send(reason) => write!(f, "The mesh transport could not send: {reason}"),
+            Self::Refused(code) => write!(f, "That session refused the request: {code}"),
+            Self::UnsupportedVersion { found, min, max } => write!(
+                f,
+                "Protocol version {} is outside the supported range {min}..={max}",
+                describe_version(*found)
+            ),
+            Self::NotRunning => write!(
+                f,
+                "This session left the mesh; run `.mesh on` to join again"
+            ),
+            Self::Shutdown => write!(
+                f,
+                "This session left the mesh while the request was pending"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for RequestError {}
+
+/// The refusal sentinels a Reticulum responder returns as the bare response value instead
+/// of a body. They are LXMF's `LXMPeer.ERROR_*` constants (`LXMPeer.py`, lines 24-31;
+/// `ERROR_NO_IDENTITY = 0xf0`, `ERROR_NO_ACCESS = 0xf1`): a propagation node returns them
+/// from its request handlers (`LXMRouter.py:1705-1706`) and the requesting router compares
+/// the response against them before looking for a body (`LXMRouter.py:1785,1791`). On the
+/// wire each is a msgpack unsigned integer (`0xcc` + one byte, since all are above 127).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub(crate) enum RefusalCode {
+    NoIdentity = 0xf0,
+    NoAccess = 0xf1,
+    InvalidKey = 0xf3,
+    InvalidData = 0xf4,
+    InvalidStamp = 0xf5,
+    Throttled = 0xf6,
+    NotFound = 0xfd,
+    Timeout = 0xfe,
+}
+
+impl RefusalCode {
+    pub(super) const ALL: [RefusalCode; 8] = [
+        RefusalCode::NoIdentity,
+        RefusalCode::NoAccess,
+        RefusalCode::InvalidKey,
+        RefusalCode::InvalidData,
+        RefusalCode::InvalidStamp,
+        RefusalCode::Throttled,
+        RefusalCode::NotFound,
+        RefusalCode::Timeout,
+    ];
+
+    /// `Some` when `value` is an integer equal to one of the codes; any other value,
+    /// including other integers, is a body.
+    pub(crate) fn from_wire(value: &rmpv::Value) -> Option<Self> {
+        let code = value.as_u64()?;
+        Self::ALL.into_iter().find(|c| *c as u64 == code)
+    }
+
+    pub(crate) fn to_wire(self) -> rmpv::Value {
+        rmpv::Value::from(self as u8)
+    }
+
+    /// `true` for the two sentinels a responder returns when it declines to serve the
+    /// requester at all (`NoIdentity`, `NoAccess`), as opposed to faulting what it sent;
+    /// another responder may well take the same request.
+    pub(crate) fn declines_the_requester(self) -> bool {
+        matches!(self, Self::NoIdentity | Self::NoAccess)
+    }
+}
+
+/// The next step after a request failed over the link, for the `Direct` arms of the
+/// send, knock and access errors. The callers route the link failures, `NotRunning` and
+/// `Shutdown` elsewhere before wrapping, so those rows serve only a caller that wraps
+/// without the remap.
+pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
+    match err {
+        RequestError::LinkActivationTimeout {
+            retried_to: Some(_),
+            ..
+        } => "`.mesh people list` shows when it was last seen",
+        RequestError::LateLinkUnanswered { .. } => {
+            "Check for a reply (`.mesh messaging inbox`) before you send it again"
+        }
+        RequestError::Timeout { .. }
+        | RequestError::LinkActivationTimeout { .. }
+        | RequestError::LocalTimeout { .. }
+        | RequestError::IdentifyTimeout { .. }
+        | RequestError::ResponseIncomplete { .. }
+        | RequestError::RequestIncomplete { .. }
+        | RequestError::LinkFailed(_)
+        | RequestError::LinkDropped
+        | RequestError::LinkNotOpened(_)
+        | RequestError::LinkClosed => {
+            "Try again in a minute; `.mesh people list` shows when that session was last seen"
+        }
+        RequestError::Oversize { .. } => {
+            "Shorten the message or send fewer parts so the frame fits the limit, then send it again"
+        }
+        RequestError::ResponseOversize { .. } => {
+            "That session sent more than this request allows; if it repeats, it may run a different Coyote"
+        }
+        RequestError::Decode(_) => {
+            "That session answered in a form this Coyote could not read; it may run a different Coyote"
+        }
+        RequestError::Send(_) => "Try again; if it repeats, report it",
+        RequestError::Refused(code) => refusal_remedy(*code),
+        RequestError::UnsupportedVersion { .. } => {
+            "One of the two needs upgrading before they can talk; `.mesh people list` names which"
+        }
+        RequestError::NotRunning | RequestError::Shutdown => "Run `.mesh on`, then try again",
+    }
+}
+
+/// The next step after a peer refused a request with `code`. No caller wraps `NoAccess`,
+/// so that row serves only a code that slipped past.
+pub(crate) fn refusal_remedy(code: RefusalCode) -> &'static str {
+    match code {
+        RefusalCode::Throttled => "Wait a minute and try again",
+        RefusalCode::Timeout => "Try again in a minute",
+        RefusalCode::NoIdentity | RefusalCode::NoAccess => {
+            "That session has not trusted this one; nothing on your side lifts that"
+        }
+        RefusalCode::InvalidKey | RefusalCode::InvalidData | RefusalCode::InvalidStamp => {
+            "That session could not read what was sent, so sending it again meets the same answer; report it"
+        }
+        RefusalCode::NotFound => "That session has nothing under that name; check it and try again",
+    }
+}
+
+impl fmt::Display for RefusalCode {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let name = match self {
+            Self::NoIdentity => "no identity",
+            Self::NoAccess => "no access",
+            Self::InvalidKey => "invalid key",
+            Self::InvalidData => "invalid data",
+            Self::InvalidStamp => "invalid stamp",
+            Self::Throttled => "throttled",
+            Self::NotFound => "not found",
+            Self::Timeout => "timeout",
+        };
+        write!(f, "{name} (0x{:02x})", *self as u8)
+    }
+}
+
+#[cfg(test)]
+mod request_error_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_that_never_came_up_says_so_and_shares_the_retry() {
+        let err = RequestError::LinkActivationTimeout {
+            path: "/message".to_string(),
+            after: Duration::from_secs(10),
+            recently_seen: false,
+            retried_to: None,
+        };
+
+        assert_eq!(
+            err.to_string(),
+            "No mesh connection to that session came up within 10.0s"
+        );
+        assert_eq!(
+            request_remedy(&err),
+            request_remedy(&RequestError::LinkClosed)
+        );
+    }
+
+    #[test]
+    fn a_link_that_never_came_up_to_a_recent_peer_says_it_may_have_left() {
+        let err = RequestError::LinkActivationTimeout {
+            path: "/status".to_string(),
+            after: Duration::from_secs(10),
+            recently_seen: true,
+            retried_to: None,
+        };
+
+        assert_eq!(
+            format!("{err}. {}.", request_remedy(&err)),
+            "No mesh connection to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last seen."
+        );
+    }
+
+    #[test]
+    fn waits_short_of_silence_read_plainly_and_share_the_retry() {
+        let after = Duration::from_secs(15);
+        let path = "/status".to_string();
+        let waits = [
+            RequestError::LinkActivationTimeout {
+                path: path.clone(),
+                after,
+                recently_seen: false,
+                retried_to: None,
+            },
+            RequestError::LocalTimeout {
+                path: path.clone(),
+                after,
+            },
+            RequestError::IdentifyTimeout {
+                path: path.clone(),
+                after,
+            },
+            RequestError::ResponseIncomplete {
+                path: path.clone(),
+                after,
+            },
+            RequestError::RequestIncomplete {
+                path: path.clone(),
+                after,
+            },
+        ];
+        for err in waits {
+            let text = err.to_string();
+            assert!(err.is_retryable_wait(), "{err:?}");
+            assert!(text.is_ascii(), "{text}");
+            assert!(!text.contains(&path), "{text}");
+            assert!(!text.contains("trust"), "{text}");
+            assert_eq!(
+                request_remedy(&err),
+                "Try again in a minute; `.mesh people list` shows when that session was last seen"
+            );
+        }
+        assert!(!RequestError::Timeout { path, after }.is_retryable_wait());
+    }
+
+    #[test]
+    fn a_failed_link_falls_back_to_store_and_an_answer_still_arriving_does_not() {
+        let (path, after) = ("/message".to_string(), Duration::from_secs(15));
+        assert!(RequestError::LinkDropped.falls_back_to_store());
+        assert!(
+            !RequestError::ResponseIncomplete {
+                path: path.clone(),
+                after
+            }
+            .falls_back_to_store()
+        );
+        assert!(RequestError::LinkClosed.falls_back_to_store());
+        assert!(RequestError::LinkFailed("reset".to_string()).falls_back_to_store());
+        assert!(RequestError::Timeout { path, after }.falls_back_to_store());
+    }
+}
