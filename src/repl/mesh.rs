@@ -10,6 +10,7 @@ mod messaging;
 mod output;
 mod overview;
 mod people;
+mod setup;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -138,6 +139,7 @@ pub(crate) struct VerbSpec {
 /// The handler `run_verb` sends a command to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verb {
+    Setup,
     On,
     Off,
     Status,
@@ -223,6 +225,18 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
 /// The commands, in `.mesh help` order. Dispatch, completion, the listings and every
 /// usage line read this table.
 pub(crate) const COMMANDS: &[VerbSpec] = &[
+    VerbSpec {
+        group: "",
+        verb: "setup",
+        id: Verb::Setup,
+        usage: ".mesh setup",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Answer a few questions and write the `mesh:` block of config.yaml",
+        note: Some(
+            "It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. It never installs or starts anything; when the mesh service is missing it prints the command that does.",
+        ),
+    },
     VerbSpec {
         group: "",
         verb: "on",
@@ -794,6 +808,7 @@ async fn run_verb(
         return Ok(());
     }
     match spec.id {
+        Verb::Setup => setup::setup(ctx, rest).await,
         Verb::On => turn_on(ctx, rest).await,
         Verb::Off => turn_off(ctx, rest).await,
         Verb::Status => status(ctx, rest).await,
@@ -7678,6 +7693,10 @@ mod tests {
             (
                 "help config",
                 "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
+            ),
+            (
+                "setup --help",
+                "55cabb9818ee41aaffb28c650e7dbfe32855306ca92cd745469f72737c770c1b",
             ),
             (
                 "on --help",

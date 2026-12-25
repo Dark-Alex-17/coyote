@@ -266,6 +266,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
         ),
         ReplCommand::new(".mesh", mesh::OVERVIEW_SUMMARY, AssertState::pass()),
         ReplCommand::new(
+            ".mesh setup",
+            "Answer a few questions and write the `mesh:` block of config.yaml",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
             ".mesh on",
             "Join the mesh for this session only; config.yaml is not changed",
             AssertState::pass(),

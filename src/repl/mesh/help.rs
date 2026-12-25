@@ -296,6 +296,7 @@ mod help_output_tests {
             [
                 "Mesh commands. `.mesh <group>` lists a group's commands and what its words mean; `--help` after a command shows its usage.",
                 "command | what it does",
+                ".mesh setup | Answer a few questions and write the `mesh:` block of config.yaml",
                 ".mesh on | Join the mesh for this session only; config.yaml is not changed",
                 ".mesh off | Leave the mesh and drop the mesh__* tools",
                 ".mesh status | Show your session's status card or set its objective",
@@ -562,6 +563,10 @@ mod help_output_tests {
         assert_eq!(
             render_verb_help("", "help"),
             "Usage: .mesh help\n  List the mesh commands by group\n  `.mesh <group>` lists one group's commands and what its words mean; `--help` after any command shows its usage."
+        );
+        assert_eq!(
+            render_verb_help("", "setup"),
+            "Usage: .mesh setup\n  Answer a few questions and write the `mesh:` block of config.yaml\n  It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. It never installs or starts anything; when the mesh service is missing it prints the command that does."
         );
         assert_eq!(
             render_verb_help("", "session"),
