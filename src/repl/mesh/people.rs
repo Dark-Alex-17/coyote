@@ -256,8 +256,7 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
 /// Names the user `identity`, or with `None` clears their name, and says what they read
 /// as now. Your own user is refused. A screen awaits this; the sync REPL arm calls
 /// `people_name_apply`, the same body.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1820: contacts names it"))]
-async fn people_name_core(
+pub(crate) async fn people_name_core(
     cx: &CoreCx<'_>,
     identity: &str,
     alias: Option<&str>,
@@ -488,7 +487,7 @@ pub(super) async fn info(
 
 /// Who `.mesh people info` describes: a user by identity hash, or a session by
 /// destination hash.
-enum InfoSubject {
+pub(crate) enum InfoSubject {
     User(String),
     Session(String),
 }
@@ -498,7 +497,10 @@ enum InfoSubject {
 /// `heard_or_asked`, which reports a wait that ends unanswered itself, so the text is
 /// then empty. When the list of requests to be trusted cannot be read for a heard
 /// session, that is a warning beside the detail.
-async fn people_info_core(cx: &CoreCx<'_>, subject: &InfoSubject) -> Result<CoreOutcome> {
+pub(crate) async fn people_info_core(
+    cx: &CoreCx<'_>,
+    subject: &InfoSubject,
+) -> Result<CoreOutcome> {
     let runtime = core_live(cx)?;
     let destination = match subject {
         InfoSubject::User(identity) => {
@@ -614,7 +616,7 @@ pub(super) async fn peer_status(
 /// status card and returns the card. The waits for an announce and a route, and the
 /// request itself, print their progress as they go; a Ctrl-C during the route or the
 /// request returns that the request was interrupted.
-async fn people_status_core(
+pub(crate) async fn people_status_core(
     cx: &CoreCx<'_>,
     token: &str,
     destination: &str,

@@ -187,7 +187,6 @@ pub fn conflict_choices_file() -> PathBuf {
     local_dir("conflict-choices.yaml")
 }
 
-#[expect(dead_code, reason = "TASK-1820: read once the mesh pins contacts")]
 pub fn mesh_pins_file() -> PathBuf {
     local_dir("mesh-pins.yaml")
 }
