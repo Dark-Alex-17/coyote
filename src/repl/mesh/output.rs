@@ -494,10 +494,16 @@ pub(crate) mod prompt_script {
     /// to back; a select beyond them panics.
     #[must_use]
     pub fn install_picks(answers: &[PromptAnswer]) -> ScriptGuard {
-        let guard = install_with_state(TTY, &[]);
+        install_picks_and_answers(answers, &[])
+    }
+
+    /// `install_picks`, with the yes/no prompts answered from `answers`, front to back.
+    #[must_use]
+    pub fn install_picks_and_answers(picks: &[PromptAnswer], answers: &[bool]) -> ScriptGuard {
+        let guard = install_with_state(TTY, answers);
         *PICK_ANSWERS
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = answers.to_vec();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = picks.to_vec();
         guard
     }
 
