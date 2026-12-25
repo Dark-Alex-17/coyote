@@ -143,6 +143,7 @@ enum Verb {
     Setup,
     On,
     Off,
+    Connect,
     Status,
     Session,
     Doctor,
@@ -262,6 +263,18 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Leave the mesh and drop the mesh__* tools",
         note: Some(
             "Other sessions stop seeing this one online until you join again; nothing you trusted or shared is forgotten.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "connect",
+        id: Verb::Connect,
+        usage: ".mesh connect <code> [--user|--session]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Use an invite code someone sent you: trust them and get a reply code to send back",
+        note: Some(
+            "It trusts the session that invited you, or every session of its user, then prints a reply code. They trust you once they enter it; until then their session does not answer yours.",
         ),
     },
     VerbSpec {
@@ -838,6 +851,7 @@ async fn run_verb(
         Verb::Setup => setup::setup(ctx, rest).await,
         Verb::On => turn_on(ctx, rest).await,
         Verb::Off => turn_off(ctx, rest).await,
+        Verb::Connect => connect(ctx, &abort_signal, rest).await,
         Verb::Status => status(ctx, rest).await,
         Verb::Session => match split_verb(rest) {
             None | Some(("name", Some("--help"))) => {
@@ -7656,11 +7670,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "00620b383774a7dd9167a4bcb70d1acdbe2e4ffb04e645f1d293904eb2c96363",
+                "2bcaa70f34e1f956c3d0843ffabbd73c52dd16e14497518ab71c3c49b7e60eec",
             ),
             (
                 "help",
-                "00620b383774a7dd9167a4bcb70d1acdbe2e4ffb04e645f1d293904eb2c96363",
+                "2bcaa70f34e1f956c3d0843ffabbd73c52dd16e14497518ab71c3c49b7e60eec",
             ),
             (
                 "people",
@@ -7781,6 +7795,10 @@ mod tests {
             (
                 "off --help",
                 "578608bf88a5d105a6aedd8a6b7eacc000f5181a9dc0352a37c85c612197c1e6",
+            ),
+            (
+                "connect --help",
+                "dc23ce6f1127b362011ca0a2ec8d779716fc6250678b543e97a1fcc1e0cea5ba",
             ),
             (
                 "status --help",
@@ -8569,7 +8587,13 @@ mod tests {
                     .any(|row| row.starts_with(".mesh messaging send ")),
                 "{list}"
             );
-            assert!(!rows.iter().any(|row| row.contains(" reply")), "{list}");
+            // The command cell is the first three words at most; a summary may say "reply code".
+            assert!(
+                !rows
+                    .iter()
+                    .any(|row| row.split_whitespace().take(3).any(|word| word == "reply")),
+                "{list}"
+            );
             let send = run_async(out_of(&mut ctx, ".mesh messaging send --help")).unwrap();
             assert!(
                 send.starts_with(

@@ -299,6 +299,7 @@ mod help_output_tests {
                 ".mesh setup | Answer a few questions and write the `mesh:` block of config.yaml",
                 ".mesh on | Join the mesh for this session only; config.yaml is not changed",
                 ".mesh off | Leave the mesh and drop the mesh__* tools",
+                ".mesh connect | Use an invite code someone sent you: trust them and get a reply code to send back",
                 ".mesh status | Show your session's status card or set its objective",
                 ".mesh session | Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
                 ".mesh doctor | Check this session's mesh, or what stands between you and one session",
