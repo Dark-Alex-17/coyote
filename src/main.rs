@@ -153,7 +153,10 @@ async fn async_main() -> Result<()> {
             runs::exec::mark_run_child(id);
         }
         mark_worker_run_stage(worker_run.invocation.stage);
-        println!("{}", worker_run::run(&worker_run.invocation)?);
+        let line = worker_run::run(&worker_run.invocation).await?;
+        if !line.is_empty() {
+            println!("{line}");
+        }
         return Ok(());
     }
     CompleteEnv::with_factory(Cli::command).complete();

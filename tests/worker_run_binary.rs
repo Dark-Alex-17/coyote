@@ -1,18 +1,33 @@
 //! Black-box coverage of the hidden `--worker-run` flag: the probe prints the protocol
 //! version and touches no state, a malformed worker-run argv fails before clap, the flag
-//! stays out of help and completion, and a queued invocation may not carry it.
+//! stays out of help and completion, a queued invocation may not carry it, and the exec
+//! stage runs a plan read from stdin into an outcome file with nothing on stdout.
 
 mod support;
 
+// By path rather than `mod common;`, whose runs helper loads `support/bin.rs` a
+// second time.
+#[allow(dead_code)] // each test crate uses a subset
+#[path = "common/fake_llm.rs"]
+mod fake_llm;
+
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output, Stdio};
-use std::time::{SystemTime, UNIX_EPOCH};
-use std::{env, process};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::{env, process, thread};
 
-use support::bin::{Dirs, coyote_command};
+use fake_llm::{FakeLlm, Reply};
+use serde_json::{Value, json};
+use support::bin::{Dirs, DryRunConfig, coyote_command};
 
 const BOX: &str = "coyote-work-0123456789abcdef01234567";
+const SESSION: &str = "work-0123456789abcdef01234567";
+const TASK: &str = "t1";
+/// Hooks are fire-and-forget, so a loaded host can land the hook's file after the run
+/// has exited.
+const HOOK_DEADLINE: Duration = Duration::from_secs(30);
 
 struct Sandbox {
     root: PathBuf,
@@ -28,7 +43,7 @@ impl Sandbox {
             "coyote-worker-run-{label}-{}-{unique}",
             process::id()
         ));
-        for dir in ["config", "cache", "home", "tmp"] {
+        for dir in ["config", "cache", "home", "tmp", "work"] {
             fs::create_dir_all(root.join(dir)).unwrap();
         }
         Self { root }
@@ -51,6 +66,45 @@ impl Sandbox {
 
     fn run(&self, args: &[&str]) -> Output {
         self.command().args(args).output().unwrap()
+    }
+
+    /// Runs the exec stage in the `work` dir, the session dir it writes its outcome
+    /// under, with `plan` on stdin.
+    fn exec(&self, plan: &Value) -> Output {
+        let mut child = self
+            .command()
+            .args([
+                "--worker-run=exec",
+                "--worker-task",
+                TASK,
+                "--worker-box",
+                BOX,
+            ])
+            .current_dir(self.root.join("work"))
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        child
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(plan.to_string().as_bytes())
+            .unwrap();
+        child.wait_with_output().unwrap()
+    }
+
+    fn outcome(&self, output: &Output) -> Value {
+        let path = self
+            .root
+            .join("work")
+            .join(".coyote-work")
+            .join(TASK)
+            .join("outcome.json");
+        let bytes = fs::read(&path)
+            .unwrap_or_else(|err| panic!("{}: {err}\n{}", path.display(), describe(output)));
+        serde_json::from_slice(&bytes).unwrap()
     }
 
     fn assert_state_dirs_empty(&self, output: &Output) {
@@ -85,6 +139,103 @@ fn describe(output: &Output) -> String {
         text(&output.stdout),
         text(&output.stderr)
     )
+}
+
+fn plan(steps: Value) -> Value {
+    json!({
+        "v": 1,
+        "profile": "default",
+        "steps": steps,
+        "session": SESSION,
+        "interaction": "deny",
+        "expires_at_secs": null
+    })
+}
+
+fn dry_run_config(sandbox: &Sandbox) {
+    let config = sandbox.dirs().config;
+    let vault_pass = config.join("vault-pass");
+    fs::write(&vault_pass, "test-password\n").unwrap();
+    DryRunConfig::default()
+        .vault_password_file(&vault_pass)
+        .write(&config);
+}
+
+fn tool_names(body: &str) -> Vec<String> {
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["tools"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|tool| tool["function"]["name"].as_str())
+        .map(str::to_string)
+        .collect()
+}
+
+fn withheld(name: &str) -> bool {
+    ["memory__", "rag__", "mesh__"]
+        .iter()
+        .any(|prefix| name.starts_with(prefix))
+}
+
+/// A config whose model is served by `fake`, with a global memory so its tools are
+/// offered to any run that does not withhold them, and a `tool.started` hook that
+/// writes the user-interaction route it sees to `route_file`.
+fn write_fake_config(dir: &Path, fake: &FakeLlm, route_file: &Path) {
+    let vault_pass = dir.join("vault-pass");
+    fs::write(&vault_pass, "test-password\n").unwrap();
+    fs::create_dir_all(dir.join("memory")).unwrap();
+    fs::write(dir.join("memory").join("MEMORY.md"), "# Memory\n").unwrap();
+    let route = route_file.display();
+    let hook = if cfg!(windows) {
+        format!("echo %COYOTE_USER_INTERACTION_ROUTE%>\"{route}\"")
+    } else {
+        format!("printf %s \"$COYOTE_USER_INTERACTION_ROUTE\" > \"{route}\"")
+    };
+    fs::write(
+        dir.join("config.yaml"),
+        format!(
+            "model: fake:fake-model\n\
+             function_calling_support: true\n\
+             stream: false\n\
+             vault_password_file: '{vault_pass}'\n\
+             clients:\n\
+             \x20 - type: openai-compatible\n\
+             \x20   name: fake\n\
+             \x20   api_base: '{api_base}'\n\
+             \x20   api_key: 'unused'\n\
+             \x20   models:\n\
+             \x20     - name: fake-model\n\
+             \x20       max_input_tokens: 100000\n\
+             \x20       supports_function_calling: true\n\
+             save: false\n\
+             workspace_instructions: false\n\
+             memory: true\n\
+             enabled_tools: all\n\
+             hooks:\n\
+             \x20 tool.started:\n\
+             \x20   - name: route\n\
+             \x20     command: '{hook}'\n",
+            vault_pass = vault_pass.display(),
+            api_base = fake.api_base(),
+        ),
+    )
+    .unwrap();
+}
+
+fn read_when_written(path: &Path) -> Option<String> {
+    let deadline = Instant::now() + HOOK_DEADLINE;
+    loop {
+        if let Ok(text) = fs::read_to_string(path)
+            && !text.is_empty()
+        {
+            return Some(text);
+        }
+        if Instant::now() >= deadline {
+            return None;
+        }
+        thread::sleep(Duration::from_millis(100));
+    }
 }
 
 #[test]
@@ -138,20 +289,125 @@ fn a_malformed_worker_run_argv_fails_naming_the_problem_before_clap() {
 }
 
 #[test]
-fn worker_run_launch_and_exec_name_the_stage_this_build_cannot_run() {
+fn worker_run_launch_names_the_stage_this_build_cannot_run() {
     let sandbox = Sandbox::new("stages");
-    for stage in ["launch", "exec"] {
-        let flag = format!("--worker-run={stage}");
-        let output = sandbox.run(&[&flag, "--worker-task", "t1", "--worker-box", BOX]);
+    let output = sandbox.run(&[
+        "--worker-run=launch",
+        "--worker-task",
+        "t1",
+        "--worker-box",
+        BOX,
+    ]);
 
-        assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
-        assert!(
-            text(&output.stderr).contains(&format!("cannot run the {stage} stage")),
-            "{}",
-            describe(&output)
-        );
-        sandbox.assert_state_dirs_empty(&output);
-    }
+    assert_eq!(output.status.code(), Some(1), "{}", describe(&output));
+    assert!(
+        text(&output.stderr).contains("cannot run the launch stage"),
+        "{}",
+        describe(&output)
+    );
+    sandbox.assert_state_dirs_empty(&output);
+}
+
+#[test]
+fn worker_run_exec_answers_its_plan_in_the_outcome_file_and_prints_nothing() {
+    let sandbox = Sandbox::new("exec");
+    dry_run_config(&sandbox);
+
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "prompt", "text": "first step f1x" },
+        { "kind": "prompt", "text": ".model nowhere:missing" },
+    ])));
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    let outcome = sandbox.outcome(&output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert!(
+        outcome["content"]
+            .as_str()
+            .unwrap()
+            .contains(".model nowhere:missing"),
+        "{outcome}"
+    );
+    assert_eq!(outcome["usage"]["turns"], 2, "{outcome}");
+    assert_eq!(outcome["interaction_question"], Value::Null, "{outcome}");
+    let session = sandbox
+        .dirs()
+        .config
+        .join("sessions")
+        .join(format!("{SESSION}.yaml"));
+    assert!(session.is_file(), "{}", describe(&output));
+}
+
+#[test]
+fn worker_run_exec_writes_a_failed_outcome_for_a_plan_it_cannot_read() {
+    let sandbox = Sandbox::new("exec-bad-plan");
+    dry_run_config(&sandbox);
+
+    let output = sandbox.exec(&json!({ "v": 1 }));
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    assert_eq!(sandbox.outcome(&output)["status"], "failed");
+}
+
+/// The same config and agent serve a plain headless prompt first, which shows the
+/// withheld tools are on offer outside a worker run. Global hooks reach an agent only
+/// through its whitelist, so the agent lets the route hook through.
+#[test]
+fn worker_run_exec_withholds_tools_and_denies_a_question_that_ends_the_run() {
+    let sandbox = Sandbox::new("exec-isolated");
+    let config = sandbox.dirs().config;
+    let route_file = sandbox.root.join("route");
+    let agent = config.join("agents").join("probe");
+    fs::create_dir_all(&agent).unwrap();
+    fs::write(
+        agent.join("config.yaml"),
+        "name: probe\n\
+         instructions: Do what the user asks.\n\
+         global_hooks:\n\
+         \x20 - tool.started.*\n",
+    )
+    .unwrap();
+    let control = FakeLlm::start(vec![Reply::Text("hello back".to_string())]);
+    write_fake_config(&config, &control, &route_file);
+    let output = sandbox.run(&["--headless", "--agent", "probe", "hello"]);
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let offered = tool_names(&control.bodies()[0]);
+    assert!(offered.iter().any(|name| withheld(name)), "{offered:?}");
+
+    let fake = FakeLlm::start(vec![
+        Reply::ToolCall {
+            name: "user__select".to_string(),
+            arguments: r#"{"question":"which branch? q7w","options":["a","b"]}"#.to_string(),
+        },
+        Reply::Text("never sent n9v".to_string()),
+    ]);
+    write_fake_config(&config, &fake, &route_file);
+    let output = sandbox.exec(&plan(json!([
+        { "kind": "command", "verb": "agent", "args": ["probe"] },
+        { "kind": "prompt", "text": "pick one" },
+        { "kind": "prompt", "text": "never sent" },
+    ])));
+
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    assert_eq!(fake.served(), 1, "{}", describe(&output));
+    let names = tool_names(&fake.bodies()[0]);
+    assert!(names.iter().any(|name| name == "user__select"), "{names:?}");
+    assert!(!names.iter().any(|name| withheld(name)), "{names:?}");
+    let outcome = sandbox.outcome(&output);
+    assert_eq!(outcome["status"], "answered", "{outcome}");
+    assert_eq!(
+        outcome["interaction_question"], "which branch? q7w",
+        "{outcome}"
+    );
+    assert_eq!(
+        read_when_written(&route_file).as_deref().map(str::trim),
+        Some("worker-deny"),
+        "{}",
+        describe(&output)
+    );
 }
 
 #[test]

@@ -166,13 +166,6 @@ fn from_versioned_json<T: DeserializeOwned>(bytes: &[u8]) -> Result<T, ProtocolE
     serde_json::from_slice(bytes).map_err(ProtocolError::Malformed)
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the launch stage reads the run plan"
-    )
-)]
 impl RunPlan {
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, ProtocolError> {
         from_versioned_json(bytes)
@@ -183,10 +176,6 @@ impl RunPlan {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until the host reads the run outcome")
-)]
 impl RunOutcome {
     pub(crate) fn from_json(bytes: &[u8]) -> Result<Self, ProtocolError> {
         from_versioned_json(bytes)

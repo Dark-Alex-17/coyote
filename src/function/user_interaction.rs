@@ -40,13 +40,6 @@ pub(crate) fn worker_denied_question() -> Option<String> {
     WORKER_DENIED_QUESTION.lock().clone()
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the worker-run executor moves the question into the run outcome"
-    )
-)]
 pub(crate) fn take_worker_denied_question() -> Option<String> {
     WORKER_DENIED_QUESTION.lock().take()
 }
@@ -197,7 +190,10 @@ pub async fn handle_user_tool(
 
     match UserInteractionRoute::at_depth(ctx.current_depth) {
         UserInteractionRoute::WorkerDeny => {
-            let question = args.get("question").and_then(Value::as_str).unwrap_or("");
+            let question = args
+                .get("question")
+                .and_then(Value::as_str)
+                .unwrap_or(action.name());
             record_worker_denied_question(question);
             Ok(json!({
                 "denied": true,
@@ -1330,6 +1326,20 @@ mod tests {
         assert!(drain_acp_permissions().is_empty());
         assert!(queue.pending_summary().is_empty());
         assert!(prompter.requests().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_worker_run_denial_without_a_question_records_the_action_name() {
+        let _worker = WorkerRunGuard::set(true);
+        let (mut ctx, _prompter) = scripted_ctx(vec![]);
+
+        let result = handle_user_tool(&mut ctx, "user__confirm", &json!({}))
+            .await
+            .unwrap();
+
+        assert_eq!(result["question"], json!("confirm"));
+        assert_eq!(take_worker_denied_question().as_deref(), Some("confirm"));
     }
 
     #[test]

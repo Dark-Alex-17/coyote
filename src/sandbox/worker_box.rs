@@ -19,6 +19,7 @@ use super::{
 };
 use crate::config::paths;
 use crate::mesh::work::isolation::{IsolationKind, WorkerBoxName};
+use crate::runs::format::strip_control;
 use crate::worker_run::protocol::{PROTOCOL_VERSION, WorkerRunInvocation, WorkerRunStage};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -346,8 +347,11 @@ impl Sbx {
             .args(&argv)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
-            .stderr(Stdio::inherit());
+            .stderr(Stdio::piped());
         let finished = run_to_deadline(&mut command, "sbx exec", stdin, limit)?;
+        for line in box_stderr_lines(&finished.stderr) {
+            eprintln!("{line}");
+        }
         Ok(ExecOutput {
             code: exit_code(finished.status),
             stdout: finished.stdout,
@@ -635,6 +639,17 @@ fn read_capped(mut reader: impl Read, cap: usize) -> io::Result<(Vec<u8>, bool)>
     Ok((kept, dropped > 0))
 }
 
+/// The box process's capped stderr as the lines to show on the worker's own stderr.
+/// Peer-influenced text runs in the box, so every line loses its control and invisible
+/// characters and none can drive the worker's terminal.
+fn box_stderr_lines(stderr: &[u8]) -> Vec<String> {
+    String::from_utf8_lossy(stderr)
+        .lines()
+        .map(strip_control)
+        .filter(|line| !line.trim().is_empty())
+        .collect()
+}
+
 fn probe_outcome(output: &ExecOutput) -> ProbeOutcome {
     if output.code != 0 {
         return ProbeOutcome::LacksRunProtocol {
@@ -788,6 +803,16 @@ mod tests {
     }
 
     #[test]
+    fn box_stderr_loses_its_control_characters_and_blank_lines() {
+        let stderr = b"warn: \x1b[31mred\x1b[0m\r\n\n  \x07\nbidi \xe2\x80\xaeevil\n\xff tail";
+
+        assert_eq!(
+            box_stderr_lines(stderr),
+            ["warn: [31mred[0m", "bidi evil", "\u{FFFD} tail"]
+        );
+    }
+
+    #[test]
     fn the_box_state_comes_from_the_status_column() {
         let listing = format!("SANDBOX STATUS\nother running\n{NAME} stopped\n");
 
@@ -878,7 +903,8 @@ mod tests {
         /// The box's ready marker is the `marker` file: `exec touch` writes it unless
         /// `touch_exit` is set, `exec test -f` checks it, and `rm` deletes it. `version`
         /// is not logged; it prints `sbx_version`, prints `sbx_version_stderr` to
-        /// stderr, and exits with the code in `sbx_version_exit`.
+        /// stderr, and exits with the code in `sbx_version_exit`. A coyote exec prints
+        /// `stderr` to stderr before `stdout`.
         const STUB_BODY: &str = r#"
 if [ "$1" = version ]; then
     [ -f "$dir/sbx_version" ] && cat "$dir/sbx_version"
@@ -942,6 +968,7 @@ exec)
         cat "$dir/version"
         exit 0
     fi
+    [ -f "$dir/stderr" ] && cat "$dir/stderr" >&2
     [ -f "$dir/stdout" ] && cat "$dir/stdout"
     [ -f "$dir/exit" ] && exit "$(cat "$dir/exit")"
     exit 0 ;;
@@ -1461,6 +1488,20 @@ capabilities:
             assert_eq!(output.code, 0);
             assert_eq!(output.stdout, vec![b'a'; EXEC_STDOUT_CAP]);
             assert!(output.truncated);
+        }
+
+        #[test]
+        fn exec_keeps_its_stdout_when_the_box_floods_stderr_past_the_cap() {
+            let stub = Stub::new("worker-box-exec-stderr");
+            stub.set("stderr", vec![b'e'; EXEC_STDOUT_CAP * 2]);
+            stub.set("stdout", "out\n");
+            let workspace = fs::canonicalize(stub.root()).unwrap();
+
+            let output = stub.sbx.exec(&name(), &workspace, &[], &[]).unwrap();
+
+            assert_eq!(output.code, 0);
+            assert_eq!(output.stdout, b"out\n");
+            assert!(!output.truncated);
         }
 
         #[test]
