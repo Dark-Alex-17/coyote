@@ -102,8 +102,12 @@ dump_leaks() {
 # show, which are random message ids and not keys: 32 lower-case hex digits
 # right after `.mesh envoy answer `, `.mesh envoy dismiss ` or the ` . id `
 # of a `.mesh envoy questions` entry, and not followed by more of a key.
+# The user IDs and session addresses the steering tapes show after `user ID `,
+# `session address ` or `.mesh steering revoke user ` go the same way: they
+# are the public hashes of the demo HOME's throwaway identity, made fresh for
+# each tape.
 message_ids_dropped() {
-  sed -E 's/(\.mesh envoy (answer|dismiss) | \. id )[0-9a-f]{32}([^A-Za-z0-9_-]|$)/\1\3/g' "$1"
+  sed -E 's/(\.mesh envoy (answer|dismiss) | \. id |user ID |session address |\.mesh steering revoke user )[0-9a-f]{32}([^A-Za-z0-9_-]|$)/\1\3/g' "$1"
 }
 
 # True when dump $1 shows $3 as is or squashed dump $2 shows it with all

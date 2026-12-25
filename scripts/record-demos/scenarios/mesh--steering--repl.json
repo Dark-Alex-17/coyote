@@ -1,0 +1,14 @@
+{
+  "note": "planner grants its own user steering, so the hidden reviewer session of that user may steer it. reviewer then proposes a change: planner's envoy is the model here and escalates it with user__input, which files it as a steer. Autonomous turns stay off, so the steer waits and the user answers it with .mesh envoy answer.",
+  "config": "save_session: false\n",
+  "mesh": "steering:\n  enabled: true\n",
+  "peer": {
+    "session": "reviewer",
+    "trigger": "Granted you steering",
+    "send": ".mesh messaging send planner --yes \"Can I switch the parser tests to the shared fixtures? It touches tests/parse.rs.\""
+  },
+  "replies": [
+    {"match": "switch the parser tests",
+     "tool_calls": [{"name": "user__input", "arguments": {"question": "Switch the parser tests to the shared fixtures?"}}]}
+  ]
+}

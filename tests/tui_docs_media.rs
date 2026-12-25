@@ -30,10 +30,12 @@ const HERO: &str = "images/tui/hero.gif";
 const NO_TUI_PAGES: [&str; 3] = ["Themes.md", "Shell-Integrations.md", "Clients.md"];
 /// REPL images with no TUI twin by design: Bash-Prompt-Helpers shows one
 /// prompt-modal gif up top for all of its per-helper REPL stills, and Mesh
-/// shows an envoy escalation as the REPL line the page describes.
-const NO_TUI_IMAGES: [&str; 2] = [
+/// shows an envoy escalation, and a steer answered from the prompt, as the
+/// REPL lines the page describes.
+const NO_TUI_IMAGES: [&str; 3] = [
     "images/tools/prompt-utils-",
     "images/mesh/envoy-question.gif",
+    "images/mesh/steering.gif",
 ];
 
 fn wiki_dir() -> Option<PathBuf> {
@@ -408,6 +410,40 @@ fn leak_scan_passes_escalated_question_ids_and_nothing_shaped_like_them_elsewher
         assert!(
             found.lines().any(|line| line == "a long key-like string"),
             "the leak scan let {dump:?} through as a question id; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_passes_steering_user_ids_and_session_addresses_and_nothing_shaped_like_them_elsewhere()
+{
+    let user = "399800524630e60468463aed6759f348";
+    let address = "7745c4814dc5ed9e5523bdfc5bb442dc";
+    let shown = format!(
+        "This lets you (user ID {user}) steer your working model.\n\
+         Granted you steering, bound 6 per hour (your default). \
+         .mesh steering revoke user {user} takes it back.\n  \
+         you / reviewer  user ID {user}  session address {address}  settled 4s ago\n"
+    );
+    let found = leak_findings(&shown);
+    assert!(
+        found.is_empty(),
+        "a steering user ID or session address was refused: {found:?}"
+    );
+    for dump in [
+        format!("token {user}\n"),
+        format!("address {address}\n"),
+        format!("(user ID {user}aB3)\n"),
+        format!("session address {address}_x\n"),
+        format!(".mesh steering revoke user {user}-1\n"),
+        format!("(user ID {})\n", user.to_uppercase()),
+        format!("session address {}\n", address.to_uppercase()),
+    ] {
+        let found = leak_findings(&dump);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as a steering hash; it found: {found:?}"
         );
     }
 }
