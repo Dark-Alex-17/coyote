@@ -559,9 +559,12 @@ impl Expectation {
         shown(&self.listed)
     }
 
-    /// Whether `states` already shows every change, each added interface online.
+    /// Whether `states` already shows every change, each added interface online. An empty
+    /// expectation (only `Set` changes) is never met: the list cannot show a setting.
     pub(crate) fn met_by(&self, states: &[InterfaceHosts]) -> bool {
-        matches!(self.judge(states), Verified::Loaded { connecting, .. } if connecting.is_empty())
+        let checkable = !self.listed.is_empty() || !self.gone.is_empty();
+        checkable
+            && matches!(self.judge(states), Verified::Loaded { connecting, .. } if connecting.is_empty())
     }
 
     fn judge(&self, states: &[InterfaceHosts]) -> Verified {

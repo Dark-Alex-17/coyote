@@ -267,6 +267,7 @@ fn sentence_start(text: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::rns_block::Setting;
     use crate::mesh::service_restart::{
         InterfaceHosts, LAUNCHD_LABEL, SCHEDULED_TASK, SYSTEMD_UNIT, ServiceKind, ToolOutput,
     };
@@ -726,6 +727,29 @@ mod tests {
         assert_eq!(
             capture::stdout_lines(),
             ["Nothing changed: the mesh service already has 'Hub'."]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_unchanged_setting_still_gets_the_offer_since_the_list_cannot_show_it() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[false]);
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hub_online());
+        let set = [Change::Set(Setting::DiscoverInterfaces(true))];
+
+        offer(&tools, &probe, &set, &Applied::Unchanged, false)
+            .await
+            .unwrap();
+
+        assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT]);
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                restart_preview(&agent(), Path::new(CONFIG)),
+                declined_text(&agent())
+            ]
         );
     }
 

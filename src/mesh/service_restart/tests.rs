@@ -625,6 +625,7 @@ fn the_expectation_names_added_and_removed_blocks_and_ignores_settings() {
         interface("Coyote: Hub", true),
         interface("Coyote: Old", true)
     ]));
+    assert!(!Expectation::default().met_by(&[interface("Coyote: Hub", true)]));
 }
 
 fn loaded(online: &[&str], connecting: &[&str], gone: &[&str]) -> Verified {
