@@ -149,11 +149,15 @@ impl RnsConfig {
     }
 
     /// Writes [`Self::edited`] over the file after backing it up to `<file>.bak`, or
-    /// returns what to do by hand when the file is not writable. The backup holds the text
+    /// returns what to do by hand when the file is not writable; writes nothing when the
+    /// edit leaves the text as it is. The backup holds the text
     /// from before the last apply only, and the rewritten file keeps its mode bits but not
     /// its group, ACLs or extended attributes.
     pub(crate) fn apply(&self, changes: &[Change]) -> Result<Applied> {
         let edited = self.edited(changes)?;
+        if edited == self.text {
+            return Ok(Applied::Unchanged);
+        }
         if let Writability::NotWritable { reason } = &self.writable {
             return Ok(Applied::Manual {
                 path: self.path.clone(),
@@ -167,6 +171,8 @@ impl RnsConfig {
 
         let shown = self.path.display();
         let cannot_read = || format!("Your mesh service config at {shown} cannot be read");
+        // A second open of the target `read` resolved, not a new resolution of `path`: the
+        // bytes on disk must still be the ones parsed before anything replaces them.
         let mut file = File::open(&self.target).with_context(cannot_read)?;
         let metadata = file.metadata().with_context(cannot_read)?;
         let mut on_disk = Vec::new();
@@ -195,7 +201,7 @@ impl RnsConfig {
                 backup.display()
             );
         }
-        write_file_atomic(&backup, &self.text, Some(0o600))
+        write_private_copy(&backup, &format!("{file_name}.bak"), &self.text)
             .with_context(|| format!("Failed to write '{}'", backup.display()))?;
         write_file_atomic(&self.target, &edited, file_mode(&metadata))
             .with_context(|| format!("Failed to write '{}'", self.target.display()))?;
@@ -284,6 +290,8 @@ pub(crate) enum Applied {
     /// extended attributes; `backup` holds the text from before this apply, replacing any
     /// earlier backup.
     Written { backup: PathBuf },
+    /// The changes leave the text as it is, so neither the file nor its backup was written.
+    Unchanged,
     /// Nothing was written: `reason` says why, `steps` what to change in `path` by hand.
     Manual {
         path: PathBuf,
@@ -365,26 +373,29 @@ fn read(dir: &Path, wanted: &LocalEndpoint, abstract_sockets: bool) -> Result<Rn
              start the mesh service once so it writes its config, then try again"
         )
     };
-    let target = match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => {
-            if fs::symlink_metadata(&path)
-                .with_context(cannot_read)?
-                .file_type()
-                .is_symlink()
-            {
-                crate::mesh::canonicalize(&path).with_context(cannot_read)?
-            } else {
-                path.clone()
-            }
+    let refuse = |err: std::io::Error| {
+        if err.kind() == ErrorKind::NotFound {
+            anyhow!(
+                "Your mesh service config at {shown} does not exist; start the mesh service \
+                 once so it writes its config, then try again"
+            )
+        } else {
+            anyhow::Error::new(err).context(cannot_read())
         }
-        Ok(_) => return Err(not_a_file()),
-        Err(err) if err.kind() == ErrorKind::NotFound => bail!(
-            "Your mesh service config at {shown} does not exist; start the mesh service once \
-             so it writes its config, then try again"
-        ),
-        Err(err) => return Err(err).with_context(cannot_read),
     };
-    let mut file = File::open(&target).with_context(cannot_read)?;
+    // One lstat decides whether to resolve: a plain file keeps its path as given, since
+    // canonicalize would also resolve links in the dir. Everything else about the file
+    // comes from the one open handle below; a directory is refused before opening it,
+    // which Windows does not allow.
+    let entry = fs::symlink_metadata(&path).map_err(refuse)?;
+    let target = if entry.file_type().is_symlink() {
+        crate::mesh::canonicalize(&path).map_err(refuse)?
+    } else if entry.is_dir() {
+        return Err(not_a_file());
+    } else {
+        path.clone()
+    };
+    let mut file = File::open(&target).map_err(refuse)?;
     let metadata = file.metadata().with_context(cannot_read)?;
     if !metadata.is_file() {
         return Err(not_a_file());
@@ -837,6 +848,37 @@ fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
 #[cfg(not(unix))]
 fn file_mode(_metadata: &fs::Metadata) -> Option<u32> {
     None
+}
+
+/// Writes `text` to a new sibling file readable only by its owner, then renames it over
+/// `path`, which replaces a link at `path` instead of writing through it.
+fn write_private_copy(path: &Path, file_name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&staging)?;
+    let write_synced = |mut file: File| -> std::io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        // The umask can strip bits from the creation mode, so set it exactly.
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()
+    };
+    let written = write_synced(file).and_then(|()| fs::rename(&staging, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    written
 }
 
 fn added_names(blocks: &[Block]) -> impl Iterator<Item = &str> {
@@ -1918,6 +1960,76 @@ mod tests {
             assert_eq!(mode(&dir.path.join("config.bak")), 0o600);
             assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_replaces_the_file_by_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = config_dir(TEMPLATE);
+        let path = dir.path.join("config");
+        let before = fs::metadata(&path).unwrap().ino();
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        config.apply(&[add("Lan")]).unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), before);
+
+        let real = config_dir(TEMPLATE);
+        let aimed = real.path.join("config");
+        let linked = TempDir::new("rns-block-link");
+        let link = linked.path.join("config");
+        std::os::unix::fs::symlink(&aimed, &link).unwrap();
+        let target_before = fs::metadata(&aimed).unwrap().ino();
+        let link_before = fs::symlink_metadata(&link).unwrap().ino();
+        let config = read(&linked.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        config.apply(&[add("Lan")]).unwrap();
+        assert_ne!(fs::metadata(&aimed).unwrap().ino(), target_before);
+        let link_after = fs::symlink_metadata(&link).unwrap();
+        assert!(link_after.file_type().is_symlink());
+        assert_eq!(link_after.ino(), link_before);
+        assert_eq!(fs::read_link(&link).unwrap(), aimed);
+    }
+
+    #[test]
+    fn apply_of_a_change_that_keeps_the_text_writes_nothing() {
+        let text = "[reticulum]\ndiscover_interfaces = Yes\n";
+        let dir = config_dir(text);
+        let path = dir.path.join("config");
+        let backup = dir.path.join("config.bak");
+        fs::write(&backup, "older\n").unwrap();
+        #[cfg(unix)]
+        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
+        #[cfg(unix)]
+        let before = (inode(&path), inode(&backup));
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        assert_eq!(
+            config
+                .apply(&[Change::Set(Setting::DiscoverInterfaces(true))])
+                .unwrap(),
+            Applied::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "older\n");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+        #[cfg(unix)]
+        assert_eq!((inode(&path), inode(&backup)), before);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_replaced_leaves_the_file_and_no_staging_copy() {
+        let dir = config_dir(TEMPLATE);
+        let backup = dir.path.join("config.bak");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("kept"), "kept\n").unwrap();
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        config.apply(&[add("Lan")]).unwrap_err();
+        assert_eq!(
+            fs::read_to_string(dir.path.join("config")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(fs::read_to_string(backup.join("kept")).unwrap(), "kept\n");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
     }
 
     #[cfg(unix)]
