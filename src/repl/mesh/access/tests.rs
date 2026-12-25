@@ -107,10 +107,14 @@ fn connect_without_a_code_prints_its_usage_and_refuses_both_scopes_at_once() {
 #[cfg(unix)]
 mod with_a_node {
     use super::*;
+    use crate::mesh::MeshSlot;
+    use crate::mesh::message::unanswered_path_request;
     use crate::mesh::test_support::{
-        Announced, PeerSighting, StartedRuntime, announced, started_runtime,
+        Announced, PeerSighting, StartedRuntime, announced, pair_where_b_has_not_heard_a,
+        started_runtime,
     };
     use crate::testing::TestConfigDirGuard;
+    use std::sync::Arc;
 
     const TOKEN: [u8; 10] = [0x5a; 10];
 
@@ -184,6 +188,131 @@ mod with_a_node {
             .find_map(|line| line.strip_prefix("Your reply code: "))
             .unwrap_or_else(|| panic!("no reply code: {out}"));
         ReplyCode::decode(line).unwrap()
+    }
+
+    fn invite_line_for(destination: &str, tail: &str) -> String {
+        let address = decode_hex(destination).unwrap().try_into().unwrap();
+        format!("connect {} {tail}", InviteCode::new(address, TOKEN))
+    }
+
+    /// What the lookup prints: its line, then the blank line left before the result.
+    fn looking_for(destination: &str) -> String {
+        format!(
+            "{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}\n\n",
+            short(destination)
+        )
+    }
+
+    #[test]
+    #[serial]
+    fn connect_looks_for_an_unseen_inviter_before_asking_for_the_scope() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-unseen");
+        let _script = prompt_script::install_picks(&[
+            PromptAnswer::Cancelled,
+            PromptAnswer::Selected(CONNECT_ONLY_SESSION.to_string()),
+        ]);
+        run_async(async {
+            let (relay, a, b) = pair_where_b_has_not_heard_a("repl-connect-unseen").await;
+            let to_a = a.runtime.current_destination_hash();
+            let slot_a = Arc::new(MeshSlot::default());
+            slot_a.install(a.runtime.clone()).unwrap();
+            let mut ctx = connect_ctx();
+            ctx.app.mesh.install(b.runtime.clone()).unwrap();
+            let line = invite_line_for(&to_a, "");
+            let before = b.runtime.trust().records();
+
+            let (out, result) = connect_line(&mut ctx, &line).await;
+            result.unwrap();
+            assert_eq!(out, looking_for(&to_a));
+            assert_eq!(prompt_script::prompts_asked(), 1);
+            assert!(b.runtime.peers().get(&to_a).is_some());
+            assert_eq!(b.runtime.trust().records(), before);
+
+            let (out, result) = connect_line(&mut ctx, &line).await;
+            result.unwrap();
+            assert!(!out.contains(ANNOUNCE_WAIT_LEAD), "{out}");
+            let identity_of_a = b.runtime.peers().get(&to_a).unwrap().identity_hash;
+            assert_eq!(
+                b.runtime.trust().identity_standing(&identity_of_a),
+                IdentityStanding::Trusted {
+                    all_destinations: false
+                }
+            );
+            let own: [u8; 16] = decode_hex(&b.runtime.current_destination_hash())
+                .unwrap()
+                .try_into()
+                .unwrap();
+            assert_eq!(printed_reply(&out), ReplyCode::new(own, TOKEN));
+
+            assert!(ctx.app.mesh.stop().await.unwrap());
+            assert!(slot_a.stop().await.unwrap());
+            relay.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_to_a_silent_inviter_is_refused_without_asking_or_trusting() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-silent");
+        let _script = prompt_script::install_picks(&[]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-silent").await;
+            let silent = hex_lower(&[0x6e; 16]);
+            let before = fx.records();
+
+            let (out, result) = connect_line(&mut fx.ctx, &invite_line_for(&silent, "")).await;
+
+            assert_eq!(
+                result.unwrap_err().to_string(),
+                unanswered_path_request(&silent)
+            );
+            assert_eq!(out, looking_for(&silent));
+            assert_eq!(prompt_script::prompts_asked(), 0);
+            assert_eq!(fx.records(), before);
+            fx.stop().await;
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn connect_to_a_session_you_blocked_is_refused_before_any_question_or_lookup() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-session-blocked");
+        for tail in ["--session", "--user", ""] {
+            let _script = prompt_script::install_picks(&[]);
+            run_async(async {
+                let mut fx = Connecting::start(&format!("connect-session-blocked{tail}")).await;
+                let destination = fx.inviter.destination_hash.clone();
+                let store = fx.started.runtime.trust();
+                store
+                    .deny_destination(
+                        &*fx.ctx.app.mesh,
+                        &destination,
+                        None,
+                        SystemTime::now(),
+                        false,
+                    )
+                    .unwrap();
+                let who = session_who(&fx.ctx, &store, &destination);
+                let before = fx.records();
+                let line = fx.invite_line(tail);
+
+                let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+                assert_eq!(
+                    result.unwrap_err().to_string(),
+                    format!(
+                        "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+                        short(&destination)
+                    ),
+                    "{tail}"
+                );
+                assert!(who.to_string().contains(short(&destination)), "{who}");
+                assert!(out.is_empty(), "{tail}: {out}");
+                assert_eq!(prompt_script::prompts_asked(), 0, "{tail}");
+                assert_eq!(fx.records(), before, "{tail}");
+                fx.stop().await;
+            });
+        }
     }
 
     #[test]
@@ -330,15 +459,17 @@ mod with_a_node {
                 .unwrap_err()
                 .to_string();
             let before = fx.records();
-            let line = fx.invite_line("--session");
-
-            let (out, result) = connect_line(&mut fx.ctx, &line).await;
-
-            assert_eq!(result.unwrap_err().to_string(), direct);
             assert!(direct.contains("unblock user"), "{direct}");
-            assert!(!out.contains("Your reply code"), "{out}");
-            assert_eq!(fx.records(), before);
-            assert_eq!(fx.standing(), IdentityStanding::Blocked);
+            for flag in ["--session", "--user"] {
+                let line = fx.invite_line(flag);
+
+                let (out, result) = connect_line(&mut fx.ctx, &line).await;
+
+                assert_eq!(result.unwrap_err().to_string(), direct, "{flag}");
+                assert!(!out.contains("Your reply code"), "{flag}: {out}");
+                assert_eq!(fx.records(), before, "{flag}");
+                assert_eq!(fx.standing(), IdentityStanding::Blocked, "{flag}");
+            }
             fx.stop().await;
         });
     }

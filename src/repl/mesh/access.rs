@@ -490,13 +490,14 @@ pub(super) async fn connect(
     let runtime = live(ctx)?;
     let destination = hex_lower(invite.session_address());
     refuse_own_session(&runtime, &destination)?;
-    let scope = match scope {
-        Some(scope) => scope,
-        None => match pick_connect_scope(ctx)? {
-            Some(scope) => scope,
-            None => return Ok(()),
-        },
-    };
+    let store = trust_store(ctx)?;
+    if session_blocked(&store, &destination) {
+        let who = session_who(ctx, &store, &destination);
+        bail!(
+            "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to connect.",
+            short(&destination)
+        );
+    }
     if runtime.peer_row(&destination).is_none()
         && heard_or_asked(&runtime, &destination, TRUST_REFUSAL_TAIL, abort_signal)
             .await?
@@ -504,10 +505,16 @@ pub(super) async fn connect(
     {
         return Ok(());
     }
+    let scope = match scope {
+        Some(scope) => scope,
+        None => match pick_connect_scope(ctx)? {
+            Some(scope) => scope,
+            None => return Ok(()),
+        },
+    };
     let own_session: [u8; 16] = decode_hex(&runtime.current_destination_hash())
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| anyhow!("This session's address could not be read."))?;
-    let store = trust_store(ctx)?;
     let outcome = invite::connect(
         &store,
         &*ctx.app.mesh,

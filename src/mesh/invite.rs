@@ -1287,6 +1287,23 @@ mod tests {
     }
 
     #[test]
+    fn connect_outcome_debug_shows_neither_the_token_nor_the_reply_code() {
+        let fx = Inviter::new("connect-debug");
+        let peer = announced("alpha");
+        fx.seen(&peer);
+        for scope in [InviteScope::Session, InviteScope::User] {
+            let outcome = connect_to(&fx, address_of(&peer), scope).unwrap();
+            let debug = format!("{outcome:?}");
+            let code = outcome.reply.to_string();
+
+            assert!(debug.contains("<hidden>"), "{debug}");
+            assert!(!debug.contains(&hex_lower(&INVITE_TOKEN)), "{debug}");
+            assert!(!debug.contains(&code), "{debug}");
+            assert!(!debug.contains(&code[code.len() - 10..]), "{debug}");
+        }
+    }
+
+    #[test]
     fn connect_to_an_invite_naming_this_session_is_refused_and_trusts_nothing() {
         for scope in [InviteScope::Session, InviteScope::User] {
             let fx = Inviter::new("connect-own");
