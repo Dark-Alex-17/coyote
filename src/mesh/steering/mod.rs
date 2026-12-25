@@ -40,7 +40,9 @@ impl SteerHandle {
             bail!("A steer's sender user ID is not 32 hex characters; refusing to file it.");
         };
         let Some(destination) = canonical_hash(destination) else {
-            bail!("A steer's sender session address is not 32 hex characters; refusing to file it.");
+            bail!(
+                "A steer's sender session address is not 32 hex characters; refusing to file it."
+            );
         };
         if !valid_correlation_id(correlation_id) {
             bail!(

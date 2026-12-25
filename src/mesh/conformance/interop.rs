@@ -4,8 +4,8 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
-use crate::config::mesh_config::{MeshConfig, MeshRnsd};
 use crate::config::envoy::EnvoySource;
+use crate::config::mesh_config::{MeshConfig, MeshRnsd};
 use crate::config::reserved_agents::BuiltinSourceGuard;
 use crate::config::{AppState, EnvoyRunner, Session, publish_mesh_snapshot};
 use crate::function::mesh::handle_mesh_tool;
