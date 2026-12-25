@@ -940,15 +940,43 @@ impl TrustStore {
     /// restart clears it. No other rule, and no unprotected store, reads the table here.
     /// `now` decides which rows have expired; every ingress hands the same instant to
     /// `note_key_change`, so the verdict and the line see the same rows.
+    /// `origin_verdict_at` is the same verdict without the memo.
     pub(crate) fn authorize_origin_at(
         &self,
         identity: &AddressHash,
         name_hash: &[u8; NAME_HASH_LEN],
         now: SystemTime,
     ) -> OriginVerdict {
+        let mut state = self.loaded();
+        let (origin, holder) = self.origin_in(&state, identity, name_hash, now);
+        if let Some(holder) = holder {
+            state.remember_refusal(&hex_lower(name_hash), &holder, &identity.to_hex_string());
+        }
+        origin
+    }
+
+    /// `authorize_origin_at` without arming a presence memo: the verdict a request from this
+    /// origin would get now, for a reader such as `.mesh doctor` that must change nothing.
+    pub(crate) fn origin_verdict_at(
+        &self,
+        identity: &AddressHash,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: SystemTime,
+    ) -> OriginVerdict {
+        self.origin_in(&self.loaded(), identity, name_hash, now).0
+    }
+
+    /// The origin verdict at `now` and, when the presence rung refused it, the holder whose
+    /// memo that refusal arms. Reads only.
+    fn origin_in(
+        &self,
+        state: &State,
+        identity: &AddressHash,
+        name_hash: &[u8; NAME_HASH_LEN],
+        now: SystemTime,
+    ) -> (OriginVerdict, Option<String>) {
         let destination = destination_address(name_hash, identity);
         let identity_hex = identity.to_hex_string();
-        let mut state = self.loaded();
         let mut verdict = state.authorize(&identity_hex, &destination.to_hex_string());
         let collisions = match verdict.rule {
             Rule::IdentityTrusted | Rule::DefaultClosed | Rule::DestinationDenied => {
@@ -956,36 +984,35 @@ impl TrustStore {
             }
             _ => Vec::new(),
         };
-        let presence_refuses = verdict.rule == Rule::IdentityTrusted
+        let presence_rung = verdict.rule == Rule::IdentityTrusted
             && self.collision_protection()
-            && collisions.is_empty()
-            && {
-                let name_hash_hex = hex_lower(name_hash);
-                match self.heard_under_trusted_for_all(
-                    &state,
-                    &name_hash_hex,
-                    name_hash,
-                    &identity_hex,
-                    now,
-                ) {
-                    Some((_, holder)) => {
-                        state.remember_refusal(&name_hash_hex, &holder, &identity_hex);
-                        true
-                    }
-                    None => false,
-                }
-            };
-        if self.collision_refuses(verdict.rule, &collisions) || presence_refuses {
+            && collisions.is_empty();
+        let holder = if presence_rung {
+            self.heard_under_trusted_for_all(
+                state,
+                &hex_lower(name_hash),
+                name_hash,
+                &identity_hex,
+                now,
+            )
+            .map(|(_, holder)| holder)
+        } else {
+            None
+        };
+        if self.collision_refuses(verdict.rule, &collisions) || holder.is_some() {
             verdict = Verdict {
                 decision: Decision::Refuse,
                 rule: Rule::IdentityChanged,
             };
         }
-        OriginVerdict {
-            verdict,
-            destination,
-            collisions,
-        }
+        (
+            OriginVerdict {
+                verdict,
+                destination,
+                collisions,
+            },
+            holder,
+        )
     }
 
     /// `authorize_origin_at` judged once at `now`, with the owner line it may owe left to
@@ -11378,6 +11405,58 @@ mod tests {
             );
         }
         assert_eq!(surface.texts().len(), 1, "{:#?}", surface.texts());
+    }
+
+    /// The read-only verdict refuses the insider as `authorize_origin_at` does, and arms
+    /// and tells nothing however often it is asked; the memo-writing twin then arms it.
+    #[test]
+    fn origin_verdict_at_refuses_a_presence_collision_and_arms_no_memo() {
+        let fx = Fixture::new("trust-presence-verdict-arms-nothing");
+        let surface = Arc::new(RecordingSurface::default());
+        fx.store
+            .attach_surface(Arc::downgrade(&surface) as Weak<dyn KnockSurface>);
+        fx.store
+            .attach_presence(Arc::downgrade(&fx.mesh.0) as Weak<dyn InstancePresence>);
+        fx.store.set_collision_protection(true);
+        let victim = announced("alpha");
+        fx.announce(&victim, t_epoch(2_000));
+        fx.trust_identity(&victim.identity_hash, t_epoch(2_100));
+        let insider = announced("alpha");
+        fx.announce(&insider, t_epoch(3_000));
+        fx.trust_identity(&insider.identity_hash, t_epoch(3_100));
+        let instance = victim.name_hash.as_str();
+        let identity = parse_hash(&insider.identity_hash).unwrap();
+        let name_hash = decode_name_hash(instance).unwrap();
+
+        for _ in 0..2 {
+            assert_eq!(
+                fx.store
+                    .origin_verdict_at(&identity, &name_hash, t_epoch(3_600))
+                    .verdict,
+                verdict(Decision::Refuse, Rule::IdentityChanged)
+            );
+            let state = fx.store.inner.lock();
+            assert!(
+                state.presence_memos.is_empty(),
+                "{:#?}",
+                state.presence_memos
+            );
+            assert!(memo_order(&state).is_empty());
+            assert!(shared_line_order(&state).is_empty());
+        }
+        assert!(surface.texts().is_empty(), "{:#?}", surface.texts());
+
+        assert_eq!(
+            fx.store
+                .authorize_origin_at(&identity, &name_hash, t_epoch(3_600))
+                .verdict,
+            verdict(Decision::Refuse, Rule::IdentityChanged)
+        );
+        let state = fx.store.inner.lock();
+        assert_eq!(
+            state.presence_memos.get(instance).map(|memo| &memo.holder),
+            Some(&victim.identity_hash)
+        );
     }
 
     /// `.mesh trust <new destination>` clears the instance's memo along with admitting the

@@ -22,10 +22,6 @@ mod mcp_factory;
 mod mcp_tool_policy;
 pub(crate) mod memory;
 pub(crate) mod memory_migrate;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the mesh profile commands will call it")
-)]
 pub(crate) mod mesh_block;
 pub(crate) mod mesh_config;
 pub(crate) mod mesh_digest;
@@ -39,6 +35,11 @@ mod rag_cache;
 pub(crate) mod remove_client;
 mod request_context;
 pub(crate) mod reserved_agents;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the network find verb is the first caller")
+)]
+pub(crate) mod rns_block;
 mod role;
 mod round_chains;
 mod run_stats;

@@ -48,11 +48,31 @@ pub(super) fn confirm_preview_or_flag(
     confirm_or_flag_showing(prompter, question, Some(preview), flag, flag_given)
 }
 
+/// `confirm_preview_or_flag` for a verb that takes no confirming flag: with no terminal
+/// on stdin the error names none.
+pub(super) fn confirm_preview(
+    prompter: &dyn Prompter,
+    preview: &str,
+    question: &str,
+) -> Result<bool> {
+    confirm_showing(prompter, question, Some(preview), None, false)
+}
+
 pub(super) fn confirm_or_flag_showing(
     prompter: &dyn Prompter,
     question: &str,
     preview: Option<&str>,
     flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    confirm_showing(prompter, question, preview, Some(flag), flag_given)
+}
+
+fn confirm_showing(
+    prompter: &dyn Prompter,
+    question: &str,
+    preview: Option<&str>,
+    flag: Option<&str>,
     flag_given: bool,
 ) -> Result<bool> {
     #[cfg(test)]
@@ -67,7 +87,7 @@ pub(super) fn confirm_or_flag_showing(
         return Ok(answer.unwrap_or_else(|err| {
             // The question can carry a peer's name, which mesh log lines never do.
             debug!(
-                "mesh confirmation for {flag} read as no: {}",
+                "mesh confirmation read as no: {}",
                 redact_hashes(&format!("{err:#}"))
             );
             false
@@ -76,10 +96,10 @@ pub(super) fn confirm_or_flag_showing(
     confirm_on_terminal(question, flag, flag_given)
 }
 
-fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<bool> {
+fn confirm_on_terminal(question: &str, flag: Option<&str>, flag_given: bool) -> Result<bool> {
     // A test never opens a prompt on the terminal it was started from.
     let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
-    confirm_or_flag_with(question, flag, flag_given, stdin_is_tty, |question| {
+    let ask = |question: &str| {
         let req = PromptRequest {
             default: Some(serde_json::json!(false)),
             ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
@@ -88,7 +108,11 @@ fn confirm_on_terminal(question: &str, flag: &str, flag_given: bool) -> Result<b
             Some(PromptAnswer::Confirmed(yes)) => Some(yes),
             _ => None,
         }
-    })
+    };
+    match flag {
+        Some(flag) => confirm_or_flag_with(question, flag, flag_given, stdin_is_tty, ask),
+        None => confirm_without_flag_with(question, stdin_is_tty, ask),
+    }
 }
 
 /// The prompter a `.mesh` question is drawn by when the full-screen UI does not take it,
@@ -129,6 +153,17 @@ pub(crate) fn confirm_or_flag_with(
         bail!(
             "{question} Standard input is not a terminal, so there is no prompt to answer; pass {flag} to confirm."
         );
+    }
+    Ok(prompt(question).unwrap_or(false))
+}
+
+pub(super) fn confirm_without_flag_with(
+    question: &str,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(&str) -> Option<bool>,
+) -> Result<bool> {
+    if !stdin_is_tty {
+        bail!("{question} Standard input is not a terminal, so there is no prompt to answer.");
     }
     Ok(prompt(question).unwrap_or(false))
 }
@@ -261,6 +296,60 @@ fn picked(answer: PromptAnswer, options: &[String]) -> Result<Option<String>> {
     Ok(Some(choice))
 }
 
+/// A free-text question for a `.mesh` verb, the open sibling of [`Pick`].
+pub(crate) struct Typed<'a> {
+    pub(crate) group: &'a str,
+    pub(crate) verb: &'a str,
+    pub(crate) question: &'a str,
+    pub(crate) help: Option<String>,
+}
+
+/// Asks the human to type an answer, handed back as typed: Esc is `None` and an empty
+/// answer is `Some("")`. Ctrl-C, a failing prompter and no terminal behave as in
+/// [`pick_one`].
+pub(crate) fn type_one(prompter: &dyn Prompter, typed: Typed<'_>) -> Result<Option<String>> {
+    #[cfg(test)]
+    if prompt_script::forced_tty().is_some() {
+        return type_on_terminal(typed);
+    }
+    if crate::tui::active() {
+        return typed_text(crate::prompt::ask(prompter, type_request(&typed))?);
+    }
+    type_on_terminal(typed)
+}
+
+fn type_on_terminal(typed: Typed<'_>) -> Result<Option<String>> {
+    // A test never opens a prompt on the terminal it was started from.
+    let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
+    type_one_with(typed, stdin_is_tty, |req| prompter.prompt(req))
+}
+
+pub(super) fn type_one_with(
+    typed: Typed<'_>,
+    stdin_is_tty: bool,
+    prompt: impl FnOnce(PromptRequest) -> Result<PromptAnswer>,
+) -> Result<Option<String>> {
+    if !stdin_is_tty {
+        MeshOutput.usage(typed.group, typed.verb);
+        return Ok(None);
+    }
+    typed_text(prompt(type_request(&typed))?)
+}
+
+fn type_request(typed: &Typed<'_>) -> PromptRequest {
+    PromptRequest {
+        help: typed.help.clone(),
+        ..PromptRequest::new(PromptAction::Input, typed.question, Origin::detached())
+    }
+}
+
+fn typed_text(answer: PromptAnswer) -> Result<Option<String>> {
+    match answer {
+        PromptAnswer::Cancelled => Ok(None),
+        answer => answer.into_text().map(Some),
+    }
+}
+
 pub(crate) fn colour_allowed(stream_is_tty: bool, no_color: bool) -> bool {
     stream_is_tty && !no_color
 }
@@ -353,11 +442,11 @@ impl MeshOutput {
 pub(crate) mod prompt_script {
     //! Scripted stand-in for the `.mesh` prompts. The inquire prompter cannot run under
     //! the test harness, so while a guard is installed `confirm_or_flag`,
-    //! `prompt_answer_text` and `pick_one` take their terminal state from the guard and
-    //! ask `Scripted`, which answers each prompt from a queue (one of yes/no answers, one
-    //! of typed texts, one of select answers), or from a closure that runs while the
-    //! question stands, counting and recording each prompt asked. The script is
-    //! process-global: tests using it must be `#[serial]`.
+    //! `prompt_answer_text`, `pick_one` and `type_one` take their terminal state from the
+    //! guard and ask `Scripted`, which answers each prompt from a queue (one of yes/no
+    //! answers, one of typed texts, one of select answers), or from a closure that runs
+    //! while the question stands, counting and recording each prompt asked. The script
+    //! is process-global: tests using it must be `#[serial]`.
 
     use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
     use anyhow::Result;
@@ -405,10 +494,38 @@ pub(crate) mod prompt_script {
     /// to back; a select beyond them panics.
     #[must_use]
     pub fn install_picks(answers: &[PromptAnswer]) -> ScriptGuard {
-        let guard = install_with_state(TTY, &[]);
+        install_picks_and_answers(answers, &[])
+    }
+
+    /// `install_picks`, with the yes/no prompts answered from `answers`, front to back.
+    #[must_use]
+    pub fn install_picks_and_answers(picks: &[PromptAnswer], answers: &[bool]) -> ScriptGuard {
+        let guard = install_with_state(TTY, answers);
         *PICK_ANSWERS
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner()) = answers.to_vec();
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = picks.to_vec();
+        guard
+    }
+
+    /// Forces a terminal on stdin and fills all three queues at once, for a verb that
+    /// asks confirms, text prompts and selects in one run; each queue is read front to
+    /// back and a prompt beyond its queue panics.
+    #[must_use]
+    pub fn install_answers(
+        confirms: &[bool],
+        texts: &[Option<&str>],
+        picks: &[PromptAnswer],
+    ) -> ScriptGuard {
+        let guard = install_with_state(TTY, confirms);
+        *TEXT_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = texts
+            .iter()
+            .map(|answer| answer.map(str::to_string))
+            .collect();
+        *PICK_ANSWERS
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner()) = picks.to_vec();
         guard
     }
 

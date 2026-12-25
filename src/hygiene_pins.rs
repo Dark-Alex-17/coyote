@@ -1640,6 +1640,7 @@ const UNDISPATCHED_MESH_PATHS: &[(&str, &str)] = &[
     ("tests/mesh_autostart_repl", "access knocks"),
     ("tests/mesh_autostart_repl", "access untrust"),
     ("tests/mesh_autostart_repl", "reply"),
+    ("tests/mesh_invite_repl", "invite --bogus"),
 ];
 
 /// Whether the `/`-separated crate-relative `file` lies in `scope`: it is `<scope>.rs`
@@ -1730,16 +1731,24 @@ fn mesh_paths(literal: &str) -> Vec<(usize, char, String)> {
 }
 
 /// Whether the `.mesh` table dispatches `path`: a top-level verb, a top-level verb and the
-/// word its usage starts with, a group, a group and one of its verbs, or a group and
-/// `help`, which lists the group.
+/// word its usage starts with, a group, a group and one of its verbs, a group and
+/// `help`, which lists the group, or a group and a flag its default command reads.
 fn mesh_table_dispatches(path: &str) -> bool {
-    let has_row = |group: &str, verb: &str| {
+    let row = |group: &str, verb: &str| {
         crate::repl::mesh::COMMANDS
             .iter()
-            .any(|row| row.group == group && row.verb == verb)
+            .find(|row| row.group == group && row.verb == verb)
+    };
+    let has_row = |group: &str, verb: &str| row(group, verb).is_some();
+    let default_reads = |group: &str, flag: &str| {
+        crate::repl::mesh::group_default(group)
+            .and_then(|verb| row(group, verb))
+            .is_some_and(|row| row.flags.contains(&flag))
     };
     match path.split_once(' ') {
-        Some((group, verb)) if is_mesh_group(group) => verb == "help" || has_row(group, verb),
+        Some((group, verb)) if is_mesh_group(group) => {
+            verb == "help" || has_row(group, verb) || default_reads(group, verb)
+        }
         Some((verb, sub)) => mesh_sub_verb(verb) == Some(sub),
         None => is_mesh_group(path) || has_row("", path),
     }
@@ -1778,6 +1787,7 @@ fn mesh_table_dispatches_groups_their_verbs_and_top_level_verbs_only() {
         "access help",
         "session",
         "session name",
+        "invite --uses",
     ] {
         assert!(mesh_table_dispatches(path), "{path}");
     }
@@ -1790,6 +1800,8 @@ fn mesh_table_dispatches_groups_their_verbs_and_top_level_verbs_only() {
         "session rename",
         "session help",
         "on yes",
+        "people --yes",
+        "invite --bogus",
     ] {
         assert!(!mesh_table_dispatches(path), "{path}");
     }

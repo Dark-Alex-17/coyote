@@ -2,13 +2,16 @@ mod access;
 mod args;
 mod completion;
 mod config;
+mod doctor;
 mod envoy;
 mod files;
 mod help;
+mod invite;
 mod messaging;
 mod output;
 mod overview;
 mod people;
+mod setup;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -21,6 +24,7 @@ pub(crate) use overview::*;
 pub(crate) use people::*;
 
 use args::*;
+use invite::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
@@ -107,10 +111,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
-/// A `.mesh` group and its one-line summary.
+/// A `.mesh` group and its one-line summary. `default` names the verb row of the same group
+/// that runs when the group is typed alone or followed straight by a flag.
 pub(crate) struct GroupSpec {
     pub(crate) name: &'static str,
     pub(crate) summary: &'static str,
+    pub(crate) default: Option<&'static str>,
 }
 
 /// One `.mesh` command; `group` "" is the top level.
@@ -134,11 +140,13 @@ pub(crate) struct VerbSpec {
 /// The handler `run_verb` sends a command to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Verb {
+    Setup,
     On,
     Off,
     Connect,
     Status,
     Session,
+    Doctor,
     Help,
     PeopleList,
     PeopleName,
@@ -151,6 +159,9 @@ enum Verb {
     AccessForget,
     AccessRequests,
     AccessAsk,
+    InviteCreate,
+    InviteList,
+    InviteCancel,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -180,32 +191,55 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "people",
         summary: "See the users and sessions you have seen on the mesh, and what one session is doing",
+        default: None,
     },
     GroupSpec {
         name: "access",
         summary: "Decide whom you trust, block or forget, and answer requests to be trusted",
+        default: None,
+    },
+    GroupSpec {
+        name: "invite",
+        summary: "Make invite codes for people you want to trust, and see or cancel the open ones",
+        default: Some("create"),
     },
     GroupSpec {
         name: "messaging",
         summary: "Send to people's sessions, read your inbox and follow up on what you asked",
+        default: None,
     },
     GroupSpec {
         name: "envoy",
         summary: "Shape what your envoy tells other sessions and handle what it escalates to you",
+        default: None,
     },
     GroupSpec {
         name: "files",
         summary: "Share files, decide requests for them and fetch other sessions' files",
+        default: None,
     },
     GroupSpec {
         name: "config",
         summary: "Show your mesh settings and replace your user ID",
+        default: None,
     },
 ];
 
 /// The commands, in `.mesh help` order. Dispatch, completion, the listings and every
 /// usage line read this table.
 pub(crate) const COMMANDS: &[VerbSpec] = &[
+    VerbSpec {
+        group: "",
+        verb: "setup",
+        id: Verb::Setup,
+        usage: ".mesh setup",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Answer a few questions and write the `mesh:` block of config.yaml",
+        note: Some(
+            "It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. It never installs or starts anything; when the mesh service is missing it prints the command that does.",
+        ),
+    },
     VerbSpec {
         group: "",
         verb: "on",
@@ -215,7 +249,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         refused_flags: &[],
         summary: "Join the mesh for this session only; config.yaml is not changed",
         note: Some(
-            "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again.",
+            "It shows what leaves this machine and to whom, then asks. `--fresh` gives this session a new address, so whoever trusted the old one must trust it again and invite codes made before it name the old one.",
         ),
     },
     VerbSpec {
@@ -264,6 +298,18 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
         note: Some(
             "The label replaces the session's name in every line you see, and you can type it, or `<user>/<label>`, in place of its session address. A label on one of your own sessions shows on all of them and, while mesh.share_session_name is on, goes on its status card as its session name.",
+        ),
+    },
+    VerbSpec {
+        group: "",
+        verb: "doctor",
+        id: Verb::Doctor,
+        usage: ".mesh doctor [<who>]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Check this session's mesh, or what stands between you and one session",
+        note: Some(
+            "`.mesh doctor` checks this session's connection to the mesh service, the sessions seen and your mailbox server; `.mesh doctor ann/laptop` checks trust, when it was last seen, a route to it and the last connection, each problem with one next step, and nothing is sent to anyone.",
         ),
     },
     VerbSpec {
@@ -406,6 +452,42 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Ask a session to trust you, with an optional intro",
         note: Some(
             "Use it when a session you want to reach does not trust you yet; its user sees your request and intro, and decides.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "create",
+        id: Verb::InviteCreate,
+        usage: ".mesh invite [create] [--user|--session] [--expires <dur>] [--uses <n>] [--label \"text\"]",
+        flags: &["--user", "--session", "--expires", "--uses", "--label"],
+        refused_flags: &[],
+        summary: "Make an invite code to send to someone; `.mesh invite` alone does the same",
+        note: Some(
+            "It allows one use, lasts 24h and trusts the one session that answers, unless `--uses`, `--expires` (at most 30d) or `--user`, which trusts every session of their user, say otherwise. The code names this session's address, so `.mesh on --fresh` leaves codes made before it naming the old one.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "list",
+        id: Verb::InviteList,
+        usage: ".mesh invite list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List your open invites: whom each is for, its uses left and when it expires",
+        note: Some(
+            "Only open invites show. The codes themselves are never stored, so keep a code you may want to cancel.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "cancel",
+        id: Verb::InviteCancel,
+        usage: ".mesh invite cancel <code>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Cancel an open invite so its code stops working",
+        note: Some(
+            "Pass the code you sent. An invite whose code you no longer have simply expires.",
         ),
     },
     VerbSpec {
@@ -730,12 +812,14 @@ async fn run_verb(
         return Ok(());
     };
     let (group, verb, rest) = if is_group(first) {
-        match split_verb(rest) {
-            None | Some(("help" | "--help", None)) => {
+        match (split_verb(rest), group_default(first)) {
+            (Some(("help" | "--help", None)), _) | (None, None) => {
                 out_text(&render_group_help(first));
                 return Ok(());
             }
-            Some((verb, rest)) => (first, verb, rest),
+            (None, Some(default)) => (first, default, None),
+            (Some((word, _)), Some(default)) if word.starts_with("--") => (first, default, rest),
+            (Some((verb, rest)), _) => (first, verb, rest),
         }
     } else if first == "--help" && rest.is_none() {
         out_text(&render_help());
@@ -751,6 +835,7 @@ async fn run_verb(
         return Ok(());
     }
     match spec.id {
+        Verb::Setup => setup::setup(ctx, rest).await,
         Verb::On => turn_on(ctx, rest).await,
         Verb::Off => turn_off(ctx, rest).await,
         Verb::Connect => connect(ctx, &abort_signal, rest).await,
@@ -765,6 +850,7 @@ async fn run_verb(
                 "{UNKNOWN_COMMAND_LEAD}session {sub}': `.mesh session` has one command, `name`. Type `.mesh session` for its usage."
             ),
         },
+        Verb::Doctor => doctor::doctor(ctx, rest).await,
         Verb::Help => match rest {
             Some(group) if is_group(group) => {
                 out_text(&render_group_help(group));
@@ -787,6 +873,9 @@ async fn run_verb(
         Verb::AccessForget => forget(ctx, rest),
         Verb::AccessRequests => knocks(ctx),
         Verb::AccessAsk => knock(ctx, &abort_signal, rest).await,
+        Verb::InviteCreate => invite_create(ctx, rest),
+        Verb::InviteList => invite_list(ctx, rest),
+        Verb::InviteCancel => invite_cancel(ctx, rest),
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -802,7 +891,7 @@ async fn run_verb(
         Verb::FilesAllow => allow(ctx, rest),
         Verb::FilesDeny => deny(ctx, rest),
         Verb::FilesUnshare => unshare(ctx, rest),
-        Verb::FilesRequests => pending(ctx, PendingList::Access),
+        Verb::FilesRequests => files::requests(ctx).await,
         Verb::FilesGrant => grant(ctx, rest).await,
         Verb::FilesRefuse => refuse(ctx, rest).await,
         Verb::FilesRequest => request(ctx, &abort_signal, rest).await,
@@ -818,6 +907,14 @@ async fn run_verb(
 
 pub(crate) fn is_group(word: &str) -> bool {
     GROUPS.iter().any(|group| group.name == word)
+}
+
+/// The verb `group` runs when typed alone or followed straight by a flag.
+pub(crate) fn group_default(group: &str) -> Option<&'static str> {
+    GROUPS
+        .iter()
+        .find(|spec| spec.name == group)
+        .and_then(|spec| spec.default)
 }
 
 fn unknown_command_error(group: &str, verb: &str) -> String {
@@ -4212,6 +4309,7 @@ mod tests {
         for GroupSpec {
             name: group,
             summary,
+            ..
         } in GROUPS
         {
             assert!(help.contains(&format!("│ .mesh {group} ")), "{help}");
@@ -5248,7 +5346,7 @@ mod tests {
             use super::*;
 
             /// Every flag `parse_mutation_args` knows how to read.
-            const KNOWN_FLAGS: [&str; 19] = [
+            const KNOWN_FLAGS: [&str; 24] = [
                 "--yes",
                 "--dry-run",
                 "--stale",
@@ -5268,11 +5366,16 @@ mod tests {
                 "--silent",
                 "--prefix",
                 "--next",
+                "--user",
+                "--session",
+                "--expires",
+                "--uses",
+                "--label",
             ];
 
             /// The verbs read through `parse_mutation_args` and every flag each accepts,
             /// refused-with-teaching ones included.
-            const ACCEPTED: [(&str, &str, &[&str]); 14] = [
+            const ACCEPTED: [(&str, &str, &[&str]); 15] = [
                 (
                     "messaging",
                     "inbox",
@@ -5334,6 +5437,11 @@ mod tests {
                     "grant",
                     &["--standing", "--for", "--global", "--workspace"],
                 ),
+                (
+                    "invite",
+                    "create",
+                    &["--user", "--session", "--expires", "--uses", "--label"],
+                ),
             ];
 
             /// `files grant` reads its flags after the request id.
@@ -5347,10 +5455,10 @@ mod tests {
 
             fn with_value(flag: &str) -> String {
                 match flag {
-                    "--older-than" | "--for" => format!("{flag} 30m"),
-                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next" => {
-                        format!("{flag} x")
-                    }
+                    "--older-than" | "--for" | "--expires" => format!("{flag} 30m"),
+                    "--uses" => format!("{flag} 2"),
+                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
+                    | "--label" => format!("{flag} x"),
                     _ => flag.to_string(),
                 }
             }
@@ -5582,6 +5690,177 @@ mod tests {
                 run_async(run(&mut ctx, ".mesh access revoke session --yes --dry-run"))
                     .expect("with no target the usage is printed instead");
                 assert!(!stdout_lines().is_empty());
+            }
+        }
+
+        mod invite_verbs {
+            use super::*;
+            use crate::mesh::invite::ReplyCode;
+            use crate::mesh::invites::{InviteScope, InviteStore, NewInvite};
+
+            #[test]
+            fn every_group_default_names_a_command_of_its_own_group() {
+                for group in GROUPS {
+                    if let Some(verb) = group.default {
+                        assert!(
+                            verb_spec(group.name, verb).is_some(),
+                            "{} runs `{verb}`, which is no command of the group",
+                            group.name
+                        );
+                    }
+                }
+                assert_eq!(group_default("invite"), Some("create"));
+                assert_eq!(group_default("people"), None);
+                assert_eq!(group_default("bogus"), None);
+            }
+
+            /// The mesh is off, so every line that reaches `create` is refused with the
+            /// mesh-off text once its flags have been read. The lines no command row names
+            /// get their `.mesh` when they run, so the literal-path hygiene pin skips them.
+            #[test]
+            #[serial]
+            fn invite_alone_or_with_a_flag_first_runs_create_and_help_still_shows_the_group() {
+                let _env = MeshTestEnv::new("repl-mesh-invite-routing").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let mesh = |words: &str| format!(".mesh {words}");
+
+                for line in [
+                    ".mesh invite",
+                    ".mesh invite create",
+                    ".mesh invite --user",
+                    ".mesh invite --session --expires 7d --uses 3 --label \"for Bob\"",
+                    ".mesh invite create --expires 30d --uses 100",
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), MESH_OFF, "{line}");
+                }
+                assert_eq!(
+                    err_of(&mut ctx, &mesh("invite bogus")),
+                    unknown_command_error("invite", "bogus")
+                );
+                assert_eq!(
+                    err_of(&mut ctx, &mesh("people --yes")),
+                    unknown_command_error("people", "--yes")
+                );
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+
+                let group = render_group_help("invite");
+                for words in ["invite help", "invite --help", "help invite"] {
+                    assert_eq!(
+                        run_async(out_of(&mut ctx, &mesh(words))).unwrap(),
+                        group,
+                        "{words}"
+                    );
+                }
+                assert_eq!(
+                    run_async(out_of(&mut ctx, ".mesh people")).unwrap(),
+                    render_group_help("people")
+                );
+                for verb in ["create", "list", "cancel"] {
+                    assert_eq!(
+                        run_async(out_of(&mut ctx, &format!(".mesh invite {verb} --help")))
+                            .unwrap(),
+                        render_verb_help("invite", verb)
+                    );
+                }
+            }
+
+            #[test]
+            #[serial]
+            fn create_refuses_bad_arguments_before_it_checks_the_mesh() {
+                let _env = MeshTestEnv::new("repl-mesh-invite-refusals").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let usage = render_verb_help("invite", "create");
+                let not_uses = |text: &str| {
+                    format!("'{text}' is not a number of uses: use a whole number from 1 to 100.")
+                };
+
+                for (line, expected) in [
+                    (".mesh invite --uses 0", not_uses("0")),
+                    (".mesh invite --uses 101", not_uses("101")),
+                    (".mesh invite create --uses x", not_uses("x")),
+                    (".mesh invite --uses -1", not_uses("-1")),
+                    (
+                        ".mesh invite --expires 60d",
+                        "'60d' is too long: an invite lasts at most 30d.".to_string(),
+                    ),
+                    (
+                        ".mesh invite --expires 721h",
+                        "'721h' is too long: an invite lasts at most 30d.".to_string(),
+                    ),
+                    (
+                        ".mesh invite --expires soon",
+                        "'soon' is not a duration: use a whole number of days, hours or minutes, such as 30d, 12h or 90m.".to_string(),
+                    ),
+                    (
+                        ".mesh invite --user --session",
+                        format!(
+                            "`--user` trusts every session of their user and `--session` the one session that answers; pass one or neither. {usage}"
+                        ),
+                    ),
+                    (
+                        ".mesh invite create bob",
+                        unexpected("bob", "invite", "create").to_string(),
+                    ),
+                    (
+                        ".mesh invite --label",
+                        format!("'--label' needs a value. {usage}"),
+                    ),
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), expected, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn list_and_cancel_work_with_the_mesh_off() {
+                let _env = MeshTestEnv::new("repl-mesh-invite-off").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let out =
+                    |ctx: &mut RequestContext, line: &str| run_async(out_of(ctx, line)).unwrap();
+
+                assert_eq!(out(&mut ctx, ".mesh invite list"), NO_OPEN_INVITES);
+                let code = InviteStore::new(&MeshPaths::from_env().cache_dir)
+                    .create(
+                        [7; 16],
+                        NewInvite {
+                            scope: InviteScope::User,
+                            lifetime: Duration::from_secs(3_600),
+                            uses: 2,
+                            label: Some("for Bob".to_string()),
+                        },
+                        SystemTime::now(),
+                    )
+                    .unwrap();
+                let list = out(&mut ctx, ".mesh invite list");
+                assert!(
+                    list.contains("for Bob") && list.contains("every session of their user"),
+                    "{list}"
+                );
+
+                assert_eq!(
+                    out(&mut ctx, ".mesh invite cancel"),
+                    render_verb_help("invite", "cancel")
+                );
+                let reply = ReplyCode::new([7; 16], [1; 10]);
+                assert_eq!(
+                    err_of(&mut ctx, &format!(".mesh invite cancel {reply}")),
+                    "This is a reply code, not an invite code."
+                );
+                let pasted = code.to_string().replace('-', " ");
+                assert_eq!(
+                    out(&mut ctx, &format!(".mesh invite cancel {pasted}")),
+                    INVITE_CANCELLED
+                );
+                assert_eq!(
+                    err_of(&mut ctx, &format!(".mesh invite cancel {code}")),
+                    INVITE_NOT_FOUND
+                );
+                assert_eq!(out(&mut ctx, ".mesh invite list"), NO_OPEN_INVITES);
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh invite list --all"),
+                    unexpected("--all", "invite", "list").to_string()
+                );
             }
         }
 
@@ -7330,11 +7609,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "17d060932ce00df6f45f8d6be24ba81e079a2d64b242ff445f16145c5a7cf4a2",
+                "af620a82c1ca2a2375bed384d6d67de1196a248104a9e4fd92af0a5e93e086f7",
             ),
             (
                 "help",
-                "17d060932ce00df6f45f8d6be24ba81e079a2d64b242ff445f16145c5a7cf4a2",
+                "af620a82c1ca2a2375bed384d6d67de1196a248104a9e4fd92af0a5e93e086f7",
             ),
             (
                 "people",
@@ -7367,6 +7646,18 @@ mod tests {
             (
                 "help access",
                 "fc5365cd92b88d961cde5ded3b68bef8d2b31a18a2f60b61bb9ebabd7dadecbf",
+            ),
+            (
+                "invite help",
+                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+            ),
+            (
+                "invite --help",
+                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+            ),
+            (
+                "help invite",
+                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
             ),
             (
                 "messaging",
@@ -7433,8 +7724,12 @@ mod tests {
                 "86a56ba2d6199f50b8f5626fd758887b96939ff346c7f5b88b2d77a33b470b2d",
             ),
             (
+                "setup --help",
+                "55cabb9818ee41aaffb28c650e7dbfe32855306ca92cd745469f72737c770c1b",
+            ),
+            (
                 "on --help",
-                "314c406155ab0479a7505dbaf8e109b19c7f670d431c480436c20257e5b29d47",
+                "f01b16331896a1919914a9373418f5054537876e5b8193b45234d7841deb3035",
             ),
             (
                 "off --help",
@@ -7451,6 +7746,10 @@ mod tests {
             (
                 "session --help",
                 "2719bfe953bddbaac568f89d40b4195d6162306f9c2eb8a07c239c33a4f17485",
+            ),
+            (
+                "doctor --help",
+                "384d79254f503c8f30feb6ea77d1849053768d27b640b0fa429c8a85fe88b87e",
             ),
             (
                 "help --help",
@@ -7499,6 +7798,18 @@ mod tests {
             (
                 "access ask --help",
                 "9314918f853154bddd1f73c036bea897e6d29dc0d067d152e982d7ee45772876",
+            ),
+            (
+                "invite create --help",
+                "0872692f6ea7e955b069883ff32d7fb1a94acc5690b015eccd460c926ac19b8f",
+            ),
+            (
+                "invite list --help",
+                "7ceb20eee7415c8badc8f070f6786d0e41483c17fd4867aaef19b79c8e545f64",
+            ),
+            (
+                "invite cancel --help",
+                "a10921729558b8d8338f5387782b8473dd28d2a8b6aefdee471adb59477e70fb",
             ),
             (
                 "messaging send --help",
@@ -7653,16 +7964,22 @@ mod tests {
             );
             let group_rows = GROUPS
                 .iter()
-                .filter(|GroupSpec { name: group, .. }| {
-                    [
-                        group.to_string(),
-                        format!("{group} help"),
-                        format!("{group} --help"),
-                        format!("help {group}"),
-                    ]
-                    .into_iter()
-                    .all(pinned)
-                })
+                .filter(
+                    |GroupSpec {
+                         name: group,
+                         default,
+                         ..
+                     }| {
+                        [
+                            format!("{group} help"),
+                            format!("{group} --help"),
+                            format!("help {group}"),
+                        ]
+                        .into_iter()
+                        .chain(default.is_none().then(|| group.to_string()))
+                        .all(pinned)
+                    },
+                )
                 .count();
             assert_eq!(group_rows, GROUPS.len(), "every group's help is pinned");
 
@@ -8186,7 +8503,9 @@ mod tests {
             let mut list = run_async(out_of(&mut ctx, ".mesh help")).unwrap();
             for GroupSpec { name: group, .. } in GROUPS {
                 list.push('\n');
-                list.push_str(&run_async(out_of(&mut ctx, &format!(".mesh {group}"))).unwrap());
+                list.push_str(
+                    &run_async(out_of(&mut ctx, &format!(".mesh {group} help"))).unwrap(),
+                );
             }
             let rows: Vec<&str> = list
                 .lines()
@@ -8908,6 +9227,7 @@ mod tests {
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
             use crate::mesh::idle::{IdleNotify, Origin};
+            use crate::mesh::invite::{CodeError, CodeKind, InviteCode, ReplyCode};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
@@ -8924,6 +9244,954 @@ mod tests {
             use rmpv::Value;
             use rns_transport::iface::tcp_server::TcpServer;
             use std::sync::atomic::{AtomicUsize, Ordering};
+
+            mod picker_wiring {
+                use super::*;
+
+                fn picked(choice: &str) -> PromptAnswer {
+                    PromptAnswer::Selected(choice.to_string())
+                }
+
+                fn usage(group: &str, verb: &str) -> String {
+                    NoticeText::from(render_verb_help(group, verb)).render(live_prefix())
+                }
+
+                /// The label the session pickers give `destination`, seen ten minutes ago. No
+                /// session here is named, so the short address is its session part and is not
+                /// repeated.
+                fn session_label(runtime: &MeshRuntime, destination: &str) -> String {
+                    format!("{}, seen 10m ago", runtime.who_at(destination))
+                }
+
+                fn user_label(runtime: &MeshRuntime, identity: &str) -> String {
+                    format!(
+                        "{} ({})",
+                        runtime.namer().user(Some(identity)),
+                        short(identity)
+                    )
+                }
+
+                fn ten_minutes_ago() -> SystemTime {
+                    SystemTime::now() - Duration::from_secs(600)
+                }
+
+                /// With no terminal, a verb typed without its target prints the usage it always did
+                /// and asks nothing, even with sessions and users on offer.
+                #[test]
+                #[serial]
+                fn a_bare_verb_without_a_terminal_prints_the_usage_and_asks_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-no-terminal");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_non_interactive();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-no-terminal").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        heard_peer(&started.runtime, "Kip", ten_minutes_ago());
+
+                        for (line, group, verb) in [
+                            ("access ask", "access", "ask"),
+                            ("access trust", "access", "trust"),
+                            ("access trust --yes", "access", "trust"),
+                            ("access trust session", "access", "trust"),
+                            ("access revoke", "access", "revoke"),
+                            ("access block", "access", "block"),
+                            ("access unblock", "access", "unblock"),
+                            ("access forget", "access", "forget"),
+                            ("people info", "people", "info"),
+                        ] {
+                            let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                            assert_eq!(out, usage(group, verb), "{line}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A bare `.mesh access trust` asks whom, then which session, then the confirmation
+                /// the typed form asks; `--yes` on the line is kept and skips the confirmation.
+                #[test]
+                #[serial]
+                fn a_bare_trust_asks_the_reach_then_the_session_then_confirms() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-trust");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-trust").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let (first, first_identity) =
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        let label = session_label(&runtime, &first);
+
+                        {
+                            let _script = prompt_script::install_picks_and_answers(
+                                &[picked("One session"), picked(&label)],
+                                &[true],
+                            );
+                            let out = out_of(&mut ctx, ".mesh access trust").await.unwrap();
+
+                            assert!(out.contains("Trusted "), "{out}");
+                            assert_eq!(prompt_script::prompts_asked(), 3);
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Trust whom?");
+                            assert_eq!(
+                                requests[0].options,
+                                ["One session", "A user and every session of theirs"]
+                            );
+                            assert_eq!(requests[1].question, "Trust which session?");
+                            assert_eq!(requests[1].options, std::slice::from_ref(&label));
+                            assert_eq!(
+                                requests[2].question,
+                                format!("Trust {}?", runtime.who_at(&first))
+                            );
+                            assert_eq!(
+                                runtime.trust().authorize(&first_identity, &first).decision,
+                                Decision::Allow
+                            );
+                        }
+
+                        let (second, second_identity) =
+                            heard_peer(&runtime, "Lou", ten_minutes_ago());
+                        let label = session_label(&runtime, &second);
+                        let _script =
+                            prompt_script::install_picks(&[picked("One session"), picked(&label)]);
+                        let out = out_of(&mut ctx, ".mesh access trust --yes").await.unwrap();
+
+                        assert!(out.contains("Trusted "), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 2);
+                        assert_eq!(
+                            prompt_script::requests()[1].options,
+                            [label],
+                            "the session trusted already is not offered again"
+                        );
+                        assert_eq!(
+                            runtime
+                                .trust()
+                                .authorize(&second_identity, &second)
+                                .decision,
+                            Decision::Allow
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// With the reach typed the reach step is skipped; Esc on either picker, or no at the
+                /// confirmation, leaves the trust list as it was.
+                #[test]
+                #[serial]
+                fn esc_or_no_on_a_picked_block_changes_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-block-esc");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-block-esc").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let (destination, _) = heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        let label = session_label(&runtime, &destination);
+
+                        {
+                            let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                            let out = out_of(&mut ctx, ".mesh access block").await.unwrap();
+                            assert_eq!(out, "");
+                            assert_eq!(prompt_script::prompts_asked(), 1);
+                            assert_eq!(prompt_script::requests()[0].question, "Block whom?");
+                        }
+                        {
+                            let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                            let out = out_of(&mut ctx, ".mesh access block session")
+                                .await
+                                .unwrap();
+                            assert_eq!(out, "");
+                            assert_eq!(prompt_script::prompts_asked(), 1);
+                            assert_eq!(
+                                prompt_script::requests()[0].question,
+                                "Block which session?"
+                            );
+                        }
+                        let _script =
+                            prompt_script::install_picks_and_answers(&[picked(&label)], &[false]);
+                        out_of(&mut ctx, ".mesh access block session")
+                            .await
+                            .unwrap();
+                        assert_eq!(prompt_script::prompts_asked(), 2);
+                        assert!(records_of_others(&runtime).is_empty());
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A picker with nothing to offer is never opened: the usage is printed as before.
+                #[test]
+                #[serial]
+                fn nothing_to_offer_prints_the_usage_and_asks_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-empty");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-empty").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        heard_peer(&started.runtime, "Kip", ten_minutes_ago());
+
+                        for (line, verb) in [
+                            ("access unblock", "unblock"),
+                            ("access unblock session", "unblock"),
+                            ("access unblock user", "unblock"),
+                            ("access revoke session", "revoke"),
+                            ("access revoke user", "revoke"),
+                        ] {
+                            let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                            assert_eq!(out, usage("access", verb), "{line}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// Revoke offers what the trust list grants: the session picker only the session
+                /// with a grant of its own, not one its user's grant covers, and the user picker
+                /// only the user trusted for every session.
+                #[test]
+                #[serial]
+                fn a_bare_revoke_offers_only_what_the_trust_list_grants() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-revoke");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-revoke").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
+                        let now = SystemTime::now();
+                        let (granted, _) = heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        let (covered, covered_identity) =
+                            heard_peer(&runtime, "Lou", ten_minutes_ago());
+                        runtime
+                            .trust()
+                            .trust_destination(slot, &granted, TrustOptions::default(), now)
+                            .unwrap();
+                        runtime
+                            .trust()
+                            .trust_identity(slot, &covered_identity, TrustOptions::default(), now)
+                            .unwrap();
+                        assert_eq!(
+                            runtime
+                                .trust()
+                                .authorize(&covered_identity, &covered)
+                                .decision,
+                            Decision::Allow
+                        );
+
+                        {
+                            let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                            let out = out_of(&mut ctx, ".mesh access revoke session")
+                                .await
+                                .unwrap();
+                            assert_eq!(out, "");
+                            assert_eq!(prompt_script::prompts_asked(), 1);
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Revoke which session?");
+                            assert_eq!(requests[0].options, [session_label(&runtime, &granted)]);
+                        }
+                        let _script = prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                        let out = out_of(&mut ctx, ".mesh access revoke user").await.unwrap();
+                        assert_eq!(out, "");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        let requests = prompt_script::requests();
+                        assert_eq!(requests[0].question, "Revoke which user?");
+                        assert_eq!(
+                            requests[0].options,
+                            [user_label(&runtime, &covered_identity)]
+                        );
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// With the mesh off there is nothing to pick from, so on a terminal each bare
+                /// verb prints its usage and asks nothing.
+                #[test]
+                #[serial]
+                fn a_bare_verb_with_the_mesh_off_prints_the_usage_and_asks_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-mesh-off");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[]);
+                    run_async(async {
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        assert!(ctx.app.mesh.get().is_none());
+
+                        for (line, group, verb) in [
+                            ("access trust", "access", "trust"),
+                            ("access revoke", "access", "revoke"),
+                            ("access block", "access", "block"),
+                            ("access unblock", "access", "unblock"),
+                            ("access forget", "access", "forget"),
+                            ("access ask", "access", "ask"),
+                            ("people info", "people", "info"),
+                        ] {
+                            let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                            assert_eq!(out, usage(group, verb), "{line}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                    });
+                }
+
+                /// With the node up but no candidate for a verb, the bare verb prints its usage
+                /// and asks nothing: before anything is heard, and for `ask` when the only
+                /// session heard belongs to a blocked user.
+                #[test]
+                #[serial]
+                fn a_bare_verb_with_no_candidate_prints_the_usage_and_asks_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-no-candidate");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-no-candidate").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+
+                        for (line, group, verb) in [
+                            ("access trust", "access", "trust"),
+                            ("access block", "access", "block"),
+                            ("access forget", "access", "forget"),
+                            ("access ask", "access", "ask"),
+                            ("people info", "people", "info"),
+                        ] {
+                            let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                            assert_eq!(out, usage(group, verb), "{line}");
+                        }
+
+                        let (_, identity) = heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        runtime
+                            .trust()
+                            .block_identity(
+                                ctx.app.mesh.as_ref(),
+                                &identity,
+                                None,
+                                SystemTime::now(),
+                            )
+                            .unwrap();
+                        let out = out_of(&mut ctx, ".mesh access ask").await.unwrap();
+                        assert_eq!(out, usage("access", "ask"));
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// `.mesh access forget` acts on users only, so it goes straight to the user picker and
+                /// then prints the dry run the typed form prints.
+                #[test]
+                #[serial]
+                fn a_bare_forget_skips_the_reach_step() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-forget");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-forget").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let (_, identity) = heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        let label = user_label(&runtime, &identity);
+                        let _script = prompt_script::install_picks(&[picked(&label)]);
+
+                        let out = out_of(&mut ctx, ".mesh access forget").await.unwrap();
+
+                        assert!(
+                            out.contains(&format!("--confirm forget-{}", short(&identity))),
+                            "{out}"
+                        );
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        let requests = prompt_script::requests();
+                        assert_eq!(requests[0].question, "Forget which user?");
+                        assert_eq!(requests[0].options, [label]);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// `.mesh access ask` picks a seen session, then asks the confirmation it always asks;
+                /// `.mesh people info` offers sessions and users alike and shows the one picked.
+                #[test]
+                #[serial]
+                fn a_bare_ask_and_a_bare_info_pick_their_target() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-picker-ask-info");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-picker-ask-info").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let runtime = started.runtime.clone();
+                        let (destination, identity) =
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                        let session = session_label(&runtime, &destination);
+                        let user = user_label(&runtime, &identity);
+
+                        {
+                            let _script = prompt_script::install_picks_and_answers(
+                                &[picked(&session)],
+                                &[false],
+                            );
+                            let out = out_of(&mut ctx, ".mesh access ask").await.unwrap();
+                            assert!(out.contains("Nothing was sent."), "{out}");
+                            assert_eq!(prompt_script::prompts_asked(), 2);
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Ask which session to trust you?");
+                            assert_eq!(requests[0].options, std::slice::from_ref(&session));
+                            assert_eq!(requests[1].question, "Ask to be trusted?");
+                        }
+
+                        let _script = prompt_script::install_picks(&[picked(&user)]);
+                        let out = out_of(&mut ctx, ".mesh people info").await.unwrap();
+
+                        assert!(out.contains(&format!("user ID: {identity}")), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        let requests = prompt_script::requests();
+                        assert_eq!(requests[0].question, "Show which session or user?");
+                        assert_eq!(requests[0].options, [session, user]);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// The pickers of the verbs that act on one session or user beyond the
+                /// access ones: send, request and fetch offer the sessions they would not
+                /// refuse, forget the users the envoy remembers, and the naming verbs
+                /// every user known or every session seen.
+                mod contact_and_naming {
+                    use super::*;
+                    use crate::config::mesh_config::EnvoyMemoryConfig;
+                    use crate::mesh::envoy_sessions::{
+                        EnvoyRole, EnvoySessions, EnvoyTurn, TEST_DESTINATION,
+                    };
+
+                    /// Each verb typed without `<who>`, the group and verb its usage is
+                    /// printed under.
+                    const BARE: &[(&str, &str, &str)] = &[
+                        ("messaging send", "messaging", "send"),
+                        ("messaging send --yes", "messaging", "send"),
+                        ("messaging send \"hi\"", "messaging", "send"),
+                        ("files request", "files", "request"),
+                        ("files request --yes", "files", "request"),
+                        ("files fetch", "files", "fetch"),
+                        ("envoy memory forget", "envoy", "memory"),
+                        ("envoy memory forget --dry-run", "envoy", "memory"),
+                        ("people name", "people", "name"),
+                        ("session name", "", "session"),
+                    ];
+
+                    /// A peer seen ten minutes ago whose session is trusted.
+                    fn trusted_peer(
+                        runtime: &MeshRuntime,
+                        slot: &dyn LiveMesh,
+                        name: &str,
+                    ) -> (String, String) {
+                        let (destination, identity) = heard_peer(runtime, name, ten_minutes_ago());
+                        runtime
+                            .trust()
+                            .trust_destination(
+                                slot,
+                                &destination,
+                                TrustOptions::default(),
+                                SystemTime::now(),
+                            )
+                            .unwrap();
+                        (destination, identity)
+                    }
+
+                    /// Puts one conversation with `identity` in an envoy memory store under
+                    /// `runtime`'s cache dir.
+                    fn remember(runtime: &MeshRuntime, identity: &str) {
+                        let config = EnvoyMemoryConfig {
+                            enabled: true,
+                            ..EnvoyMemoryConfig::default()
+                        };
+                        let turns = vec![EnvoyTurn {
+                            role: EnvoyRole::User,
+                            text: "where were we?".into(),
+                        }];
+                        EnvoySessions::open(runtime.cache_dir(), "fork-instance", &config)
+                            .unwrap()
+                            .save(
+                                identity,
+                                TEST_DESTINATION,
+                                "a-thread",
+                                turns,
+                                SystemTime::now(),
+                            )
+                            .unwrap();
+                    }
+
+                    fn remembered(runtime: &MeshRuntime) -> Vec<String> {
+                        EnvoySessions::remembered_everywhere(
+                            runtime.cache_dir(),
+                            &EnvoyMemoryConfig::default(),
+                        )
+                        .unwrap()
+                        .by_identity
+                        .keys()
+                        .cloned()
+                        .collect()
+                    }
+
+                    /// With no terminal each verb prints the usage it always did and asks
+                    /// nothing, though every picker would have something to offer.
+                    #[test]
+                    #[serial]
+                    fn without_a_terminal_each_verb_prints_the_usage_and_asks_nothing() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-no-terminal");
+                        let _capture = capture::install();
+                        let _script = prompt_script::install_non_interactive();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-no-terminal").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            let (_, identity) =
+                                trusted_peer(&runtime, ctx.app.mesh.as_ref(), "Tia");
+                            remember(&runtime, &identity);
+
+                            for (line, group, verb) in BARE {
+                                let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                                assert_eq!(out, usage(group, verb), "{line}");
+                            }
+                            assert_eq!(prompt_script::prompts_asked(), 0);
+                            assert_eq!(remembered(&runtime), [identity]);
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// With the mesh off there is nothing to pick from, so on a terminal
+                    /// each verb prints its usage and asks nothing.
+                    #[test]
+                    #[serial]
+                    fn with_the_mesh_off_each_verb_prints_the_usage_and_asks_nothing() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-mesh-off");
+                        let _capture = capture::install();
+                        let _script = prompt_script::install_picks(&[]);
+                        run_async(async {
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            assert!(ctx.app.mesh.get().is_none());
+
+                            for (line, group, verb) in BARE {
+                                let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                                assert_eq!(out, usage(group, verb), "{line}");
+                            }
+                            assert_eq!(prompt_script::prompts_asked(), 0);
+                        });
+                    }
+
+                    /// With nothing to offer each verb prints its usage and asks nothing:
+                    /// before anyone is seen, and for send, request and fetch while the
+                    /// only sessions seen are untrusted, or trusted with their user blocked.
+                    #[test]
+                    #[serial]
+                    fn with_no_candidate_each_verb_prints_the_usage_and_asks_nothing() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-no-candidate");
+                        let _capture = capture::install();
+                        let _script = prompt_script::install_picks(&[]);
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-no-candidate").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+
+                            for (line, group, verb) in BARE {
+                                let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                                assert_eq!(out, usage(group, verb), "{line}");
+                            }
+
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                            let (_, blocked) = trusted_peer(&runtime, ctx.app.mesh.as_ref(), "Lou");
+                            runtime
+                                .trust()
+                                .block_identity(
+                                    ctx.app.mesh.as_ref(),
+                                    &blocked,
+                                    None,
+                                    SystemTime::now(),
+                                )
+                                .unwrap();
+                            for (line, group, verb) in &BARE[..6] {
+                                let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                                assert_eq!(out, usage(group, verb), "{line}");
+                            }
+                            assert_eq!(prompt_script::prompts_asked(), 0);
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// Esc at each picker ends the verb with nothing printed and nothing
+                    /// sent, forgotten or named.
+                    #[test]
+                    #[serial]
+                    fn esc_at_each_picker_changes_nothing() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-esc");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-esc").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            let (destination, identity) =
+                                trusted_peer(&runtime, ctx.app.mesh.as_ref(), "Tia");
+                            remember(&runtime, &identity);
+                            let who = runtime.who_at(&destination);
+
+                            for (line, _, _) in BARE {
+                                let _script =
+                                    prompt_script::install_picks(&[PromptAnswer::Cancelled]);
+                                let out = out_of(&mut ctx, &format!(".mesh {line}")).await.unwrap();
+                                assert_eq!(out, "", "{line}");
+                                assert_eq!(prompt_script::prompts_asked(), 1, "{line}");
+                            }
+                            assert!(ctx.app.mesh.correlations().list().is_empty());
+                            assert_eq!(remembered(&runtime), [identity]);
+                            assert_eq!(runtime.who_at(&destination), who);
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// Send offers only the seen, trusted, unblocked sessions; the picked
+                    /// one gets the confirmation the typed form gets, with `--yes` and a
+                    /// quoted text kept from the line.
+                    #[test]
+                    #[serial]
+                    fn a_send_without_who_picks_a_trusted_session_and_confirms() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-send");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-send").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            let slot: &dyn LiveMesh = ctx.app.mesh.as_ref();
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                            let (destination, _) = trusted_peer(&runtime, slot, "Tia");
+                            let (_, blocked) = trusted_peer(&runtime, slot, "Lou");
+                            runtime
+                                .trust()
+                                .block_identity(slot, &blocked, None, SystemTime::now())
+                                .unwrap();
+                            let label = session_label(&runtime, &destination);
+
+                            let _script = prompt_script::install_picks_and_answers(
+                                &[picked(&label)],
+                                &[false],
+                            );
+                            let out = out_of(&mut ctx, ".mesh messaging send \"hi\"")
+                                .await
+                                .unwrap();
+                            assert!(out.contains("Nothing was sent."), "{out}");
+                            assert_eq!(prompt_script::prompts_asked(), 2);
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Send to which session?");
+                            assert_eq!(requests[0].options, std::slice::from_ref(&label));
+                            assert_eq!(requests[1].question, "Send it?");
+                            assert!(ctx.app.mesh.correlations().list().is_empty());
+
+                            let _script = prompt_script::install_picks(&[]);
+                            let err = run(&mut ctx, ".mesh messaging send nothex \"hi\"")
+                                .await
+                                .unwrap_err()
+                                .to_string();
+                            assert!(
+                                err.contains("unique prefix"),
+                                "an unquoted first word is the target: {err}"
+                            );
+                            assert_eq!(prompt_script::prompts_asked(), 0);
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// A bare send asks for the text after the pick and sends it as typed:
+                    /// a quote or an `--attach` in it is text, not line syntax. Esc or an
+                    /// empty answer at the text prompt sends nothing.
+                    #[test]
+                    #[serial]
+                    fn a_bare_send_asks_for_the_text_and_keeps_it_whole() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-send-text");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-send-text").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            let (destination, _) =
+                                trusted_peer(&runtime, ctx.app.mesh.as_ref(), "Tia");
+                            let label = session_label(&runtime, &destination);
+
+                            for answer in [None, Some(""), Some("   ")] {
+                                let _script = prompt_script::install_answers(
+                                    &[],
+                                    &[answer],
+                                    &[picked(&label)],
+                                );
+                                let out = out_of(&mut ctx, ".mesh messaging send").await.unwrap();
+                                assert_eq!(out, "", "{answer:?}");
+                                assert_eq!(prompt_script::prompts_asked(), 2, "{answer:?}");
+                                assert_eq!(prompt_script::requests()[1].question, "Text to send:");
+                            }
+
+                            let _script = prompt_script::install_answers(
+                                &[false],
+                                &[Some("say \"hi\" --attach missing.txt")],
+                                &[picked(&label)],
+                            );
+                            let out = out_of(&mut ctx, ".mesh messaging send").await.unwrap();
+                            assert!(out.contains("Nothing was sent."), "{out}");
+                            assert!(
+                                !out.contains("missing.txt"),
+                                "the typed --attach is text: {out}"
+                            );
+                            assert_eq!(prompt_script::prompts_asked(), 3);
+                            assert_eq!(prompt_script::requests()[2].question, "Send it?");
+                            assert!(ctx.app.mesh.correlations().list().is_empty());
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// A bare request picks a trusted session, asks for the paths split as
+                    /// the line splits them, then asks the confirmation the typed form asks.
+                    #[test]
+                    #[serial]
+                    fn a_bare_request_picks_the_session_then_asks_for_the_paths() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-request");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-request").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                            let (destination, _) =
+                                trusted_peer(&runtime, ctx.app.mesh.as_ref(), "Tia");
+                            let label = session_label(&runtime, &destination);
+
+                            {
+                                let _script =
+                                    prompt_script::install_answers(&[], &[None], &[picked(&label)]);
+                                let out = out_of(&mut ctx, ".mesh files request").await.unwrap();
+                                assert_eq!(out, "");
+                                assert_eq!(prompt_script::prompts_asked(), 2);
+                            }
+
+                            let _script = prompt_script::install_answers(
+                                &[false],
+                                &[Some("docs/a.md \"docs/b c.md\"")],
+                                &[picked(&label)],
+                            );
+                            let out = out_of(&mut ctx, ".mesh files request --reason why")
+                                .await
+                                .unwrap();
+                            assert!(out.contains("Nothing was sent."), "{out}");
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Ask which session for files?");
+                            assert_eq!(requests[0].options, [label]);
+                            assert_eq!(
+                                requests[1].question,
+                                "Paths to ask for (separated by spaces):"
+                            );
+                            assert_eq!(
+                                requests[2].question,
+                                format!(
+                                    "Ask {} for 2 path(s): docs/a.md, docs/b c.md?",
+                                    short(&destination)
+                                )
+                            );
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// A bare fetch picks a trusted session and asks for the path, then
+                    /// runs the fetch the typed form runs, which here finds no route.
+                    #[test]
+                    #[serial]
+                    fn a_bare_fetch_picks_the_session_then_asks_for_the_path() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-fetch");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-fetch").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                            let (destination, _) =
+                                trusted_peer(&runtime, ctx.app.mesh.as_ref(), "Tia");
+                            let label = session_label(&runtime, &destination);
+
+                            {
+                                let _script = prompt_script::install_answers(
+                                    &[],
+                                    &[Some("")],
+                                    &[picked(&label)],
+                                );
+                                let out = out_of(&mut ctx, ".mesh files fetch").await.unwrap();
+                                assert_eq!(out, "");
+                                assert_eq!(prompt_script::prompts_asked(), 2);
+                            }
+
+                            let _script = prompt_script::install_answers(
+                                &[],
+                                &[Some("docs/a.md")],
+                                &[picked(&label)],
+                            );
+                            let err = refusal(&mut ctx, ".mesh files fetch").await;
+                            assert!(err.contains("A fetch runs live or not at all"), "{err}");
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Fetch from which session?");
+                            assert_eq!(requests[0].options, [label]);
+                            assert_eq!(requests[1].question, "Path to fetch:");
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// A bare forget offers the users the envoy remembers and no `all`, and
+                    /// the pick runs the forget the typed form runs, flags kept.
+                    #[test]
+                    #[serial]
+                    fn a_bare_forget_offers_the_remembered_users_and_no_all() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-forget");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-forget").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            heard_peer(&runtime, "Kip", ten_minutes_ago());
+                            let (_, identity) = heard_peer(&runtime, "Tia", ten_minutes_ago());
+                            remember(&runtime, &identity);
+                            remember(&runtime, runtime.fingerprint());
+                            let label = user_label(&runtime, &identity);
+
+                            {
+                                let _script = prompt_script::install_picks(&[picked(&label)]);
+                                let out = out_of(&mut ctx, ".mesh envoy memory forget --dry-run")
+                                    .await
+                                    .unwrap();
+                                assert!(
+                                    out.starts_with(&format!(
+                                        "Would forget 1 remembered conversation of user {}",
+                                        short(&identity)
+                                    )),
+                                    "{out}"
+                                );
+                                let requests = prompt_script::requests();
+                                assert_eq!(
+                                    requests[0].question,
+                                    "Forget what the envoy remembers of which user?"
+                                );
+                                assert_eq!(requests[0].options, std::slice::from_ref(&label));
+                            }
+
+                            let _script = prompt_script::install_picks(&[picked(&label)]);
+                            let out = out_of(&mut ctx, ".mesh envoy memory forget --yes")
+                                .await
+                                .unwrap();
+                            assert!(out.contains("Forgot 1 remembered conversation"), "{out}");
+                            assert_eq!(remembered(&runtime), [runtime.fingerprint().to_string()]);
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+
+                    /// A bare `.mesh people name` picks a user and asks the name; a bare
+                    /// `.mesh session name` picks a seen session and asks the label. Esc at
+                    /// the text prompt names nothing.
+                    #[test]
+                    #[serial]
+                    fn bare_naming_verbs_pick_then_ask_for_the_name() {
+                        let _guard = TestConfigDirGuard::new("repl-mesh-who-naming");
+                        let _capture = capture::install();
+                        run_async(async {
+                            let started = started_runtime("repl-mesh-who-naming").await;
+                            let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                            ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                            let runtime = started.runtime.clone();
+                            let (destination, identity) =
+                                heard_peer(&runtime, "Kip", ten_minutes_ago());
+                            let (_, other) = heard_peer(&runtime, "Lou", ten_minutes_ago());
+                            let user = user_label(&runtime, &identity);
+
+                            {
+                                let _script =
+                                    prompt_script::install_answers(&[], &[None], &[picked(&user)]);
+                                assert_eq!(
+                                    out_of(&mut ctx, ".mesh people name").await.unwrap(),
+                                    ""
+                                );
+                                assert_eq!(
+                                    runtime.namer().user(Some(&identity)).to_string(),
+                                    "Kip"
+                                );
+                            }
+                            {
+                                let _script = prompt_script::install_answers(
+                                    &[],
+                                    &[Some("Kip \"the\" Second")],
+                                    &[picked(&user)],
+                                );
+                                out_of(&mut ctx, ".mesh people name").await.unwrap();
+                                let requests = prompt_script::requests();
+                                assert_eq!(requests[0].question, "Name which user?");
+                                let mut users = vec![user.clone(), user_label(&runtime, &other)];
+                                users.sort();
+                                assert_eq!(requests[0].options, users);
+                                assert_eq!(requests[1].question, "Name to call them:");
+                                assert_eq!(
+                                    runtime.namer().user(Some(&identity)).to_string(),
+                                    "Kip \"the\" Second"
+                                );
+                            }
+
+                            let session = session_label(&runtime, &destination);
+                            let _script = prompt_script::install_answers(
+                                &[],
+                                &[Some("build box")],
+                                &[picked(&session)],
+                            );
+                            out_of(&mut ctx, ".mesh session name").await.unwrap();
+                            let requests = prompt_script::requests();
+                            assert_eq!(requests[0].question, "Label which session?");
+                            assert_eq!(requests[0].options.len(), 2, "{:?}", requests[0].options);
+                            assert_eq!(requests[1].question, "Label for this session:");
+                            assert_eq!(runtime.who_at(&destination).session, "build box");
+
+                            assert!(ctx.app.mesh.stop().await.unwrap());
+                            started.relay_handle.abort();
+                        });
+                    }
+                }
+            }
 
             /// (destination, identity, name hash) of a freshly minted peer. Trusting verifies
             /// identity + name hash -> destination, so the destination is derived for real.
@@ -10962,6 +12230,118 @@ mod tests {
 
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
                     assert!(slot.get().is_none());
+                    relay_handle.abort();
+                });
+            }
+
+            /// The code alone on its indented line, from what `.mesh invite` printed.
+            fn printed_code(out: &str) -> InviteCode {
+                let lines: Vec<&str> = out
+                    .lines()
+                    .filter_map(|line| line.strip_prefix("  mesh-"))
+                    .collect();
+                assert_eq!(lines.len(), 1, "{out}");
+                assert!(!lines[0].contains(' '), "{out}");
+                InviteCode::decode(&format!("mesh-{}", lines[0])).unwrap()
+            }
+
+            #[test]
+            #[serial]
+            fn invite_prints_a_code_naming_this_session_that_list_and_cancel_find() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-invite-create");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-invite-create").await;
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+
+                    let out = out_of(&mut ctx, ".mesh invite --uses 2 --label \"for Bob\"")
+                        .await
+                        .unwrap();
+
+                    assert!(
+                        out.starts_with("Invite code for for Bob (2 uses, expires in 24h at "),
+                        "{out}"
+                    );
+                    let code = printed_code(&out);
+                    assert_eq!(
+                        hex_lower(code.session_address()),
+                        started.runtime.current_destination_hash()
+                    );
+                    let list = out_of(&mut ctx, ".mesh invite list").await.unwrap();
+                    let row = list
+                        .lines()
+                        .find(|line| line.contains("for Bob"))
+                        .unwrap_or_else(|| panic!("{list}"));
+                    assert!(
+                        row.contains("one session") && row.contains("in 23h"),
+                        "{list}"
+                    );
+
+                    let cancel = format!(".mesh invite cancel {code}");
+                    assert_eq!(out_of(&mut ctx, &cancel).await.unwrap(), INVITE_CANCELLED);
+                    assert_eq!(
+                        run(&mut ctx, &cancel).await.unwrap_err().to_string(),
+                        INVITE_NOT_FOUND
+                    );
+                    let reply = ReplyCode::new(*code.session_address(), *code.token());
+                    assert_eq!(
+                        run(&mut ctx, &format!(".mesh invite cancel {reply}"))
+                            .await
+                            .unwrap_err()
+                            .to_string(),
+                        CodeError::WrongKind {
+                            found: CodeKind::Reply
+                        }
+                        .to_string()
+                    );
+                    started.relay_handle.abort();
+                });
+            }
+
+            /// A code names the session address it was made under, so after `--fresh` it
+            /// names the old one; the invite itself stays open and can still be cancelled.
+            #[test]
+            #[serial]
+            fn invite_codes_made_before_a_fresh_start_name_the_old_address() {
+                let env = MeshTestEnv::new("repl-mesh-invite-fresh").with_capture();
+                env.run(async {
+                    let (addr, relay_handle, _) = loopback_relay().await;
+                    let mut ctx = test_ctx(CtxMode::Tools, rnsd_config(addr.port()));
+                    ctx.session = Some(Session::default());
+                    run(&mut ctx, ".mesh on --yes").await.unwrap();
+                    let old = ctx.app.mesh.get().unwrap().current_destination_hash();
+                    let code = printed_code(&out_of(&mut ctx, ".mesh invite").await.unwrap());
+                    assert_eq!(hex_lower(code.session_address()), old);
+                    run(&mut ctx, ".mesh off --yes").await.unwrap();
+
+                    run(&mut ctx, ".mesh on --fresh --yes").await.unwrap();
+
+                    let new = ctx.app.mesh.get().unwrap().current_destination_hash();
+                    assert_ne!(new, old);
+                    assert_ne!(hex_lower(code.session_address()), new);
+                    let list = out_of(&mut ctx, ".mesh invite list").await.unwrap();
+                    assert!(list.contains("(no label)"), "{list}");
+                    assert_eq!(
+                        out_of(&mut ctx, &format!(".mesh invite cancel {code}"))
+                            .await
+                            .unwrap(),
+                        INVITE_CANCELLED
+                    );
+                    for (line, says) in [
+                        (
+                            ".mesh on --help",
+                            "invite codes made before it name the old one",
+                        ),
+                        (
+                            ".mesh invite create --help",
+                            "`.mesh on --fresh` leaves codes made before it naming the old one",
+                        ),
+                    ] {
+                        let help = out_of(&mut ctx, line).await.unwrap();
+                        assert!(help.contains(says), "{line}: {help}");
+                    }
+                    run(&mut ctx, ".mesh off --yes").await.unwrap();
                     relay_handle.abort();
                 });
             }
@@ -15994,7 +17374,7 @@ mod tests {
                 use crate::mesh::knocks::KNOCK_INTRO_MAX_CHARS;
 
                 let _guard = TestConfigDirGuard::new("repl-mesh-knock-teaching");
-                let _script = prompt_script::install(&[]);
+                let _script = prompt_script::install_non_interactive();
                 let _capture = capture::install();
                 run_async(async {
                     let started = started_runtime("repl-mesh-knock-teaching").await;
@@ -17301,15 +18681,15 @@ mod tests {
                 });
             }
 
-            /// With a node running, each bare trust verb is still help: no error, no
-            /// prompt, no change to the trust file, and the revoke, block and forget help
-            /// each say what sets that verb apart.
+            /// With a node running but no terminal, each bare trust verb is still help: no
+            /// error, no prompt, no change to the trust file, and the revoke, block and
+            /// forget help each say what sets that verb apart.
             #[test]
             #[serial]
             fn bare_trust_verbs_while_on_print_help_and_touch_nothing() {
                 let _guard = TestConfigDirGuard::new("repl-mesh-bare-trust-on");
                 let _capture = capture::install();
-                let _script = prompt_script::install(&[]);
+                let _script = prompt_script::install_non_interactive();
                 run_async(async {
                     let started = started_runtime("repl-mesh-bare-trust-on").await;
                     let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
@@ -26566,8 +27946,11 @@ mod tests {
                     let mut listing = out.clone();
                     for GroupSpec { name: group, .. } in GROUPS {
                         listing.push('\n');
-                        listing
-                            .push_str(&out_of(&mut ctx, &format!(".mesh {group}")).await.unwrap());
+                        listing.push_str(
+                            &out_of(&mut ctx, &format!(".mesh {group} help"))
+                                .await
+                                .unwrap(),
+                        );
                     }
                     let paths: Vec<String> = listing
                         .lines()
@@ -35088,7 +36471,7 @@ mod tests {
                     fn the_pending_listing_spells_its_hints_in_the_prefix() {
                         let _guard = TestConfigDirGuard::new("repl-mesh-pending-prefix");
                         let _capture = capture::install();
-                        let _script = prompt_script::install(&[]);
+                        let _script = prompt_script::install_non_interactive();
                         run_async(async {
                             let mut fx = PeerFixture::new("repl-mesh-pending-prefix").await;
                             let _prefix = live_prefix_override::install(
@@ -35275,6 +36658,288 @@ mod tests {
                             "{out}"
                         );
                         assert!(fx.pending_ids().is_empty());
+                        fx.stop().await;
+                    });
+                }
+
+                /// Picking Grant once in the requests walk does what `.mesh files grant <id>`
+                /// does and prints the same lines after the listing; the question and its
+                /// help carry the request and what each answer does.
+                #[test]
+                #[serial]
+                fn requests_walk_grant_once_grants_as_the_typed_verb_does() {
+                    let guard = TestConfigDirGuard::new("repl-mesh-requests-grant-once");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Grant once".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-grant-once").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs", "docs/y.md"]);
+                        let global = mesh_config_dir(&fx.started.tmp.path.join("config"))
+                            .join("shares.yaml");
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        let grants = fx.grants();
+                        assert_eq!(grants.len(), 1, "{grants:?}");
+                        assert_eq!(grants[0].id, "a-1");
+                        let uses: Vec<(&str, u32)> = grants[0]
+                            .paths
+                            .iter()
+                            .map(|path| (path.path.as_str(), path.uses))
+                            .collect();
+                        assert_eq!(uses, [("src/x.rs", 1), ("docs/y.md", 1)]);
+                        assert!(out.starts_with("Access requests (1)"), "{out}");
+                        let tail = [
+                            "Paths asked for: `src/x.rs`, `docs/y.md`.".to_string(),
+                            sending(&fx),
+                            String::new(),
+                            format!(
+                                "Granted a-1: 2 paths for {} until {}, each fetchable once (via direct).",
+                                fx.dest(),
+                                grants[0].expires
+                            ),
+                        ]
+                        .join("\n");
+                        assert!(out.ends_with(&tail), "{out}");
+                        assert!(fx.heard().starts_with("access granted:"));
+                        assert!(fx.pending_ids().is_empty());
+                        assert!(!global.exists());
+                        assert!(!mesh_config_dir(&guard.path).join("shares.yaml").exists());
+
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        let requests = prompt_script::requests();
+                        let question = &requests[0].question;
+                        let lead = format!("Access request from {} for 2 paths (", fx.who());
+                        assert!(
+                            question.starts_with(&lead) && question.ends_with(" ago)"),
+                            "{question}"
+                        );
+                        assert_eq!(
+                            requests[0].options,
+                            ["Grant once", "Grant standing", "Refuse", "Skip"]
+                        );
+                        assert_eq!(
+                            requests[0].help.as_deref(),
+                            Some(
+                                format!(
+                                    "Paths asked for: `src/x.rs`, `docs/y.md`.\n\
+                                     Reason: \"need it\"\n\
+                                     Grant once lets them fetch each path once in the next 15 minutes.\n\
+                                     Grant standing adds an allow rule for these paths for user {} to {}; it lasts until you unshare it.\n\
+                                     Refuse tells them no, and nothing is shared.\n\
+                                     Skip leaves it listed; Esc stops asking.",
+                                    short(&fx.stub.identity_hex()),
+                                    global.display()
+                                )
+                                .as_str()
+                            )
+                        );
+                        let text = format!(
+                            "{question} {}",
+                            requests[0].help.clone().unwrap_or_default()
+                        )
+                        .to_lowercase();
+                        for word in ["knock", "link", "path request", "announce", "heard"] {
+                            assert!(!text.contains(word), "{word}: {text}");
+                        }
+                        fx.stop().await;
+                    });
+                }
+
+                /// Picking Grant standing writes the allow rules `--standing` writes and prints
+                /// its lines.
+                #[test]
+                #[serial]
+                fn requests_walk_grant_standing_writes_as_the_typed_verb_does() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-grant-standing");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Grant standing".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-grant-standing").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs", "docs/y.md"]);
+                        let global = mesh_config_dir(&fx.started.tmp.path.join("config"))
+                            .join("shares.yaml");
+                        let (_, locations) = share_locations(&fx.ctx).unwrap();
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        let identity = fx.stub.identity_hex();
+                        let tail = [
+                            format!(
+                                "Will write to {}: allow `src/x.rs`, `docs/y.md` for user {}.",
+                                global.display(),
+                                short(&identity)
+                            ),
+                            sending(&fx),
+                            String::new(),
+                            format!(
+                                "Granted a-1: 2 paths for {}, standing; written to {} (via direct).",
+                                fx.dest(),
+                                global.display()
+                            ),
+                        ]
+                        .join("\n");
+                        assert!(out.ends_with(&tail), "{out}");
+                        assert!(!locations.workspace.exists());
+                        let entries = ShareSet::load_quietly(locations).0.entries();
+                        let allow = |pattern: &str| RawEntry {
+                            layer: Layer::Global,
+                            kind: RawKind::Allow {
+                                pattern: pattern.to_string(),
+                                peer: Some(identity.clone()),
+                            },
+                        };
+                        assert_eq!(entries, [allow("src/x.rs"), allow("docs/y.md")]);
+                        assert!(fx.grants().is_empty());
+                        assert_eq!(fx.heard(), "access granted: 2 paths, standing");
+                        assert!(fx.pending_ids().is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        fx.stop().await;
+                    });
+                }
+
+                /// Picking Refuse tells the peer no as `.mesh files refuse <id>` does.
+                #[test]
+                #[serial]
+                fn requests_walk_refuse_refuses_as_the_typed_verb_does() {
+                    let guard = TestConfigDirGuard::new("repl-mesh-requests-refuse");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Refuse".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-refuse").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs"]);
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        let tail = [
+                            sending(&fx),
+                            String::new(),
+                            format!("Refused a-1: 1 path for {} (via direct).", fx.dest()),
+                        ]
+                        .join("\n");
+                        assert!(out.ends_with(&tail), "{out}");
+                        assert_eq!(fx.heard(), "access denied: 1 path");
+                        assert!(fx.grants().is_empty());
+                        assert!(!mesh_config_dir(&guard.path).join("shares.yaml").exists());
+                        assert!(fx.pending_ids().is_empty());
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        fx.stop().await;
+                    });
+                }
+
+                /// A shares file refused at load does not stop the walk asking, so Refuse
+                /// still decides in place as `.mesh files refuse <id>` does.
+                #[test]
+                #[serial]
+                fn requests_walk_refuse_still_decides_when_the_share_list_is_refused() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-refused-list");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Refuse".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-refused-list").await;
+                        let (_, locations) = share_locations(&fx.ctx).unwrap();
+                        fs::create_dir_all(locations.global.parent().unwrap()).unwrap();
+                        fs::write(&locations.global, "version: 99\n").unwrap();
+                        let before = fs::read(&locations.global).unwrap();
+                        fx.file("a-1", InboundKind::Access, &["x.rs"]);
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        assert!(out.contains("Refused a-1: 1 path"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(fx.heard(), "access denied: 1 path");
+                        assert!(fx.pending_ids().is_empty());
+                        assert_eq!(fs::read(&locations.global).unwrap(), before);
+                        fx.stop().await;
+                    });
+                }
+
+                /// Skip leaves a request listed and Esc ends the walk at the next one.
+                #[test]
+                #[serial]
+                fn requests_walk_skip_keeps_the_request_and_esc_stops() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-skip");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[
+                        PromptAnswer::Selected("Skip".to_string()),
+                        PromptAnswer::Cancelled,
+                    ]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-skip").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs"]);
+                        fx.file("a-2", InboundKind::Access, &["docs/y.md"]);
+
+                        out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        assert_eq!(prompt_script::prompts_asked(), 2);
+                        assert!(fx.grants().is_empty());
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        let mut ids = fx.pending_ids();
+                        ids.sort();
+                        assert_eq!(ids, ["a-1", "a-2"]);
+                        fx.stop().await;
+                    });
+                }
+
+                /// Ctrl-C at the first question stops the command with the interrupt, asks
+                /// nothing more and decides nothing.
+                #[test]
+                #[serial]
+                fn requests_walk_ctrl_c_stops_the_command_and_decides_nothing() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-interrupt");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Interrupted]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-interrupt").await;
+                        fx.file("a-1", InboundKind::Access, &["src/x.rs"]);
+                        fx.file("a-2", InboundKind::Access, &["docs/y.md"]);
+
+                        let err = out_of(&mut fx.ctx, ".mesh files requests")
+                            .await
+                            .unwrap_err();
+
+                        assert_eq!(err.to_string(), "Operation was canceled by the user");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(fx.grants().is_empty());
+                        assert!(fx.stub.seen().is_empty(), "{:?}", fx.stub.seen());
+                        let mut ids = fx.pending_ids();
+                        ids.sort();
+                        assert_eq!(ids, ["a-1", "a-2"]);
+                        fx.stop().await;
+                    });
+                }
+
+                /// With no terminal to ask on, `.mesh files requests` prints the listing alone
+                /// and asks nothing.
+                #[test]
+                #[serial]
+                fn requests_walk_asks_nothing_without_a_terminal() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-quiet");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_non_interactive();
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-quiet").await;
+                        let received_at = SystemTime::now() - Duration::from_secs(2 * 3_600);
+                        fx.file_at("a-1", InboundKind::Access, &["src/x.rs"], received_at);
+                        let before = stdout_lines().len();
+                        pending(&fx.ctx, PendingList::Access).unwrap();
+                        let listing = stdout_lines()[before..].join("\n");
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        assert_eq!(out, listing);
+                        assert!(out.starts_with("Access requests (1)"), "{out}");
+                        assert!(!out.contains("Usage"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        assert_eq!(fx.pending_ids(), ["a-1"]);
                         fx.stop().await;
                     });
                 }
@@ -39040,7 +40705,7 @@ mod tests {
                 fn grant_and_refuse_still_refuse_an_expired_request_the_sweep_could_not_take_out() {
                     let _guard = TestConfigDirGuard::new("repl-mesh-expired-unsweepable");
                     let _capture = capture::install();
-                    let _script = prompt_script::install(&[]);
+                    let _script = prompt_script::install_non_interactive();
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-expired-unsweepable").await;
                         let idle = Arc::new(RecordingIdleSink::default());
@@ -44125,9 +45790,10 @@ mod tests {
                 #[test]
                 #[serial]
                 fn fetch_prints_its_usage_without_a_destination_or_a_path() {
+                    // On a terminal the bare line would offer the session picker instead.
                     let _guard = TestConfigDirGuard::new("repl-mesh-fetch-usage");
                     let _capture = capture::install();
-                    let _script = prompt_script::install(&[]);
+                    let _script = prompt_script::install_non_interactive();
                     run_async(async {
                         let mut fx = FetchFixture::new("repl-mesh-fetch-usage", true).await;
                         for line in [
