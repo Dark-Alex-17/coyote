@@ -278,6 +278,21 @@ mod tests {
         assert!(!connects_path(&tmp.path).exists());
     }
 
+    /// Lookups by session address are exact, so only the lowercase spelling may be stored.
+    #[test]
+    fn a_row_with_an_uppercase_hash_is_refused_before_it_is_written() {
+        let tmp = TempDir::new("connects-uppercase");
+        let store = ConnectStore::new(&tmp.path);
+
+        let err = store.record(row(&"AA".repeat(16), None)).unwrap_err();
+        assert!(err.to_string().contains("`destination`"), "{err:#}");
+        let err = store
+            .record(row(&"aa".repeat(16), Some(&"BB".repeat(16))))
+            .unwrap_err();
+        assert!(err.to_string().contains("`identity`"), "{err:#}");
+        assert!(!connects_path(&tmp.path).exists());
+    }
+
     #[test]
     fn the_cache_sees_a_row_another_store_writes_and_one_another_caller_forgets() {
         let tmp = TempDir::new("connects-reload");

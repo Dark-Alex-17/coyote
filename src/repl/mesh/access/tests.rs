@@ -273,6 +273,51 @@ mod with_a_node {
         });
     }
 
+    /// Revoking the inviter's user ends the wait on the reply code, and only once the
+    /// revoke is confirmed: the dry run leaves the row.
+    #[test]
+    #[serial]
+    fn revoking_the_inviters_user_clears_the_wait_but_its_dry_run_does_not() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-pending-revoke");
+        let _script = prompt_script::install_picks(&[]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-pending-revoke").await;
+            let store = ConnectStore::new(fx.started.runtime.cache_dir());
+            let line = fx.invite_line("--user");
+            let (_, result) = connect_line(&mut fx.ctx, &line).await;
+            result.unwrap();
+            assert_eq!(store.list().unwrap().len(), 1);
+
+            let identity = fx.inviter.identity_hash.clone();
+            let line = format!("access revoke user {identity}");
+            let (out, result) = connect_line(&mut fx.ctx, &line).await;
+            result.unwrap();
+            assert!(out.contains(DRY_RUN_NOTHING_CHANGED), "{out}");
+            assert_eq!(store.list().unwrap().len(), 1, "{out}");
+            assert!(
+                fx.started
+                    .runtime
+                    .pending_connect(&fx.inviter.destination_hash)
+                    .is_some()
+            );
+
+            let line = format!(
+                "access revoke user {identity} --confirm revoke-{}",
+                short(&identity)
+            );
+            let (out, result) = connect_line(&mut fx.ctx, &line).await;
+            result.unwrap();
+            assert!(store.list().unwrap().is_empty(), "{out}");
+            assert_eq!(
+                fx.started
+                    .runtime
+                    .pending_connect(&fx.inviter.destination_hash),
+                None
+            );
+            fx.stop().await;
+        });
+    }
+
     #[test]
     #[serial]
     fn connect_to_a_session_you_blocked_is_refused_before_any_question_or_lookup() {
