@@ -74,53 +74,84 @@ impl RnsConfig {
 
     /// The text after `changes`, applied in order and read back; nothing is written.
     pub(crate) fn edited(&self, changes: &[Change]) -> Result<String> {
-        let not_read_back = || {
-            anyhow!(
-                "Coyote's change to your mesh service config at {} did not read back as \
-                 written; nothing was written",
-                self.path.display()
-            )
-        };
         let mut text = self.text.clone();
-        let mut expected: BTreeSet<String> = self.added().map(str::to_string).collect();
         for change in changes {
-            let layout = parse(&self.path, &text).map_err(|_| not_read_back())?;
+            let layout = parse(&self.path, &text).map_err(|_| self.not_read_back())?;
             text = match change {
                 Change::Add { name, settings } => {
-                    let name = clean_name(name)?;
-                    let added = add_block(&self.path, &text, &layout, &name, settings)?;
-                    expected.insert(name);
-                    added
+                    add_block(&self.path, &text, &layout, &clean_name(name)?, settings)?
                 }
-                Change::Remove { name } => {
-                    let removed = remove_block(&self.path, &text, &layout, name)?;
-                    expected.remove(name);
-                    removed
-                }
+                Change::Remove { name } => remove_block(&self.path, &text, &layout, name)?,
                 Change::Set(setting) => set_key(&text, &layout, *setting),
             };
         }
+        self.check_read_back(changes, &text)?;
+        Ok(text)
+    }
 
-        let after = parse(&self.path, &text).map_err(|_| not_read_back())?;
+    /// Refuses `text` unless parsing it gives what `changes` should leave: the added
+    /// blocks, each with exactly its settings in order, the set keys, and the served
+    /// endpoint unchanged.
+    fn check_read_back(&self, changes: &[Change], text: &str) -> Result<()> {
+        let after = parse(&self.path, text).map_err(|_| self.not_read_back())?;
+        let mut expected: BTreeSet<String> = self.added().map(str::to_string).collect();
+        let mut blocks = BTreeMap::new();
+        let mut keys = BTreeMap::new();
+        for change in changes {
+            match change {
+                Change::Add { name, settings } => {
+                    let name = clean_name(name)?;
+                    expected.insert(name.clone());
+                    blocks.insert(name, settings);
+                }
+                Change::Remove { name } => {
+                    expected.remove(name);
+                    blocks.remove(name);
+                }
+                Change::Set(setting) => {
+                    keys.insert(setting.key(), setting.value());
+                }
+            }
+        }
         let added: BTreeSet<String> = added_names(&after.blocks).map(str::to_string).collect();
-        let set_read_back = changes.iter().all(|change| match change {
-            Change::Set(setting) => after
+        let blocks_read_back = blocks.iter().all(|(name, settings)| {
+            block_settings(text, &after, name).is_some_and(|read| {
+                read.iter().copied().eq(settings
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())))
+            })
+        });
+        let keys_read_back = keys.iter().all(|(key, value)| {
+            after
                 .reticulum_keys
-                .get(setting.key())
-                .is_some_and(|(_, value)| *value == setting.value()),
-            _ => true,
+                .get(*key)
+                .is_some_and(|(_, read)| read == value)
         });
         let served = served_endpoint(&self.path, &after.reticulum_keys, self.abstract_sockets)
             .ok()
             .flatten();
-        if added != expected || !set_read_back || served.as_ref() != Some(&self.served) {
-            return Err(not_read_back());
+        if added != expected
+            || !blocks_read_back
+            || !keys_read_back
+            || served.as_ref() != Some(&self.served)
+        {
+            return Err(self.not_read_back());
         }
-        Ok(text)
+        Ok(())
     }
 
-    /// Writes [`Self::edited`] over the file after backing it up to `<file>.bak`, keeping
-    /// its mode, or returns what to do by hand when the file is not writable.
+    fn not_read_back(&self) -> anyhow::Error {
+        anyhow!(
+            "Coyote's change to your mesh service config at {} did not read back as written; \
+             nothing was written",
+            self.path.display()
+        )
+    }
+
+    /// Writes [`Self::edited`] over the file after backing it up to `<file>.bak`, or
+    /// returns what to do by hand when the file is not writable. The backup holds the text
+    /// from before the last apply only, and the rewritten file keeps its mode bits but not
+    /// its group, ACLs or extended attributes.
     pub(crate) fn apply(&self, changes: &[Change]) -> Result<Applied> {
         let edited = self.edited(changes)?;
         if let Writability::NotWritable { reason } = &self.writable {
@@ -157,6 +188,13 @@ impl RnsConfig {
                 )
             })?;
         let backup = self.target.with_file_name(format!("{file_name}.bak"));
+        if fs::symlink_metadata(&backup).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!(
+                "Your mesh service config backup at {} is a symlink; Coyote does not write \
+                 through it. Replace it with a regular file or delete it, then try again",
+                backup.display()
+            );
+        }
         write_file_atomic(&backup, &self.text, Some(0o600))
             .with_context(|| format!("Failed to write '{}'", backup.display()))?;
         write_file_atomic(&self.target, &edited, file_mode(&metadata))
@@ -242,7 +280,9 @@ pub(crate) enum ManualStep {
 /// What [`RnsConfig::apply`] did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Applied {
-    /// The file holds the edited text; `backup` holds the text from before.
+    /// The file holds the edited text, with its old mode bits but not its group, ACLs or
+    /// extended attributes; `backup` holds the text from before this apply, replacing any
+    /// earlier backup.
     Written { backup: PathBuf },
     /// Nothing was written: `reason` says why, `steps` what to change in `path` by hand.
     Manual {
@@ -668,7 +708,8 @@ fn unquoted(value: &str) -> &str {
     value
 }
 
-/// A ConfigObj boolean, as rnsd reads `share_instance`.
+/// A ConfigObj boolean, as rnsd reads `share_instance` with `as_bool` (RNS 1.6.2,
+/// RNS/Reticulum.py:593-595, in `__apply_config`).
 fn config_bool(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "yes" | "true" | "on" | "1" => Some(true),
@@ -681,6 +722,14 @@ fn config_bool(value: &str) -> Option<bool> {
 /// none. rnsd binds the abstract socket `@rns/<instance_name>` on Linux and Android
 /// unless `shared_instance_type` is tcp, and loopback TCP on `shared_instance_port`
 /// everywhere else.
+///
+/// Read from RNS 1.6.2, RNS/Reticulum.py (`__init__` and `__apply_config`):
+/// `share_instance` defaults on (:330); `shared_instance_type` is lowercased and only
+/// `tcp` or `unix` counts (:602-606), unix unless tcp on Linux and Android and tcp
+/// elsewhere (:874-879, `use_af_unix` in RNS/vendor/platformutils.py:59-61);
+/// `instance_name` is read on Linux and Android only (:597-600) and defaults to
+/// `default` (:884-885); `shared_instance_port` is `int()`'d whenever set (:608-610) and
+/// defaults to 37428 (:327).
 fn served_endpoint(
     path: &Path,
     keys: &BTreeMap<String, (usize, String)>,
@@ -809,12 +858,23 @@ fn clean_name(name: &str) -> Result<String> {
     Ok(cleaned.to_string())
 }
 
-/// Refuses text that would end a line, start a comment, make a list or open a quote.
+/// Refuses text that would end a line, start a comment, make a list, open a quote, split
+/// a setting or read as a header.
 fn check_writable_text(text: &str) -> Result<()> {
-    if text.contains(['\n', '\r', '#', ',', '\'', '"']) {
+    if text.contains(['\n', '\r', '#', ',', '\'', '"', '=']) || text.trim().starts_with('[') {
         bail!(
             "Coyote cannot write `{text}` into your mesh service config: it holds a line \
-             break, a `#`, a comma or a quote"
+             break, a `#`, a comma, a quote or an `=`, or starts with `[`"
+        );
+    }
+    Ok(())
+}
+
+fn check_setting_name(key: &str) -> Result<()> {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!(
+            "Coyote cannot write the setting `{key}` into your mesh service config: a setting \
+             name may hold only letters, digits and `_`"
         );
     }
     Ok(())
@@ -830,7 +890,7 @@ fn add_block(
     settings: &[(String, String)],
 ) -> Result<String> {
     for (key, value) in settings {
-        check_writable_text(key)?;
+        check_setting_name(key)?;
         check_writable_text(value)?;
     }
     let full = format!("{NAME_PREFIX}{name}");
@@ -855,6 +915,32 @@ fn add_block(
         }
     };
     Ok(insert_lines(text, at, &lines))
+}
+
+/// The `(key, value)` lines of the marked block `Coyote: <name>` above its first
+/// sub-block, in order and unquoted, or `None` when there is no such block.
+fn block_settings<'a>(
+    text: &'a str,
+    layout: &'a Layout,
+    name: &str,
+) -> Option<Vec<(&'a str, &'a str)>> {
+    let full = format!("{NAME_PREFIX}{name}");
+    let block = layout
+        .blocks
+        .iter()
+        .find(|block| block.marked && block.name == full)?;
+    Some(
+        layout.lines[block.lines.start + 1..block.lines.end]
+            .iter()
+            .take_while(|line| !matches!(line.kind, LineKind::Header { .. }))
+            .filter_map(|line| match &line.kind {
+                LineKind::Key { key, value } => {
+                    Some((key.as_str(), unquoted(&text[value.clone()])))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
 }
 
 /// The marker line, header and settings of the block `Coyote: <name>`, indented like the
@@ -1681,32 +1767,114 @@ mod tests {
         let cannot_write = |text: &str| {
             format!(
                 "Coyote cannot write `{text}` into your mesh service config: it holds a line \
-                 break, a `#`, a comma or a quote"
+                 break, a `#`, a comma, a quote or an `=`, or starts with `[`"
             )
         };
-        for name in ["a#b", "a,b", "a'b", "a\"b", "a\nb", "a\rb"] {
+        for name in ["a#b", "a,b", "a'b", "a\"b", "a\nb", "a\rb", "a=b"] {
             assert_eq!(edit_refusal("", &[add(name)]), cannot_write(name));
         }
-        assert_eq!(
-            edit_refusal("", &[add_with("type, x", "y")]),
-            cannot_write("type, x")
-        );
-        assert_eq!(
-            edit_refusal("", &[add_with("type", "'x'")]),
-            cannot_write("'x'")
-        );
+        for value in ["'x'", "a=b", "[x", " [[x]]"] {
+            assert_eq!(
+                edit_refusal("", &[add_with("type", value)]),
+                cannot_write(value)
+            );
+        }
+        for key in [
+            "", "type, x", "type = x", "[type", "ty pe", "type#", "t\u{e9}",
+        ] {
+            assert_eq!(
+                edit_refusal("", &[add_with(key, "y")]),
+                format!(
+                    "Coyote cannot write the setting `{key}` into your mesh service config: a \
+                     setting name may hold only letters, digits and `_`"
+                )
+            );
+        }
         for name in ["", " [ ] ", "[[]]"] {
             assert_eq!(
                 edit_refusal("", &[add(name)]),
                 "Coyote cannot add a block with an empty name to your mesh service config"
             );
         }
+    }
 
-        assert_eq!(
-            edit_refusal(TEMPLATE, &[add_with("", "x")]),
-            "Coyote's change to your mesh service config at <path> did not read back as \
-             written; nothing was written"
+    /// The read-back refusal for `text` claimed as the result of adding `add("Lan")` to
+    /// the template, with the config path shown as `<path>`.
+    fn read_back_refusal(text: &str) -> String {
+        let dir = config_dir(TEMPLATE);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let err = config.check_read_back(&[add("Lan")], text).unwrap_err();
+        format!("{err:#}").replace(&config.path().display().to_string(), "<path>")
+    }
+
+    #[test]
+    fn an_added_block_must_read_back_with_its_settings_in_order() {
+        let dir = config_dir(TEMPLATE);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let added = config.edited(&[add("Lan")]).unwrap();
+        config.check_read_back(&[add("Lan")], &added).unwrap();
+
+        let not_read_back = "Coyote's change to your mesh service config at <path> did not \
+                             read back as written; nothing was written";
+        let changed = added.replace("enabled = Yes", "enabled = No");
+        let swapped = added.replace(
+            "type = AutoInterface\n    enabled = Yes",
+            "enabled = Yes\n    type = AutoInterface",
         );
+        let extra = added.replace("enabled = Yes\n", "enabled = Yes\n    devices = eth0\n");
+        let short = added.replace("    enabled = Yes\n", "");
+        for text in [changed, swapped, extra, short, TEMPLATE.to_string()] {
+            assert_ne!(text, added);
+            assert_eq!(read_back_refusal(&text), not_read_back, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_instance_type_is_read_as_rnsd_reads_it() {
+        for kind in ["unix", "UNIX", "foo"] {
+            let text = format!(
+                "[reticulum]\nshared_instance_type = {kind}\nshared_instance_port = 4243\n"
+            );
+            read_text(&text, &abstract_instance("default"), true).unwrap();
+            read_text(&text, &tcp(4243), false).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn backup_link_refusal(held: &str) -> String {
+        let dir = config_dir(TEMPLATE);
+        let elsewhere = TempDir::new("rns-block-bak");
+        let aimed = elsewhere.path.join("kept");
+        fs::write(&aimed, held).unwrap();
+        let backup = dir.path.join("config.bak");
+        std::os::unix::fs::symlink(&aimed, &backup).unwrap();
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let err = config.apply(&[add("Lan")]).unwrap_err();
+        assert_eq!(
+            fs::read_link(&backup).unwrap(),
+            aimed,
+            "the backup link was replaced"
+        );
+        assert_eq!(fs::read_to_string(&aimed).unwrap(), held);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("config")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+        format!("{err:#}").replace(&backup.display().to_string(), "<bak path>")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_a_backup_that_is_a_link_and_writes_nothing() {
+        for held in ["something else\n", TEMPLATE] {
+            assert_eq!(
+                backup_link_refusal(held),
+                "Your mesh service config backup at <bak path> is a symlink; Coyote does not \
+                 write through it. Replace it with a regular file or delete it, then try again"
+            );
+        }
     }
 
     #[test]
@@ -1859,12 +2027,19 @@ mod tests {
             edit_refusal("", &[remove("Lan")]),
             edit_refusal("", &[add("a#b")]),
             edit_refusal("", &[add("[]")]),
-            edit_refusal("", &[add_with("", "x")]),
+            edit_refusal("", &[add_with("type", "[x")]),
+            edit_refusal("", &[add_with("type = x", "y")]),
+            read_back_refusal(TEMPLATE),
             lost_update_refusal(),
         ]);
         #[cfg(unix)]
-        if let Writability::NotWritable { reason } = owner_writability(0, 1, Path::new("config")) {
-            refused.push(reason);
+        {
+            if let Writability::NotWritable { reason } =
+                owner_writability(0, 1, Path::new("config"))
+            {
+                refused.push(reason);
+            }
+            refused.push(backup_link_refusal("x\n"));
         }
         for text in refused {
             assert!(
