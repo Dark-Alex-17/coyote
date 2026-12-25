@@ -41,6 +41,17 @@ pub(crate) enum RowKey {
     Downloaded(DownloadId),
     /// A share rule by its place in the view's rules; `None` is the built-in deny list.
     Share(Option<usize>),
+    Me(MeRow),
+}
+
+/// The rows of the Me tab.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum MeRow {
+    OnMesh,
+    Card,
+    Envoy,
+    Settings,
+    Key,
 }
 
 /// How a piece of a row is coloured; the area maps each onto the theme.
@@ -152,6 +163,10 @@ fn spaced(parts: Vec<Segment>) -> Vec<Segment> {
 pub(super) struct Tree(Vec<Row>);
 
 impl Tree {
+    pub(super) fn of(rows: Vec<Row>) -> Self {
+        Self(rows)
+    }
+
     pub(super) fn position(&self, key: &RowKey) -> Option<usize> {
         self.0.iter().position(|row| row.key == *key)
     }
@@ -401,6 +416,22 @@ fn plain_row(key: RowKey, depth: usize, text: String, note: String, id: &str) ->
     }
 }
 
+/// A top-level row with nothing under it, for a tab that lays out its own tree.
+pub(super) fn leaf_row(
+    key: RowKey,
+    lead: Vec<Segment>,
+    text: &str,
+    tone: Tone,
+    tag: Vec<Segment>,
+) -> Row {
+    Row {
+        lead,
+        tone,
+        tag,
+        ..plain_row(key, 0, text.to_string(), String::new(), "")
+    }
+}
+
 fn session_row(session: &Session, standing: Standing, depth: usize, items: &[&Item]) -> Row {
     let note = match (standing, session.presence) {
         (Standing::Me, Presence::ThisSession) => String::new(),
@@ -441,7 +472,7 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         }
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
         RowKey::Downloaded(id) => id.as_str(),
-        RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) => "",
+        RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) | RowKey::Me(_) => "",
         RowKey::Share(_) => "",
     };
     let kind_tone = if item.tone == Tone::Attention {

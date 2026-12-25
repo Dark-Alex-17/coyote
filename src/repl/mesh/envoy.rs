@@ -30,8 +30,7 @@ pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> 
 }
 
 /// What the envoy answers other sessions from: the brief mode, its sections and the brief.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
-async fn brief_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+pub(crate) async fn brief_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
     Ok(brief_apply(cx))
 }
 
@@ -50,8 +49,7 @@ fn brief_apply(cx: &CoreCx<'_>) -> CoreOutcome {
 }
 
 /// Sets the note the envoy adds to the brief, or clears it with `None`.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
-async fn brief_note_core(
+pub(crate) async fn brief_note_core(
     cx: &CoreCx<'_>,
     note: Option<&str>,
     _consent: Consent,
@@ -73,7 +71,10 @@ fn brief_note_apply(cx: &CoreCx<'_>, note: Option<&str>) -> CoreOutcome {
 
 /// The brief mode lives in the session's in-memory config, which only the context can
 /// rewrite.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "TASK-1833: CoreCx variant or removal")
+)]
 async fn brief_mode_core(
     ctx: &mut RequestContext,
     mode: MeshBrief,
@@ -257,7 +258,7 @@ pub(crate) struct ForgetReach {
 }
 
 impl ForgetReach {
-    fn read(cx: &CoreCx<'_>, scope: &ForgetScope) -> Result<Self> {
+    pub(crate) fn read(cx: &CoreCx<'_>, scope: &ForgetScope) -> Result<Self> {
         let remembered = EnvoySessions::remembered_everywhere(
             &memory_cache_dir(cx.app),
             &cx.app.config.mesh.envoy_memory,
@@ -375,7 +376,6 @@ pub(crate) fn memory_forget_confirm(reach: &ForgetReach) -> Confirm {
 /// Forgets what `scope` names in every instance's store, then reads the stores back to
 /// report what went against `reach`, naming anything a store refused to let go. When
 /// `reach` holds nothing it says so and writes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
 pub(crate) async fn memory_forget_core(
     cx: &CoreCx<'_>,
     scope: &ForgetScope,

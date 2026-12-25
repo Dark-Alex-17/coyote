@@ -12,7 +12,7 @@ use super::actions::{ActionSpec, Target};
 use super::dialogs::OpenModal;
 use super::tree::{Item, RowKey, Tone, Tree};
 use super::view::MeshView;
-use super::{ON_HINTS, Tab};
+use super::{LIST_COLUMNS, ON_HINTS, Tab};
 use crate::tui::popups::kit::detail::DetailPane;
 use crate::tui::popups::kit::frame::HintLadder;
 use crate::tui::popups::run::CoreJob;
@@ -42,6 +42,8 @@ pub(super) struct TabSpec {
     pub(super) header: Option<&'static str>,
     /// The rows folded the first time the tab is shown.
     pub(super) folded: &'static [RowKey],
+    /// The list's width beside the reading pane while the tab is shown.
+    pub(super) list_columns: u16,
 }
 
 /// How a tab's action menu is drawn for the highlighted row.
@@ -88,6 +90,7 @@ impl TabSpec {
         menu: None,
         header: None,
         folded: &[],
+        list_columns: LIST_COLUMNS,
     };
 }
 

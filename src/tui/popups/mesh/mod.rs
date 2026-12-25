@@ -243,11 +243,12 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new(opts: OpenOpts) -> Self {
+        let tab = Tab::Inbox;
         let mut hub = Hub::new(
             TITLE,
             COMMAND,
             vec![Column::flex(""), Column::fit("")],
-            LIST_COLUMNS,
+            tabs::spec(tab).list_columns,
         )
         .compact();
         if let Some(filter) = opts.filter {
@@ -256,7 +257,7 @@ impl State {
         Self {
             view: None,
             tabs: Tabs::new(STRIP.len()),
-            tab: Tab::Inbox,
+            tab,
             modal: None,
             under: None,
             asked: None,
@@ -381,7 +382,7 @@ impl State {
                 }
                 PopupOutcome::None
             }
-            PopupKey::Act('l') => {
+            PopupKey::Act('l') if selected.is_some_and(|at| self.tree.has_children(at)) => {
                 if let Some(child) = selected.and_then(|at| unfold(&self.tree, &mut self.folds, at))
                 {
                     self.move_to(child, cx);
@@ -669,6 +670,8 @@ impl State {
     }
 
     fn rebuild(&mut self) {
+        let list_columns = self.spec().list_columns;
+        self.hub.get_mut().set_list_columns(list_columns);
         if let Some(data) = &self.view {
             self.tree = tree::build(&data.view, self.spec(), data.read_at);
             if self.shown_tabs.insert(self.tab) {
@@ -1382,7 +1385,7 @@ mod tests {
         for (table, keeps_v) in tables {
             for spec in table {
                 assert!(
-                    !["h", "l", "c", "j"].contains(&spec.key),
+                    !["h", "c", "j"].contains(&spec.key),
                     "{} is the frame's key",
                     spec.key
                 );
@@ -1652,6 +1655,52 @@ mod tests {
         assert_eq!(highlighted(&mut state), Some(leaf));
     }
 
+    static LEAVES_ON_L: ActionSpec = ActionSpec {
+        verb: None,
+        key: "l",
+        label: "leave",
+        applies: |_, _| Ok(()),
+        command: |_| Some(".mesh off".to_string()),
+        job: |_| None,
+        danger: true,
+        core_confirms: false,
+        opens: None,
+    };
+
+    #[test]
+    fn l_on_a_row_with_children_unfolds_it_rather_than_firing_the_tabs_l() {
+        let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&LEAVES_ON_L));
+        let group = RowKey::Group(Standing::Trusted);
+        select(&mut state, &group);
+        state.on_key(PopupKey::Act('h'), &CX);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('l'), &CX),
+            PopupOutcome::None
+        ));
+        assert!(!state.folds.contains(&group));
+        assert!(state.modal.is_none());
+        assert_eq!(highlighted(&mut state), Some(group));
+    }
+
+    #[test]
+    fn l_on_a_row_without_children_fires_the_tabs_l() {
+        let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&LEAVES_ON_L));
+        select(&mut state, &received("m-ci"));
+        assert!(matches!(
+            state.on_key(PopupKey::Act('l'), &CX),
+            PopupOutcome::None
+        ));
+        assert_eq!(
+            state.modal.as_ref().map(|open| open.kind),
+            Some(Modal::Confirm)
+        );
+        state.on_key(PopupKey::Up, &CX);
+        match state.on_key(PopupKey::Enter, &CX) {
+            PopupOutcome::Leave(line) => assert_eq!(line, ".mesh off"),
+            _ => panic!("yes does not run the l action"),
+        }
+    }
+
     #[test]
     fn c_puts_the_highlighted_actions_command_in_the_composer() {
         let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&RUNS_A_CORE));
@@ -1705,6 +1754,7 @@ mod tests {
         menu: None,
         header: None,
         folded: &[],
+        list_columns: LIST_COLUMNS,
     };
 
     #[test]
@@ -2085,6 +2135,7 @@ mod tests {
                         | Tab::Files
                         | Tab::Downloaded
                         | Tab::Shares
+                        | Tab::Me
                 ),
                 "{tab:?}"
             );
