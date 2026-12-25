@@ -80,6 +80,7 @@ pub(crate) fn view() -> MeshView {
         requests: requests(),
         sent: sent(),
         shares: shares(),
+        ..MeshView::default()
     }
 }
 

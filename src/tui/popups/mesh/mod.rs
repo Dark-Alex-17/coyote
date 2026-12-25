@@ -19,7 +19,7 @@ pub(crate) use view::online_count;
 #[cfg(test)]
 pub(crate) use view::say_progress;
 
-use super::kit::actions::{ActionList, ActionListView, command_line};
+use super::kit::actions::{Action, ActionList, ActionListView, BoxedActionsView, command_line};
 use super::kit::detail::{Banner, BannerKind, DetailPane};
 use super::kit::dialog::{DialogAnswer, DialogView, TypedAnswer, TypedConfirmView};
 use super::kit::form::{FormDialog, FormDialogView, FormEvent, FormState};
@@ -47,7 +47,7 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::SystemTime;
-use tabs::{Enter, TabSpec};
+use tabs::{Enter, MenuSpec, TabSpec};
 use tree::{Segment, Tone, Tree};
 
 pub(crate) use tree::RowKey;
@@ -88,13 +88,12 @@ const STRIP: [(&str, Tab); 5] = [
 /// The two views of the Inbox tab, which `v` switches between.
 const VIEWS: [(&str, Tab); 2] = [("Received", Tab::Inbox), ("Sent", Tab::Sent)];
 const SWITCH_HINT: &str = "v switches";
-/// Rows the views take over the list: their names and a rule.
-const VIEWS_ROWS: u16 = 2;
+const SEARCH_HINT: &str = "/ search";
+/// Rows the views or a tab's heading take over the list: a row and a rule.
+const HEADER_ROWS: u16 = 2;
 const RULE: &str = "─"; // debris-exempt: the rule is drawn
 /// The list's width beside the reading pane.
 const LIST_COLUMNS: u16 = 55;
-/// Room for a row's tags and age at its right edge.
-const TAG_COLUMNS: u16 = 18;
 const BORDER: [&str; 6] = ["─", "│", "┌", "┐", "└", "┘"]; // debris-exempt: drawn glyphs
 const CANCEL: &str = "Cancel";
 
@@ -140,7 +139,7 @@ pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Re
 }
 
 /// The tab, or the view inside one, the area shows.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum Tab {
     Inbox,
     Sent,
@@ -169,6 +168,8 @@ pub(crate) struct State {
     view: Option<Data>,
     tabs: Tabs,
     tab: Tab,
+    /// Boxed, like `hub`, to keep the pop-up enum's largest variant within
+    /// clippy's size limit.
     modal: Option<Box<OpenModal>>,
     /// The dialog set aside under the open one: a form a core's question
     /// is asked over, drawn beneath it, or the form the ways forward from
@@ -182,6 +183,8 @@ pub(crate) struct State {
     run_line: Option<String>,
     tree: Tree,
     folds: HashSet<RowKey>,
+    /// The tabs shown so far, whose first folds are in `folds` already.
+    shown_tabs: HashSet<Tab>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
     hub: Box<RefCell<Hub<RowKey>>>,
     /// The reading pane last drawn and its row, which the next frame's pane
@@ -208,10 +211,7 @@ impl State {
         let mut hub = Hub::new(
             TITLE,
             COMMAND,
-            vec![
-                Column::flex(""),
-                Column::fixed("", TAG_COLUMNS).right_aligned(),
-            ],
+            vec![Column::flex(""), Column::fit("")],
             LIST_COLUMNS,
         )
         .compact();
@@ -228,6 +228,7 @@ impl State {
             run_line: None,
             tree: Tree::default(),
             folds: HashSet::new(),
+            shown_tabs: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
             pane: Box::default(),
             menu: false,
@@ -274,12 +275,30 @@ impl State {
             PopupKey::Tab | PopupKey::BackTab => self.switch_tab(key, cx),
             PopupKey::Space => {
                 self.menu = !self.menu;
+                if self.menu {
+                    self.actions.reset_highlight();
+                }
                 PopupOutcome::None
             }
             PopupKey::Esc if self.menu => {
                 self.menu = false;
                 PopupOutcome::None
             }
+            PopupKey::Up | PopupKey::Down if self.boxed_menu_open() => {
+                self.actions.move_highlight(key);
+                PopupOutcome::None
+            }
+            PopupKey::Enter if self.boxed_menu_open() => match self.actions.highlighted() {
+                Some(&Action { key, .. }) => self.run_key(key, cx),
+                None => PopupOutcome::None,
+            },
+            PopupKey::Act('c') if self.boxed_menu_open() => self
+                .actions
+                .highlighted()
+                .and_then(|action| action.command.as_deref())
+                .map_or(PopupOutcome::None, |line| {
+                    PopupOutcome::ToComposer(command_line(line))
+                }),
             PopupKey::Esc | PopupKey::Left if self.hub.get_mut().detail_open() => {
                 self.hub.get_mut().set_detail_open(false);
                 PopupOutcome::None
@@ -339,7 +358,7 @@ impl State {
                     PopupOutcome::None
                 }
             },
-            PopupKey::Act('v') => {
+            PopupKey::Act('v') if self.tab.other_view() != self.tab => {
                 self.tab = self.tab.other_view();
                 self.hub.get_mut().set_detail_open(false);
                 *self.pane.get_mut() = None;
@@ -360,18 +379,25 @@ impl State {
         let actions = match &self.view {
             Some(data) => {
                 let target = data.target(key.as_ref());
+                let menu = self.menu_spec();
                 self.action_specs()
                     .iter()
+                    .filter(|spec| menu.is_none_or(|menu| (menu.shown)(&target, spec, cx)))
                     .map(|spec| spec.to_action(&target, cx))
                     .collect()
             }
             None => Vec::new(),
         };
-        self.actions = ActionList::new(actions);
+        let mut actions = ActionList::new(actions);
+        actions.keep_highlight(&self.actions);
+        self.actions = actions;
     }
 
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
-        (self.spec().on_tick)(cx)
+        match &self.view {
+            Some(data) => (self.spec().on_tick)(&data.view, cx),
+            None => PopupOutcome::None,
+        }
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
@@ -434,10 +460,12 @@ impl State {
             PLAIN_PANE_HINTS
         };
         let views = VIEWS.iter().any(|(_, tab)| *tab == self.tab);
+        let heading = self.spec().header;
+        let headed = views || heading.is_some();
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
-        hub.set_list_header(if views { VIEWS_ROWS } else { 0 });
+        hub.set_list_header(if headed { HEADER_ROWS } else { 0 });
         let chrome = |body: Rect, buf: &mut Buffer| {
             if body.is_empty() {
                 return None;
@@ -467,7 +495,7 @@ impl State {
                         .and_then(|key| self.tree.position(key))
                         .map_or(TITLE, |at| self.tree.row(at).text.as_str());
                     let pane = DetailPane::new(title);
-                    if views { pane.ruled() } else { pane }
+                    if headed { pane.ruled() } else { pane }
                 });
             if let Some((before_key, before)) = &*self.pane.borrow()
                 && key == Some(before_key)
@@ -481,24 +509,39 @@ impl State {
         drop(hub);
         *self.pane.borrow_mut() = shown.zip(drawn.pane);
         if let Some(header) = drawn.list_header {
-            draw_views(header, drawn.detail, buf, self.tab, !pane_keys, theme);
+            match heading {
+                Some(heading) if !views => draw_heading(header, buf, heading, theme),
+                _ => draw_views(header, buf, self.tab, theme),
+            }
+            draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
         let body = drawn.body;
         accent_border(body, buf, theme);
         if self.menu {
-            let height = self.actions.height(body.width).min(body.height);
-            ActionListView {
-                actions: &self.actions,
-                theme,
+            let key = self.selected_key();
+            match self.menu_spec() {
+                Some(menu) => BoxedActionsView {
+                    actions: &self.actions,
+                    title: &(menu.title)(&data.target(key.as_ref())),
+                    theme,
+                }
+                .render(self.actions.boxed_area(body), buf),
+                None => {
+                    let height = self.actions.height(body.width).min(body.height);
+                    ActionListView {
+                        actions: &self.actions,
+                        theme,
+                    }
+                    .render(
+                        Rect {
+                            y: body.bottom() - height,
+                            height,
+                            ..body
+                        },
+                        buf,
+                    );
+                }
             }
-            .render(
-                Rect {
-                    y: body.bottom() - height,
-                    height,
-                    ..body
-                },
-                buf,
-            );
         }
         let shown_under = self.under.as_deref().filter(|_| self.asked.is_some());
         for open in shown_under.into_iter().chain(self.modal.as_deref()) {
@@ -565,6 +608,9 @@ impl State {
     fn rebuild(&mut self) {
         if let Some(data) = &self.view {
             self.tree = tree::build(&data.view, self.spec(), data.read_at);
+            if self.shown_tabs.insert(self.tab) {
+                self.folds.extend(self.spec().folded.iter().cloned());
+            }
         }
     }
 
@@ -618,6 +664,21 @@ impl State {
         tabs::spec(self.tab)
     }
 
+    /// How the shown tab draws its action menu, while no dialog's actions
+    /// stand in for the tab's.
+    fn menu_spec(&self) -> Option<&'static MenuSpec> {
+        match self.modal {
+            Some(_) => None,
+            None => self.spec().menu.as_ref(),
+        }
+    }
+
+    /// Whether the action menu is up as a box, whose highlight takes the
+    /// arrows, Enter and `c`.
+    fn boxed_menu_open(&self) -> bool {
+        self.menu && self.menu_spec().is_some()
+    }
+
     fn on_enter(&self) -> Option<Enter> {
         let key = self.selected_key();
         let data = self.view.as_ref()?;
@@ -667,10 +728,14 @@ impl State {
 
     /// Runs the enabled action `c` names in the table in force.
     fn fire(&mut self, c: char, cx: &PopupCx) -> PopupOutcome {
-        let Some(action) = self.actions.fire(PopupKey::Act(c)) else {
+        let Some(&Action { key, .. }) = self.actions.fire(PopupKey::Act(c)) else {
             return PopupOutcome::None;
         };
-        let key = action.key;
+        self.run_key(key, cx)
+    }
+
+    /// Runs the action shown under `key`.
+    fn run_key(&mut self, key: &'static str, cx: &PopupCx) -> PopupOutcome {
         match self.action_specs().iter().find(|spec| spec.key == key) {
             Some(spec) => self.run(spec, cx),
             None => PopupOutcome::None,
@@ -853,18 +918,8 @@ fn frame_state(view: &MeshView) -> String {
 }
 
 /// Draws the tab's views on the top row of `header`, over the list, the
-/// one `shown` in the accent and `v switches` at the right edge, and on
-/// the next a rule as far as the pane, in the accent while the list has
-/// the keys. Beside a reading pane the rule meets the pane's own rule
-/// across the gap past the divider.
-fn draw_views(
-    header: Rect,
-    detail: Option<Rect>,
-    buf: &mut Buffer,
-    shown: Tab,
-    list_keys: bool,
-    theme: &Theme,
-) {
+/// one `shown` in the accent and `v switches` at the right edge.
+fn draw_views(header: Rect, buf: &mut Buffer, shown: Tab, theme: &Theme) {
     let right = header.right();
     let mut x = header.x + 2;
     for (label, tab) in VIEWS {
@@ -882,6 +937,33 @@ fn draw_views(
     {
         buf.set_string(switch_x, header.y, SWITCH_HINT, theme.faded);
     }
+}
+
+/// Draws `heading` faded on the top row of `header`, over the list, with
+/// the filter's key at the right edge.
+fn draw_heading(header: Rect, buf: &mut Buffer, heading: &str, theme: &Theme) {
+    let right = header.right();
+    let x = header.x + 1;
+    let room = usize::from(right.saturating_sub(x));
+    let end = buf.set_stringn(x, header.y, heading, room, theme.faded).0;
+    let search_width = u16::try_from(SEARCH_HINT.len()).unwrap_or(u16::MAX);
+    if let Some(search_x) = right.checked_sub(search_width)
+        && search_x > end
+    {
+        buf.set_string(search_x, header.y, SEARCH_HINT, theme.faded);
+    }
+}
+
+/// Draws a rule on the second row of `header` as far as the pane, in the
+/// accent while the list has the keys. Beside a reading pane the rule
+/// meets the pane's own rule across the gap past the divider.
+fn draw_header_rule(
+    header: Rect,
+    detail: Option<Rect>,
+    buf: &mut Buffer,
+    list_keys: bool,
+    theme: &Theme,
+) {
     if header.height < 2 {
         return;
     }
@@ -1201,23 +1283,37 @@ mod tests {
     #[test]
     fn no_action_table_claims_a_key_the_frame_keeps() {
         let tables = [
-            tabs::inbox::actions(),
-            tabs::sent::actions(),
-            tabs::requests::actions(),
-            tabs::contacts::actions(),
-            tabs::files::actions(),
-            tabs::shares::actions(),
-            tabs::me::actions(),
-            dialogs::answer::actions(),
-            dialogs::compose::actions(),
-            dialogs::confirm::actions(),
+            (tabs::inbox::actions(), true),
+            (tabs::sent::actions(), true),
+            (tabs::requests::actions(), false),
+            (tabs::contacts::actions(), false),
+            (tabs::files::actions(), true),
+            (tabs::shares::actions(), true),
+            (tabs::me::actions(), false),
+            (dialogs::answer::actions(), true),
+            (dialogs::compose::actions(), true),
+            (dialogs::confirm::actions(), true),
         ];
-        for spec in tables.into_iter().flatten() {
-            assert!(
-                !["h", "l", "v", "c", "j"].contains(&spec.key),
-                "{} is the frame's key",
-                spec.key
-            );
+        for (table, keeps_v) in tables {
+            for spec in table {
+                assert!(
+                    !["h", "l", "c", "j"].contains(&spec.key),
+                    "{} is the frame's key",
+                    spec.key
+                );
+                assert!(!keeps_v || spec.key != "v", "v switches this view");
+            }
+        }
+    }
+
+    #[test]
+    fn v_switches_the_view_only_on_a_tab_that_has_another() {
+        for tab in TABS {
+            let mut state = loaded(fixtures::view());
+            state.tab = tab;
+            state.rebuild();
+            state.on_key(PopupKey::Act('v'), &CX);
+            assert!((state.tab == tab) == (tab.other_view() == tab), "{tab:?}");
         }
     }
 
@@ -1518,7 +1614,10 @@ mod tests {
         on_enter: |target| {
             (target.now == fixtures::now()).then(|| Enter::Modal(dialogs::compose::open(target)))
         },
-        on_tick: |_| PopupOutcome::Close,
+        on_tick: |_, _| PopupOutcome::Close,
+        menu: None,
+        header: None,
+        folded: &[],
     };
 
     #[test]
@@ -1833,12 +1932,65 @@ mod tests {
         }
     }
 
+    /// Each key the Contacts tab's own hints name, pressed on a session: one
+    /// not yet trusted for `t`, else one with a card.
     #[test]
-    fn every_tab_but_the_inbox_keeps_the_on_mesh_hints() {
+    fn every_key_the_contacts_hints_name_does_what_it_says() {
+        for key in hint_keys(tabs::spec(Tab::Contacts).hints) {
+            let mut harness = open_on(120, 36, fixtures::view());
+            press(&mut harness, KeyCode::Tab);
+            press(&mut harness, KeyCode::Tab);
+            assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
+            let name = if key == "t" { "build-bot" } else { "ephemeris" };
+            let leaf = RowKey::Session(fixtures::session_id(name));
+            select(state_of(&mut harness), &leaf);
+            harness.draw();
+            let act = |harness: &mut Harness| {
+                let c = key.chars().next().unwrap();
+                state_of(harness).on_key(PopupKey::Act(c), &CX)
+            };
+            match key {
+                "Tab" => {
+                    press(&mut harness, KeyCode::Tab);
+                    assert_ne!(state_of(&mut harness).tab, Tab::Contacts);
+                }
+                "Enter" => {
+                    press(&mut harness, KeyCode::Enter);
+                    assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
+                }
+                "n" => assert!(matches!(act(&mut harness), PopupOutcome::Leave(_))),
+                "t" | "r" => assert!(matches!(act(&mut harness), PopupOutcome::Run(_)), "{key}"),
+                "Space" => {
+                    press(&mut harness, KeyCode::Char(' '));
+                    assert!(state_of(&mut harness).menu);
+                }
+                "?" => {
+                    press(&mut harness, KeyCode::Char('?'));
+                    assert!(matches!(
+                        harness.app.overlay_kind(),
+                        Some(OverlayKind::Help)
+                    ));
+                }
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                _ if MOVE.starts_with(key) => {
+                    press(&mut harness, KeyCode::Down);
+                    harness.draw();
+                    assert_ne!(state_of(&mut harness).hub.get_mut().selected(), Some(&leaf));
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn only_inbox_sent_and_contacts_have_hints_of_their_own() {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
-                tab != Tab::Inbox,
+                !matches!(tab, Tab::Inbox | Tab::Sent | Tab::Contacts),
                 "{tab:?}"
             );
         }

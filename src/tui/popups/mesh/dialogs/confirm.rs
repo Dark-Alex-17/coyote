@@ -154,8 +154,12 @@ impl Asked {
 #[cfg(test)]
 mod tests {
     use super::super::super::actions::ActionSpec;
-    use super::super::super::test_support::{CX, draw_state, loaded, open_on, press, state_of};
+    use super::super::super::test_support::{
+        CX, draw_state, loaded, open_on, press, select, state_of,
+    };
     use super::super::super::tests::hint_keys;
+    use super::super::super::tree::RowKey;
+    use super::super::super::view::Standing;
     use super::super::super::{DIALOG_HINTS, State, fixtures};
     use super::super::Body;
     use super::TYPED_HINTS;
@@ -604,19 +608,27 @@ mod tests {
         token_grid(terminal.backend().buffer(), &theme)
     }
 
-    /// The area on the Contacts tab with `confirm` asked over it by the
-    /// core of an action the frame started, and `typed` in its field, if
-    /// it has one.
+    /// The area on the Contacts tab, Maki highlighted, with `confirm` asked
+    /// over it by the core of an action the frame started, and `typed` in
+    /// its field, if it has one.
     fn asked_over_contacts(
         width: u16,
         height: u16,
         confirm: &Confirm,
         typed: &str,
     ) -> (Harness, mpsc::Receiver<PromptAnswer>) {
-        let mut harness = open_on(width, height, fixtures::view());
+        let view = fixtures::view_with(|view| {
+            view.pinned = vec![fixtures::session_id("ephemeris")];
+        });
+        let mut harness = open_on(width, height, view);
         press(&mut harness, KeyCode::Tab);
         press(&mut harness, KeyCode::Tab);
         let state = state_of(&mut harness);
+        let maki = RowKey::User {
+            standing: Standing::Trusted,
+            id: fixtures::user_id("Maki"),
+        };
+        select(state, &maki);
         assert!(matches!(state.run(&FORGETS, &CX), PopupOutcome::Run(_)));
         let answers = asked(state, confirm);
         for c in typed.chars() {

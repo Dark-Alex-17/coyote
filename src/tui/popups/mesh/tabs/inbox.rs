@@ -67,9 +67,9 @@ const INBOX: &str = ".mesh messaging inbox";
 const CLEAR: &str = ".mesh messaging inbox clear";
 const SEND: &str = ".mesh messaging send";
 /// What leads each line someone said: the peer, or the user's envoy.
-const BAR: &str = "▌ "; // debris-exempt: the bar is drawn
+pub(super) const BAR: &str = "▌ "; // debris-exempt: the bar is drawn
 const NOTE_INDENT: &str = "  ";
-const SEPARATOR: &str = " · "; // debris-exempt: the separator is drawn
+pub(super) const SEPARATOR: &str = " · "; // debris-exempt: the separator is drawn
 
 static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
@@ -337,16 +337,16 @@ fn question_pane(
 }
 
 /// The session a message came from and its user, named as they can be shown.
-struct Sender<'a> {
-    id: &'a SessionId,
-    user: String,
-    user_id: Option<&'a str>,
-    session: String,
+pub(super) struct Sender<'a> {
+    pub(super) id: &'a SessionId,
+    pub(super) user: String,
+    pub(super) user_id: Option<&'a str>,
+    pub(super) session: String,
 }
 
 impl<'a> Sender<'a> {
     /// A session the view lists no person for is named by its short address.
-    fn of(view: &'a MeshView, id: &'a SessionId) -> Self {
+    pub(super) fn of(view: &'a MeshView, id: &'a SessionId) -> Self {
         let found = view.people.iter().find_map(|person| {
             person
                 .sessions
@@ -410,7 +410,7 @@ impl<'a> Sender<'a> {
     }
 
     /// The peer's words under the bar, after who said them.
-    fn said(&self, verb: &str, text: &str, tone: &dyn Fn(Tone) -> Style) -> Section {
+    pub(super) fn said(&self, verb: &str, text: &str, tone: &dyn Fn(Tone) -> Style) -> Section {
         let heading = vec![
             Span::styled(self.user.clone(), tone(Tone::Name)),
             Span::styled(format!(" ({}) {verb}", self.session), tone(Tone::Text)),
@@ -446,7 +446,7 @@ fn envoy_said(
 }
 
 /// `heading`, then `text` wrapped, each line led by the bar.
-fn barred(
+pub(super) fn barred(
     section: Section,
     bar: Style,
     heading: Vec<Span<'static>>,
@@ -459,12 +459,12 @@ fn barred(
 }
 
 /// Quiet words about what happened, indented to the said text.
-fn note(section: Section, text: &str, tone: &dyn Fn(Tone) -> Style) -> Section {
+pub(super) fn note(section: Section, text: &str, tone: &dyn Fn(Tone) -> Style) -> Section {
     section.wrapped(Span::raw(NOTE_INDENT), text, tone(Tone::Faded))
 }
 
 /// How long before `now` `at` was, in its largest whole unit, in words.
-fn ago(at: SystemTime, now: SystemTime) -> String {
+pub(super) fn ago(at: SystemTime, now: SystemTime) -> String {
     let secs = now.duration_since(at).map_or(0, |age| age.as_secs());
     match secs {
         0..60 => "just now".to_string(),
