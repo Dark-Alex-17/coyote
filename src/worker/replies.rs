@@ -1,7 +1,7 @@
 //! The replies a worker sends about a task. Each reply's id derives from the task id, so a
 //! resend after a crash carries the id the first send did and the requester drops it.
 
-use crate::mesh::message::{Disposition, OutboundPeer, PeerKind, SendError};
+use crate::mesh::message::{Disposition, OutboundPeer, PartLimits, PeerKind, RawPart, SendError};
 use crate::mesh::refusal_reply;
 use crate::mesh::work::fields::{AcceptedFields, FailureReason};
 use crate::mesh::work::task::{TerminalOutcome, accepted_reply_id, terminal_reply_id};
@@ -48,6 +48,32 @@ pub(crate) fn terminal_reply(
         )?,
         (_, None) => closing(task_id, thread, answer, None, outcome.disposition())?,
     };
+    Ok(OutboundPeer {
+        id: terminal_reply_id(task_id),
+        ..reply
+    })
+}
+
+/// `terminal_reply` for an `Answered` outcome that carries `parts`, refused when a part
+/// breaks a rule under `limits`.
+pub(crate) fn answered_reply(
+    task_id: &str,
+    thread: &str,
+    answer: &str,
+    parts: Vec<RawPart>,
+    limits: &PartLimits,
+) -> Result<OutboundPeer, SendError> {
+    let reply = OutboundPeer::with_parts(
+        PeerKind::Reply,
+        answer,
+        None,
+        Some(task_id),
+        None,
+        parts,
+        limits,
+    )?
+    .with_thread(Some(thread.to_string()))?
+    .with_disposition(TerminalOutcome::Answered {}.disposition(), None);
     Ok(OutboundPeer {
         id: terminal_reply_id(task_id),
         ..reply

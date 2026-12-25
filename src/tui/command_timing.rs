@@ -106,6 +106,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".mesh envoy brief off", CHANGES_BRIEF_MODE),
     (".mesh files", Timing::Now),
     (".mesh work", Timing::Now),
+    (".mesh task", Timing::Now),
     (".mesh config", Timing::Now),
     (
         ".mesh config rotate-identity",

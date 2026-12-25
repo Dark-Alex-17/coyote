@@ -269,6 +269,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
     ),
     ("work/queue.rs", &["QueueDoc"]),
     ("work/input.rs", &["TaskInput"]),
+    ("work/artifacts.rs", &["ArtifactIndexFile", "ArtifactRow"]),
 ];
 
 #[cfg(test)]

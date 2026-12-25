@@ -3,9 +3,11 @@
 //! own granted identity, profile or queue.
 
 use super::{TempDir, TestNode, TrustList, fake_hash, t_epoch};
-use crate::config::Config;
-use crate::config::mesh_config::WorkerConfig;
+use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, WorkerConfig};
+use crate::config::{Config, WORKSPACE_COYOTE_DIR_NAME};
+use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{Origin, PeerKind, PeerMessage, PeerVia, WorkRequester};
+use crate::mesh::shares::{PeerRef, Served, ServedFile, ShareLocations, ShareSet, Via};
 use crate::mesh::trust::TrustStore;
 use crate::mesh::work::fields::CancelNotice;
 use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, UsdAmount, WorkGrant};
@@ -14,8 +16,10 @@ use crate::mesh::work::queue::{WORK_TOMBSTONE_KEEP_SECS, WorkQueue};
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState, TaskUsage, TerminalOutcome};
 
 use serde_json::{Value, json};
-use std::path::PathBuf;
+use std::fs;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 /// The clock every fixture task arrives by, in Unix seconds.
 pub(crate) const WORK_NOW: u64 = 1_700_000_000;
@@ -45,6 +49,48 @@ const WORKER_YAML: &str = "mesh:
       params:
         topic: {type: str}
 ";
+
+/// The share set a worker serves its work areas from: the work root is the share root
+/// and nothing is allowed, so only a grant lets a requester fetch an artifact.
+pub(crate) fn work_root_share_set(config_dir: &Path, work_root: &Path) -> ShareSet {
+    fs::create_dir_all(work_root).expect("the fixture work root is created");
+    let locations = ShareLocations::with_dir_names(
+        config_dir,
+        work_root,
+        vec![WORKSPACE_COYOTE_DIR_NAME.to_string()],
+    )
+    .with_work_root(work_root);
+    ShareSet::load(locations)
+}
+
+/// Whether `set` serves wire path `path` to the peer at `identity` and `destination` on a
+/// grant from `grants`, spending one of its uses when it does.
+pub(crate) fn served_on_grant(
+    set: &ShareSet,
+    grants: &GrantStore,
+    identity: &str,
+    destination: &str,
+    path: &str,
+    now: SystemTime,
+) -> bool {
+    let peer = PeerRef {
+        identity,
+        destination,
+    };
+    matches!(
+        set.is_served(
+            &peer,
+            path,
+            false,
+            MAX_FETCH_FILE_BYTES,
+            Some((grants, now))
+        ),
+        Served::File(ServedFile {
+            via: Via::Grant,
+            ..
+        })
+    )
+}
 
 /// A peer as the worker's trust list knows it, both hashes lowercase hex.
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -849,7 +849,14 @@ mod tests {
             let paths: Vec<String> = paths.iter().map(|path| (*path).to_string()).collect();
             self.serving
                 .grants()
-                .grant(GRANT_ID, &self.destination, &paths, None, SystemTime::now())
+                .grant(
+                    GRANT_ID,
+                    &self.destination,
+                    &paths,
+                    None,
+                    crate::mesh::grants::DEFAULT_GRANT_USES,
+                    SystemTime::now(),
+                )
                 .unwrap();
         }
     }
@@ -1746,8 +1753,15 @@ mod tests {
         fx.serving
             .swap_grants(Arc::new(GrantStore::open(&cache_dir, "fork", now).unwrap()));
         let fork = fx.serving.grants();
-        fork.grant(GRANT_ID, &fx.destination, &[path.to_string()], None, now)
-            .unwrap();
+        fork.grant(
+            GRANT_ID,
+            &fx.destination,
+            &[path.to_string()],
+            None,
+            crate::mesh::grants::DEFAULT_GRANT_USES,
+            now,
+        )
+        .unwrap();
         let identity_hex = fx.identity.as_identity().address_hash.to_hex_string();
         let peer = crate::mesh::shares::PeerRef {
             identity: &identity_hex,

@@ -183,6 +183,103 @@ pub(super) fn parse_fetch_args(rest: &str) -> Result<Option<FetchArgs>> {
     }))
 }
 
+#[derive(Debug, Default, PartialEq, Eq)]
+pub(super) struct TaskSendArgs {
+    pub(super) destination: String,
+    pub(super) text: String,
+    pub(super) profile: Option<String>,
+    /// In the order typed, each key once; the values are typed later against the card.
+    pub(super) params: Vec<(String, String)>,
+    pub(super) files: Vec<String>,
+    pub(super) expires_in_secs: Option<u64>,
+    pub(super) thread: Option<String>,
+    pub(super) yes: bool,
+}
+
+/// The session, then the quoted text, with the flags anywhere; `--param` and `--file`
+/// repeat, every other flag is taken once.
+pub(super) fn parse_task_send_args(rest: &str) -> Result<TaskSendArgs> {
+    let usage = || render_verb_help("task", "send");
+    let mut args = TaskSendArgs::default();
+    let mut positional = Vec::new();
+    let mut tokens = split_tokens(rest).into_iter();
+    while let Some(token) = tokens.next() {
+        if !token.starts_with("--") {
+            if positional.len() == 2 {
+                bail!(
+                    "Unexpected '{token}': quote the task text so it is one word. {}",
+                    usage()
+                );
+            }
+            positional.push(token);
+            continue;
+        }
+        if token == "--yes" {
+            args.yes = true;
+            continue;
+        }
+        let value = match tokens.next() {
+            Some(value) if !value.starts_with("--") => value,
+            _ => bail!("'{token}' needs a value. {}", usage()),
+        };
+        let once = |taken: bool| {
+            if taken {
+                bail!("Pass `{token}` once. {}", usage());
+            }
+            Ok(())
+        };
+        match token.as_str() {
+            "--profile" => {
+                once(args.profile.is_some())?;
+                args.profile = Some(value);
+            }
+            "--param" => {
+                let Some((key, text)) = value.split_once('=').filter(|(key, _)| !key.is_empty())
+                else {
+                    bail!(
+                        "`--param` takes key=value, such as `--param repo=coyote`; '{value}' is not one. {}",
+                        usage()
+                    );
+                };
+                if args.params.iter().any(|(given, _)| given == key) {
+                    bail!("Pass param \"{key}\" once. {}", usage());
+                }
+                args.params.push((key.to_string(), text.to_string()));
+            }
+            "--file" => args.files.push(value),
+            "--expires-in" => {
+                once(args.expires_in_secs.is_some())?;
+                let takes = "a whole number of seconds, at least 1";
+                let secs: u64 = whole_number(&value, &token, takes, "task", "send")?;
+                if secs == 0 {
+                    bail!("`{token}` takes {takes}; '{value}' is not one. {}", usage());
+                }
+                args.expires_in_secs = Some(secs);
+            }
+            "--thread" => {
+                once(args.thread.is_some())?;
+                args.thread = Some(value);
+            }
+            _ => return Err(unexpected(&token, "task", "send")),
+        }
+    }
+    let mut positional = positional.into_iter();
+    let destination = positional.next().filter(|destination| !destination.is_empty());
+    let text = positional
+        .next()
+        .map(|text| text.trim().to_string())
+        .filter(|text| !text.is_empty());
+    let (Some(destination), Some(text)) = (destination, text) else {
+        bail!(
+            "Name the session to send the task to, then its text in quotes. {}",
+            usage()
+        );
+    };
+    args.destination = destination;
+    args.text = text;
+    Ok(args)
+}
+
 pub(super) enum ForgetScope {
     All,
     Identity(String),

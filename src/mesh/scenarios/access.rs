@@ -2050,7 +2050,7 @@ fn wire_bytes(value: &Value) -> Vec<u8> {
 /// the hook.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_granted_path_is_served_once_and_a_denied_one_never_over_a_live_pair() {
-    use crate::mesh::grants::GrantStore;
+    use crate::mesh::grants::{DEFAULT_GRANT_USES, GrantStore};
 
     let pair = NodePair::start_with("request-probe-grant-deny", |_| {}, trusting_b).await;
     let (slot, _idle) = installed_slot(&pair);
@@ -2077,6 +2077,7 @@ async fn a_granted_path_is_served_once_and_a_denied_one_never_over_a_live_pair()
             &b_destination,
             &["docs/secret/s.md".to_string(), "src/x.rs".to_string()],
             None,
+            DEFAULT_GRANT_USES,
             SystemTime::now(),
         )
         .unwrap();

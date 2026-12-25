@@ -4,6 +4,7 @@
 mod boxes;
 mod intake;
 pub(crate) mod owner;
+mod publish;
 mod replies;
 mod runs_bridge;
 #[cfg_attr(

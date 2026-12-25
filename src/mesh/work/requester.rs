@@ -98,7 +98,7 @@ fn is_scalar(value: &Value) -> bool {
 /// profile when it names none. `None` when the card leaves them undescribed, marks no
 /// default, or does not list the named profile: a receiver skips some card entries
 /// (spec section 5), so a missing name is no proof the worker lacks the profile.
-fn described_params<'c>(
+pub(crate) fn described_params<'c>(
     card: &'c StatusCard,
     profile: Option<&str>,
 ) -> Option<&'c [ParamDescriptor]> {

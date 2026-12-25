@@ -72,6 +72,10 @@ pub(crate) struct InvalidParams;
 
 impl InvalidParams {
     /// The refusal reason on the wire.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no refusal names a confined path param yet")
+    )]
     pub(crate) fn as_str(self) -> &'static str {
         "invalid_params"
     }
@@ -97,19 +101,34 @@ pub(crate) struct Artifact {
 pub(crate) struct WorkArea {
     identity_dir: PathBuf,
     session_dir: PathBuf,
+    /// `<identity>/<session>`: the session dir relative to the work root.
+    share_prefix: String,
 }
 
 impl WorkArea {
     /// `work_root` is `WorkerConfig::work_root`, so the default stays in one place.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the scheduler does not lay out work areas yet")
+    )]
     pub(crate) fn new(work_root: &Path, identity: &AddressHash, session: &WorkSessionKey) -> Self {
-        let identity_dir = work_root.join(identity.to_hex_string());
+        let identity = identity.to_hex_string();
+        let identity_dir = work_root.join(&identity);
         let session_dir = identity_dir.join(session.as_str());
         Self {
             identity_dir,
             session_dir,
+            share_prefix: format!("{identity}/{}", session.as_str()),
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "nothing outside the work area module reads it yet"
+        )
+    )]
     pub(crate) fn identity_dir(&self) -> &Path {
         &self.identity_dir
     }
@@ -118,6 +137,17 @@ impl WorkArea {
         &self.session_dir
     }
 
+    /// `relative`, a path under the session dir, as the wire path a requester fetches it
+    /// by when the work root is the share root.
+    pub(crate) fn share_path(&self, relative: &WirePath) -> Result<WirePath> {
+        WirePath::parse(&format!("{}/{}", self.share_prefix, relative.as_str()))
+            .context("A work output has no wire path under the work root")
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the scheduler does not stage inputs yet")
+    )]
     pub(crate) fn inputs_dir(&self, task: &WorkerTaskId) -> PathBuf {
         self.session_dir.join(INPUTS_DIR).join(task.as_segment())
     }
@@ -224,6 +254,11 @@ impl WorkArea {
                     let Ok(path) = WirePath::parse(&relative) else {
                         continue;
                     };
+                    let probed = fs::symlink_metadata(entry.path());
+                    if !probed.is_ok_and(|metadata| metadata.is_file() && metadata.len() <= cap) {
+                        debug!("A work output was not collected: it is over the cap or changed");
+                        continue;
+                    }
                     match read_capped_nofollow(&entry.path(), cap) {
                         Ok(bytes) => artifacts.push(Artifact {
                             path,
@@ -546,6 +581,25 @@ mod tests {
         assert_eq!(
             collected(&area, &["**"]),
             vec![(vec!["out".to_string(), "result.txt".to_string()], 5)]
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn collect_outputs_skips_a_fifo_without_waiting_for_a_writer() {
+        let tmp = TempDir::new("work-area-collect-fifo");
+        let area = area(&tmp);
+        let session = area.session_dir();
+        write(&session.join("kept.txt"), b"kept");
+        let made = std::process::Command::new("mkfifo")
+            .arg(session.join("pipe.txt"))
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        assert_eq!(
+            collected(&area, &["*.txt"]),
+            vec![(vec!["kept.txt".to_string()], 4)]
         );
     }
 
