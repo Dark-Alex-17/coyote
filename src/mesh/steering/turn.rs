@@ -397,6 +397,40 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn noting_a_steer_step_reports_true_only_for_the_call_that_saved_it() {
+        let (_node, slot, sender, relay_handle) = steering_node_for("steer-turn-note").await;
+        let now = SystemTime::now();
+        let store = slot.inbound_store().unwrap();
+        store.upsert(steer_record(&sender, "s1", now), now).unwrap();
+        let handle =
+            SteerHandle::mint(&sender.identity_hash, &sender.destination_hash, "s1").unwrap();
+
+        assert!(!slot.note_steer(&handle, SteerStep::OpeningFailed));
+        assert!(!steer_mark(&slot, "s1").opening_failed);
+
+        assert!(slot.note_steer(&handle, SteerStep::Delivered));
+        assert!(steer_mark(&slot, "s1").delivered);
+        assert!(!slot.note_steer(&handle, SteerStep::Delivered));
+
+        assert!(slot.note_steer(&handle, SteerStep::ClaimTurn));
+        assert!(claimed(&slot, "s1"));
+        assert!(!slot.note_steer(&handle, SteerStep::ClaimTurn));
+
+        assert!(slot.note_steer(&handle, SteerStep::OpeningFailed));
+        assert!(steer_mark(&slot, "s1").opening_failed);
+        assert!(!slot.note_steer(&handle, SteerStep::OpeningFailed));
+
+        let gone =
+            SteerHandle::mint(&sender.identity_hash, &sender.destination_hash, "gone").unwrap();
+        assert!(!slot.note_steer(&gone, SteerStep::Delivered));
+        assert!(!MeshSlot::default().note_steer(&handle, SteerStep::Delivered));
+
+        assert!(slot.stop().await.unwrap());
+        relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_without_a_steer_gives_no_turn() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-question").await;
         heard_by(&node, &sender);
