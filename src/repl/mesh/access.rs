@@ -244,29 +244,19 @@ pub(super) async fn knock(
 }
 
 fn ask_target(ctx: &RequestContext) -> Result<Option<String>> {
-    if !can_ask() {
-        MeshOutput.usage("access", "ask");
-        return Ok(None);
-    }
-    let choices = ctx
-        .app
-        .mesh
-        .get()
-        .map(|runtime| {
-            session_choices(
-                &runtime.namer(),
-                &session_standings(&runtime),
-                askable,
-                SystemTime::now(),
-            )
-        })
-        .unwrap_or_default();
-    pick_target(
+    pick_missing(
         ctx,
         "access",
         "ask",
         "Ask which session to trust you?",
-        choices,
+        |runtime| {
+            session_choices(
+                &runtime.namer(),
+                &session_standings(runtime),
+                askable,
+                SystemTime::now(),
+            )
+        },
     )
 }
 
@@ -1437,6 +1427,13 @@ fn askable(session: &SessionStanding) -> bool {
     session.last_seen.is_some() && !session.blocked && !session.user_blocked
 }
 
+/// The sessions `.mesh messaging send`, `.mesh files request` and `.mesh files fetch`
+/// offer: seen, trusted, and neither they nor their user blocked, the ones the contact
+/// gate lets those verbs reach.
+pub(super) fn contactable(session: &SessionStanding) -> bool {
+    session.last_seen.is_some() && session.trusted && !session.blocked && !session.user_blocked
+}
+
 /// The argument `rest` gives a `.mesh access` verb. With the target left off and a
 /// terminal to ask on, the human picks the reach unless the line or the verb fixes it,
 /// then the target, and the line is read again as `<reach> <hash>` ahead of the flags it
@@ -1559,6 +1556,58 @@ pub(super) fn pick_target(
         .map(|(_, hash)| hash))
 }
 
+/// [`pick_target`] over the choices `choices` builds from the running node. With no
+/// terminal to ask on or the mesh off the usage is printed and nothing is asked.
+pub(super) fn pick_missing(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    question: &str,
+    choices: impl FnOnce(&MeshRuntime) -> Vec<(String, String)>,
+) -> Result<Option<String>> {
+    if !can_ask() {
+        MeshOutput.usage(group, verb);
+        return Ok(None);
+    }
+    let Some(runtime) = ctx.app.mesh.get() else {
+        MeshOutput.usage(group, verb);
+        return Ok(None);
+    };
+    pick_target(ctx, group, verb, question, choices(&runtime))
+}
+
+/// The [`contactable`] sessions as [`session_choices`] offers them.
+pub(super) fn contactable_choices(runtime: &MeshRuntime) -> Vec<(String, String)> {
+    session_choices(
+        &runtime.namer(),
+        &session_standings(runtime),
+        contactable,
+        SystemTime::now(),
+    )
+}
+
+/// What the human types for an argument still missing once the target is picked, trimmed;
+/// `None` on Esc or an empty answer, which ends the verb quietly.
+pub(super) fn typed_answer(
+    ctx: &RequestContext,
+    group: &str,
+    verb: &str,
+    question: &str,
+) -> Result<Option<String>> {
+    let typed = type_one(
+        ctx.prompter.as_ref(),
+        Typed {
+            group,
+            verb,
+            question,
+            help: None,
+        },
+    )?;
+    Ok(typed
+        .map(|typed| typed.trim().to_string())
+        .filter(|typed| !typed.is_empty()))
+}
+
 /// A session a picker may offer, with what the trust list holds of it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct SessionStanding {
@@ -1647,6 +1696,12 @@ pub(super) fn user_standings(runtime: &MeshRuntime) -> Vec<UserStanding> {
     identities.extend(store.blocked().into_iter().map(|record| record.hash));
     identities.sort_unstable();
     identities.dedup();
+    standings_of(runtime, identities)
+}
+
+/// What the trust list holds of each of `identities`.
+pub(super) fn standings_of(runtime: &MeshRuntime, identities: Vec<String>) -> Vec<UserStanding> {
+    let store = runtime.trust();
     identities
         .into_iter()
         .map(|identity| UserStanding {

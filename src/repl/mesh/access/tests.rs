@@ -542,3 +542,36 @@ fn each_verb_offers_what_it_can_act_on() {
         assert_eq!(pick.only, None, "{}", pick.verb);
     }
 }
+
+/// Send, request and fetch offer a session only when it is seen and trusted and neither
+/// it nor its user is blocked, and never one of yours however it stands.
+#[test]
+fn contact_verbs_offer_seen_trusted_unblocked_sessions_but_never_yours() {
+    let now = fixed_now();
+    let seen = Some(now - Duration::from_secs(60));
+    let trusted = |identity: &str, destination: &str, last_seen| SessionStanding {
+        trusted: true,
+        ..standing(Some(identity), destination, last_seen)
+    };
+    let other = "0f".repeat(16);
+    let sessions = [
+        trusted(&other, &"11".repeat(16), seen),
+        trusted(&other, &"22".repeat(16), None),
+        standing(Some(&other), &"33".repeat(16), seen),
+        SessionStanding {
+            blocked: true,
+            ..trusted(&other, &"44".repeat(16), seen)
+        },
+        SessionStanding {
+            user_blocked: true,
+            ..trusted(&other, &"55".repeat(16), seen)
+        },
+        trusted(&"8b9c0d1e".repeat(4), &"66".repeat(16), seen),
+        trusted(&other, &"6a7b8c9d".repeat(4), seen),
+    ];
+    let offered: Vec<String> = session_choices(&snapshot_namer(), &sessions, contactable, now)
+        .into_iter()
+        .map(|(_, hash)| hash)
+        .collect();
+    assert_eq!(offered, ["11".repeat(16)]);
+}

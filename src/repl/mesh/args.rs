@@ -144,9 +144,15 @@ pub(super) struct FetchArgs {
 /// Two positionals, destination then path, and `--if-sha256 <hex>` anywhere; `None`
 /// when either positional is missing, which the caller answers with the usage line.
 pub(super) fn parse_fetch_args(rest: &str) -> Result<Option<FetchArgs>> {
+    parse_fetch_tokens(split_tokens(rest))
+}
+
+/// [`parse_fetch_args`] over tokens already split, so a path typed at a prompt stays one
+/// token whatever quotes it holds.
+pub(super) fn parse_fetch_tokens(tokens: Vec<String>) -> Result<Option<FetchArgs>> {
     let mut positional = Vec::new();
     let mut if_sha256 = None;
-    let mut tokens = split_tokens(rest).into_iter();
+    let mut tokens = tokens.into_iter();
     while let Some(token) = tokens.next() {
         if token == "--if-sha256" {
             let value = match tokens.next() {
@@ -179,6 +185,20 @@ pub(super) fn parse_fetch_args(rest: &str) -> Result<Option<FetchArgs>> {
         path,
         if_sha256,
     }))
+}
+
+/// Whether `rest` holds a word that is not a flag, `valued` naming the flags that take
+/// the word after them.
+pub(super) fn has_positional(rest: &str, valued: &[&str]) -> bool {
+    let mut tokens = split_tokens(rest).into_iter();
+    while let Some(token) = tokens.next() {
+        if valued.contains(&token.as_str()) {
+            tokens.next();
+        } else if !token.starts_with("--") {
+            return true;
+        }
+    }
+    false
 }
 
 pub(super) enum ForgetScope {

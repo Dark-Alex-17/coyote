@@ -1109,10 +1109,10 @@ pub(super) async fn message(
     abort_signal: &AbortSignal,
     rest: Option<&str>,
 ) -> Result<()> {
-    let Some(rest) = rest else {
-        MeshOutput.usage("messaging", "send");
-        return Ok(());
-    };
+    let rest = rest.unwrap_or("");
+    if send_target_missing(rest) {
+        return message_picked(ctx, abort_signal, rest).await;
+    }
     let (yes_first, rest) = take_flag(rest, "--yes");
     let Some((target, rest)) = rest.split_once(char::is_whitespace) else {
         MeshOutput.usage("messaging", "send");
@@ -1124,6 +1124,93 @@ pub(super) async fn message(
         MeshOutput.usage("messaging", "send");
         return Ok(());
     };
+    let send = MessageSend {
+        target,
+        destination,
+        attach,
+        text: outgoing.text,
+        yes: yes_first || outgoing.yes,
+    };
+    send_message(ctx, abort_signal, send).await
+}
+
+/// Whether a `.mesh messaging send` line leaves `<who>` off: it is empty, carries only
+/// the send's flags, or its text opens with a quote. Any other first word is the target,
+/// and a flag that would be refused is left for the parse to refuse.
+fn send_target_missing(rest: &str) -> bool {
+    let (_, rest) = take_flag(rest, "--yes");
+    if !(rest.is_empty() || rest.starts_with('"') || rest.starts_with("--")) {
+        return false;
+    }
+    let Ok((_, rest)) = take_attach(rest, "messaging", "send") else {
+        return false;
+    };
+    let (_, rest) = take_flag(&rest, "--yes");
+    rest.is_empty() || rest.starts_with('"')
+}
+
+/// `.mesh messaging send` with `<who>` picked: the line is read as if the hash stood in
+/// front of it, and a text it lacks is asked for and sent as typed, so no quote in it is
+/// read as line syntax.
+async fn message_picked(
+    ctx: &RequestContext,
+    abort_signal: &AbortSignal,
+    rest: &str,
+) -> Result<()> {
+    let Some(target) = pick_missing(
+        ctx,
+        "messaging",
+        "send",
+        "Send to which session?",
+        contactable_choices,
+    )?
+    else {
+        return Ok(());
+    };
+    let destination = destination_hash(ctx, &target)?;
+    let (attach, rest) = take_attach(rest, "messaging", "send")?;
+    let typed;
+    let (text, yes) = match parse_outgoing(&rest) {
+        Some(outgoing) => (outgoing.text, outgoing.yes),
+        None => {
+            let Some(answer) = typed_answer(ctx, "messaging", "send", "Text to send:")? else {
+                return Ok(());
+            };
+            typed = answer;
+            (typed.as_str(), take_flag(&rest, "--yes").0)
+        }
+    };
+    let send = MessageSend {
+        target: &target,
+        destination,
+        attach,
+        text,
+        yes,
+    };
+    send_message(ctx, abort_signal, send).await
+}
+
+/// A `.mesh messaging send` read off the line: `target` as typed, for the failure line.
+struct MessageSend<'a> {
+    target: &'a str,
+    destination: String,
+    attach: Option<AttachArgs>,
+    text: &'a str,
+    yes: bool,
+}
+
+async fn send_message(
+    ctx: &RequestContext,
+    abort_signal: &AbortSignal,
+    send: MessageSend<'_>,
+) -> Result<()> {
+    let MessageSend {
+        target,
+        destination,
+        attach,
+        text,
+        yes,
+    } = send;
     let runtime = live(ctx)?;
     let Some(Contact { peer, asked }) =
         peer_for_contact(&runtime, &destination, MESSAGE_REFUSAL_TAIL, abort_signal).await?
@@ -1149,19 +1236,13 @@ pub(super) async fn message(
         out_path_text(&notice);
         preview = format!("{preview}\n{notice}");
     }
-    if !confirm_preview_or_flag(
-        ctx.prompter.as_ref(),
-        &preview,
-        "Send it?",
-        "--yes",
-        yes_first || outgoing.yes,
-    )? {
+    if !confirm_preview_or_flag(ctx.prompter.as_ref(), &preview, "Send it?", "--yes", yes)? {
         MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
     let out = OutboundPeer::with_parts(
         PeerKind::Message,
-        outgoing.text,
+        text,
         None,
         None,
         None,

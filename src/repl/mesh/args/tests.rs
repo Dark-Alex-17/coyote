@@ -145,6 +145,37 @@ fn prune_token_names_the_count_or_is_refused() {
     }
 }
 
+/// Only a word that is neither a flag nor the value of a valued flag counts.
+#[test]
+fn has_positional_skips_flags_and_their_values() {
+    assert!(!has_positional("", &["--reason"]));
+    assert!(!has_positional("--yes", &["--reason"]));
+    assert!(!has_positional(
+        "--reason \"two words\" --yes",
+        &["--reason"]
+    ));
+    assert!(!has_positional("--if-sha256 abcd", &["--if-sha256"]));
+    assert!(has_positional("--reason why docs/a.md", &["--reason"]));
+    assert!(has_positional("--yes abcd", &["--reason"]));
+}
+
+/// A path handed over as its own token stays whole, quotes and spaces included.
+#[test]
+fn fetch_tokens_keep_a_typed_path_whole() {
+    let hash = "ab".repeat(16);
+    let args = parse_fetch_tokens(vec![
+        hash.clone(),
+        "notes/a \"b\" c.md".to_string(),
+        "--if-sha256".to_string(),
+        "cd".repeat(32),
+    ])
+    .unwrap()
+    .unwrap();
+    assert_eq!(args.destination, hash);
+    assert_eq!(args.path, "notes/a \"b\" c.md");
+    assert_eq!(args.if_sha256, Some([0xcd; 32]));
+}
+
 #[test]
 fn split_verb_separates_the_verb_from_the_rest() {
     assert_eq!(split_verb(None), None);

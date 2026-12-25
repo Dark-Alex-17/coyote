@@ -40,6 +40,37 @@ fn indented_lines(text: &str) -> Vec<&str> {
         .collect()
 }
 
+/// `<who>` is missing from a send line that is empty, holds only the send's flags, or
+/// whose text opens with a quote; any other first word is the target.
+#[test]
+fn a_send_line_leaves_who_off_only_without_a_leading_word() {
+    for missing in [
+        "",
+        "--yes",
+        "\"hi\"",
+        "--yes \"hi\"",
+        "\"hi\" --yes",
+        "--attach notes.md",
+        "--attach notes.md --force",
+        "--yes --attach notes.md \"hi\"",
+        "--attach notes.md --yes",
+    ] {
+        assert!(send_target_missing(missing), "{missing:?}");
+    }
+    for typed in [
+        "bob \"hi\"",
+        "bob hi",
+        "--yes bob \"hi\"",
+        "abababab \"hi\" --attach notes.md",
+        "--attach notes.md bob \"hi\"",
+        "--force",
+        "--attach",
+        "--bogus \"hi\"",
+    ] {
+        assert!(!send_target_missing(typed), "{typed:?}");
+    }
+}
+
 #[test]
 fn inbox_block_message_renders_header_body_and_thread() {
     assert_eq!(render_inbox(&[], &[], 60, false), "Inbox is empty.");
