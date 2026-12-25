@@ -1,0 +1,28 @@
+---
+source: src/tui/popups/mesh/tabs/me.rs
+expression: harness.draw()
+---
+"> make the parser tests deterministic                                           "
+" ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
+"I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
+" │────────────────────────────────────────────────────────────────────────────│ "
+"P│ This session                                                      / search │ "
+"•│────────────────────────────────────────────────────────────────────────────│ "
+"•│   ● On the mesh                                                   4 online │ "
+" │   Your status card                                                         │ "
+" │▸  Envoy                                                               auto │ "
+" │   Settings                                                                 │ "
+"R│   Mesh key                                                                 │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" │                                                                            │ "
+" └ Tab next tab  ↑↓ move  Enter open  Space actions  ? keys  Esc close ───────┘ "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"Alt+M = close mesh  ? = keys  Alt+A = notifications                             "
+"───────────────────────────────────────────────────────────────────── your turn "
+" Type a prompt or a .command; Enter sends                                       "
+"                                                                                "
+"                                                                                "
+"────────────────────────────────────────────────────────────────────────────────"
+"openai:test-model . no session . agents 0 . jobs 0                              "

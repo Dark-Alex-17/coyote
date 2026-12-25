@@ -105,14 +105,12 @@ pub(crate) struct MeshView {
 impl MeshView {
     /// The sessions heard recently enough to count as online; agrees with
     /// `online_count` read at the same moment.
-    #[cfg(test)]
     pub(crate) fn online(&self) -> usize {
         self.sessions()
             .filter(|(_, session)| session.presence == Presence::Online)
             .count()
     }
 
-    #[cfg(test)]
     pub(crate) fn session(&self, id: &SessionId) -> Option<(&Person, &Session)> {
         self.sessions().find(|(_, session)| session.id == *id)
     }
@@ -126,7 +124,6 @@ impl MeshView {
         self.received.iter().find(|received| received.id == *id)
     }
 
-    #[cfg(test)]
     fn sessions(&self) -> impl Iterator<Item = (&Person, &Session)> {
         self.people
             .iter()
@@ -428,11 +425,25 @@ fn off_view(config: &AppConfig) -> MeshView {
     view
 }
 
+/// The rows `.mesh config show` lists, then the propagation nodes by short id
+/// when any are configured.
 pub(crate) fn settings_of(mesh: &MeshConfig) -> Vec<Setting> {
-    mesh_settings_rows(mesh)
+    let mut settings: Vec<Setting> = mesh_settings_rows(mesh)
         .into_iter()
         .map(|(key, value)| Setting { key, value })
-        .collect()
+        .collect();
+    let nodes = mesh.propagation_node_hashes();
+    if !nodes.is_empty() {
+        settings.push(Setting {
+            key: "propagation_nodes".to_string(),
+            value: nodes
+                .iter()
+                .map(|node| short(node))
+                .collect::<Vec<_>>()
+                .join(", "),
+        });
+    }
+    settings
 }
 
 /// What every row is named and judged by, read once per load.

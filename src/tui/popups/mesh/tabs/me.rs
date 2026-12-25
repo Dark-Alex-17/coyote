@@ -1,21 +1,1369 @@
-//! The Me tab: the user's own identity, envoy and mesh settings.
+//! The Me tab: this session on the mesh, the card others see, the envoy that
+//! answers for it, the mesh settings config.yaml holds and the mesh key.
 
-use super::super::actions::ActionSpec;
-use super::super::tree::{self, Tree};
-use super::super::view::MeshView;
-use super::{Rows, TabSpec};
+use super::super::actions::{ActionSpec, Target};
+use super::super::tree::{self, MeRow, RowKey, Tone, Tree, printable};
+use super::super::view::{Activity, Card, EnvoyMemory, MeshView, Presence, ThisSession};
+use super::super::{MOVE, glyphs};
+use super::{Enter, MenuSpec, Rows, TabSpec};
+use crate::config::mesh_config::MeshBrief;
+use crate::events::Origin;
+use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
+use crate::repl::mesh::{
+    Consent, CoreCx, CoreOutcome, ForgetReach, ForgetScope, Verb, brief_core, brief_note_core,
+    confirmed, memory_forget_confirm, memory_forget_core, rotate_identity_confirm,
+    rotate_identity_core, show_config_core, status_objective_core,
+};
+use crate::tui::popups::kit::detail::{DetailPane, Section};
+use crate::tui::popups::kit::frame::HintLadder;
+use anyhow::Result;
+#[cfg(not(test))]
+use chrono::Local;
+use chrono::{DateTime, FixedOffset, Utc};
+use ratatui::style::{Modifier, Style};
+use ratatui::text::{Line, Span};
 use std::time::SystemTime;
+
+const HEADER: &str = "This session";
+const ON_MESH: &str = "On the mesh";
+const CARD: &str = "Your status card";
+const ENVOY: &str = "Envoy";
+const SETTINGS: &str = "Settings";
+const KEY: &str = "Mesh key";
+const TITLE_MARK: &str = "◆"; // debris-exempt: the glyph is drawn
+const BETWEEN: &str = " · "; // debris-exempt: the glyph is drawn
+const PLACEHOLDER: &str = "\"…\""; // debris-exempt: the glyph is drawn
+const MENU_TITLE: &str = "actions";
+/// The ellipsis marks a key that asks for more before it acts.
+const CARD_FOOTER: &[&str] = &["o set objective…", "O clear objective", "Space more"]; // debris-exempt: the ellipsis is drawn
+const ENVOY_FOOTER: &[&str] = &[
+    "m mode…",     // debris-exempt: the ellipsis is drawn
+    "N set note…", // debris-exempt: the ellipsis is drawn
+    "X clear note",
+    "F forget all memory…", // debris-exempt: the ellipsis is drawn
+];
+const LEAVE_FOOTER: &[&str] = &["l leave the mesh…"]; // debris-exempt: the ellipsis is drawn
+const KEY_FOOTER: &[&str] = &["R rotate key…"]; // debris-exempt: the ellipsis is drawn
+/// Room for the longest setting's name, wider than a ruled pane's field names.
+const SETTING_NAME_COLUMNS: usize = 15;
+/// How `mesh_settings_rows` shows a setting config.yaml leaves unset.
+const UNSET: &str = "null";
+const NOT_CARD: &str = "Highlight your status card";
+const NOT_ENVOY: &str = "Highlight the envoy";
+const NOT_LEAVING: &str = "Highlight On the mesh or Settings";
+const NOT_KEY: &str = "Highlight the mesh key";
+const NO_NOTE: &str = "There is no note to clear";
+const BRIEF_MODES: [MeshBrief; 3] = [MeshBrief::Auto, MeshBrief::Manual, MeshBrief::Off];
+/// Narrower than the other tabs' lists: the rows are short and the panes
+/// carry the reading.
+const LIST_COLUMNS: u16 = 39;
 
 pub(super) static SPEC: TabSpec = TabSpec {
     actions,
-    rows: Rows::Tree(tree),
+    rows: Rows::Tree(rows),
+    hints: HINTS,
+    detail,
+    on_enter,
+    menu: Some(MenuSpec {
+        title: |_| MENU_TITLE.to_string(),
+        shown: |target, spec, cx| (spec.applies)(target, cx).is_ok(),
+    }),
+    header: Some(HEADER),
+    list_columns: LIST_COLUMNS,
     ..TabSpec::EMPTY
 };
 
+const HINTS: HintLadder = &[
+    &[
+        "Tab next tab",
+        MOVE,
+        "Enter open",
+        "Space actions",
+        "? keys",
+        "Esc close",
+    ],
+    &["Tab next tab", "Enter open", "Space actions", "Esc close"],
+];
+
+static ACTIONS: &[ActionSpec] = &[
+    ActionSpec {
+        verb: Some(Verb::Status),
+        key: "o",
+        label: "Set the objective...",
+        applies: |target, _| card(target),
+        command: |target| {
+            card(target).ok()?;
+            Some(format!(".mesh status {PLACEHOLDER}"))
+        },
+        job: |target| {
+            card(target).ok()?;
+            Some(Box::new(|cx| {
+                Box::pin(async move {
+                    match asked(&cx, "Objective for this session:")? {
+                        Some(objective) => {
+                            status_objective_core(&cx, Some(&objective), Consent::Yes).await
+                        }
+                        None => Ok(said_nothing()),
+                    }
+                })
+            }))
+        },
+        danger: false,
+        core_confirms: false,
+    },
+    ActionSpec {
+        verb: Some(Verb::Status),
+        key: "O",
+        label: "Clear the objective",
+        applies: |target, _| card(target),
+        command: |target| {
+            card(target).ok()?;
+            Some(".mesh status clear".to_string())
+        },
+        job: |target| {
+            card(target).ok()?;
+            Some(Box::new(|cx| {
+                Box::pin(async move { status_objective_core(&cx, None, Consent::Yes).await })
+            }))
+        },
+        danger: false,
+        core_confirms: false,
+    },
+    // No job: the mode lives in the session's context, which only the REPL
+    // line can change.
+    ActionSpec {
+        verb: Some(Verb::EnvoyBrief),
+        key: "m",
+        label: "Switch the brief mode...",
+        applies: |target, _| envoy(target),
+        command: |target| {
+            envoy(target).ok()?;
+            let next = next_mode(target.view.me.envoy.brief_mode);
+            Some(format!(".mesh envoy brief {next}"))
+        },
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+    },
+    ActionSpec {
+        verb: Some(Verb::EnvoyBrief),
+        key: "N",
+        label: "Set the note...",
+        applies: |target, _| envoy(target),
+        command: |target| {
+            envoy(target).ok()?;
+            Some(format!(".mesh envoy brief note {PLACEHOLDER}"))
+        },
+        job: |target| {
+            envoy(target).ok()?;
+            Some(Box::new(|cx| {
+                Box::pin(async move {
+                    match asked(&cx, "Note for your envoy:")? {
+                        Some(note) => brief_note_core(&cx, Some(&note), Consent::Yes).await,
+                        None => Ok(said_nothing()),
+                    }
+                })
+            }))
+        },
+        danger: false,
+        core_confirms: false,
+    },
+    ActionSpec {
+        verb: Some(Verb::EnvoyBrief),
+        key: "X",
+        label: "Clear the note",
+        applies: |target, _| noted(target),
+        command: |target| {
+            noted(target).ok()?;
+            Some(".mesh envoy brief note clear".to_string())
+        },
+        job: |target| {
+            noted(target).ok()?;
+            Some(Box::new(|cx| {
+                Box::pin(async move { brief_note_core(&cx, None, Consent::Yes).await })
+            }))
+        },
+        danger: false,
+        core_confirms: false,
+    },
+    ActionSpec {
+        verb: Some(Verb::EnvoyMemory),
+        key: "F",
+        label: "Forget all your envoy remembers...",
+        applies: |target, _| envoy(target),
+        command: |target| {
+            envoy(target).ok()?;
+            Some(".mesh envoy memory forget all".to_string())
+        },
+        job: |target| {
+            envoy(target).ok()?;
+            Some(Box::new(|cx| {
+                Box::pin(async move {
+                    let scope = ForgetScope::All;
+                    let reach = ForgetReach::read(&cx, &scope)?;
+                    let confirm = memory_forget_confirm(&reach);
+                    confirmed(&cx, confirm, |consent| {
+                        memory_forget_core(&cx, &scope, &reach, consent)
+                    })
+                    .await
+                })
+            }))
+        },
+        danger: true,
+        core_confirms: true,
+    },
+    ActionSpec {
+        verb: Some(Verb::Off),
+        key: "l",
+        label: "Leave the mesh...",
+        applies: |target, _| leave(target),
+        command: |target| {
+            leave(target).ok()?;
+            Some(".mesh off".to_string())
+        },
+        job: |_| None,
+        danger: true,
+        core_confirms: false,
+    },
+    ActionSpec {
+        verb: Some(Verb::ConfigRotateIdentity),
+        key: "R",
+        label: "Rotate the mesh key...",
+        applies: |target, _| key(target),
+        command: |target| {
+            key(target).ok()?;
+            Some(".mesh config rotate-identity".to_string())
+        },
+        job: |target| {
+            key(target).ok()?;
+            Some(Box::new(|cx| {
+                Box::pin(async move {
+                    let confirm = rotate_identity_confirm(&cx)?;
+                    confirmed(&cx, confirm, |consent| rotate_identity_core(&cx, consent)).await
+                })
+            }))
+        },
+        danger: true,
+        core_confirms: true,
+    },
+];
+
 pub(crate) fn actions() -> &'static [ActionSpec] {
-    &[]
+    ACTIONS
 }
 
-fn tree(view: &MeshView, now: SystemTime) -> Tree {
-    tree::people(view, &[], false, now)
+fn on_row(
+    target: &Target<'_>,
+    rows: &[MeRow],
+    elsewhere: &'static str,
+) -> Result<(), &'static str> {
+    match target.key {
+        Some(RowKey::Me(row)) if rows.contains(row) => Ok(()),
+        _ => Err(elsewhere),
+    }
+}
+
+fn card(target: &Target<'_>) -> Result<(), &'static str> {
+    on_row(target, &[MeRow::Card], NOT_CARD)
+}
+
+fn envoy(target: &Target<'_>) -> Result<(), &'static str> {
+    on_row(target, &[MeRow::Envoy], NOT_ENVOY)
+}
+
+fn noted(target: &Target<'_>) -> Result<(), &'static str> {
+    envoy(target)?;
+    match target.view.me.envoy.note {
+        Some(_) => Ok(()),
+        None => Err(NO_NOTE),
+    }
+}
+
+fn leave(target: &Target<'_>) -> Result<(), &'static str> {
+    on_row(target, &[MeRow::OnMesh, MeRow::Settings], NOT_LEAVING)
+}
+
+fn key(target: &Target<'_>) -> Result<(), &'static str> {
+    on_row(target, &[MeRow::Key], NOT_KEY)
+}
+
+/// The mode `m` switches to, each in turn.
+fn next_mode(mode: MeshBrief) -> MeshBrief {
+    match mode {
+        MeshBrief::Auto => MeshBrief::Manual,
+        MeshBrief::Manual => MeshBrief::Off,
+        MeshBrief::Off => MeshBrief::Auto,
+    }
+}
+
+/// Asks the user for a line of text; a blank answer is `None`.
+fn asked(cx: &CoreCx<'_>, question: &str) -> Result<Option<String>> {
+    let req = PromptRequest::new(
+        PromptAction::Input,
+        question.to_string(),
+        Origin::detached(),
+    );
+    Ok(match crate::prompt::ask(cx.prompter, req)? {
+        PromptAnswer::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    })
+}
+
+fn said_nothing() -> CoreOutcome {
+    CoreOutcome {
+        text: Default::default(),
+        warnings: Vec::new(),
+    }
+}
+
+/// Enter on the envoy shows the brief it serves and on the settings what
+/// `.mesh config show` lists; the other rows only give their pane the keys.
+fn on_enter(target: &Target<'_>) -> Option<Enter> {
+    match target.key? {
+        RowKey::Me(MeRow::Envoy) => Some(Enter::Run(Box::new(|cx| {
+            Box::pin(async move { brief_core(&cx, Consent::Yes).await })
+        }))),
+        RowKey::Me(MeRow::Settings) => Some(Enter::Run(Box::new(|cx| {
+            Box::pin(async move { show_config_core(&cx, Consent::Yes).await })
+        }))),
+        _ => None,
+    }
+}
+
+fn rows(view: &MeshView, _now: SystemTime) -> Tree {
+    let online = Tone::Presence(Presence::Online);
+    let row = |key, text, tag| tree::leaf_row(RowKey::Me(key), Vec::new(), text, Tone::Name, tag);
+    Tree::of(vec![
+        tree::leaf_row(
+            RowKey::Me(MeRow::OnMesh),
+            vec![(glyphs::presence(Presence::Online).to_string(), online)],
+            ON_MESH,
+            Tone::Name,
+            vec![(format!("{} online", view.online()), online)],
+        ),
+        row(MeRow::Card, CARD, Vec::new()),
+        row(
+            MeRow::Envoy,
+            ENVOY,
+            vec![(view.me.envoy.brief_mode.to_string(), Tone::Faded)],
+        ),
+        row(MeRow::Settings, SETTINGS, Vec::new()),
+        row(MeRow::Key, KEY, Vec::new()),
+    ])
+}
+
+fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPane> {
+    let view = target.view;
+    let this = view.me.this.as_ref()?;
+    let RowKey::Me(row) = target.key? else {
+        return None;
+    };
+    Some(match row {
+        MeRow::OnMesh => on_mesh_pane(view, this, tone),
+        MeRow::Card => card_pane(this, tone),
+        MeRow::Envoy => envoy_pane(view, tone),
+        MeRow::Settings => settings_pane(view, tone),
+        MeRow::Key => key_pane(this, tone),
+    })
+}
+
+/// A ruled pane titled `title`, with `note` faded at the title's far end.
+fn pane(title: String, note: &str, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    DetailPane::new(title)
+        .ruled()
+        .status(Span::styled(note.to_string(), tone(Tone::Faded)))
+}
+
+/// A dashed rule, then `text` set in and faded under it.
+fn note(text: &str, tone: &dyn Fn(Tone) -> Style) -> Section {
+    Section::new("")
+        .rule()
+        .wrapped(Span::raw("  "), text, tone(Tone::Faded))
+}
+
+/// A value whose main part has its own tone and whose qualifier after the
+/// separator is faded.
+fn toned(
+    main: impl Into<String>,
+    main_tone: Tone,
+    secondary: Option<String>,
+    tone: &dyn Fn(Tone) -> Style,
+) -> Line<'static> {
+    let mut spans = vec![Span::styled(main.into(), tone(main_tone))];
+    if let Some(secondary) = secondary {
+        spans.push(Span::styled(
+            format!("{BETWEEN}{secondary}"),
+            tone(Tone::Faded),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn on_mesh_pane(view: &MeshView, this: &ThisSession, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let online = view.online();
+    let sessions = if online == 1 { "session" } else { "sessions" };
+    let mut fields = Section::new("")
+        .field_line(
+            "As",
+            toned(
+                printable(&this.name),
+                Tone::Name,
+                Some("this session".into()),
+                tone,
+            ),
+        )
+        .field_line(
+            "Online",
+            toned(format!("{online} {sessions}"), Tone::Text, None, tone),
+        );
+    let others: Vec<String> = view
+        .session(&this.id)
+        .map(|(person, _)| {
+            person
+                .sessions
+                .iter()
+                .filter(|session| session.id != this.id)
+                .map(|session| printable(&session.name))
+                .collect()
+        })
+        .unwrap_or_default();
+    if !others.is_empty() {
+        fields = fields.field_line(
+            "Also yours",
+            toned(others.join(", "), Tone::Text, None, tone),
+        );
+    }
+    pane(ON_MESH.to_string(), "this session only", tone)
+        .title_style(tone(Tone::Presence(Presence::Online)).add_modifier(Modifier::BOLD))
+        .footer(LEAVE_FOOTER)
+        .section(fields)
+}
+
+/// The card this session serves, as the sessions that trust it see it.
+fn card_pane(this: &ThisSession, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let shown = match &this.display_name {
+        Some(name) => toned(
+            printable(name),
+            Tone::Name,
+            Some("display_name".into()),
+            tone,
+        ),
+        None => toned("not set", Tone::Faded, Some("display_name".into()), tone),
+    };
+    let fields = card_fields(
+        Section::new("").field_line("Shown as", shown),
+        &this.card,
+        tone,
+    );
+    pane(
+        format!("{TITLE_MARK} {} (this session)", printable(&this.name)),
+        "what others see",
+        tone,
+    )
+    .title_style(tone(Tone::Presence(Presence::Online)).add_modifier(Modifier::BOLD))
+    .footer(CARD_FOOTER)
+    .section(fields)
+    .section(note("Only sessions you trust can fetch this card.", tone))
+}
+
+fn card_fields(mut fields: Section, card: &Card, tone: &dyn Fn(Tone) -> Style) -> Section {
+    let (activity, activity_tone) = match card.activity {
+        Activity::Working => ("Working", Tone::Presence(Presence::Online)),
+        Activity::Idle => ("Idle", Tone::Name),
+        Activity::Unknown => ("Unknown", Tone::Name),
+    };
+    let since = card.since.map(|since| {
+        let clock = DateTime::<Utc>::from(since).with_timezone(&zone());
+        format!("since {}", clock.format("%H:%M"))
+    });
+    fields = fields.field_line("Doing", toned(activity, activity_tone, since, tone));
+    if let Some(objective) = &card.objective {
+        fields = fields.field_line(
+            "Objective",
+            toned(printable(objective), Tone::Name, None, tone),
+        );
+    }
+    if let Some(repo) = &card.repo {
+        let branch = repo
+            .branch
+            .as_ref()
+            .map(|branch| format!("on {}", printable(branch)));
+        fields = fields.field_line(
+            "Repo",
+            toned(printable(&repo.name), Tone::Name, branch, tone),
+        );
+    }
+    if let Some(todo) = &card.todo {
+        if let Some(goal) = &todo.goal {
+            fields = fields.field_line("Plan", toned(printable(goal), Tone::Name, None, tone));
+        }
+        let done = format!("{} of {} done", todo.done, todo.total);
+        fields = fields.field_line("Todo", toned(done, Tone::Name, None, tone));
+    }
+    if let Some(about) = &card.about {
+        fields = fields.field_line("About", toned(printable(about), Tone::Name, None, tone));
+    }
+    fields
+}
+
+/// The brief mode and what each one answers from.
+fn brief_line(mode: MeshBrief, tone: &dyn Fn(Tone) -> Style) -> Line<'static> {
+    let source = match mode {
+        MeshBrief::Auto => "written from this session",
+        MeshBrief::Manual => "your card, note and todo; no model spend",
+        MeshBrief::Off => "no brief; sessions still get your card",
+    };
+    let others: Vec<String> = BRIEF_MODES
+        .iter()
+        .filter(|other| **other != mode)
+        .map(MeshBrief::to_string)
+        .collect();
+    toned(
+        mode.to_string(),
+        Tone::Name,
+        Some(format!("{source}; also: {}", others.join(", "))),
+        tone,
+    )
+}
+
+fn envoy_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let envoy = &view.me.envoy;
+    let note = match &envoy.note {
+        Some(note) => toned(printable(note), Tone::Name, None, tone),
+        None => toned("none", Tone::Faded, None, tone),
+    };
+    let memory = match envoy.memory {
+        EnvoyMemory::On {
+            conversations,
+            users,
+        } => toned(
+            "on",
+            Tone::Name,
+            Some(format!(
+                "{}, {}",
+                counted(users, "user"),
+                counted(conversations, "thread")
+            )),
+            tone,
+        ),
+        EnvoyMemory::Off => toned("off", Tone::Name, None, tone),
+        EnvoyMemory::Unreadable => toned("unreadable", Tone::Attention, None, tone),
+    };
+    let hands_off = match envoy.hands_off_after_secs {
+        0 => "at once".to_string(),
+        secs => format!("after {}", span(secs)),
+    };
+    let fields = Section::new("")
+        .field_line("Brief", brief_line(envoy.brief_mode, tone))
+        .field_line("Note", note)
+        .field_line("Memory", memory)
+        .field_line(
+            "Hands off",
+            toned(
+                hands_off,
+                Tone::Name,
+                Some("mesh.envoy_escalation_timeout (config.yaml)".into()),
+                tone,
+            ),
+        );
+    let brief = match (&envoy.brief, envoy.brief_mode) {
+        (Some(brief), _) => printable(brief),
+        (None, MeshBrief::Off) => "Nothing: the brief mode is off.".to_string(),
+        (None, _) => "Nothing yet: the brief is written at the next turn.".to_string(),
+    };
+    let told = Section::new("")
+        .rule()
+        .line(Line::styled(
+            "What your envoy tells other sessions",
+            tone(Tone::Attention),
+        ))
+        .text(brief)
+        .line(Line::default())
+        .wrapped(
+            Span::raw("  "),
+            "The brief is all your envoy knows. It never sees this conversation.",
+            tone(Tone::Faded),
+        );
+    pane(ENVOY.to_string(), "answers other sessions for you", tone)
+        .title_style(tone(Tone::Name))
+        .footer(ENVOY_FOOTER)
+        .section(fields)
+        .section(told)
+}
+
+/// The settings the pane reads from the rows `.mesh config show` lists,
+/// each beside the key that sets it.
+fn settings_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let setting = |key: &str| {
+        view.me
+            .settings
+            .iter()
+            .find(|setting| setting.key == key)
+            .map(|setting| setting.value.as_str())
+    };
+    let set = |key: &str| setting(key).filter(|value| *value != UNSET);
+    let line = |name: &str, main: String, main_tone: Tone, key: String| {
+        let mut line = Line::from(Span::styled(
+            format!("{name:<SETTING_NAME_COLUMNS$}"),
+            tone(Tone::Faded),
+        ));
+        line.spans
+            .extend(toned(main, main_tone, Some(key), tone).spans);
+        line
+    };
+    let joins = match setting("enabled") {
+        Some("true") => "yes",
+        _ => "no",
+    };
+    let (name, name_tone) = match set("display_name") {
+        Some(name) => (printable(name), Tone::Name),
+        None => ("not set".to_string(), Tone::Faded),
+    };
+    let instance = setting("rnsd.instance").map(printable).unwrap_or_default();
+    let port = set("rnsd.port")
+        .map(|port| format!(", port {}", printable(port)))
+        .unwrap_or_default();
+    let (mailbox, mailbox_tone) = match setting("propagation_nodes") {
+        Some(nodes) => (printable(nodes), Tone::Name),
+        None => ("none pinned".to_string(), Tone::Faded),
+    };
+    let sync = match setting("propagation_sync_interval_secs") {
+        Some(secs) => match secs.parse::<u64>() {
+            Ok(secs) => format!("syncs every {}", span(secs)),
+            Err(_) => format!("sync {}", printable(secs)),
+        },
+        None => String::new(),
+    };
+    let limit = match setting("peer_max_messages_per_hour") {
+        Some(limit) if limit.parse::<u64>().is_ok() => format!("{limit} messages / hour per user"),
+        Some(limit) => printable(limit),
+        None => String::new(),
+    };
+    let (downloads, downloads_tone) = match set("fetch.inbox_dir") {
+        Some(dir) => (printable(dir), Tone::Name),
+        None => ("under the cache dir".to_string(), Tone::Faded),
+    };
+    let fields = Section::new("")
+        .line(line(
+            "Join at start",
+            joins.to_string(),
+            Tone::Name,
+            "mesh.enabled".into(),
+        ))
+        .line(line(
+            "Your name",
+            name,
+            name_tone,
+            "mesh.display_name".into(),
+        ))
+        .line(line(
+            "Mesh service",
+            "rnsd on this machine".to_string(),
+            Tone::Name,
+            format!("mesh.rnsd ({instance} instance{port})"),
+        ))
+        .line(line(
+            "Mailbox",
+            mailbox,
+            mailbox_tone,
+            format!("mesh.propagation_nodes; {sync}"),
+        ))
+        .line(line("Limits", limit, Tone::Name, "mesh.peer_max_*".into()))
+        .line(line(
+            "Downloads",
+            downloads,
+            downloads_tone,
+            "mesh.fetch.inbox_dir".into(),
+        ));
+    pane(SETTINGS.to_string(), "from config.yaml", tone)
+        .title_style(tone(Tone::Name))
+        .footer(LEAVE_FOOTER)
+        .section(fields)
+        .section(note(
+            "Change these in the mesh: block of config.yaml.",
+            tone,
+        ))
+}
+
+fn key_pane(this: &ThisSession, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
+    let fields = Section::new("")
+        .field_line(
+            "User",
+            toned(
+                printable(this.user.short()),
+                Tone::Name,
+                Some("your key".into()),
+                tone,
+            ),
+        )
+        .field_line(
+            "Session",
+            toned(
+                printable(this.id.short()),
+                Tone::Name,
+                Some("this session's address".into()),
+                tone,
+            ),
+        );
+    pane(KEY.to_string(), "who you are on the mesh", tone)
+        .title_style(tone(Tone::Name))
+        .footer(KEY_FOOTER)
+        .section(fields)
+        .section(note(
+            "A new key is minted only while the mesh is off; everyone who trusted you must trust the new one.",
+            tone,
+        ))
+}
+
+fn counted(n: usize, noun: &str) -> String {
+    if n == 1 {
+        format!("1 {noun}")
+    } else {
+        format!("{n} {noun}s")
+    }
+}
+
+/// `secs` in whole minutes when it divides evenly by 60, else in seconds.
+fn span(secs: u64) -> String {
+    if secs > 0 && secs.is_multiple_of(60) {
+        format!("{} min", secs / 60)
+    } else {
+        format!("{secs} s")
+    }
+}
+
+/// The zone clock times are shown in: the user's, but UTC under test so a
+/// drawn screen does not depend on where it is drawn.
+#[cfg(not(test))]
+fn zone() -> FixedOffset {
+    *Local::now().offset()
+}
+
+#[cfg(test)]
+fn zone() -> FixedOffset {
+    FixedOffset::east_opt(0).expect("a zero offset is in range")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::super::dialogs::Modal;
+    use super::super::super::fixtures;
+    use super::super::super::test_support::{
+        CX, draw_state, loaded, open_on, press, select, state_of,
+    };
+    use super::super::super::tests::hint_keys;
+    use super::super::super::view::settings_of;
+    use super::super::super::{State, Tab};
+    use super::*;
+    use crate::config::mesh_config::{MeshConfig, MeshFetch};
+    use crate::config::{AppState, CommandPrefix};
+    use crate::prompt::ScriptedPrompter;
+    use crate::repl::mesh::{COMMANDS, capture_core};
+    use crate::tui::Command;
+    use crate::tui::keys::{OverlayKind, PopupPane};
+    use crate::tui::popups::run::PopupJob;
+    use crate::tui::popups::{PopupKey, PopupOutcome};
+    use crate::tui::tests::Harness;
+    use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+    use ratatui::Terminal;
+    use ratatui::backend::TestBackend;
+    use std::path::PathBuf;
+
+    const ROWS: [MeRow; 5] = [
+        MeRow::OnMesh,
+        MeRow::Card,
+        MeRow::Envoy,
+        MeRow::Settings,
+        MeRow::Key,
+    ];
+    const NODE: &str = "6be1f0a2c4d5e6f708192a3b4c5d6e7f";
+    const INBOX: &str = "~/.cache/coyote/mesh/inbox";
+    const INJECTED: &str = "\u{1b}[2J\u{1b}]0;owned\u{7}x\u{9b}31m\u{8}\u{0}y";
+
+    fn me_key(row: MeRow) -> RowKey {
+        RowKey::Me(row)
+    }
+
+    fn me(view: MeshView) -> State {
+        let mut state = loaded(view);
+        state.tab = Tab::Me;
+        state.rebuild();
+        draw_state(&state);
+        state.on_context(&CX);
+        state
+    }
+
+    /// The area open on `view` with the Me tab shown.
+    fn on_me(width: u16, height: u16, view: MeshView) -> Harness {
+        let mut harness = open_on(width, height, view);
+        for _ in 0..4 {
+            press(&mut harness, KeyCode::Tab);
+        }
+        harness.draw();
+        assert_eq!(state_of(&mut harness).tab, Tab::Me);
+        harness
+    }
+
+    /// `on_me` with `row` highlighted.
+    fn me_on(width: u16, height: u16, view: MeshView, row: MeRow) -> Harness {
+        let mut harness = on_me(width, height, view);
+        select(state_of(&mut harness), &me_key(row));
+        // A tab switch builds the action list before the new tab's rows are
+        // drawn; only a move rebuilds it, and the first row needs none.
+        state_of(&mut harness).on_context(&CX);
+        harness.draw();
+        harness
+    }
+
+    /// The fixture with config.yaml joining at start, naming the user,
+    /// pinning a propagation node and staging downloads in a dir of its own.
+    fn configured_view() -> MeshView {
+        let mesh = MeshConfig {
+            enabled: true,
+            display_name: Some("Alex".to_string()),
+            propagation_nodes: vec![NODE.to_string()],
+            fetch: MeshFetch {
+                inbox_dir: Some(PathBuf::from(INBOX)),
+                ..MeshFetch::default()
+            },
+            ..MeshConfig::default()
+        };
+        fixtures::view_with(|view| view.me.settings = settings_of(&mesh))
+    }
+
+    fn spec(key: &str) -> &'static ActionSpec {
+        actions()
+            .iter()
+            .find(|spec| spec.key == key)
+            .unwrap_or_else(|| panic!("no action takes {key}"))
+    }
+
+    fn target<'a>(view: &'a MeshView, row: &'a RowKey) -> Target<'a> {
+        Target {
+            key: Some(row),
+            view,
+            now: fixtures::now(),
+        }
+    }
+
+    /// The one row each action is for.
+    fn row_of(spec: &ActionSpec) -> MeRow {
+        let view = fixtures::view();
+        let rows: Vec<MeRow> = ROWS
+            .into_iter()
+            .filter(|row| (spec.applies)(&target(&view, &me_key(*row)), &CX).is_ok())
+            .collect();
+        assert!(!rows.is_empty(), "{} applies to no row", spec.key);
+        rows[0]
+    }
+
+    fn core_of(outcome: PopupOutcome) -> PopupJob {
+        match outcome {
+            PopupOutcome::Run(job @ PopupJob::Core(_)) => job,
+            _ => panic!("no core job was asked for"),
+        }
+    }
+
+    /// Runs `job` as the area's runner does, on a state with the mesh off.
+    fn run_with(job: PopupJob, prompter: &ScriptedPrompter) -> Result<CoreOutcome> {
+        let PopupJob::Core(job) = job else {
+            panic!("not a core job");
+        };
+        let app = AppState::test_default();
+        let abort = crate::utils::create_abort_signal();
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(capture_core(job(CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter,
+            })))
+            .1
+    }
+
+    fn send(harness: &mut Harness, code: KeyCode) -> Option<Command> {
+        harness
+            .app
+            .handle_key(KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    fn char_code(key: &str) -> KeyCode {
+        let mut chars = key.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) => KeyCode::Char(c),
+            _ => panic!("{key} is not one key"),
+        }
+    }
+
+    fn tag(state: &State, row: MeRow) -> String {
+        let at = state.tree.position(&me_key(row)).unwrap();
+        state
+            .tree
+            .row(at)
+            .tag
+            .iter()
+            .map(|(text, _)| text.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn the_tree_is_five_leaves_the_first_counting_who_is_online_the_envoy_naming_its_mode() {
+        let view = fixtures::view();
+        let state = me(view.clone());
+        let shown: Vec<RowKey> = state
+            .tree
+            .visible(&state.folds)
+            .map(|row| row.key.clone())
+            .collect();
+        assert_eq!(shown, ROWS.map(me_key));
+        assert!((0..shown.len()).all(|at| !state.tree.has_children(at)));
+        assert!(
+            tag(&state, MeRow::OnMesh).starts_with(&format!("{} ", view.online())),
+            "{}",
+            tag(&state, MeRow::OnMesh)
+        );
+        for row in [MeRow::Card, MeRow::Settings, MeRow::Key] {
+            assert_eq!(tag(&state, row), "", "{row:?}");
+        }
+        for mode in BRIEF_MODES {
+            let state = me(fixtures::view_with(|view| view.me.envoy.brief_mode = mode));
+            assert_eq!(tag(&state, MeRow::Envoy), mode.to_string());
+        }
+        let screen = on_me(120, 36, view).draw();
+        assert!(screen.contains(HEADER), "{screen}");
+    }
+
+    /// The whole terminal as a grid of colour tokens, drawn in the theme
+    /// whose tokens are all told apart.
+    fn token_screen(harness: &mut Harness, width: u16, height: u16) -> String {
+        let theme = dark_truecolor_theme();
+        harness.app.set_no_color(false);
+        harness.app.set_theme(dark_truecolor_theme());
+        let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+        terminal.draw(|frame| harness.app.render(frame)).unwrap();
+        token_grid(terminal.backend().buffer(), &theme)
+    }
+
+    /// Snapshots `row` of `view` at both sizes, and its colour tokens at
+    /// the wide one.
+    fn snapshot(state: &str, view: &MeshView, row: MeRow) {
+        insta::with_settings!({ snapshot_path => "../snapshots" }, {
+            for (width, height) in [(120, 36), (80, 24)] {
+                let mut harness = me_on(width, height, view.clone(), row);
+                insta::assert_snapshot!(format!("{state}_{width}x{height}"), harness.draw());
+                if width == 120 {
+                    insta::assert_snapshot!(
+                        format!("{state}_tokens_{width}x{height}"),
+                        token_screen(&mut harness, width, height)
+                    );
+                }
+            }
+        });
+    }
+
+    #[test]
+    fn the_status_card_snapshots() {
+        snapshot("me_card", &fixtures::view(), MeRow::Card);
+    }
+
+    #[test]
+    fn the_envoy_snapshots() {
+        snapshot("me_envoy", &fixtures::view(), MeRow::Envoy);
+    }
+
+    #[test]
+    fn the_settings_snapshot() {
+        snapshot("me_settings", &configured_view(), MeRow::Settings);
+    }
+
+    /// Each key the Me hints name, pressed on the status card.
+    #[test]
+    fn every_key_the_me_hints_name_does_what_it_says() {
+        let card = me_key(MeRow::Card);
+        for key in hint_keys(SPEC.hints) {
+            let mut harness = me_on(120, 36, fixtures::view(), MeRow::Card);
+            match key {
+                "Tab" => {
+                    send(&mut harness, KeyCode::Tab);
+                    assert_ne!(state_of(&mut harness).tab, Tab::Me);
+                }
+                "Enter" => {
+                    assert_eq!(send(&mut harness, KeyCode::Enter), None);
+                    assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
+                }
+                "Space" => {
+                    send(&mut harness, KeyCode::Char(' '));
+                    assert!(state_of(&mut harness).menu);
+                }
+                "?" => {
+                    send(&mut harness, KeyCode::Char('?'));
+                    assert!(matches!(
+                        harness.app.overlay_kind(),
+                        Some(OverlayKind::Help)
+                    ));
+                }
+                "Esc" => {
+                    send(&mut harness, KeyCode::Esc);
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                _ if MOVE.starts_with(key) => {
+                    send(&mut harness, KeyCode::Down);
+                    harness.draw();
+                    assert_ne!(state_of(&mut harness).hub.get_mut().selected(), Some(&card));
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    /// Each key a pane's footer names, pressed on that pane's row: each
+    /// runs the action its table gives that key, or opens the menu.
+    #[test]
+    fn every_key_a_panes_footer_names_does_what_it_says() {
+        let footers = [
+            (MeRow::OnMesh, LEAVE_FOOTER),
+            (MeRow::Card, CARD_FOOTER),
+            (MeRow::Envoy, ENVOY_FOOTER),
+            (MeRow::Settings, LEAVE_FOOTER),
+            (MeRow::Key, KEY_FOOTER),
+        ];
+        for (row, footer) in footers {
+            let screen = me_on(120, 36, fixtures::view(), row).draw();
+            assert!(screen.contains(footer[0]), "{row:?}:\n{screen}");
+            for entry in footer {
+                let key = entry.split(' ').next().unwrap();
+                let mut harness = me_on(120, 36, fixtures::view(), row);
+                if key == "Space" {
+                    send(&mut harness, KeyCode::Char(' '));
+                    assert!(state_of(&mut harness).menu, "{row:?}");
+                    continue;
+                }
+                let spec = spec(key);
+                let view = fixtures::view();
+                let shown = me_key(row);
+                assert!((spec.applies)(&target(&view, &shown), &CX).is_ok(), "{key}");
+                let command = send(&mut harness, char_code(key));
+                let line = (spec.command)(&target(&view, &shown));
+                match (spec.job)(&target(&view, &shown)) {
+                    Some(_) => {
+                        assert!(matches!(command, Some(Command::RunPopup(_))), "{key}");
+                    }
+                    None if spec.danger => {
+                        assert_eq!(command, None, "{key}");
+                        let state = state_of(&mut harness);
+                        assert_eq!(
+                            state.modal.as_ref().map(|open| open.kind),
+                            Some(Modal::Confirm),
+                            "{key}"
+                        );
+                    }
+                    None => {
+                        let line = line.expect("an action with no job runs its line");
+                        assert_eq!(
+                            command,
+                            Some(Command::RunLine(CommandPrefix::canonical(&line))),
+                            "{key}"
+                        );
+                        assert_eq!(harness.app.top_popup(), None, "{key}");
+                    }
+                }
+            }
+        }
+    }
+
+    /// Each action's key pressed on the row it is for, as the user would.
+    #[test]
+    fn every_me_action_key_does_what_it_says() {
+        for spec in actions() {
+            let row = me_key(row_of(spec));
+            let mut state = me(fixtures::view());
+            select(&mut state, &row);
+            let outcome = state.on_key(PopupKey::Act(spec.key.chars().next().unwrap()), &CX);
+            let view = fixtures::view();
+            match spec.key {
+                "m" => {
+                    let PopupOutcome::Leave(line) = outcome else {
+                        panic!("m leaves no line to run");
+                    };
+                    assert_eq!(Some(line), (spec.command)(&target(&view, &row)));
+                }
+                "l" => {
+                    assert!(matches!(outcome, PopupOutcome::None));
+                    assert!(state.modal.is_some(), "l asks nothing first");
+                }
+                key => {
+                    core_of(outcome);
+                    assert!(state.modal.is_none(), "{key}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn m_switches_to_each_mode_in_turn() {
+        let row = me_key(MeRow::Envoy);
+        for (mode, next) in [
+            (MeshBrief::Auto, MeshBrief::Manual),
+            (MeshBrief::Manual, MeshBrief::Off),
+            (MeshBrief::Off, MeshBrief::Auto),
+        ] {
+            let view = fixtures::view_with(|view| view.me.envoy.brief_mode = mode);
+            let line = (spec("m").command)(&target(&view, &row)).unwrap();
+            assert!(line.ends_with(&format!(" {next}")), "{line}");
+        }
+    }
+
+    #[test]
+    fn an_action_does_nothing_on_a_row_it_is_not_for() {
+        for spec in actions() {
+            let c = spec.key.chars().next().unwrap();
+            for row in ROWS {
+                let view = fixtures::view();
+                let key = me_key(row);
+                if (spec.applies)(&target(&view, &key), &CX).is_ok() {
+                    continue;
+                }
+                assert_eq!((spec.command)(&target(&view, &key)), None, "{c} {row:?}");
+                assert!((spec.job)(&target(&view, &key)).is_none(), "{c} {row:?}");
+                let mut state = me(view);
+                select(&mut state, &key);
+                assert!(matches!(
+                    state.on_key(PopupKey::Act(c), &CX),
+                    PopupOutcome::None
+                ));
+                assert!(state.modal.is_none(), "{c} {row:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn x_clears_only_a_note_there_is() {
+        let row = me_key(MeRow::Envoy);
+        let view = fixtures::view_with(|view| view.me.envoy.note = None);
+        assert!(
+            spec("X")
+                .to_action(&target(&view, &row), &CX)
+                .disabled
+                .is_some()
+        );
+        let mut state = me(view);
+        select(&mut state, &row);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('X'), &CX),
+            PopupOutcome::None
+        ));
+    }
+
+    #[test]
+    fn l_on_settings_asks_first_on_cancel_and_leaves_on_yes() {
+        let settings = me_key(MeRow::Settings);
+        let mut state = me(fixtures::view());
+        select(&mut state, &settings);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('l'), &CX),
+            PopupOutcome::None
+        ));
+        assert_eq!(
+            state.modal.as_ref().map(|open| open.kind),
+            Some(Modal::Confirm)
+        );
+        assert!(matches!(
+            state.on_key(PopupKey::Enter, &CX),
+            PopupOutcome::None
+        ));
+        assert!(state.modal.is_none(), "Enter straight away is Cancel");
+
+        state.on_key(PopupKey::Act('l'), &CX);
+        state.on_key(PopupKey::Up, &CX);
+        match state.on_key(PopupKey::Enter, &CX) {
+            PopupOutcome::Leave(line) => {
+                assert_eq!(
+                    Some(line),
+                    (spec("l").command)(&target(&fixtures::view(), &settings))
+                );
+            }
+            _ => panic!("yes does not leave the mesh"),
+        }
+    }
+
+    /// Enter on the envoy and the settings runs the core that shows them
+    /// and gives the pane the keys; on the other rows it only gives the keys.
+    #[test]
+    fn enter_runs_the_envoy_and_settings_cores_and_focuses_the_rest() {
+        for row in ROWS {
+            let mut harness = me_on(120, 36, fixtures::view(), row);
+            let command = send(&mut harness, KeyCode::Enter);
+            let runs = matches!(row, MeRow::Envoy | MeRow::Settings);
+            assert_eq!(
+                matches!(command, Some(Command::RunPopup(_))),
+                runs,
+                "{row:?}"
+            );
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail, "{row:?}");
+        }
+    }
+
+    /// Each command line is the usage of a `.mesh` verb.
+    #[test]
+    fn each_command_is_spelled_as_its_verbs_usage() {
+        let view = fixtures::view();
+        for spec in actions() {
+            let row = me_key(row_of(spec));
+            let line = (spec.command)(&target(&view, &row)).expect("each action names its command");
+            let verb = COMMANDS
+                .iter()
+                .filter(|verb| {
+                    let head = [".mesh", verb.group, verb.verb]
+                        .into_iter()
+                        .filter(|word| !word.is_empty())
+                        .collect::<Vec<_>>()
+                        .join(" ");
+                    line == head || line.starts_with(&format!("{head} "))
+                })
+                .max_by_key(|verb| verb.group.len() + verb.verb.len())
+                .unwrap_or_else(|| panic!("no verb runs {line}"));
+            let words: Vec<&str> = line.split_whitespace().collect();
+            let head_words = 1 + usize::from(!verb.group.is_empty()) + 1;
+            for word in &words[head_words..] {
+                let word = if *word == PLACEHOLDER { "\"" } else { word };
+                assert!(verb.usage.contains(word), "{line}: {}", verb.usage);
+            }
+        }
+    }
+
+    /// A blank answer to the question `o` or `N` asks changes nothing.
+    #[test]
+    fn o_and_n_ask_for_their_text_and_a_blank_answer_changes_nothing() {
+        for (key, row) in [('o', MeRow::Card), ('N', MeRow::Envoy)] {
+            let mut state = me(fixtures::view());
+            select(&mut state, &me_key(row));
+            let job = core_of(state.on_key(PopupKey::Act(key), &CX));
+            let prompter = ScriptedPrompter::new(vec![PromptAnswer::Text("  ".to_string())]);
+            assert_eq!(run_with(job, &prompter).unwrap().text, Default::default());
+            let asked = prompter.requests();
+            assert_eq!(asked.len(), 1, "{key}");
+            assert_eq!(asked[0].action, PromptAction::Input, "{key}");
+        }
+    }
+
+    #[test]
+    fn the_card_pane_shows_the_card_this_session_serves() {
+        let view = fixtures::view();
+        let this = view.me.this.as_ref().unwrap();
+        let screen = me_on(120, 36, view.clone(), MeRow::Card).draw();
+        let repo = this.card.repo.as_ref().unwrap();
+        for shown in [
+            this.name.as_str(),
+            this.display_name.as_deref().unwrap(),
+            this.card.objective.as_deref().unwrap(),
+            repo.name.as_str(),
+            repo.branch.as_deref().unwrap(),
+        ] {
+            assert!(screen.contains(shown), "{shown}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn the_envoy_pane_shows_the_note_the_memory_and_the_brief() {
+        let view = fixtures::view();
+        let envoy = &view.me.envoy;
+        let screen = me_on(120, 36, view.clone(), MeRow::Envoy).draw();
+        let EnvoyMemory::On {
+            conversations,
+            users,
+        } = envoy.memory
+        else {
+            panic!("the fixture's envoy remembers");
+        };
+        let brief = envoy.brief.as_deref().unwrap();
+        let opening: String = brief.split(' ').take(4).collect::<Vec<_>>().join(" ");
+        for shown in [
+            envoy.note.clone().unwrap(),
+            counted(users, "user"),
+            counted(conversations, "thread"),
+            opening,
+        ] {
+            assert!(screen.contains(&shown), "{shown}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn settings_shows_only_what_config_yaml_holds() {
+        let unset = me_on(120, 36, fixtures::view(), MeRow::Settings).draw();
+        let set = me_on(120, 36, configured_view(), MeRow::Settings).draw();
+        for configured in [&NODE[..8], INBOX, "Alex"] {
+            assert!(set.contains(configured), "{configured}:\n{set}");
+            assert!(!unset.contains(configured), "{configured}:\n{unset}");
+        }
+    }
+
+    #[test]
+    fn settings_of_lists_the_propagation_nodes_only_when_some_are_configured() {
+        let nodes = |settings: &[super::super::super::view::Setting]| {
+            settings
+                .iter()
+                .filter(|setting| setting.key == "propagation_nodes")
+                .map(|setting| setting.value.clone())
+                .collect::<Vec<_>>()
+        };
+        assert!(nodes(&settings_of(&MeshConfig::default())).is_empty());
+        let mesh = MeshConfig {
+            propagation_nodes: vec![NODE.to_string(), NODE.to_ascii_uppercase()],
+            ..MeshConfig::default()
+        };
+        assert_eq!(nodes(&settings_of(&mesh)), [NODE[..8].to_string()]);
+    }
+
+    #[test]
+    fn the_on_the_mesh_pane_counts_who_is_online_and_names_your_other_sessions() {
+        let view = fixtures::view();
+        let this = view.me.this.as_ref().unwrap();
+        let (person, _) = view.session(&this.id).unwrap();
+        let screen = me_on(120, 36, view.clone(), MeRow::OnMesh).draw();
+        for session in person
+            .sessions
+            .iter()
+            .filter(|session| session.id != this.id)
+        {
+            assert!(
+                screen.contains(&session.name),
+                "{}:\n{screen}",
+                session.name
+            );
+        }
+        assert!(
+            screen.contains(&format!("{} sessions", view.online())),
+            "{screen}"
+        );
+    }
+
+    #[test]
+    fn the_mesh_key_pane_shows_the_short_ids() {
+        let view = fixtures::view();
+        let this = view.me.this.as_ref().unwrap();
+        let screen = me_on(120, 36, view.clone(), MeRow::Key).draw();
+        for id in [this.user.short(), this.id.short()] {
+            assert!(screen.contains(id), "{id}:\n{screen}");
+        }
+    }
+
+    #[test]
+    fn peer_and_user_text_never_reaches_the_screen_unescaped() {
+        let view = fixtures::view_with(|view| {
+            let this = view.me.this.as_mut().unwrap();
+            this.display_name = Some(INJECTED.to_string());
+            this.card.objective = Some(INJECTED.to_string());
+            view.me.envoy.note = Some(INJECTED.to_string());
+            view.me.envoy.brief = Some(INJECTED.to_string());
+        });
+        for row in ROWS {
+            let screen = me_on(120, 36, view.clone(), row).draw();
+            assert!(!screen.contains('\u{1b}'), "{row:?}: {screen:?}");
+            assert!(!screen.contains('\u{9b}'), "{row:?}: {screen:?}");
+            assert!(!screen.contains('\u{7}'), "{row:?}: {screen:?}");
+        }
+    }
 }
