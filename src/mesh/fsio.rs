@@ -58,7 +58,7 @@ pub(crate) fn write_atomically(path: &Path, bytes: &[u8]) -> Result<()> {
 pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => bail!(
-            "'{}' is a symlink; mesh state is written only to regular files. Replace the link with the file it points to and try again.",
+            "'{}' is a symlink; mesh state is written only to regular files. Replace the symlink with the file it points to and try again.",
             path.display()
         ),
         Ok(_) => Ok(()),
@@ -76,7 +76,7 @@ pub(crate) fn refuse_symlink(path: &Path) -> Result<()> {
 /// below is lost. The prefix is kept whenever dunce would keep it for another reason:
 /// a reserved device name or a name the legacy form would trim. One edge stays closed:
 /// a single name of 254 or 255 characters is too long for the probe below on its own,
-/// so a path holding one keeps the prefix and fails the root check as before.
+/// so a path holding one keeps the prefix and fails the root check.
 pub(crate) fn canonicalize(path: &Path) -> std::io::Result<PathBuf> {
     let resolved = dunce::canonicalize(path)?;
     #[cfg(windows)]
@@ -240,7 +240,7 @@ mod tests {
         assert_eq!(
             err,
             format!(
-                "'{}' is a symlink; mesh state is written only to regular files. Replace the link with the file it points to and try again.",
+                "'{}' is a symlink; mesh state is written only to regular files. Replace the symlink with the file it points to and try again.",
                 linked.display()
             )
         );

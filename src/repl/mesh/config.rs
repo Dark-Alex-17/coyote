@@ -1,7 +1,7 @@
 use super::*;
 
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
-pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; the key is replaced only while no session on this config dir is on the mesh, then `.mesh on` announces the new one.";
+pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; your user ID is replaced only while no session on this config dir is on the mesh, then `.mesh on` goes online under the new one.";
 
 pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
@@ -344,15 +344,15 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 Err(err) => unread_trust_preview(&config_dir, &err),
             };
             let lines = [
-                format!("Rotating your mesh key replaces {old}:"),
+                format!("Rotating gives you a new user ID in place of {old}:"),
                 "  a new key is minted and written over mesh/identity.key; the old private key is not kept".to_string(),
                 format!(
-                    "  the old user hash is appended to mesh/{} ({recorded} recorded so far)",
+                    "  the old user ID is appended to mesh/{} ({recorded} recorded so far)",
                     identity::PREDECESSORS_FILE
                 ),
-                "  your session id is unchanged, so the session announces a new address under the new key".to_string(),
+                "  your session id is unchanged, so the session goes online at a new address under the new user ID".to_string(),
                 "  rotation is refused while any session on this config dir is on the mesh: each one holds mesh/identity.key.lock".to_string(),
-                "  every user who trusted you or your sessions now sees a stranger and must run .mesh access trust again after verifying the new hash out of band".to_string(),
+                "  every user who trusted you or your sessions now sees a stranger and must run .mesh access trust again after verifying the new user ID out of band".to_string(),
             ];
             let text = NoticeText::default()
                 .frame(format!("{}\n  ", lines.join("\n")))
@@ -363,7 +363,7 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             MeshOutput.say(text);
         }
         Some(token) if token != expected => bail!(
-            "'{token}' is not the token for key {}; run .mesh config rotate-identity --confirm {expected}",
+            "'{token}' is not the token for user ID {}; run .mesh config rotate-identity --confirm {expected}",
             short(&old)
         ),
         Some(_) => {
@@ -375,7 +375,7 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                 trust.rotate_self_trust(&old, new, SystemTime::now())
             });
             let mut text = format!(
-                "Rotated your mesh key: {} -> {new}.\nPredecessors recorded: {}. Run .mesh on to announce the new key; other users must trust it again.",
+                "Rotated your user ID: {} -> {new}.\nEarlier user IDs recorded: {}. Run .mesh on to go online under the new user ID; other users must trust it again.",
                 rotation.old_fingerprint, rotation.predecessors
             );
             if let Ok(own_trust) = &moved {
@@ -389,12 +389,12 @@ pub(super) fn rotate(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
                     NoticeText::default()
                         .frame("Your trust list at ")
                         .peer(trust_path.clone())
-                        .frame(" was not updated for the new key (")
+                        .frame(" was not updated for the new user ID (")
                         .peer(format!("{err:#}"))
                         .frame("), so it is not trusted and your sessions on this config dir cannot message each other yet. Make the file readable and writable again (fix or move ")
                         .peer(trust_path)
                         .frame(format!(
-                            "), then run .mesh on, then .mesh access trust user {new}; .mesh access revoke user {old} withdraws the old key's \"{SELF_TRUST_LABEL}\" grant if the list still holds it."
+                            "), then run .mesh on, then .mesh access trust user {new}; .mesh access revoke user {old} withdraws the old user ID's \"{SELF_TRUST_LABEL}\" grant if the list still holds it."
                         )),
                 ));
             }
@@ -412,29 +412,29 @@ fn trust_file_path(config_dir: &Path) -> String {
 
 /// The dry run's line on the own grant; see `planned_self_trust_rotation`.
 pub(super) fn rotation_self_trust_preview(own_trust: SelfTrustRotation) -> String {
-    let next = "to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new hash the rotation prints>";
+    let next = "to let your sessions on this config dir message each other after rotating, run .mesh on, then .mesh access trust user <the new user ID the rotation prints>";
     match own_trust {
         SelfTrustRotation {
             granted: true,
             retired: true,
             ..
         } => format!(
-            "your own trust list retires the old key's \"{SELF_TRUST_LABEL}\" grant, which no key can use once the old private key is gone, and trusts the new key as \"{SELF_TRUST_LABEL}\" in its place, so your sessions on this config dir can still message each other; its other entries stay"
+            "your own trust list retires the old user ID's \"{SELF_TRUST_LABEL}\" grant, which nobody can use once the old private key is gone, and trusts the new user ID as \"{SELF_TRUST_LABEL}\" in its place, so your sessions on this config dir can still message each other; its other entries stay"
         ),
         SelfTrustRotation {
             granted: true,
             retired: false,
             ..
         } => format!(
-            "your own trust list keeps its entries and trusts the new key as \"{SELF_TRUST_LABEL}\", so your sessions on this config dir can message each other"
+            "your own trust list keeps its entries and trusts the new user ID as \"{SELF_TRUST_LABEL}\", so your sessions on this config dir can message each other"
         ),
         SelfTrustRotation {
             blocked_old: true, ..
         } => format!(
-            "your own trust list keeps its entries and does not trust the new key, because the old key is blocked on it and so holds no \"{SELF_TRUST_LABEL}\" grant to move; {next}"
+            "your own trust list keeps its entries and does not trust the new user ID, because the old user ID is blocked on it and so holds no \"{SELF_TRUST_LABEL}\" grant to move; {next}"
         ),
         SelfTrustRotation { .. } => format!(
-            "your own trust list keeps its entries and does not trust the new key, because the old key holds no \"{SELF_TRUST_LABEL}\" grant; {next}"
+            "your own trust list keeps its entries and does not trust the new user ID, because the old user ID holds no \"{SELF_TRUST_LABEL}\" grant; {next}"
         ),
     }
 }
@@ -450,7 +450,7 @@ fn unread_trust_preview(config_dir: &Path, err: &anyhow::Error) -> NoticeText {
             "), so rotating will not move the \"{SELF_TRUST_LABEL}\" grant; fix or move "
         ))
         .peer(trust_file_path(config_dir))
-        .frame(", and after rotating run .mesh on, then .mesh access trust user <the new hash the rotation prints>")
+        .frame(", and after rotating run .mesh on, then .mesh access trust user <the new user ID the rotation prints>")
 }
 
 /// What `rotate_self_trust` did, for the rotation's result.
@@ -463,14 +463,14 @@ pub(super) fn rotated_self_trust_text(new: &str, own_trust: SelfTrustRotation) -
             retired: true,
             ..
         } => format!(
-            "Retired the old key's \"{SELF_TRUST_LABEL}\" grant and trusted the new key {new_short} as \"{SELF_TRUST_LABEL}\" in its place, so your sessions on this config dir can message each other."
+            "Retired the old user ID's \"{SELF_TRUST_LABEL}\" grant and trusted the new user ID {new_short} as \"{SELF_TRUST_LABEL}\" in its place, so your sessions on this config dir can message each other."
         ),
         SelfTrustRotation {
             granted: true,
             retired: false,
             ..
         } => format!(
-            "Trusted the new key {new_short} as \"{SELF_TRUST_LABEL}\", so your sessions on this config dir can message each other."
+            "Trusted the new user ID {new_short} as \"{SELF_TRUST_LABEL}\", so your sessions on this config dir can message each other."
         ),
         SelfTrustRotation {
             blocked_new: true,
@@ -478,24 +478,24 @@ pub(super) fn rotated_self_trust_text(new: &str, own_trust: SelfTrustRotation) -
             ..
         } => {
             let what = if retired {
-                format!("Retired the old key's \"{SELF_TRUST_LABEL}\" grant; the")
+                format!("Retired the old user ID's \"{SELF_TRUST_LABEL}\" grant; the")
             } else {
                 "The".to_string()
             };
             format!(
-                "{what} new key {new_short} is blocked on your trust list, so it was not trusted. {next} .mesh access unblock user {new} --yes and .mesh access trust user {new}."
+                "{what} new user ID {new_short} is blocked on your trust list, so it was not trusted. {next} .mesh access unblock user {new} --yes and .mesh access trust user {new}."
             )
         }
         SelfTrustRotation { retired: true, .. } => format!(
-            "Retired the old key's \"{SELF_TRUST_LABEL}\" grant; the new key {new_short} already held a grant for every session, so your sessions on this config dir can message each other."
+            "Retired the old user ID's \"{SELF_TRUST_LABEL}\" grant; the new user ID {new_short} already held a grant for every session, so your sessions on this config dir can message each other."
         ),
         SelfTrustRotation {
             blocked_old: true, ..
         } => format!(
-            "The new key {new_short} is not trusted, because the old key was blocked on your trust list and so held no \"{SELF_TRUST_LABEL}\" grant to move. {next} .mesh access trust user {new}."
+            "The new user ID {new_short} is not trusted, because the old user ID was blocked on your trust list and so held no \"{SELF_TRUST_LABEL}\" grant to move. {next} .mesh access trust user {new}."
         ),
         SelfTrustRotation { .. } => format!(
-            "The new key {new_short} is not trusted, because the old key held no \"{SELF_TRUST_LABEL}\" grant. {next} .mesh access trust user {new}."
+            "The new user ID {new_short} is not trusted, because the old user ID held no \"{SELF_TRUST_LABEL}\" grant. {next} .mesh access trust user {new}."
         ),
     }
 }
@@ -503,7 +503,7 @@ pub(super) fn rotated_self_trust_text(new: &str, own_trust: SelfTrustRotation) -
 /// The `reach` row of a running node whose local rnsd is not connected: nothing is
 /// reachable through it yet.
 const NOTHING_REACHABLE_YET_LINE: &str =
-    "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)";
+    "nothing reachable yet (the mesh service is not connected; the `rnsd` row below says why)";
 
 /// The rnsd endpoints a running node is connected through; an unreachable one, retrying
 /// or not, reaches nothing, so it is not counted.
@@ -539,10 +539,10 @@ pub(super) fn reach_line(endpoints: &[String]) -> String {
     )
 }
 
-pub(crate) const LOOPBACK_REACH_LEAD: &str = "via rnsd at ";
+pub(crate) const LOOPBACK_REACH_LEAD: &str = "via the mesh service at ";
 pub(crate) const LOOPBACK_REACH_TAIL: &str = " - rnstatus shows what it reaches";
 
-pub(crate) const LOCAL_RNSD_AUDIENCE: &str = "everyone reachable through this host's rnsd";
+pub(crate) const LOCAL_RNSD_AUDIENCE: &str = "everyone reachable through it";
 
 /// How many paths the share files already hand every trusted session, for the `.mesh on`
 /// preview: the peer-less entries only, after the built-in and user denies, so a
@@ -586,23 +586,23 @@ pub(super) fn render_on_preview(
         "What leaves this machine:".to_string(),
     ];
     lines.push(if config.announce {
-        "  announce: your session's address and protocol version, repeated while the mesh is on"
+        "  online notice: your session's address and protocol version, repeated while the mesh is on"
             .to_string()
     } else {
-        "  announce: nothing until you contact a session (announce: false)".to_string()
+        "  online notice: nothing until you contact a session (`announce` is false)".to_string()
     });
     lines.push(match (config.announce, config.propagation_sync_interval_secs) {
-        (false, _) => "  propagation sync: off (announce: false); .mesh messaging sync runs one".to_string(),
+        (false, _) => "  mailbox sync: off (`announce` is false); .mesh messaging sync runs one".to_string(),
         (true, 0) => {
-            "  propagation sync: off (propagation_sync_interval_secs: 0); .mesh messaging sync runs one"
+            "  mailbox sync: off (propagation_sync_interval_secs: 0); .mesh messaging sync runs one"
                 .to_string()
         }
         (true, interval) => format!(
-            "  propagation sync: your session identifies itself to the nearest propagation node heard, at join and every {interval} s; .mesh messaging sync runs one now"
+            "  mailbox sync: your session identifies itself to the nearest mailbox server seen, at join and every {interval} s; .mesh messaging sync runs one now"
         ),
     });
     lines.push(match &config.display_name {
-        Some(name) => format!("  display name: '{name}', in every announce"),
+        Some(name) => format!("  display name: '{name}', in every online notice"),
         None => "  display name: none".to_string(),
     });
     lines.push(STATUS_CARD_PREVIEW_ROW.to_string());
@@ -635,7 +635,7 @@ pub(super) fn render_on_preview(
     }
     lines.push("To whom:".to_string());
     lines.push(format!(
-        "{AUDIENCE_ROW_INDENT}local rnsd at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}",
+        "{AUDIENCE_ROW_INDENT}the mesh service on this machine at {}{AUDIENCE_ROW_SEPARATOR}{LOCAL_RNSD_AUDIENCE}",
         config.rnsd.endpoint()
     ));
     lines.push("Turn it off again with `.mesh off`.".to_string());
@@ -651,7 +651,7 @@ pub(crate) const BRIEF_OFF_PREVIEW_ROW: &str = "  brief: none (brief mode is off
 
 fn on_question(config: &MeshConfig) -> String {
     format!(
-        "Join the mesh through the local rnsd at {}, visible to everyone it reaches?",
+        "Join the mesh through the mesh service at {}, visible to everyone it reaches?",
         config.rnsd.endpoint()
     )
 }
@@ -727,7 +727,7 @@ pub(crate) fn interface_warnings(states: &[InterfaceStatus]) -> Vec<String> {
 pub(crate) const NOT_REACHABLE_WARNING_LEAD: &str = " is not reachable yet: ";
 pub(crate) const LOST_CONNECTION_WARNING_LEAD: &str = " lost its connection: ";
 pub(crate) const START_RNSD_WARNING_TAIL: &str =
-    "; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects";
+    "; start the mesh service (`rnsd`), and `.mesh config show` shows when it connects";
 pub(crate) const REDIALING_WARNING_TAIL: &str =
     "; the transport keeps redialing it, and `.mesh config show` shows when it connects";
 pub(crate) const CONNECTING_WARNING_TAIL: &str =
@@ -744,15 +744,15 @@ fn render_info_table(rows: Vec<(String, String)>) -> String {
 }
 
 pub(crate) const INFO_TABLE_HEADER: [&str; 2] = ["key", "value"];
-pub(crate) const USER_HASH_KEY: &str = "user hash";
-pub(crate) const SESSION_HASH_KEY: &str = "session hash";
+pub(crate) const USER_HASH_KEY: &str = "user ID";
+pub(crate) const SESSION_HASH_KEY: &str = "session address";
 pub(crate) const SESSION_ID_KEY: &str = "session id";
 pub(crate) const RNSD_KEY: &str = "rnsd";
 pub(crate) const JOINED_KEY: &str = "joined";
-pub(crate) const LAST_ANNOUNCE_KEY: &str = "last announce";
+pub(crate) const LAST_ANNOUNCE_KEY: &str = "last seen";
 pub(crate) const ENVOY_MEMORY_KEY: &str = "envoy memory";
 pub(crate) const PROPAGATION_NODES_KEY: &str = "propagation_nodes";
-pub(crate) const EARLIER_USER_HASHES_KEY: &str = "earlier user hashes";
+pub(crate) const EARLIER_USER_HASHES_KEY: &str = "earlier user IDs";
 pub(crate) const KEY_CHANGES_KEY: &str = "key changes";
 
 pub(super) fn node_fact_rows(
@@ -789,7 +789,7 @@ pub(super) fn node_fact_rows(
         row(
             KEY_CHANGES_KEY,
             format!(
-                "{key_changes} session(s) announced under another user's key; see .mesh people list"
+                "{key_changes} session(s) came online under another user ID; see .mesh people list"
             ),
         );
     }
@@ -830,7 +830,7 @@ pub(super) fn liveness_rows(
     ]
 }
 
-pub(crate) const ANNOUNCE_OFF_ROW: &str = "never (announce is off)";
+pub(crate) const ANNOUNCE_OFF_ROW: &str = "never (`announce` is off)";
 
 fn rnsd_row_value(status: &InterfaceStatus) -> String {
     format!("{}{RNSD_ROW_GAP}{}", status.endpoint, status.state)
@@ -843,8 +843,8 @@ pub(crate) const RNSD_ROW_GAP: &str = "  ";
 /// and no line, when the rnsd runs none or the count could not be read.
 fn render_lan_line(hosts: Option<u64>) -> Option<String> {
     hosts.map(|hosts| match hosts {
-        1 => "LAN: 1 host reachable".to_string(),
-        hosts => format!("LAN: {hosts} hosts reachable"),
+        1 => "sessions on this network: 1".to_string(),
+        hosts => format!("sessions on this network: {hosts}"),
     })
 }
 
@@ -902,7 +902,7 @@ fn propagation_node_rows(
             "none heard yet".to_string()
         } else {
             format!(
-                "none heard in the last {} h ({heard} aged out); .mesh messaging sync finds one once it announces again",
+                "none seen in the last {} h ({heard} aged out); .mesh messaging sync finds one once it comes online again",
                 PROPAGATION_NODE_TTL.as_secs() / 3600
             )
         };

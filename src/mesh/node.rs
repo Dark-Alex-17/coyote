@@ -9,7 +9,7 @@ mod runtime;
 mod slot;
 mod tasks;
 // Tests that start a runtime are unix-only: they run on the loopback fixtures under
-// `test_support`, which have only been run on unix so far. Lifting that gate is future work.
+// `test_support`, which have only been run on unix so far.
 #[cfg(test)]
 mod tests;
 mod watcher;
@@ -239,8 +239,7 @@ use tokio_util::sync::CancellationToken;
 /// except that the joins and the drain always keep `POST_STOP_GRACE` after the stop
 /// returns (the library's stop has its own budget of the same length, so it can use the
 /// whole window); `start` gives registering the destination one, and `abandon_start`
-/// bounds its unwinding with it. The request-layer tests bound their own teardown with it
-/// too.
+/// bounds its unwinding with it.
 pub(crate) const SHUTDOWN_GRACE: Duration = Duration::from_secs(5);
 /// What the TCP client joins and the request handler drain keep after the transport's stop
 /// returns, however much of `SHUTDOWN_GRACE` the stop used.
@@ -266,7 +265,7 @@ const LOCAL_RECONNECT_WAIT: Duration = Duration::from_secs(2);
 /// The note under an empty result the user asked for, `.mesh people list` with nobody in
 /// it or a name that resolves to nobody, on a node that knows no peer and sits on no
 /// relay (`MeshRuntime::silent_lan_note`). It is never printed unasked.
-pub(crate) const LAN_SILENT_NOTE: &str = "No one heard yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a TCP relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent.";
+pub(crate) const LAN_SILENT_NOTE: &str = "No one seen yet. If another host on your network should be here, many Wi-Fi routers block the multicast Coyote uses to find them; a relay works instead - see https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment#when-the-lan-is-silent.";
 /// How often the peer table is written back if it changed; `stop` writes it regardless.
 const PEER_PERSIST_INTERVAL_SECS: u64 = 30;
 /// How often a node whose config sets `envoy_memory.prune_unused_after_days` sweeps every

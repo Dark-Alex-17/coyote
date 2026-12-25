@@ -84,9 +84,7 @@ pub(crate) enum RequestError {
 impl RequestError {
     /// `true` when the peer answered `NoAccess`, the one refusal byte every refused rule
     /// shares, so the request was heard and turned away rather than lost. The wire does not
-    /// say which rule: the peer's owner lifts a default-closed refusal with `.mesh access trust`
-    /// and a block of this instance with `.mesh access unblock`; a refusal after this identity's
-    /// key change is lifted the same way as the first, by trusting the new destination.
+    /// say which rule.
     pub(crate) fn is_access_refusal(&self) -> bool {
         matches!(self, Self::Refused(RefusalCode::NoAccess))
     }
@@ -143,13 +141,13 @@ impl fmt::Display for RequestError {
                     // Every caller ends this message with its own full stop.
                     return write!(
                         f,
-                        "No mesh link to {who} came up within {} s. Far sessions (several hops, a public gateway) can take longer; try once more",
+                        "No mesh connection to {who} came up within {} s. Far sessions (several hops, a public gateway) can take longer; try once more",
                         after.as_secs_f64().round()
                     );
                 }
                 write!(
                     f,
-                    "No mesh link to that session came up within {:.1}s",
+                    "No mesh connection to that session came up within {:.1}s",
                     after.as_secs_f64()
                 )?;
                 let hint = left_mesh_hint_when(*recently_seen).trim_end_matches('.');
@@ -160,12 +158,12 @@ impl fmt::Display for RequestError {
             }
             Self::LateLinkUnanswered { after, .. } => write!(
                 f,
-                "The request went out on a mesh link that came up late, and no answer came within {} s; it may have arrived",
+                "The request went out on a mesh connection that came up late, and no answer came within {} s; it may have arrived",
                 after.as_secs_f64().round()
             ),
             Self::LocalTimeout { after, .. } => write!(
                 f,
-                "Your session could not hand the request to its own mesh link within {:.1}s",
+                "Your session could not hand the request to its own mesh connection within {:.1}s",
                 after.as_secs_f64()
             ),
             Self::IdentifyTimeout { after, .. } => write!(
@@ -184,13 +182,15 @@ impl fmt::Display for RequestError {
                 after.as_secs_f64()
             ),
             Self::LinkFailed(reason) | Self::LinkNotOpened(reason) => {
-                write!(f, "The mesh link failed: {reason}")
+                write!(f, "The mesh connection failed: {reason}")
             }
             Self::LinkDropped => write!(
                 f,
-                "The mesh link dropped before the answer finished arriving, so nothing of it was kept"
+                "The mesh connection dropped before the answer finished arriving, so nothing of it was kept"
             ),
-            Self::LinkClosed => write!(f, "The mesh link closed before the request completed"),
+            Self::LinkClosed => {
+                write!(f, "The mesh connection closed before the request completed")
+            }
             Self::Oversize { len, max } => write!(
                 f,
                 "The mesh request payload is {len} bytes, above the {max}-byte limit"
@@ -272,19 +272,15 @@ impl RefusalCode {
 }
 
 /// The next step after a request failed over the link, for the `Direct` arms of the
-/// send, knock and access errors. A link that failed, timed out or closed is the peer
-/// being out of reach for the moment, so a retry is the step; a frame over the limit
-/// wants a smaller message; a reply this Coyote could not read, or a version neither
-/// side speaks, names the other Coyote; a transport fault is this build's to report.
-/// The callers route most of these elsewhere before wrapping (the link failures to a
-/// propagation fallback, `NotRunning` and `Shutdown` to their own arm), so those rows
-/// serve only a caller that wraps without the remap.
+/// send, knock and access errors. The callers route the link failures, `NotRunning` and
+/// `Shutdown` elsewhere before wrapping, so those rows serve only a caller that wraps
+/// without the remap.
 pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
     match err {
         RequestError::LinkActivationTimeout {
             retried_to: Some(_),
             ..
-        } => "`.mesh people list` shows when it was last heard",
+        } => "`.mesh people list` shows when it was last seen",
         RequestError::LateLinkUnanswered { .. } => {
             "Check for a reply (`.mesh messaging inbox`) before you send it again"
         }
@@ -298,7 +294,7 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
         | RequestError::LinkDropped
         | RequestError::LinkNotOpened(_)
         | RequestError::LinkClosed => {
-            "Try again in a minute; `.mesh people list` shows when that session was last heard"
+            "Try again in a minute; `.mesh people list` shows when that session was last seen"
         }
         RequestError::Oversize { .. } => {
             "Shorten the message or send fewer parts so the frame fits the limit, then send it again"
@@ -318,13 +314,8 @@ pub(crate) fn request_remedy(err: &RequestError) -> &'static str {
     }
 }
 
-/// The next step after a peer refused a request with `code`. A throttled or timed-out
-/// peer takes the same request later; a peer that could not read what was sent meets a
-/// retry with the same answer; a name it does not know wants checking. The two codes
-/// that decline the requester are lifted only on the peer's side; no caller wraps
-/// `NoAccess` (the send, access, fetch and status paths turn it into a refused
-/// `PeerDecline`, the knock counts it as heard), so that row serves only a code that
-/// slipped past.
+/// The next step after a peer refused a request with `code`. No caller wraps `NoAccess`,
+/// so that row serves only a code that slipped past.
 pub(crate) fn refusal_remedy(code: RefusalCode) -> &'static str {
     match code {
         RefusalCode::Throttled => "Wait a minute and try again",
@@ -370,7 +361,7 @@ mod request_error_tests {
 
         assert_eq!(
             err.to_string(),
-            "No mesh link to that session came up within 10.0s"
+            "No mesh connection to that session came up within 10.0s"
         );
         assert_eq!(
             request_remedy(&err),
@@ -378,8 +369,6 @@ mod request_error_tests {
         );
     }
 
-    /// A peer heard within the stale window that no link reaches has likely left: the
-    /// message says so between the timeout and the caller's remedy.
     #[test]
     fn a_link_that_never_came_up_to_a_recent_peer_says_it_may_have_left() {
         let err = RequestError::LinkActivationTimeout {
@@ -391,12 +380,10 @@ mod request_error_tests {
 
         assert_eq!(
             format!("{err}. {}.", request_remedy(&err)),
-            "No mesh link to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last heard."
+            "No mesh connection to that session came up within 10.0s. It may have left the mesh; a session that crashes or loses its network says nothing. Try again in a minute; `.mesh people list` shows when that session was last seen."
         );
     }
 
-    /// A wait that ran out on this side, or with an answer still arriving, names neither
-    /// the request path nor the peer's trust, and shares the retry.
     #[test]
     fn waits_short_of_silence_read_plainly_and_share_the_retry() {
         let after = Duration::from_secs(15);
@@ -433,14 +420,12 @@ mod request_error_tests {
             assert!(!text.contains("trust"), "{text}");
             assert_eq!(
                 request_remedy(&err),
-                "Try again in a minute; `.mesh people list` shows when that session was last heard"
+                "Try again in a minute; `.mesh people list` shows when that session was last seen"
             );
         }
         assert!(!RequestError::Timeout { path, after }.is_retryable_wait());
     }
 
-    /// A link that failed, before or after the peer answered, reaches the propagation
-    /// node; an answer still arriving when the wait ran out does not.
     #[test]
     fn a_failed_link_falls_back_to_store_and_an_answer_still_arriving_does_not() {
         let (path, after) = ("/message".to_string(), Duration::from_secs(15));

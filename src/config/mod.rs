@@ -237,7 +237,7 @@ const LIGHT_THEME: &[u8] = include_bytes!("../../assets/monokai-extended-light.t
 /// Fully documented config skeleton the first-run wizard splices dynamic values into.
 const CONFIG_TEMPLATE: &str = include_str!("../../assets/config-template.yaml");
 
-const CONFIG_FILE_NAME: &str = "config.yaml";
+pub(crate) const CONFIG_FILE_NAME: &str = "config.yaml";
 const AGENT_GRAPH_FILE_NAME: &str = "graph.yaml";
 const ROLES_DIR_NAME: &str = "roles";
 const SKILLS_DIR_NAME: &str = "skills";
@@ -2532,10 +2532,9 @@ clients:
         assert_eq!(cfg.mesh, MeshConfig::default());
     }
 
-    /// The `collision_protection` comment is one text in the template and the example,
-    /// and the README row says the same: the setting refuses over a record under another
-    /// identity or a peer-table row under one trusted for all destinations, and the three
-    /// places a user reads that cannot drift apart. The template wraps the comment onto
+    /// The `collision_protection` comment is one text in the template, the example and the
+    /// README row, and names the refusal over a record under another user or a people-list
+    /// row under one trusted for every session. The template wraps the comment onto
     /// continuation lines whose `#` sits under the key line's; they are read as one text.
     #[test]
     fn the_collision_protection_comment_is_one_text_across_readme_template_and_example() {
@@ -2563,19 +2562,20 @@ clients:
         let template = comment_of(CONFIG_TEMPLATE);
         let example = comment_of(CONFIG_EXAMPLE);
         assert_eq!(template, example, "the template and the example disagree");
-        let clause = "recorded under another identity, or heard in the peer table under one \
-                      trusted for all destinations";
         assert!(
-            template.contains(clause),
-            "the comment lacks {clause:?}: {template:?}"
+            template.contains(
+                "recorded under another user, or heard in the people list under one trusted \
+                 for every session"
+            ),
+            "the comment lacks the collision clause: {template:?}"
         );
         let row = README
             .lines()
             .find(|line| line.starts_with("| `mesh.collision_protection`"))
             .expect("the README has a mesh.collision_protection row");
         assert!(
-            row.contains(clause),
-            "the README row lacks {clause:?}: {row:?}"
+            row.contains(&template),
+            "the README row does not say the template's comment {template:?}: {row:?}"
         );
     }
 

@@ -30079,7 +30079,7 @@ mod tests {
             broadcast["message"]
                 .as_str()
                 .unwrap()
-                .starts_with("No session you trust has a known path right now;"),
+                .starts_with("No session you trust is reachable right now;"),
             "{broadcast}"
         );
 

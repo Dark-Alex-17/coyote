@@ -37,7 +37,7 @@ fn peers_marks_a_stale_row_and_explains_the_state() {
     assert!(
         render_peers(&[], now)
             .plain()
-            .starts_with("No users or sessions heard yet")
+            .starts_with("No users or sessions seen yet")
     );
     let old = PeerRecord {
         destination_hash: "ef".repeat(16),
@@ -70,7 +70,7 @@ fn peers_marks_a_stale_row_and_explains_the_state() {
             "hops",
             "last seen",
             "state",
-            "hashes"
+            "user ID / address"
         ],
         "{text}"
     );
@@ -84,7 +84,7 @@ fn peers_marks_a_stale_row_and_explains_the_state() {
     assert_eq!(rows[0][4], "5s ago", "{text}");
     assert_eq!(rows[0][5], "", "a current row has no state: {text}");
     assert_eq!(rows[0][6], "cdcdcdcd / abababab", "{text}");
-    let stale = "(stale: no announce for 2 heartbeats; forgotten after about 3 h)";
+    let stale = "(stale: not seen for 2 heartbeats; forgotten after about 3 h)";
     assert_eq!(rows[2][2], "blocked (session)", "{text}");
     assert_eq!(rows[2][4], "2h ago", "{text}");
     assert_eq!(
@@ -216,7 +216,7 @@ fn peers_table_snapshot() {
         super::render_peers(&rows, &snapshot_namer(), now, CommandPrefix::Dot).plain(),
         PEERS_SNAPSHOT.replace(
             "{row separator}",
-            &row_separator(&[12, 16, 11, 6, 11, 163, 21])
+            &row_separator(&[12, 16, 11, 6, 11, 188, 21])
         )
     );
 }
@@ -259,7 +259,7 @@ fn peers_marks_a_superseded_row_by_its_successor() {
         destination_hash: destination.repeat(16),
         ..peer(name, seen_secs_ago, now)
     };
-    let superseded = "(superseded by 12121212: same user announced a new session)";
+    let superseded = "(superseded by 12121212: same user seen on a new session)";
 
     let live = at("ef", Some("Bob"), 40);
     let new = at("12", Some("Bob"), 5);
@@ -516,7 +516,7 @@ fn peers_marks_a_record_whose_instance_was_announced_under_another_identity() {
     let ann = &marks[0];
     assert!(
         ann.starts_with(&format!(
-            "{dest8} key changed: announced under the key of user {} 2m ago",
+            "{dest8} key changed: seen under the key of user {} 2m ago",
             short(&seen_identity)
         )),
         "{text}"
@@ -557,7 +557,7 @@ fn peers_marks_a_record_whose_instance_was_announced_under_another_identity() {
     );
     assert!(
         bob.ends_with(&format!(
-            "then .mesh access trust session <its new session once heard>; otherwise .mesh access block user {seen_identity}; .mesh access unblock session {} lifts the block, .mesh access forget user {} erases the old key, the block on it included",
+            "then .mesh access trust session <its new session once seen>; otherwise .mesh access block user {seen_identity}; .mesh access unblock session {} lifts the block, .mesh access forget user {} erases the old key, the block on it included",
             "ab".repeat(16),
             "cd".repeat(16)
         )),
@@ -649,7 +649,7 @@ fn peers_lists_a_marked_record_after_its_row_aged_out() {
     assert_eq!(marks.len(), 2, "{text}");
     assert!(
         marks[0].starts_with(&format!(
-            "{} key changed: announced under the key of user {} 1h ago; the grant stays with user {}",
+            "{} key changed: seen under the key of user {} 1h ago; the grant stays with user {}",
             short(&old_destination),
             short(&seen_identity),
             short(&bound_identity)
@@ -668,7 +668,7 @@ fn peers_lists_a_marked_record_after_its_row_aged_out() {
     assert!(marks[1].starts_with("66666666 key changed: "), "{text}");
     assert!(
         marks[1].contains(&format!(
-            "then .mesh access trust session <its new session once heard>; otherwise .mesh access block user {seen_identity}; .mesh access revoke "
+            "then .mesh access trust session <its new session once seen>; otherwise .mesh access block user {seen_identity}; .mesh access revoke "
         )),
         "a mark whose successor is not heard still says what to do: {text}"
     );
@@ -755,7 +755,7 @@ fn peers_lists_a_denied_and_marked_unheard_record_once_as_blocked_instance() {
     let mark = key_change_line_of(&text);
     assert!(
         mark.starts_with(&format!(
-            "{} key changed: announced under the key of user {} 2m ago; the old key stays refused under user {}",
+            "{} key changed: seen under the key of user {} 2m ago; the old key stays refused under user {}",
             short(&old_destination),
             short(&seen_identity),
             "88".repeat(4)
@@ -856,7 +856,7 @@ fn peer_detail_covers_a_peer_a_knocker_and_both() {
     )
     .plain();
     assert!(
-        text.starts_with(&format!("session hash: {destination}\n")),
+        text.starts_with(&format!("session address: {destination}\n")),
         "{text}"
     );
     assert!(text.contains("trust: trusted"), "{text}");
@@ -921,7 +921,7 @@ fn peer_detail_covers_a_peer_a_knocker_and_both() {
         now,
     )
     .plain();
-    assert_eq!(text.matches("user hash:").count(), 1, "{text}");
+    assert_eq!(text.matches("user ID:").count(), 1, "{text}");
     assert!(text.contains("name: Ann"), "{text}");
     assert!(
         text.contains("asked to be trusted:") && text.contains("intro: hi"),

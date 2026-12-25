@@ -45,7 +45,6 @@ impl NameTarget {
         }
     }
 
-    /// The identity the name belongs to.
     pub(crate) fn identity(&self) -> &str {
         match self {
             Self::Session { identity, .. }

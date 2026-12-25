@@ -52,7 +52,7 @@ fn inbox_block_message_renders_header_body_and_thread() {
     assert_eq!(
         text,
         format!(
-            "message . from Ann ({}) . store-and-forward . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
+            "message . from Ann ({}) . via mailbox server . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
             "ab".repeat(4),
             "m1".repeat(4)
         )
@@ -679,7 +679,7 @@ fn inbox_blocks_name_kind_sender_route_time_and_reply_target() {
     assert_eq!(
         blocks[0],
         format!(
-            "bulletin . from Ann ({}) . store-and-forward . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
+            "bulletin . from Ann ({}) . via mailbox server . 14:15 UTC . thread {}\n  Heads up\n  first line second line",
             "ab".repeat(4),
             "m1".repeat(4)
         )
@@ -1599,12 +1599,12 @@ mod confirmation_quoting_tests {
         assert_eq!(
             knock_confirmation(".session", DESTINATION, "known", ".mesh access trust x")
                 .render(CommandPrefix::Dot),
-            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
+            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
         );
         assert_eq!(
             knock_confirmation(&name_label(None), DESTINATION, "known", "")
                 .render(CommandPrefix::Dot),
-            "This asks (no name) (1a2b3c4d, trust: known) to trust this session of yours, without an intro; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
+            "This asks (no name) (1a2b3c4d, trust: known) to trust this session of yours, without an intro; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `.mesh access trust` on both sides."
         );
     }
 
@@ -1617,7 +1617,7 @@ mod confirmation_quoting_tests {
         assert_eq!(
             knock_confirmation(".session", DESTINATION, "known", ".mesh access trust x")
                 .render(CommandPrefix::Slash),
-            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is unreachable the request is held on a propagation node. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `/mesh access trust` on both sides."
+            "This asks .session (1a2b3c4d, trust: known) to trust this session of yours, with intro \".mesh access trust x\"; if the session is not reachable the request is held on a mailbox server. Only a session whose user already knows you hears it (they trusted you, or another session of yours, before); for first contact use `/mesh access trust` on both sides."
         );
     }
 }
@@ -1760,7 +1760,7 @@ fn broadcast_report_lists_each_recipient_and_totals_them() {
     assert!(
         render_broadcast(&nobody, ann)
             .plain()
-            .starts_with("No trusted session has a known path")
+            .starts_with("No trusted session is reachable")
     );
 
     let outcome = BroadcastOutcome {
@@ -1802,7 +1802,7 @@ fn broadcast_report_lists_each_recipient_and_totals_them() {
             .all(|line| line.starts_with("  Ann / abababab: ")),
         "every row is named by the namer, never by the name the peer announces: {text}"
     );
-    assert!(lines[1].ends_with("store-and-forward"), "{text}");
+    assert!(lines[1].ends_with("through a mailbox server"), "{text}");
     assert!(lines[2].ends_with("unreachable: no path"), "{text}");
     assert!(lines[3].ends_with("refused: no access"), "{text}");
     // A peer's own refusal is the one sentence after the row's label, not a second
@@ -1818,7 +1818,7 @@ fn broadcast_report_lists_each_recipient_and_totals_them() {
     assert_eq!(
         lines[6],
         format!(
-            "Bulletin {}: 2 delivered, 1 store-and-forward, 1 unreachable, 2 refused.",
+            "Bulletin {}: 2 delivered, 1 through a mailbox server, 1 unreachable, 2 refused.",
             "b1".repeat(4)
         )
     );
@@ -2033,7 +2033,7 @@ mod dismiss_and_answer_line_tests {
                     DESTINATION,
                     ".bob / .review",
                     ".vault",
-                    "direct",
+                    "via direct",
                 ),
                 "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via direct).",
                 "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via direct).",
@@ -2049,8 +2049,8 @@ mod dismiss_and_answer_line_tests {
                 };
                 (
                     own_reply_sent_line(&held, DESTINATION, ".bob / .review", ".vault", now),
-                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via store-and-forward). .bob / .review left 3h ago; held at the propagation node, delivered to the session that asked when it syncs. .mesh people list shows when it announces again.",
-                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (via store-and-forward). .bob / .review left 3h ago; held at the propagation node, delivered to the session that asked when it syncs. /mesh people list shows when it announces again.",
+                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (through a mailbox server). .bob / .review left 3h ago; held at the mailbox server, delivered to the session that asked when it syncs. .mesh people list shows when it is seen again.",
+                    "Sent abcdef01 to .bob / .review (1a2b3c4d) as a reply to .vault (through a mailbox server). .bob / .review left 3h ago; held at the mailbox server, delivered to the session that asked when it syncs. /mesh people list shows when it is seen again.",
                 )
             },
         ]
@@ -2094,7 +2094,7 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&report),
-            "Fetched from propagation node deadbeef: 1 listed, 1 wanted, 1 received, 0 delivered, 0 duplicates, 0 discarded, 1 deferred: the sender is not known yet; asked the mesh for its announce; the next sync delivers it once the announce arrives, or run .mesh messaging sync in a minute.\n`.mesh messaging help` says what the sync counts mean."
+            "Fetched from mailbox server deadbeef: 1 listed, 1 wanted, 1 received, 0 delivered, 0 duplicates, 0 discarded, 1 deferred: the sender is not known yet; asked the mesh to look for it; the next sync delivers it once the sender is seen, or run .mesh messaging sync in a minute.\n`.mesh messaging help` says what the sync counts mean."
         );
     }
 
@@ -2116,12 +2116,12 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&report),
-            "Fetched from propagation node deadbeef: 3 listed, 3 wanted, 3 received, 0 delivered, 0 duplicates, 0 discarded, 3 deferred: for 1 of 3, the sender is not known yet; asked the mesh for its announce; the next sync delivers it once the announce arrives, or run .mesh messaging sync in a minute.\n`.mesh messaging help` says what the sync counts mean."
+            "Fetched from mailbox server deadbeef: 3 listed, 3 wanted, 3 received, 0 delivered, 0 duplicates, 0 discarded, 3 deferred: for 1 of 3, the sender is not known yet; asked the mesh to look for it; the next sync delivers it once the sender is seen, or run .mesh messaging sync in a minute.\n`.mesh messaging help` says what the sync counts mean."
         );
         report.deferred_after_ask = 3;
         assert_eq!(
             render_sync(&report),
-            "Fetched from propagation node deadbeef: 3 listed, 3 wanted, 3 received, 0 delivered, 0 duplicates, 0 discarded, 3 deferred: the sender is not known yet; asked the mesh for its announce; the next sync delivers them once the announces arrive, or run .mesh messaging sync in a minute.\n`.mesh messaging help` says what the sync counts mean."
+            "Fetched from mailbox server deadbeef: 3 listed, 3 wanted, 3 received, 0 delivered, 0 duplicates, 0 discarded, 3 deferred: the sender is not known yet; asked the mesh to look for it; the next sync delivers them once the senders are seen, or run .mesh messaging sync in a minute.\n`.mesh messaging help` says what the sync counts mean."
         );
     }
 
@@ -2145,7 +2145,7 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&report),
-            "Fetched from propagation node deadbeef: 2 listed, 2 wanted, 2 received, 1 delivered, 0 duplicates, 0 discarded, 0 deferred. 1 left on the propagation node for another session.\n`.mesh messaging help` says what the sync counts mean."
+            "Fetched from mailbox server deadbeef: 2 listed, 2 wanted, 2 received, 1 delivered, 0 duplicates, 0 discarded, 0 deferred. 1 left on the mailbox server for another of your sessions.\n`.mesh messaging help` says what the sync counts mean."
         );
         let not_asked_again = FetchReport {
             wanted: 0,
@@ -2156,7 +2156,7 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&not_asked_again),
-            "Nothing new held for you at propagation node deadbeef: 2 listed, 1 already processed, 1 left on the propagation node for another session."
+            "Nothing new held for you at mailbox server deadbeef: 2 listed, 1 already processed, 1 left on the mailbox server for another of your sessions."
         );
         let only_left = FetchReport {
             listed: 1,
@@ -2164,7 +2164,7 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&only_left),
-            "Nothing new held for you at propagation node deadbeef: 1 listed, 1 left on the propagation node for another session."
+            "Nothing new held for you at mailbox server deadbeef: 1 listed, 1 left on the mailbox server for another of your sessions."
         );
         let none_served = FetchReport {
             listed: 3,
@@ -2173,7 +2173,7 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&none_served),
-            "Propagation node deadbeef lists 3 messages for you and 2 were asked for, but none were served; run .mesh messaging sync again or check its logs. 1 left on the propagation node for another session."
+            "Mailbox server deadbeef lists 3 messages for you and 2 were asked for, but none were served; run .mesh messaging sync again or check its logs. 1 left on the mailbox server for another of your sessions."
         );
     }
 
@@ -2195,7 +2195,7 @@ mod sync_ask_line_tests {
         };
         assert_eq!(
             render_sync(&report),
-            "Fetched from propagation node deadbeef: 1 listed, 1 wanted, 1 received, 0 delivered, 1 presence, 0 duplicates, 0 discarded, 0 deferred.\n`.mesh messaging help` says what the sync counts mean."
+            "Fetched from mailbox server deadbeef: 1 listed, 1 wanted, 1 received, 0 delivered, 1 presence, 0 duplicates, 0 discarded, 0 deferred.\n`.mesh messaging help` says what the sync counts mean."
         );
     }
 }
@@ -2236,7 +2236,7 @@ mod broadcast_row_tests {
         assert_eq!(
             text,
             format!(
-                "  Ann / laptop (abababab): refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)\n  Ann / laptop (abababab): no answer: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session).\nBulletin b1b1b1b1: 0 delivered, 0 store-and-forward, 0 unreachable, 2 refused."
+                "  Ann / laptop (abababab): refused the request: it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session). (You do trust them.)\n  Ann / laptop (abababab): no answer: most likely it has not trusted this session ({own}). Its user can run .mesh access trust session {own} (or .mesh access unblock session {own} if they blocked this session).\nBulletin b1b1b1b1: 0 delivered, 0 through a mailbox server, 0 unreachable, 2 refused."
             )
         );
     }
@@ -2276,7 +2276,7 @@ mod broadcast_row_tests {
         .plain();
 
         let expected = format!(
-            "  cdcdcdcd / aaaaaaaa: delivered\n  cdcdcdcd / bbbbbbbb: throttled, not stored: refused it: busy. Try again in a minute.\n  cdcdcdcd / cccccccc: not stored: The message could not be sent: slow. Try again in a minute\nBulletin {}: 1 delivered, 0 store-and-forward, 0 unreachable, 0 refused, 1 throttled, 1 to retry.",
+            "  cdcdcdcd / aaaaaaaa: delivered\n  cdcdcdcd / bbbbbbbb: throttled, not stored: refused it: busy. Try again in a minute.\n  cdcdcdcd / cccccccc: not stored: The message could not be sent: slow. Try again in a minute\nBulletin {}: 1 delivered, 0 through a mailbox server, 0 unreachable, 0 refused, 1 throttled, 1 to retry.",
             short(&"b1".repeat(16))
         );
         assert_eq!(text, expected);
@@ -2327,7 +2327,7 @@ mod broadcast_row_tests {
 
         assert_eq!(
             text,
-            "  Ann / laptop (abababab): unreachable: could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.\n  Ann / laptop (abababab): refused: Session abababababababababababababababab and this Coyote speak incompatible mesh protocol versions: version 9 was refused by the side that supports 1..=2. One of the two needs upgrading before they can talk; `.mesh people list` names which.\n  Ann / laptop (abababab): unreachable: Session efefefefefefefefefefefefefefefef could not be reached: you asked the network for a route to it and got no answer within 5 s (a relay that restarted has no path to it until it announces again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a propagation node can hold a message for it only once its announce has brought the key. Try again after it announces; `.mesh people list` shows when it was last heard.\n  Ann / laptop (abababab): unreachable: That session is unreachable and no propagation node is known yet to hold the message for it. Run `.mesh people list` to see the sessions you have heard.\nBulletin b1b1b1b1: 0 delivered, 0 store-and-forward, 3 unreachable, 1 refused."
+            "  Ann / laptop (abababab): unreachable: could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen.\n  Ann / laptop (abababab): refused: Session abababababababababababababababab and this Coyote speak incompatible mesh protocol versions: version 9 was refused by the side that supports 1..=2. One of the two needs upgrading before they can talk; `.mesh people list` names which.\n  Ann / laptop (abababab): unreachable: Session efefefefefefefefefefefefefefefef could not be reached: no answer came within 5 s while looking for it (a relay that restarted cannot reach it until it is seen again). It may be offline or on a network you cannot reach. Nothing was queued for it: you hold no key for that session yet, and a mailbox server can hold a message for it only once the session has been seen online, which brings its key. Try again after it is seen online; `.mesh people list` shows when it was last seen.\n  Ann / laptop (abababab): unreachable: That session is unreachable and no mailbox server is known yet to hold the message for it. Run `.mesh people list` to list the sessions you have seen.\nBulletin b1b1b1b1: 0 delivered, 0 through a mailbox server, 3 unreachable, 1 refused."
         );
     }
 }

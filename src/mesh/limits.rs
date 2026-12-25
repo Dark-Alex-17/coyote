@@ -844,10 +844,9 @@ mod tests {
     }
 
     /// The pre-ack look counts the sender's own runs against the configured concurrency:
-    /// under a concurrency of two, one run in flight still admits, two
-    /// refuse; another identity's runs never count. When the slot and a ceiling are both
-    /// spent the slot is named first, as `try_reserve` would, and the ceiling shows once
-    /// a run ends.
+    /// under a concurrency of two, one run in flight still admits, two refuse; another
+    /// identity's runs never count. When the slot and a ceiling are both spent the slot
+    /// is named first, as `try_reserve` would, and the ceiling shows once a run ends.
     #[test]
     fn check_run_admissible_counts_the_senders_runs_against_the_concurrency() {
         let limits = limits(PeerLimitConfig {
@@ -1038,10 +1037,10 @@ mod tests {
         assert!(limits.try_reserve("a", start).is_ok());
     }
 
-    /// `0` lifts one budget alone. With the token budget lifted, the second
-    /// message in an hour under `messages_per_hour: 1` is still rate limited; with the
-    /// concurrency budget lifted, a spent token window still refuses the next run before
-    /// the ack and at reservation; with the message budget lifted, a run in flight under
+    /// `0` lifts one budget alone. With the token budget lifted, the second message in an
+    /// hour under `messages_per_hour: 1` is still rate limited; with the concurrency
+    /// budget lifted, a spent token window still refuses the next run before the ack and
+    /// at reservation; with the message budget lifted, a run in flight under
     /// `concurrency: 1` still refuses the next run. Each refusal keeps its reason.
     #[test]
     fn a_zero_budget_lifts_only_its_own_ceiling() {

@@ -12,7 +12,7 @@ pub(super) async fn announce_destination(
     #[cfg(all(test, unix))]
     if FAIL_NEXT_ANNOUNCE_OF.lock().remove(hash) {
         bail!(
-            "The mesh announce for destination {} failed for the test",
+            "Telling the mesh that session address {} is online failed for the test",
             hash.to_hex_string()
         );
     }
@@ -37,7 +37,7 @@ pub(super) async fn announce_destination(
             return Ok(Instant::now());
         }
         Err(err) => bail!(
-            "Failed to build the mesh announce for destination {}: {err}",
+            "Failed to show session address {} online on the mesh: {err}",
             hash.to_hex_string()
         ),
     }
@@ -70,7 +70,6 @@ static DELAY_NEXT_ANNOUNCE_OF: std::sync::LazyLock<
     parking_lot::Mutex<HashMap<AddressHash, Duration>>,
 > = std::sync::LazyLock::new(Default::default);
 
-/// Makes the next announce of destination `hash` wait `delay` before it is built.
 #[cfg(all(test, unix))]
 pub(crate) fn delay_next_announce_of(hash: AddressHash, delay: Duration) {
     DELAY_NEXT_ANNOUNCE_OF.lock().insert(hash, delay);
@@ -693,7 +692,7 @@ mod tests {
         assert_eq!(
             err.to_string(),
             format!(
-                "Failed to build the mesh announce for destination {}: stamp unavailable",
+                "Failed to show session address {} online on the mesh: stamp unavailable",
                 hash.to_hex_string()
             )
         );

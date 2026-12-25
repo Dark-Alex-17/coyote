@@ -92,8 +92,6 @@ fn refusal_codes_round_trip_the_wire_and_reject_other_values() {
     );
 }
 
-/// A code reads by its integer value whatever width the decoder gave it; text that spells
-/// a code is still a body.
 #[test]
 fn refusal_codes_read_from_any_integer_width_but_not_from_text() {
     assert_eq!(
@@ -125,8 +123,6 @@ fn refusal_codes_read_from_any_integer_width_but_not_from_text() {
     );
 }
 
-/// Every refusal code has a next step, worded for the person reading it: plain ASCII,
-/// never the bare byte.
 #[test]
 fn every_refusal_code_has_a_next_step() {
     let codes = [
@@ -1211,8 +1207,6 @@ mod network {
         responder.stop().await;
     }
 
-    /// The handler sees the peer's identity only once the peer has proven it on the link;
-    /// before that the request reaches it anonymous.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn identity_reaches_the_handler_only_after_proof() {
         let recorder = Arc::new(Recorder::default());
@@ -3221,7 +3215,10 @@ mod network {
         assert_eq!(
             *logged.lock(),
             vec![
-                (id8.clone(), "refused: DefaultClosed (knocked)".to_string()),
+                (
+                    id8.clone(),
+                    "refused: DefaultClosed (filed as a request to be trusted)".to_string(),
+                ),
                 (id8, "refused: DestinationDenied".to_string()),
             ]
         );
@@ -3549,8 +3546,7 @@ mod network {
     /// received one second before that, is a presence collision for both halves: `NoAccess`, no
     /// knock, the one `error:` line, nothing marked. Received at the instant the row
     /// expires it is a presence for neither: served, no line, so nothing is remembered
-    /// and the request after it is served too. Neither branch splits into a refusal with
-    /// no line or a served request with an error line.
+    /// and the request after it is served too.
     #[tokio::test]
     async fn a_dispatched_requests_verdict_and_its_owner_line_see_the_same_peer_table_instant() {
         let holder_seen = t_epoch(2_000);
@@ -3976,7 +3972,7 @@ mod network {
         );
         assert_eq!(recorder.seen_count(), 0);
         assert_debug_logged(&format!(
-            "from {} on link {}: refused: DefaultClosed (knocked)",
+            "from {} on link {}: refused: DefaultClosed (filed as a request to be trusted)",
             &identity_hex(&requester)[..8],
             link_id.to_hex_string()
         ));
@@ -5062,7 +5058,7 @@ mod network {
         let text = format!("{err:#}");
         assert!(
             text.contains(&format!(
-                "The mesh announce for destination {} failed for the test",
+                "Telling the mesh that session address {} is online failed for the test",
                 hash.to_hex_string()
             )),
             "the refusal must be the announce's: {text}"
@@ -5167,7 +5163,7 @@ mod network {
         assert!(
             debug_snapshot()
                 .iter()
-                .any(|m| m.contains("refused: DefaultClosed (knocked)"))
+                .any(|m| m.contains("refused: DefaultClosed (filed as a request to be trusted)"))
                 && debug_snapshot()
                     .iter()
                     .any(|m| m.contains("refused: DestinationDenied")),
@@ -5416,8 +5412,10 @@ mod network {
             0,
             "a knock never enters the handler"
         );
-        let knocked_on =
-            link_in_refusal_log(&b_identity_hex[..8], "refused: DefaultClosed (knocked)");
+        let knocked_on = link_in_refusal_log(
+            &b_identity_hex[..8],
+            "refused: DefaultClosed (filed as a request to be trusted)",
+        );
         assert_debug_logged(&format!(
             "Mesh knock from {} for destination {} on link {} via",
             &b_identity_hex[..8],
@@ -5938,8 +5936,7 @@ mod network {
     /// Under `mesh.collision_protection: true` node A hears B, trusted for all
     /// destinations, announce the instance a trust record binds to another identity:
     /// A serves B's requests by the origin verdict, refused by identity changed, yet
-    /// A's own `/status` request to B still goes out, judged by the grant alone (the gate
-    /// `mesh__peers with_status: true`, `send_peer` and every trust label use). Sending
+    /// A's own `/status` request to B still goes out, judged by the grant alone. Sending
     /// marks nothing further and earns the owner no second line.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_colliding_identity_the_node_refuses_to_serve_is_still_one_it_sends_to() {
@@ -6915,7 +6912,7 @@ mod network {
         let Err(RequestError::LinkNotOpened(reason)) = opened else {
             panic!("expected LinkNotOpened for a destination without a path");
         };
-        assert_eq!(reason, format!("no known path to destination {ghost_hex}"));
+        assert_eq!(reason, format!("session {ghost_hex} is not reachable"));
         assert!(
             waited < Duration::from_millis(500),
             "a link whose path was already asked for does not wait: {waited:?}"
@@ -6947,7 +6944,7 @@ mod network {
         let Err(RequestError::LinkNotOpened(reason)) = opened else {
             panic!("expected LinkNotOpened for a destination without a path");
         };
-        assert_eq!(reason, format!("no known path to destination {ghost_hex}"));
+        assert_eq!(reason, format!("session {ghost_hex} is not reachable"));
         assert!(
             waited < Duration::from_millis(500),
             "a spent deadline does not wait: {waited:?}"

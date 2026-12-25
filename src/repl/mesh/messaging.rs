@@ -1,6 +1,6 @@
 use super::*;
 
-pub(super) const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that has a known path right now. Sessions you have not trusted receive nothing.";
+pub(super) const BROADCAST_NOTICE: &str = "This sends a bulletin to every session you trust that is reachable right now. Sessions you have not trusted receive nothing.";
 pub(super) const MESSAGE_REFUSAL_TAIL: &str = "Nothing is sent to a session you do not trust.";
 const INBOX_CONTENT_MAX_CHARS: usize = 200;
 
@@ -243,7 +243,7 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
 
 /// What a purge would take: every non-directory entry under the root as a `/`-separated
 /// path relative to it, sorted, and the bytes of the regular files among them. A symlink
-/// is one entry of no bytes marked ` (link)`; its target is never read.
+/// is one entry of no bytes marked ` (symlink)`; its target is never read.
 #[derive(Default)]
 struct StagedWalk {
     paths: Vec<String>,
@@ -288,7 +288,7 @@ fn walk_staged(root: &Path, bound: usize) -> std::io::Result<StagedWalk> {
                 .collect();
             let shown = display_text(&relative.join("/"), WIRE_PATH_MAX_BYTES).unwrap_or_default();
             if meta.file_type().is_symlink() {
-                walk.paths.push(format!("{shown} (link)"));
+                walk.paths.push(format!("{shown} (symlink)"));
             } else {
                 if meta.is_file() {
                     walk.bytes += meta.len();
@@ -524,7 +524,7 @@ pub(super) async fn answer(
                 &runtime.part_limits(),
             )?;
             let outcome = runtime
-                .send_peer_lending_reference(destination, &out, first_contact)
+                .send_peer_lending_reference(destination, &out, first_contact, None)
                 .await
                 .map_err(|err| quoted_send_failure(err, &who))?;
             MeshOutput.say(own_reply_sent_line(
@@ -711,11 +711,11 @@ pub(super) fn thread_follow_up_line(
     now: SystemTime,
 ) -> NoticeText {
     let line = NoticeText::from_template(
-        "Sent {sent} to {name}{hash} in thread {thread} (via {via}); its reply lands in that thread, and `.mesh messaging inbox` shows it.",
+        "Sent {sent} to {name}{hash} in thread {thread} ({route}); its reply lands in that thread, and `.mesh messaging inbox` shows it.",
         &[
             ("sent", short(&outcome.id)),
             ("hash", &hash_after(name, destination)),
-            ("via", via_text(outcome.via)),
+            ("route", &route_text(outcome.via)),
         ],
         &[("name", name), ("thread", short(thread))],
     );
@@ -738,7 +738,7 @@ fn own_reply_sent_line(
     id: &str,
     now: SystemTime,
 ) -> NoticeText {
-    let line = reply_sent_line(&outcome.id, destination, name, id, via_text(outcome.via));
+    let line = reply_sent_line(&outcome.id, destination, name, id, &route_text(outcome.via));
     match outcome.departed {
         Some(departed) => line.frame(" ").peer(name).frame(format!(
             "{}{HELD_REPLY_FOR_DEPARTED}. {SEE_WHEN_IT_IS_BACK}",
@@ -760,14 +760,14 @@ pub(super) fn reply_sent_line(
     destination: &str,
     name: &str,
     id: &str,
-    via: &str,
+    route: &str,
 ) -> NoticeText {
     NoticeText::from_template(
-        "Sent {sent} to {name}{hash} as a reply to {id} (via {via}).",
+        "Sent {sent} to {name}{hash} as a reply to {id} ({route}).",
         &[
             ("sent", short(sent)),
             ("hash", &hash_after(name, destination)),
-            ("via", via),
+            ("route", route),
         ],
         &[("name", name), ("id", short(id))],
     )
@@ -1233,7 +1233,7 @@ pub(super) fn sent_line(
         .peer(user)
         .frame(format!("{HELD_FOR_DEPARTED_END}. {SEE_WHEN_IT_IS_BACK}")),
         None => NoticeText::from_template(
-            "Sent {sent} to {name} ({hash}via {via}).",
+            "Sent {sent} to {name} ({hash}{route}).",
             &[
                 ("sent", short(&outcome.id)),
                 (
@@ -1244,7 +1244,7 @@ pub(super) fn sent_line(
                         format!("{}, ", short(destination))
                     },
                 ),
-                ("via", via_text(outcome.via)),
+                ("route", &route_text(outcome.via)),
             ],
             &[("name", name)],
         ),
@@ -1252,7 +1252,7 @@ pub(super) fn sent_line(
 }
 
 /// The next step after a message held for a peer that had gone.
-const SEE_WHEN_IT_IS_BACK: &str = ".mesh people list shows when it announces again.";
+const SEE_WHEN_IT_IS_BACK: &str = ".mesh people list shows when it is seen again.";
 
 /// The line `.mesh messaging send` shows before it asks to send, with the name the peer goes
 /// by here quoted as it stands.
@@ -1405,7 +1405,7 @@ pub(crate) fn attachment(
             NoticeText::default()
                 .frame(" lies outside ")
                 .peer(root.display().to_string())
-                .frame(" once its links are followed; nothing was sent."),
+                .frame(" once its symlinks are followed; nothing was sent."),
         ));
     };
     if !opened_the_judged_file(&metadata, &canonical) {
@@ -1437,7 +1437,7 @@ pub(crate) fn attachment(
             return Err(attach_path_error(
                 &shown,
                 NoticeText::default()
-                    .frame(" is a link to `")
+                    .frame(" is a symlink to `")
                     .peer(resolved.clone())
                     .frame("`, which the built-in deny does not name; attach `")
                     .peer(resolved)
@@ -1447,7 +1447,7 @@ pub(crate) fn attachment(
         (Some(BuiltinHit::UnresolvableLink), _) => {
             return Err(attach_path_error(
                 &shown,
-                " is reached through a link to nothing, so it cannot be sent; nothing was sent.",
+                " is reached through a symlink to nothing, so it cannot be sent; nothing was sent.",
             ));
         }
         (None, true) => {
@@ -1665,17 +1665,17 @@ pub(super) async fn sync(
     }
     if rounds > 1 && failed == rounds {
         bail!(
-            "None of your {rounds} configured propagation nodes could be synced from; each one's reason is above."
+            "None of your {rounds} configured mailbox servers could be synced from; each one's reason is above."
         );
     }
     Ok(())
 }
 
 pub(crate) const SYNC_PROGRESS_LINE: &str =
-    "Asking the nearest propagation node for held messages; Ctrl-C cancels...";
+    "Asking the nearest mailbox server for held messages; Ctrl-C cancels...";
 pub(crate) const SYNC_EACH_LEAD: &str = "Asking each of your ";
 pub(crate) const SYNC_EACH_TAIL: &str =
-    " configured propagation nodes for held messages; Ctrl-C cancels...";
+    " configured mailbox servers for held messages; Ctrl-C cancels...";
 
 /// What `.mesh messaging sync` prints for a fetch that ended: the report, or a notice for a fetch
 /// already running here or in another process. Every other failure, a propagation node
@@ -1714,7 +1714,7 @@ pub(super) fn render_sync(report: &FetchReport) -> String {
     }
     if report.wanted > 0 && report.received == 0 {
         let mut line = format!(
-            "Propagation node {node} lists {} for you and {} were asked for, but none were served; run .mesh messaging sync again or check its logs.",
+            "Mailbox server {node} lists {} for you and {} were asked for, but none were served; run .mesh messaging sync again or check its logs.",
             plural(report.listed, "message", "messages"),
             report.wanted
         );
@@ -1735,7 +1735,7 @@ pub(super) fn render_sync(report: &FetchReport) -> String {
         String::new()
     };
     let mut line = format!(
-        "Fetched from propagation node {node}: {} listed, {} wanted, {} received, {} delivered{presence}, {} duplicates, {} discarded, {} deferred",
+        "Fetched from mailbox server {node}: {} listed, {} wanted, {} received, {} delivered{presence}, {} duplicates, {} discarded, {} deferred",
         report.listed,
         report.wanted,
         report.received,
@@ -1757,11 +1757,11 @@ pub(super) fn render_sync(report: &FetchReport) -> String {
     format!("{line}\n{}", help_pointer("messaging", "the sync counts"))
 }
 
-pub(crate) const QUIET_SYNC_LEAD: &str = "Nothing new held for you at propagation node ";
+pub(crate) const QUIET_SYNC_LEAD: &str = "Nothing new held for you at mailbox server ";
 pub(crate) const QUIET_SYNC_LISTED: &str = " listed, ";
 pub(crate) const QUIET_SYNC_PROCESSED: &str = " already processed, ";
 pub(crate) const QUIET_SYNC_ALL_PROCESSED: &str = "all already processed.";
-pub(crate) const NOTHING_HELD_LEAD: &str = "Nothing held for you at propagation node ";
+pub(crate) const NOTHING_HELD_LEAD: &str = "Nothing held for you at mailbox server ";
 
 /// `never_shared_sentence` for a file to send: `--force` lifts the built-in deny, not
 /// this, and the outcome is a send that did not happen.
@@ -2017,7 +2017,10 @@ fn indented_rows(label: &str, text: &str, width: usize) -> Vec<String> {
 /// been shown before ends with ` . new`.
 fn inbox_header(row: &InboxRow) -> String {
     let message = &row.message;
-    let via = via_text(message.via);
+    let via = match message.via {
+        PeerVia::Direct => VIA_DIRECT.to_owned(),
+        PeerVia::StoreAndForward => format!("via {VIA_STORE_AND_FORWARD}"),
+    };
     let time = row.received.format("%H:%M UTC");
     let mut header = match &row.sender {
         InboxSender::Peer(name) => {
@@ -2424,7 +2427,7 @@ pub(super) fn render_broadcast(
     who: impl Fn(&str) -> String,
 ) -> NoticeText {
     if outcome.recipients.is_empty() {
-        return "No trusted session has a known path right now; nothing was sent. `.mesh people list` lists the sessions you have heard.".into();
+        return "No trusted session is reachable right now; nothing was sent. `.mesh people list` lists the sessions you have seen.".into();
     }
     let mut report = NoticeText::default();
     for recipient in &outcome.recipients {
@@ -2434,7 +2437,7 @@ pub(super) fn render_broadcast(
             .and_then(|(reason, lead)| session_tail(reason, &lead)?.strip_prefix(' '));
         let status = match &recipient.outcome {
             RecipientOutcome::Delivered => NoticeText::from("delivered"),
-            RecipientOutcome::StoreAndForward => NoticeText::from("store-and-forward"),
+            RecipientOutcome::StoreAndForward => NoticeText::from("through a mailbox server"),
             RecipientOutcome::Unreachable { reason } => {
                 NoticeText::from(format!("unreachable: {}", after_lead.unwrap_or(reason)))
             }
@@ -2470,7 +2473,7 @@ pub(super) fn render_broadcast(
         later.push_str(&format!(", {} to retry", tally.retry_later));
     }
     report.frame(format!(
-        "Bulletin {}: {} delivered, {} store-and-forward, {} unreachable, {} refused{later}.",
+        "Bulletin {}: {} delivered, {} through a mailbox server, {} unreachable, {} refused{later}.",
         short(&outcome.id),
         tally.delivered,
         tally.stored,

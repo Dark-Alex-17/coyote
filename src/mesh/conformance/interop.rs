@@ -2549,7 +2549,7 @@ async fn a_propagation_node_demanding_a_raised_stamp_cost_still_takes_our_messag
 /// What a `local` row's `Disconnected` carries once rnsd drops the socket. `node.rs`
 /// renders it from the client's `PeerClosed` reason; a drift there fails this suite
 /// rather than passing it quietly.
-const RNSD_DROP_REASON: &str = "rnsd closed the socket";
+const RNSD_DROP_REASON: &str = "the mesh service closed the connection";
 /// The other reason a dying rnsd leaves: it shuts each client socket down and closes it
 /// (RNS/Interfaces/LocalInterface.py:300-317), and a close with bytes it has not read
 /// yet resets the connection instead.
@@ -2664,7 +2664,7 @@ async fn two_local_clients_of_one_rnsd_knock_through_it_and_follow_it_down_and_b
         wait_for_state(&node.runtime, 0, what, killed + RNSD_LOST_DEADLINE, lost).await;
         let state = node.runtime.interface_states()[0].state.to_string();
         assert!(
-            state == "lost, retrying: rnsd closed the socket"
+            state == "lost, retrying: the mesh service closed the connection"
                 || state == "lost, retrying: the connection was reset",
             "{state}"
         );

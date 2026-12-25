@@ -1,9 +1,9 @@
 use super::*;
 
 pub(super) const KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked or to a user you blocked; `.mesh access unblock session <who>` or `.mesh access trust session <who>` lifts the one, `.mesh access unblock user <who>` the other.";
-pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not heard; `.mesh access unblock session <who>` lifts the block.";
+pub(super) const UNHEARD_KNOCK_REFUSAL_TAIL: &str = "No request to be trusted is sent to a session you blocked, and the mesh is not asked about one you have not seen; `.mesh access unblock session <who>` lifts the block.";
 
-pub(super) const TRUST_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not heard; run `.mesh access unblock session <who>`, then `.mesh access trust session <who>` again.";
+pub(super) const TRUST_REFUSAL_TAIL: &str = "You are not asking the mesh about a session you blocked and have not seen; run `.mesh access unblock session <who>`, then `.mesh access trust session <who>` again.";
 
 const OWN_IDENTITY_TRUSTED: &str =
     "This is you: your other sessions on this config dir can now message this one.";
@@ -121,7 +121,7 @@ pub(crate) const ASKING_LEAD: &str = "Asking ";
 pub(crate) const KNOCK_PROGRESS_TAIL: &str = " to trust you; Ctrl-C cancels...";
 /// Follows `unreachable_head` and the left-the-mesh hint when `.mesh access ask` finds no
 /// route.
-pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a propagation node only after the session's announce has been heard. `.mesh people list` shows when it was last heard.";
+pub(crate) const KNOCK_UNREACHABLE_TAIL: &str = "Try again in a minute; nothing was queued for it, because a request to be trusted can be held on a mailbox server only after the session has been seen online. `.mesh people list` shows when it was last seen.";
 
 /// The line `.mesh access ask` shows before it asks to send, naming the session as
 /// `.mesh messaging send` does. The name and the intro the human typed are quoted as they
@@ -146,7 +146,7 @@ pub(super) fn knock_confirmation(
         ))
         .then(intro_label)
         .frame(format!(
-            "; if the session is unreachable the request is held on a propagation node. {KNOCK_PREVIEW_FIRST_CONTACT}"
+            "; if the session is not reachable the request is held on a mailbox server. {KNOCK_PREVIEW_FIRST_CONTACT}"
         ))
 }
 
@@ -168,7 +168,8 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
         KnockOutcome {
             via: KnockVia::StoreAndForward,
             ..
-        } => " via store-and-forward; a propagation node holds the request until the session fetches it.".to_string(),
+        } => " through a mailbox server, which holds the request until the session fetches it."
+            .to_string(),
     };
     NoticeText::default()
         .frame(KNOCK_REPORT_LEAD)
@@ -178,7 +179,7 @@ fn knock_report(who: &str, outcome: &KnockOutcome) -> NoticeText {
 
 pub(crate) const KNOCK_REPORT_LEAD: &str = "Asked ";
 pub(crate) const KNOCK_REPORT_TRUST: &str = " to trust you";
-pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the link, so a propagation node holds the request until the session fetches it. ";
+pub(crate) const KNOCK_STORED_AFTER_SILENCE: &str = "; no answer over the connection, so a mailbox server holds the request until the session fetches it. ";
 
 pub(super) async fn trust(
     ctx: &RequestContext,
@@ -264,7 +265,7 @@ pub(super) async fn trust(
             }
             let mut preview = via_session_clause(&namer, &identity, via.as_deref());
             preview.push_str(&format!(
-                "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is heard under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
+                "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is seen under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
             ));
             let refused = store.denied_destinations_of(mesh, &identity)?.len();
             if refused > 0 {
@@ -336,7 +337,7 @@ fn prune(
     }
     if stale.is_empty() {
         out_text(&format!(
-            "No trusted session has gone unheard for {threshold_text}; nothing to drop."
+            "No trusted session has gone unseen for {threshold_text}; nothing to drop."
         ));
         return Ok(());
     }
@@ -353,7 +354,7 @@ fn prune(
     };
     if expected.is_none() {
         let mut lines = vec![format!(
-            "Trusted sessions not heard from in the last {threshold_text}:"
+            "Trusted sessions not seen in the last {threshold_text}:"
         )];
         let mut key_changed = 0;
         for hash in &stale {
@@ -369,7 +370,7 @@ fn prune(
                     if let Some(change) = &record.key_changed {
                         key_changed += 1;
                         who.push_str(&format!(
-                            " key changed: heard under user {} {}",
+                            " key changed: seen under user {} {}",
                             short(&change.seen_identity),
                             age_text(now, change.at)
                         ));
@@ -1163,7 +1164,7 @@ fn unblocked_standing(namer: &Namer, destination: &str, served_by: &ServedBy) ->
             format!("nothing is trusted: .mesh access trust session {destination} trusts it again.")
         }
         ServedBy::Unresolved => format!(
-            "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {destination} does."
+            "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {destination} does."
         ),
     }
 }

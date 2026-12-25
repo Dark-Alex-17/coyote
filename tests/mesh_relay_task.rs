@@ -319,7 +319,7 @@ fn a_stopped_task_whose_rnsd_outlived_it_is_started_only_after_that_rnsd_is_ende
     );
     assert_eq!(rnsd_outcome(&run).0, "rnsd processes: 900", "{out}");
     assert!(
-        run.stdout.contains("Ended an rnsd left running on "),
+        run.stdout.contains("Ended a mesh service left running on "),
         "{out}"
     );
 }
@@ -475,7 +475,7 @@ fn a_running_task_is_restarted_once_after_the_relay_stanza_was_added() {
     assert_eq!(run.call_count("Wait-Ready"), 1, "{out}");
     assert!(
         run.stdout
-            .contains("Restarting 'Coyote rnsd' so it dials the new [[Team Relay]]..."),
+            .contains("Restarting 'Coyote rnsd' so it connects to the new [[Team Relay]]..."),
         "{out}"
     );
     assert!(!run.stdout.contains("not restarted"), "{out}");
@@ -522,21 +522,22 @@ fn a_relay_restart_whose_old_rnsd_keeps_the_port_says_so_and_claims_no_restart()
     assert_eq!(run.call_count("Wait-Ready"), 0, "{out}");
     assert!(run.call_count("Test-LoopbackPort") >= 1, "{out}");
     assert!(
-        run.stdout.contains("rnsd is still running from before")
-            && run.stdout.contains("End that rnsd and the processes under it with: taskkill.exe /PID (Get-NetTCPConnection -LocalPort 4242 -State Listen).OwningProcess /T /F")
+        run.stdout.contains("The mesh service is still running from before")
+            && run.stdout.contains("End that mesh service and the processes under it with: taskkill.exe /PID (Get-NetTCPConnection -LocalPort 4242 -State Listen).OwningProcess /T /F")
             && run.stdout.contains("then run: Start-ScheduledTask -TaskName 'Coyote rnsd'"),
         "{out}"
     );
     assert!(!run.stdout.contains("restarted"), "{out}");
     assert!(
-        run.stdout.contains("Restart rnsd so it dials the relay: "),
+        run.stdout
+            .contains("Restart the mesh service so it connects to the relay: "),
         "{out}"
     );
 }
 
 /// A changed action and a changed trigger are both stored with one full
 /// `Set-ScheduledTask`, the running instance is left alone and the restart pair is
-/// printed. The trigger case is what an action-only compare could not see.
+/// printed.
 #[test]
 fn a_running_task_whose_action_or_trigger_differs_is_rewritten_in_full_and_only_told_how_to_restart()
  {

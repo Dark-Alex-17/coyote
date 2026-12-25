@@ -40,7 +40,7 @@ pub const DEFAULT_LOCAL_RNSD_PORT: u16 = 37428;
 pub const DEFAULT_LOCAL_RNSD_INSTANCE: &str = "default";
 /// The refusal for a blank `mesh.rnsd.instance`.
 pub(crate) const LOCAL_EMPTY_INSTANCE: &str =
-    "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default";
+    "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default";
 /// The refusal for `mesh.rnsd.port: 0`.
 pub(crate) const RNSD_PORT_ZERO: &str = "mesh.rnsd.port 0 is out of range; use 1-65535";
 /// Width of the label column in the `mesh:` section of `.info`: the longest key,
@@ -461,7 +461,7 @@ impl MeshConfig {
         for (i, hash) in self.propagation_nodes.iter().enumerate() {
             if hash.len() != 32 || !hash.bytes().all(|byte| byte.is_ascii_hexdigit()) {
                 bail!(
-                    "mesh.propagation_nodes[{i}] is '{hash}', which is not a propagation node hash; use the 32 hex characters of the node's destination hash, as .mesh config show lists them"
+                    "mesh.propagation_nodes[{i}] is '{hash}', which is not a mailbox server address; use the 32 hex characters of the server's full address, as .mesh config show lists them"
                 );
             }
         }
@@ -817,7 +817,7 @@ mod tests {
         );
         assert_eq!(
             refusal("mesh: {enabled: true, rnsd: {instance: '  '}}\n"),
-            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default"
+            "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default"
         );
     }
 
@@ -1245,7 +1245,7 @@ mod tests {
             assert_eq!(
                 err,
                 format!(
-                    "mesh.propagation_nodes[2] is '{bad}', which is not a propagation node hash; use the 32 hex characters of the node's destination hash, as .mesh config show lists them"
+                    "mesh.propagation_nodes[2] is '{bad}', which is not a mailbox server address; use the 32 hex characters of the server's full address, as .mesh config show lists them"
                 )
             );
         }

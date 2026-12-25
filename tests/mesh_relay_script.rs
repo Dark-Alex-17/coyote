@@ -773,8 +773,8 @@ fn a_config_rnsd_reads_as_the_same_listener_and_transport_serves_coyote() {
     relay_rows("a_config_rnsd_reads_as_the_same_listener_and_transport_serves_coyote");
 }
 
-/// A config that serves Coyote proceeds as before, and still counts the public hosts it
-/// dials, in the singular for one; with none, the note is not printed.
+/// A config that serves Coyote proceeds, and still counts the public hosts it dials, in
+/// the singular for one; with none, the note is not printed.
 #[test]
 fn a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials() {
     relay_rows("a_config_that_serves_coyote_proceeds_and_counts_the_public_nodes_it_dials");
@@ -958,7 +958,7 @@ fn relay_on_the_scripts_own_config_kickstarts_the_agent_or_says_how_to_restart()
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
     assert!(
         out.contains(&format!(
-            "Added [[Team Relay]] -> 10.0.0.9:4244 to {}. Restart rnsd so it dials the relay: launchctl kickstart -k gui/{uid}/com.coyote.rnsd",
+            "Added [[Team Relay]] -> 10.0.0.9:4244 to {}. Restart the mesh service so it connects to the relay: launchctl kickstart -k gui/{uid}/com.coyote.rnsd",
             config.display()
         )),
         "{out}"
@@ -1407,7 +1407,7 @@ fn exit_3_names_the_port_and_the_journal_when_the_listener_never_comes_up() {
     assert!(out.contains("Enabled and started coyote-rnsd"), "{out}");
     for needle in [
         &format!(
-            "The service starts rnsd with --config {}/.reticulum, so it read {}",
+            "The mesh service runs with --config {}/.reticulum, so it read {}",
             home.path().display(),
             home.reticulum_config().display()
         ),
@@ -1470,7 +1470,7 @@ fn an_unchanged_service_is_left_alone_a_changed_unit_is_restarted_and_a_squatter
     assert!(
         out.contains(&format!("Wrote {}", unit.display()))
             && out.contains("Enabled and started coyote-rnsd")
-            && out.contains("rnsd is listening on 127.0.0.1:4242"),
+            && out.contains("The mesh service is listening on 127.0.0.1:4242"),
         "{out}"
     );
     assert!(
@@ -1670,7 +1670,7 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
         &format!("Wrote {}", plist.display()),
         "Bootstrapped com.coyote.rnsd",
         "Logs:",
-        "rnsd is listening on 127.0.0.1:4242",
+        "The mesh service is listening on 127.0.0.1:4242",
     ] {
         assert!(out.contains(needle), "{needle:?} missing:\n{out}");
     }
@@ -1728,7 +1728,7 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
         )) && out.contains("com.coyote.rnsd is already loaded; not restarted"),
         "{out}"
     );
-    assert!(!out.contains("Restarting the rnsd agent"), "{out}");
+    assert!(!out.contains("Restarting the mesh service agent"), "{out}");
     assert!(
         !out.contains(FIREWALL_POINTER),
         "an already loaded agent earns no firewall pointer:\n{out}"
@@ -1754,9 +1754,9 @@ fn a_darwin_real_run_bootstraps_once_and_reloads_a_changed_plist_after_launchd_u
         .env("PATH", tools.path()));
     assert_eq!(code, 0, "stdout:\n{out}\nstderr:\n{err}");
     for needle in [
-        "Restarting the rnsd agent so the new plist takes effect (launchctl bootout, then bootstrap)...",
+        "Restarting the mesh service agent so the new plist takes effect (launchctl bootout, then bootstrap)...",
         "Bootstrapped com.coyote.rnsd",
-        "rnsd is listening on 127.0.0.1:4242",
+        "The mesh service is listening on 127.0.0.1:4242",
     ] {
         assert!(out.contains(needle), "{needle:?} missing:\n{out}");
     }
@@ -2386,13 +2386,13 @@ fn the_readiness_failure_names_the_config_dir_and_the_log_tail() {
     assert_eq!(code, 3, "stdout:\n{out}\nstderr:\n{err}");
     for needle in [
         &format!(
-            "The service starts rnsd with --config {}/.reticulum, so it read {}",
+            "The mesh service runs with --config {}/.reticulum, so it read {}",
             home.path().display(),
             home.reticulum_config().display()
         ),
         &format!("Last 10 lines of {}:", daemon_log.display()),
         "log line 12\n",
-        "The daemon reported: [2026-10-12 10:00:00] [Verbose] Configuration loaded from /somewhere/else/config",
+        "The mesh service reported: [2026-10-12 10:00:00] [Verbose] Configuration loaded from /somewhere/else/config",
         FIREWALL_POINTER,
     ] {
         assert!(out.contains(needle), "{needle:?} missing:\n{out}");
@@ -2539,12 +2539,12 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     );
 
     let diagnostics = out
-        .find("[coyote-mesh] Diagnostics: 'rnstatus' attaches to the shared instance and lists its interfaces\n")
+        .find("[coyote-mesh] Diagnostics: 'rnstatus' shows the mesh service and what it is connected to\n")
         .unwrap_or_else(|| panic!("the plan lacks the rnstatus diagnostics line:\n{out}"));
     let tail = &out[diagnostics..];
     let after_diagnostics = &tail[tail.find('\n').unwrap() + 1..];
     assert!(
-        after_diagnostics.starts_with("[coyote-mesh] Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port).\n[coyote-mesh] Next: start coyote and run `.mesh on`\n"),
+        after_diagnostics.starts_with("[coyote-mesh] Matching coyote config: nothing to add; Coyote uses this mesh service by default (set mesh.rnsd only for a non-default mesh service or port).\n[coyote-mesh] Next: start coyote and run `.mesh on`\n"),
         "the diagnostics line is not followed by the nothing-to-add line and the Next line:\n{after_diagnostics}"
     );
     assert!(

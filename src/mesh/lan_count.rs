@@ -222,7 +222,10 @@ fn resolve_target(
     abstract_sockets: bool,
 ) -> Result<(RpcEndpoint, RpcKey), String> {
     if !dir.is_dir() {
-        return Err(format!("no rnsd config directory at {}", dir.display()));
+        return Err(format!(
+            "no mesh service config directory at {}",
+            dir.display()
+        ));
     }
     let config = dir.join("config");
     let settings = fs::read_to_string(&config)
@@ -384,10 +387,9 @@ impl RnsdLanReader {
     /// The summed count of rnsd's AutoInterfaces, `None` when rnsd runs none, so it has
     /// no LAN to count, and whether a TCP client interface is online. A dial rnsd refuses
     /// because its listener is not bound yet, a timeout or a dropped connection is tried
-    /// again `RPC_ATTEMPTS` times in all before
-    /// this read is `Unknown` with no relay online; a key rnsd refuses, or a config that
-    /// names none, makes every read of the run read so without a call, and is told once
-    /// at debug.
+    /// again `RPC_ATTEMPTS` times in all before this read is `Unknown` with no relay
+    /// online; a key rnsd refuses, or a config that names none, makes every read of the
+    /// run read so without a call, and is told once at debug.
     pub(crate) async fn read(&self) -> RnsdReading {
         self.read_with(ReadEffort::Patient).await
     }
@@ -478,7 +480,7 @@ impl RnsdLanReader {
         };
         if refuses_for_the_run(&err) {
             tell_unavailable(&format!(
-                "{err} at the rnsd configured in {}",
+                "{err} at the mesh service configured in {}",
                 dir.display()
             ));
             *target = RpcTarget::Unavailable;
@@ -500,7 +502,7 @@ impl RnsdLanReader {
         }
         let dir = self.locator.config_dir();
         let resolved = dir
-            .ok_or_else(|| "no home directory to look for rnsd's config in".to_string())
+            .ok_or_else(|| "no home directory to look for the mesh service's config in".to_string())
             .and_then(|dir| {
                 let abstract_sockets = cfg!(any(target_os = "linux", target_os = "android"));
                 resolve_target(&dir, &self.instance, abstract_sockets)

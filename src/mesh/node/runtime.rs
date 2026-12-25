@@ -227,7 +227,8 @@ struct CurrentIds {
 pub(crate) enum AskPolicy {
     /// A model's tool call: the network is asked only when
     /// `TrustStore::may_be_asked_for` allows it, meaning a grant could cover the
-    /// destination, so a model cannot send path requests at will.
+    /// destination, or, through `MeshRuntime::ask_refusal`, when it is one of your own
+    /// running sessions, so a model cannot send path requests at will.
     ModelCalled,
     /// A command the user typed: the network is asked unless the trust list denies the
     /// destination outright, whatever identity answers for it.
@@ -542,7 +543,7 @@ impl MeshRuntime {
             Err(err) => {
                 abandon_start(transport, joined, Some(&request_handler)).await;
                 return Err(err.context(format!(
-                    "The mesh session's destination could not be registered within {}s",
+                    "The mesh session's address could not be registered within {}s",
                     SHUTDOWN_GRACE.as_secs()
                 )));
             }
@@ -564,7 +565,7 @@ impl MeshRuntime {
                 Err(_) => {
                     abandon_start(transport, joined, Some(&request_handler)).await;
                     bail!(
-                        "The mesh session's first announce for destination {} was not sent within {}s",
+                        "The mesh session did not show session address {} online within {}s",
                         hash.to_hex_string(),
                         ANNOUNCE_STAMP_GRACE.as_secs()
                     );
@@ -829,9 +830,24 @@ impl MeshRuntime {
         if let Some(record) = self.listed_peer(destination) {
             return Ok(Some(record));
         }
-        match policy.ask_refusal(&self.trust(), destination) {
+        match self.ask_refusal(policy, destination) {
             Some(refusal) => Err(RowRefusal::Unasked(refusal)),
             None => Ok(None),
+        }
+    }
+
+    /// `AskPolicy::ask_refusal`, except that a model may also ask for one of your own
+    /// sessions the registry lists as running: that set is bounded, so the self-trust
+    /// seed still cannot send path requests for arbitrary destinations.
+    pub(crate) fn ask_refusal(&self, policy: AskPolicy, destination: &str) -> Option<AskRefusal> {
+        match policy.ask_refusal(&self.trust(), destination) {
+            Some(AskRefusal::NoGrant)
+                if policy == AskPolicy::ModelCalled
+                    && self.own_sessions().contains_key(destination) =>
+            {
+                None
+            }
+            refusal => refusal,
         }
     }
 
@@ -1145,13 +1161,14 @@ impl MeshRuntime {
     /// attached: a file carried by reference is first lent to the peer as a one-off grant
     /// under the message's id, so the peer may fetch it once within the default TTL. A
     /// send that then fails takes the grant back: the peer never heard of the file. A
-    /// message with no reference part is sent as it is. `first_contact` is passed on to
-    /// `send_peer_foreground`.
+    /// message with no reference part is sent as it is. `first_contact` and
+    /// `proven_identity` are passed on to `send_peer_foreground`.
     pub(crate) async fn send_peer_lending_reference(
         &self,
         destination_hex: &str,
         message: &OutboundPeer,
         first_contact: bool,
+        proven_identity: Option<&str>,
     ) -> Result<SendOutcome> {
         let references: Vec<String> = message
             .parts
@@ -1175,7 +1192,7 @@ impl MeshRuntime {
             )?;
         }
         match self
-            .send_peer_foreground(destination_hex, message, first_contact)
+            .send_peer_foreground(destination_hex, message, first_contact, proven_identity)
             .await
         {
             Ok(outcome) => Ok(outcome),
@@ -1200,9 +1217,7 @@ impl MeshRuntime {
     }
 
     /// Human labels of the connected interfaces, in config order. A pending interface
-    /// joins the list when the interface watcher sees it come up; `mesh.started` fired once
-    /// at install with the kinds connected then and nothing refires on a later connect,
-    /// so a hook consumer learns of it only through `.mesh config show`.
+    /// joins the list when the interface watcher sees it come up.
     #[cfg(all(test, unix))]
     pub(crate) fn interfaces(&self) -> Vec<String> {
         self.connected_interfaces()
@@ -1671,7 +1686,7 @@ impl MeshRuntime {
             .iter()
             .any(|hash| hash.to_hex_string().eq_ignore_ascii_case(node_hex));
         format!(
-            "propagation node {}{}",
+            "mailbox server {}{}",
             short(node_hex),
             if configured { " (configured)" } else { "" }
         )
@@ -2117,7 +2132,7 @@ impl MeshRuntime {
             .await
             .map_err(|_| {
                 anyhow!(
-                    "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
+                    "The mesh transport did not show session address {} online within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                     state.hash.to_hex_string(),
                     ANNOUNCE_STAMP_GRACE.as_secs()
                 )
@@ -2153,7 +2168,7 @@ impl MeshRuntime {
         .await
         .map_err(|_| {
             anyhow!(
-                "The mesh transport did not send the announce for destination {} within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
+                "The mesh transport did not show session address {} online within {}s; run `.mesh off` and then `.mesh on` to restart the mesh",
                 state.hash.to_hex_string(),
                 ANNOUNCE_STAMP_GRACE.as_secs()
             )
@@ -2203,7 +2218,7 @@ impl MeshRuntime {
         let mut state = self.destination.lock().await;
         if rekey.original_instance_id.as_deref() != Some(state.instance_id.as_str()) {
             bail!(
-                "The mesh session is serving instance {} rather than the forked session's instance {}, so the fork cannot take over its destination. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own destination.",
+                "The mesh session is serving instance {} rather than the forked session's instance {}, so the fork cannot take over its session address. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own session address.",
                 state.instance_id,
                 rekey.original_instance_id.as_deref().unwrap_or("(none)")
             );
@@ -2223,7 +2238,7 @@ impl MeshRuntime {
         .await
         .with_context(|| {
             format!(
-                "The fork's destination could not be registered within {}s, so the session still serves destination {}. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own destination.",
+                "The fork's session address could not be registered within {}s, so the session still serves session address {}. Run `.mesh off` and then `.mesh on` in the fork to join the mesh with the fork's own session address.",
                 REKEY_GRACE.as_secs(),
                 state.hash.to_hex_string(),
             )
@@ -2330,7 +2345,6 @@ impl MeshRuntime {
         *self.identity_lock.lock() = None;
         let instance_id = state.instance_id.clone();
         let destination_hex = state.hash.to_hex_string();
-        // Nothing past this point needs the destination.
         drop(state);
         persist_tables(&self.peers, &self.propagation_nodes, PersistTrigger::Stop).await;
         debug!(

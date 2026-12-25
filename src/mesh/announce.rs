@@ -89,7 +89,7 @@ impl AnnounceAppData {
         let name = self.display_name.as_deref().unwrap_or_default();
         if name.len() > MAX_DISPLAY_NAME_BYTES {
             bail!(
-                "mesh.display_name is {} bytes, which is over the {MAX_DISPLAY_NAME_BYTES}-byte limit announces carry; shorten it in config.yaml",
+                "mesh.display_name is {} bytes, which is over the {MAX_DISPLAY_NAME_BYTES}-byte limit for the name other sessions see; shorten it in config.yaml",
                 name.len()
             );
         }
@@ -138,7 +138,7 @@ impl AnnounceAppData {
 /// something it is not) and the line and paragraph separators (Zl, Zp), which break a
 /// line where `str::lines` sees none. Announces, trust labels and knock records refuse
 /// text containing one. Variation selectors are not in here: they are nonspacing marks
-/// (Mn), not Cf, and a name like `Alex ❤️` carries one legitimately.
+/// (Mn), not Cf, and a name like `Alex \u{2764}\u{FE0F}` carries one legitimately.
 pub(crate) fn is_control_or_invisible(c: char) -> bool {
     c.is_control()
         || matches!(

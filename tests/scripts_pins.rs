@@ -342,7 +342,7 @@ fn the_windows_script_tries_py_3_before_python_enforces_the_3_9_floor_and_falls_
         "mesh-relay.ps1 must probe each python against the 3.9 floor before building the venv"
     );
     let failure = index_of(
-        "no way to install rnsd",
+        "no way to install the mesh service",
         "every missing rung must be reported as one failure",
     );
     let next_exit = ps1[failure..]
@@ -430,7 +430,7 @@ fn the_bash_script_restarts_a_changed_service_itself() {
         .find("if ! launchctl bootstrap ")
         .expect("service_darwin guards the post-unload bootstrap");
     for needle in [
-        "err \"launchctl bootstrap failed and the rnsd agent is not loaded; run: launchctl bootstrap gui/$(id -u) \\\"$LAUNCHD_PLIST\\\"\"",
+        "err \"launchctl bootstrap failed and the mesh service agent is not loaded; run: launchctl bootstrap gui/$(id -u) \\\"$LAUNCHD_PLIST\\\"\"",
         "exit 3",
     ] {
         assert!(
@@ -719,7 +719,7 @@ fn relay_scripts_are_config_twins() {
     }
 
     // One firewall sentence, up to the per-OS tail.
-    let firewall = "Firewall: AutoInterface listens for LAN peers, and with enable_transport this rnsd forwards traffic for any Reticulum peer on the LAN (and on to the Team Relay when one is configured).";
+    let firewall = "Firewall: the mesh service listens for sessions on the local network and forwards traffic for other sessions there (and on to the team relay when one is set).";
     for (name, script) in [("mesh-relay.sh", &sh), ("mesh-relay.ps1", &ps1)] {
         assert!(
             script.contains(firewall),
@@ -818,7 +818,7 @@ fn relay_scripts_say_there_is_no_matching_config_to_add() {
             body("mesh-relay.ps1", "function Write-NextStep {"),
         ),
     ] {
-        let matching = "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port).";
+        let matching = "Matching coyote config: nothing to add; Coyote uses this mesh service by default (set mesh.rnsd only for a non-default mesh service or port).";
         assert!(
             snippet.matches(matching).count() == 1,
             "{name}'s next steps do not say once that there is no coyote config to add:\n{snippet}"
@@ -827,7 +827,7 @@ fn relay_scripts_say_there_is_no_matching_config_to_add() {
             !snippet.contains("\nmesh:\n") && !snippet.contains("interfaces:"),
             "{name}'s next steps still print a coyote config snippet:\n{snippet}"
         );
-        let pointer = "A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.";
+        let pointer = "A mailbox server is optional. If your team uses one, add its session address (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the mailbox servers seen, with their addresses.";
         let next = snippet
             .rfind("Next: start coyote")
             .unwrap_or_else(|| panic!("{name}'s next steps lack the Next line:\n{snippet}"));
@@ -854,13 +854,13 @@ fn relay_scripts_stop_on_a_config_that_cannot_serve_coyote_and_edit_only_their_o
     let ps1 = read(scripts_dir().join("mesh-relay.ps1"));
     for (name, script) in [("mesh-relay.sh", &sh), ("mesh-relay.ps1", &ps1)] {
         for needle in [
-            "Your Reticulum config at ",
+            "Your mesh service config at ",
             "has no [[Coyote Sessions]] stanza on 127.0.0.1:",
             " and enable_transport is off",
             "has enable_transport off",
             ", so this rnsd would not serve Coyote. Add the settings above (or move the file aside and run this script again), then run it again.",
-            "Note: this config also dials ",
-            " public Reticulum $nodes; your announces reach them, with mesh.display_name when it is set.",
+            "Note: this config also connects to ",
+            " public $nodes; they see your sessions online, with mesh.display_name when it is set.",
             "Added [[Team Relay]] -> ",
             "Next: add the [[Team Relay]] stanza above to ",
         ] {
@@ -884,7 +884,7 @@ fn relay_scripts_stop_on_a_config_that_cannot_serve_coyote_and_edit_only_their_o
     }
     for needle in [
         "Stop-ScheduledTask -TaskName $TaskName",
-        "rnsd is still running from before",
+        "The mesh service is still running from before",
         // pip's progress on stderr surfaced as a NativeCommandError line under remoting.
         "'--progress-bar', 'off'",
         "& $File @Arguments 2>&1 | ForEach-Object { \"$_\" } | Out-Host",

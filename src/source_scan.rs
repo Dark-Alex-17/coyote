@@ -133,6 +133,63 @@ pub(crate) fn plain_strings(source: &str) -> String {
     rewrite(source, Comments::Keep)
 }
 
+/// The body of every string literal in comment-free `code`, as `production_code` returns
+/// it, each beside the 1-based line of its opening quote, escapes left as written. Char
+/// literals, byte strings and the literals inside an invocation of one of
+/// `skipped_macros` (`name!(..)`) are left out. A skipped invocation that never closes is
+/// a scanner fault and panics with its line.
+pub(crate) fn string_literals(code: &str, skipped_macros: &[&str]) -> Vec<(usize, String)> {
+    let bytes = code.as_bytes();
+    let literal = literal_mask(code);
+    let mut skipped = vec![false; bytes.len()];
+    for name in skipped_macros {
+        let call = format!("{name}!(");
+        for (at, _) in code.match_indices(&call) {
+            if literal[at] || !is_word_boundary(at.checked_sub(1).and_then(|b| bytes.get(b))) {
+                continue;
+            }
+            let open = at + call.len() - 1;
+            let end = closing(bytes, &literal, open, (b'(', b')')).unwrap_or_else(|| {
+                panic!(
+                    "line {}: no closing parenthesis for `{name}!`",
+                    code[..at].matches('\n').count() + 1
+                )
+            });
+            skipped[open..=end].fill(true);
+        }
+    }
+    let mut literals = Vec::new();
+    let (mut at, mut line) = (0, 1);
+    while at < bytes.len() {
+        match bytes[at] {
+            b'"' => {
+                let start = at;
+                at += 1;
+                while at < bytes.len() && bytes[at] != b'"' {
+                    at += if bytes[at] == b'\\' { 2 } else { 1 };
+                }
+                let end = at.min(bytes.len());
+                let byte_string = start.checked_sub(1).is_some_and(|b| {
+                    bytes[b] == b'b'
+                        && is_word_boundary(b.checked_sub(1).and_then(|p| bytes.get(p)))
+                });
+                if !byte_string && !skipped[start] {
+                    literals.push((line, code[start + 1..end].to_string()));
+                }
+                line += code[start..end].matches('\n').count();
+                at = end + 1;
+            }
+            b'\'' => at += char_or_lifetime_len(code, at),
+            b'\n' => {
+                line += 1;
+                at += 1;
+            }
+            _ => at += 1,
+        }
+    }
+    literals
+}
+
 /// Whether the file at `path` is a test module as a whole: its declaring parent (the
 /// sibling `mod.rs`, the directory's `<dir>.rs`, or `main.rs`/`lib.rs`) gates its `mod`
 /// declaration on `test`, or the parent is itself a test file. `#[path]` is not followed.
@@ -1072,7 +1129,7 @@ fn without_quoted(line: &str) -> String {
     out
 }
 
-fn is_word_boundary(byte: Option<&u8>) -> bool {
+pub(crate) fn is_word_boundary(byte: Option<&u8>) -> bool {
     byte.is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
 }
 
@@ -1082,7 +1139,7 @@ fn follows(line: &str, needle: &str, accept: impl Fn(&[u8]) -> bool) -> bool {
 }
 
 /// `follows`, with the needle starting a word.
-fn follows_word(line: &str, needle: &str, accept: impl Fn(&[u8]) -> bool) -> bool {
+pub(crate) fn follows_word(line: &str, needle: &str, accept: impl Fn(&[u8]) -> bool) -> bool {
     let bytes = line.as_bytes();
     line.match_indices(needle).any(|(at, _)| {
         is_word_boundary(at.checked_sub(1).and_then(|before| bytes.get(before)))
@@ -1891,6 +1948,35 @@ mod tests {
         );
         assert_eq!(comment_lines("README.md", markdown), prose_lines(markdown));
         assert!(comment_lines("fixture.json", "// not").is_empty());
+    }
+
+    #[test]
+    fn string_literals_skip_chars_byte_strings_and_the_named_macros() {
+        let code = lines(&[
+            "let a = \"one\"; let q = '\"'; let b = b\"wire\";",
+            "debug!(\"logged {}\", f(\"inner\"));",
+            "bail!(\"two \\\"quoted\\\"\");",
+            "let c = \"three",
+            "  lines\"; let d = \"after\";",
+        ]);
+        assert_eq!(
+            string_literals(&code, &["debug"]),
+            [
+                (1, "one".to_string()),
+                (3, "two \\\"quoted\\\"".to_string()),
+                (4, "three\n  lines".to_string()),
+                (5, "after".to_string()),
+            ]
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "line 2: no closing parenthesis for `debug!`")]
+    fn an_unclosed_skipped_macro_is_a_scanner_fault() {
+        string_literals(
+            "let a = \"one\";\ndebug!(\"open\", f(\n\"two\";\n",
+            &["debug"],
+        );
     }
 
     #[test]

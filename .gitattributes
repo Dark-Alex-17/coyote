@@ -57,6 +57,7 @@ src/repl/idle/context_target.rs comment-hygiene
 src/repl/mesh.rs comment-hygiene
 src/repl/mesh_share_vectors.rs comment-hygiene
 src/repl/printer.rs comment-hygiene
+src/sandbox/mesh.rs comment-hygiene
 src/utils/untrusted_content.rs comment-hygiene
 src/utils/windows_acl.rs comment-hygiene
 tests/docker_entrypoint_script.rs comment-hygiene
