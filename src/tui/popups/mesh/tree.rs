@@ -39,6 +39,8 @@ pub(crate) enum RowKey {
     Request(RequestKey),
     Sent(MessageId),
     Downloaded(DownloadId),
+    /// A share rule by its place in the view's rules; `None` is the built-in deny list.
+    Share(Option<usize>),
     Me(MeRow),
 }
 
@@ -69,6 +71,8 @@ pub(super) enum Tone {
     Attention,
     /// Something the user's envoy did.
     Envoy,
+    /// What shuts a peer out.
+    Danger,
 }
 
 /// A piece of a row's text and how it is coloured.
@@ -469,6 +473,7 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
         RowKey::Downloaded(id) => id.as_str(),
         RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) | RowKey::Me(_) => "",
+        RowKey::Share(_) => "",
     };
     let kind_tone = if item.tone == Tone::Attention {
         Tone::Attention
@@ -489,6 +494,38 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
         note: String::new(),
         tag: spaced(tag),
     }
+}
+
+/// One row of a list that names no people.
+pub(super) struct FlatRow {
+    pub(super) key: RowKey,
+    /// What the filter matches; no two rows share it.
+    pub(super) label: String,
+    pub(super) lead: Segment,
+    pub(super) text: String,
+    /// Faded words after the text.
+    pub(super) note: String,
+    /// The text at the row's right edge.
+    pub(super) tag: Vec<Segment>,
+}
+
+/// `rows` in order at the top level, none folding.
+pub(super) fn flat(rows: Vec<FlatRow>) -> Tree {
+    Tree(
+        rows.into_iter()
+            .map(|row| Row {
+                key: row.key,
+                depth: 0,
+                descendants: 0,
+                label: row.label,
+                lead: vec![row.lead],
+                text: row.text,
+                tone: Tone::Text,
+                note: row.note,
+                tag: row.tag,
+            })
+            .collect(),
+    )
 }
 
 /// Newest first.

@@ -17,10 +17,13 @@ pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, TrustStore, trust_label};
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
+use crate::repl::mesh::ShareMatches;
 use crate::supervisor::mailbox::EnvelopePayload;
 
 #[cfg(test)]
 pub(crate) use crate::mesh::say_progress;
+#[cfg(test)]
+pub(crate) use crate::mesh::test_support::{TempDir, snapshot_fixture, started_runtime};
 use rns_transport::hash::AddressHash;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -122,6 +125,10 @@ pub(crate) struct MeshView {
     /// The files fetched from other sessions, by session then path.
     pub(crate) downloaded: Vec<Downloaded>,
     pub(crate) downloads: DownloadsRead,
+    /// What each share pattern reaches, or why it could not be counted, by
+    /// pattern. A walk of the share root, so the load never fills it; each
+    /// rule's pane asks for its own.
+    pub(crate) share_matches: HashMap<String, Result<ShareMatches, String>>,
 }
 
 impl MeshView {
@@ -626,6 +633,7 @@ fn on_view(
         pins_refusal,
         downloaded,
         downloads,
+        share_matches: HashMap::new(),
     })
 }
 
@@ -995,6 +1003,9 @@ mod live_tests;
 
 #[cfg(test)]
 mod compose_live_tests;
+
+#[cfg(test)]
+mod shares_live_tests;
 
 #[cfg(test)]
 mod me_live_tests;
