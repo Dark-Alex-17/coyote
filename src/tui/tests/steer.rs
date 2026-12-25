@@ -1,5 +1,5 @@
 use super::*;
-use crate::client::ModelData;
+use crate::client::{ExtraConfig, ModelData};
 use crate::config::begin_steer_turn;
 use crate::mesh::pending::{EscalationClass, InboundRecord, SteerMark, SteerProposal};
 use crate::mesh::steering::SteerHandle;
@@ -9,13 +9,16 @@ use crate::mesh::test_support::{
     snapshot_fixture,
 };
 use crate::mesh::{MeshSlot, Rfc3339};
+use crate::rag::{DocumentId, GraphRagConfig, Rag, RagData, RagFile};
 use crate::tui::pager::{ChildEntry, session_entries};
 use crate::tui::rewind::apply_rewind;
 use crate::tui::run_loop::{
     AfterTurn, ImmediateCommands, SteerWatch, Task, TurnLine, TurnOrigin, finish_turn,
     start_idle_steer, start_turn,
 };
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::SystemTime;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::task::JoinHandle;
 
 /// The sender as the header names it, by the owner's aliases of its user and session.
@@ -618,6 +621,119 @@ async fn a_steer_that_reads_as_a_command_goes_to_the_model() {
         .expect("the model got no request");
     assert!(echoed.contains(STEER_OPENING_PREAMBLE), "{echoed}");
     assert!(echoed.contains("leave the session"), "{echoed}");
+    steering.stop().await;
+}
+
+/// Answers every embeddings request on a loopback port with one vector,
+/// counting the requests in `hits`.
+async fn serve_embeddings(hits: Arc<AtomicUsize>) -> (std::net::SocketAddr, JoinHandle<()>) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        loop {
+            let (mut sock, _) = listener.accept().await.unwrap();
+            hits.fetch_add(1, Ordering::SeqCst);
+            let mut request = Vec::new();
+            let mut chunk = [0u8; 4096];
+            let header_end = loop {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before the headers ended");
+                request.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = request.windows(4).position(|w| w == b"\r\n\r\n") {
+                    break pos + 4;
+                }
+            };
+            let content_length = String::from_utf8_lossy(&request[..header_end])
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().unwrap())
+                })
+                .unwrap_or(0);
+            while request.len() < header_end + content_length {
+                let n = sock.read(&mut chunk).await.unwrap();
+                assert!(n > 0, "client closed before the body ended");
+                request.extend_from_slice(&chunk[..n]);
+            }
+            let body = r#"{"data":[{"embedding":[1.0,0.0,0.0]}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).await.unwrap();
+        }
+    });
+    (addr, server)
+}
+
+/// A RAG saved under `dir` with one indexed chunk, embedding through the
+/// server at `addr`. Model lookups resolve through the process-wide model
+/// registry, which the test build seeds with `test-seeded:test-embedder`.
+async fn loopback_rag(dir: &Path, addr: std::net::SocketAddr) -> Rag {
+    let mut client = ClientConfig::default();
+    if let ClientConfig::OpenAIConfig(config) = &mut client {
+        config.name = Some("test-seeded".to_string());
+        config.api_key = Some("test-key".to_string());
+        config.api_base = Some(format!("http://{addr}"));
+        config.extra = Some(ExtraConfig {
+            proxy: Some("-".to_string()),
+            ..Default::default()
+        });
+        let mut embedder = ModelData::new("test-embedder");
+        embedder.model_type = "embedding".to_string();
+        config.models = vec![embedder];
+    }
+    let mut data = RagData::new(
+        "test-seeded:test-embedder".into(),
+        100,
+        10,
+        None,
+        5,
+        None,
+        GraphRagConfig::default(),
+    );
+    let file: RagFile = serde_yaml::from_str(
+        "hash: abc\npath: notes.txt\ndocuments:\n- page_content: the only chunk\n  metadata: {}\n",
+    )
+    .unwrap();
+    data.files.insert(0, file);
+    data.vectors
+        .insert(DocumentId::new(0, 0), vec![1.0, 0.0, 0.0]);
+    let path = dir.join("kb.yaml");
+    std::fs::write(&path, serde_yaml::to_string(&data).unwrap()).unwrap();
+    let app = AppConfig {
+        clients: vec![client],
+        ..Default::default()
+    };
+    Rag::load(&app, "kb", &path).await.unwrap()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_steer_turn_retrieves_nothing_from_the_sessions_rag() {
+    let guard = TestConfigDirGuard::new("tui-steer-rag");
+    let steering = Steering::start("tui-steer-rag").await;
+    let hits = Arc::new(AtomicUsize::new(0));
+    let (addr, server) = serve_embeddings(Arc::clone(&hits)).await;
+    let mut ctx = steering.ctx(true);
+    ctx.rag = Some(Arc::new(loopback_rag(&guard.path, addr).await));
+    steering.file("s1", Some("Tidy the docs"), "tidy the docs");
+    let mut idle = Idle::new(ctx);
+
+    let task = idle.start().expect("the open steer started no turn");
+    assert_eq!(idle.finish(task).await.error, None);
+
+    assert_eq!(
+        hits.load(Ordering::SeqCst),
+        0,
+        "the steer turn embedded a query"
+    );
+    let last = idle.ctx.as_ref().unwrap().last_message.as_ref().unwrap();
+    assert_eq!(last.input.rag_name(), None);
+    assert!(!last.output.contains("the only chunk"), "{}", last.output);
+    assert!(!last.output.contains("<sources>"), "{}", last.output);
+    server.abort();
     steering.stop().await;
 }
 

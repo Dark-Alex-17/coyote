@@ -1495,7 +1495,9 @@ mod tests {
 
     fn opened(mut cell: Cell) -> Cell {
         match &mut cell {
-            Cell::User { opened, .. } | Cell::Command { opened, .. } => *opened = true,
+            Cell::User { opened, .. }
+            | Cell::Command { opened, .. }
+            | Cell::Steer { opened, .. } => *opened = true,
             _ => {}
         }
         cell
