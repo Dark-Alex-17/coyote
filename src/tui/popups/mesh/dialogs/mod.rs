@@ -3,6 +3,7 @@
 pub(super) mod answer;
 pub(super) mod compose;
 pub(super) mod confirm;
+pub(super) mod grant;
 
 use super::DIALOG_HINTS;
 use super::actions::{ActionSpec, Target};
@@ -18,6 +19,8 @@ pub(super) enum Modal {
     /// The ways forward when the session a message is for is not trusted.
     Untrusted,
     Confirm,
+    /// How to answer a session's request for files.
+    Grant,
 }
 
 impl Modal {
@@ -27,6 +30,7 @@ impl Modal {
             Modal::Compose => "New message",
             Modal::Untrusted => "Not trusted",
             Modal::Confirm => "Run this?",
+            Modal::Grant => "Grant files",
         }
     }
 
@@ -36,6 +40,7 @@ impl Modal {
             Modal::Compose => &compose::SPEC,
             Modal::Untrusted => &compose::UNTRUSTED,
             Modal::Confirm => &confirm::SPEC,
+            Modal::Grant => &grant::SPEC,
         }
     }
 }

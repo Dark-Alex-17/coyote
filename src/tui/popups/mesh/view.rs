@@ -13,6 +13,7 @@ use crate::mesh::pending::{
     Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,
 };
 use crate::mesh::people::Namer;
+pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, TrustStore, trust_label};
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
@@ -997,6 +998,9 @@ mod compose_live_tests;
 
 #[cfg(test)]
 mod me_live_tests;
+
+#[cfg(test)]
+mod requests_live_tests;
 
 #[cfg(test)]
 mod tests {

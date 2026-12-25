@@ -47,8 +47,8 @@ use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc;
 use std::time::SystemTime;
-use tabs::{Enter, MenuSpec, TabSpec};
-use tree::{Segment, Tone, Tree};
+use tabs::{Enter, Filter, MenuSpec, Rows, TabSpec};
+use tree::{Item, Segment, Tone, Tree};
 
 pub(crate) use tree::RowKey;
 pub(crate) use view::{MeshView, Presence, Standing};
@@ -200,6 +200,8 @@ pub(crate) struct State {
     run_line: Option<String>,
     tree: Tree,
     folds: HashSet<RowKey>,
+    /// Which of the shown tab's filters the list shows, by index.
+    filter: usize,
     /// The tabs shown so far, whose first folds are in `folds` already.
     shown_tabs: HashSet<Tab>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
@@ -246,6 +248,7 @@ impl State {
             run_line: None,
             tree: Tree::default(),
             folds: HashSet::new(),
+            filter: 0,
             shown_tabs: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
             pane: Box::default(),
@@ -378,6 +381,7 @@ impl State {
             },
             PopupKey::Act('v') if self.tab.other_view() != self.tab => {
                 self.tab = self.tab.other_view();
+                self.filter = 0;
                 self.hub.get_mut().set_detail_open(false);
                 *self.pane.get_mut() = None;
                 self.rebuild();
@@ -387,7 +391,13 @@ impl State {
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
             }),
-            PopupKey::Act(c) => self.fire(c, cx),
+            PopupKey::Act(c) => match self.filter_for(c) {
+                Some(at) => {
+                    self.show_filter(at, cx);
+                    PopupOutcome::None
+                }
+                None => self.fire(c, cx),
+            },
             key => self.list_key(key, cx),
         }
     }
@@ -479,7 +489,8 @@ impl State {
         };
         let views = self.tab.views();
         let heading = self.spec().header;
-        let headed = views.is_some() || heading.is_some();
+        let filters = self.filters();
+        let headed = views.is_some() || heading.is_some() || !filters.is_empty();
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
@@ -530,7 +541,13 @@ impl State {
             match (views, heading) {
                 (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
                 (None, Some(heading)) => draw_heading(header, buf, heading, theme),
-                (None, None) => {}
+                (None, None) => {
+                    let counts: Vec<(&str, usize)> = filters
+                        .iter()
+                        .map(|filter| (filter.label, kept(&data.view, self.spec(), filter).len()))
+                        .collect();
+                    draw_filters(header, buf, &counts, self.filter, theme);
+                }
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
@@ -628,7 +645,18 @@ impl State {
         let list_columns = self.spec().list_columns;
         self.hub.get_mut().set_list_columns(list_columns);
         if let Some(data) = &self.view {
-            self.tree = tree::build(&data.view, self.spec(), data.read_at);
+            self.tree = match (&self.spec().rows, self.filters().get(self.filter)) {
+                (
+                    Rows::ByPerson {
+                        only_with_items, ..
+                    },
+                    Some(filter),
+                ) => {
+                    let items = kept(&data.view, self.spec(), filter);
+                    tree::people(&data.view, &items, *only_with_items, data.read_at)
+                }
+                _ => tree::build(&data.view, self.spec(), data.read_at),
+            };
             if self.shown_tabs.insert(self.tab) {
                 self.folds.extend(self.spec().folded.iter().cloned());
             }
@@ -638,6 +666,7 @@ impl State {
     fn switch_tab(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         if self.tabs.on_key(key) {
             self.tab = STRIP[self.tabs.active()].1;
+            self.filter = 0;
             self.menu = false;
             self.hub.get_mut().set_detail_open(false);
             *self.pane.get_mut() = None;
@@ -683,6 +712,28 @@ impl State {
             return spec;
         }
         tabs::spec(self.tab)
+    }
+
+    fn filters(&self) -> &'static [Filter] {
+        tabs::filters(self.tab)
+    }
+
+    /// The filter the digit `c` picks, while the list has the keys and no
+    /// menu is open.
+    fn filter_for(&self, c: char) -> Option<usize> {
+        if self.menu || self.hub.borrow().detail_open() {
+            return None;
+        }
+        let at = usize::try_from(c.to_digit(10)?.checked_sub(1)?).ok()?;
+        (at < self.filters().len()).then_some(at)
+    }
+
+    /// Shows the tab's filter at `at`, the list rebuilt to the items it keeps.
+    fn show_filter(&mut self, at: usize, cx: &PopupCx) {
+        self.filter = at;
+        *self.pane.get_mut() = None;
+        self.rebuild();
+        self.on_context(cx);
     }
 
     /// How the shown tab draws its action menu, while no dialog's actions
@@ -928,6 +979,18 @@ fn strip(view: &MeshView) -> [(&'static str, usize); 5] {
     })
 }
 
+/// The items `spec` lists under people that `filter` keeps; none for a tab
+/// that lays out its own tree.
+fn kept(view: &MeshView, spec: &TabSpec, filter: &Filter) -> Vec<Item> {
+    match &spec.rows {
+        Rows::ByPerson { items, .. } => items(view)
+            .into_iter()
+            .filter(|item| (filter.keeps)(view, &item.key))
+            .collect(),
+        Rows::Tree(_) => Vec::new(),
+    }
+}
+
 /// Whether this session is on the mesh, and as which session, for the
 /// frame's top right.
 fn frame_state(view: &MeshView) -> String {
@@ -972,6 +1035,31 @@ fn draw_heading(header: Rect, buf: &mut Buffer, heading: &str, theme: &Theme) {
         && search_x > end
     {
         buf.set_string(search_x, header.y, SEARCH_HINT, theme.faded);
+    }
+}
+
+/// Draws each filter's label and how many items it keeps on the top row of
+/// `header`, over the list, the one at `shown` in the accent.
+fn draw_filters(
+    header: Rect,
+    buf: &mut Buffer,
+    counts: &[(&str, usize)],
+    shown: usize,
+    theme: &Theme,
+) {
+    let right = header.right();
+    let mut x = header.x + 2;
+    for (at, (label, count)) in counts.iter().enumerate() {
+        let style = if at == shown {
+            theme.your_turn.add_modifier(Modifier::BOLD)
+        } else {
+            theme.faded
+        };
+        let room = usize::from(right.saturating_sub(x));
+        x = buf
+            .set_stringn(x, header.y, format!("{label} {count}"), room, style)
+            .0
+            + 3;
     }
 }
 
