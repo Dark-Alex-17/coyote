@@ -1468,12 +1468,13 @@ mod tests {
         ));
     }
 
-    const TABS: [Tab; 7] = [
+    const TABS: [Tab; 8] = [
         Tab::Inbox,
         Tab::Sent,
         Tab::Requests,
         Tab::Contacts,
         Tab::Files,
+        Tab::Downloaded,
         Tab::Shares,
         Tab::Me,
     ];
@@ -1798,7 +1799,10 @@ mod tests {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
-                tab != Tab::Inbox && tab != Tab::Sent && tab != Tab::Files,
+                tab != Tab::Inbox
+                    && tab != Tab::Sent
+                    && tab != Tab::Files
+                    && tab != Tab::Downloaded,
                 "{tab:?}"
             );
         }

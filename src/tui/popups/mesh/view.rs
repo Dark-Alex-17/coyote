@@ -4,7 +4,7 @@ use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
 pub(crate) use crate::mesh::human_size;
-use crate::mesh::inbox::StagedFile;
+use crate::mesh::inbox::{StagedFile, StagedFiles};
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
 pub(crate) use crate::mesh::pending::SentBy;
@@ -21,6 +21,7 @@ use crate::supervisor::mailbox::EnvelopePayload;
 pub(crate) use crate::mesh::say_progress;
 use rns_transport::hash::AddressHash;
 use std::collections::{HashMap, HashSet};
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -113,9 +114,7 @@ pub(crate) struct MeshView {
     pub(crate) shares: Shares,
     /// The files fetched from other sessions, by session then path.
     pub(crate) downloaded: Vec<Downloaded>,
-    /// The read of the download folder stopped at its bound, so `downloaded`
-    /// holds only part of what is there.
-    pub(crate) downloaded_partial: bool,
+    pub(crate) downloads: DownloadsRead,
 }
 
 impl MeshView {
@@ -187,6 +186,17 @@ pub(crate) enum EnvoyMemory {
         conversations: usize,
         users: usize,
     },
+    Unreadable,
+}
+
+/// How much of the download folder `downloaded` holds.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum DownloadsRead {
+    #[default]
+    Whole,
+    /// The read stopped at its bound, so only part of the folder is listed.
+    Partial,
+    /// The folder could not be read, so nothing is listed whatever it holds.
     Unreadable,
 }
 
@@ -582,7 +592,7 @@ fn on_view(
         .map(|entry| sent_of(entry, now))
         .collect();
     let shares = read_shares(slot, config, &people);
-    let (downloaded, downloaded_partial) = read_downloaded(runtime, now);
+    let (downloaded, downloads) = downloaded_from(runtime.inbox_staging().staged_files(), now);
     Ok(MeshView {
         on: true,
         me,
@@ -592,7 +602,7 @@ fn on_view(
         sent,
         shares,
         downloaded,
-        downloaded_partial,
+        downloads,
     })
 }
 
@@ -890,18 +900,29 @@ fn share_with(hash: String, people: &[Person]) -> ShareWith {
     ShareWith::Unknown(hash)
 }
 
-/// What the download folder holds and whether the read stopped short of the
-/// end; nothing when it cannot be read.
-fn read_downloaded(runtime: &MeshRuntime, now: SystemTime) -> (Vec<Downloaded>, bool) {
-    let Ok(staged) = runtime.inbox_staging().staged_files() else {
-        return (Vec::new(), false);
+/// What a read of the download folder found, and how much of it that is.
+fn downloaded_from(
+    read: io::Result<StagedFiles>,
+    now: SystemTime,
+) -> (Vec<Downloaded>, DownloadsRead) {
+    let staged = match read {
+        Ok(staged) => staged,
+        Err(err) => {
+            warn!("Failed to read the mesh download folder: {err}");
+            return (Vec::new(), DownloadsRead::Unreadable);
+        }
     };
     let files = staged
         .files
         .into_iter()
         .map(|file| downloaded_of(file, now))
         .collect();
-    (files, staged.truncated)
+    let downloads = if staged.truncated {
+        DownloadsRead::Partial
+    } else {
+        DownloadsRead::Whole
+    };
+    (files, downloads)
 }
 
 /// `now` stands in for a modified time the filesystem does not keep.
@@ -935,10 +956,12 @@ mod tests {
     use crate::mesh::PEER_STALE_AFTER;
     use crate::mesh::Rfc3339;
     use crate::mesh::card::{CardRepo, CardState, CardTodo, STATE_UNKNOWN};
+    use crate::mesh::inbox::InboxStaging;
     use crate::mesh::message::PeerInbox;
     use crate::mesh::pending::PendingRecord;
-    use crate::mesh::test_support::TrustList;
+    use crate::mesh::test_support::{TempDir, TrustList};
     use std::collections::BTreeSet;
+    use std::fs;
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -1312,5 +1335,46 @@ mod tests {
             DownloadId::new(&format!("{destination}/docs/notes.md"))
         );
         assert_eq!(downloaded_of(undated, at(2_000)).modified, at(2_000));
+    }
+
+    #[test]
+    fn the_download_folder_reads_whole_partial_or_unreadable() {
+        let tmp = TempDir::new("view-downloads");
+        let destination = hash("a7");
+        let root = tmp.path.join("inbox");
+        fs::create_dir_all(root.join(&destination).join("docs")).unwrap();
+        fs::write(
+            root.join(&destination).join("docs").join("notes.md"),
+            "notes",
+        )
+        .unwrap();
+
+        let (files, read) = downloaded_from(InboxStaging::new(root).staged_files(), at(2_000));
+
+        assert_eq!(read, DownloadsRead::Whole);
+        let listed: Vec<(&SessionId, &str, u64)> = files
+            .iter()
+            .map(|file| (&file.from, file.path.as_str(), file.size))
+            .collect();
+        assert_eq!(
+            listed,
+            [(&SessionId::new(&destination), "docs/notes.md", 5)]
+        );
+
+        let cut = StagedFiles {
+            files: Vec::new(),
+            truncated: true,
+        };
+        assert_eq!(
+            downloaded_from(Ok(cut), at(2_000)).1,
+            DownloadsRead::Partial
+        );
+
+        let not_a_folder = tmp.path.join("not-a-folder");
+        fs::write(&not_a_folder, "a file where the folder should be").unwrap();
+        let (files, read) =
+            downloaded_from(InboxStaging::new(not_a_folder).staged_files(), at(2_000));
+        assert_eq!(read, DownloadsRead::Unreadable);
+        assert!(files.is_empty());
     }
 }

@@ -113,8 +113,9 @@ impl InboxStaging {
     /// Every regular file staged under the root, sorted by peer directory then path,
     /// read without writing anything. A link is neither followed nor listed, a root that
     /// is itself a link is refused, and a root not created yet holds nothing. The temp
-    /// file a write holds for a moment is left out. The walk stops after
-    /// `DEFAULT_LIST_WALK_BOUND` directory entries, as the purge's walk does.
+    /// file a write holds for a moment is left out, and so is an entry a concurrent
+    /// stage or purge removes mid-walk. The walk stops after `DEFAULT_LIST_WALK_BOUND`
+    /// directory entries, as the purge's walk does.
     pub(crate) fn staged_files(&self) -> io::Result<StagedFiles> {
         self.staged_files_within(DEFAULT_LIST_WALK_BOUND)
     }
@@ -133,14 +134,19 @@ impl InboxStaging {
         let mut staged = StagedFiles::default();
         let mut visited = 0;
         let mut peers = Vec::new();
-        for peer in fs::read_dir(&self.root)? {
+        let Some(top_entries) = unless_vanished(fs::read_dir(&self.root))? else {
+            return Ok(staged);
+        };
+        for peer in top_entries {
             if visited == bound {
                 staged.truncated = true;
                 return Ok(staged);
             }
             visited += 1;
-            let peer = peer?;
-            if peer.file_type()?.is_dir() {
+            let Some(peer) = unless_vanished(peer)? else {
+                continue;
+            };
+            if unless_vanished(peer.file_type())?.is_some_and(|kind| kind.is_dir()) {
                 peers.push(peer);
             }
         }
@@ -149,14 +155,21 @@ impl InboxStaging {
             let top = peer.path();
             let mut pending = vec![top.clone()];
             while let Some(dir) = pending.pop() {
-                for entry in fs::read_dir(&dir)? {
+                let Some(entries) = unless_vanished(fs::read_dir(&dir))? else {
+                    continue;
+                };
+                for entry in entries {
                     if visited == bound {
                         staged.truncated = true;
                         break 'walk;
                     }
                     visited += 1;
-                    let entry = entry?;
-                    let kind = entry.file_type()?;
+                    let Some(entry) = unless_vanished(entry)? else {
+                        continue;
+                    };
+                    let Some(kind) = unless_vanished(entry.file_type())? else {
+                        continue;
+                    };
                     if kind.is_dir() {
                         pending.push(entry.path());
                         continue;
@@ -164,7 +177,9 @@ impl InboxStaging {
                     if !kind.is_file() || entry.file_name().to_string_lossy().starts_with(".tmp-") {
                         continue;
                     }
-                    let meta = entry.metadata()?;
+                    let Some(meta) = unless_vanished(entry.metadata())? else {
+                        continue;
+                    };
                     let path = entry.path();
                     let relative: Vec<String> = path
                         .strip_prefix(&top)
@@ -253,6 +268,16 @@ impl InboxStaging {
             }
             Err(err) => Err(err.into()),
         }
+    }
+}
+
+/// `None` for a path a concurrent stage or purge removed between the listing and the
+/// read; any other error stands.
+fn unless_vanished<T>(read: io::Result<T>) -> io::Result<Option<T>> {
+    match read {
+        Ok(value) => Ok(Some(value)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -1415,5 +1440,40 @@ mod tests {
         assert!(!whole.truncated);
         let read: Vec<&str> = whole.files.iter().map(|file| file.path.as_str()).collect();
         assert_eq!(read, names);
+    }
+
+    #[test]
+    fn staged_files_stop_among_the_peer_directories_with_no_file_read() {
+        let tmp = TempDir::new("inbox-staged-bound-peers");
+        let inbox = staging(&tmp);
+        for peer in ["a", "b", "c"] {
+            let dir = inbox.root.join(peer.repeat(32));
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("file.txt"), peer).unwrap();
+        }
+
+        let cut = inbox.staged_files_within(2).unwrap();
+
+        assert!(cut.truncated);
+        assert!(cut.files.is_empty(), "{:?}", cut.files);
+    }
+
+    #[test]
+    fn a_path_removed_mid_walk_is_skipped_and_other_errors_stand() {
+        let tmp = TempDir::new("inbox-staged-vanished");
+        let gone = tmp.path.join("gone");
+
+        assert!(unless_vanished(fs::read_dir(&gone)).unwrap().is_none());
+        assert!(
+            unless_vanished(fs::symlink_metadata(&gone))
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(unless_vanished(Ok(7)).unwrap(), Some(7));
+        let denied: io::Result<()> = Err(io::ErrorKind::PermissionDenied.into());
+        assert_eq!(
+            unless_vanished(denied).unwrap_err().kind(),
+            io::ErrorKind::PermissionDenied
+        );
     }
 }

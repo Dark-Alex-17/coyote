@@ -4,7 +4,9 @@ use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
 use super::super::glyphs;
 use super::super::tree::{self, Item, RowKey, Tone, Tree, printable};
-use super::super::view::{Downloaded, MeshView, Person, Presence, Session, Standing, human_size};
+use super::super::view::{
+    Downloaded, DownloadsRead, MeshView, Person, Presence, Session, Standing, human_size,
+};
 use super::inbox::{SEPARATOR, Sender, ago, note};
 use super::{Enter, Rows, TabSpec};
 use crate::repl::mesh::{
@@ -33,10 +35,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
 /// Downloaded: what was fetched, under the sessions it came from.
 pub(super) static DOWNLOADED: TabSpec = TabSpec {
     actions: downloaded_actions,
-    rows: Rows::ByPerson {
-        items: downloads,
-        only_with_items: true,
-    },
+    rows: Rows::Tree(downloaded_tree),
     hints: DOWNLOADED_HINTS,
     detail: downloaded_detail,
     ..TabSpec::EMPTY
@@ -70,6 +69,8 @@ const LIST_FOOTER: &[&str] = &["Enter list"];
 const SESSION_FOOTER: &[&str] = &["d details", "Esc back"];
 /// The ellipsis marks the key that asks before it acts.
 const DOWNLOADED_FOOTER: &[&str] = &["P purge downloads…", "d details", "Esc back"]; // debris-exempt: the ellipsis is drawn
+const EMPTY_FOOTER: &[&str] = &["Esc back"];
+const UNLISTED_FOOTER: &[&str] = &["P purge downloads…", "Esc back"]; // debris-exempt: the ellipsis is drawn
 const SESSION_DETAILS: &str = "Details (d shows the full addresses)";
 const FILE_DETAILS: &str = "Details (d shows where it is saved)";
 const FILE: &str = "▫"; // debris-exempt: the glyph is drawn
@@ -80,6 +81,9 @@ const DOWNLOAD_FOLDER_NOTE: &str =
     "A file you fetch lands in this session's download folder, never your working tree.";
 const PARTIAL_NOTE: &str =
     "The folder is too large to list whole; P still removes everything in it.";
+const NOTHING_DOWNLOADED_NOTE: &str = "Nothing is downloaded into this session's folder.";
+const UNREADABLE_NOTE: &str =
+    "The download folder could not be read; P still removes everything in it.";
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     &[]
@@ -100,8 +104,9 @@ pub(crate) fn downloaded_actions() -> &'static [ActionSpec] {
     DOWNLOADED_ACTIONS
 }
 
+/// A folder read only in part, or not at all, may hold files no row shows.
 fn anything_downloaded(target: &Target<'_>, _: &PopupCx) -> Result<(), &'static str> {
-    if target.view.downloaded.is_empty() {
+    if target.view.downloaded.is_empty() && target.view.downloads == DownloadsRead::Whole {
         return Err(NOTHING_DOWNLOADED);
     }
     Ok(())
@@ -121,6 +126,12 @@ async fn purge(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
 
 /// The trusted sessions alone, under the people they belong to.
 fn trusted(view: &MeshView, now: SystemTime) -> Tree {
+    let trusted = sessions_where(view, |session| session.standing == Standing::Trusted);
+    tree::people(&trusted, &[], false, now)
+}
+
+/// `view`'s people with only the sessions `keep` accepts.
+fn sessions_where(view: &MeshView, keep: impl Fn(&Session) -> bool) -> MeshView {
     let people = view
         .people
         .iter()
@@ -131,16 +142,15 @@ fn trusted(view: &MeshView, now: SystemTime) -> Tree {
             sessions: person
                 .sessions
                 .iter()
-                .filter(|session| session.standing == Standing::Trusted)
+                .filter(|s| keep(s))
                 .cloned()
                 .collect(),
         })
         .collect();
-    let trusted = MeshView {
+    MeshView {
         people,
         ..MeshView::default()
-    };
-    tree::people(&trusted, &[], false, now)
+    }
 }
 
 fn trusted_session<'a>(target: &Target<'a>) -> Option<(&'a Person, &'a Session)> {
@@ -249,8 +259,24 @@ fn presence(session: &Session, now: SystemTime) -> String {
     }
 }
 
-/// What was fetched, under the session whose folder holds it. A folder
-/// named for no session the view knows has no row to sit under.
+/// What was fetched, under the session whose folder holds it. With nothing
+/// to list, this session's own row stands in, so its pane can say why.
+fn downloaded_tree(view: &MeshView, now: SystemTime) -> Tree {
+    if !view.downloaded.is_empty() {
+        return tree::people(view, &downloads(view), true, now);
+    }
+    let Some(this) = &view.me.this else {
+        return Tree::default();
+    };
+    tree::people(
+        &sessions_where(view, |session| session.id == this.id),
+        &[],
+        false,
+        now,
+    )
+}
+
+/// A folder named for no session the view knows has no row to sit under.
 fn downloads(view: &MeshView) -> Vec<Item> {
     view.downloaded
         .iter()
@@ -282,7 +308,9 @@ fn highlighted<'a>(target: &Target<'a>) -> Result<&'a Downloaded, &'static str> 
 
 /// A downloaded file: from whom, how big, when it changed and where it is.
 fn downloaded_detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPane> {
-    let file = highlighted(target).ok()?;
+    let Ok(file) = highlighted(target) else {
+        return unlisted_detail(target, tone);
+    };
     let from = Sender::of(target.view, &file.from);
     let who = Line::from(vec![
         Span::styled(
@@ -312,10 +340,36 @@ fn downloaded_detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Optio
             "P removes everything downloaded into this session's folder, after asking.",
             tone,
         ));
-    if target.view.downloaded_partial {
+    if target.view.downloads == DownloadsRead::Partial {
         pane = pane.section(note(Section::new(""), PARTIAL_NOTE, tone));
     }
     Some(pane)
+}
+
+/// This session's row, which stands in when no file is listed: why none is.
+fn unlisted_detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPane> {
+    let this = target.view.me.this.as_ref()?;
+    let shown =
+        target.view.downloaded.is_empty() && target.key == Some(&RowKey::Session(this.id.clone()));
+    if !shown {
+        return None;
+    }
+    let (footer, said) = match target.view.downloads {
+        DownloadsRead::Whole => (EMPTY_FOOTER, NOTHING_DOWNLOADED_NOTE),
+        DownloadsRead::Partial => (UNLISTED_FOOTER, PARTIAL_NOTE),
+        DownloadsRead::Unreadable => (UNLISTED_FOOTER, UNREADABLE_NOTE),
+    };
+    Some(
+        DetailPane::new(format!(
+            "{} {}",
+            glyphs::presence(Presence::ThisSession),
+            printable(&this.name)
+        ))
+        .ruled()
+        .title_style(tone(Tone::Name).add_modifier(Modifier::BOLD))
+        .footer(footer)
+        .section(note(Section::new(""), said, tone)),
+    )
 }
 
 #[cfg(test)]
@@ -599,22 +653,59 @@ mod tests {
         assert!(downloaded_detail(&target, &|_| Style::new()).is_none());
     }
 
+    fn pane_says(view: &MeshView, key: &RowKey, said: &str) -> bool {
+        let mut pane = pane_of(view, key, &DOWNLOADED);
+        let buf = draw(&mut pane, Rect::new(0, 0, 160, 30));
+        (0..buf.area.height).any(|y| {
+            let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+            row.contains(said)
+        })
+    }
+
     #[test]
     fn a_downloaded_pane_says_when_the_list_is_partial() {
-        let says_partial = |view: &MeshView| {
-            let mut pane = pane_of(view, &notes(), &DOWNLOADED);
-            let buf = draw(&mut pane, Rect::new(0, 0, 160, 30));
-            (0..buf.area.height).any(|y| {
-                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
-                row.contains(PARTIAL_NOTE)
-            })
-        };
-        assert!(!says_partial(&downloaded_view()));
+        assert!(!pane_says(&downloaded_view(), &notes(), PARTIAL_NOTE));
         let partial = fixtures::view_with(|view| {
             fixtures::with_downloads(view);
-            view.downloaded_partial = true;
+            view.downloads = DownloadsRead::Partial;
         });
-        assert!(says_partial(&partial));
+        assert!(pane_says(&partial, &notes(), PARTIAL_NOTE));
+    }
+
+    #[test]
+    fn an_empty_list_shows_this_sessions_row_saying_why_it_is_empty() {
+        let this = RowKey::Session(fixtures::view().me.this.unwrap().id);
+        for (read, said, purges) in [
+            (DownloadsRead::Whole, NOTHING_DOWNLOADED_NOTE, false),
+            (DownloadsRead::Partial, PARTIAL_NOTE, true),
+            (DownloadsRead::Unreadable, UNREADABLE_NOTE, true),
+        ] {
+            let view = fixtures::view_with(|view| view.downloads = read);
+            let sessions: Vec<RowKey> = shown_keys(&view, &DOWNLOADED)
+                .into_iter()
+                .filter(|key| matches!(key, RowKey::Session(_)))
+                .collect();
+            assert_eq!(sessions, std::slice::from_ref(&this), "{read:?}");
+            for note in [NOTHING_DOWNLOADED_NOTE, PARTIAL_NOTE, UNREADABLE_NOTE] {
+                assert_eq!(pane_says(&view, &this, note), note == said, "{read:?}");
+            }
+            let [spec] = downloaded_actions() else {
+                panic!("the Downloaded view offers the purge alone");
+            };
+            assert_eq!((spec.applies)(&target(&view, &this), &CX).is_ok(), purges);
+
+            let mut harness = downloaded_on(120, 36, view, &this);
+            let screen = harness.draw();
+            assert_eq!(
+                screen.contains("P purge downloads"),
+                purges,
+                "{read:?}:\n{screen}"
+            );
+        }
+        let view = fixtures::view();
+        let other = session("ephemeris");
+        let target = target(&view, &other);
+        assert!(downloaded_detail(&target, &|_| Style::new()).is_none());
     }
 
     #[test]

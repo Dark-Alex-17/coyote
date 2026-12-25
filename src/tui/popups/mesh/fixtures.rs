@@ -81,7 +81,7 @@ pub(crate) fn view() -> MeshView {
         sent: sent(),
         shares: shares(),
         downloaded: Vec::new(),
-        downloaded_partial: false,
+        downloads: Default::default(),
     }
 }
 
