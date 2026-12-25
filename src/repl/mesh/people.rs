@@ -1,7 +1,9 @@
 use super::*;
 #[cfg(test)]
 pub(super) use crate::mesh::people::listing::{HeardFacts, unheard_label, unheard_rows};
-pub(super) use crate::mesh::people::listing::{KeyChangeMark, PeerRow, grants_all, listing};
+pub(super) use crate::mesh::people::listing::{
+    KeyChangeMark, PeerRow, PeopleRow, grants_all, listing,
+};
 
 pub(super) const STATUS_REFUSAL_TAIL: &str = "Status is only requested from sessions you trust.";
 
@@ -24,7 +26,7 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
         out_text(note);
         return Ok(());
     }
-    out_path_text(&render_peers(&rows, &namer, now, prefix).render(prefix));
+    out_path_text(&render_people(&rows, &namer, now, prefix).render(prefix));
     Ok(())
 }
 
@@ -314,17 +316,34 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
             .peer_row(destination)
             .map(|peer| format!("last seen {}", age_text(now, peer.last_seen)))
             .unwrap_or_else(|| "not seen this run".to_string());
-        lines.push(
-            NoticeText::from("  ")
-                .peer(namer.who(Some(identity), destination).to_string())
-                .frame(format!(" . {destination} . {trust} . {heard}")),
-        );
+        lines.push(user_session_line(
+            namer.who(Some(identity), destination).to_string(),
+            destination,
+            trust,
+            &heard,
+            runtime.pending_connect(destination).is_some(),
+        ));
     }
     lines.push(
         "A name a user advertised is their own text; `.mesh people info <user>/<session>` shows one session in full."
             .into(),
     );
     joined_text(lines, "\n")
+}
+
+/// One session's line under `.mesh people info <user>`.
+fn user_session_line(
+    who: String,
+    destination: &str,
+    trust: &str,
+    heard: &str,
+    awaiting_reply: bool,
+) -> NoticeText {
+    let mut tail = format!(" . {destination} . {trust} . {heard}");
+    if awaiting_reply {
+        tail.push_str(&format!(" . {AWAITING_REPLY}"));
+    }
+    NoticeText::from("  ").peer(who).frame(tail)
 }
 
 pub(super) async fn info(
@@ -395,6 +414,18 @@ pub(super) async fn info(
         store.authorize(&identity, &destination),
         store.identity_standing(&identity),
     );
+    let mut detail = peer_detail_lines(
+        &destination,
+        peer.as_ref(),
+        hops,
+        successor,
+        &knock,
+        trust,
+        now,
+    );
+    if runtime.pending_connect(&destination).is_some() {
+        detail = with_awaiting_reply(detail);
+    }
     MeshOutput.say(
         NoticeText::from("who: ")
             .peer(
@@ -402,15 +433,7 @@ pub(super) async fn info(
                 runtime.who_at(&destination).to_string(),
             )
             .frame("\n")
-            .then(render_peer_detail(
-                &destination,
-                peer.as_ref(),
-                hops,
-                successor,
-                &knock,
-                trust,
-                now,
-            )),
+            .then(joined_text(detail, "\n")),
     );
     if matches!(knock, KnockLookup::Unreadable) {
         MeshOutput.warn(
@@ -418,6 +441,17 @@ pub(super) async fn info(
         );
     }
     Ok(())
+}
+
+/// The lines of `.mesh people info <session>` with the wait on your reply code right
+/// after the `trust:` line.
+fn with_awaiting_reply(mut lines: Vec<NoticeText>) -> Vec<NoticeText> {
+    let at = lines
+        .iter()
+        .position(|line| line.plain().starts_with("trust: "))
+        .map_or(lines.len(), |at| at + 1);
+    lines.insert(at, AWAITING_REPLY.into());
+    lines
 }
 
 fn info_target(ctx: &RequestContext) -> Result<Option<String>> {
@@ -544,14 +578,41 @@ fn hops_cell(hops: Option<u8>) -> String {
     hops.map_or_else(|| "-".to_string(), |hops| hops.to_string())
 }
 
+/// `render_people` with no row waiting on your reply code.
+#[cfg(test)]
+pub(super) fn render_peers(
+    rows: &[PeerRow],
+    namer: &Namer,
+    now: SystemTime,
+    prefix: CommandPrefix,
+) -> NoticeText {
+    let rows: Vec<(&PeerRow, bool)> = rows.iter().map(|row| (row, false)).collect();
+    render_table(&rows, namer, now, prefix)
+}
+
+/// `.mesh people list`, with each row's wait on your reply code as the last line of its
+/// `state` cell.
+fn render_people(
+    rows: &[PeopleRow],
+    namer: &Namer,
+    now: SystemTime,
+    prefix: CommandPrefix,
+) -> NoticeText {
+    let rows: Vec<(&PeerRow, bool)> = rows
+        .iter()
+        .map(|row| (&row.row, row.awaiting_reply.is_some()))
+        .collect();
+    render_table(&rows, namer, now, prefix)
+}
+
 /// The table is quoted as it stands, since its name cells hold names peers advertised and
 /// your own names, so the one hint a cell carries, the command in the `no route` state, is
 /// spelled in `prefix` before it is quoted; the lines under it follow the prefix. Rows
 /// are grouped by user: you first, then the users with a name in name order, then the
 /// rest; within a user the rows keep the order they came in (newest heard first). Every
 /// row reads `<user>`, `<session>` as `namer` names them, with both short hashes last.
-pub(super) fn render_peers(
-    rows: &[PeerRow],
+fn render_table(
+    rows: &[(&PeerRow, bool)],
     namer: &Namer,
     now: SystemTime,
     prefix: CommandPrefix,
@@ -562,9 +623,9 @@ pub(super) fn render_peers(
     }
     let heard: Vec<&PeerRecord> = rows
         .iter()
-        .filter_map(|row| match row {
+        .filter_map(|(row, _)| match row {
             PeerRow::Heard(peer, ..) => Some(peer),
-            PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) => None,
+            PeerRow::DenyOnly(..) | PeerRow::MarkedOnly(..) | PeerRow::AwaitingOnly { .. } => None,
         })
         .collect();
     let mut table = mesh_table(&PEERS_TABLE_HEADER);
@@ -574,7 +635,7 @@ pub(super) fn render_peers(
     let mut key_changes = Vec::new();
     let mut built: Vec<(Option<String>, Who, [String; 5])> = Vec::with_capacity(rows.len());
     let no_route = prefix.render_hints(NO_ROUTE_STATE).into_owned();
-    for row in rows {
+    for &(row, awaiting_reply) in rows {
         let (identity, destination, cells) = match row {
             PeerRow::Heard(peer, trust, key_changed, facts) => {
                 let successor = peer.successor_in(heard.iter().copied(), now);
@@ -640,6 +701,21 @@ pub(super) fn render_peers(
                     ],
                 )
             }
+            PeerRow::AwaitingOnly {
+                destination,
+                identity,
+                trust,
+            } => (
+                identity.clone(),
+                destination,
+                [
+                    trust.to_string(),
+                    "-".to_string(),
+                    "-".to_string(),
+                    NOT_HEARD_STATE.to_string(),
+                    String::new(),
+                ],
+            ),
         };
         // A heard row's identity column is what the peer sent: it names the row only when
         // the destination re-derives from it, so a row cannot borrow another user's name.
@@ -661,6 +737,12 @@ pub(super) fn render_peers(
             identity.as_deref().map_or("-", short),
             short(destination)
         );
+        if awaiting_reply {
+            if !cells[3].is_empty() {
+                cells[3].push('\n');
+            }
+            cells[3].push_str(AWAITING_REPLY_STATE);
+        }
         built.push((proven, who, cells));
     }
     let mut first_seen: Vec<&str> = Vec::new();
@@ -1134,6 +1216,13 @@ pub(super) const ENDED_SESSION_MARK: &str = " (ended)";
 /// The `state` of a marked trust record no heard row announces from.
 pub(super) const NOT_HEARD_STATE: &str = "(not seen)";
 
+/// What `.mesh people info` says of a session whose invite you replied to with `.mesh
+/// connect` and that has not answered this node since.
+pub(super) const AWAITING_REPLY: &str = "waiting for them to accept your reply code";
+
+/// The last line of the `state` of such a session in `.mesh people list`.
+pub(super) const AWAITING_REPLY_STATE: &str = "(waiting for them to accept your reply code)";
+
 /// The standing of a deny-only record: a block with no heard peer to judge is the
 /// `DestinationDenied` verdict whatever the identity's standing.
 fn deny_only_label() -> &'static str {
@@ -1205,6 +1294,7 @@ pub(super) enum KnockLookup {
     Unreadable,
 }
 
+#[cfg(test)]
 pub(super) fn render_peer_detail(
     destination: &str,
     peer: Option<&PeerRecord>,
@@ -1214,6 +1304,21 @@ pub(super) fn render_peer_detail(
     trust: &str,
     now: SystemTime,
 ) -> NoticeText {
+    joined_text(
+        peer_detail_lines(destination, peer, hops, successor, knock, trust, now),
+        "\n",
+    )
+}
+
+fn peer_detail_lines(
+    destination: &str,
+    peer: Option<&PeerRecord>,
+    hops: Option<u8>,
+    successor: Option<&PeerRecord>,
+    knock: &KnockLookup,
+    trust: &str,
+    now: SystemTime,
+) -> Vec<NoticeText> {
     let mut lines = vec![NoticeText::from(format!("session address: {destination}"))];
     let name_row = |name: Option<&str>| NoticeText::from("name: ").peer(name_label(name));
     if let Some(peer) = peer {
@@ -1265,7 +1370,7 @@ pub(super) fn render_peer_detail(
         ),
     }
     lines.push("Names and intros are those sessions' own text.".into());
-    joined_text(lines, "\n")
+    lines
 }
 
 /// Every line that names a session `<user> / <session>` puts its short hash after the

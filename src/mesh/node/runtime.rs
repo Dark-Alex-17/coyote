@@ -367,6 +367,7 @@ pub(crate) struct MeshRuntime {
     instance_row: parking_lot::Mutex<InstanceRow>,
     pub(super) peers: Arc<PeerTable>,
     pub(super) last_failures: LastFailures,
+    pending_connects: crate::mesh::connects::PendingConnects,
     propagation_nodes: Arc<PropagationNodeTable>,
     pub(super) configured_propagation_nodes: Arc<ConfiguredPropagationNodes>,
     pub(super) trust: Arc<TrustStore>,
@@ -600,6 +601,7 @@ impl MeshRuntime {
             KnockCache::new(&paths.cache_dir, config.knock_retention_hours),
             options.hooks.clone(),
         ));
+        let pending_connects = crate::mesh::connects::PendingConnects::load(&paths.cache_dir);
         let rnsd_lan = Some(RnsdLanReader::new(
             options.rnsd.clone(),
             config.rnsd.instance(),
@@ -651,6 +653,7 @@ impl MeshRuntime {
             instance_row: parking_lot::Mutex::new(instance_row),
             peers,
             last_failures: LastFailures::default(),
+            pending_connects,
             propagation_nodes,
             configured_propagation_nodes: Arc::new(ConfiguredPropagationNodes::new(
                 config.propagation_node_addresses(),
@@ -1045,6 +1048,21 @@ impl MeshRuntime {
     /// has, or the latest was answered.
     pub(crate) fn last_failure(&self, destination: &str) -> Option<LastFailure> {
         self.last_failures.get(destination)
+    }
+
+    /// The invite of session `destination` you replied to with `.mesh connect` and whose
+    /// inviter has not accepted the reply code yet, as far as this node can tell: the
+    /// row clears once that session answers a request.
+    pub(crate) fn pending_connect(
+        &self,
+        destination: &str,
+    ) -> Option<crate::mesh::connects::ConnectRecord> {
+        self.pending_connects.get(destination)
+    }
+
+    /// Every `pending_connect`, by session.
+    pub(crate) fn pending_connects(&self) -> HashMap<String, crate::mesh::connects::ConnectRecord> {
+        self.pending_connects.all()
     }
 
     /// Where a file fetched from a peer is staged: under the directory
@@ -1853,6 +1871,11 @@ impl MeshRuntime {
         let now = SystemTime::now();
         note_version_refusal(&self.peers, &dest_hex, path, sent, &outcome);
         self.last_failures.note(&dest_hex, &outcome, now);
+        // Only an answer ends the wait on a reply code: a refusal or silence says
+        // nothing about whether the inviter accepted it.
+        if outcome.is_ok() {
+            self.pending_connects.on_answered(&dest_hex);
+        }
         note_recently_seen(&self.peers, &dest_hex, outcome, now)
     }
 

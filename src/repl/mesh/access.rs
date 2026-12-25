@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::connects::{CONNECT_RECORD_VERSION, ConnectRecord, ConnectStore};
 use crate::mesh::invite::{self, ConnectTrust, InviteCode};
 use crate::mesh::invites::InviteScope;
 
@@ -481,6 +482,8 @@ fn fetch_cards_after_grant(ctx: &RequestContext, identity: &str, destination: Op
 const CONNECT_ONLY_SESSION: &str = "Only this session";
 const CONNECT_EVERY_SESSION: &str = "Every session of this user";
 const CONNECT_WAITING: &str = "Send this reply code back to whoever invited you. You are waiting for them to accept: until they enter it, their session does not answer yours.";
+const CONNECT_LOST_CODE: &str =
+    "Lost the reply code? Run `.mesh connect` with the same invite code again to see it.";
 
 /// Trusts whoever sent the invite code on the line and prints the reply code that lets
 /// them trust this session back. The inviter is not asked for its card here, since it
@@ -524,14 +527,19 @@ pub(super) async fn connect(
     let own_session: [u8; 16] = decode_hex(&runtime.current_destination_hash())
         .and_then(|bytes| bytes.try_into().ok())
         .ok_or_else(|| anyhow!("This session's address could not be read."))?;
-    let outcome = invite::connect(
-        &store,
-        &*ctx.app.mesh,
-        &own_session,
-        &invite,
+    let now = SystemTime::now();
+    let outcome = invite::connect(&store, &*ctx.app.mesh, &own_session, &invite, scope, now)?;
+    let identity = match &outcome.trusted {
+        ConnectTrust::Session(trusted) => canonical_hash(&trusted.identity_hash),
+        ConnectTrust::User { identity_hash, .. } => Some(identity_hash.clone()),
+    };
+    let recorded = ConnectStore::new(runtime.cache_dir()).record(ConnectRecord {
+        version: CONNECT_RECORD_VERSION,
+        destination: destination.clone(),
+        identity,
         scope,
-        SystemTime::now(),
-    )?;
+        created: Rfc3339::at(now),
+    });
     let namer = trust_namer(ctx, &store);
     let mut lines = match &outcome.trusted {
         ConnectTrust::Session(trusted) => {
@@ -552,7 +560,15 @@ pub(super) async fn connect(
     };
     lines.push(format!("Your reply code: {}", outcome.reply));
     lines.push(CONNECT_WAITING.to_string());
+    lines.push(CONNECT_LOST_CODE.to_string());
     out_text(&lines.join("\n"));
+    // The trust is already given, so a list that could not be written only costs the
+    // waiting mark in `.mesh people list`.
+    if let Err(err) = recorded {
+        err_text(&format!(
+            "Your reply code could not be noted as waiting for them to accept, so `.mesh people list` will not show it: {err:#}."
+        ));
+    }
     Ok(())
 }
 
@@ -747,6 +763,7 @@ pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             }
             let outcome = store.untrust_destination(mesh, &destination, false)?;
             reset_knock_surfacing(ctx, &outcome.identity);
+            forget_pending_connect(ctx, &destination);
             let who = namer.who(Some(&outcome.identity), &destination);
             out_text(&format!(
                 "Revoked {who}: {} stays known and can ask again. {}",
@@ -769,6 +786,7 @@ pub(super) fn untrust(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             )?;
             if confirmed {
                 reset_knock_surfacing(ctx, &identity);
+                forget_pending_connect(ctx, &identity);
             }
         }
         UntrustArg::Stale {
@@ -801,6 +819,23 @@ fn untrusted_tail(destination: &str, deny_stays: bool) -> String {
 
 pub(crate) const UNTRUSTED_REQUEST_LISTED: &str =
     "A request from it to be trusted is listed by .mesh access requests again.";
+
+/// Ends any wait on a reply code to the session or user `hash`, in the list under the
+/// running node's cache dir or, with the mesh off, the configured one. The untrust or
+/// block stands either way, so a list that could not be rewritten is a warning.
+fn forget_pending_connect(ctx: &RequestContext, hash: &str) {
+    let cache_dir = ctx
+        .app
+        .mesh
+        .get()
+        .map(|runtime| runtime.cache_dir().to_path_buf())
+        .unwrap_or_else(|| MeshPaths::from_env().cache_dir);
+    if let Err(err) = invite::forget_connect(&cache_dir, hash) {
+        err_text(&format!(
+            "The wait for them to accept your reply code could not be cleared, so `.mesh people list` may still show it: {err:#}."
+        ));
+    }
+}
 
 /// The namer for the trust verbs: the running node's, else one read from `store` alone
 /// when the node is off, which knows no session of yours.
@@ -1182,6 +1217,7 @@ pub(super) fn block(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
             };
             if block_identity(&store, &namer, mesh, target, confirm, note, now)? {
                 reset_knock_surfacing(ctx, &identity);
+                forget_pending_connect(ctx, &identity);
             }
         }
     }
@@ -1212,6 +1248,7 @@ fn block_session(
     if let Some(identity) = &outcome.identity {
         reset_knock_surfacing(ctx, identity);
     }
+    forget_pending_connect(ctx, destination);
     let who = namer.who(outcome.identity.as_deref(), destination);
     let user_clause = outcome.identity.as_ref().map_or_else(String::new, |_| {
         format!(" ({} otherwise unchanged)", who.user)

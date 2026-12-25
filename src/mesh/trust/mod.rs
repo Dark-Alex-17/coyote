@@ -93,8 +93,8 @@ pub(crate) use key_change::{
     PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT,
 };
 use names::{apply_label, namer_of};
-use reload::{DiskStamp, Reloaded};
-pub(crate) use reload::{SiblingTrustSink, TrustChanges};
+use reload::Reloaded;
+pub(crate) use reload::{DiskStamp, SiblingTrustSink, TrustChanges};
 
 use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::bounded_fifo::BoundedFifo;

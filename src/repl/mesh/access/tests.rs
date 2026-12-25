@@ -342,12 +342,69 @@ mod with_a_node {
                 );
                 assert_eq!(printed_reply(&out), ReplyCode::new(fx.own_session(), TOKEN));
                 assert!(
-                    out.ends_with(&format!("{CONNECT_WAITING}\n")),
+                    out.ends_with(&format!("{CONNECT_WAITING}\n{CONNECT_LOST_CODE}\n")),
                     "{flag}: {out}"
                 );
                 fx.stop().await;
             });
         }
+    }
+
+    /// Each connect files the inviting session as waiting on your reply code, with its
+    /// user ID; connecting again with the same code replaces the row rather than adding
+    /// one, and keeps the line that says how to see the code again.
+    #[test]
+    #[serial]
+    fn connect_notes_the_reply_code_as_waiting_and_a_repeat_replaces_the_row() {
+        let _guard = TestConfigDirGuard::new("repl-mesh-connect-pending");
+        let _script = prompt_script::install_picks(&[]);
+        run_async(async {
+            let mut fx = Connecting::start("connect-pending").await;
+            let store = ConnectStore::new(fx.started.runtime.cache_dir());
+
+            for (flag, scope) in [
+                ("--session", InviteScope::Session),
+                ("--user", InviteScope::User),
+            ] {
+                let line = fx.invite_line(flag);
+                let (out, result) = connect_line(&mut fx.ctx, &line).await;
+                result.unwrap();
+                assert!(
+                    out.contains(
+                        "\nLost the reply code? Run `.mesh connect` with the same invite code again to see it.\n"
+                    ),
+                    "{flag}: {out}"
+                );
+                let rows = store.list().unwrap();
+                assert_eq!(rows.len(), 1, "{flag}: {rows:?}");
+                assert_eq!(rows[0].destination, fx.inviter.destination_hash, "{flag}");
+                assert_eq!(
+                    rows[0].identity.as_deref(),
+                    Some(fx.inviter.identity_hash.as_str()),
+                    "{flag}"
+                );
+                assert_eq!(rows[0].scope, scope, "{flag}");
+                assert!(
+                    fx.started
+                        .runtime
+                        .pending_connect(&fx.inviter.destination_hash)
+                        .is_some(),
+                    "{flag}"
+                );
+            }
+
+            let line = format!("access block user {} --yes", fx.inviter.identity_hash);
+            let (_, result) = connect_line(&mut fx.ctx, &line).await;
+            result.unwrap();
+            assert!(store.list().unwrap().is_empty());
+            assert_eq!(
+                fx.started
+                    .runtime
+                    .pending_connect(&fx.inviter.destination_hash),
+                None
+            );
+            fx.stop().await;
+        });
     }
 
     #[test]

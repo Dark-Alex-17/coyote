@@ -331,6 +331,9 @@ pub(crate) struct PersonFacts {
     /// The background status card fetch stopped asking them: they refused it or let it go
     /// unanswered.
     pub refused_us: bool,
+    /// How long ago you replied to their invite with `.mesh connect`, while they have not
+    /// answered a request since.
+    pub awaiting_reply: Option<Duration>,
 }
 
 /// What the table of sessions seen holds about the session, and the trust list's verdict.
@@ -393,11 +396,16 @@ pub(crate) async fn person_facts(runtime: &MeshRuntime, destination: &str) -> Op
             ago: since(failure.at),
         });
     let refused_us = runtime.card_cadence().is_refused(&destination);
+    let awaiting_reply = runtime
+        .pending_connect(&destination)
+        .and_then(|record| record.created.time())
+        .map(since);
     Some(PersonFacts {
         row,
         path_known: route_known(runtime, &destination).await,
         last_failure,
         refused_us,
+        awaiting_reply,
     })
 }
 
@@ -425,16 +433,18 @@ pub(crate) fn diagnose_person(facts: &PersonFacts) -> DoctorReport {
     let last_refused = facts
         .last_failure
         .is_some_and(|failure| failure.kind == FailedContact::Refused);
-    DoctorReport {
-        checks: vec![
-            trust(facts.row.as_ref()),
-            last_seen(facts.row.as_ref()),
-            coyote_version(facts.row.as_ref()),
-            reachable(facts.path_known),
-            last_connection(facts.last_failure, incompatible),
-            refused_you(facts.refused_us, last_refused),
-        ],
+    let mut checks = vec![
+        trust(facts.row.as_ref()),
+        last_seen(facts.row.as_ref()),
+        coyote_version(facts.row.as_ref()),
+        reachable(facts.path_known),
+        last_connection(facts.last_failure, incompatible),
+        refused_you(facts.refused_us, last_refused),
+    ];
+    if facts.awaiting_reply.is_some() {
+        checks.push(awaiting_reply());
     }
+    DoctorReport { checks }
 }
 
 const ASK_FOR_TRUST: &str = "ask them to trust you with `.mesh access ask <who>`";
@@ -644,6 +654,18 @@ fn refused_you(refused_us: bool, last_refused: bool) -> Check {
     }
 }
 
+fn awaiting_reply() -> Check {
+    Check {
+        status: CheckStatus::Warn,
+        what: "reply code",
+        detail: "waiting for them to accept your reply code; it clears once you message or check on them"
+            .to_string(),
+        next_step: Some(
+            "Send them the reply code again: `.mesh connect <code>` with their invite code shows it again.",
+        ),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -844,6 +866,7 @@ mod tests {
             path_known: true,
             last_failure: None,
             refused_us: false,
+            awaiting_reply: None,
         }
     }
 
@@ -952,6 +975,10 @@ mod tests {
         facts.push(PersonFacts {
             last_failure: failed(FailedContact::Refused),
             refused_us: true,
+            ..reachable_person()
+        });
+        facts.push(PersonFacts {
+            awaiting_reply: Some(Duration::from_secs(60)),
             ..reachable_person()
         });
         facts
@@ -1504,6 +1531,37 @@ mod tests {
             "they also refused or did not answer a request for their status card"
         );
         assert_eq!(refused.next_step, None);
+    }
+
+    #[test]
+    fn a_reply_code_still_waiting_warns_with_how_to_send_it_again() {
+        let check = person_check(
+            PersonFacts {
+                awaiting_reply: Some(Duration::from_secs(5 * 60)),
+                ..reachable_person()
+            },
+            "reply code",
+        );
+        assert_eq!(check.status, CheckStatus::Warn);
+        assert_eq!(
+            check.detail,
+            "waiting for them to accept your reply code; it clears once you message or check on them"
+        );
+        assert_eq!(
+            check.next_step,
+            Some(
+                "Send them the reply code again: `.mesh connect <code>` with their invite code shows it again."
+            )
+        );
+    }
+
+    #[test]
+    fn no_reply_code_check_shows_while_none_is_waiting() {
+        let report = diagnose_person(&reachable_person());
+        assert!(
+            report.checks.iter().all(|check| check.what != "reply code"),
+            "{report:?}"
+        );
     }
 
     #[test]

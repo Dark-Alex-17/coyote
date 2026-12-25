@@ -3,6 +3,8 @@ mod access;
 #[cfg(all(test, unix))]
 mod broadcast;
 #[cfg(all(test, unix))]
+mod connects;
+#[cfg(all(test, unix))]
 mod fetch;
 #[cfg(all(test, unix))]
 mod message;

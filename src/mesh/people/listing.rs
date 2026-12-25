@@ -9,15 +9,30 @@ use crate::mesh::{MeshRuntime, PeerFacts, PeerRecord, destination_address};
 
 use rns_transport::hash::AddressHash;
 use std::collections::HashMap;
+use std::time::SystemTime;
 
 /// One `.mesh people list` line: a node heard on the mesh with its trust label and the key-change
 /// mark on its trust record; a denied destination nothing has announced from yet, listed
 /// so the deny (and any mark it carries) is visible; or a marked record whose destination
 /// has aged out of the peer table, listed so the mark outlives the row it was first shown on.
+/// A session whose invite you replied to, with the reply code not yet accepted, and that
+/// no other row lists is `AwaitingOnly`, so the wait shows before the session is seen.
 pub(crate) enum PeerRow {
     Heard(PeerRecord, &'static str, Option<KeyChangeMark>, HeardFacts),
     DenyOnly(TrustRecord, Option<KeyChangeMark>),
     MarkedOnly(TrustRecord, &'static str, KeyChangeMark),
+    AwaitingOnly {
+        destination: String,
+        identity: Option<String>,
+        trust: &'static str,
+    },
+}
+
+/// A `.mesh people list` row and, when you replied to that session's invite and it has
+/// not answered since, when you did.
+pub(crate) struct PeopleRow {
+    pub(crate) row: PeerRow,
+    pub(crate) awaiting_reply: Option<SystemTime>,
 }
 
 /// What you know about a heard row beyond its record: whether it has no route, as a row
@@ -49,13 +64,14 @@ pub(crate) struct KeyChangeMark {
 }
 
 /// Every row of `.mesh people list`: the heard peers in `records`' order, then the trust
-/// records no heard peer announces from. `routed` is the listing's one
-/// `MeshRuntime::routed` read over every heard row.
+/// records no heard peer announces from, then the sessions awaiting your reply code that
+/// neither lists. `routed` is the listing's one `MeshRuntime::routed` read over every
+/// heard row.
 pub(crate) fn listing(
     runtime: &MeshRuntime,
     records: Vec<PeerRecord>,
     routed: &HashMap<AddressHash, u8>,
-) -> Vec<PeerRow> {
+) -> Vec<PeopleRow> {
     let sessions = runtime.registered_sessions();
     let trust = runtime.trust();
     let facts: Vec<PeerFacts> = records
@@ -102,6 +118,37 @@ pub(crate) fn listing(
         |record| unheard_label(&trust, record),
         |identity| grants_all(&trust, identity),
     ));
+    let mut pending = runtime.pending_connects();
+    let mut rows: Vec<PeopleRow> = rows
+        .into_iter()
+        .map(|row| {
+            let destination = match &row {
+                PeerRow::Heard(peer, ..) => &peer.destination_hash,
+                PeerRow::DenyOnly(record, _) | PeerRow::MarkedOnly(record, ..) => &record.hash,
+                PeerRow::AwaitingOnly { destination, .. } => destination,
+            };
+            let awaiting_reply = pending
+                .remove(destination)
+                .and_then(|record| record.created.time());
+            PeopleRow {
+                row,
+                awaiting_reply,
+            }
+        })
+        .collect();
+    let mut unlisted: Vec<_> = pending.into_values().collect();
+    unlisted.sort_by(|a, b| a.destination.cmp(&b.destination));
+    rows.extend(unlisted.into_iter().map(|record| {
+        let identity = record.identity.as_deref().unwrap_or_default();
+        PeopleRow {
+            row: PeerRow::AwaitingOnly {
+                trust: standing_label(&trust, identity, &record.destination),
+                destination: record.destination,
+                identity: record.identity,
+            },
+            awaiting_reply: record.created.time(),
+        }
+    }));
     rows
 }
 
@@ -109,9 +156,16 @@ pub(crate) fn listing(
 /// identity it is bound to, so a stale record of a since-blocked identity reads
 /// `blocked (user)`.
 pub(crate) fn unheard_label(trust: &TrustStore, record: &TrustRecord) -> &'static str {
-    let identity = record.identity.as_deref().unwrap_or_default();
+    standing_label(
+        trust,
+        record.identity.as_deref().unwrap_or_default(),
+        &record.hash,
+    )
+}
+
+fn standing_label(trust: &TrustStore, identity: &str, destination: &str) -> &'static str {
     trust_label(
-        trust.authorize(identity, &record.hash),
+        trust.authorize(identity, destination),
         trust.identity_standing(identity),
     )
 }
