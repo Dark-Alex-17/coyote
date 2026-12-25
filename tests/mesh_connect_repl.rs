@@ -22,12 +22,11 @@
 //! - A menu pick with no flag trusts and prints the reply code; connecting twice with
 //!   the same code is harmless (no error, no duplicate trust rows).
 //!
-//! `.mesh invite` is not dispatched on this branch, so the invite codes are built here
-//! from the invite code layout in `src/mesh/invite.rs` (version, 16-byte session
-//! address, 10-byte token, base32 in groups of four, two GF(32) check symbols). The
-//! inviting session is seen by planting a peer-table row before a cold start, and the
-//! node joins through a loopback listener this test owns, held silent. Every wait is
-//! bounded.
+//! The invite codes are built here from the invite code layout in `src/mesh/invite.rs`
+//! (version, 16-byte session address, 10-byte token, base32 in groups of four, two
+//! GF(32) check symbols). The inviting session is seen by planting a peer-table row
+//! before a cold start, and the node joins through a loopback listener this test owns,
+//! held silent. Every wait is bounded.
 //!
 //! **Unix only**, for the same reasons as `mesh_autostart_repl.rs`.
 
