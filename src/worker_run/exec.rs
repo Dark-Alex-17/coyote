@@ -227,6 +227,9 @@ fn starts_with_agent(plan: &RunPlan) -> bool {
     matches!(plan.steps.first(), Some(Step::Command { verb, .. }) if verb == "agent")
 }
 
+/// Every branch and child context shares the root's `RunStats` and records each call
+/// on it, so these counters already hold the descendants' usage; adding the
+/// descendant ledger on top would count those calls twice.
 fn run_usage(stats: &RunStatsSnapshot) -> RunUsage {
     RunUsage {
         turns: stats.model_calls,
@@ -303,16 +306,22 @@ fn silence_stdout() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::client::TokenUsage;
+    use crate::config::RunCallOutcome;
     use crate::function::user_interaction::{WorkerRunGuard, handle_user_tool};
     use crate::function::{ToolCall, ToolResult};
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
+    use crate::supervisor::mailbox::Inbox;
+    use crate::supervisor::{AgentExitStatus, AgentHandle, AgentResult, Supervisor};
     use crate::testing::{ScratchDirGuard, TestConfigDirGuard};
     use crate::worker_run::protocol::{InteractionPolicy, WorkerTaskId};
+    use parking_lot::RwLock;
     use serde_json::json;
     use serial_test::serial;
     use std::collections::BTreeMap;
     use std::fs;
     use std::sync::atomic::AtomicUsize;
+    use std::time::{Duration, Instant};
 
     const SESSION: &str = "work-0123456789abcdef01234567";
 
@@ -580,6 +589,102 @@ mod tests {
             assert_eq!(worker_denied_question(), None);
             assert!(run.session_file(None, SESSION).is_file());
         }
+    }
+
+    /// The child stops only when cancelled, so the run can only end answered with the
+    /// child's signal set if teardown cancelled it.
+    #[test]
+    #[serial]
+    fn a_denied_question_cancels_child_agents_still_running() {
+        let run = TestBox::dry_run("worker-exec-denied-cancels");
+        let child_abort = create_abort_signal();
+        let signal = Arc::clone(&child_abort);
+        let mut runner = completion_runner(move |_input, ctx, _abort| {
+            let abort = Arc::clone(&signal);
+            let join_handle = tokio::spawn(async move {
+                while !abort.aborted() {
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                Ok(AgentResult {
+                    id: "a1".to_string(),
+                    agent_name: "explore".to_string(),
+                    output: String::new(),
+                    exit_status: AgentExitStatus::Completed,
+                    session_id: None,
+                })
+            });
+            let mut supervisor = Supervisor::new(4, 3);
+            supervisor
+                .register(AgentHandle {
+                    id: "a1".to_string(),
+                    agent_name: "explore".to_string(),
+                    depth: 1,
+                    inbox: Arc::new(Inbox::new()),
+                    abort_signal: Arc::clone(&signal),
+                    join_handle,
+                    child_supervisor: None,
+                    session_id: None,
+                    child_session_root: None,
+                    succeeded: Default::default(),
+                    started_at: Instant::now(),
+                })
+                .unwrap();
+            ctx.supervisor = Some(Arc::new(RwLock::new(supervisor)));
+            boxed_completion(async move {
+                let args = json!({ "question": "which branch? q8r", "options": ["a", "b"] });
+                handle_user_tool(ctx, "user__select", &args).await?;
+                bail!("The worker run stopped");
+            })
+        });
+
+        let outcome = run.run_with(vec![prompt("pick one")], &mut runner);
+
+        assert_eq!(outcome.status, RunOutcomeStatus::Answered, "{outcome:?}");
+        assert_eq!(
+            outcome.interaction_question.as_deref(),
+            Some("which branch? q8r")
+        );
+        assert!(child_abort.aborted_ctrlc());
+    }
+
+    /// A child context records its call on the run's shared stats as the client does,
+    /// which also files it in the descendant ledger; the outcome counts it once.
+    #[test]
+    #[serial]
+    fn a_child_agents_usage_is_counted_once_in_the_outcome() {
+        let run = TestBox::dry_run("worker-exec-child-usage");
+        let mut runner = completion_runner(|_input, ctx, _abort| {
+            let mut child = RequestContext::new_for_child(
+                Arc::clone(&ctx.app),
+                ctx,
+                1,
+                Arc::new(Inbox::new()),
+                "agent_test_1".to_string(),
+            );
+            let usage = TokenUsage {
+                input_tokens: Some(70),
+                output_tokens: Some(9),
+                ..Default::default()
+            };
+            let model = child.current_model().clone();
+            child.record_run_call(RunCallOutcome::Succeeded {
+                usage: Some(&usage),
+                cost: Some(0.5),
+            });
+            child.record_token_usage(Some(usage), &model);
+            let descendants = ctx.run_stats.descendants().total();
+            assert_eq!(descendants.calls, 1);
+            assert_eq!(descendants.tokens.input_tokens, Some(70));
+            boxed_completion(async { Ok((String::new(), Vec::new())) })
+        });
+
+        let outcome = run.run_with(vec![prompt("delegate")], &mut runner);
+
+        assert_answered(&outcome);
+        assert_eq!(outcome.usage.turns, 1, "{outcome:?}");
+        assert_eq!(outcome.usage.input_tokens, Some(70), "{outcome:?}");
+        assert_eq!(outcome.usage.output_tokens, Some(9), "{outcome:?}");
+        assert_eq!(outcome.usage.cost_usd, Some(0.5), "{outcome:?}");
     }
 
     #[test]
