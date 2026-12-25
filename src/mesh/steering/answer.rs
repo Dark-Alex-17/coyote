@@ -129,9 +129,15 @@ mod tests {
     #[cfg(unix)]
     mod live {
         use super::*;
-        use crate::config::create_test_ctx;
+        use crate::client::{Model, ModelData};
+        use crate::config::{
+            Agent, AgentConfig, AppState, RequestContext, RoleLike, WorkingMode, create_test_ctx,
+        };
+        use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
+        use crate::hooks::HookEvent;
         use crate::mesh::Rfc3339;
+        use crate::mesh::events::{RecordingHookSink, env_value};
         use crate::mesh::idle::IdleSink;
         use crate::mesh::message::{Disposition, PeerBody};
         use crate::mesh::node::HUMAN_DECLINED;
@@ -144,6 +150,7 @@ mod tests {
         };
         use crate::mesh::trust::TrustOptions;
         use crate::repl::mesh::run_captured;
+        use crate::turn::SilentSink;
         use crate::utils::create_abort_signal;
         use rns_transport::iface::tcp_server::TcpServer;
         use std::sync::Arc;
@@ -221,6 +228,161 @@ mod tests {
             assert!(slot.stop().await.unwrap());
             stub.stop().await;
             started.relay_handle.abort();
+        }
+
+        fn function_calling_model() -> Model {
+            let mut data = ModelData::new("with-fc");
+            data.supports_function_calling = true;
+            Model::from_config("openai", &[data]).remove(0)
+        }
+
+        /// A REPL context on `app` whose model calls functions and whose catalogue
+        /// declares the mesh tools, so the open steers are its model's to answer.
+        fn steering_ctx(app: &Arc<AppState>) -> RequestContext {
+            let mut ctx = RequestContext::new(Arc::clone(app), WorkingMode::Repl);
+            ctx.ui = Arc::new(SilentSink);
+            ctx.model = function_calling_model();
+            ctx.tool_scope.functions.append_mesh_functions();
+            assert!(ctx.steering_capable());
+            ctx
+        }
+
+        fn answer_call(stub: &PeerStub, id: &str) -> ToolCall {
+            ToolCall::new(
+                name(),
+                json!({"steer": steer_handle(stub, id).to_string(), "answer": "yes"}),
+                None,
+            )
+        }
+
+        fn steers_answered(hooks: &RecordingHookSink) -> Vec<Vec<(&'static str, String)>> {
+            hooks
+                .drain()
+                .into_iter()
+                .filter(|(event, _)| *event == HookEvent::MeshSteerAnswered)
+                .map(|(_, envs)| envs)
+                .collect()
+        }
+
+        /// The model's call goes through tool dispatch to the peer as this session's
+        /// reply, and the steer settles as the model's answer, though the tool is
+        /// declared per request and never sits in the catalogue.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_model_call_to_the_answer_tool_answers_an_open_steer() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-dispatch").await;
+            let hooks = RecordingHookSink::attach(&slot.hooks());
+            let mut ctx = steering_ctx(&app);
+            assert!(!ctx.tool_scope.functions.contains(&name()));
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            hooks.drain();
+
+            let replied = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(replied["status"], "replied", "{replied}");
+            let seen = stub.seen();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].in_reply_to.as_deref(), Some("s1"));
+            assert!(store.list(SystemTime::now()).unwrap().is_empty());
+            let answered = steers_answered(&hooks);
+            assert_eq!(answered.len(), 1, "{answered:?}");
+            assert_eq!(env_value(&answered[0], "COYOTE_MESH_CLOSER"), Some("model"));
+            assert_eq!(
+                env_value(&answered[0], "COYOTE_MESH_MESSAGE_ID"),
+                Some("s1")
+            );
+            let review = ReviewStore::new(
+                started.runtime.cache_dir(),
+                &started.runtime.current_instance_id(),
+            );
+            let filed = review
+                .find(&steer_handle(&stub, "s1"), SystemTime::now())
+                .unwrap()
+                .unwrap();
+            assert_eq!(filed.answer, "yes");
+
+            let (out, result) =
+                run_captured(&mut ctx, create_abort_signal(), Some("steering log")).await;
+            result.unwrap();
+            assert!(
+                out.lines()
+                    .any(|line| line.trim() == "answered by your model: yes"),
+                "{out}"
+            );
+
+            stop(&slot, stub, started).await;
+        }
+
+        /// With no steer open, and with one open but withheld from a graph node's model
+        /// or a forked branch, the tool is not declared, so a call to it is refused as
+        /// an unknown tool and nothing is sent or settled.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_call_to_the_answer_tool_while_it_is_not_declared_is_refused() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-undeclared").await;
+            let hooks = RecordingHookSink::attach(&slot.hooks());
+            let refused = |err: anyhow::Error| {
+                assert!(format!("{err:#}").contains("Unexpected call"), "{err:#}");
+            };
+
+            let mut ctx = steering_ctx(&app);
+            refused(answer_call(&stub, "s1").eval(&mut ctx).await.unwrap_err());
+
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            hooks.drain();
+            let mut in_node = steering_ctx(&app);
+            in_node.in_graph_llm_node = true;
+            let mut branch = steering_ctx(&app);
+            branch.forked_branch = true;
+            let mut not_capable = create_test_ctx();
+            not_capable.app = Arc::clone(&app);
+            for ctx in [&mut in_node, &mut branch, &mut not_capable] {
+                assert!(!ctx.steer_answer_open(SystemTime::now()));
+                refused(answer_call(&stub, "s1").eval(ctx).await.unwrap_err());
+            }
+
+            assert!(stub.seen().is_empty());
+            assert!(store.get("s1").unwrap().is_some());
+            assert!(steers_answered(&hooks).is_empty());
+            stop(&slot, stub, started).await;
+        }
+
+        /// A user agent whose catalogue declares the mesh tools but not the answer tool
+        /// answers an open steer the same way.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_agent_s_model_call_to_the_answer_tool_answers_an_open_steer() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-agent").await;
+            let mut agent = Agent::test_new(AgentConfig {
+                name: "steer-helper".to_string(),
+                ..AgentConfig::default()
+            });
+            agent.set_model(function_calling_model());
+            agent.functions_mut().append_mesh_functions();
+            assert!(!agent.functions().contains(&name()));
+            let mut ctx = RequestContext::new(Arc::clone(&app), WorkingMode::Repl);
+            ctx.ui = Arc::new(SilentSink);
+            ctx.agent = Some(agent);
+            assert!(ctx.steering_capable());
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+
+            let replied = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(replied["status"], "replied", "{replied}");
+            let seen = stub.seen();
+            assert_eq!(seen.len(), 1, "{seen:?}");
+            assert_eq!(seen[0].in_reply_to.as_deref(), Some("s1"));
+            assert!(store.get("s1").unwrap().is_none());
+            stop(&slot, stub, started).await;
         }
 
         /// The model's answer goes out as the owner's would, and the owner's answer and

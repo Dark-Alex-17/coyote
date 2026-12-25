@@ -32,6 +32,7 @@ use crate::mcp::{
     MCP_READ_META_FUNCTION_NAME_PREFIX, MCP_SEARCH_META_FUNCTION_NAME_PREFIX, McpServerFeatures,
     McpServersConfig, is_mcp_meta_function, render,
 };
+use crate::mesh::steering::answer;
 use crate::parsers::{bash, python, typescript};
 use crate::prompt::{PromptMemory, Prompter};
 use crate::supervisor::notification::{
@@ -2748,10 +2749,22 @@ impl ToolCall {
                 .find(&self.name)
                 .is_some_and(|function| function.agent),
         });
-        let (call_name, cmd_name, mut cmd_args, mut envs) = match agent.as_ref() {
-            Some(agent) => self.extract_call_config_from_agent(&functions, agent)?,
-            None => self.extract_call_config_from_ctx(&functions)?,
-        };
+        // The steer answer tool is declared per request rather than listed in the
+        // catalogue, so it is admitted exactly while the declaration would hold.
+        let (call_name, cmd_name, mut cmd_args, mut envs) =
+            if self.name == answer::name() && ctx.steer_answer_open(SystemTime::now()) {
+                (
+                    self.name.clone(),
+                    self.name.clone(),
+                    vec![],
+                    Default::default(),
+                )
+            } else {
+                match agent.as_ref() {
+                    Some(agent) => self.extract_call_config_from_agent(&functions, agent)?,
+                    None => self.extract_call_config_from_ctx(&functions)?,
+                }
+            };
 
         envs.entry("COYOTE_CURRENT_MODEL".to_string())
             .or_insert_with(|| ctx.current_model().id());

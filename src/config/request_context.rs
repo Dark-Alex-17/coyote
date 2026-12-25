@@ -2215,6 +2215,12 @@ impl RequestContext {
         self.app.mesh.open_steers(now)
     }
 
+    /// Whether the steer answer tool is declared to this context's model, and so whether
+    /// a call to it may run.
+    pub(crate) fn steer_answer_open(&self, now: SystemTime) -> bool {
+        !self.deliverable_steers(now).is_empty()
+    }
+
     /// `deliverable_steers` less the ones handed to the model, saved delivered, or in
     /// flight on a request: what every route that hands a steer over may still hand.
     /// A steer claimed for an autonomous turn stays out, since some session may have
@@ -2379,14 +2385,13 @@ impl RequestContext {
     pub(crate) fn apply_steering(&self, input: &mut Input) {
         let now = SystemTime::now();
         let epoch = self.app.mesh.steer_epoch();
-        let deliverable = self.deliverable_steers(now);
-        let open = !deliverable.is_empty();
+        let open = self.steer_answer_open(now);
         input.set_declared(answer::declaration(), open);
         if !open || input.tool_calls().is_some() {
             return;
         }
         let candidates = self
-            .unhanded(deliverable)
+            .unhanded_steers(now)
             .into_iter()
             .filter(|steer| {
                 !input
