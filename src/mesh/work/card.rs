@@ -15,10 +15,6 @@ use rmpv::Value;
 const WORK_KEY: &str = "work";
 
 /// The card's `work` entry for `profiles`, `None` when none can be listed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until our own status card emits work")
-)]
 pub(crate) fn work_card_field(profiles: &[ProfileDescriptor]) -> Option<(String, Value)> {
     card_preview(profiles)
         .work

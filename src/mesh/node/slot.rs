@@ -5,6 +5,7 @@ use crate::mesh::notify::{
 };
 use crate::mesh::people::WHO_MAX_CHARS;
 use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
+use crate::mesh::work::profile::ProfileSet;
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -63,6 +64,9 @@ impl Default for Notifier {
 /// `digest_hook` is who may regenerate the digest after a progress point captures a
 /// snapshot; only the interactive REPL installs a hook.
 ///
+/// `work_offer` is the profiles this node offers to the holders of a work grant; work is
+/// enabled while it is set, and only the worker sets it.
+///
 /// `progress_without_node` lets a test slot take progress points with no node running.
 #[derive(Default)]
 pub(crate) struct MeshSlot {
@@ -81,6 +85,7 @@ pub(crate) struct MeshSlot {
     /// A farewell for this session's own destination was ignored and logged, once per slot.
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
+    work_offer: ArcSwapOption<ProfileSet>,
     #[cfg(test)]
     progress_without_node: bool,
     #[cfg(test)]
@@ -501,6 +506,14 @@ impl MeshSlot {
     /// so the slot does not keep its driver alive.
     pub(crate) fn clear_digest_hook(&self) {
         self.digest_hook.store(None);
+    }
+
+    pub(crate) fn offer_work(&self, profiles: Arc<ProfileSet>) {
+        self.work_offer.store(Some(profiles));
+    }
+
+    pub(crate) fn work_offer(&self) -> Option<Arc<ProfileSet>> {
+        self.work_offer.load_full()
     }
 
     /// Renders once, then hands the lines to the current sink: the one the interactive

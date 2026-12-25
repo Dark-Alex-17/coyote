@@ -9,7 +9,10 @@ use crate::mesh::route::Route;
 use crate::mesh::snapshot::{MeshSnapshot, TurnState};
 use crate::mesh::trust::{Decision, TrustStore};
 use crate::mesh::wire::{Dupes, MapBuilder, MapReader};
-use crate::mesh::work::card::WorkOffer;
+use crate::mesh::work::card::{WorkOffer, work_card_field};
+use crate::mesh::work::fields::ProfileDescriptor;
+use crate::mesh::work::grant::{Acceptance, work_acceptance};
+use crate::mesh::work::profile::ProfileSet;
 use crate::mesh::{destination_address, display_text, redact_hashes};
 
 use async_trait::async_trait;
@@ -440,10 +443,6 @@ pub(crate) fn build_card(
 }
 
 /// A peer asking for the card, as the dispatcher proved it on the link.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "read by the per-requester card view")
-)]
 pub(crate) struct Requester {
     pub identity: Identity,
     pub destination: AddressHash,
@@ -608,6 +607,58 @@ pub(crate) trait CardSource: Send + Sync {
     }
 }
 
+/// What the slot shows `requester`: `fetch` to everyone, and the work cap and field to a
+/// requester `trust` accepts work from while `offer`, the profiles this node offers, is
+/// set. The owner's own view never carries work.
+fn slot_view(
+    requester: Option<&Requester>,
+    trust: Option<&TrustStore>,
+    offer: Option<&ProfileSet>,
+) -> RequesterCard {
+    let base = RequesterCard {
+        caps: vec!["fetch".to_string()],
+        extra_fields: Vec::new(),
+    };
+    let (Some(requester), Some(trust), Some(offer)) = (requester, trust, offer) else {
+        return base;
+    };
+    let verdict = work_acceptance(
+        trust,
+        &requester.identity.address_hash.to_hex_string(),
+        &requester.destination.to_hex_string(),
+        true,
+    );
+    work_view(base, verdict, &offer.descriptors())
+}
+
+/// `base` with `work` appended to its caps and the `work` field to its extra fields when
+/// `verdict` accepts, listing only the `offered` profiles the grant covers; any other
+/// verdict returns `base` untouched. Only the first covered default stays a default,
+/// since a receiver reads several as none.
+pub(crate) fn work_view(
+    mut base: RequesterCard,
+    verdict: Acceptance,
+    offered: &[ProfileDescriptor],
+) -> RequesterCard {
+    let Acceptance::Accept(grant) = verdict else {
+        return base;
+    };
+    let mut default_seen = false;
+    let covered: Vec<ProfileDescriptor> = offered
+        .iter()
+        .filter(|profile| grant.covers(&profile.name))
+        .cloned()
+        .map(|mut profile| {
+            profile.default &= !default_seen;
+            default_seen |= profile.default;
+            profile
+        })
+        .collect();
+    base.caps.push("work".to_string());
+    base.extra_fields.extend(work_card_field(&covered));
+    base
+}
+
 impl CardSource for MeshSlot {
     fn snapshot(&self) -> Option<Arc<MeshSnapshot>> {
         MeshSlot::snapshot(self)
@@ -645,11 +696,9 @@ impl CardSource for MeshSlot {
             .and_then(|runtime| runtime.shared_session_label())
     }
 
-    fn view(&self, _requester: Option<&Requester>) -> RequesterCard {
-        RequesterCard {
-            caps: vec!["fetch".to_string()],
-            extra_fields: Vec::new(),
-        }
+    fn view(&self, requester: Option<&Requester>) -> RequesterCard {
+        let trust = self.get().map(|runtime| runtime.trust());
+        slot_view(requester, trust.as_deref(), self.work_offer().as_deref())
     }
 }
 
@@ -992,13 +1041,20 @@ mod no_answer_tests {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::mesh_config::MeshBrief;
+    use crate::config::mesh_config::{
+        MeshBrief, ParamConfig, ParamType as ConfigType, ProfileConfig, WorkerConfig,
+    };
     use crate::config::todo::{TodoItem, TodoList};
     use crate::mesh::announce::is_control_or_invisible;
     use crate::mesh::snapshot::RepoInfo;
-    use crate::mesh::test_support::{contains_bytes, rust_sources, snapshot_fixture};
+    use crate::mesh::test_support::{
+        TrustList, contains_bytes, rust_sources, snapshot_fixture, t_epoch,
+    };
+    use crate::mesh::work::card::card_preview;
     use crate::mesh::work::constants::WORK_CARD_MAX_BYTES;
-    use crate::mesh::work::fields::{ParamDescriptor, ParamType, ProfileDescriptor};
+    use crate::mesh::work::fields::{ParamDescriptor, ParamType};
+    use crate::mesh::work::grant::{BudgetOverrides, ProfileScope, Why, WorkGrant};
+    use indexmap::IndexMap;
     use rns_transport::resource::LINK_PACKET_MDU;
     use std::fs;
     use std::path::PathBuf;
@@ -1556,6 +1612,346 @@ mod tests {
         ] {
             assert_eq!(packed(&handler.card_for(stranger, now()).to_value()), base);
         }
+    }
+
+    /// `coding`, the default, with a str param `repo`, and `review` with none.
+    fn offered_profiles() -> ProfileSet {
+        let profile = |name: &str, line: &str, params: Vec<(&str, ParamConfig)>| ProfileConfig {
+            name: name.to_string(),
+            macro_lines: vec![line.to_string()],
+            params: params
+                .into_iter()
+                .map(|(name, config)| (name.to_string(), config))
+                .collect::<IndexMap<_, _>>(),
+            run_timeout_secs: None,
+            outputs: Vec::new(),
+            sandbox: false,
+            restartable: false,
+        };
+        let repo = ParamConfig {
+            kind: ConfigType::Str,
+            required: true,
+            max_chars: Some(200),
+            values: None,
+            pattern: None,
+            path: false,
+        };
+        ProfileSet::compile(&WorkerConfig {
+            profiles: vec![
+                profile("coding", "review {{repo}}", vec![("repo", repo)]),
+                profile("review", "say hi", Vec::new()),
+            ],
+            default_profile: Some("coding".to_string()),
+            ..WorkerConfig::default()
+        })
+        .unwrap()
+    }
+
+    fn grant(profiles: ProfileScope) -> WorkGrant {
+        WorkGrant::new(profiles, BudgetOverrides::default(), None, None, t_epoch(1))
+    }
+
+    fn new_requester(destination: AddressHash) -> Requester {
+        use rns_transport::identity::PrivateIdentity;
+        use rns_transport::rand_core::OsRng;
+
+        Requester {
+            identity: *PrivateIdentity::new_from_rand(OsRng).as_identity(),
+            destination,
+        }
+    }
+
+    fn hexes(requester: &Requester) -> (String, String) {
+        (
+            requester.identity.address_hash.to_hex_string(),
+            requester.destination.to_hex_string(),
+        )
+    }
+
+    fn copy_of(requester: &Requester) -> Requester {
+        Requester {
+            identity: requester.identity,
+            destination: requester.destination,
+        }
+    }
+
+    /// The slot's view over a trust list and an optional work offer, without a runtime.
+    struct WorkSource {
+        trust: TrustStore,
+        offer: Option<ProfileSet>,
+    }
+
+    impl CardSource for WorkSource {
+        fn snapshot(&self) -> Option<Arc<MeshSnapshot>> {
+            Some(Arc::new(snapshot_fixture()))
+        }
+
+        fn objective_override(&self) -> Option<Arc<String>> {
+            None
+        }
+
+        fn digest(&self) -> Option<Arc<Digest>> {
+            None
+        }
+
+        fn display_name(&self) -> Option<String> {
+            None
+        }
+
+        fn about(&self) -> Option<String> {
+            None
+        }
+
+        fn person_name(&self) -> Option<String> {
+            None
+        }
+
+        fn shared_session(&self) -> Option<String> {
+            None
+        }
+
+        fn view(&self, requester: Option<&Requester>) -> RequesterCard {
+            slot_view(requester, Some(&self.trust), self.offer.as_ref())
+        }
+    }
+
+    fn descriptor(profiles: &ProfileSet, name: &str) -> ProfileDescriptor {
+        profiles.get(name).unwrap().descriptor()
+    }
+
+    #[test]
+    fn only_a_granted_requester_is_served_work_and_every_other_card_is_unchanged() {
+        let granted = new_requester(AddressHash::new([0x21; 16]));
+        let ungranted = new_requester(AddressHash::new([0x22; 16]));
+        let stranger = new_requester(AddressHash::new([0x23; 16]));
+        let (granted_id, granted_dest) = hexes(&granted);
+        let (ungranted_id, ungranted_dest) = hexes(&ungranted);
+        let (writer, tmp) = TrustList::default()
+            .destination(&granted_dest, &granted_id)
+            .destination(&ungranted_dest, &ungranted_id)
+            .open("card-work-granted");
+        writer
+            .set_work_grant(
+                &granted_id,
+                grant(ProfileScope::Named(vec!["coding".to_string()])),
+            )
+            .unwrap();
+        let offering = Arc::new(WorkSource {
+            trust: TrustStore::open(&tmp.path).unwrap(),
+            offer: Some(offered_profiles()),
+        });
+        let not_offering = Arc::new(WorkSource {
+            trust: TrustStore::open(&tmp.path).unwrap(),
+            offer: None,
+        });
+        let handler = StatusHandler::new(Arc::downgrade(&offering) as Weak<dyn CardSource>);
+        let without = StatusHandler::new(Arc::downgrade(&not_offering) as Weak<dyn CardSource>);
+        let base = encoded(&without.card(now()));
+
+        let served = handler.card_for(copy_of(&granted), now());
+        assert_eq!(served.card.caps, ["fetch", "work"]);
+        assert_eq!(
+            served.extra_fields,
+            [work_card_field(&[descriptor(&offered_profiles(), "coding")]).unwrap()]
+        );
+        let value = served.to_value();
+        let order = keys(&value);
+        let caps = order.iter().position(|key| *key == "caps").unwrap();
+        assert_eq!(
+            order[caps..caps + 3],
+            ["caps", "work", "snapshot_age_secs"],
+            "{order:?}"
+        );
+        let unworked = ServedCard {
+            card: StatusCard {
+                caps: vec!["fetch".to_string()],
+                ..served.card
+            },
+            extra_fields: Vec::new(),
+        };
+        assert_eq!(
+            packed(&unworked.to_value()),
+            base,
+            "work is the only difference"
+        );
+
+        let granted_elsewhere = Requester {
+            identity: granted.identity,
+            destination: stranger.destination,
+        };
+        for requester in [ungranted, stranger, granted_elsewhere] {
+            let card = handler.card_for(copy_of(&requester), now());
+            assert_eq!(packed(&card.to_value()), base);
+            assert_eq!(packed(&without.card_for(requester, now()).to_value()), base);
+        }
+        assert_eq!(packed(&without.card_for(granted, now()).to_value()), base);
+        assert_eq!(encoded(&handler.card(now())), base);
+    }
+
+    #[test]
+    fn a_grant_another_handle_writes_or_removes_changes_the_next_card() {
+        let requester = new_requester(AddressHash::new([0x24; 16]));
+        let (identity, destination) = hexes(&requester);
+        let (writer, tmp) = TrustList::default()
+            .destination(&destination, &identity)
+            .open("card-work-live");
+        let source = Arc::new(WorkSource {
+            trust: TrustStore::open(&tmp.path).unwrap(),
+            offer: Some(offered_profiles()),
+        });
+        let handler = StatusHandler::new(Arc::downgrade(&source) as Weak<dyn CardSource>);
+        let base = encoded(&handler.card(now()));
+        let served = || handler.card_for(copy_of(&requester), now());
+        assert_eq!(packed(&served().to_value()), base);
+
+        writer
+            .set_work_grant(&identity, grant(ProfileScope::All))
+            .unwrap();
+        let card = served();
+        assert_eq!(card.card.caps, ["fetch", "work"]);
+        assert_eq!(
+            card.extra_fields,
+            [work_card_field(&offered_profiles().descriptors()).unwrap()]
+        );
+
+        writer.remove_work_grant(&identity).unwrap();
+        assert_eq!(packed(&served().to_value()), base);
+    }
+
+    #[test]
+    fn a_slot_offering_work_without_a_runtime_serves_only_fetch() {
+        let slot = Arc::new(MeshSlot::default());
+        slot.offer_work(Arc::new(offered_profiles()));
+        let handler = StatusHandler::new(Arc::downgrade(&slot) as Weak<dyn CardSource>);
+        let served = handler.card_for(new_requester(AddressHash::new([0x25; 16])), now());
+        assert_eq!(served.card.caps, ["fetch"]);
+        assert!(served.extra_fields.is_empty());
+    }
+
+    #[test]
+    fn work_is_appended_after_the_caps_and_fields_the_view_already_has() {
+        let view = || RequesterCard {
+            caps: vec!["fetch".to_string(), "steer".to_string()],
+            extra_fields: vec![("x".to_string(), Value::from(1))],
+        };
+        let offered = offered_profiles().descriptors();
+        let card = work_view(
+            view(),
+            Acceptance::Accept(grant(ProfileScope::All)),
+            &offered,
+        );
+        assert_eq!(card.caps, ["fetch", "steer", "work"]);
+        assert_eq!(
+            card.extra_fields,
+            [
+                ("x".to_string(), Value::from(1)),
+                work_card_field(&offered).unwrap()
+            ]
+        );
+
+        for why in [Why::WorkOff, Why::DestinationNotTrusted, Why::NoGrant] {
+            let card = work_view(view(), Acceptance::NotAccepting(why), &offered);
+            assert_eq!(card.caps, view().caps, "{why:?}");
+            assert_eq!(card.extra_fields, view().extra_fields, "{why:?}");
+        }
+    }
+
+    #[test]
+    fn a_grant_covering_no_offered_profile_gets_the_cap_and_no_field() {
+        let card = work_view(
+            RequesterCard {
+                caps: vec!["fetch".to_string()],
+                extra_fields: Vec::new(),
+            },
+            Acceptance::Accept(grant(ProfileScope::Named(vec!["gone".to_string()]))),
+            &offered_profiles().descriptors(),
+        );
+        assert_eq!(card.caps, ["fetch", "work"]);
+        assert!(card.extra_fields.is_empty());
+    }
+
+    fn bare_profile(name: &str, default: bool) -> ProfileDescriptor {
+        ProfileDescriptor {
+            name: name.to_string(),
+            default,
+            params: Some(Vec::new()),
+        }
+    }
+
+    fn served_work(offered: &[ProfileDescriptor], scope: ProfileScope) -> Value {
+        let card = work_view(
+            RequesterCard {
+                caps: vec!["fetch".to_string()],
+                extra_fields: Vec::new(),
+            },
+            Acceptance::Accept(grant(scope)),
+            offered,
+        );
+        let [(key, work)] = <[(String, Value); 1]>::try_from(card.extra_fields).unwrap();
+        assert_eq!(key, "work");
+        work
+    }
+
+    #[test]
+    fn only_the_first_covered_default_is_served_as_a_default() {
+        let offered = [
+            bare_profile("hidden", true),
+            bare_profile("a", true),
+            bare_profile("b", true),
+        ];
+        let work = served_work(
+            &offered,
+            ProfileScope::Named(vec!["a".to_string(), "b".to_string()]),
+        );
+        let offer = WorkOffer::from_value(&work).unwrap();
+        assert_eq!(
+            offer.profiles,
+            [bare_profile("a", true), bare_profile("b", false)]
+        );
+    }
+
+    #[test]
+    fn a_work_field_too_big_for_the_cap_drops_params_and_never_misdescribes_them() {
+        let big_param = |at: usize| ParamDescriptor {
+            name: format!("{at}{}", "p".repeat(30)),
+            kind: ParamType::Str,
+            required: true,
+            max_chars: None,
+            values: Some((0..8).map(|v| format!("{v}{}", "v".repeat(31))).collect()),
+            pattern: false,
+        };
+        let mut offered: Vec<ProfileDescriptor> = (0..15)
+            .map(|at| ProfileDescriptor {
+                name: format!("profile{at}"),
+                default: at == 0,
+                params: Some((0..8).map(big_param).collect()),
+            })
+            .collect();
+        offered.push(ProfileDescriptor {
+            name: "undescribed".to_string(),
+            default: false,
+            params: None,
+        });
+        let preview = card_preview(&offered);
+        assert!(!preview.params_dropped.is_empty());
+
+        let work = served_work(&offered, ProfileScope::All);
+        assert!(packed(&work).len() <= WORK_CARD_MAX_BYTES);
+        let offer = WorkOffer::from_value(&work).unwrap();
+        assert_eq!(offer.profiles.len(), offered.len());
+        for (read, sent) in offer.profiles.iter().zip(&offered) {
+            assert_eq!((&read.name, read.default), (&sent.name, sent.default));
+            match &read.params {
+                Some(params) => assert_eq!(Some(params), sent.params.as_ref()),
+                None => assert!(
+                    preview.params_dropped.contains(&sent.name)
+                        || preview.inexpressible.contains(&sent.name),
+                    "{}",
+                    sent.name
+                ),
+            }
+        }
+        assert_eq!(preview.inexpressible, ["undescribed"]);
     }
 
     #[test]
@@ -2207,9 +2603,7 @@ mod tests {
         assert_eq!(card_with_work(work.clone()), Ok(without), "{work}");
     }
 
-    #[test]
-    fn the_appendix_d_work_parses_to_its_descriptors() {
-        let card = card_with_work(appendix_d_work()).unwrap();
+    fn appendix_d_profiles() -> Vec<ProfileDescriptor> {
         let repo = ParamDescriptor {
             name: "repo".to_string(),
             kind: ParamType::Str,
@@ -2225,16 +2619,70 @@ mod tests {
             pattern: false,
             ..repo.clone()
         };
-        let profiles = vec![ProfileDescriptor {
+        vec![ProfileDescriptor {
             name: "coding".to_string(),
             default: true,
             params: Some(vec![repo, reference]),
-        }];
-        assert_eq!(card.work, Some(WorkOffer { profiles }));
+        }]
+    }
+
+    #[test]
+    fn the_appendix_d_work_parses_to_its_descriptors() {
+        let card = card_with_work(appendix_d_work()).unwrap();
+        assert_eq!(
+            card.work,
+            Some(WorkOffer {
+                profiles: appendix_d_profiles()
+            })
+        );
         assert_eq!(
             StatusCard { work: None, ..card },
             StatusCard::from_value(&maximal_card().to_value()).unwrap()
         );
+    }
+
+    #[test]
+    fn a_served_card_carrying_the_appendix_d_work_reads_back_and_re_emits_it_unchanged() {
+        let served = ServedCard {
+            card: build_card(
+                Some(&snapshot_fixture()),
+                None,
+                None,
+                None,
+                None,
+                &[],
+                now(),
+            ),
+            extra_fields: vec![("work".to_string(), appendix_d_work())],
+        };
+        let card = StatusCard::from_value(&served.to_value()).unwrap();
+        let work = card.work.expect("the work field reads back");
+        assert_eq!(work.profiles, appendix_d_profiles());
+        assert_eq!(
+            work_card_field(&work.profiles),
+            Some(("work".to_string(), appendix_d_work()))
+        );
+    }
+
+    #[test]
+    fn the_work_key_is_not_a_base_card_key() {
+        let (key, _) = work_card_field(&appendix_d_profiles()).unwrap();
+        assert_eq!(key, "work");
+        for base in [
+            maximal_card(),
+            build_card(
+                Some(&snapshot_fixture()),
+                None,
+                None,
+                None,
+                None,
+                &[],
+                now(),
+            ),
+        ] {
+            let value = base.to_value();
+            assert!(!keys(&value).contains(&key.as_str()), "{value}");
+        }
     }
 
     #[test]

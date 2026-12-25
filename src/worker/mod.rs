@@ -41,10 +41,11 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     let worker = config.mesh.worker.clone();
     let cache_dir = paths.cache_dir.clone();
     let checks = move || check_startup(&worker, &cache_dir, bail_if_nested, ensure_sbx_installed);
-    let Some(_lock) = checks_unless_stopped(checks, signals.recv()).await? else {
+    let Some((_lock, profiles)) = checks_unless_stopped(checks, signals.recv()).await? else {
         eprintln!("Worker stopped before its node started.");
         return Ok(());
     };
+    ctx.app.mesh.offer_work(Arc::new(profiles));
     let runtime = start(
         &ctx.app.mesh,
         &config.mesh,
@@ -80,27 +81,31 @@ async fn checks_unless_stopped<T: Send + 'static>(
 }
 
 /// Refuses a worker that must not start, and otherwise returns the lock that keeps a
-/// second worker off `cache_dir` for as long as it is held. Nothing here waits on the
-/// user: `sbx` runs with no stdin and every other check is config, env or a file lock.
+/// second worker off `cache_dir` for as long as it is held, beside the compiled profiles.
+/// Nothing here waits on the user: `sbx` runs with no stdin and every other check is
+/// config, env or a file lock.
 fn check_startup(
     worker: &WorkerConfig,
     cache_dir: &Path,
     nested: impl FnOnce() -> Result<()>,
     sbx: impl FnOnce() -> Result<()>,
-) -> Result<ExclusiveLock> {
+) -> Result<(ExclusiveLock, ProfileSet)> {
     if !worker.enabled {
         bail!(
             "mesh.worker.enabled is false, so the worker does not start; set mesh.worker.enabled: true in config.yaml"
         );
     }
     nested()?;
-    if let Err(errors) = ProfileSet::compile(worker) {
-        let lines: Vec<String> = errors.iter().map(|error| format!("  {error}")).collect();
-        bail!(
-            "The worker does not start until mesh.worker.profiles is fixed in config.yaml:\n{}",
-            lines.join("\n")
-        );
-    }
+    let profiles = match ProfileSet::compile(worker) {
+        Ok(profiles) => profiles,
+        Err(errors) => {
+            let lines: Vec<String> = errors.iter().map(|error| format!("  {error}")).collect();
+            bail!(
+                "The worker does not start until mesh.worker.profiles is fixed in config.yaml:\n{}",
+                lines.join("\n")
+            );
+        }
+    };
     if worker.profiles.iter().any(|profile| profile.sandbox) {
         sbx().context(
             "A profile in mesh.worker.profiles runs sandboxed, which needs a current sbx; \
@@ -110,8 +115,9 @@ fn check_startup(
     let dir = mesh_cache_dir(cache_dir).join("work");
     create_private_dir_all(&dir)
         .with_context(|| format!("Failed to create '{}'", dir.display()))?;
-    ExclusiveLock::acquire(&dir.join("worker.lock"), "worker", Duration::ZERO)
-        .context("The worker could not take its lock; if another worker is running on this cache dir, stop it first")
+    let lock = ExclusiveLock::acquire(&dir.join("worker.lock"), "worker", Duration::ZERO)
+        .context("The worker could not take its lock; if another worker is running on this cache dir, stop it first")?;
+    Ok((lock, profiles))
 }
 
 /// Starts the node on a session that lives only in memory and installs it in `slot`.

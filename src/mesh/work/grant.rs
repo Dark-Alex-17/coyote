@@ -292,10 +292,6 @@ pub(crate) fn acceptance(
 
 /// `acceptance` judged against the trust list as it is on disk now, so a grant another
 /// process wrote counts at once. A later check is not made once an earlier one fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until the worker admits tasks")
-)]
 pub(crate) fn work_acceptance(
     store: &TrustStore,
     identity: &str,
