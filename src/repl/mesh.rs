@@ -7507,15 +7507,15 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "7e6c1e2782484986d3ab8a226c404453b935c91ca76ec1685ec24bc9d416bb80",
             ),
             (
                 "--help",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "7e6c1e2782484986d3ab8a226c404453b935c91ca76ec1685ec24bc9d416bb80",
             ),
             (
                 "help",
-                "c4200ab773518499dece9d179e87ec5d55be4ee0744768789232a77177f82dac",
+                "7e6c1e2782484986d3ab8a226c404453b935c91ca76ec1685ec24bc9d416bb80",
             ),
             (
                 "people",
@@ -7551,19 +7551,19 @@ mod tests {
             ),
             (
                 "steering",
-                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
+                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
             ),
             (
                 "steering help",
-                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
+                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
             ),
             (
                 "steering --help",
-                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
+                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
             ),
             (
                 "help steering",
-                "52625010f9fdab44c5bd38f817d970a9fcabbb810b3808c9b8a59838d1923653",
+                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
             ),
             (
                 "messaging",

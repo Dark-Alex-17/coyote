@@ -245,7 +245,7 @@ fn group_under_the_hood(group: &str) -> &'static str {
         "people" => PEOPLE_UNDER_THE_HOOD,
         "access" => ACCESS_UNDER_THE_HOOD,
         "steering" => {
-            "Under the hood: a user ID is an identity hash and a session address a destination hash. A grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them."
+            "Under the hood: a grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them."
         }
         "messaging" => {
             "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now."
@@ -531,7 +531,7 @@ mod help_output_tests {
                 "exclusion | A session address of a user whose steering you refuse, in every session of yours or in this one only.",
                 "user ID | What a user is known by, the same for every session of theirs; `.mesh people info <who>` shows it whole.",
                 "session address | What one session is reached at; its first 8 characters, the short address, can be typed in its place.",
-                "Under the hood: a user ID is an identity hash and a session address a destination hash. A grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them.",
+                "Under the hood: a grant and the exclusions for every session of yours live in your trust list, mesh/trust.yaml; an exclusion for this session only is saved with the session. Revoking, blocking or forgetting a user takes their steering records with them.",
             ]
         );
     }

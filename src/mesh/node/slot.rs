@@ -27,7 +27,7 @@ impl Default for Notifier {
 /// A steer held out of `open_steers` by `MeshSlot::steer_announcing`, announced when
 /// dropped, so every way the filing ends (an error, a cancelled or panicking task
 /// included) lets the steer open.
-#[must_use = "dropping the guard announces the steer at once"]
+#[must_use = "dropping the guard opens the steer at once"]
 pub(crate) struct SteerAnnouncing<'a> {
     slot: &'a MeshSlot,
     id: String,
