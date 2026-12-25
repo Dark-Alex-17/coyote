@@ -175,9 +175,9 @@ pub(super) fn invite_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<
     Ok(())
 }
 
-/// The whole of `rest` is the reply code, as for `invite_cancel`. Every refusal ahead of
-/// the core comes before the network is asked and spends no use; a blocked session is
-/// refused because trusting it would lift the block.
+/// The whole of `rest` is the reply code, as for `invite_cancel`. Every refusal before
+/// `accept_reply` spends no use; a blocked session is refused because trusting it would
+/// lift the block.
 pub(super) async fn invite_accept(
     ctx: &RequestContext,
     abort_signal: &AbortSignal,
