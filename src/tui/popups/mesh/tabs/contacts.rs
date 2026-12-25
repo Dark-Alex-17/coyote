@@ -27,7 +27,7 @@ use chrono::Local;
 use chrono::{DateTime, FixedOffset, Utc};
 use log::debug;
 use ratatui::style::{Modifier, Style};
-use ratatui::text::Span;
+use ratatui::text::{Line, Span};
 use std::collections::HashSet;
 use std::future::Future;
 use std::time::SystemTime;
@@ -666,9 +666,13 @@ fn card_pane(
                 tone(Tone::Faded),
             ));
         }
-        fields = card_fields(fields, card);
+        fields = card_fields(fields, card, tone);
     }
-    fields = fields.field("Trust", trust_text(person, session));
+    let (trust, why) = trust_text(person, session);
+    fields = fields.field_line(
+        "Trust",
+        toned_value(trust, Tone::Standing(session.standing), why, tone),
+    );
     if let Some(heard) = session.last_heard {
         fields = fields.field("Last heard", format!("{} ago", elapsed(heard, now)));
     }
@@ -681,8 +685,10 @@ fn card_pane(
                 .text(printable(refusal)),
         );
     } else if pinned {
-        pane = pane.section(Section::new("").rule().text(
-            "Pinned: refreshed every few minutes while this screen is open; s fetches it now.",
+        pane = pane.section(Section::new("").rule().wrapped(
+            Span::raw("  "),
+            "Pinned: refreshes every few minutes; s fetches now.",
+            tone(Tone::Faded),
         ));
     }
     pane
@@ -701,35 +707,64 @@ fn card_footer(session: &Session, pinned: bool) -> &'static [&'static str] {
     }
 }
 
-fn card_fields(mut fields: Section, card: &Card) -> Section {
-    let activity = match card.activity {
-        Activity::Working => "Working",
-        Activity::Idle => "Idle",
-        Activity::Unknown => "Unknown",
+/// A field value whose main part has its own tone and whose qualifier after
+/// the separator is faded.
+fn toned_value(
+    main: String,
+    main_tone: Tone,
+    secondary: Option<String>,
+    tone: &dyn Fn(Tone) -> Style,
+) -> Line<'static> {
+    let mut spans = vec![Span::styled(main, tone(main_tone))];
+    if let Some(secondary) = secondary {
+        spans.push(Span::styled(
+            format!("{BETWEEN}{secondary}"),
+            tone(Tone::Faded),
+        ));
+    }
+    Line::from(spans)
+}
+
+fn card_fields(mut fields: Section, card: &Card, tone: &dyn Fn(Tone) -> Style) -> Section {
+    let (activity, activity_tone) = match card.activity {
+        Activity::Working => ("Working", Tone::Presence(Presence::Online)),
+        Activity::Idle => ("Idle", Tone::Text),
+        Activity::Unknown => ("Unknown", Tone::Text),
     };
-    let doing = match card.since {
-        Some(since) => {
-            let clock = DateTime::<Utc>::from(since).with_timezone(&zone());
-            format!("{activity}{BETWEEN}since {}", clock.format("%H:%M"))
-        }
-        None => activity.to_string(),
-    };
-    fields = fields.field("Doing", doing);
+    let since = card.since.map(|since| {
+        let clock = DateTime::<Utc>::from(since).with_timezone(&zone());
+        format!("since {}", clock.format("%H:%M"))
+    });
+    fields = fields.field_line(
+        "Doing",
+        toned_value(activity.to_string(), activity_tone, since, tone),
+    );
     if let Some(objective) = &card.objective {
         fields = fields.field("Objective", printable(objective));
     }
     if let Some(repo) = &card.repo {
-        let mut text = printable(&repo.name);
-        if let Some(branch) = &repo.branch {
-            text.push_str(&format!("{BETWEEN}on {}", printable(branch)));
-        }
-        fields = fields.field("Repo", text);
+        let branch = repo
+            .branch
+            .as_ref()
+            .map(|branch| format!("on {}", printable(branch)));
+        fields = fields.field_line(
+            "Repo",
+            toned_value(printable(&repo.name), Tone::Text, branch, tone),
+        );
     }
     if let Some(todo) = &card.todo {
         if let Some(goal) = &todo.goal {
             fields = fields.field("Plan", printable(goal));
         }
-        fields = fields.field("Todo", format!("{} of {} done", todo.done, todo.total));
+        fields = fields.field_line(
+            "Todo",
+            toned_value(
+                format!("{} of {} done", todo.done, todo.total),
+                Tone::Text,
+                None,
+                tone,
+            ),
+        );
     }
     if let Some(about) = &card.about {
         fields = fields.field("About", printable(about));
@@ -737,17 +772,18 @@ fn card_fields(mut fields: Section, card: &Card) -> Section {
     fields
 }
 
-fn trust_text(person: &Person, session: &Session) -> String {
+/// How the session stands with the user, and the scope of that trust.
+fn trust_text(person: &Person, session: &Session) -> (String, Option<String>) {
     match session.standing {
-        Standing::Me => "You".to_string(),
-        Standing::Trusted if person.every_session => format!(
-            "Trusted{BETWEEN}every session of {}",
-            printable(&person.name)
+        Standing::Me => ("You".to_string(), None),
+        Standing::Trusted if person.every_session => (
+            "Trusted".to_string(),
+            Some(format!("every session of {}", printable(&person.name))),
         ),
-        Standing::Trusted => format!("Trusted{BETWEEN}this session only"),
-        Standing::Known => "Known, not trusted".to_string(),
-        Standing::Untrusted => "Not trusted".to_string(),
-        Standing::Blocked => "Blocked".to_string(),
+        Standing::Trusted => ("Trusted".to_string(), Some("this session only".to_string())),
+        Standing::Known => ("Known, not trusted".to_string(), None),
+        Standing::Untrusted => ("Not trusted".to_string(), None),
+        Standing::Blocked => ("Blocked".to_string(), None),
     }
 }
 
