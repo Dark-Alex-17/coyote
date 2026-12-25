@@ -6,7 +6,8 @@ use super::super::tree::{RowKey, printable};
 use super::super::view::{MeshView, RequestKey, RequestKind, SessionId, WriteScope};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal};
 use crate::repl::mesh::{
-    Consent, FilesGrantArgs, FilesRefuseArgs, GRANT_FOR_MAX, grant_core, refuse_core,
+    Consent, FilesGrantArgs, FilesRefuseArgs, GRANT_FOR_MAX, grant_core, parse_duration_text,
+    refuse_core,
 };
 use crate::tui::popups::PopupOutcome;
 use crate::tui::popups::kit::actions::command_line;
@@ -35,7 +36,6 @@ const LENGTH: &str = "Length";
 const SAME_AS: &str = "Same as ";
 pub(in crate::tui::popups::mesh) const GRANT_LINE: &str = ".mesh files grant";
 pub(in crate::tui::popups::mesh) const REFUSE_LINE: &str = ".mesh files refuse";
-const NOT_A_LENGTH: &str = "Type a whole number of minutes, hours or days, such as 90m, 12h or 3d.";
 const MINUTE: u64 = 60;
 const HOUR: u64 = 60 * MINUTE;
 const DAY: u64 = 24 * HOUR;
@@ -311,16 +311,8 @@ fn submitted(mut form: Box<FormDialog>, id: &str) -> Next {
         Some(Value::Text(text)) => text,
         _ => String::new(),
     };
-    match length(typed.trim()) {
-        Ok(ttl) => {
-            let args = FilesGrantArgs {
-                id: id.to_string(),
-                standing: false,
-                scope: WriteScope::Auto,
-                ttl: Some(ttl),
-            };
-            Next::outcome(PopupOutcome::Run(core_job(grant(args))))
-        }
+    match length_grant_args(id, typed.trim()) {
+        Ok(args) => Next::outcome(PopupOutcome::Run(core_job(grant(args)))),
         Err(error) => {
             form.state.set_error(LENGTH, Some(error));
             Next::open(lengthening(form))
@@ -328,22 +320,19 @@ fn submitted(mut form: Box<FormDialog>, id: &str) -> Next {
     }
 }
 
-/// The length `text` names as `.mesh files grant --for` reads one: a whole
-/// number above zero of minutes, hours or days, at most `GRANT_FOR_MAX`.
+/// What `.mesh files grant <id> --for <text>` would be given.
+fn length_grant_args(id: &str, text: &str) -> Result<FilesGrantArgs, String> {
+    length(text).map(|ttl| FilesGrantArgs {
+        id: id.to_string(),
+        standing: false,
+        scope: WriteScope::Auto,
+        ttl: Some(ttl),
+    })
+}
+
+/// The length `text` names as `.mesh files grant --for` reads one.
 fn length(text: &str) -> Result<Duration, String> {
-    let secs_per_unit = match text.chars().last() {
-        Some('m') => MINUTE,
-        Some('h') => HOUR,
-        Some('d') => DAY,
-        _ => return Err(NOT_A_LENGTH.to_string()),
-    };
-    let ttl = text[..text.len() - 1]
-        .parse::<u64>()
-        .ok()
-        .filter(|count| *count > 0)
-        .and_then(|count| count.checked_mul(secs_per_unit))
-        .map(Duration::from_secs)
-        .ok_or_else(|| NOT_A_LENGTH.to_string())?;
+    let ttl = parse_duration_text(text).map_err(|error| error.to_string())?;
     if ttl > GRANT_FOR_MAX {
         return Err(format!(
             "A one-off grant lasts at most {}; choose Always for longer.",
@@ -498,7 +487,7 @@ mod tests {
     fn the_length_form_refuses_what_the_repl_refuses_and_grants_what_it_takes() {
         let mut state = granting();
         state.on_key(PopupKey::Act('4'), &CX);
-        for bad in ["31d", "0m", "12", "5s"] {
+        for bad in ["31d", "0m", "12", "5s", "5x"] {
             type_into(&mut state, bad);
             assert!(!ran_a_core(&submit(&mut state)), "{bad}");
             assert!(in_form(&state), "{bad} closed the form");
@@ -511,6 +500,31 @@ mod tests {
             }
         }
         type_into(&mut state, "30d");
+        assert!(ran_a_core(&submit(&mut state)));
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn a_length_the_repl_parser_refuses_is_refused_with_its_words() {
+        for bad in ["0m", "5s", "5x", "", "12"] {
+            let repl = parse_duration_text(bad).unwrap_err().to_string();
+            assert_eq!(length(bad), Err(repl), "{bad:?}");
+        }
+        assert!(parse_duration_text("31d").is_ok());
+        assert!(length("31d").is_err());
+    }
+
+    #[test]
+    fn a_typed_length_grants_once_for_that_long() {
+        let args = length_grant_args("fr", "90m").unwrap();
+        assert_eq!(args.id, "fr");
+        assert!(!args.standing);
+        assert_eq!(args.scope, WriteScope::Auto);
+        assert_eq!(args.ttl, Some(Duration::from_secs(90 * 60)));
+
+        let mut state = granting();
+        state.on_key(PopupKey::Act('4'), &CX);
+        type_into(&mut state, "90m");
         assert!(ran_a_core(&submit(&mut state)));
         assert!(state.modal.is_none());
     }

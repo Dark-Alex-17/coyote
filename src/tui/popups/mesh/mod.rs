@@ -3,6 +3,7 @@
 
 mod actions;
 mod dialogs;
+mod filters;
 #[cfg(test)]
 mod fixtures;
 mod glyphs;
@@ -50,7 +51,7 @@ use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::SystemTime;
 use tabs::{Enter, Filter, MenuSpec, Rows, TabSpec};
-use tree::{Item, Segment, Tone, Tree};
+use tree::{Segment, Tone, Tree};
 
 pub(crate) use tree::RowKey;
 pub(crate) use view::{MeshView, Presence, Standing};
@@ -99,7 +100,6 @@ const VIEWS: [&[(&str, Tab)]; 2] = [
 ];
 const SWITCH_HINT: &str = "v switches";
 const SEARCH_HINT: &str = "/ search";
-const NOTHING_KEPT: &str = "Nothing to show";
 /// Rows the views or a tab's heading take over the list: a row and a rule.
 const HEADER_ROWS: u16 = 2;
 const RULE: &str = "─"; // debris-exempt: the rule is drawn
@@ -588,25 +588,9 @@ impl State {
                 (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
                 (None, Some(heading)) => draw_heading(header, buf, heading, theme),
                 (None, None) => {
-                    let counts: Vec<(&str, usize)> = filters
-                        .iter()
-                        .map(|filter| (filter.label, kept(&data.view, self.spec(), filter).len()))
-                        .collect();
-                    draw_filters(header, buf, &counts, self.filter, theme);
-                    if counts
-                        .get(self.filter)
-                        .is_some_and(|(_, count)| *count == 0)
-                        && header.bottom() < drawn.body.bottom()
-                    {
-                        let room = usize::from(header.width.saturating_sub(2));
-                        buf.set_stringn(
-                            header.x + 2,
-                            header.bottom(),
-                            NOTHING_KEPT,
-                            room,
-                            theme.faded,
-                        );
-                    }
+                    let counts = filters::counts(&data.view, self.spec(), filters);
+                    let bottom = drawn.body.bottom();
+                    filters::draw(header, bottom, buf, &counts, self.filter, theme);
                 }
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
@@ -712,7 +696,7 @@ impl State {
                     },
                     Some(filter),
                 ) => {
-                    let items = kept(&data.view, self.spec(), filter);
+                    let items = filters::kept(&data.view, self.spec(), filter);
                     tree::people(&data.view, &items, *only_with_items, data.read_at)
                 }
                 _ => tree::build(&data.view, self.spec(), data.read_at),
@@ -1060,18 +1044,6 @@ fn strip(view: &MeshView) -> [(&'static str, usize); 5] {
     })
 }
 
-/// The items `spec` lists under people that `filter` keeps; none for a tab
-/// that lays out its own tree.
-fn kept(view: &MeshView, spec: &TabSpec, filter: &Filter) -> Vec<Item> {
-    match &spec.rows {
-        Rows::ByPerson { items, .. } => items(view)
-            .into_iter()
-            .filter(|item| (filter.keeps)(view, &item.key))
-            .collect(),
-        Rows::Tree(_) => Vec::new(),
-    }
-}
-
 /// Whether this session is on the mesh, and as which session, for the
 /// frame's top right.
 fn frame_state(view: &MeshView) -> String {
@@ -1116,31 +1088,6 @@ fn draw_heading(header: Rect, buf: &mut Buffer, heading: &str, theme: &Theme) {
         && search_x > end
     {
         buf.set_string(search_x, header.y, SEARCH_HINT, theme.faded);
-    }
-}
-
-/// Draws each filter's label and how many items it keeps on the top row of
-/// `header`, over the list, the one at `shown` in the accent.
-fn draw_filters(
-    header: Rect,
-    buf: &mut Buffer,
-    counts: &[(&str, usize)],
-    shown: usize,
-    theme: &Theme,
-) {
-    let right = header.right();
-    let mut x = header.x + 2;
-    for (at, (label, count)) in counts.iter().enumerate() {
-        let style = if at == shown {
-            theme.your_turn.add_modifier(Modifier::BOLD)
-        } else {
-            theme.faded
-        };
-        let room = usize::from(right.saturating_sub(x));
-        x = buf
-            .set_stringn(x, header.y, format!("{label} {count}"), room, style)
-            .0
-            + 3;
     }
 }
 

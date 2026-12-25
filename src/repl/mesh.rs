@@ -19,6 +19,7 @@ pub(crate) use output::*;
 pub(crate) use people::*;
 
 pub(crate) use args::ForgetScope;
+pub(crate) use args::parse_duration_text;
 use args::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
