@@ -595,6 +595,8 @@ mod tests {
     use ratatui::backend::TestBackend;
     use std::sync::mpsc;
 
+    const ARROWS: &str = "↑↓"; // debris-exempt: the arrows are the keys
+
     /// The session the fixture's answered question came from.
     const EPHEMERIS: &str = "a71c04d2";
     const UNTRUSTED_SESSION: &str = "2d6c88e1";
@@ -739,7 +741,7 @@ mod tests {
         for key in hint_keys(KIND_HINTS) {
             let mut harness = kind_choice(120, 36);
             match key {
-                "↑↓" => {
+                k if k == ARROWS => {
                     press(&mut harness, KeyCode::Down);
                     press(&mut harness, KeyCode::Enter);
                     assert_eq!(form(state_of(&mut harness)).value(TO), None);
@@ -790,7 +792,7 @@ mod tests {
                     assert!(state_of(&mut harness).modal.is_none());
                     assert!(harness.app.top_popup().is_some());
                 }
-                "↑↓" => {
+                k if k == ARROWS => {
                     let mut harness = picking(120, 36, "");
                     press(&mut harness, KeyCode::Down);
                     press(&mut harness, KeyCode::Enter);
@@ -866,7 +868,7 @@ mod tests {
         for key in hint_keys(OFFER_HINTS) {
             let mut harness = offers_open(120, 36);
             match key {
-                "↑↓" => {
+                k if k == ARROWS => {
                     press(&mut harness, KeyCode::Down);
                     press(&mut harness, KeyCode::Down);
                     press(&mut harness, KeyCode::Up);
