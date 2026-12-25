@@ -5,7 +5,6 @@
 
 use super::runs_bridge::{self, RunsPaths};
 use crate::config::mesh_config::WorkerConfig;
-use crate::mesh::short;
 use crate::mesh::trust::{TrustStore, parse_hash, same_hash};
 use crate::mesh::work::card::{WorkOffer, card_preview};
 use crate::mesh::work::fields::ParamDescriptor;
@@ -276,32 +275,41 @@ pub(crate) async fn queue_view(
             })
         })
         .collect();
-    let mut requesters = Vec::new();
-    for (identity, (queued, running)) in snapshot.per_identity() {
-        if !wanted(identity) {
-            continue;
-        }
-        requesters.push(RequesterLoad {
+    let mut requesters: Vec<RequesterLoad> = snapshot
+        .per_identity()
+        .into_iter()
+        .filter(|(identity, _)| wanted(identity))
+        .map(|(identity, (queued, running))| RequesterLoad {
             identity: identity.to_string(),
             queued,
             running,
-            limit: live_group_limit(runs, identity).await,
-        });
-    }
+            limit: None,
+        })
+        .collect();
+    fill_group_limits(runs, &mut requesters).await;
     Ok(QueueView { tasks, requesters })
 }
 
-async fn live_group_limit(runs: &RunsPaths, identity: &str) -> Option<usize> {
-    let hash = address(identity).ok()?;
-    runs_bridge::requester_group_limit(runs, &hash)
-        .await
-        .unwrap_or_else(|error| {
-            debug!(
-                "The run group limit of {} could not be read: {error:#}",
-                short(identity)
-            );
-            None
-        })
+/// Sets each load's limit from one runs snapshot; a limit that cannot be read stays
+/// `None`.
+async fn fill_group_limits(runs: &RunsPaths, loads: &mut [RequesterLoad]) {
+    let known: Vec<(usize, AddressHash)> = loads
+        .iter()
+        .enumerate()
+        .filter_map(|(at, load)| Some((at, address(&load.identity).ok()?)))
+        .collect();
+    if known.is_empty() {
+        return;
+    }
+    let hashes: Vec<AddressHash> = known.iter().map(|(_, hash)| *hash).collect();
+    match runs_bridge::requester_group_limits(runs, &hashes).await {
+        Ok(limits) => {
+            for ((at, _), limit) in known.into_iter().zip(limits) {
+                loads[at].limit = limit;
+            }
+        }
+        Err(error) => debug!("The run group limits could not be read: {error:#}"),
+    }
 }
 
 #[cfg(test)]
@@ -460,44 +468,85 @@ mod tests {
         let store = store_knowing(&tmp, &[&alice]);
         let worker = boxed_and_open();
 
-        let applied = apply_grant(&store, &worker, runs, &alice, grant(ProfileScope::All, Some(3)))
-            .await
-            .unwrap();
-        assert!(!applied.group_limit_changed, "a new grant leaves runs alone");
+        let applied = apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, Some(3)),
+        )
+        .await
+        .unwrap();
+        assert!(
+            !applied.group_limit_changed,
+            "a new grant leaves runs alone"
+        );
         assert_eq!(
-            runs_bridge::requester_group_limit(runs, &hash).await.unwrap(),
+            runs_bridge::requester_group_limit(runs, &hash)
+                .await
+                .unwrap(),
             None
         );
 
-        let applied = apply_grant(&store, &worker, runs, &alice, grant(ProfileScope::All, Some(2)))
-            .await
-            .unwrap();
+        let applied = apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, Some(2)),
+        )
+        .await
+        .unwrap();
         assert!(!applied.group_limit_changed, "there is no group to change");
 
         runs_bridge::ensure_group(runs, &hash, 2).await.unwrap();
-        let applied = apply_grant(&store, &worker, runs, &alice, grant(ProfileScope::All, Some(5)))
-            .await
-            .unwrap();
+        let applied = apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, Some(5)),
+        )
+        .await
+        .unwrap();
         assert!(applied.group_limit_changed);
         assert_eq!(
-            runs_bridge::requester_group_limit(runs, &hash).await.unwrap(),
+            runs_bridge::requester_group_limit(runs, &hash)
+                .await
+                .unwrap(),
             Some(5)
         );
 
-        let applied = apply_grant(&store, &worker, runs, &alice, grant(ProfileScope::All, None))
-            .await
-            .unwrap();
+        let applied = apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, None),
+        )
+        .await
+        .unwrap();
         assert!(!applied.group_limit_changed);
         assert_eq!(
-            runs_bridge::requester_group_limit(runs, &hash).await.unwrap(),
+            runs_bridge::requester_group_limit(runs, &hash)
+                .await
+                .unwrap(),
             Some(5)
         );
 
-        apply_grant(&store, &worker, runs, &alice, grant(ProfileScope::All, Some(0)))
-            .await
-            .unwrap();
+        apply_grant(
+            &store,
+            &worker,
+            runs,
+            &alice,
+            grant(ProfileScope::All, Some(0)),
+        )
+        .await
+        .unwrap();
         assert_eq!(
-            runs_bridge::requester_group_limit(runs, &hash).await.unwrap(),
+            runs_bridge::requester_group_limit(runs, &hash)
+                .await
+                .unwrap(),
             Some(UNLIMITED_GROUP_LIMIT)
         );
     }

@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::is_control_or_invisible;
 use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
 use crate::mesh::work::fields::{ParamDescriptor, ParamType};
 use crate::mesh::work::grant::{BudgetOverrides, GrantWarning, ProfileScope, WorkGrant};
@@ -42,6 +43,8 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
             render_verb_help("work", "grant")
         );
     }
+    check_private_text("--label", args.label.as_deref())?;
+    check_private_text("--note", args.note.as_deref())?;
     let runtime = live(ctx)?;
     let (identity, _) = user_target(ctx, who)?;
     let store = runtime.trust();
@@ -106,10 +109,40 @@ pub(super) async fn work_grant(ctx: &RequestContext, rest: Option<&str>) -> Resu
     Ok(())
 }
 
+/// The trust list refuses the same text at write; refusing it here keeps it out of the
+/// preview too.
+fn check_private_text(flag: &str, text: Option<&str>) -> Result<()> {
+    let Some(text) = text else {
+        return Ok(());
+    };
+    if text.chars().count() > TRUST_TEXT_MAX_CHARS {
+        bail!(
+            "`{flag}` takes at most {TRUST_TEXT_MAX_CHARS} characters; shorten it. {}",
+            render_verb_help("work", "grant")
+        );
+    }
+    if text.chars().any(is_control_or_invisible) {
+        bail!(
+            "`{flag}` holds a control or invisible character; type it as plain text. {}",
+            render_verb_help("work", "grant")
+        );
+    }
+    Ok(())
+}
+
 /// What a grant lets its holder do, shown before it is stored: the warning, every time,
-/// then the whole grant, since a re-grant replaces every limit the old one set.
-fn grant_disclosure(warning: &GrantWarning, grant: &WorkGrant, user: &str, existed: bool) -> String {
-    let mut lines: Vec<String> = warning.lines().iter().map(|line| line.to_string()).collect();
+/// then the whole grant, since a re-grant replaces every stored limit the old one set.
+fn grant_disclosure(
+    warning: &GrantWarning,
+    grant: &WorkGrant,
+    user: &str,
+    existed: bool,
+) -> String {
+    let mut lines: Vec<String> = warning
+        .lines()
+        .iter()
+        .map(|line| line.to_string())
+        .collect();
     if !warning.unsandboxed.is_empty() {
         lines.push(format!(
             "Covered profiles with sandbox: false: {}.",
@@ -129,7 +162,7 @@ fn grant_disclosure(warning: &GrantWarning, grant: &WorkGrant, user: &str, exist
     }
     if existed {
         lines.push(format!(
-            "It replaces the work grant {user} holds now, every limit included."
+            "It replaces the work grant {user} holds now and every limit stored in it; their run group keeps its current limit unless `--concurrency` is given."
         ));
     }
     lines.join("\n")
@@ -214,13 +247,17 @@ pub(super) fn work_revoke(ctx: &RequestContext, rest: Option<&str>) -> Result<()
 }
 
 pub(super) fn work_grants(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    parse_args(rest, &[], "work", "grants")?;
+    let who = optional_positional(rest, "work", "grants")?;
     let runtime = live(ctx)?;
+    let only = match who {
+        Some(who) => Some(user_target(ctx, &who)?.0),
+        None => None,
+    };
     let rows = owner::grant_rows(
         &runtime.trust(),
         ctx.app.config.mesh.worker.enabled,
         &runtime.known_sessions(),
-        None,
+        only.as_deref(),
     );
     MeshOutput.say(render_grants(&rows));
     Ok(())
@@ -329,10 +366,10 @@ fn param_text(param: &ParamDescriptor) -> String {
 }
 
 pub(super) async fn work_queue(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let args = parse_mutation_args(rest.unwrap_or(""), "work", "queue")?;
+    let who = optional_positional(rest, "work", "queue")?;
     let runtime = live(ctx)?;
-    let only = match args.positional.first() {
-        Some(who) => Some(user_target(ctx, who)?.0),
+    let only = match who {
+        Some(who) => Some(user_target(ctx, &who)?.0),
         None => None,
     };
     let view = owner::queue_view(
@@ -355,11 +392,12 @@ fn render_queue(namer: &Namer, view: &QueueView, only: Option<&str>) -> NoticeTe
         };
     }
     let mut tasks = mesh_table(&QUEUE_TABLE_HEADER);
+    let shown = |text: &str| display_text(text, TRUST_TEXT_MAX_CHARS).unwrap_or_default();
     for row in &view.tasks {
         tasks.add_row([
-            row.id.clone(),
+            shown(&row.id),
             namer.user(Some(&row.requester)),
-            row.profile.clone(),
+            shown(&row.profile),
             row.state.to_string(),
             row.run_id.map(|id| id.to_string()).unwrap_or_default(),
         ]);
@@ -432,7 +470,11 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
 }
 
 /// The `work:` line of `.mesh people info <user>`.
-pub(super) fn work_status_line(runtime: &MeshRuntime, worker_enabled: bool, identity: &str) -> String {
+pub(super) fn work_status_line(
+    runtime: &MeshRuntime,
+    worker_enabled: bool,
+    identity: &str,
+) -> String {
     let rows = owner::grant_rows(
         &runtime.trust(),
         worker_enabled,
@@ -461,7 +503,9 @@ pub(super) fn work_footer(store: &TrustStore, worker_enabled: bool) -> Option<St
         if held == 1 { "holds" } else { "hold" }
     );
     Some(if worker_enabled {
-        format!("This config takes work, and {holders} a work grant; `.mesh work grants` lists them.")
+        format!(
+            "This config takes work, and {holders} a work grant; `.mesh work grants` lists them."
+        )
     } else {
         format!(
             "This config takes no work (mesh.worker.enabled is false), though {holders} a work grant; `.mesh work grants` lists them."
@@ -473,6 +517,7 @@ pub(super) fn work_footer(store: &TrustStore, worker_enabled: bool) -> Option<St
 mod tests {
     use super::*;
     use crate::mesh::work::grant::{UNSANDBOXED_PROFILE_WARNING, WORK_GRANT_WARNING, Why};
+    use crate::worker::owner::{QueueRow, RequesterLoad};
     use std::time::Duration;
 
     fn held(label: Option<&str>, note: Option<&str>, inert: Option<Why>) -> GrantRow {
@@ -507,10 +552,7 @@ mod tests {
 
         let text = render_grants(&rows).plain();
 
-        assert!(
-            !text.contains(['\u{1b}', '\u{7}', '\u{202e}']),
-            "{text:?}"
-        );
+        assert!(!text.contains(['\u{1b}', '\u{7}', '\u{202e}']), "{text:?}");
         for shown in [
             "laptop",
             "release",
@@ -547,7 +589,9 @@ mod tests {
         );
         assert_eq!(
             again,
-            format!("{fresh}\nIt replaces the work grant bea holds now, every limit included.")
+            format!(
+                "{fresh}\nIt replaces the work grant bea holds now and every limit stored in it; their run group keeps its current limit unless `--concurrency` is given."
+            )
         );
         let plain = grant_disclosure(
             &GrantWarning {
@@ -569,5 +613,113 @@ mod tests {
                 "{WORK_GRANT_WARNING}\nThe grant covers all profiles with the worker's default limits."
             )
         );
+    }
+
+    fn profile(name: &str, sandboxed: bool, default: bool, card: CardListing) -> ProfileRow {
+        ProfileRow {
+            name: name.to_string(),
+            sandboxed,
+            default,
+            params: Some(vec![ParamDescriptor {
+                name: "repo".to_string(),
+                kind: ParamType::Str,
+                required: true,
+                max_chars: None,
+                values: None,
+                pattern: false,
+            }]),
+            card,
+        }
+    }
+
+    #[test]
+    fn the_profiles_listing_shows_sandboxing_params_the_default_and_the_card() {
+        let mut bare = profile("notes", true, false, CardListing::Absent);
+        bare.params = None;
+        let rows = [
+            profile("coding", true, true, CardListing::WithParams),
+            profile("shell", false, false, CardListing::NameOnly),
+            bare,
+        ];
+
+        let text = render_profiles(&rows).plain();
+
+        for header in PROFILES_TABLE_HEADER {
+            assert!(text.contains(header), "{header}: {text}");
+        }
+        let line_of = |name: &str| {
+            text.lines()
+                .find(|line| line.contains(name))
+                .unwrap_or_else(|| panic!("{name}: {text}"))
+                .to_string()
+        };
+        let coding = line_of("coding");
+        for cell in ["yes", "repo (str, required)", "default", "name and params"] {
+            assert!(coding.contains(cell), "{cell}: {coding}");
+        }
+        let shell = line_of("shell");
+        for cell in ["no", "name only"] {
+            assert!(shell.contains(cell), "{cell}: {shell}");
+        }
+        assert!(!shell.contains("default"), "{shell}");
+        let notes = line_of("notes");
+        for cell in ["yes", "cannot be described", "not listed"] {
+            assert!(notes.contains(cell), "{cell}: {notes}");
+        }
+        assert!(text.contains("3 profiles."), "{text}");
+    }
+
+    #[test]
+    fn the_queue_listing_shows_each_task_and_each_requester_load_cleaned() {
+        let (alice, bob) = ("ab".repeat(16), "ef".repeat(16));
+        let view = QueueView {
+            tasks: vec![
+                QueueRow {
+                    id: "t0001\u{1b}[31mabc".to_string(),
+                    requester: alice.clone(),
+                    profile: "cod\u{202e}ing".to_string(),
+                    state: "admitted",
+                    run_id: None,
+                },
+                QueueRow {
+                    id: "t0002abc".to_string(),
+                    requester: bob.clone(),
+                    profile: "review".to_string(),
+                    state: "running",
+                    run_id: Some(42),
+                },
+            ],
+            requesters: vec![
+                RequesterLoad {
+                    identity: alice.clone(),
+                    queued: 1,
+                    running: 0,
+                    limit: Some(UNLIMITED_GROUP_LIMIT),
+                },
+                RequesterLoad {
+                    identity: bob.clone(),
+                    queued: 0,
+                    running: 1,
+                    limit: None,
+                },
+            ],
+        };
+
+        let text = render_queue(&Namer::default(), &view, None).plain();
+
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+        for header in QUEUE_TABLE_HEADER.iter().chain(LOAD_TABLE_HEADER.iter()) {
+            assert!(text.contains(header), "{header}: {text}");
+        }
+        let running = text
+            .lines()
+            .find(|line| line.contains("t0002abc"))
+            .unwrap_or_else(|| panic!("{text}"));
+        for cell in ["review", "running", "42"] {
+            assert!(running.contains(cell), "{cell}: {running}");
+        }
+        for shown in ["abc", "ing", "admitted", "unlimited", "unknown", "2 tasks."] {
+            assert!(text.contains(shown), "{shown}: {text}");
+        }
     }
 }

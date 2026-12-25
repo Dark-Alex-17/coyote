@@ -532,6 +532,25 @@ pub(super) fn parse_args<'a>(
     Ok(Flags { flags })
 }
 
+/// The one optional word a listing verb takes, such as a user; any flag or a second word
+/// is refused.
+pub(super) fn optional_positional(
+    rest: Option<&str>,
+    group: &str,
+    verb: &str,
+) -> Result<Option<String>> {
+    let mut tokens = split_tokens(rest.unwrap_or("")).into_iter();
+    let first = tokens.next();
+    if let Some(stray) = first
+        .clone()
+        .filter(|token| token.starts_with("--"))
+        .or_else(|| tokens.next())
+    {
+        return Err(unexpected(&stray, group, verb));
+    }
+    Ok(first)
+}
+
 pub(super) enum StatusArg<'a> {
     Own,
     Set(&'a str),

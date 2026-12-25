@@ -685,10 +685,10 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         group: "work",
         verb: "grants",
         id: Verb::WorkGrants,
-        usage: ".mesh work grants",
+        usage: ".mesh work grants [<user>]",
         flags: &[],
         refused_flags: &[],
-        summary: "List the work grants you gave, with their profiles, limits and labels",
+        summary: "List the work grants you gave, to every user or one, with their profiles, limits and labels",
         note: Some(
             "A grant that cannot take tasks now says why after `inert:`. Labels and notes are yours alone and never sent.",
         ),
@@ -5690,6 +5690,7 @@ mod tests {
 
         mod work_verbs {
             use super::*;
+            use crate::mesh::trust::TRUST_TEXT_MAX_CHARS;
 
             #[test]
             #[serial]
@@ -5795,12 +5796,41 @@ mod tests {
                         ),
                     ),
                     (
-                        ".mesh work grants extra".to_string(),
-                        format!("Unexpected 'extra'. {}", render_verb_help("work", "grants")),
+                        ".mesh work grants bob carol".to_string(),
+                        format!("Unexpected 'carol'. {}", render_verb_help("work", "grants")),
+                    ),
+                    (
+                        ".mesh work grants --yes".to_string(),
+                        format!("Unexpected '--yes'. {}", render_verb_help("work", "grants")),
                     ),
                     (
                         ".mesh work queue bob carol".to_string(),
                         format!("Unexpected 'carol'. {}", render_verb_help("work", "queue")),
+                    ),
+                    (
+                        ".mesh work queue bob --yes".to_string(),
+                        format!("Unexpected '--yes'. {}", render_verb_help("work", "queue")),
+                    ),
+                    (
+                        ".mesh work grant bob --label \"a\u{7}b\"".to_string(),
+                        format!(
+                            "`--label` holds a control or invisible character; type it as plain text. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --note \"a\u{200b}b\" --yes".to_string(),
+                        format!(
+                            "`--note` holds a control or invisible character; type it as plain text. {grant}"
+                        ),
+                    ),
+                    (
+                        format!(
+                            ".mesh work grant bob --note {}",
+                            "n".repeat(TRUST_TEXT_MAX_CHARS + 1)
+                        ),
+                        format!(
+                            "`--note` takes at most {TRUST_TEXT_MAX_CHARS} characters; shorten it. {grant}"
+                        ),
                     ),
                 ];
                 for (line, expected) in cases {
@@ -7646,19 +7676,19 @@ mod tests {
             ),
             (
                 "work",
-                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
             ),
             (
                 "work help",
-                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
             ),
             (
                 "work --help",
-                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
             ),
             (
                 "help work",
-                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+                "37febe897d2c9d8d34520419547bb206892999c701b652487ceabd2174e47025",
             ),
             (
                 "config",
@@ -7830,7 +7860,7 @@ mod tests {
             ),
             (
                 "work grants --help",
-                "68fbf493b39d3dcfae5a1e6aa1e37999ebfeb02f82f3913ad9f36f55b712ec86",
+                "74abb2c97c61d82078c493ad3921b7e8fe77c09a4642581acae571876e2d9bfe",
             ),
             (
                 "work profiles --help",
@@ -9411,6 +9441,279 @@ mod tests {
                     assert!(ctx.app.mesh.get().is_none());
                     relay_handle.abort();
                 });
+            }
+
+            mod work_verbs {
+                use super::*;
+                use crate::mesh::work::grant::{
+                    ProfileScope, UNSANDBOXED_PROFILE_WARNING, WORK_GRANT_WARNING,
+                };
+                use crate::mesh::work::queue::WorkQueue;
+                use crate::mesh::work::task::{TaskRecord, TaskState};
+
+                /// A worker that takes work under a sandboxed and an unsandboxed profile.
+                fn working_mesh() -> MeshConfig {
+                    crate::config::Config::load_from_str(
+                        "mesh:\n  worker:\n    enabled: true\n    profiles:\n    - name: coding\n      macro: [\"Code {{r}}\"]\n      params:\n        r: {type: str}\n    - name: shell\n      sandbox: false\n      macro: [\"Run {{r}}\"]\n      params:\n        r: {type: str}\n",
+                    )
+                    .unwrap()
+                    .mesh
+                }
+
+                /// A started node running `working_mesh`, with Tia heard and trusted;
+                /// returns Tia's identity.
+                async fn node_with_tia(tag: &str) -> (StartedRuntime, RequestContext, String) {
+                    let started = started_runtime(tag).await;
+                    let mut ctx = test_ctx(CtxMode::Tools, working_mesh());
+                    ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                    let (_, id) = heard_peer(&started.runtime, "Tia", SystemTime::now());
+                    out_of(&mut ctx, &format!(".mesh access trust user {id} --yes"))
+                        .await
+                        .unwrap();
+                    (started, ctx, id)
+                }
+
+                async fn stop(started: StartedRuntime, ctx: &RequestContext) {
+                    assert!(ctx.app.mesh.stop().await.unwrap());
+                    started.relay_handle.abort();
+                }
+
+                #[test]
+                #[serial]
+                fn a_grant_without_profiles_asks_first_covers_them_all_and_a_rerun_updates_it() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-grant");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let (started, mut ctx, id) = node_with_tia("repl-mesh-work-grant").await;
+                        let trust = started.runtime.trust();
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, &format!(".mesh work grant {id}"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains(WORK_GRANT_WARNING), "{out}");
+                        assert!(out.contains(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(trust.work_grant(&id), None);
+                        drop(declined);
+
+                        let accepted = prompt_script::install(&[true]);
+                        let out = out_of(&mut ctx, &format!(".mesh work grant {id}"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains("Granted Tia work"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(trust.work_grant(&id).unwrap().profiles, ProfileScope::All);
+                        drop(accepted);
+
+                        let _script = prompt_script::install(&[]);
+                        let out = out_of(
+                            &mut ctx,
+                            &format!(
+                                ".mesh work grant {id} --profiles coding --label laptop --yes"
+                            ),
+                        )
+                        .await
+                        .unwrap();
+                        assert!(out.contains("Updated the work grant of Tia"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 0);
+                        let held = trust.work_grant(&id).unwrap();
+                        assert_eq!(
+                            held.profiles,
+                            ProfileScope::Named(vec!["coding".to_string()])
+                        );
+                        assert_eq!(held.label.as_deref(), Some("laptop"));
+                        assert_eq!(trust.work_grants().len(), 1);
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn a_self_grant_discloses_the_work_warning_and_the_unsandboxed_profile() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-self-grant");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[true]);
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-work-self-grant").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, working_mesh());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let own = started.runtime.fingerprint().to_string();
+
+                        let out = out_of(&mut ctx, &format!(".mesh work grant {own}"))
+                            .await
+                            .unwrap();
+
+                        for line in [
+                            WORK_GRANT_WARNING,
+                            UNSANDBOXED_PROFILE_WARNING,
+                            "Covered profiles with sandbox: false: shell.",
+                        ] {
+                            assert!(out.contains(line), "{line}: {out}");
+                        }
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(
+                            started.runtime.trust().work_grant(&own).unwrap().profiles,
+                            ProfileScope::All
+                        );
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn concurrency_zero_is_stored_as_no_limit() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-concurrency-zero");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let (started, mut ctx, id) =
+                            node_with_tia("repl-mesh-work-concurrency-zero").await;
+
+                        out_of(
+                            &mut ctx,
+                            &format!(".mesh work grant {id} --concurrency 0 --yes"),
+                        )
+                        .await
+                        .unwrap();
+
+                        let held = started.runtime.trust().work_grant(&id).unwrap();
+                        assert_eq!(held.overrides.concurrency, Some(0));
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn revoke_asks_first_and_takes_the_grant_back_only_when_accepted() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-revoke");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let (started, mut ctx, id) = node_with_tia("repl-mesh-work-revoke").await;
+                        let trust = started.runtime.trust();
+                        out_of(&mut ctx, &format!(".mesh work grant {id} --yes"))
+                            .await
+                            .unwrap();
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, &format!(".mesh work revoke {id}"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(trust.work_grant(&id).is_some());
+                        drop(declined);
+
+                        let _script = prompt_script::install(&[]);
+                        let out = out_of(&mut ctx, &format!(".mesh work revoke {id} --yes"))
+                            .await
+                            .unwrap();
+                        assert!(out.contains("Took back the work grant of Tia"), "{out}");
+                        assert_eq!(trust.work_grant(&id), None);
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn grants_lists_every_grant_or_one_users() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-grants");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install(&[]);
+                    run_async(async {
+                        let (started, mut ctx, id) = node_with_tia("repl-mesh-work-grants").await;
+                        let own = started.runtime.fingerprint().to_string();
+                        for who in [&id, &own] {
+                            out_of(&mut ctx, &format!(".mesh work grant {who} --yes"))
+                                .await
+                                .unwrap();
+                        }
+
+                        let every = out_of(&mut ctx, ".mesh work grants").await.unwrap();
+                        assert!(every.contains("2 work grants."), "{every}");
+                        let one = out_of(&mut ctx, &format!(".mesh work grants {id}"))
+                            .await
+                            .unwrap();
+                        assert!(one.contains("1 work grant."), "{one}");
+                        assert!(one.contains(short(&id)), "{one}");
+                        assert!(!one.contains(short(&own)), "{one}");
+
+                        let before = stdout_lines().len();
+                        let err = run(&mut ctx, ".mesh work grants nobody")
+                            .await
+                            .unwrap_err()
+                            .to_string();
+                        assert!(err.contains("nobody"), "{err}");
+                        assert_eq!(stdout_lines().len(), before);
+
+                        stop(started, &ctx).await;
+                    });
+                }
+
+                #[test]
+                #[serial]
+                fn cancel_asks_first_and_records_the_owner_cancel_only_when_accepted() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-work-cancel");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-work-cancel").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, working_mesh());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let cache_dir = MeshPaths::from_env().cache_dir;
+                        std::fs::create_dir_all(&cache_dir).unwrap();
+                        let now = 1_700_000_000;
+                        let task = TaskRecord::admit(
+                            "t0001abc".to_string(),
+                            "ab".repeat(16),
+                            "cd".repeat(16),
+                            "thread-1".to_string(),
+                            "coding".to_string(),
+                            now,
+                            None,
+                        );
+                        WorkQueue::open(&cache_dir)
+                            .unwrap()
+                            .admit(task, now)
+                            .unwrap();
+                        let state = || {
+                            WorkQueue::open(&cache_dir)
+                                .unwrap()
+                                .snapshot()
+                                .unwrap()
+                                .records()
+                                .iter()
+                                .find(|record| record.id == "t0001abc")
+                                .unwrap()
+                                .state()
+                                .clone()
+                        };
+
+                        let declined = prompt_script::install(&[false]);
+                        let out = out_of(&mut ctx, ".mesh work cancel t0001abc")
+                            .await
+                            .unwrap();
+                        assert!(out.contains(NOTHING_CHANGED), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert!(matches!(state(), TaskState::Admitted {}), "{:?}", state());
+                        drop(declined);
+
+                        let _script = prompt_script::install(&[]);
+                        let out = out_of(&mut ctx, ".mesh work cancel t0001abc --yes")
+                            .await
+                            .unwrap();
+                        assert!(out.contains("Cancelled task t0001abc"), "{out}");
+                        assert!(
+                            matches!(state(), TaskState::Terminal { sent: false, .. }),
+                            "{:?}",
+                            state()
+                        );
+
+                        stop(started, &ctx).await;
+                    });
+                }
             }
 
             mod agent_label {

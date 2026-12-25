@@ -34,8 +34,8 @@ pub(crate) const WORK_GROUP_PREFIX: &str = "work-";
 /// limit of 0, so no limit is spelled as the largest one a grant could name.
 pub(crate) const UNLIMITED_GROUP_LIMIT: usize = u32::MAX as usize;
 
-/// The group limit for a grant's `concurrency`, both where a group is made and where a
-/// grant changes it, so the two never disagree.
+/// The group limit a grant's `concurrency` stands for; a re-grant sets it on the
+/// requester's group.
 pub(crate) fn group_limit_for(concurrency: Option<u32>) -> usize {
     match concurrency {
         None => WORK_MAX_CONCURRENT_DEFAULT,
@@ -175,13 +175,27 @@ pub(crate) async fn requester_group_limit(
     paths: &RunsPaths,
     identity: &AddressHash,
 ) -> Result<Option<usize>> {
-    let name = requester_group(identity);
-    Ok(snapshot(paths)
-        .await?
-        .groups
-        .into_iter()
-        .find(|group| group.name == name)
-        .map(|group| group.parallel))
+    let mut limits = requester_group_limits(paths, std::slice::from_ref(identity)).await?;
+    Ok(limits.pop().flatten())
+}
+
+/// The limit each of `identities`' groups runs under now, in the same order and read
+/// from one snapshot; `None` for one with no group.
+pub(crate) async fn requester_group_limits(
+    paths: &RunsPaths,
+    identities: &[AddressHash],
+) -> Result<Vec<Option<usize>>> {
+    let groups = snapshot(paths).await?.groups;
+    Ok(identities
+        .iter()
+        .map(|identity| {
+            let name = requester_group(identity);
+            groups
+                .iter()
+                .find(|group| group.name == name)
+                .map(|group| group.parallel)
+        })
+        .collect())
 }
 
 /// True when the group was removed; one that still holds runs is kept.
