@@ -228,6 +228,9 @@ pub(crate) struct State {
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
     actions: ActionList,
+    /// A job's result dropped the match counts, so the next tick asks for
+    /// the highlighted rule's again.
+    recount: bool,
     /// A table that stands in for the tab's, so a test drives a
     /// table-sourced action through the keys.
     #[cfg(test)]
@@ -266,6 +269,7 @@ impl State {
             menu: false,
             banner: None,
             actions: ActionList::default(),
+            recount: false,
             #[cfg(test)]
             test_actions: None,
             #[cfg(test)]
@@ -274,10 +278,12 @@ impl State {
     }
 
     /// The counts the last view's panes loaded carry over: what a pattern reaches
-    /// does not depend on the rules a reload may have changed.
+    /// does not depend on the rules a reload may have changed. A count that
+    /// failed is dropped, so the pane asks for it again.
     pub(crate) fn set_data(&mut self, mut data: Data) {
         if let Some(before) = self.view.take() {
             data.view.share_matches = before.view.share_matches;
+            data.view.share_matches.retain(|_, matches| matches.is_ok());
         }
         self.view = Some(data);
         self.rebuild();
@@ -439,6 +445,9 @@ impl State {
     }
 
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
+        if std::mem::take(&mut self.recount) {
+            return self.detail_to_load();
+        }
         match &self.view {
             Some(data) => (self.spec().on_tick)(&data.view, cx),
             None => PopupOutcome::None,
@@ -446,8 +455,16 @@ impl State {
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
+    /// One of a job run on My shares drops the match counts, so its panes
+    /// count afresh.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.run_line = None;
+        if self.tab == Tab::Shares
+            && let Some(data) = &mut self.view
+        {
+            data.view.share_matches.clear();
+            self.recount = true;
+        }
         self.show_banner(result_banner(&result));
     }
 

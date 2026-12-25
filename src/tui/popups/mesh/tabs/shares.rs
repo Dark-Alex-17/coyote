@@ -13,8 +13,8 @@ use crate::events::Origin;
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
 use crate::repl::mesh::{
     Consent, CoreCx, CoreOutcome, FilesAllowArgs, FilesDenyArgs, FilesListArgs, FilesUnshareArgs,
-    UnsharePartlyDone, Verb, allow_confirm, allow_core, confirmed, deny_confirm, deny_core,
-    list_core, unshare_confirm, unshare_core,
+    MatchBound, ShareMatches, UnsharePartlyDone, Verb, allow_confirm, allow_core, confirmed,
+    deny_confirm, deny_core, list_core, quoted_pattern, unshare_confirm, unshare_core,
 };
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::detail::{DetailPane, Section};
@@ -94,7 +94,7 @@ static ACTIONS: &[ActionSpec] = &[
         key: "u",
         label: "unshare",
         applies: |target, _| unshare_args(target).map(drop),
-        command: |target| Some(unshare_line(&unshare_args(target).ok()?)),
+        command: |target| unshare_line(&unshare_args(target).ok()?),
         job: |target| {
             let args = unshare_args(target).ok()?;
             Some(Box::new(move |cx| {
@@ -186,13 +186,17 @@ fn unshare_args(target: &Target<'_>) -> Result<FilesUnshareArgs, &'static str> {
     })
 }
 
-fn unshare_line(args: &FilesUnshareArgs) -> String {
+/// `None` for a pattern no command line can spell; the action still runs.
+fn unshare_line(args: &FilesUnshareArgs) -> Option<String> {
     let flag = match args.scope {
         WriteScope::Auto => "",
         WriteScope::Global => " --global",
         WriteScope::Workspace => " --workspace",
     };
-    format!("{UNSHARE} \"{}\"{flag}", args.pattern)
+    Some(format!(
+        "{UNSHARE} {}{flag}",
+        quoted_pattern(&args.pattern)?
+    ))
 }
 
 /// Who the highlighted allow names, by the hash its file holds; anyone else
@@ -469,15 +473,7 @@ fn matches_line(view: &MeshView, pattern: &str, tone: &dyn Fn(Tone) -> Style) ->
             tone(Tone::Faded),
         )),
         Some(Ok(matches)) => {
-            let files = if matches.words == "1" {
-                "file"
-            } else {
-                "files"
-            };
-            let mut spans = vec![Span::styled(
-                format!("{} {files}", matches.words),
-                tone(Tone::Name),
-            )];
+            let mut spans = vec![Span::styled(match_count(matches), tone(Tone::Name))];
             if !matches.paths.is_empty() {
                 spans.push(Span::styled(
                     format!("{SEPARATOR}{}", sample_paths(&matches.paths)),
@@ -486,6 +482,16 @@ fn matches_line(view: &MeshView, pattern: &str, tone: &dyn Fn(Tone) -> Style) ->
             }
             Line::from(spans)
         }
+    }
+}
+
+fn match_count(matches: &ShareMatches) -> String {
+    let count = matches.count;
+    let files = if count == 1 { "file" } else { "files" };
+    match matches.bound {
+        MatchBound::Exact => format!("{count} {files}"),
+        MatchBound::AtLeast => format!("at least {count} {files}"),
+        MatchBound::MoreThan => format!("more than {count} files"),
     }
 }
 
@@ -541,7 +547,7 @@ mod tests {
     use crate::prompt::ScriptedPrompter;
     use crate::repl::mesh::{COMMANDS, Confirm, ShareMatches};
     use crate::tui::Command;
-    use crate::tui::keys::{OverlayKind, PopupPane};
+    use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::run::result_banner;
     use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
     use crate::tui::tests::Harness;
@@ -584,10 +590,11 @@ mod tests {
         })
     }
 
-    fn counted(words: &str, paths: &[&str]) -> Detail {
+    fn counted(count: usize, bound: MatchBound, paths: &[&str]) -> Detail {
         Detail {
             matches: Ok(ShareMatches {
-                words: words.to_string(),
+                count,
+                bound,
                 paths: paths.iter().map(|path| path.to_string()).collect(),
             }),
         }
@@ -595,7 +602,8 @@ mod tests {
 
     fn parser_counted() -> Detail {
         counted(
-            "3",
+            3,
+            MatchBound::Exact,
             &[
                 "src/parser/mod.rs",
                 "src/parser/lexer.rs",
@@ -667,20 +675,33 @@ mod tests {
 
         let mut harness = my_shares_on(120, 36, shares_view(), &built_in());
         insta::assert_snapshot!("shares_builtin_deny_120x36", harness.draw());
+        insta::assert_snapshot!(
+            "shares_builtin_deny_tokens_120x36",
+            token_screen(&mut harness, 120, 36)
+        );
+        let mut harness = my_shares_on(80, 24, shares_view(), &built_in());
+        insta::assert_snapshot!("shares_builtin_deny_80x24", harness.draw());
 
-        let refused = fixtures::view_with(|view| {
-            view.shares.rules.clear();
-            view.shares.refusal = Some("the global share file is not valid YAML".to_string());
-        });
-        let mut harness = my_shares_on(120, 36, refused, &built_in());
+        let refused = || {
+            fixtures::view_with(|view| {
+                view.shares.rules.clear();
+                view.shares.refusal = Some("the global share file is not valid YAML".to_string());
+            })
+        };
+        let mut harness = my_shares_on(120, 36, refused(), &built_in());
         insta::assert_snapshot!("shares_refused_file_120x36", harness.draw());
+        insta::assert_snapshot!(
+            "shares_refused_file_tokens_120x36",
+            token_screen(&mut harness, 120, 36)
+        );
+        let mut harness = my_shares_on(80, 24, refused(), &built_in());
+        insta::assert_snapshot!("shares_refused_file_80x24", harness.draw());
     }
 
-    /// The preview the allow core asks with, shown over the view it was
-    /// started from.
-    #[test]
-    fn the_allow_preview_shows_over_my_shares() {
-        let mut harness = my_shares_on(120, 36, shares_view(), &parser());
+    /// The area on My shares with the preview the allow core asks with open
+    /// over it.
+    fn allow_preview_on(width: u16, height: u16) -> Harness {
+        let mut harness = my_shares_on(width, height, shares_view(), &parser());
         assert!(matches!(
             send(&mut harness, KeyCode::Char('a')),
             Some(Command::RunPopup(_))
@@ -698,7 +719,19 @@ mod tests {
                 .is_ok()
         );
         assert_eq!(state.pane(), PopupPane::Dialog);
+        harness
+    }
+
+    #[test]
+    fn the_allow_preview_shows_over_my_shares() {
+        let mut harness = allow_preview_on(120, 36);
         insta::assert_snapshot!("shares_allow_preview_over_tab_120x36", harness.draw());
+        insta::assert_snapshot!(
+            "shares_allow_preview_over_tab_tokens_120x36",
+            token_screen(&mut harness, 120, 36)
+        );
+        let mut harness = allow_preview_on(80, 24);
+        insta::assert_snapshot!("shares_allow_preview_over_tab_80x24", harness.draw());
     }
 
     #[test]
@@ -785,6 +818,85 @@ mod tests {
         });
         let held = &state.view.as_ref().unwrap().view.share_matches;
         assert!(held.contains_key(PARSER));
+    }
+
+    #[test]
+    fn a_reload_drops_a_count_that_failed_so_it_is_asked_again() {
+        let mut state = loaded(fixtures::view());
+        state.set_detail(PARSER, parser_counted());
+        let failed = Detail {
+            matches: Err("no share root".to_string()),
+        };
+        state.set_detail("docs/**", failed);
+        state.set_data(super::super::super::Data {
+            view: Box::new(fixtures::view()),
+            read_at: fixtures::now(),
+        });
+        let held = &state.view.as_ref().unwrap().view.share_matches;
+        assert!(held.contains_key(PARSER));
+        assert!(!held.contains_key("docs/**"));
+    }
+
+    fn ran() -> RunResult {
+        RunResult {
+            output: String::new(),
+            error: None,
+            cancelled: false,
+        }
+    }
+
+    /// A job's result on My shares drops every count, and the next tick asks
+    /// once for the highlighted rule's.
+    #[test]
+    fn a_result_on_my_shares_drops_the_counts_and_asks_again() {
+        let mut harness = my_shares_on(120, 36, shares_view(), &parser());
+        let state = state_of(&mut harness);
+        state.set_detail("docs/**", parser_counted());
+        state.on_result(ran());
+        assert!(state.view.as_ref().unwrap().view.share_matches.is_empty());
+        assert!(matches!(
+            state.on_tick(&CX),
+            PopupOutcome::LoadDetail(key) if key == PARSER
+        ));
+        assert!(matches!(state.on_tick(&CX), PopupOutcome::None));
+    }
+
+    #[test]
+    fn a_result_on_another_tab_keeps_the_counts() {
+        let mut state = loaded(fixtures::view());
+        state.set_detail(PARSER, parser_counted());
+        state.on_result(ran());
+        assert!(
+            state
+                .view
+                .as_ref()
+                .unwrap()
+                .view
+                .share_matches
+                .contains_key(PARSER)
+        );
+        assert!(matches!(state.on_tick(&CX), PopupOutcome::None));
+    }
+
+    /// Each bound reads differently, and a count of one reads apart from the
+    /// bound that may hide more.
+    #[test]
+    fn the_count_is_worded_from_its_bound() {
+        let line = |count, bound| {
+            let Detail { matches } = counted(count, bound, &[]);
+            match_count(&matches.unwrap())
+        };
+        let exact = line(1, MatchBound::Exact);
+        let at_least = line(1, MatchBound::AtLeast);
+        let more_than = line(100, MatchBound::MoreThan);
+        assert!(
+            exact.contains('1') && at_least.contains('1'),
+            "{exact} {at_least}"
+        );
+        assert!(more_than.contains("100"), "{more_than}");
+        assert_ne!(exact, at_least);
+        assert_ne!(line(2, MatchBound::Exact), line(2, MatchBound::AtLeast));
+        assert_ne!(line(100, MatchBound::Exact), more_than);
     }
 
     fn pane_text(view: &MeshView, key: &RowKey) -> String {
@@ -910,6 +1022,29 @@ mod tests {
         }
     }
 
+    /// The unshare line carries the pattern as the parser reads it back; a
+    /// pattern it cannot spell gets no line and still unshares.
+    #[test]
+    fn the_unshare_line_quotes_the_pattern_and_skips_one_it_cannot_spell() {
+        let with = |pattern: &str| {
+            fixtures::view_with(|view| {
+                view.shares.rules[0].kind = ShareKind::Deny {
+                    pattern: pattern.to_string(),
+                };
+            })
+        };
+        let spaced = with("my notes/*.md");
+        let line = (spec("u").command)(&target(&spaced, &parser())).expect("a line");
+        assert!(
+            line.contains(&quoted_pattern("my notes/*.md").unwrap()),
+            "{line}"
+        );
+
+        let quoted = with("say \"hi\" there/*");
+        assert_eq!((spec("u").command)(&target(&quoted, &parser())), None);
+        assert!((spec("u").job)(&target(&quoted, &parser())).is_some());
+    }
+
     #[test]
     fn no_action_claims_a_key_the_frame_keeps() {
         for spec in actions() {
@@ -1033,6 +1168,109 @@ mod tests {
         assert_eq!(send(&mut harness, KeyCode::Char('u')), None);
     }
 
+    /// Every chord the pop-up rows of `?` name and every action key, pressed
+    /// with the parser rule highlighted.
+    #[test]
+    fn every_key_the_key_help_lists_works_on_my_shares() {
+        let chords: Vec<&str> = KEY_HELP
+            .iter()
+            .filter(|row| row.context == HelpContext::Popups)
+            .flat_map(|row| row.keys.split(" / "))
+            .chain(actions().iter().map(|spec| spec.key))
+            .collect();
+        fn press_chord(
+            harness: &mut Harness,
+            code: KeyCode,
+            modifiers: KeyModifiers,
+        ) -> Option<Command> {
+            let command = harness.app.handle_key(KeyEvent::new(code, modifiers));
+            harness.draw();
+            command
+        }
+        for chord in chords {
+            let mut harness = my_shares_on(120, 36, shares_view(), &parser());
+            let plain = KeyModifiers::NONE;
+            let (code, modifiers, setup) = match chord {
+                "j" => (KeyCode::Char('j'), plain, None),
+                "k" => (KeyCode::Char('k'), plain, Some(KeyCode::Down)),
+                "Down" => (KeyCode::Down, plain, None),
+                "Up" => (KeyCode::Up, plain, Some(KeyCode::Down)),
+                "PgDn" => (KeyCode::PageDown, plain, None),
+                "PgUp" => (KeyCode::PageUp, plain, Some(KeyCode::PageDown)),
+                "Right" => (KeyCode::Right, plain, None),
+                "Left" => (KeyCode::Left, plain, Some(KeyCode::Right)),
+                "Tab" => (KeyCode::Tab, plain, None),
+                "Shift+Tab" => (KeyCode::BackTab, KeyModifiers::SHIFT, None),
+                "Enter" => (KeyCode::Enter, plain, None),
+                "Space" => (KeyCode::Char(' '), plain, None),
+                "Alt+M" => (KeyCode::Char('m'), KeyModifiers::ALT, None),
+                "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
+                "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
+                "Esc" => (KeyCode::Esc, plain, None),
+                key => {
+                    let mut chars = key.chars();
+                    let (Some(c), None) = (chars.next(), chars.next()) else {
+                        panic!("no test presses {key}");
+                    };
+                    (KeyCode::Char(c), plain, None)
+                }
+            };
+            if let Some(setup) = setup {
+                press_chord(&mut harness, setup, plain);
+            }
+            let before = state_of(&mut harness).hub.get_mut().selected().cloned();
+            let command = press_chord(&mut harness, code, modifiers);
+            let runs = matches!(command, Some(Command::RunPopup(_)));
+            match chord {
+                "Alt+M" | "Esc" | "q" | "Alt+Q" | "Ctrl+C" => {
+                    assert_eq!(harness.app.top_popup(), None, "{chord}");
+                    continue;
+                }
+                "?" => {
+                    assert!(
+                        matches!(harness.app.overlay_kind(), Some(OverlayKind::Help)),
+                        "{chord}"
+                    );
+                    continue;
+                }
+                "c" => {
+                    assert_eq!(harness.app.top_popup(), None, "{chord}");
+                    assert!(
+                        harness.app.composer_text().starts_with(ALLOW),
+                        "{chord}: {}",
+                        harness.app.composer_text()
+                    );
+                    continue;
+                }
+                _ => {}
+            }
+            let state = state_of(&mut harness);
+            let highlighted = state.hub.get_mut().selected().cloned();
+            match chord {
+                "j" | "k" | "Down" | "Up" | "PgDn" | "PgUp" => {
+                    assert_ne!(highlighted, before, "{chord}");
+                }
+                "Right" => assert_eq!(state.pane(), PopupPane::Detail, "{chord}"),
+                "Left" => assert_eq!(state.pane(), PopupPane::List, "{chord}"),
+                "Tab" => assert_eq!(state.tab, Tab::Me, "{chord}"),
+                "Shift+Tab" => assert_eq!(state.tab, Tab::Contacts, "{chord}"),
+                "Enter" => {
+                    assert!(!runs, "{chord}");
+                    assert_eq!(state.pane(), PopupPane::Detail, "{chord}");
+                }
+                "Space" => assert!(state.menu, "{chord}"),
+                "/" => assert_eq!(state.pane(), PopupPane::Filter, "{chord}"),
+                "r" => {
+                    assert!(command.is_none(), "{chord}");
+                    assert_eq!(state.pane(), PopupPane::List, "{chord}");
+                    assert_eq!(highlighted, Some(parser()), "{chord}");
+                }
+                "a" | "D" | "u" | "w" => assert!(runs, "{chord}"),
+                key => panic!("nothing checks what {key} does"),
+            }
+        }
+    }
+
     #[test]
     fn peer_text_never_reaches_the_screen_unescaped() {
         let view = fixtures::view_with(|view| {
@@ -1049,7 +1287,8 @@ mod tests {
             view.share_matches.insert(
                 PARSER.to_string(),
                 Ok(ShareMatches {
-                    words: "1".to_string(),
+                    count: 1,
+                    bound: MatchBound::Exact,
                     paths: vec![format!("src/parser/{INJECTED}.rs")],
                 }),
             );

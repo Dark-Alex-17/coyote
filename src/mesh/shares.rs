@@ -3663,6 +3663,51 @@ mod tests {
     }
 
     #[test]
+    fn sample_matches_keeps_the_first_paths_in_path_order_and_counts_them_all() {
+        let fx = Fixture::new("sample-matches");
+        let set = fx.load();
+        for path in ["docs/c.md", "docs/a.md", "docs/deep/d.md", "docs/b.md"] {
+            fx.file(path);
+        }
+
+        let (count, paths) = set
+            .sample_matches("docs/**", false, DEFAULT_LIST_WALK_BOUND, LIST_PAGE_SIZE, 2)
+            .unwrap();
+
+        assert_eq!(
+            count,
+            MatchCount {
+                files: 4,
+                capped: false,
+                truncated: false,
+            }
+        );
+        assert_eq!(paths, ["docs/a.md", "docs/b.md"]);
+    }
+
+    #[test]
+    fn sample_matches_with_no_sample_counts_as_count_matches_does() {
+        let fx = Fixture::new("sample-matches-none");
+        let set = fx.load();
+        for path in ["docs/a.md", "docs/b.md", "docs/deep/c.md", "src/x.rs"] {
+            fx.file(path);
+        }
+
+        for (pattern, cap) in [("docs/**", LIST_PAGE_SIZE), ("docs/**", 2), ("**", 3)] {
+            let (count, paths) = set
+                .sample_matches(pattern, false, DEFAULT_LIST_WALK_BOUND, cap, 0)
+                .unwrap();
+            assert!(paths.is_empty(), "{pattern}");
+            assert_eq!(
+                count,
+                set.count_matches(pattern, false, DEFAULT_LIST_WALK_BOUND, cap)
+                    .unwrap(),
+                "{pattern} capped at {cap}"
+            );
+        }
+    }
+
+    #[test]
     fn is_broad_pattern_is_true_only_when_the_first_segment_is_a_double_star() {
         for (pattern, broad) in [
             ("**", true),

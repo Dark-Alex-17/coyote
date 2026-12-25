@@ -1141,6 +1141,13 @@ pub(crate) struct FilesUnshareArgs {
     pub(crate) scope: WriteScope,
 }
 
+/// `pattern` written so the share verbs' parser reads it back as one argument: in double
+/// quotes, which `split_tokens` strips. `None` when no spelling reaches the parser intact,
+/// since it drops every `"` and has no escape, and reads a leading `--` as a flag.
+pub(crate) fn quoted_pattern(pattern: &str) -> Option<String> {
+    (!pattern.contains('"') && !pattern.starts_with("--")).then(|| format!("\"{pattern}\""))
+}
+
 /// The preview `.mesh files unshare` shows and the question it asks before more than one
 /// rule or a broad pattern goes.
 pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result<SharePreview> {
@@ -2790,8 +2797,19 @@ fn describe_matches(
 /// it, and the first of the files it reaches in path order.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) struct ShareMatches {
-    pub(crate) words: String,
+    pub(crate) count: usize,
+    pub(crate) bound: MatchBound,
     pub(crate) paths: Vec<String>,
+}
+
+/// How far a match count can be trusted, as `breadth_words` words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchBound {
+    Exact,
+    /// At least `count`: the walk stopped at its bound before the cap.
+    AtLeast,
+    /// More than `count`, where the count stopped.
+    MoreThan,
 }
 
 /// `pattern`'s matches with up to `sample` of their paths, read without writing anything.
@@ -2806,8 +2824,16 @@ pub(crate) fn share_matches(app: &AppState, pattern: &str, sample: usize) -> Res
         BROAD_MATCH_LIMIT + 1,
         sample,
     )?;
+    let (count, bound) = if count.capped {
+        (BROAD_MATCH_LIMIT, MatchBound::MoreThan)
+    } else if count.truncated {
+        (count.files, MatchBound::AtLeast)
+    } else {
+        (count.files, MatchBound::Exact)
+    };
     Ok(ShareMatches {
-        words: breadth_words(&count),
+        count,
+        bound,
         paths,
     })
 }
