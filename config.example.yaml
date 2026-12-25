@@ -479,8 +479,8 @@ mesh:
     enabled: false               # Whether `--worker` may start; it refuses to while this is false (default: false)
     work_root: null              # Absolute directory where task sessions and artifacts live (default: null = <cache dir>/mesh/work)
     default_profile: null        # The profile a task that names none runs (default: null = a task naming no profile is refused)
-    max_queued_per_identity: 4   # Tasks one requester identity may have queued (default: 4; 0 = unlimited)
-    queue_max: 16                # Tasks queued across all requesters (default: 16; 0 = unlimited)
+    max_queued_per_identity: 4   # Tasks one requester identity may have queued or running (default: 4; 0 = unlimited)
+    queue_max: 16                # Tasks queued or running across all requesters (default: 16; 0 = unlimited)
     max_tokens_per_day: 2000000  # Model tokens one requester identity may cost per day (default: 2000000; 0 = unlimited)
     max_cost_usd_per_day: 0.0    # USD one requester identity may cost per day (default: 0.0; 0 = unlimited)
     run_timeout_secs: 3600       # Seconds a task's run may take before it is stopped; a profile's own run_timeout_secs takes its place
@@ -507,8 +507,8 @@ mesh:
       #     depth: {type: uint}
       #   outputs: [review.md]   # Globs relative to the session dir naming the files returned as artifacts (default: [])
       #   run_timeout_secs: 1800 # Optional; takes the place of mesh.worker.run_timeout_secs for this profile
-      #   sandbox: true          # Run the task in the sandbox (default: true). WARNING: sandbox: false runs it on the owner's host with every
-      #                          # tool confirmation automatic
+      #   sandbox: true          # Run the task in the sandbox (default: true). WARNING: sandbox: false runs it on the owner's host, as the
+      #                          # owner's user, with no sandbox
       #   restartable: false     # Run again, rather than fail, a task a worker restart interrupted (default: false)
 
 # ---- Clients ----

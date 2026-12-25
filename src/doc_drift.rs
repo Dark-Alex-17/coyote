@@ -23,7 +23,9 @@ use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
     DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS,
-    MeshBrief, MeshConfig, RNSD_PORT_ZERO, WorkerConfig,
+    MeshBrief, MeshConfig, RNSD_PORT_ZERO, WORKER_PARAM_NAME_MAX_CHARS,
+    WORKER_PARAM_VALUE_MAX_CHARS, WORKER_PARAM_VALUES_MAX, WORKER_PROFILE_NAME_MAX_CHARS,
+    WORKER_PROFILE_PARAMS_MAX, WORKER_PROFILES_MAX, WORKER_RESERVED_PARAM_NAMES, WorkerConfig,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -2674,21 +2676,23 @@ fn list_request_lines() -> [String; 2] {
 
 /// Every disposition a reply can carry; the match stops the build when one is added and
 /// not listed here.
-fn dispositions() -> [Disposition; 4] {
+fn dispositions() -> [Disposition; 6] {
     let all = [
         Disposition::Answered,
         Disposition::Escalated,
         Disposition::Refused,
         Disposition::BudgetExhausted,
+        Disposition::Accepted,
+        Disposition::Failed,
     ];
     for disposition in all {
         match disposition {
             Disposition::Answered
             | Disposition::Escalated
             | Disposition::Refused
-            | Disposition::BudgetExhausted => {}
-            // Worker lifecycle words, not listed in the inbox section yet.
-            Disposition::Accepted | Disposition::Failed => {}
+            | Disposition::BudgetExhausted
+            | Disposition::Accepted
+            | Disposition::Failed => {}
         }
     }
     all
@@ -3110,6 +3114,68 @@ fn every_worker_key_carries_the_code_default_on_every_repo_surface() {
         &expected,
     );
     report("wiki worker rows that differ from the code", &hits);
+}
+
+/// The profile limits the README, the yaml twins and the worker wiki pages state are the
+/// `WORKER_*` limits the config check enforces.
+#[test]
+fn the_docs_state_the_worker_profile_limits_the_config_enforces() {
+    let profiles = WORKER_PROFILES_MAX;
+    let name = WORKER_PROFILE_NAME_MAX_CHARS;
+    let params = WORKER_PROFILE_PARAMS_MAX;
+    let param_name = WORKER_PARAM_NAME_MAX_CHARS;
+    let values = WORKER_PARAM_VALUES_MAX;
+    let value = WORKER_PARAM_VALUE_MAX_CHARS;
+    let [prompt, work_dir] = WORKER_RESERVED_PARAM_NAMES;
+    let yaml = [
+        format!("at most {profiles}, each name 1 to {name} characters"),
+        format!("at most {params}; names 1 to {param_name} characters, not {prompt} or {work_dir}"),
+        format!("1 to {values} entries, each 1 to {value} characters"),
+    ];
+    let readme = [
+        format!("at most {profiles}, each with a `name` of 1 to {name} characters"),
+        format!(
+            "(at most {params}, names of 1 to {param_name} characters other than `{prompt}` and `{work_dir}`"
+        ),
+        format!("`values` of 1 to {values} entries of 1 to {value} characters"),
+    ];
+    assert_phrase_fixture(&yaml);
+    assert_phrase_fixture(&readme);
+    let mut hits = phrase_hits("README.md", &read(repo_root().join("README.md")), &readme);
+    for label in ["config.example.yaml", "assets/config-template.yaml"] {
+        hits.extend(phrase_hits(label, &read(repo_root().join(label)), &yaml));
+    }
+    report("repo docs that misstate the worker profile limits", &hits);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let name_row = format!("| `name` | string, 1 to {name} characters |");
+    let configuration = [
+        name_row.clone(),
+        format!("at most {profiles}, names used once"),
+        format!(
+            "at most {params}, names of 1 to {param_name} characters other than `{prompt}` and `{work_dir}`"
+        ),
+        format!("list of 1 to {values} strings, each 1 to {value} characters"),
+    ];
+    let label = "Mesh-Configuration.md";
+    let page = wiki_page(&wiki, label);
+    hits.extend(phrase_hits(label, &page, &configuration));
+    hits.extend(phrase_hits(label, &page, &yaml));
+    let label = "Mesh-Workers.md";
+    if wiki.join(label).is_file() {
+        let workers = [
+            name_row,
+            format!("At most {profiles}, each name used once"),
+            format!("The values a requester may pass; at most {params}"),
+            format!("1 to {values} strings of 1 to {value} characters"),
+            format!("A param name is 1 to {param_name} characters"),
+            format!("`{prompt}` and `{work_dir}` cannot be param names"),
+        ];
+        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &workers));
+    } else {
+        eprintln!("skipping: {} has no {label} yet", wiki.display());
+    }
+    report("wiki pages that misstate the worker profile limits", &hits);
 }
 
 #[test]
@@ -7252,7 +7318,14 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(
         dispositions().map(Disposition::wire_name),
-        ["answered", "escalated", "refused", "budget_exhausted"]
+        [
+            "answered",
+            "escalated",
+            "refused",
+            "budget_exhausted",
+            "accepted",
+            "failed"
+        ]
     );
     assert_eq!(
         [
