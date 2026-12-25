@@ -41,6 +41,10 @@ const CHOICE_WIDTH: u16 = 78;
 const BODY_WIDTH: usize = 72;
 /// The question as the write box names it, cut to one row of its value column.
 const ANSWERING_WIDTH: usize = 48;
+/// The label column of the write box's To and Answering rows. They are
+/// notes rather than locked fields because a form in a box puts a blank row
+/// after every input, and the two rows read as one block over the answer.
+const HEADER_LABEL_WIDTH: usize = 14;
 const BAR: &str = "▌ "; // debris-exempt: the bar is drawn
 const ANSWER_LINE: &str = ".mesh envoy answer";
 const DISMISS_LINE: &str = ".mesh envoy dismiss";
@@ -271,12 +275,13 @@ fn write_box(target: &Target<'_>) -> OpenModal {
         ANSWERING_WIDTH,
     );
     let mut fields = vec![
-        Field::text(TO, &question.asker()).locked(),
-        Field::text(ANSWERING, &answering).locked(),
+        Field::note(&format!("{TO:<HEADER_LABEL_WIDTH$}{}", question.asker())),
+        Field::note(&format!("{ANSWERING:<HEADER_LABEL_WIDTH$}{answering}")),
+        Field::note(""),
         Field::lines(YOUR_ANSWER, "").required(),
     ];
     fields.extend(same_as(ANSWER, target).map(|line| Field::note(&line)));
-    let state = FormState::new(fields).focused(YOUR_ANSWER);
+    let state = FormState::new(fields);
     OpenModal {
         kind: Modal::Answer,
         body: Body::Form(Box::new(FormDialog::new(
@@ -455,10 +460,12 @@ mod tests {
         (OPTIONS[index].command)(&target).expect("each option names its command")
     }
 
-    /// The Inbox on the question with `a` pressed: the choice.
+    /// The Inbox on the question, read in the pane, with `a` pressed: the
+    /// choice.
     fn choice_open(width: u16, height: u16) -> Harness {
         let mut harness = open_on(width, height, fixtures::view());
         select(state_of(&mut harness), &question());
+        press(&mut harness, KeyCode::Enter);
         press(&mut harness, KeyCode::Char('a'));
         harness.draw();
         harness

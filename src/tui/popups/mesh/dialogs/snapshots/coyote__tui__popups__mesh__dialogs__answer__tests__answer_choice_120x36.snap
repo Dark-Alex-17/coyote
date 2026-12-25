@@ -28,7 +28,7 @@ expression: harness.draw()
 " │       ● ⚑ Jo's CI bot; it posts build …  needs you 14m │                                                           │ "
 " │                                                        │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
 " │                                                        │  a answer…   x dismiss…   c command to composer           │ "
-" └ Tab next tab  ↑↓ move  Enter read  v received/sent  n new  s sync  x clear  Space actions  ? keys  Esc close ──────┘ "
+" └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────────────────────────────────────────────┘ "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
 "Alt+M = close mesh  ? = keys  Alt+A = notifications                                                                     "

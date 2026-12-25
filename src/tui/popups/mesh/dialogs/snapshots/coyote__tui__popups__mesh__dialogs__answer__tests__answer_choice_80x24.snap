@@ -16,7 +16,7 @@ expression: harness.draw()
 "  │                                                                          │  "
 "  │ Same as .mesh envoy answer q3 "…"                                        │  "
 "  └ ↑↓ choose  1-4 pick  Enter select  c command to composer  Esc cancel ────┘  "
-" └ Tab next tab  Enter read  n new  Space actions  Esc close ─────────────────┘ "
+" └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
 "Alt+M = close mesh  ? = keys  Alt+A = notifications                             "

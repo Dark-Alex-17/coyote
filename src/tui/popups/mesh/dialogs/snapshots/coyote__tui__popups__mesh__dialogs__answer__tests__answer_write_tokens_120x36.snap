@@ -4,18 +4,18 @@ expression: "token_screen(&mut harness, 120, 36)"
 ---
 a tttt ttt tttttt ttttt ttttttttttttt                                                                                   
  a ???? aaaaaaaaa t ?????? ????????? ?????? tttttttttttttttttttttttttttttttttttttttttttttttttttttttttt  ff ffffffffff a 
-ta  ttttt oo   ff t ff         ttttttttt tttttt                                                      t                a 
- apaaaaaaaaaapppp t                                                                                  t pppppppppppppppa 
-ta  aaaaaaaa   ff t fffffffff  ttt tttttt t tttttt tttttttttt tttt tttt ttttttt                      t     f fff fff  a 
-taaaaaaaaaaaaaaaa t                                                                                  t pppppppppppppppa 
-ta a aa fff       t ???? ??????                                                                      t                a 
- a   f g tttttttt t  tttt ttt tt tttttt tttt tttt tt tttttt ttt ttttt                                t                a 
- a       a tttt t t  tttt tttt ttt tttt tttt ttt?                                                    t                a 
+ta  ttttt oo   ff t ff            fffffffff ffffff                                                   t                a 
+ apaaaaaaaaaapppp t fffffffff     fff ffffff f ffffff ffffffffff ffff ffff fffffff                   t pppppppppppppppa 
+ta  aaaaaaaa   ff t                                                                                  t     f fff fff  a 
+tappppppppppppppp t ???? ??????                                                                      t aaaaaaaaaaaaaaaa 
+ta a aa fff       t  tttt ttt tt tttttt tttt tttt tt tttttt ttt ttttt                                t                a 
+ a   f g tttttttt t  tttt tttt ttt tttt tttt ttt?                                                    t                a 
+ a       a tttt t t                                                                                  t                a 
  a g ggggggg fff  t                                                                                  t                a 
 ta   f tttt fffff t                                                                                  t ffffff         a 
- a     f g tttttt t                                                                                  t ppppppppppppp  a 
- aa      o o oooo t ffff ff fffff fffff ffffff ff fff                                                t                a 
- a       o a ttt  t ?????? ffff  ??? ffff fffff  ??? ffffff tttttttttttttttttttttttttttttttttttttttttt ttt tt tttt    a 
+ a     f g tttttt t ffff ff fffff fffff ffffff ff fff                                                t ppppppppppppp  a 
+ aa      o o oooo t ?????? ffff  ??? ffff fffff  ??? ffffff tttttttttttttttttttttttttttttttttttttttttt                a 
+ a       o a ttt ttt tttttttt ttt ttt  ggggg ggggggg f ff f  t tttttt t tttttt tttttttttt tttt tttt tttttt tt tttt    a 
  a     f s tttttt ffffffff                                f  t ttt tttt tttttt t ttttt tttt tt tttt tt tttt ttttttt   a 
  a         a ttt ttttttt ttttt tttttt ttttt            ff f                                                           a 
  a   f ttt ffffffff                                       f  g gggg ggggg ggggg ggg gggggg gggg gggg gggg gggggg      a 
@@ -28,7 +28,7 @@ ta   f tttt fffff t                                                             
  a       o o oooo oo oooo oo ooooo ooooo o  ooooo ooo fff f                                                           a 
  a                                                        f  ppppppppppppppppppppppppppppppppppppppppppppppppppppppp  a 
  a                                                        f  a fffffff   a ffffffff   a fffffff ff ffffffff           a 
- a ??? ffff fff  ?? ffff  ????? ffff  ? fffffffffffff  ? fff  ? ffff  ? fffff  ????? fffffff  ? ffff  ??? fffff aaaaaaa 
+ a ?? ffffff  ? fffffff  ??? ffff ff fff ffff aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa 
                                                                                                                         
 uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
 ????? f fffff ffff  ? f ffff  ????? f fffffffffffff                                                                     
