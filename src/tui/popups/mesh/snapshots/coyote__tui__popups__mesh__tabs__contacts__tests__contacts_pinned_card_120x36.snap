@@ -10,7 +10,7 @@ expression: harness.draw()
 "•│────────────────────────────────────────────────────────│───────────────────────────────────────────────────────────│ "
 "•│ ▾ ME (2)                                               │  Doing      Working · since 13:20                         │ "
 " │     ◆ parser-fix this session                          │  Objective  Make the parser tests deterministic           │ "
-" │     ● docs-rewrite your other sess…                    │  Repo       coyote · on fix/parser-ci                     │ "
+" │     ● docs-rewrite your other session                  │  Repo       coyote · on fix/parser-ci                     │ "
 " │ ▾ TRUSTED (3)                                          │  Plan       Parser hardening                              │ "
 "R│   ▾ Maki 3f9a1c2e                        every session │  Todo       3 of 7 done                                   │ "
 " │▸      ● ★ ephemeris a71c04d2                        1m │  About      Maki's main dev session                       │ "

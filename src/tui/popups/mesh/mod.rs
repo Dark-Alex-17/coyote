@@ -94,8 +94,6 @@ const HEADER_ROWS: u16 = 2;
 const RULE: &str = "─"; // debris-exempt: the rule is drawn
 /// The list's width beside the reading pane.
 const LIST_COLUMNS: u16 = 55;
-/// Room for a row's tags and age at its right edge.
-const TAG_COLUMNS: u16 = 18;
 const BORDER: [&str; 6] = ["─", "│", "┌", "┐", "└", "┘"]; // debris-exempt: drawn glyphs
 const CANCEL: &str = "Cancel";
 
@@ -209,10 +207,7 @@ impl State {
         let mut hub = Hub::new(
             TITLE,
             COMMAND,
-            vec![
-                Column::flex(""),
-                Column::fixed("", TAG_COLUMNS).right_aligned(),
-            ],
+            vec![Column::flex(""), Column::fit("")],
             LIST_COLUMNS,
         )
         .compact();

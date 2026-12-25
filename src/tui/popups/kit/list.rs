@@ -28,6 +28,9 @@ enum ColumnWidth {
     Fixed(u16),
     /// Whatever the fixed columns leave.
     Flex,
+    /// Each row's cell, so a row with an empty cell gives the room to the
+    /// flex column.
+    Fit,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +57,19 @@ impl Column {
             label,
             width: ColumnWidth::Flex,
             right_aligned: false,
+            min_list_width: 0,
+        }
+    }
+
+    /// A right-aligned column as wide as each row's cell, capped at half
+    /// the list, with a blank before the cell so a cut cell beside it
+    /// keeps two blanks from it. A labelled header sizes it to the widest
+    /// cell shown.
+    pub(crate) const fn fit(label: &'static str) -> Self {
+        Self {
+            label,
+            width: ColumnWidth::Fit,
+            right_aligned: true,
             min_list_width: 0,
         }
     }
@@ -308,17 +324,29 @@ impl FilterList {
     }
 
     /// Each column's width in a list `width` columns wide, `None` for a
-    /// column hidden at that width.
-    fn widths(&self, width: u16) -> Vec<Option<u16>> {
+    /// column hidden at that width. `cell_columns` gives the width of the
+    /// cell a `Fit` column, by index, is sized to.
+    fn widths(&self, width: u16, cell_columns: impl Fn(usize) -> u16) -> Vec<Option<u16>> {
         let shown = |column: &Column| width >= column.min_list_width;
+        let sized: Vec<Option<u16>> = self
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(index, column)| match column.width {
+                ColumnWidth::Fixed(width) => Some(width),
+                ColumnWidth::Flex => None,
+                ColumnWidth::Fit => Some(match cell_columns(index).min(width / 2) {
+                    0 => 0,
+                    cell => cell + 1,
+                }),
+            })
+            .collect();
         let fixed: u16 = self
             .columns
             .iter()
-            .filter(|column| shown(column))
-            .map(|column| match column.width {
-                ColumnWidth::Fixed(width) => width + 1,
-                ColumnWidth::Flex => 0,
-            })
+            .zip(&sized)
+            .filter(|(column, _)| shown(column))
+            .filter_map(|(_, sized)| sized.map(|width| width + 1))
             .sum();
         let trailing = u16::from(!self.compact);
         let flex = width
@@ -326,12 +354,8 @@ impl FilterList {
             .max(FLEX_MIN_COLUMNS);
         self.columns
             .iter()
-            .map(|column| {
-                shown(column).then_some(match column.width {
-                    ColumnWidth::Fixed(width) => width,
-                    ColumnWidth::Flex => flex,
-                })
-            })
+            .zip(sized)
+            .map(|(column, sized)| shown(column).then_some(sized.unwrap_or(flex)))
             .collect()
     }
 }
@@ -356,8 +380,15 @@ impl Widget for FilterListView<'_> {
         if list.filtering || !list.query.is_empty() {
             draw_filter(buf, take_row(&mut rows), list, theme);
         }
-        let widths = list.widths(area.width);
         if list.columns.iter().any(|column| !column.label.is_empty()) {
+            let shown = list.shown();
+            let widths = list.widths(area.width, |column| {
+                shown
+                    .iter()
+                    .map(|item| cell_columns(item, column))
+                    .max()
+                    .unwrap_or(0)
+            });
             draw_header(buf, take_row(&mut rows), list, &widths, theme);
         }
         if let Some(footer) = &list.footer
@@ -394,6 +425,7 @@ impl Widget for FilterListView<'_> {
                 height: 1,
                 ..rows
             };
+            let widths = list.widths(area.width, |column| cell_columns(item, column));
             match item {
                 ListItem::Group(label) => draw_group(buf, line, label, theme),
                 ListItem::Row(row) => {
@@ -443,6 +475,16 @@ fn row_key(item: &ListItem) -> Option<&str> {
         ListItem::Row(_) | ListItem::Styled(_) => Some(item_key(item)),
         ListItem::Group(_) => None,
     }
+}
+
+/// How wide the item's cell in `column` is, 0 for a group heading.
+fn cell_columns(item: &ListItem, column: usize) -> u16 {
+    let width = match item {
+        ListItem::Row(row) => row.cells.get(column).map_or(0, Span::width),
+        ListItem::Styled(row) => row.cells.get(column).map_or(0, Line::width),
+        ListItem::Group(_) => 0,
+    };
+    u16::try_from(width).unwrap_or(u16::MAX)
 }
 
 /// `/ query` with the count of matching rows at the right, or a prompt
@@ -864,6 +906,44 @@ mod tests {
             ]
         );
         assert_eq!(Some(buf[(0, 1)].fg), theme.option_highlight.fg);
+    }
+
+    /// Each row's flex cell stops two blanks short of that row's own fit
+    /// cell, runs on through an empty one, and a fit cell wider than half
+    /// the list is cut there.
+    #[test]
+    fn a_fit_column_is_sized_to_each_rows_cell() {
+        let row = |cells: [&str; 2]| {
+            ListItem::Row(ListRow {
+                key: cells[0].to_string(),
+                cells: cells.map(|cell| Span::raw(cell.to_string())).to_vec(),
+                faded: false,
+            })
+        };
+        let mut list = FilterList::new(vec![Column::flex(""), Column::fit("")]).compact();
+        list.set_items(vec![
+            row(["a long label that is cut", "tag 1m"]),
+            row(["a tag-less row runs past the tag cell", ""]),
+            row(["short", "a tag wider than half the list"]),
+        ]);
+        let area = Rect::new(0, 0, 30, 3);
+        let mut buf = Buffer::empty(area);
+        FilterListView {
+            list: &mut list,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+
+        assert_eq!(
+            (0..area.height)
+                .map(|y| shown_row(&buf, y))
+                .collect::<Vec<_>>(),
+            [
+                "▸a long label that is…  tag 1m", // debris-exempt: the cursor and the ellipsis are drawn
+                " a tag-less row runs past th…",  // debris-exempt: the ellipsis marks a cut cell
+                " short        a tag wider tha…", // debris-exempt: the ellipsis marks a cut cell
+            ]
+        );
     }
 
     #[test]

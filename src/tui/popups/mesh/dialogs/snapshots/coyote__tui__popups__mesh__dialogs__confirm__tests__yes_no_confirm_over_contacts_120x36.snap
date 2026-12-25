@@ -10,7 +10,7 @@ expression: harness.draw()
 "•│────────────────────────────────────────────────────────│───────────────────────────────────────────────────────────│ "
 "•│ ▾ ME (2)                                               │                                                           │ "
 " │     ◆ parser-fix this session                          │                                                           │ "
-" │     ● docs-rewrite your other sess…                    │                                                           │ "
+" │     ● docs-rewrite your other session                  │                                                           │ "
 " │ ▾ TRUSTED (3)            ┌ Run this? ───────────────────────────────────────────────────┐                          │ "
 "R│▸  ▾ Maki 3f9a1c2e        │                                                              │                          │ "
 " │       ● ★ ephemeris a71c │ Turn mesh off? Other sessions lose this one and the mesh__*  │                          │ "
