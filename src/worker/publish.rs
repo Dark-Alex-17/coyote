@@ -10,7 +10,7 @@ use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::artifacts::{ArtifactIndex, Offered, Publication, listing, plan};
 use crate::mesh::work::task::TaskRecord;
-use crate::mesh::{display_text, write_atomically};
+use crate::mesh::{display_text, read_capped_nofollow, write_atomically};
 use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::{Result, bail};
@@ -61,7 +61,9 @@ pub(crate) fn answered_with_artifacts(
         let mut offered: Vec<Offered> = collected.iter().map(Offered::file).collect();
         let listed = plan(run.area, &offered, &limits, PEER_CONTENT_MAX_CHARS).listed;
         if !fits_whole(&answer, &listing(&listed)) {
-            offered.insert(0, summary(run, &limits)?);
+            let summary = summary(run, &limits)?;
+            offered.retain(|offer| offer.name != summary.name);
+            offered.insert(0, summary);
         }
         offered
     };
@@ -103,16 +105,21 @@ fn content(answer: &str, listing: &str) -> String {
 }
 
 /// The whole answer as a file: held in memory when it fits inline, else written to the
-/// session dir.
+/// session dir. A file already holding the answer, left by an earlier try that did not
+/// get to record it, is used as it is.
 fn summary(run: &FinishedRun<'_>, limits: &PartLimits) -> Result<Offered> {
     if let Some(held) = held_summary(run, limits) {
         return Ok(held);
     }
-    let name = summary_name(run)?;
-    write_atomically(
-        &run.area.session_dir().join(name.to_relative_path()),
-        run.answer.as_bytes(),
-    )?;
+    let name = summary_name(run, |name| {
+        is_free(run.area, name) || holds_answer(run, name)
+    })?;
+    if is_free(run.area, name.as_str()) {
+        write_atomically(
+            &run.area.session_dir().join(name.to_relative_path()),
+            run.answer.as_bytes(),
+        )?;
+    }
     Ok(Offered {
         name,
         bytes: run.answer.len() as u64,
@@ -124,20 +131,19 @@ fn held_summary(run: &FinishedRun<'_>, limits: &PartLimits) -> Option<Offered> {
     if run.answer.len() as u64 > limits.inline_max_bytes {
         return None;
     }
-    let name = summary_name(run).ok()?;
+    let name = summary_name(run, |name| is_free(run.area, name)).ok()?;
     Some(Offered::held(name, run.answer.as_bytes().to_vec()))
 }
 
-/// `summary.md`, or `summary-<task id>.md` when the session dir already has a
-/// `summary.md`, so a file the run wrote is neither overwritten nor sent under the same
-/// name twice.
-fn summary_name(run: &FinishedRun<'_>) -> Result<WirePath> {
-    if is_free(run.area, SUMMARY_NAME) {
+/// `summary.md`, or `summary-<task id>.md` when `usable` turns down `summary.md`, so a
+/// file the run wrote is neither overwritten nor sent under the same name twice.
+fn summary_name(run: &FinishedRun<'_>, usable: impl Fn(&str) -> bool) -> Result<WirePath> {
+    if usable(SUMMARY_NAME) {
         return Ok(WirePath::parse(SUMMARY_NAME)?);
     }
     let task = WorkerTaskId::parse(&run.task.id)?;
     let name = format!("summary-{}.md", task.as_str());
-    if !is_free(run.area, &name) {
+    if !usable(&name) {
         bail!("The work session already holds both files the answer's summary could go to");
     }
     Ok(WirePath::parse(&name)?)
@@ -148,11 +154,17 @@ fn is_free(area: &WorkArea, name: &str) -> bool {
         .is_err_and(|err| err.kind() == io::ErrorKind::NotFound)
 }
 
+fn holds_answer(run: &FinishedRun<'_>, name: &str) -> bool {
+    read_capped_nofollow(&run.area.session_dir().join(name), run.answer.len() as u64)
+        .is_ok_and(|bytes| bytes == run.answer.as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
     use crate::mesh::message::{Disposition, PeerKind, RawPart};
+    use crate::mesh::rfc3339_utc;
     use crate::mesh::test_support::work::{served_on_grant, work_root_share_set};
     use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
     use crate::mesh::trust::parse_hash;
@@ -235,6 +247,10 @@ mod tests {
         }
 
         fn served(&self, destination: &str, path: &str) -> bool {
+            self.served_at(destination, path, t_epoch(NOW + 60))
+        }
+
+        fn served_at(&self, destination: &str, path: &str, at: SystemTime) -> bool {
             let set =
                 work_root_share_set(&self.tmp.path.join("config"), &self.tmp.path.join("work"));
             served_on_grant(
@@ -243,7 +259,7 @@ mod tests {
                 &self.task.requester,
                 destination,
                 path,
-                t_epoch(NOW + 60),
+                at,
             )
         }
     }
@@ -318,6 +334,34 @@ mod tests {
     }
 
     #[test]
+    fn granted_files_lapse_after_the_configured_retention() {
+        let mut fx = Fixture::new("publish-retention");
+        fx.worker.artifact_retention_days = 3;
+        fx.fetch.inline_max_bytes = 1;
+        fx.write("out/report.txt", b"all green");
+        let lapse = NOW + 3 * SECS_PER_DAY;
+
+        let reply = fx.reply(ANSWER);
+
+        let path = fx
+            .area
+            .share_path(&WirePath::parse("out/report.txt").unwrap())
+            .unwrap();
+        assert_eq!(
+            files(&reply),
+            [("out/report.txt", false, Some(path.as_str()))]
+        );
+        let granted = fx.grants.list().unwrap();
+        assert_eq!(granted.len(), 1);
+        assert_eq!(granted[0].expires, rfc3339_utc(t_epoch(lapse)));
+        let index: serde_json::Value =
+            serde_json::from_slice(&fs::read(fx.index.path()).unwrap()).unwrap();
+        assert_eq!(index["artifacts"][0]["expires_at"], lapse);
+        assert!(fx.served_at(&fx.task.destination, path.as_str(), t_epoch(lapse - 1)));
+        assert!(!fx.served_at(&fx.task.destination, path.as_str(), t_epoch(lapse)));
+    }
+
+    #[test]
     fn an_answer_over_the_content_cap_is_cut_and_goes_out_whole_as_summary_md() {
         let fx = Fixture::new("publish-summary-inline");
         let answer = "word ".repeat(1_000);
@@ -351,6 +395,25 @@ mod tests {
         assert_eq!(again, reply);
         assert_eq!(fs::read_dir(fx.area.session_dir()).unwrap().count(), 1);
         assert!(fx.served(&fx.task.destination, path.as_str()));
+    }
+
+    #[test]
+    fn a_summary_written_by_an_earlier_try_is_reused_and_sent_once() {
+        let mut fx = Fixture::new("publish-summary-retry");
+        fx.fetch.inline_max_bytes = 4_096;
+        fx.outputs = vec!["*.md".to_string()];
+        let answer = "word ".repeat(2_000);
+        fx.write(SUMMARY_NAME, answer.as_bytes());
+
+        let reply = fx.reply(&answer);
+
+        let path = fx
+            .area
+            .share_path(&WirePath::parse(SUMMARY_NAME).unwrap())
+            .unwrap();
+        assert_eq!(files(&reply), [(SUMMARY_NAME, false, Some(path.as_str()))]);
+        assert_eq!(fs::read_dir(fx.area.session_dir()).unwrap().count(), 1);
+        assert_eq!(fx.grants.list().unwrap().len(), 1);
     }
 
     #[test]

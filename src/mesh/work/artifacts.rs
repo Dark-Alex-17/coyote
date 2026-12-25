@@ -328,6 +328,7 @@ impl ArtifactIndex {
     /// already has rows grants nothing and rebuilds the parts from its rows, taking the
     /// bytes of a held file from `offered`. Either way the rows past their retention and
     /// the requester's oldest rows past the byte cap go, other than this task's.
+    /// When the index cannot be written, the grants this call made are revoked.
     pub(crate) fn publish(
         &self,
         publication: &Publication<'_>,
@@ -335,9 +336,10 @@ impl ArtifactIndex {
         grants: &GrantStore,
     ) -> Result<Published> {
         let task = publication.task;
-        let (rows, evicted) = self.commit(|doc| {
+        let mut granted = Vec::new();
+        let committed = self.commit(|doc| {
             if !doc.artifacts.iter().any(|row| row.task == task) {
-                let rows = self.new_rows(publication, offered, grants)?;
+                let rows = self.new_rows(publication, offered, grants, &mut granted)?;
                 doc.artifacts.extend(rows);
             }
             let evicted = doc.evict(unix_secs(publication.now), self.byte_cap, Some(task));
@@ -348,7 +350,16 @@ impl ArtifactIndex {
                 .cloned()
                 .collect();
             Ok((rows, evicted))
-        })?;
+        });
+        let (rows, evicted) = match committed {
+            Ok(committed) => committed,
+            Err(err) => {
+                for id in &granted {
+                    revoke_logged(grants, id, publication.destination);
+                }
+                return Err(err);
+            }
+        };
         self.retire(evicted, grants);
         self.assemble(&rows, offered, publication.limits)
     }
@@ -368,11 +379,14 @@ impl ArtifactIndex {
         Ok(self.retire(evicted, grants))
     }
 
+    /// Pushes the id of each grant it makes onto `granted` as soon as it is made, so a
+    /// later failure can take them back.
     fn new_rows(
         &self,
         publication: &Publication<'_>,
         offered: &[Offered],
         grants: &GrantStore,
+        granted: &mut Vec<String>,
     ) -> Result<Vec<ArtifactRow>> {
         let plan = plan(
             publication.area,
@@ -406,6 +420,7 @@ impl ArtifactIndex {
                     ARTIFACT_GRANT_USES,
                     publication.now,
                 )?;
+                granted.push(id.clone());
                 Some(id)
             };
             rows.push(ArtifactRow {
@@ -492,13 +507,8 @@ impl ArtifactIndex {
     /// Returns how many rows went.
     fn retire(&self, evicted: Evicted, grants: &GrantStore) -> usize {
         for row in &evicted.rows {
-            if let Some(id) = &row.grant_id
-                && let Err(err) = grants.revoke(id, &row.destination)
-            {
-                warn!(
-                    "A work artifact's grant could not be revoked: {}",
-                    redact_hashes(&format!("{err:#}"))
-                );
+            if let Some(id) = &row.grant_id {
+                revoke_logged(grants, id, &row.destination);
             }
             if evicted.unnamed.contains(&row.path) {
                 self.remove_published(row);
@@ -583,6 +593,15 @@ fn grant_id(task: &str, path: &WirePath) -> String {
         .chain_update(path.as_str())
         .finalize();
     format!("work-artifact-{}", &hex_lower(&digest)[..32])
+}
+
+fn revoke_logged(grants: &GrantStore, id: &str, destination: &str) {
+    if let Err(err) = grants.revoke(id, destination) {
+        warn!(
+            "A work artifact's grant could not be revoked: {}",
+            redact_hashes(&format!("{err:#}"))
+        );
+    }
 }
 
 fn unix_secs(at: SystemTime) -> u64 {
@@ -1013,5 +1032,27 @@ mod tests {
 
         let mode = fs::metadata(fx.index.path()).unwrap().permissions().mode() & 0o777;
         assert_eq!(mode, 0o600);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn grants_made_for_an_index_that_cannot_be_written_are_revoked() {
+        use std::os::unix::fs::PermissionsExt;
+        let mut fx = Fixture::new("artifacts-save-fails");
+        fx.limits = NO_INLINE;
+        fx.publish("t0", &[]).unwrap();
+        fx.write("a.txt", b"a");
+        fx.write("b.txt", b"b");
+        let dir = fx.index.path().parent().unwrap().to_path_buf();
+        let writable = fs::metadata(&dir).unwrap().permissions();
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o500)).unwrap();
+
+        let published = fx.publish("t1", &fx.collected());
+
+        fs::set_permissions(&dir, writable).unwrap();
+        let err = published.unwrap_err();
+        assert!(format!("{err:#}").contains("artifacts.json"), "{err:#}");
+        assert!(fx.grant_ids().is_empty());
+        assert!(fx.rows().is_empty());
     }
 }

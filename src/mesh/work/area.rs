@@ -584,6 +584,25 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn collect_outputs_skips_a_fifo_without_waiting_for_a_writer() {
+        let tmp = TempDir::new("work-area-collect-fifo");
+        let area = area(&tmp);
+        let session = area.session_dir();
+        write(&session.join("kept.txt"), b"kept");
+        let made = std::process::Command::new("mkfifo")
+            .arg(session.join("pipe.txt"))
+            .status()
+            .unwrap();
+        assert!(made.success(), "{made}");
+
+        assert_eq!(
+            collected(&area, &["*.txt"]),
+            vec![(vec!["kept.txt".to_string()], 4)]
+        );
+    }
+
     #[test]
     fn collect_outputs_refuses_an_invalid_glob() {
         let tmp = TempDir::new("work-area-collect-glob");
