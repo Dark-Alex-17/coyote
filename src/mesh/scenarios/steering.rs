@@ -20,18 +20,18 @@
 //! | `steer` is absent from the card served as of the next published snapshot in each case but the bound | each no-grant, exclusion, switch, opt-in and model test above; the bound test asserts `steer` stays |
 //! | `steer` is absent on a node in a work extension's dedicated participation mode | not implemented in this node: no such mode exists; the requester's caps are built by `requester_caps` in `src/mesh/card.rs` |
 //! | The grant, exclusions, switch and autonomous-turn setting are unreachable from any model-callable or peer-callable operation | `no_model_or_peer_callable_operation_reaches_the_steering_controls`, `mesh::tests::the_steering_controls_have_no_writer_outside_the_owner_s_steering_commands` |
-//! | The model's answering operation is unavailable for a correlation that is not a filed steer | each no-path test above (the answer tool refuses the escalated id), `mesh::steering::answer::tests::live::what_is_not_an_open_steer_is_refused_and_sends_nothing` |
+//! | The model's answering operation is unavailable for a correlation that is not a filed steer | each no-path test above (the answer tool refuses the escalated id), `mesh::steering::answer::tests::live::what_is_not_an_open_steer_is_refused_and_sends_nothing`, `mesh::steering::answer::tests::live::a_call_to_the_answer_tool_while_it_is_not_declared_is_refused` |
 //! | ... and disappears when the sender's eligibility is lost | `the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility` |
 //! | Neither party can answer a steer after the other has | `two_answers_to_one_steer_arriving_together_send_the_asker_one_reply`, `mesh::steering::answer::tests::live::a_steer_answered_first_by_either_closer_takes_one_reply` |
 //! | Two answers arriving together yield one reply | `two_answers_to_one_steer_arriving_together_send_the_asker_one_reply` |
 //! | A store-and-forward proposal is judged exactly as a Link one | `a_store_and_forward_proposal_is_judged_exactly_as_a_link_one` |
 //! | The `escalated` and `answered` replies are byte-identical apart from `content`, ids and `ts`, with and without a grant | `the_escalated_and_answered_replies_are_byte_identical_with_and_without_a_grant`, `config::mesh_envoy::tests::over_a_live_link_the_escalated_reply_is_the_same_with_and_without_a_grant` |
 //!
-//! Every test that has the model answer a steer, here, in `mesh::steering::answer` and
-//! in the interop vector, calls the answer tool's handler through `handle_mesh_tool`.
-//! A model's own call to `mesh__answer_steer` through `eval_tool_calls` is refused today
-//! as an unexpected call, because the tool is declared to the model but never added to
-//! the session's callable functions. Making that call reach the handler is a follow-up.
+//! The tests here and the interop vector call the answer tool's handler through
+//! `handle_mesh_tool`. That a model's own call reaches the same handler through
+//! `eval_tool_calls` is proven by
+//! `mesh::steering::answer::tests::live::a_model_call_to_the_answer_tool_answers_an_open_steer`
+//! and `mesh::steering::answer::tests::live::an_agent_s_model_call_to_the_answer_tool_answers_an_open_steer`.
 //!
 //! Every route a steer reaches the model by, against every gate it must pass. A
 //! withheld context is a forked branch or a graph node. A handed steer is one an
@@ -46,7 +46,7 @@
 //! | tool round | `a_withheld_context_is_offered_the_steer_by_no_route` | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` | `the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility` | `a_steer_whose_origin_is_unproven_is_offered_by_no_route` | `a_handed_or_delivered_steer_is_handed_by_no_route_again_and_stays_answerable` |
 //! | wait wake-up | `a_withheld_context_is_offered_the_steer_by_no_route` | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` | `the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility` | `a_steer_whose_origin_is_unproven_is_offered_by_no_route` | `a_handed_or_delivered_steer_is_handed_by_no_route_again_and_stays_answerable` |
 //! | autonomous turn | `a_withheld_context_is_offered_the_steer_by_no_route` | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` | `the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility` | `a_steer_whose_origin_is_unproven_is_offered_by_no_route` | `a_handed_or_delivered_steer_is_handed_by_no_route_again_and_stays_answerable` |
-//! | answer tool | `a_withheld_context_is_offered_the_steer_by_no_route` | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` | `the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility` | `a_steer_whose_origin_is_unproven_is_offered_by_no_route` | `a_handed_or_delivered_steer_is_handed_by_no_route_again_and_stays_answerable` |
+//! | answer tool | `a_withheld_context_is_offered_the_steer_by_no_route`, `mesh::steering::answer::tests::live::a_call_to_the_answer_tool_while_it_is_not_declared_is_refused` | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` | `the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility` | `a_steer_whose_origin_is_unproven_is_offered_by_no_route` | `a_handed_or_delivered_steer_is_handed_by_no_route_again_and_stays_answerable`, `mesh::steering::answer::tests::live::a_model_call_to_the_answer_tool_answers_an_open_steer` |
 
 use crate::config::envoy::EnvoySource;
 use crate::config::reserved_agents::BuiltinSourceGuard;
