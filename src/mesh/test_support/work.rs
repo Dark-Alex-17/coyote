@@ -20,7 +20,8 @@ use std::sync::Arc;
 /// The clock every fixture task arrives by, in Unix seconds.
 pub(crate) const WORK_NOW: u64 = 1_700_000_000;
 
-/// Sandboxed, declaring one optional str param, `repo`, of at most 32 characters.
+/// Sandboxed, declaring one optional str param, `repo`, of at most 32 characters, and
+/// collecting what its run leaves under `out/`.
 pub(crate) const BOXED_PROFILE: &str = "coding";
 /// `sandbox: false`, declaring no params.
 pub(crate) const HOST_PROFILE: &str = "host";
@@ -35,6 +36,7 @@ const WORKER_YAML: &str = "mesh:
       macro: [\"Code {{repo}}\"]
       params:
         repo: {type: str, max_chars: 32}
+      outputs: [\"out/**\"]
     - name: host
       macro: [\"Check the build\"]
       sandbox: false

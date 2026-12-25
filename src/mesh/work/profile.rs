@@ -214,6 +214,9 @@ pub(crate) struct CompiledProfile {
     /// False when a card cannot describe the params exactly, such as an allowed value
     /// `display_text` would change.
     expressible: bool,
+    run_timeout_secs: Option<u64>,
+    /// Globs over the session dir, as `WorkArea::collect_outputs` takes them.
+    outputs: Vec<String>,
 }
 
 impl CompiledProfile {
@@ -235,6 +238,15 @@ impl CompiledProfile {
     )]
     pub(crate) fn params(&self) -> &[ParamSchema] {
         &self.params
+    }
+
+    /// The profile's own run timeout, which wins over a grant's and the worker's.
+    pub(crate) fn run_timeout_secs(&self) -> Option<u64> {
+        self.run_timeout_secs
+    }
+
+    pub(crate) fn outputs(&self) -> &[String] {
+        &self.outputs
     }
 
     /// Refuses an undeclared key, a missing required param and a value the param's schema
@@ -297,10 +309,6 @@ impl CompiledProfile {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker launches a task")
-    )]
     /// The plan for one run. Every path param the task passed is confined first, so one the
     /// work area refuses fails here with no plan. A value fills one command argument or one
     /// span of prompt text and is never parsed again. A command naming a param the task left
@@ -437,6 +445,8 @@ impl CompiledProfile {
             steps,
             params,
             expressible,
+            run_timeout_secs: profile.run_timeout_secs,
+            outputs: profile.outputs.clone(),
         })
     }
 }
@@ -1133,6 +1143,21 @@ mod tests {
             assert!(text.contains(&needle), "{text:?} lacks {needle:?}");
         }
         assert!(text.contains("; "), "{text}");
+    }
+
+    #[test]
+    fn a_compiled_profile_carries_its_run_timeout_and_outputs() {
+        let compiled = compile_one(ProfileConfig {
+            run_timeout_secs: Some(90),
+            outputs: vec!["out/**".to_string(), "report.md".to_string()],
+            ..profile(&["hi"])
+        });
+        assert_eq!(compiled.run_timeout_secs(), Some(90));
+        assert_eq!(compiled.outputs(), ["out/**", "report.md"]);
+
+        let bare = compile_one(profile(&["hi"]));
+        assert_eq!(bare.run_timeout_secs(), None);
+        assert!(bare.outputs().is_empty());
     }
 
     #[test]

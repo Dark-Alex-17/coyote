@@ -268,6 +268,7 @@ pub(crate) const ON_DISK_STRUCTS: &[(&str, &[&str])] = &[
         &["TaskRecord", "TaskState", "TerminalOutcome", "TaskUsage"],
     ),
     ("work/queue.rs", &["QueueDoc"]),
+    ("work/input.rs", &["TaskInput"]),
 ];
 
 #[cfg(test)]

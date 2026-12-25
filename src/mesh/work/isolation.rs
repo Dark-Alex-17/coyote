@@ -92,6 +92,15 @@ impl WorkSessionKey {
     pub(crate) fn state_dir(&self, cache_dir: &Path) -> PathBuf {
         mesh_cache_dir(cache_dir).join("work-state").join(&self.0)
     }
+
+    /// How a run of this session is isolated: in its box, or on the host with its state
+    /// dir as the run's config and cache dir.
+    pub(crate) fn isolation(&self, kind: IsolationKind, cache_dir: &Path) -> Isolation {
+        match kind {
+            IsolationKind::Box => Isolation::Box(self.box_name()),
+            IsolationKind::Local => Isolation::Local(self.state_dir(cache_dir)),
+        }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -218,6 +227,21 @@ mod tests {
         assert_eq!(
             Isolation::Local(PathBuf::from("/work/w-1")).kind(),
             IsolationKind::Local
+        );
+    }
+
+    #[test]
+    fn a_session_is_isolated_in_its_box_or_its_state_dir() {
+        let cache = Path::new("/cache");
+        let boxed = key("thread-one", IsolationKind::Box);
+        assert_eq!(
+            boxed.isolation(IsolationKind::Box, cache),
+            Isolation::Box(boxed.box_name())
+        );
+        let local = key("thread-one", IsolationKind::Local);
+        assert_eq!(
+            local.isolation(IsolationKind::Local, cache),
+            Isolation::Local(local.state_dir(cache))
         );
     }
 }

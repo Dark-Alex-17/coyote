@@ -16,6 +16,7 @@ use crate::mesh::work::fields::{
     AcceptedFields, CancelNotice, FailureReason, FieldsRefusal, TaskFields, is_expired,
 };
 use crate::mesh::work::grant::{Acceptance, WorkGrant, work_acceptance};
+use crate::mesh::work::input::TaskInput;
 use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey};
 use crate::mesh::work::profile::{CompiledProfile, ProfileSet};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
@@ -24,11 +25,12 @@ use crate::mesh::work::task::{
     TaskEvent, TaskRecord, TaskState, TerminalOutcome, TerminalReply, terminal_reply_id,
 };
 use crate::utils::fs::create_private_dir_all;
+use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::Context;
 use log::{debug, warn};
 use rns_transport::hash::AddressHash;
-use serde_json::Value;
+use serde_json::{Map, Value};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -98,6 +100,8 @@ impl Envelope {
 struct Checked<'a> {
     profile: Option<&'a CompiledProfile>,
     expires_at_secs: Option<u64>,
+    /// As received, empty when the fields did not read.
+    params: Map<String, Value>,
     verdict: Result<&'a CompiledProfile, TerminalOutcome>,
 }
 
@@ -167,13 +171,28 @@ impl<R: BoxRuntime> WorkIntake<R> {
             checked.expires_at_secs,
         );
 
-        let admitted = self.queue().admit_checked(record, now, |held| {
-            let profile = checked.verdict?;
-            self.budget
-                .check(&message.source_identity, &grant.overrides, held, now)
-                .map_err(TerminalOutcome::from)?;
-            Ok(profile.isolation_kind())
-        });
+        // The input is written under the queue lock once the duplicate checks and the
+        // verdict pass, so it never replaces a held task's, and before the queue file,
+        // so a task is never admitted runnable without one.
+        let admitted = self.queue().admit_checked(
+            record,
+            now,
+            |held| {
+                let profile = checked.verdict?;
+                self.budget
+                    .check(&message.source_identity, &grant.overrides, held, now)
+                    .map_err(TerminalOutcome::from)?;
+                Ok(profile.isolation_kind())
+            },
+            |_| {
+                let input = TaskInput {
+                    content: message.content.clone(),
+                    params: checked.params,
+                    parts: message.parts.clone(),
+                };
+                input.save(&self.cache_dir, &WorkerTaskId::parse(task)?)
+            },
+        );
         let followup = match admitted {
             Ok(Ok(kind)) => self.accept(task, &envelope, kind, received_at, now),
             Ok(Err(outcome)) => Some(Answer::Terminal(outcome)),
@@ -208,6 +227,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
                 return Checked {
                     profile: None,
                     expires_at_secs: None,
+                    params: Map::new(),
                     verdict: Err(refusal.into()),
                 };
             }
@@ -221,6 +241,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             profile,
             expires_at_secs: fields.expires_at_secs,
             verdict: runnable(message, &fields, profile, now),
+            params: fields.params,
         }
     }
 
@@ -388,10 +409,22 @@ impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
         }
     }
 
+    /// A terminal reply is claimed in the queue file before it is said to be owed, so the
+    /// worker's scheduler, which sends the replies it owes from the same file, does not
+    /// send it too.
     fn reply_owed(&self, task_id: &str, reply_id: &str) -> bool {
-        reply_id != terminal_reply_id(task_id)
-            || pending_reply(&self.queue(), task_id)
-                .is_some_and(|token| token.reply_id() == reply_id)
+        if reply_id != terminal_reply_id(task_id) {
+            return true;
+        }
+        let now = unix_secs(SystemTime::now());
+        match self.queue().claim_reply(task_id, now) {
+            Ok(claimed) => claimed.is_some_and(|token| token.reply_id() == reply_id),
+            Err(QueueError::NoSuchTask(_)) => false,
+            Err(err) => {
+                warn!("Work task {task_id} reply could not be claimed: {err}");
+                false
+            }
+        }
     }
 
     /// Only the terminal reply a task still owes is settled; the accepted reply, a reply
@@ -493,7 +526,9 @@ mod tests {
     use super::*;
     use crate::mesh::idle::IdleSink;
     use crate::mesh::limits::{RefusalReason, RefusalWindow};
-    use crate::mesh::message::{OutboundPeer, PeerSurface, PeerVia, ReplySender, WorkRequester};
+    use crate::mesh::message::{
+        OutboundPeer, Part, PeerSurface, PeerVia, ReplySender, WorkRequester,
+    };
     use crate::mesh::MeshSlot;
     use crate::mesh::request::short;
     use crate::mesh::test_support::work::{
@@ -506,11 +541,12 @@ mod tests {
     };
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::grant::BudgetOverrides;
+    use crate::mesh::work::input::work_inputs_dir;
     use crate::mesh::work::isolation::WorkerBoxName;
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
     use crate::mesh::work::task::{accepted_reply_id, terminal_reply_id};
-    use crate::sandbox::worker_box::{KillOutcome, ProbeOutcome};
+    use crate::sandbox::worker_box::{KillOutcome, Prepared, ProbeOutcome};
     use crate::testing::{install_log_collector, warn_snapshot};
 
     use serde_json::json;
@@ -538,7 +574,7 @@ mod tests {
     }
 
     impl BoxRuntime for FakeRuntime {
-        fn prepare(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<PathBuf> {
+        fn prepare(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<Prepared> {
             anyhow::bail!("intake prepares no box")
         }
 
@@ -798,6 +834,75 @@ mod tests {
 
         let decision = route(&fixture, &intake, coding(&fixture, TASK));
         assert_eq!(decision, IntakeDecision::Silent);
+    }
+
+    fn input_of(fixture: &WorkerFixture, id: &str) -> Option<TaskInput> {
+        TaskInput::load(&fixture.cache_dir(), &WorkerTaskId::parse(id).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn an_admitted_runnable_task_has_its_text_params_and_parts_written_before_the_ack() {
+        let fixture = fixture();
+        let mut task = coding(&fixture, TASK);
+        let part = Part::Text {
+            text: "the failing test".to_string(),
+        };
+        task.parts = vec![part.clone()];
+
+        let decision = route(&fixture, &intake(&fixture), task);
+
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+        assert_eq!(
+            input_of(&fixture, TASK),
+            Some(TaskInput {
+                content: "Fix the failing build".to_string(),
+                params: json!({"repo": "coyote"}).as_object().unwrap().clone(),
+                parts: vec![part],
+            })
+        );
+    }
+
+    #[test]
+    fn a_task_refused_at_admission_has_no_input_written() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": UNGRANTED_PROFILE}),
+        );
+        route(&fixture, &intake(&fixture), task);
+        assert_eq!(input_of(&fixture, TASK), None);
+    }
+
+    #[test]
+    fn a_duplicate_task_does_not_replace_the_held_tasks_input() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        route(&fixture, &intake, coding(&fixture, TASK));
+        let held = input_of(&fixture, TASK);
+
+        let mut resent = coding(&fixture, TASK);
+        resent.content = "Something else".to_string();
+        route(&fixture, &intake, resent);
+        let mut other = fixture.task(&fixture.other, TASK, json!({"profile": BOXED_PROFILE}));
+        other.content = "Another requester's text".to_string();
+        route(&fixture, &intake, other);
+
+        assert_eq!(input_of(&fixture, TASK), held);
+    }
+
+    #[test]
+    fn an_input_that_cannot_be_written_leaves_the_task_unanswered_and_unadmitted() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        let inputs = work_inputs_dir(&fixture.cache_dir());
+        fs::create_dir_all(inputs.parent().unwrap()).unwrap();
+        fs::write(&inputs, "not a directory").unwrap();
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+
+        assert_eq!(decision, IntakeDecision::Silent);
+        assert_eq!(fixture.held_count(), 0);
     }
 
     #[test]
@@ -1345,7 +1450,7 @@ mod tests {
         let task = WorkerFixture::admitted(&fixture.requester.identity, id);
         fixture
             .queue()
-            .admit_checked(task, WORK_NOW, |_| Ok(()))
+            .admit_checked(task, WORK_NOW, |_| Ok(()), |_| Ok(()))
             .expect_err("the held bound refuses the task")
             .to_string()
     }
@@ -1765,6 +1870,35 @@ mod tests {
             intake.reply_settled(TASK, &reply);
             assert_eq!(fixture.state(TASK), accepted);
         }
+    }
+
+    #[test]
+    fn a_terminal_reply_is_owed_to_one_claimant_only() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        for id in [TASK, "t0002abc"] {
+            let task = fixture.task(
+                &fixture.requester,
+                id,
+                json!({"profile": UNGRANTED_PROFILE}),
+            );
+            route(&fixture, &intake, task);
+        }
+        let now = unix_secs(SystemTime::now());
+
+        assert!(intake.reply_owed(TASK, &accepted_reply_id(TASK)));
+        assert!(intake.reply_owed(TASK, &terminal_reply_id(TASK)));
+        assert!(!intake.reply_owed(TASK, &terminal_reply_id(TASK)));
+
+        assert!(
+            fixture
+                .queue()
+                .claim_reply("t0002abc", now)
+                .unwrap()
+                .is_some()
+        );
+        assert!(!intake.reply_owed("t0002abc", &terminal_reply_id("t0002abc")));
+        assert!(!intake.reply_owed("t0009abc", &terminal_reply_id("t0009abc")));
     }
 
     #[test]

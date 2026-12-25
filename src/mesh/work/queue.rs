@@ -10,7 +10,8 @@ use crate::mesh::work::constants::{
 };
 use crate::mesh::work::store::{Unreadable, UnreadableKind, VersionedDoc};
 use crate::mesh::work::task::{
-    IllegalTransition, TaskEvent, TaskRecord, TaskState, TerminalOutcome, Transition,
+    IllegalTransition, TaskEvent, TaskRecord, TaskState, TaskUsage, TerminalOutcome, TerminalReply,
+    Transition,
 };
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all};
 
@@ -23,6 +24,11 @@ const NOUN: &str = "work queue";
 
 /// Seconds a tombstone keeps its task id from being admitted again.
 pub(crate) const WORK_TOMBSTONE_KEEP_SECS: u64 = 7 * 86_400;
+
+/// Seconds a claim on an unsent terminal reply keeps every other sender off it. A send
+/// that failed or a sender that crashed leaves the claim behind, so this is also how long
+/// the reply waits before it is tried again.
+pub(crate) const WORK_REPLY_CLAIM_SECS: u64 = 300;
 
 /// Tombstones accumulate for a week with no bound on admissions, so this is a ceiling
 /// on a runaway or hostile file rather than a fit: at a few hundred bytes a task it holds
@@ -267,19 +273,25 @@ impl WorkQueue {
     /// the task is acknowledged. A held id is refused first, then a task past the held
     /// bounds. `verdict` sees the queue without the new task; when it fails, the task is
     /// admitted already finished with that outcome, which is returned in place of what
-    /// `verdict` passes with.
+    /// `verdict` passes with. When it passes, `stage` runs with the lock still held and
+    /// before the file is written; when `stage` fails nothing is admitted and its error
+    /// comes back as `Io`.
     pub(crate) fn admit_checked<T>(
         &mut self,
         mut task: TaskRecord,
         now: u64,
         verdict: impl FnOnce(&QueueSnapshot) -> Result<T, TerminalOutcome>,
+        stage: impl FnOnce(&T) -> anyhow::Result<()>,
     ) -> Result<Result<T, TerminalOutcome>, QueueError> {
         let (verdict, transition) = self.commit(now, |doc| {
             doc.refuse_held_id(&task)?;
             doc.refuse_past_held_bounds(&task.requester)?;
             let verdict = verdict(&QueueSnapshot::new(doc.tasks.clone()));
             let transition = match &verdict {
-                Ok(_) => None,
+                Ok(passed) => {
+                    stage(passed).map_err(QueueError::Io)?;
+                    None
+                }
                 Err(outcome) => Some(
                     task.apply(TaskEvent::Finish(outcome.clone()))
                         .map_err(QueueError::Illegal)?,
@@ -345,6 +357,53 @@ impl WorkQueue {
         self.transition(task, TaskEvent::Tombstone { until }, now)
     }
 
+    /// Ends `task` with `outcome`, writing `usage` onto it in the same commit, so the
+    /// budget never counts a run the queue has not finished or misses one it has.
+    pub(crate) fn finish(
+        &mut self,
+        task: &str,
+        outcome: TerminalOutcome,
+        usage: Option<TaskUsage>,
+        now: u64,
+    ) -> Result<(), QueueError> {
+        let transition = self.commit(now, |doc| {
+            let record = doc.task_mut(task)?;
+            if let Some(usage) = usage {
+                record.record_usage(usage);
+            }
+            record
+                .apply(TaskEvent::Finish(outcome))
+                .map_err(QueueError::Illegal)
+        })?;
+        if let Some(observer) = &mut self.observer {
+            observer(transition);
+        }
+        Ok(())
+    }
+
+    /// The unsent terminal reply of `task`, claimed in one commit for the caller to send
+    /// (see `TaskRecord::claim_reply`). Every process that sends replies claims through
+    /// here, so one reply is not sent by two of them at once.
+    pub(crate) fn claim_reply(
+        &mut self,
+        task: &str,
+        now: u64,
+    ) -> Result<Option<TerminalReply>, QueueError> {
+        self.commit(now, |doc| {
+            Ok(doc.task_mut(task)?.claim_reply(now, WORK_REPLY_CLAIM_SECS))
+        })
+    }
+
+    /// Runs `read` on the queue as the file holds it, with the lock held, so no commit
+    /// lands meanwhile. Nothing is written.
+    pub(crate) fn read_locked<R>(
+        &self,
+        read: impl FnOnce(&QueueSnapshot) -> R,
+    ) -> Result<R, QueueError> {
+        let _lock = self.lock()?;
+        Ok(read(&QueueSnapshot::new(self.load()?.tasks)))
+    }
+
     fn commit_event(
         &mut self,
         task: &str,
@@ -371,16 +430,19 @@ impl WorkQueue {
         now: u64,
         change: impl FnOnce(&mut QueueDoc) -> Result<R, QueueError>,
     ) -> Result<R, QueueError> {
-        create_private_dir_all(&self.dir)
-            .with_context(|| format!("Failed to create '{}'", self.dir.display()))
-            .map_err(QueueError::Io)?;
-        let _lock = ExclusiveLock::acquire(&self.lock_path(), NOUN, EXCLUSIVE_LOCK_WAIT)
-            .map_err(QueueError::Io)?;
+        let _lock = self.lock()?;
         let mut doc = self.load()?;
         doc.prune(now);
         let changed = change(&mut doc)?;
         QUEUE_DOC.save(&self.path(), &doc).map_err(QueueError::Io)?;
         Ok(changed)
+    }
+
+    fn lock(&self) -> Result<ExclusiveLock, QueueError> {
+        create_private_dir_all(&self.dir)
+            .with_context(|| format!("Failed to create '{}'", self.dir.display()))
+            .map_err(QueueError::Io)?;
+        ExclusiveLock::acquire(&self.lock_path(), NOUN, EXCLUSIVE_LOCK_WAIT).map_err(QueueError::Io)
     }
 
     fn load(&self) -> Result<QueueDoc, QueueUnreadable> {
@@ -953,5 +1015,133 @@ mod tests {
             QueueSnapshot::new(records.clone()).records(),
             records.as_slice()
         );
+    }
+
+    fn usage() -> TaskUsage {
+        TaskUsage {
+            tokens: 1_500,
+            cost_usd: crate::mesh::work::grant::UsdAmount::new(0.5).unwrap(),
+            at: NOW + 60,
+        }
+    }
+
+    fn record_of(queue: &WorkQueue, id: &str) -> TaskRecord {
+        queue
+            .snapshot()
+            .unwrap()
+            .records()
+            .iter()
+            .find(|task| task.id == id)
+            .unwrap()
+            .clone()
+    }
+
+    #[test]
+    fn finish_writes_the_usage_and_the_terminal_state_in_one_commit() {
+        let tmp = TempDir::new("work-queue-finish");
+        let (mut queue, seen) = recording(WorkQueue::open_in(&tmp.path).unwrap());
+        queue.admit(task("t1", &alice()), NOW).unwrap();
+        queue.transition("t1", accept(), NOW).unwrap();
+        queue
+            .transition("t1", TaskEvent::Submit { run_id: 3 }, NOW)
+            .unwrap();
+        seen.lock().unwrap().clear();
+
+        queue
+            .finish("t1", TerminalOutcome::Answered {}, Some(usage()), NOW + 60)
+            .unwrap();
+
+        let reopened = WorkQueue::open_in(&tmp.path).unwrap();
+        let finished = record_of(&reopened, "t1");
+        assert_eq!(finished.usage(), Some(usage()));
+        assert_eq!(
+            finished.state(),
+            &TaskState::Terminal {
+                reply: TerminalOutcome::Answered {},
+                sent: false,
+            }
+        );
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1);
+        assert_eq!(
+            seen[0].reply.as_ref().map(TerminalReply::task_id),
+            Some("t1")
+        );
+    }
+
+    #[test]
+    fn an_illegal_finish_writes_neither_the_usage_nor_the_state() {
+        let tmp = TempDir::new("work-queue-finish-illegal");
+        let mut queue = WorkQueue::open_in(&tmp.path).unwrap();
+        queue.admit(task("t1", &alice()), NOW).unwrap();
+        queue
+            .transition("t1", TaskEvent::Finish(TerminalOutcome::Answered {}), NOW)
+            .unwrap();
+        let before = fs::read(queue.path()).unwrap();
+
+        let result = queue.finish("t1", TerminalOutcome::Answered {}, Some(usage()), NOW);
+
+        assert!(matches!(result, Err(QueueError::Illegal(_))), "{result:?}");
+        assert_eq!(fs::read(queue.path()).unwrap(), before);
+        assert_eq!(record_of(&queue, "t1").usage(), None);
+    }
+
+    #[test]
+    fn two_handles_claiming_one_reply_get_it_once_until_the_claim_is_old() {
+        let tmp = TempDir::new("work-queue-claim");
+        let mut first = WorkQueue::open_in(&tmp.path).unwrap();
+        let mut second = WorkQueue::open_in(&tmp.path).unwrap();
+        first.admit(task("t1", &alice()), NOW).unwrap();
+        assert!(first.claim_reply("t1", NOW).unwrap().is_none());
+        first
+            .transition("t1", TaskEvent::Finish(TerminalOutcome::Answered {}), NOW)
+            .unwrap();
+
+        let claimed = first
+            .claim_reply("t1", NOW)
+            .unwrap()
+            .expect("the reply is owed");
+        assert_eq!(claimed.outcome(), &TerminalOutcome::Answered {});
+        assert!(second.claim_reply("t1", NOW + 1).unwrap().is_none());
+        assert!(
+            second
+                .claim_reply("t1", NOW + WORK_REPLY_CLAIM_SECS)
+                .unwrap()
+                .is_some()
+        );
+
+        second.transition("t1", TaskEvent::MarkSent, NOW).unwrap();
+        let much_later = NOW + 10 * WORK_REPLY_CLAIM_SECS;
+        assert!(first.claim_reply("t1", much_later).unwrap().is_none());
+        assert!(matches!(
+            first.claim_reply("t9", NOW),
+            Err(QueueError::NoSuchTask(_))
+        ));
+    }
+
+    #[test]
+    fn a_failed_stage_admits_nothing_and_a_refused_verdict_skips_the_stage() {
+        let tmp = TempDir::new("work-queue-stage");
+        let mut queue = WorkQueue::open_in(&tmp.path).unwrap();
+
+        let failed = queue.admit_checked(
+            task("t1", &alice()),
+            NOW,
+            |_| Ok(()),
+            |_| anyhow::bail!("disk full"),
+        );
+        assert!(matches!(failed, Err(QueueError::Io(_))), "{failed:?}");
+        assert!(queue.snapshot().unwrap().records().is_empty());
+
+        let refused = queue
+            .admit_checked(
+                task("t2", &alice()),
+                NOW,
+                |_| Err::<(), _>(FailureReason::Expired.into()),
+                |_| panic!("a refused task is not staged"),
+            )
+            .unwrap();
+        assert_eq!(refused, Err(FailureReason::Expired.into()));
+        assert_eq!(ids(&queue), ["t2"]);
     }
 }

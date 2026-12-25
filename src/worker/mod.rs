@@ -6,6 +6,11 @@ mod intake;
 pub(crate) mod owner;
 mod replies;
 mod runs_bridge;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "run_worker does not start the scheduler yet")
+)]
+mod scheduler;
 
 use crate::config::mesh_config::WorkerConfig;
 use crate::config::{MeshConfig, RequestContext, Session};

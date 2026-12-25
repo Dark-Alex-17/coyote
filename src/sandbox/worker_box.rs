@@ -135,11 +135,18 @@ pub(crate) fn ensure_sbx_ready() -> Result<()> {
     Sbx::default().ensure_ready()
 }
 
+/// What `prepare` left behind: the canonical workspace, the spelling every later `-w`
+/// must use, and whether the box was created by this call rather than reused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Prepared {
+    pub(crate) workspace: PathBuf,
+    pub(crate) created: bool,
+}
+
 /// Creates the box on `workspace`, an absolute session dir that exists. An existing box
 /// that finished setup is reused and one that did not is created again, so calling
-/// this again is safe. Returns the canonical workspace, the spelling every later `-w`
-/// must use.
-pub(crate) fn prepare(name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
+/// this again is safe.
+pub(crate) fn prepare(name: &WorkerBoxName, workspace: &Path) -> Result<Prepared> {
     Sbx::default().prepare(name, workspace)
 }
 
@@ -224,12 +231,15 @@ impl Sbx {
         check_sbx_version(Some(version))
     }
 
-    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
+    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<Prepared> {
         let workspace = canonical_dir(workspace)?;
         if self.box_state(name)? != BoxState::Absent {
             if self.has_ready_marker(name) {
                 debug!("Worker box '{}' already exists", name.as_str());
-                return Ok(workspace);
+                return Ok(Prepared {
+                    workspace,
+                    created: false,
+                });
             }
             warn!(
                 "Worker box '{}' never finished setup; creating it again",
@@ -281,7 +291,10 @@ impl Sbx {
             }
             return Err(err);
         }
-        Ok(workspace)
+        Ok(Prepared {
+            workspace,
+            created: true,
+        })
     }
 
     /// A check that fails counts as no marker, so the box is created again.
@@ -1126,7 +1139,13 @@ esac
 
             let prepared = stub.sbx.prepare(&name(), &given).unwrap();
 
-            assert_eq!(prepared, canonical);
+            assert_eq!(
+                prepared,
+                Prepared {
+                    workspace: canonical.clone(),
+                    created: true,
+                }
+            );
             let calls = stub.calls();
             let kit = resolve_kit_path().unwrap();
             assert_eq!(calls[0], args(&["ls"]));
@@ -1219,7 +1238,13 @@ esac
             stub.set("marker", "");
             let (given, canonical) = symlinked_workspace(stub.root());
 
-            assert_eq!(stub.sbx.prepare(&name(), &given).unwrap(), canonical);
+            assert_eq!(
+                stub.sbx.prepare(&name(), &given).unwrap(),
+                Prepared {
+                    workspace: canonical,
+                    created: false,
+                }
+            );
 
             assert_eq!(
                 stub.calls(),
@@ -1239,7 +1264,7 @@ esac
             stub.add_box();
             let workspace = fs::canonicalize(stub.root()).unwrap();
 
-            stub.sbx.prepare(&name(), &workspace).unwrap();
+            assert!(stub.sbx.prepare(&name(), &workspace).unwrap().created);
 
             let calls = stub.calls();
             assert_eq!(

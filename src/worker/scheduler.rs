@@ -1,0 +1,2279 @@
+//! The worker's scheduler: which queued task starts next, when a run is stopped and how a
+//! run that ended ends its task. `plan` makes every one of those decisions from a queue
+//! snapshot and what the runs queue reported, with no I/O. `Scheduler` gathers that state
+//! each tick, carries the plan out and then sends every terminal reply the queue still
+//! owes, whoever finished the task.
+
+use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
+use super::replies::terminal_reply;
+use super::runs_bridge::{
+    self, RunId, RunsPaths, RunsSnapshot, WorkerEnvDirs, WorkerRunChange, WorkerRunEvent,
+    WorkerRunSpec,
+};
+use crate::mesh::message::{Part, ReplySender};
+use crate::mesh::redact_hashes;
+use crate::mesh::request::short;
+use crate::mesh::trust::{TrustStore, parse_hash};
+use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::area::{Artifact, WorkArea};
+use crate::mesh::work::constants::{WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY, WORK_CANCEL_GRACE_SECS};
+use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired};
+use crate::mesh::work::grant::{UsdAmount, WorkGrant};
+use crate::mesh::work::input::{TaskInput, held_inputs, remove_input};
+use crate::mesh::work::isolation::{Isolation, WorkSessionKey};
+use crate::mesh::work::profile::{Builtins, CompiledProfile, ProfileSet};
+use crate::mesh::work::queue::{QueueSnapshot, QueueUnreadable, WorkQueue};
+use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState, TaskUsage, TerminalOutcome};
+use crate::utils::fs::create_private_dir_all;
+use crate::worker_run::protocol::{RunOutcome, RunOutcomeStatus, RunUsage, WorkerTaskId};
+
+use anyhow::{Context, Result, anyhow, bail};
+use log::{debug, warn};
+use rns_transport::hash::AddressHash;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fs::{self, OpenOptions};
+use std::future::Future;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::time::MissedTickBehavior;
+
+const TICK_EVERY: Duration = Duration::from_secs(1);
+
+/// How long one call to the runs queue may take before the tick gives up on it.
+const RUNS_CALL_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How long one reply send may take before the sweep stops waiting for it. The claim on
+/// the reply stays, so it is tried again once the claim is old.
+const REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// What `plan` reads besides the queue: the runs queue's report and what the scheduler
+/// remembers between ticks.
+#[derive(Debug, Default)]
+pub(crate) struct RunsView {
+    /// What the worker's runs did since the last tick, from `runs_bridge::observe`.
+    pub(crate) events: Vec<WorkerRunEvent>,
+    /// Each requester's work grant now, by identity hash; a requester missing has none.
+    pub(crate) grants: BTreeMap<String, WorkGrant>,
+    /// The run timeout of each profile the worker has, by name.
+    pub(crate) profile_timeouts: BTreeMap<String, Option<u64>>,
+    pub(crate) worker_run_timeout_secs: u64,
+    /// Tasks whose run this scheduler already killed, with the reason each ends with.
+    pub(crate) stopping: BTreeMap<String, FailureReason>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum SchedulerAction {
+    Submit {
+        task: String,
+    },
+    Start {
+        task: String,
+        started_at: u64,
+    },
+    /// Kill the run, then stop its box. A timeout also moves the task to `Cancelling`.
+    Stop {
+        task: String,
+        run_id: u64,
+        reason: FailureReason,
+    },
+    /// The run ended: stop its box, collect an answer's outputs, then finish the task.
+    Settle {
+        task: String,
+        outcome: TerminalOutcome,
+        answer: String,
+        usage: Option<TaskUsage>,
+    },
+    /// End a task that has no run to settle.
+    Finish {
+        task: String,
+        outcome: TerminalOutcome,
+    },
+}
+
+/// Every decision of one tick, in the order they are carried out: what the runs did,
+/// then the stops, then each free thread's next task.
+pub(crate) fn plan(queue: &QueueSnapshot, runs: &RunsView, now: u64) -> Vec<SchedulerAction> {
+    let records = queue.records();
+    let mut actions = Vec::new();
+    let mut settled = BTreeSet::new();
+    for event in &runs.events {
+        let Some(record) = records
+            .iter()
+            .find(|record| record.id == event.task.as_str() && run_of(record) == Some(event.run.0))
+        else {
+            continue;
+        };
+        let task = record.id.clone();
+        let stopped = runs.stopping.get(&task).copied().or_else(|| {
+            matches!(record.state(), TaskState::Cancelling { .. })
+                .then_some(FailureReason::Cancelled)
+        });
+        match &event.change {
+            WorkerRunChange::Started => {
+                if matches!(record.state(), TaskState::Submitted { .. }) {
+                    actions.push(SchedulerAction::Start {
+                        task,
+                        started_at: now,
+                    });
+                }
+            }
+            WorkerRunChange::Finished { status, outcome } => {
+                if outcome.is_none() {
+                    debug!(
+                        "Work task {task} run ended {} with no outcome",
+                        status.as_str()
+                    );
+                }
+                let (outcome, answer, usage) = ended(&task, outcome.as_ref(), stopped, now);
+                settled.insert(task.clone());
+                actions.push(SchedulerAction::Settle {
+                    task,
+                    outcome,
+                    answer,
+                    usage,
+                });
+            }
+            WorkerRunChange::Killed => {
+                settled.insert(task.clone());
+                actions.push(SchedulerAction::Settle {
+                    task,
+                    outcome: stopped.unwrap_or(FailureReason::Cancelled).into(),
+                    answer: String::new(),
+                    usage: None,
+                });
+            }
+        }
+    }
+
+    for record in records
+        .iter()
+        .filter(|record| !settled.contains(&record.id))
+    {
+        let task = record.id.clone();
+        let stopping = runs.stopping.get(&task).copied();
+        match *record.state() {
+            TaskState::Cancelling { run_id, deadline } => match stopping {
+                None => actions.push(SchedulerAction::Stop {
+                    task,
+                    run_id,
+                    reason: FailureReason::Cancelled,
+                }),
+                Some(reason) if now >= deadline => actions.push(SchedulerAction::Finish {
+                    task,
+                    outcome: reason.into(),
+                }),
+                Some(_) => {}
+            },
+            TaskState::Running { run_id, started_at } if stopping.is_none() => {
+                let timeout = run_timeout_secs(
+                    runs.profile_timeouts
+                        .get(&record.profile)
+                        .copied()
+                        .flatten(),
+                    runs.grants
+                        .get(&record.requester)
+                        .and_then(|grant| grant.overrides.run_timeout_secs),
+                    runs.worker_run_timeout_secs,
+                );
+                if timeout.is_some_and(|secs| now.saturating_sub(started_at) > secs) {
+                    actions.push(SchedulerAction::Stop {
+                        task,
+                        run_id,
+                        reason: FailureReason::RunTimeout,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    // A requester's runs group holds its runs to the group's limit, so a free thread's
+    // front task is submitted whatever else that requester has in flight.
+    let mut busy: BTreeSet<ThreadKey> = records
+        .iter()
+        .filter(|record| record.state().occupies_thread())
+        .map(thread_key)
+        .collect();
+    for record in records {
+        let waiting = match record.state() {
+            TaskState::Admitted {} => false,
+            TaskState::Accepted { .. } => true,
+            _ => continue,
+        };
+        // The first waiting task of a thread is its front; the ones behind it wait.
+        if !busy.insert(thread_key(record)) || !waiting {
+            continue;
+        }
+        if is_expired(record.expires_at_secs, now) {
+            actions.push(SchedulerAction::Finish {
+                task: record.id.clone(),
+                outcome: FailureReason::Expired.into(),
+            });
+            continue;
+        }
+        if !runs
+            .grants
+            .get(&record.requester)
+            .is_some_and(|grant| grant.covers(&record.profile))
+        {
+            continue;
+        }
+        actions.push(SchedulerAction::Submit {
+            task: record.id.clone(),
+        });
+    }
+    actions
+}
+
+/// Tasks share a thread when one requester instance sent them on the same thread id.
+type ThreadKey<'a> = (&'a str, &'a str, &'a str);
+
+fn thread_key(record: &TaskRecord) -> ThreadKey<'_> {
+    (&record.requester, &record.destination, &record.thread)
+}
+
+fn run_of(record: &TaskRecord) -> Option<u64> {
+    match *record.state() {
+        TaskState::Submitted { run_id }
+        | TaskState::Running { run_id, .. }
+        | TaskState::Cancelling { run_id, .. } => Some(run_id),
+        _ => None,
+    }
+}
+
+/// The first of the profile's, the grant's and the worker's timeout that is set; `0`
+/// is no limit.
+fn run_timeout_secs(profile: Option<u64>, grant: Option<u64>, worker: u64) -> Option<u64> {
+    match profile.or(grant).unwrap_or(worker) {
+        0 => None,
+        secs => Some(secs),
+    }
+}
+
+/// How a run that finished ends its task. A run this scheduler stopped ends with the
+/// stop's reason whatever it reported; what it spent still counts.
+fn ended(
+    task: &str,
+    outcome: Option<&RunOutcome>,
+    stopped: Option<FailureReason>,
+    now: u64,
+) -> (TerminalOutcome, String, Option<TaskUsage>) {
+    let usage = outcome.map(|outcome| usage_of(task, &outcome.usage, now));
+    let (ended, answer) = match (stopped, outcome) {
+        (Some(reason), _) => (reason.into(), String::new()),
+        (None, Some(outcome)) => match outcome.status {
+            RunOutcomeStatus::Answered => (TerminalOutcome::Answered {}, outcome.content.clone()),
+            RunOutcomeStatus::Failed => (FailureReason::Error.into(), String::new()),
+            RunOutcomeStatus::Expired => (FailureReason::Expired.into(), String::new()),
+        },
+        (None, None) => (FailureReason::Error.into(), String::new()),
+    };
+    (ended, answer, usage)
+}
+
+/// What the run reported spending. The box wrote it, so it is advisory: a cost that is
+/// not a dollar amount counts as none rather than being trusted.
+fn usage_of(task: &str, usage: &RunUsage, at: u64) -> TaskUsage {
+    let tokens = usage
+        .input_tokens
+        .unwrap_or(0)
+        .saturating_add(usage.output_tokens.unwrap_or(0));
+    let cost_usd = UsdAmount::new(usage.cost_usd.unwrap_or(0.0)).unwrap_or_else(|| {
+        warn!("Work task {task} run reported a cost that is not a dollar amount; none is counted");
+        UsdAmount::new(0.0).expect("zero is a dollar amount")
+    });
+    TaskUsage {
+        tokens,
+        cost_usd,
+        at,
+    }
+}
+
+/// What `Scheduler::new` needs from the worker.
+pub(crate) struct SchedulerSetup<R: BoxRuntime = SbxRuntime> {
+    pub(crate) cache_dir: PathBuf,
+    pub(crate) work_root: PathBuf,
+    /// The owner's config dir, which every run loads.
+    pub(crate) config_dir: PathBuf,
+    pub(crate) run_timeout_secs: u64,
+    pub(crate) runs: RunsPaths,
+    pub(crate) trust: Arc<TrustStore>,
+    pub(crate) profiles: ProfileSet,
+    pub(crate) boxes: Arc<Boxes<R>>,
+    pub(crate) replies: Arc<dyn ReplySender>,
+}
+
+/// What one tick produced for the caller.
+#[derive(Debug, Default)]
+pub(crate) struct TickReport {
+    /// The outputs collected from each answered task's session dir, by task id.
+    pub(crate) collected: Vec<(String, Vec<Artifact>)>,
+}
+
+pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
+    queue: WorkQueue,
+    setup: SchedulerSetup<R>,
+    prev_runs: Option<RunsSnapshot>,
+    /// The run events whose `Start` or `Settle` did not take effect, fed to the next tick
+    /// again: `observe` reports each change once. `plan` ignores one whose task no longer
+    /// holds its run, and such an event is not kept again.
+    replay: Vec<WorkerRunEvent>,
+    stopping: BTreeMap<String, FailureReason>,
+    /// The text of each answered task whose reply has not gone out yet.
+    answers: BTreeMap<String, String>,
+}
+
+/// Where a task's run lives.
+struct Placement {
+    task: WorkerTaskId,
+    identity: AddressHash,
+    key: WorkSessionKey,
+    area: WorkArea,
+    isolation: Isolation,
+}
+
+impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
+    pub(crate) fn new(setup: SchedulerSetup<R>) -> Result<Self, QueueUnreadable> {
+        Ok(Self {
+            queue: WorkQueue::open(&setup.cache_dir)?,
+            setup,
+            prev_runs: None,
+            replay: Vec::new(),
+            stopping: BTreeMap::new(),
+            answers: BTreeMap::new(),
+        })
+    }
+
+    /// Ticks every second until `stop` resolves. A tick runs to its end once started.
+    pub(crate) async fn run(mut self, stop: impl Future<Output = ()>) {
+        let mut ticks = tokio::time::interval(TICK_EVERY);
+        ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
+        tokio::pin!(stop);
+        loop {
+            tokio::select! {
+                biased;
+                () = &mut stop => return,
+                _ = ticks.tick() => {}
+            }
+            match self.tick(unix_now()).await {
+                Ok(report) => {
+                    if !report.collected.is_empty() {
+                        debug!(
+                            "Work scheduler collected outputs of {} task(s)",
+                            report.collected.len()
+                        );
+                    }
+                }
+                Err(err) => warn!("Work scheduler tick failed: {err:#}"),
+            }
+        }
+    }
+
+    /// One pass: reads the runs queue and the work queue, carries out `plan` and then
+    /// answers every task that still owes its terminal reply. A failure on one task is
+    /// logged and leaves the rest of the tick running; only state the tick cannot read
+    /// fails it.
+    pub(crate) async fn tick(&mut self, now: u64) -> Result<TickReport> {
+        let next = bounded(
+            "read the runs queue",
+            runs_bridge::snapshot(&self.setup.runs),
+        )
+        .await?;
+        // Read before the kept events are taken, so a queue that cannot be read keeps
+        // them for the next tick.
+        let snapshot = self.queue.snapshot()?;
+        let mut events = std::mem::take(&mut self.replay);
+        if let Some(prev) = &self.prev_runs {
+            events.extend(runs_bridge::observe(&self.setup.runs, prev, &next));
+        }
+        let view = self.view(&snapshot, events);
+        self.prev_runs = Some(next);
+
+        let mut report = TickReport::default();
+        let mut unapplied = BTreeSet::new();
+        for action in plan(&snapshot, &view, now) {
+            let task = match &action {
+                SchedulerAction::Submit { task }
+                | SchedulerAction::Start { task, .. }
+                | SchedulerAction::Stop { task, .. }
+                | SchedulerAction::Settle { task, .. }
+                | SchedulerAction::Finish { task, .. } => task.clone(),
+            };
+            let Some(record) = snapshot.records().iter().find(|record| record.id == task) else {
+                continue;
+            };
+            let from_event = matches!(
+                action,
+                SchedulerAction::Start { .. } | SchedulerAction::Settle { .. }
+            );
+            if !self.apply(action, record, now, &mut report).await && from_event {
+                unapplied.insert(task);
+            }
+        }
+        self.replay = view
+            .events
+            .into_iter()
+            .filter(|event| unapplied.contains(event.task.as_str()))
+            .collect();
+        self.sweep(now).await?;
+        Ok(report)
+    }
+
+    fn view(&self, snapshot: &QueueSnapshot, events: Vec<WorkerRunEvent>) -> RunsView {
+        let mut view = RunsView {
+            events,
+            worker_run_timeout_secs: self.setup.run_timeout_secs,
+            stopping: self.stopping.clone(),
+            ..RunsView::default()
+        };
+        for record in snapshot.records() {
+            let requester = &record.requester;
+            if !view.grants.contains_key(requester)
+                && let Some(grant) = self.setup.trust.work_grant(requester)
+            {
+                view.grants.insert(requester.clone(), grant);
+            }
+            if let Some(profile) = self.setup.profiles.get(&record.profile) {
+                view.profile_timeouts
+                    .insert(profile.name().to_string(), profile.run_timeout_secs());
+            }
+        }
+        view
+    }
+
+    /// False when a `Start`, `Settle` or `Finish` did not take effect. A submit or a stop
+    /// that fails is planned again from the queue, so it reports true.
+    async fn apply(
+        &mut self,
+        action: SchedulerAction,
+        record: &TaskRecord,
+        now: u64,
+        report: &mut TickReport,
+    ) -> bool {
+        match action {
+            SchedulerAction::Submit { .. } => {
+                self.submit(record, now).await;
+                true
+            }
+            SchedulerAction::Start { task, started_at } => {
+                if let Err(err) = self
+                    .queue
+                    .transition(&task, TaskEvent::Start { started_at }, now)
+                {
+                    warn!("Work task {task} could not be marked running: {err}");
+                    return false;
+                }
+                true
+            }
+            SchedulerAction::Stop { run_id, reason, .. } => {
+                self.stop(record, run_id, reason, now).await;
+                true
+            }
+            SchedulerAction::Settle {
+                task,
+                outcome,
+                answer,
+                usage,
+            } => {
+                let answered = outcome == (TerminalOutcome::Answered {});
+                let collected = self.stop_and_collect(record, answered).await;
+                if !self.finish(record, outcome, usage, now) {
+                    return false;
+                }
+                if answered {
+                    self.answers.insert(task.clone(), answer);
+                }
+                if let Some(collected) = collected {
+                    report.collected.push((task, collected));
+                }
+                true
+            }
+            SchedulerAction::Finish { outcome, .. } => self.finish(record, outcome, None, now),
+        }
+    }
+
+    fn place(&self, record: &TaskRecord, profile: &CompiledProfile) -> Result<Placement> {
+        let task = WorkerTaskId::parse(&record.id)?;
+        let (Some(identity), Some(destination)) = (
+            parse_hash(&record.requester),
+            parse_hash(&record.destination),
+        ) else {
+            bail!(
+                "Work task {} names a requester that is not a hash",
+                record.id
+            );
+        };
+        let kind = profile.isolation_kind();
+        let key = WorkSessionKey::new(&identity, &destination, &record.thread, kind);
+        Ok(Placement {
+            task,
+            identity,
+            area: WorkArea::new(&self.setup.work_root, &identity, &key),
+            isolation: key.isolation(kind, &self.setup.cache_dir),
+            key,
+        })
+    }
+
+    /// The task's run is staged and queued in its requester's group; a failure on the
+    /// way ends the task, since its input may already be gone. A grant taken back since
+    /// the plan leaves the task waiting.
+    async fn submit(&mut self, record: &TaskRecord, now: u64) {
+        let Some(grant) = self.setup.trust.work_grant(&record.requester) else {
+            return;
+        };
+        let outcome = match self.queue_run(record, &grant, now).await {
+            Ok(()) => return,
+            Err(Ended(outcome, err)) => {
+                warn!("Work task {} could not be started: {err:#}", record.id);
+                outcome
+            }
+        };
+        self.finish(record, outcome, None, now);
+    }
+
+    async fn queue_run(
+        &mut self,
+        record: &TaskRecord,
+        grant: &WorkGrant,
+        now: u64,
+    ) -> Result<(), Ended> {
+        let failed = |err: anyhow::Error| Ended(FailureReason::Error.into(), err);
+        let profile = self.setup.profiles.get(&record.profile).ok_or_else(|| {
+            Ended(
+                FieldsRefusal::NoProfile.into(),
+                anyhow!("the worker no longer has its profile"),
+            )
+        })?;
+        let placement = self.place(record, profile).map_err(failed)?;
+        let input = TaskInput::load(&self.setup.cache_dir, &placement.task)
+            .map_err(|err| failed(err.into()))?
+            .ok_or_else(|| failed(anyhow!("its input is missing")))?;
+        let params = profile.validate(&input.params).map_err(|invalid| {
+            Ended(
+                invalid.into(),
+                anyhow!("its params no longer pass its profile"),
+            )
+        })?;
+        let state_dir = placement.key.state_dir(&self.setup.cache_dir);
+        for dir in [placement.area.session_dir(), state_dir.as_path()] {
+            create_private_dir_all(dir)
+                .with_context(|| format!("Failed to create '{}'", dir.display()))
+                .map_err(failed)?;
+        }
+        let workspace = self.ensure_box(&placement).await.map_err(failed)?;
+        stage_parts(&placement.area.inputs_dir(&placement.task), &input.parts).map_err(failed)?;
+        let work_dir = workspace
+            .to_str()
+            .context("The work session dir is not UTF-8")
+            .map_err(failed)?;
+        let builtins = Builtins {
+            prompt: &input.content,
+            work_dir,
+            area: &placement.area,
+            session: placement.key.session_name(),
+            expires_at_secs: record.expires_at_secs,
+        };
+        let plan = profile.render(&params, &builtins).map_err(|invalid| {
+            Ended(
+                invalid.into(),
+                anyhow!("a path param is outside its work area"),
+            )
+        })?;
+        let runs = &self.setup.runs;
+        let limit = runs_bridge::group_limit_for(grant.overrides.concurrency);
+        bounded(
+            "make the requester's runs group",
+            runs_bridge::ensure_group(runs, &placement.identity, limit),
+        )
+        .await
+        .map_err(failed)?;
+        let env = runs_bridge::worker_env(
+            &WorkerEnvDirs {
+                state_dir,
+                config_dir: self.setup.config_dir.clone(),
+            },
+            &[],
+        )
+        .map_err(failed)?;
+        let spec = WorkerRunSpec {
+            task: placement.task.clone(),
+            identity: placement.identity,
+            requester_label: grant
+                .label
+                .clone()
+                .unwrap_or_else(|| short(&record.requester).to_string()),
+            isolation: placement.isolation.clone(),
+            plan,
+            session_dir: workspace,
+        };
+        let run = bounded("queue the run", runs_bridge::submit(runs, &spec, env))
+            .await
+            .map_err(failed)?;
+        if let Err(err) =
+            self.queue
+                .transition(&record.id, TaskEvent::Submit { run_id: run.0 }, now)
+        {
+            // A cancel landed while the run was queued; the run has no task to answer.
+            warn!(
+                "Work task {} could not be marked submitted, so its run {run} is killed: {err}",
+                record.id
+            );
+            self.kill(run).await;
+            return Ok(());
+        }
+        self.forget_input(&placement.task);
+        debug!("Work task {} is run {run}", record.id);
+        Ok(())
+    }
+
+    /// Box calls block on `sbx`, each under its own deadline in `worker_box`.
+    async fn ensure_box(&self, placement: &Placement) -> Result<PathBuf> {
+        let boxes = Arc::clone(&self.setup.boxes);
+        let (isolation, area) = (placement.isolation.clone(), placement.area.clone());
+        tokio::task::spawn_blocking(move || boxes.ensure(&isolation, &area))
+            .await
+            .context("The box setup did not finish")?
+    }
+
+    async fn stop_box(&self, placement: &Placement) -> Result<()> {
+        let boxes = Arc::clone(&self.setup.boxes);
+        let (isolation, area, task) = (
+            placement.isolation.clone(),
+            placement.area.clone(),
+            placement.task.clone(),
+        );
+        tokio::task::spawn_blocking(move || boxes.stop(&isolation, &area, Some(&task)))
+            .await
+            .context("The box stop did not finish")?
+    }
+
+    async fn kill(&self, run: RunId) -> bool {
+        match bounded("kill the run", runs_bridge::kill(&self.setup.runs, run)).await {
+            Ok(()) => true,
+            Err(err) => {
+                warn!("Work run {run} could not be killed: {err:#}");
+                false
+            }
+        }
+    }
+
+    /// The run is killed first, so the runs queue shows it killed, then the box is
+    /// stopped through the in-box pidfile, so nothing relies on the `sbx exec` client
+    /// dying. A kill that fails is tried again next tick.
+    async fn stop(&mut self, record: &TaskRecord, run_id: u64, reason: FailureReason, now: u64) {
+        if !self.kill(RunId(run_id)).await {
+            return;
+        }
+        self.stopping.insert(record.id.clone(), reason);
+        match self.placement_of(record) {
+            Some(placement) => {
+                if let Err(err) = self.stop_box(&placement).await {
+                    warn!("Work task {} box could not be stopped: {err:#}", record.id);
+                }
+            }
+            None => warn!(
+                "Work task {} has no profile to find its box by, so no box is stopped",
+                record.id
+            ),
+        }
+        if reason == FailureReason::RunTimeout {
+            let deadline = now.saturating_add(WORK_CANCEL_GRACE_SECS);
+            if let Err(err) = self
+                .queue
+                .transition(&record.id, TaskEvent::Cancel { deadline }, now)
+            {
+                warn!(
+                    "Work task {} could not be marked stopping: {err}",
+                    record.id
+                );
+            }
+        }
+    }
+
+    fn placement_of(&self, record: &TaskRecord) -> Option<Placement> {
+        let profile = self.setup.profiles.get(&record.profile)?;
+        self.place(record, profile).ok()
+    }
+
+    /// Outputs are collected only once the run ended and, for a box, the box stopped, so
+    /// no process of the run can still change them.
+    async fn stop_and_collect(&self, record: &TaskRecord, answered: bool) -> Option<Vec<Artifact>> {
+        let placement = self.placement_of(record);
+        let stopped = match &placement {
+            Some(placement) => self.stop_box(placement).await,
+            None => Err(anyhow!("it has no profile to find its box by")),
+        };
+        if let Err(err) = &stopped {
+            warn!("Work task {} box could not be stopped: {err:#}", record.id);
+        }
+        if answered
+            && stopped.is_ok()
+            && let (Some(placement), Some(profile)) =
+                (&placement, self.setup.profiles.get(&record.profile))
+            && !profile.outputs().is_empty()
+        {
+            let globs = profile.outputs().iter().map(String::as_str);
+            match placement
+                .area
+                .collect_outputs(globs, WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY)
+            {
+                Ok(artifacts) => return Some(artifacts),
+                Err(err) => warn!(
+                    "Work task {} outputs were not collected: {err:#}",
+                    record.id
+                ),
+            }
+        }
+        None
+    }
+
+    /// False when the queue did not take the outcome. The reason a stopped run ends with
+    /// is kept until it does, so a settle tried again ends the task the same way.
+    fn finish(
+        &mut self,
+        record: &TaskRecord,
+        outcome: TerminalOutcome,
+        usage: Option<TaskUsage>,
+        now: u64,
+    ) -> bool {
+        if let Err(err) = self.queue.finish(&record.id, outcome, usage, now) {
+            warn!("Work task {} could not be finished: {err}", record.id);
+            return false;
+        }
+        self.stopping.remove(&record.id);
+        if let Ok(task) = WorkerTaskId::parse(&record.id) {
+            self.forget_input(&task);
+        }
+        true
+    }
+
+    fn forget_input(&self, task: &WorkerTaskId) {
+        if let Err(err) = remove_input(&self.setup.cache_dir, task) {
+            warn!(
+                "Work task {} input could not be removed: {err}",
+                task.as_str()
+            );
+        }
+    }
+
+    /// Answers every task whose terminal reply is still unsent, retires every task whose
+    /// reply went out, and removes the input of every task no longer waiting to start.
+    async fn sweep(&mut self, now: u64) -> Result<()> {
+        let snapshot = self.queue.snapshot()?;
+        let records = snapshot.records();
+        // Whoever settled a reply or ended a run, nothing of a task that moved on is kept.
+        self.answers.retain(|task, _| {
+            records.iter().any(|record| {
+                record.id == *task
+                    && matches!(record.state(), TaskState::Terminal { sent: false, .. })
+            })
+        });
+        self.stopping.retain(|task, _| {
+            records
+                .iter()
+                .any(|record| record.id == *task && run_of(record).is_some())
+        });
+        for record in records {
+            match record.state() {
+                TaskState::Terminal { sent: false, .. } => self.answer(record, now).await,
+                TaskState::Terminal { sent: true, .. } => {
+                    if let Err(err) = self.queue.tombstone(&record.id, now) {
+                        warn!(
+                            "Work task {} could not be retired after its reply: {err}",
+                            record.id
+                        );
+                    }
+                }
+                _ => {}
+            }
+        }
+        self.sweep_inputs();
+        Ok(())
+    }
+
+    async fn answer(&mut self, record: &TaskRecord, now: u64) {
+        let task = &record.id;
+        let token = match self.queue.claim_reply(task, now) {
+            Ok(Some(token)) => token,
+            Ok(None) => return,
+            Err(err) => {
+                warn!("Work task {task} reply could not be claimed: {err}");
+                return;
+            }
+        };
+        let answer = match token.outcome() {
+            TerminalOutcome::Answered {} => {
+                let text = self
+                    .answers
+                    .get(task)
+                    .cloned()
+                    .or_else(|| self.answer_on_disk(record));
+                text.unwrap_or_else(|| {
+                    warn!("Work task {task} answer text was not found, so its reply is empty");
+                    String::new()
+                })
+            }
+            _ => String::new(),
+        };
+        let reply = match terminal_reply(task, &record.thread, token.outcome(), &answer) {
+            Ok(reply) => reply,
+            Err(err) => {
+                warn!("Work task {task} has no reply to send: {err}");
+                return;
+            }
+        };
+        let replies = Arc::clone(&self.setup.replies);
+        let destination = record.destination.clone();
+        let sent = tokio::time::timeout(
+            REPLY_SEND_TIMEOUT,
+            tokio::task::spawn_blocking(move || replies.send(&destination, reply)),
+        )
+        .await;
+        match sent {
+            Ok(Ok(Ok(()))) => {}
+            Ok(Ok(Err(err))) => {
+                warn!(
+                    "Work task {task} reply could not be sent: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
+                return;
+            }
+            Ok(Err(err)) => {
+                warn!("Work task {task} reply send did not finish: {err}");
+                return;
+            }
+            Err(_) => {
+                warn!("Work task {task} reply was not sent within {REPLY_SEND_TIMEOUT:?}");
+                return;
+            }
+        }
+        self.answers.remove(task);
+        if let Err(err) = self.queue.transition(task, TaskEvent::MarkSent, now) {
+            warn!("Work task {task} reply could not be marked sent: {err}");
+            return;
+        }
+        if let Err(err) = self.queue.tombstone(task, now) {
+            warn!("Work task {task} could not be retired after its reply: {err}");
+        }
+    }
+
+    /// The answer the run left in its outcome file, for a reply this scheduler no
+    /// longer holds the text of.
+    fn answer_on_disk(&self, record: &TaskRecord) -> Option<String> {
+        let placement = self.placement_of(record)?;
+        let outcome = RunOutcome::read_from(&placement.area.outcome_dir(&placement.task)).ok()?;
+        Some(outcome.content)
+    }
+
+    /// Decided and done under the queue lock, so an input intake is writing for a task
+    /// it is admitting right now is never taken for one whose task is gone.
+    fn sweep_inputs(&self) {
+        let held = match held_inputs(&self.setup.cache_dir) {
+            Ok(held) if held.is_empty() => return,
+            Ok(held) => held,
+            Err(err) => {
+                warn!("Work task inputs could not be listed: {err}");
+                return;
+            }
+        };
+        let cache_dir = &self.setup.cache_dir;
+        let swept = self.queue.read_locked(|snapshot| {
+            for task in held {
+                let waiting = snapshot.records().iter().any(|record| {
+                    record.id == task.as_str()
+                        && matches!(
+                            record.state(),
+                            TaskState::Admitted {} | TaskState::Accepted { .. }
+                        )
+                });
+                if waiting {
+                    continue;
+                }
+                if let Err(err) = remove_input(cache_dir, &task) {
+                    warn!(
+                        "Work task {} input could not be removed: {err}",
+                        task.as_str()
+                    );
+                }
+            }
+        });
+        if let Err(err) = swept {
+            warn!("Work task inputs were not swept: {err}");
+        }
+    }
+}
+
+/// A task that cannot start, the outcome it ends with and why.
+struct Ended(TerminalOutcome, anyhow::Error);
+
+/// Writes each part into `dir` as its own new file: text as `NN.txt`, data as `NN.json`
+/// and a staged file as `NN-<name>`, `NN` its place in the task. A name that is not one
+/// path segment, and a file the node never staged, are left out.
+/// Whatever `dir` held from an earlier attempt that never reached Submit is cleared first,
+/// without following links.
+fn stage_parts(dir: &Path, parts: &[Part]) -> Result<()> {
+    match fs::symlink_metadata(dir) {
+        Ok(meta) if meta.is_dir() => fs::remove_dir_all(dir),
+        Ok(_) => fs::remove_file(dir),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(err) => Err(err),
+    }
+    .with_context(|| format!("Failed to clear '{}'", dir.display()))?;
+    create_private_dir_all(dir).with_context(|| format!("Failed to create '{}'", dir.display()))?;
+    for (n, part) in parts.iter().enumerate() {
+        let (name, mut source): (String, Box<dyn io::Read>) = match part {
+            Part::Text { text } => (format!("{n:02}.txt"), Box::new(text.as_bytes())),
+            Part::Data { data } => (
+                format!("{n:02}.json"),
+                Box::new(io::Cursor::new(serde_json::to_vec(data)?)),
+            ),
+            Part::File {
+                name,
+                staged: Some(staged),
+                ..
+            } => (
+                format!("{n:02}-{name}"),
+                Box::new(
+                    fs::File::open(staged)
+                        .with_context(|| format!("Staged part {n} could not be opened"))?,
+                ),
+            ),
+            Part::File { staged: None, .. } => {
+                debug!("Part {n} of a work task was not staged, so it is left out");
+                continue;
+            }
+        };
+        if WirePath::parse_segment(&name).is_none() {
+            debug!(
+                "Part {n} of a work task has a name that is not a path segment, so it is left out"
+            );
+            continue;
+        }
+        let path = dir.join(&name);
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&path)
+            .with_context(|| format!("Failed to create '{}'", path.display()))?;
+        io::copy(&mut source, &mut file)
+            .with_context(|| format!("Failed to write '{}'", path.display()))?;
+    }
+    Ok(())
+}
+
+async fn bounded<T>(what: &str, call: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(RUNS_CALL_TIMEOUT, call)
+        .await
+        .map_err(|_| anyhow!("Timed out after {RUNS_CALL_TIMEOUT:?} trying to {what}"))?
+}
+
+fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::boxes::fake::{Call, Fake};
+    use super::runs_bridge::RunStatus;
+    use super::runs_bridge::test_support::{TestDaemon, pause_group, read_plan};
+    #[cfg(unix)]
+    use super::runs_bridge::test_support::{start_tagged, wait_for};
+    use super::*;
+    use crate::config::mesh_config::WorkerConfig;
+    use crate::mesh::message::OutboundPeer;
+    use crate::mesh::test_support::work::{
+        BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
+    };
+    use crate::mesh::test_support::{TestNode, t_epoch};
+    use crate::mesh::work::fields::SessionFlag;
+    use crate::mesh::work::grant::{BudgetOverrides, ProfileScope};
+    use crate::mesh::work::input::work_inputs_dir;
+    use crate::mesh::work::queue::{CancelBy, WORK_REPLY_CLAIM_SECS};
+    use crate::testing::TestConfigDirGuard;
+    use crate::worker_run::protocol::{PROTOCOL_VERSION, Step, outcome_rel_path};
+    use serde_json::{Map, Value, json};
+    use serial_test::serial;
+    use std::sync::Mutex;
+
+    const ALICE: &str = "abababababababababababababababab";
+    const BOB: &str = "efefefefefefefefefefefefefefefef";
+    const DESTINATION: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const NOW: u64 = WORK_NOW;
+
+    fn accept() -> TaskEvent {
+        TaskEvent::Accept {
+            session: SessionFlag::Fresh,
+            position: None,
+        }
+    }
+
+    fn advanced(mut record: TaskRecord, events: Vec<TaskEvent>) -> TaskRecord {
+        for event in events {
+            record.apply(event).expect("a legal event");
+        }
+        record
+    }
+
+    fn admitted_on(requester: &str, id: &str, thread: &str) -> TaskRecord {
+        TaskRecord::admit(
+            id.to_string(),
+            requester.to_string(),
+            DESTINATION.to_string(),
+            thread.to_string(),
+            BOXED_PROFILE.to_string(),
+            NOW,
+            None,
+        )
+    }
+
+    fn accepted_on(requester: &str, id: &str, thread: &str) -> TaskRecord {
+        advanced(admitted_on(requester, id, thread), vec![accept()])
+    }
+
+    fn accepted(id: &str, thread: &str) -> TaskRecord {
+        accepted_on(ALICE, id, thread)
+    }
+
+    fn submitted(id: &str, thread: &str, run_id: u64) -> TaskRecord {
+        advanced(accepted(id, thread), vec![TaskEvent::Submit { run_id }])
+    }
+
+    fn running(id: &str, thread: &str, run_id: u64, started_at: u64) -> TaskRecord {
+        advanced(
+            submitted(id, thread, run_id),
+            vec![TaskEvent::Start { started_at }],
+        )
+    }
+
+    fn cancelling(id: &str, thread: &str, run_id: u64, deadline: u64) -> TaskRecord {
+        advanced(
+            running(id, thread, run_id, NOW),
+            vec![TaskEvent::Cancel { deadline }],
+        )
+    }
+
+    fn grant(overrides: BudgetOverrides) -> WorkGrant {
+        let profiles =
+            ProfileScope::Named(vec![BOXED_PROFILE.to_string(), HOST_PROFILE.to_string()]);
+        WorkGrant::new(profiles, overrides, None, None, t_epoch(NOW))
+    }
+
+    fn concurrency(limit: u32) -> BudgetOverrides {
+        BudgetOverrides {
+            concurrency: Some(limit),
+            ..BudgetOverrides::default()
+        }
+    }
+
+    /// Alice and Bob both granted with `overrides`, every timeout at its default.
+    fn view(overrides: BudgetOverrides) -> RunsView {
+        RunsView {
+            grants: BTreeMap::from([
+                (ALICE.to_string(), grant(overrides.clone())),
+                (BOB.to_string(), grant(overrides)),
+            ]),
+            worker_run_timeout_secs: 3_600,
+            ..RunsView::default()
+        }
+    }
+
+    fn planned(records: Vec<TaskRecord>, runs: &RunsView, now: u64) -> Vec<SchedulerAction> {
+        plan(&QueueSnapshot::new(records), runs, now)
+    }
+
+    fn submits(actions: &[SchedulerAction]) -> Vec<&str> {
+        actions
+            .iter()
+            .filter_map(|action| match action {
+                SchedulerAction::Submit { task } => Some(task.as_str()),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn event(run: u64, task: &str, change: WorkerRunChange) -> WorkerRunEvent {
+        WorkerRunEvent {
+            run: RunId(run),
+            task: WorkerTaskId::parse(task).unwrap(),
+            change,
+        }
+    }
+
+    fn outcome(status: RunOutcomeStatus) -> RunOutcome {
+        RunOutcome {
+            v: PROTOCOL_VERSION,
+            status,
+            content: "Done.".to_string(),
+            usage: RunUsage {
+                input_tokens: Some(100),
+                output_tokens: Some(20),
+                cost_usd: Some(0.5),
+                ..RunUsage::default()
+            },
+            interaction_question: None,
+        }
+    }
+
+    fn dollars(amount: f64) -> UsdAmount {
+        UsdAmount::new(amount).unwrap()
+    }
+
+    #[test]
+    fn plan_starts_one_task_per_thread_in_arrival_order() {
+        let rows: Vec<(&str, Vec<TaskRecord>, Vec<&str>)> = vec![
+            (
+                "two waiting on one thread",
+                vec![accepted("t1", "th1"), accepted("t2", "th1")],
+                vec!["t1"],
+            ),
+            (
+                "submitted ahead",
+                vec![submitted("t1", "th1", 1), accepted("t2", "th1")],
+                vec![],
+            ),
+            (
+                "running ahead",
+                vec![running("t1", "th1", 1, NOW), accepted("t2", "th1")],
+                vec![],
+            ),
+            (
+                "cancelling ahead",
+                vec![cancelling("t1", "th1", 1, NOW + 30), accepted("t2", "th1")],
+                vec![],
+            ),
+            (
+                "an admitted front holds its thread",
+                vec![admitted_on(ALICE, "t1", "th1"), accepted("t2", "th1")],
+                vec![],
+            ),
+            (
+                "a later arrival on its own thread",
+                vec![
+                    running("t1", "th1", 1, NOW),
+                    accepted("t2", "th1"),
+                    accepted("t3", "th2"),
+                ],
+                vec!["t3"],
+            ),
+            (
+                "the same thread id from another requester",
+                vec![running("t1", "th1", 1, NOW), accepted_on(BOB, "t2", "th1")],
+                vec!["t2"],
+            ),
+        ];
+        let runs = view(concurrency(0));
+        for (row, records, expected) in rows {
+            assert_eq!(submits(&planned(records, &runs, NOW)), expected, "{row}");
+        }
+    }
+
+    #[test]
+    fn plan_answers_an_expired_front_task_and_never_submits_it() {
+        let rows = [(Some(NOW - 1), true), (Some(NOW), false), (None, false)];
+        for (expires_at_secs, expired) in rows {
+            let mut record = admitted_on(ALICE, "t1", "th1");
+            record.expires_at_secs = expires_at_secs;
+            let actions = planned(
+                vec![advanced(record, vec![accept()])],
+                &view(concurrency(0)),
+                NOW,
+            );
+            let expected = if expired {
+                vec![SchedulerAction::Finish {
+                    task: "t1".to_string(),
+                    outcome: FailureReason::Expired.into(),
+                }]
+            } else {
+                vec![SchedulerAction::Submit {
+                    task: "t1".to_string(),
+                }]
+            };
+            assert_eq!(actions, expected, "{expires_at_secs:?}");
+        }
+    }
+
+    #[test]
+    fn plan_leaves_a_task_whose_grant_is_gone_queued_and_unanswered() {
+        let mut ungranted = admitted_on(ALICE, "t2", "th2");
+        ungranted.profile = UNGRANTED_PROFILE.to_string();
+        let records = vec![
+            accepted("t1", "th1"),
+            advanced(ungranted, vec![accept()]),
+            accepted_on(BOB, "t3", "th1"),
+        ];
+        let mut runs = view(concurrency(0));
+        runs.grants.remove(ALICE);
+        assert_eq!(
+            planned(records.clone(), &runs, NOW),
+            [SchedulerAction::Submit {
+                task: "t3".to_string()
+            }]
+        );
+
+        let runs = view(concurrency(0));
+        assert_eq!(submits(&planned(records, &runs, NOW)), ["t1", "t3"]);
+    }
+
+    #[test]
+    fn two_threads_of_one_requester_both_submit_and_leave_concurrency_to_its_runs_group() {
+        let rows: Vec<(&str, BudgetOverrides)> = vec![
+            ("the default of one", BudgetOverrides::default()),
+            ("a grant of two", concurrency(2)),
+            ("a grant of no limit", concurrency(0)),
+        ];
+        for (row, overrides) in rows {
+            let runs = view(overrides);
+            let both_queued = vec![accepted("t1", "th1"), accepted("t2", "th2")];
+            assert_eq!(
+                submits(&planned(both_queued, &runs, NOW)),
+                ["t1", "t2"],
+                "{row}"
+            );
+            let one_running = vec![running("t1", "th1", 1, NOW), accepted("t2", "th2")];
+            assert_eq!(submits(&planned(one_running, &runs, NOW)), ["t2"], "{row}");
+        }
+    }
+
+    #[test]
+    fn plan_stops_a_cancelling_run_once_and_finishes_it_past_its_deadline() {
+        let records = || vec![cancelling("t1", "th1", 7, NOW + 30)];
+        let mut runs = view(BudgetOverrides::default());
+        assert_eq!(
+            planned(records(), &runs, NOW),
+            [SchedulerAction::Stop {
+                task: "t1".to_string(),
+                run_id: 7,
+                reason: FailureReason::Cancelled,
+            }]
+        );
+
+        runs.stopping
+            .insert("t1".to_string(), FailureReason::RunTimeout);
+        assert!(planned(records(), &runs, NOW + 29).is_empty());
+        assert_eq!(
+            planned(records(), &runs, NOW + 30),
+            [SchedulerAction::Finish {
+                task: "t1".to_string(),
+                outcome: FailureReason::RunTimeout.into(),
+            }]
+        );
+    }
+
+    #[test]
+    fn plan_settles_a_killed_run_cancelled_or_with_the_reason_it_was_stopped_for() {
+        let killed = |run| event(run, "t1", WorkerRunChange::Killed);
+        let settle = |reason: FailureReason| SchedulerAction::Settle {
+            task: "t1".to_string(),
+            outcome: reason.into(),
+            answer: String::new(),
+            usage: None,
+        };
+        let mut runs = view(BudgetOverrides::default());
+        runs.events = vec![killed(7)];
+        assert_eq!(
+            planned(vec![running("t1", "th1", 7, NOW)], &runs, NOW),
+            [settle(FailureReason::Cancelled)]
+        );
+        assert_eq!(
+            planned(vec![submitted("t1", "th1", 7)], &runs, NOW),
+            [settle(FailureReason::Cancelled)]
+        );
+
+        runs.stopping
+            .insert("t1".to_string(), FailureReason::RunTimeout);
+        assert_eq!(
+            planned(vec![cancelling("t1", "th1", 7, NOW + 30)], &runs, NOW),
+            [settle(FailureReason::RunTimeout)]
+        );
+
+        runs.events = vec![killed(8)];
+        assert!(planned(vec![cancelling("t1", "th1", 7, NOW + 30)], &runs, NOW).is_empty());
+    }
+
+    #[test]
+    fn the_run_timeout_is_the_profiles_then_the_grants_then_the_workers_and_zero_is_none() {
+        let rows = [
+            ((Some(10), Some(20), 30), Some(10)),
+            ((None, Some(20), 30), Some(20)),
+            ((None, None, 30), Some(30)),
+            ((Some(0), Some(20), 30), None),
+            ((None, Some(0), 30), None),
+            ((None, None, 0), None),
+        ];
+        for ((profile, grant, worker), expected) in rows {
+            assert_eq!(
+                run_timeout_secs(profile, grant, worker),
+                expected,
+                "{profile:?} {grant:?} {worker}"
+            );
+        }
+    }
+
+    #[test]
+    fn plan_stops_a_run_once_it_is_past_its_timeout() {
+        let stop = SchedulerAction::Stop {
+            task: "t1".to_string(),
+            run_id: 7,
+            reason: FailureReason::RunTimeout,
+        };
+        let records = || vec![running("t1", "th1", 7, NOW)];
+        let mut runs = view(BudgetOverrides {
+            run_timeout_secs: Some(60),
+            ..BudgetOverrides::default()
+        });
+        assert!(planned(records(), &runs, NOW + 60).is_empty());
+        assert_eq!(
+            planned(records(), &runs, NOW + 61),
+            std::slice::from_ref(&stop)
+        );
+
+        runs.profile_timeouts
+            .insert(BOXED_PROFILE.to_string(), Some(10));
+        assert_eq!(planned(records(), &runs, NOW + 11), [stop]);
+        runs.profile_timeouts
+            .insert(BOXED_PROFILE.to_string(), Some(0));
+        assert!(planned(records(), &runs, NOW + 1_000_000).is_empty());
+
+        runs.profile_timeouts.clear();
+        runs.stopping
+            .insert("t1".to_string(), FailureReason::RunTimeout);
+        assert!(planned(records(), &runs, NOW + 61).is_empty());
+    }
+
+    #[test]
+    fn plan_maps_how_a_run_finished_onto_how_its_task_ends() {
+        let usage = Some(TaskUsage {
+            tokens: 120,
+            cost_usd: dollars(0.5),
+            at: NOW,
+        });
+        let rows: Vec<(Option<RunOutcome>, TerminalOutcome, &str, Option<TaskUsage>)> = vec![
+            (
+                Some(outcome(RunOutcomeStatus::Answered)),
+                TerminalOutcome::Answered {},
+                "Done.",
+                usage,
+            ),
+            (
+                Some(outcome(RunOutcomeStatus::Failed)),
+                FailureReason::Error.into(),
+                "",
+                usage,
+            ),
+            (
+                Some(outcome(RunOutcomeStatus::Expired)),
+                FailureReason::Expired.into(),
+                "",
+                usage,
+            ),
+            (None, FailureReason::Error.into(), "", None),
+        ];
+        for (reported, ended, answer, usage) in rows {
+            let mut runs = view(BudgetOverrides::default());
+            runs.events = vec![event(
+                7,
+                "t1",
+                WorkerRunChange::Finished {
+                    status: RunStatus::Success,
+                    outcome: reported.clone(),
+                },
+            )];
+            assert_eq!(
+                planned(vec![running("t1", "th1", 7, NOW)], &runs, NOW),
+                [SchedulerAction::Settle {
+                    task: "t1".to_string(),
+                    outcome: ended,
+                    answer: answer.to_string(),
+                    usage,
+                }],
+                "{reported:?}"
+            );
+        }
+
+        let mut runs = view(BudgetOverrides::default());
+        runs.events = vec![event(
+            7,
+            "t1",
+            WorkerRunChange::Finished {
+                status: RunStatus::Success,
+                outcome: Some(outcome(RunOutcomeStatus::Answered)),
+            },
+        )];
+        assert_eq!(
+            planned(vec![cancelling("t1", "th1", 7, NOW + 30)], &runs, NOW),
+            [SchedulerAction::Settle {
+                task: "t1".to_string(),
+                outcome: FailureReason::Cancelled.into(),
+                answer: String::new(),
+                usage,
+            }]
+        );
+    }
+
+    #[test]
+    fn plan_marks_a_submitted_task_running_when_its_run_starts() {
+        let mut runs = view(BudgetOverrides::default());
+        runs.events = vec![event(7, "t1", WorkerRunChange::Started)];
+        assert_eq!(
+            planned(vec![submitted("t1", "th1", 7)], &runs, NOW + 5),
+            [SchedulerAction::Start {
+                task: "t1".to_string(),
+                started_at: NOW + 5,
+            }]
+        );
+        assert!(planned(vec![running("t1", "th1", 7, NOW)], &runs, NOW + 5).is_empty());
+    }
+
+    #[test]
+    fn usage_counts_both_token_kinds_and_no_cost_that_is_not_a_dollar_amount() {
+        let rows = [
+            (Some(10), Some(5), Some(0.25), 15, 0.25),
+            (None, Some(5), None, 5, 0.0),
+            (Some(u64::MAX), Some(5), Some(-1.0), u64::MAX, 0.0),
+            (Some(1), None, Some(f64::NAN), 1, 0.0),
+            (Some(1), Some(1), Some(f64::INFINITY), 2, 0.0),
+        ];
+        for (input_tokens, output_tokens, cost_usd, tokens, cost) in rows {
+            let reported = RunUsage {
+                input_tokens,
+                output_tokens,
+                cost_usd,
+                ..RunUsage::default()
+            };
+            assert_eq!(
+                usage_of("t1", &reported, NOW),
+                TaskUsage {
+                    tokens,
+                    cost_usd: dollars(cost),
+                    at: NOW,
+                },
+                "{reported:?}"
+            );
+        }
+    }
+
+    /// Every reply it is handed, by destination, each send succeeding.
+    #[derive(Default)]
+    struct RecordingSender {
+        sent: Mutex<Vec<(String, OutboundPeer)>>,
+    }
+
+    impl ReplySender for RecordingSender {
+        fn send(&self, destination: &str, reply: OutboundPeer) -> Result<()> {
+            self.sent
+                .lock()
+                .unwrap()
+                .push((destination.to_string(), reply));
+            Ok(())
+        }
+    }
+
+    /// A worker with its runs daemon, a recording box runtime and a recording sender.
+    struct Driver {
+        _config: TestConfigDirGuard,
+        fixture: WorkerFixture,
+        daemon: TestDaemon,
+        boxes: Arc<Boxes<Fake>>,
+        sender: Arc<RecordingSender>,
+    }
+
+    impl Driver {
+        async fn new(tag: &str) -> Self {
+            Self::with(tag, |_| {}).await
+        }
+
+        async fn with(tag: &str, edit: impl FnOnce(&mut WorkerConfig)) -> Self {
+            let config = TestConfigDirGuard::new(tag);
+            Self {
+                _config: config,
+                fixture: WorkerFixture::new(TestNode::new(tag)).worker(edit),
+                daemon: runs_bridge::test_daemon().await,
+                boxes: Arc::new(Boxes::with_runtime(Fake::default())),
+                sender: Arc::default(),
+            }
+        }
+
+        fn scheduler(&self) -> Scheduler<Fake> {
+            let cache_dir = self.fixture.cache_dir();
+            Scheduler::new(SchedulerSetup {
+                work_root: self.fixture.config().work_root_in(&cache_dir),
+                cache_dir,
+                config_dir: self.fixture.tmp.path.join("owner-config"),
+                run_timeout_secs: self.fixture.config().run_timeout_secs,
+                runs: self.daemon.paths().clone(),
+                trust: Arc::clone(&self.fixture.trust),
+                profiles: self.fixture.profiles(),
+                boxes: Arc::clone(&self.boxes),
+                replies: Arc::clone(&self.sender) as Arc<dyn ReplySender>,
+            })
+            .unwrap()
+        }
+
+        fn paths(&self) -> &RunsPaths {
+            self.daemon.paths()
+        }
+
+        fn identity(&self, peer: &WorkPeer) -> AddressHash {
+            parse_hash(&peer.identity).unwrap()
+        }
+
+        /// A task of `peer` on its own thread, admitted at `WORK_NOW`.
+        fn task(&self, peer: &WorkPeer, id: &str, profile: &str) -> TaskRecord {
+            TaskRecord::admit(
+                id.to_string(),
+                peer.identity.clone(),
+                peer.destination.clone(),
+                format!("th-{id}"),
+                profile.to_string(),
+                WORK_NOW,
+                None,
+            )
+        }
+
+        fn accepted(&self, id: &str, profile: &str) -> TaskRecord {
+            advanced(
+                self.task(&self.fixture.requester, id, profile),
+                vec![accept()],
+            )
+        }
+
+        /// `id` running as run `run` since `WORK_NOW`.
+        #[cfg(unix)]
+        fn running(&self, id: &str, profile: &str, run: u64) -> TaskRecord {
+            advanced(
+                self.accepted(id, profile),
+                vec![
+                    TaskEvent::Submit { run_id: run },
+                    TaskEvent::Start {
+                        started_at: WORK_NOW,
+                    },
+                ],
+            )
+        }
+
+        fn seed(&self, records: Vec<TaskRecord>) {
+            self.fixture.seed(records);
+        }
+
+        fn save_input(&self, id: &str, parts: Vec<Part>) {
+            let input = TaskInput {
+                content: "Fix the failing build".to_string(),
+                params: Map::new(),
+                parts,
+            };
+            input.save(&self.fixture.cache_dir(), &task_id(id)).unwrap();
+        }
+
+        fn input(&self, id: &str) -> Option<TaskInput> {
+            TaskInput::load(&self.fixture.cache_dir(), &task_id(id)).unwrap()
+        }
+
+        fn record(&self, id: &str) -> TaskRecord {
+            self.fixture
+                .queue()
+                .snapshot()
+                .unwrap()
+                .records()
+                .iter()
+                .find(|record| record.id == id)
+                .unwrap_or_else(|| panic!("no task {id}"))
+                .clone()
+        }
+
+        fn placement(&self, scheduler: &Scheduler<Fake>, record: &TaskRecord) -> Placement {
+            scheduler
+                .placement_of(record)
+                .expect("the task has a placement")
+        }
+
+        /// The session dir of `record`, made.
+        fn session_dir(&self, scheduler: &Scheduler<Fake>, record: &TaskRecord) -> PathBuf {
+            let dir = self
+                .placement(scheduler, record)
+                .area
+                .session_dir()
+                .to_path_buf();
+            fs::create_dir_all(&dir).unwrap();
+            dir
+        }
+
+        fn calls(&self) -> Vec<Call> {
+            self.boxes.runtime().take_calls()
+        }
+
+        fn replies(&self) -> Vec<OutboundPeer> {
+            let sent = self.sender.sent.lock().unwrap();
+            for (destination, _) in sent.iter() {
+                assert_eq!(destination, &self.fixture.requester.destination);
+            }
+            sent.iter().map(|(_, reply)| reply.clone()).collect()
+        }
+
+        async fn runs(&self) -> RunsSnapshot {
+            runs_bridge::snapshot(self.paths()).await.unwrap()
+        }
+    }
+
+    fn task_id(id: &str) -> WorkerTaskId {
+        WorkerTaskId::parse(id).unwrap()
+    }
+
+    fn closing(id: &str, outcome: TerminalOutcome, answer: &str) -> OutboundPeer {
+        terminal_reply(id, &format!("th-{id}"), &outcome, answer).unwrap()
+    }
+
+    fn is_tombstone(record: &TaskRecord) -> bool {
+        matches!(record.state(), TaskState::Tombstone { .. })
+    }
+
+    /// The in-box pidfile and the box stop that end a run of `record`.
+    #[cfg(unix)]
+    fn box_stop(scheduler: &Scheduler<Fake>, record: &TaskRecord) -> [Call; 2] {
+        let placement = scheduler.placement_of(record).unwrap();
+        let Isolation::Box(name) = &placement.isolation else {
+            panic!("{} is not boxed", record.id);
+        };
+        let pidfile = fs::canonicalize(placement.area.session_dir())
+            .unwrap()
+            .join(outcome_rel_path(&placement.task))
+            .with_file_name("pid");
+        [
+            Call::Kill(name.as_str().to_string(), pidfile),
+            Call::Stop(name.as_str().to_string()),
+        ]
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_submitted_task_has_its_parts_staged_and_its_run_queued_in_a_group_that_keeps_its_limit()
+     {
+        let driver = Driver::new("scheduler-submit").await;
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 3)
+            .await
+            .unwrap();
+        pause_group(driver.paths(), &identity).await;
+        let staged = driver.fixture.tmp.path.join("staged-log.txt");
+        fs::write(&staged, "log").unwrap();
+        let file = |name: &str, staged: Option<PathBuf>| Part::File {
+            name: name.to_string(),
+            size: 3,
+            sha256: "00".repeat(32),
+            staged,
+            reference: None,
+        };
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        driver.save_input(
+            "t1",
+            vec![
+                Part::Text {
+                    text: "notes".to_string(),
+                },
+                Part::Data {
+                    data: json!({"k": 1}),
+                },
+                file("log.txt", Some(staged.clone())),
+                file("../escape", Some(staged)),
+                file("remote.bin", None),
+            ],
+        );
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        let record = driver.record("t1");
+        let TaskState::Submitted { run_id } = *record.state() else {
+            panic!("not submitted: {:?}", record.state());
+        };
+        let runs = driver.runs().await;
+        let run = runs
+            .runs
+            .iter()
+            .find(|run| run.id == RunId(run_id))
+            .expect("the run is queued");
+        assert_eq!(run.group, runs_bridge::requester_group(&identity));
+        assert_eq!(runs_bridge::group_limit_in(&runs, &identity), Some(3));
+        assert_eq!(driver.input("t1"), None);
+        let placement = driver.placement(&scheduler, &record);
+        let inputs = placement.area.inputs_dir(&placement.task);
+        let mut staged: Vec<String> = fs::read_dir(&inputs)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        staged.sort();
+        assert_eq!(staged, ["00.txt", "01.json", "02-log.txt"]);
+        assert_eq!(fs::read_to_string(inputs.join("00.txt")).unwrap(), "notes");
+        let data: Value =
+            serde_json::from_slice(&fs::read(inputs.join("01.json")).unwrap()).unwrap();
+        assert_eq!(data, json!({"k": 1}));
+        assert_eq!(
+            fs::read_to_string(inputs.join("02-log.txt")).unwrap(),
+            "log"
+        );
+        let calls = driver.calls();
+        assert!(
+            matches!(calls.as_slice(), [Call::Prepare(..), Call::Probe(..)]),
+            "{calls:?}"
+        );
+        assert!(driver.replies().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_resubmit_replaces_the_inputs_an_earlier_attempt_staged() {
+        let driver = Driver::new("scheduler-restage").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input(
+            "t1",
+            vec![Part::Text {
+                text: "notes".to_string(),
+            }],
+        );
+        let mut scheduler = driver.scheduler();
+        let placement = driver.placement(&scheduler, &driver.record("t1"));
+        let inputs = placement.area.inputs_dir(&placement.task);
+        fs::create_dir_all(&inputs).unwrap();
+        fs::write(inputs.join("00.txt"), "stale").unwrap();
+        fs::write(inputs.join("01-old.txt"), "stale").unwrap();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        let record = driver.record("t1");
+        assert!(
+            matches!(record.state(), TaskState::Submitted { .. }),
+            "{:?}",
+            record.state()
+        );
+        let staged: Vec<String> = fs::read_dir(&inputs)
+            .unwrap()
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        assert_eq!(staged, ["00.txt"]);
+        assert_eq!(fs::read_to_string(inputs.join("00.txt")).unwrap(), "notes");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_submitted_runs_plan_carries_the_tasks_text_and_its_validated_params() {
+        let driver = Driver::with("scheduler-submit-plan", |worker| {
+            let coding = worker
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.name == BOXED_PROFILE)
+                .unwrap();
+            coding.macro_lines.insert(0, "{{prompt}}".to_string());
+        })
+        .await;
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 1)
+            .await
+            .unwrap();
+        pause_group(driver.paths(), &identity).await;
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        let input = TaskInput {
+            content: "Fix the failing build".to_string(),
+            params: json!({"repo": "coyote"}).as_object().unwrap().clone(),
+            parts: Vec::new(),
+        };
+        input
+            .save(&driver.fixture.cache_dir(), &task_id("t1"))
+            .unwrap();
+
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
+
+        let TaskState::Submitted { run_id } = *driver.record("t1").state() else {
+            panic!("not submitted: {:?}", driver.record("t1").state());
+        };
+        let plan = read_plan(driver.paths(), RunId(run_id));
+        assert_eq!(plan.profile, BOXED_PROFILE);
+        assert_eq!(
+            plan.steps,
+            [
+                Step::Prompt {
+                    text: "Fix the failing build".to_string()
+                },
+                Step::Prompt {
+                    text: "Code coyote".to_string()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_first_submit_makes_the_requesters_group_with_its_grant_concurrency_or_one() {
+        let driver = Driver::new("scheduler-first-group").await;
+        driver.fixture.grant(&driver.fixture.other, concurrency(3));
+        let theirs = advanced(
+            driver.task(&driver.fixture.other, "t2", HOST_PROFILE),
+            vec![accept()],
+        );
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE), theirs]);
+        driver.save_input("t1", Vec::new());
+        driver.save_input("t2", Vec::new());
+
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
+
+        let runs = driver.runs().await;
+        let limit = |peer: &WorkPeer| runs_bridge::group_limit_in(&runs, &driver.identity(peer));
+        assert_eq!(limit(&driver.fixture.requester), Some(1));
+        assert_eq!(limit(&driver.fixture.other), Some(3));
+        assert!(driver.calls().is_empty(), "a host task makes no box");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_queued_task_cancelled_by_its_requester_or_the_owner_is_answered_cancelled_once_with_no_run()
+     {
+        let driver = Driver::new("scheduler-queued-cancel").await;
+        driver.seed(vec![
+            driver.accepted("t1", BOXED_PROFILE),
+            driver.accepted("t2", BOXED_PROFILE),
+        ]);
+        driver.save_input("t1", Vec::new());
+        driver.save_input("t2", Vec::new());
+        let mut queue = driver.fixture.queue();
+        let requester = CancelBy::Requester(driver.fixture.requester.identity.clone());
+        queue.request_cancel("t1", requester, WORK_NOW).unwrap();
+        queue
+            .request_cancel("t2", CancelBy::Owner, WORK_NOW)
+            .unwrap();
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        let cancelled = || TerminalOutcome::from(FailureReason::Cancelled);
+        assert_eq!(
+            driver.replies(),
+            [
+                closing("t1", cancelled(), ""),
+                closing("t2", cancelled(), "")
+            ]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+        for id in ["t1", "t2"] {
+            assert!(is_tombstone(&driver.record(id)), "{id}");
+            assert_eq!(driver.input(id), None, "{id}");
+        }
+        assert!(driver.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_running_task_cancelled_has_its_run_killed_and_box_stopped_and_is_answered_once() {
+        for by_owner in [true, false] {
+            let driver = Driver::new("scheduler-running-cancel").await;
+            let record = driver.running("t1", BOXED_PROFILE, 1);
+            driver.seed(vec![record.clone()]);
+            let mut scheduler = driver.scheduler();
+            let session = driver.session_dir(&scheduler, &record);
+            let identity = driver.identity(&driver.fixture.requester);
+            start_tagged(
+                driver.paths(),
+                RunId(1),
+                "t1",
+                &identity,
+                &session,
+                "sleep 30",
+            )
+            .await;
+            wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+            scheduler.tick(WORK_NOW).await.unwrap();
+            let by = if by_owner {
+                CancelBy::Owner
+            } else {
+                CancelBy::Requester(driver.fixture.requester.identity.clone())
+            };
+            driver
+                .fixture
+                .queue()
+                .request_cancel("t1", by, WORK_NOW + 1)
+                .unwrap();
+
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+            assert!(matches!(
+                driver.record("t1").state(),
+                TaskState::Cancelling { .. }
+            ));
+            wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+            scheduler.tick(WORK_NOW + 2).await.unwrap();
+            scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+            assert_eq!(
+                driver.replies(),
+                [closing("t1", FailureReason::Cancelled.into(), "")]
+            );
+            assert!(is_tombstone(&driver.record("t1")), "owner: {by_owner}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_run_killed_from_the_runs_queue_ends_its_task_cancelled_with_one_reply() {
+        let driver = Driver::new("scheduler-ui-kill").await;
+        let record = driver.running("t1", BOXED_PROFILE, 1);
+        driver.seed(vec![record.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &record);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t1",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        runs_bridge::kill(driver.paths(), RunId(1)).await.unwrap();
+        wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Cancelled.into(), "")]
+        );
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+        assert!(is_tombstone(&driver.record("t1")));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_sandboxed_run_past_its_timeout_is_killed_and_stopped_in_its_box() {
+        let driver = Driver::new("scheduler-box-timeout").await;
+        let timeout = BudgetOverrides {
+            run_timeout_secs: Some(5),
+            ..BudgetOverrides::default()
+        };
+        driver.fixture.grant(&driver.fixture.requester, timeout);
+        let record = driver.running("t1", BOXED_PROFILE, 1);
+        driver.seed(vec![record.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &record);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t1",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        scheduler.tick(WORK_NOW + 5).await.unwrap();
+        assert!(driver.calls().is_empty(), "a run at its timeout runs on");
+
+        scheduler.tick(WORK_NOW + 10).await.unwrap();
+
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+        assert_eq!(
+            *driver.record("t1").state(),
+            TaskState::Cancelling {
+                run_id: 1,
+                deadline: WORK_NOW + 10 + WORK_CANCEL_GRACE_SECS,
+            }
+        );
+        wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+        scheduler.tick(WORK_NOW + 11).await.unwrap();
+        scheduler.tick(WORK_NOW + 12).await.unwrap();
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::RunTimeout.into(), "")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_host_run_past_the_workers_timeout_is_killed_with_no_box_call() {
+        let driver = Driver::with("scheduler-host-timeout", |worker| {
+            worker.run_timeout_secs = 5;
+        })
+        .await;
+        let record = driver.running("t1", HOST_PROFILE, 1);
+        driver.seed(vec![record.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &record);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t1",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        scheduler.tick(WORK_NOW + 6).await.unwrap();
+        wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+        scheduler.tick(WORK_NOW + 7).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::RunTimeout.into(), "")]
+        );
+        assert!(driver.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn outputs_are_collected_after_the_run_finished_and_its_box_stopped() {
+        let driver = Driver::new("scheduler-collect").await;
+        let mut scheduler = driver.scheduler();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let record = advanced(
+            driver.accepted("t1", BOXED_PROFILE),
+            vec![TaskEvent::Submit { run_id: 1 }],
+        );
+        driver.seed(vec![record.clone()]);
+        let session = driver.session_dir(&scheduler, &record);
+        let written = session.join(outcome_rel_path(&task_id("t1")));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let reported = outcome(RunOutcomeStatus::Answered);
+        fs::write(&written, reported.to_json().unwrap()).unwrap();
+        let out = session.join("out");
+        *driver.boxes.runtime().on_stop.lock().unwrap() = Some(Box::new(move || {
+            fs::create_dir_all(&out).unwrap();
+            fs::write(out.join("after-stop.txt"), "late").unwrap();
+        }));
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(driver.paths(), RunId(1), "t1", &identity, &session, "true").await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Success).await;
+
+        let report = scheduler.tick(WORK_NOW + 5).await.unwrap();
+
+        assert_eq!(
+            report.collected,
+            [(
+                "t1".to_string(),
+                vec![Artifact {
+                    path: WirePath::parse("out/after-stop.txt").unwrap(),
+                    bytes: 4,
+                }]
+            )]
+        );
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+        assert_eq!(
+            driver.record("t1").usage(),
+            Some(TaskUsage {
+                tokens: 120,
+                cost_usd: dollars(0.5),
+                at: WORK_NOW + 5,
+            })
+        );
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", TerminalOutcome::Answered {}, "Done.")]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_finished_run_whose_task_could_not_be_finished_is_settled_on_the_next_tick() {
+        let driver = Driver::new("scheduler-settle-again").await;
+        let mut scheduler = driver.scheduler();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let record = advanced(
+            driver.accepted("t1", BOXED_PROFILE),
+            vec![TaskEvent::Submit { run_id: 1 }],
+        );
+        driver.seed(vec![record.clone()]);
+        let session = driver.session_dir(&scheduler, &record);
+        let written = session.join(outcome_rel_path(&task_id("t1")));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let reported = outcome(RunOutcomeStatus::Answered);
+        fs::write(&written, reported.to_json().unwrap()).unwrap();
+        // A directory where the queue lock file was fails every queue write, root or not.
+        let lock = crate::mesh::work::queue::work_queue_dir(&driver.fixture.cache_dir())
+            .join("queue.lock");
+        let blocked = lock.clone();
+        *driver.boxes.runtime().on_stop.lock().unwrap() = Some(Box::new(move || {
+            fs::remove_file(&blocked).unwrap();
+            fs::create_dir(&blocked).unwrap();
+        }));
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(driver.paths(), RunId(1), "t1", &identity, &session, "true").await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Success).await;
+
+        scheduler.tick(WORK_NOW + 5).await.unwrap();
+
+        assert_eq!(run_of(&driver.record("t1")), Some(1));
+        assert!(driver.replies().is_empty());
+
+        // A tick that cannot read the queue at all keeps the finished run for later.
+        let queue_file = lock.with_file_name("queue.json");
+        let aside = lock.with_file_name("queue.json.aside");
+        fs::rename(&queue_file, &aside).unwrap();
+        fs::create_dir(&queue_file).unwrap();
+        assert!(scheduler.tick(WORK_NOW + 5).await.is_err());
+        fs::remove_dir(&queue_file).unwrap();
+        fs::rename(&aside, &queue_file).unwrap();
+
+        fs::remove_dir(&lock).unwrap();
+        scheduler.tick(WORK_NOW + 6).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", TerminalOutcome::Answered {}, "Done.")]
+        );
+        assert!(is_tombstone(&driver.record("t1")));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_task_whose_input_is_missing_or_corrupt_ends_failed_with_no_run() {
+        let driver = Driver::new("scheduler-bad-input").await;
+        driver
+            .fixture
+            .grant(&driver.fixture.requester, concurrency(0));
+        driver.seed(vec![
+            driver.accepted("t1", HOST_PROFILE),
+            driver.accepted("t2", HOST_PROFILE),
+        ]);
+        let inputs = work_inputs_dir(&driver.fixture.cache_dir());
+        fs::create_dir_all(&inputs).unwrap();
+        fs::write(inputs.join("t2.json"), "{").unwrap();
+
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
+
+        let failed = || TerminalOutcome::from(FailureReason::Error);
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", failed(), ""), closing("t2", failed(), "")]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(!inputs.join("t2.json").exists());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_expired_task_at_the_front_is_answered_expired_and_its_input_removed() {
+        let driver = Driver::new("scheduler-expired").await;
+        let mut record = driver.task(&driver.fixture.requester, "t1", BOXED_PROFILE);
+        record.expires_at_secs = Some(WORK_NOW - 1);
+        driver.seed(vec![advanced(record, vec![accept()])]);
+        driver.save_input("t1", Vec::new());
+
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Expired.into(), "")]
+        );
+        assert_eq!(driver.input("t1"), None);
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.calls().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn the_sweep_sends_each_owed_reply_once_and_retires_one_already_sent() {
+        let driver = Driver::new("scheduler-sweep").await;
+        let finished = |id: &str, events: Vec<TaskEvent>| {
+            let mut events = events;
+            events.insert(0, TaskEvent::Finish(TerminalOutcome::Answered {}));
+            advanced(
+                driver.task(&driver.fixture.requester, id, BOXED_PROFILE),
+                events,
+            )
+        };
+        let owed = finished("owed", Vec::new());
+        let mut ungranted = driver.task(&driver.fixture.requester, "held", UNGRANTED_PROFILE);
+        ungranted.apply(accept()).unwrap();
+        driver.seed(vec![
+            owed.clone(),
+            finished("crashed", vec![TaskEvent::MarkSent]),
+            finished("claimed", Vec::new()),
+            ungranted,
+        ]);
+        assert!(
+            driver
+                .fixture
+                .queue()
+                .claim_reply("claimed", WORK_NOW)
+                .unwrap()
+                .is_some()
+        );
+        driver.save_input("held", Vec::new());
+        driver.save_input("gone", Vec::new());
+        let mut scheduler = driver.scheduler();
+        let written = driver
+            .session_dir(&scheduler, &owed)
+            .join(outcome_rel_path(&task_id("owed")));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let mut on_disk = outcome(RunOutcomeStatus::Answered);
+        on_disk.content = "From disk.".to_string();
+        fs::write(&written, on_disk.to_json().unwrap()).unwrap();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("owed", TerminalOutcome::Answered {}, "From disk.")]
+        );
+        assert!(is_tombstone(&driver.record("owed")));
+        assert!(is_tombstone(&driver.record("crashed")));
+        assert!(matches!(
+            driver.record("claimed").state(),
+            TaskState::Terminal { sent: false, .. }
+        ));
+        assert!(driver.input("held").is_some());
+        assert_eq!(driver.input("gone"), None);
+
+        scheduler
+            .tick(WORK_NOW + WORK_REPLY_CLAIM_SECS)
+            .await
+            .unwrap();
+        assert_eq!(driver.replies().len(), 2);
+        assert!(is_tombstone(&driver.record("claimed")));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn run_returns_at_once_when_stopped_and_ticks_until_it_is() {
+        let driver = Driver::new("scheduler-run").await;
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        driver
+            .fixture
+            .queue()
+            .request_cancel("t1", CancelBy::Owner, WORK_NOW)
+            .unwrap();
+
+        driver.scheduler().run(std::future::ready(())).await;
+        assert!(driver.replies().is_empty());
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            driver
+                .scheduler()
+                .run(tokio::time::sleep(Duration::from_millis(500))),
+        )
+        .await
+        .expect("the stop ends the loop");
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Cancelled.into(), "")]
+        );
+    }
+}

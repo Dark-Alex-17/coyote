@@ -4,7 +4,7 @@
 
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::isolation::{Isolation, WorkerBoxName};
-use crate::sandbox::worker_box::{self, KillOutcome, ProbeOutcome};
+use crate::sandbox::worker_box::{self, KillOutcome, Prepared, ProbeOutcome};
 use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::{Context, Result};
@@ -40,7 +40,7 @@ impl fmt::Display for BoxNotReady {
 impl std::error::Error for BoxNotReady {}
 
 pub(crate) trait BoxRuntime {
-    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf>;
+    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<Prepared>;
     fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome>;
     fn kill_in_box(&self, name: &WorkerBoxName, pidfile: &Path) -> Result<KillOutcome>;
     fn stop(&self, name: &WorkerBoxName) -> Result<()>;
@@ -50,7 +50,7 @@ pub(crate) trait BoxRuntime {
 pub(crate) struct SbxRuntime;
 
 impl BoxRuntime for SbxRuntime {
-    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
+    fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<Prepared> {
         worker_box::prepare(name, workspace)
     }
 
@@ -85,10 +85,6 @@ impl Default for Boxes {
     }
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until the worker scheduler runs tasks")
-)]
 impl<R: BoxRuntime> Boxes<R> {
     pub(crate) fn with_runtime(runtime: R) -> Self {
         Self {
@@ -97,17 +93,20 @@ impl<R: BoxRuntime> Boxes<R> {
         }
     }
 
-    /// Returns the workspace every run in the session must use. A box is prepared on
-    /// every call, which recreates one that never finished setup, and probed until a
-    /// probe finds the run protocol; a failed probe is a [`BoxNotReady`] naming the
-    /// image or kit it needs.
+    /// Returns the workspace every run in the session must use: the canonical session
+    /// dir a box mounts, or the session dir itself for a `Local` session. A box is
+    /// prepared on every call, which recreates one that never finished setup, and probed
+    /// until a probe finds the run protocol; a box created afresh is probed again. A
+    /// failed probe is a [`BoxNotReady`] naming the image or kit it needs.
     pub(crate) fn ensure(&self, isolation: &Isolation, area: &WorkArea) -> Result<PathBuf> {
         let name = match isolation {
-            Isolation::Local(dir) => return Ok(dir.clone()),
+            Isolation::Local(_) => return Ok(area.session_dir().to_path_buf()),
             Isolation::Box(name) => name,
         };
-        let workspace = self.runtime.prepare(name, area.session_dir())?;
-        if self.probed().contains(name) {
+        let Prepared { workspace, created } = self.runtime.prepare(name, area.session_dir())?;
+        if created {
+            self.probed().remove(name);
+        } else if self.probed().contains(name) {
             return Ok(workspace);
         }
         let version = self
@@ -166,6 +165,11 @@ impl<R: BoxRuntime> Boxes<R> {
     fn probed(&self) -> MutexGuard<'_, HashSet<WorkerBoxName>> {
         self.probed.lock().unwrap_or_else(PoisonError::into_inner)
     }
+
+    #[cfg(test)]
+    pub(crate) fn runtime(&self) -> &R {
+        &self.runtime
+    }
 }
 
 /// The box mounts the canonical session dir, the path `prepare` returns, so the in-box
@@ -181,22 +185,15 @@ fn pidfile(area: &WorkArea, task: &WorkerTaskId) -> Result<PathBuf> {
     Ok(canonical.join(relative).join(PIDFILE_NAME))
 }
 
+/// A runtime that records every call and runs no `sbx`.
 #[cfg(test)]
-mod tests {
+pub(crate) mod fake {
     use super::*;
-    use crate::mesh::test_support::TempDir;
-    use crate::mesh::trust::parse_hash;
-    use crate::mesh::work::area::RUN_STATE_DIR;
-    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
     use crate::worker_run::protocol::PROTOCOL_VERSION;
     use std::collections::VecDeque;
 
-    const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
-    const DESTINATION: &str = "00112233445566778899aabbccddeeff";
-    const TASK: &str = "t1";
-
     #[derive(Debug, Clone, PartialEq, Eq)]
-    enum Call {
+    pub(crate) enum Call {
         Prepare(String, PathBuf),
         Probe(String, PathBuf),
         Kill(String, PathBuf),
@@ -205,27 +202,38 @@ mod tests {
     }
 
     #[derive(Default)]
-    struct Fake {
-        calls: Mutex<Vec<Call>>,
-        probes: Mutex<VecDeque<ProbeOutcome>>,
-        kill: Mutex<Option<Result<KillOutcome>>>,
-        fail_prepare: Mutex<bool>,
-        fail_remove: Mutex<bool>,
+    pub(crate) struct Fake {
+        pub(crate) calls: Mutex<Vec<Call>>,
+        pub(crate) probes: Mutex<VecDeque<ProbeOutcome>>,
+        pub(crate) kill: Mutex<Option<Result<KillOutcome>>>,
+        pub(crate) fail_prepare: Mutex<bool>,
+        /// The next prepare reports a box it created rather than one it reused.
+        pub(crate) create_next: Mutex<bool>,
+        pub(crate) fail_remove: Mutex<bool>,
+        /// Runs inside the next stop, before it returns.
+        pub(crate) on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
 
     impl Fake {
         fn record(&self, call: Call) {
             self.calls.lock().unwrap().push(call);
         }
+
+        pub(crate) fn take_calls(&self) -> Vec<Call> {
+            std::mem::take(&mut *self.calls.lock().unwrap())
+        }
     }
 
     impl BoxRuntime for Fake {
-        fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<PathBuf> {
+        fn prepare(&self, name: &WorkerBoxName, workspace: &Path) -> Result<Prepared> {
             self.record(Call::Prepare(name.as_str().into(), workspace.into()));
             if std::mem::take(&mut *self.fail_prepare.lock().unwrap()) {
                 anyhow::bail!("sbx create failed");
             }
-            Ok(fs::canonicalize(workspace)?)
+            Ok(Prepared {
+                workspace: fs::canonicalize(workspace)?,
+                created: std::mem::take(&mut *self.create_next.lock().unwrap()),
+            })
         }
 
         fn probe(&self, name: &WorkerBoxName, workspace: &Path) -> Result<ProbeOutcome> {
@@ -251,6 +259,9 @@ mod tests {
 
         fn stop(&self, name: &WorkerBoxName) -> Result<()> {
             self.record(Call::Stop(name.as_str().into()));
+            if let Some(during) = self.on_stop.lock().unwrap().take() {
+                during();
+            }
             Ok(())
         }
 
@@ -262,6 +273,21 @@ mod tests {
             Ok(())
         }
     }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fake::{Call, Fake};
+    use super::*;
+    use crate::mesh::test_support::TempDir;
+    use crate::mesh::trust::parse_hash;
+    use crate::mesh::work::area::RUN_STATE_DIR;
+    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use crate::worker_run::protocol::PROTOCOL_VERSION;
+
+    const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
+    const DESTINATION: &str = "00112233445566778899aabbccddeeff";
+    const TASK: &str = "t1";
 
     struct Session {
         _tmp: TempDir,
@@ -304,7 +330,7 @@ mod tests {
         }
 
         fn calls(&self) -> Vec<Call> {
-            std::mem::take(&mut *self.boxes.runtime.calls.lock().unwrap())
+            self.boxes.runtime.take_calls()
         }
 
         fn prepare(&self) -> Call {
@@ -328,6 +354,20 @@ mod tests {
         assert_eq!(session.calls(), [session.prepare(), session.probe()]);
 
         assert_eq!(session.ensure().unwrap(), session.workspace);
+        assert_eq!(session.calls(), [session.prepare()]);
+    }
+
+    #[test]
+    fn a_box_prepare_created_afresh_is_probed_again() {
+        let session = Session::new("boxes-ensure-created");
+        session.ensure().unwrap();
+        session.calls();
+
+        *session.boxes.runtime.create_next.lock().unwrap() = true;
+        session.ensure().unwrap();
+        assert_eq!(session.calls(), [session.prepare(), session.probe()]);
+
+        session.ensure().unwrap();
         assert_eq!(session.calls(), [session.prepare()]);
     }
 
@@ -452,12 +492,12 @@ mod tests {
     }
 
     #[test]
-    fn a_local_session_makes_no_runtime_call() {
+    fn a_local_session_runs_in_its_session_dir_and_makes_no_runtime_call() {
         let mut session = Session::new("boxes-local");
-        let dir = session.area.session_dir().to_path_buf();
-        session.isolation = Isolation::Local(dir.clone());
+        let state = session.area.session_dir().join("state");
+        session.isolation = Isolation::Local(state);
 
-        assert_eq!(session.ensure().unwrap(), dir);
+        assert_eq!(session.ensure().unwrap(), session.area.session_dir());
         session
             .boxes
             .stop(&session.isolation, &session.area, Some(&task()))
