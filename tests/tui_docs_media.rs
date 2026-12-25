@@ -441,7 +441,11 @@ fn leak_scan_passes_steering_user_ids_and_session_addresses_and_nothing_shaped_l
         format!("session address {}\n", address.to_uppercase()),
         format!("{user} that node . {} . trusted\n", &user[..8]),
         format!("{user}aB3 this node . {} . trusted\n", &user[..8]),
-        format!("{} this node . {} . trusted\n", user.to_uppercase(), &user[..8]),
+        format!(
+            "{} this node . {} . trusted\n",
+            user.to_uppercase(),
+            &user[..8]
+        ),
     ] {
         let found = leak_findings(&dump);
         assert!(

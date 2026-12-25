@@ -55,6 +55,7 @@ use crate::config::{
 };
 use crate::function::mesh::handle_mesh_tool;
 use crate::function::{Functions, JsonSchema, ToolCall, ToolResult, eval_tool_calls};
+use crate::mesh::Rfc3339;
 use crate::mesh::idle::IdleSink;
 use crate::mesh::message::{
     Disposition, OutboundPeer, PeerBody, PeerKind, PeerRouting, PeerSurface, from_request_body,
@@ -73,7 +74,6 @@ use crate::mesh::test_support::network::*;
 use crate::mesh::test_support::{
     Delivery, InboundMessage, InboundSink, TrustList, derived_sighting, wait_until,
 };
-use crate::mesh::Rfc3339;
 use crate::testing::TestConfigDirGuard;
 
 use rmpv::Value;
@@ -123,7 +123,11 @@ impl Routes {
 
 /// A tool call that names no tool, for a tool round that only carries notifications.
 fn unknown_tool_call() -> ToolCall {
-    ToolCall::new("unknown_tool".into(), serde_json::json!({}), Some("id".into()))
+    ToolCall::new(
+        "unknown_tool".into(),
+        serde_json::json!({}),
+        Some("id".into()),
+    )
 }
 
 /// The text of each steer entry a tool round put in its results.
@@ -487,10 +491,14 @@ macro_rules! answer_as_model {
 /// What `mesh__check_inbox` gives the owner's model, as text.
 macro_rules! check_inbox {
     ($owner:expr) => {
-        Box::pin(handle_mesh_tool(&mut $owner.ctx, "mesh__check_inbox", &json!({})))
-            .await
-            .unwrap()
-            .to_string()
+        Box::pin(handle_mesh_tool(
+            &mut $owner.ctx,
+            "mesh__check_inbox",
+            &json!({}),
+        ))
+        .await
+        .unwrap()
+        .to_string()
     };
 }
 
@@ -561,7 +569,11 @@ impl<C> Owner<C> {
     /// node B as `answered`.
     async fn assert_the_owner_answers(&self, ask: &OutboundPeer) {
         let id = ask.id.as_str();
-        assert_eq!(self.replies_to(id).len(), 1, "a refused answer sent nothing");
+        assert_eq!(
+            self.replies_to(id).len(),
+            1,
+            "a refused answer sent nothing"
+        );
         self.expect_reply();
         self.slot().answer_inbound(id, OWNER_WORDS).await.unwrap();
         let (answered, _) = self.answered(id).await;
@@ -659,7 +671,8 @@ async fn a_proposal_while_the_steering_switch_is_off_reaches_the_model_by_no_pat
     owner.grant(None);
     publish!(owner);
     assert_eq!(owner.card_caps().await, ["fetch", "steer"]);
-    publish_steering!(owner, |steering: &mut SteeringView| steering.switch_on = false);
+    publish_steering!(owner, |steering: &mut SteeringView| steering.switch_on =
+        false);
     assert_eq!(owner.card_caps().await, ["fetch"]);
 
     let ask = owner.propose("switch-off-probe").await;
@@ -833,12 +846,17 @@ async fn the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_elig
     publish!(owner);
     assert_eq!(routes_of!(owner.ctx, &ask.content), Routes::EVERY);
 
-    publish_steering!(owner, |steering: &mut SteeringView| steering.switch_on = false);
+    publish_steering!(owner, |steering: &mut SteeringView| steering.switch_on =
+        false);
     assert_lost!(owner, ask, "switch off");
     publish!(owner);
     assert_eq!(routes_of!(owner.ctx, &ask.content), Routes::EVERY);
 
-    assert_eq!(owner.replies_to(&ask.id).len(), 1, "no refused answer was sent");
+    assert_eq!(
+        owner.replies_to(&ask.id).len(),
+        1,
+        "no refused answer was sent"
+    );
     owner.expect_reply();
     let replied = answer_as_model!(owner, &ask.id, "now it goes");
     assert_eq!(replied["status"], "replied", "{replied}");
@@ -914,7 +932,10 @@ async fn a_handed_or_delivered_steer_is_handed_by_no_route_again_and_stays_answe
     owner.ctx.apply_steering(&mut input);
     assert!(input.message_content().to_text().contains(&ask.content));
     owner.ctx.commit_steer_handoffs(&input);
-    assert_eq!(routes_of!(owner.ctx, &ask.content), Routes::ANSWER_TOOL_ONLY);
+    assert_eq!(
+        routes_of!(owner.ctx, &ask.content),
+        Routes::ANSWER_TOOL_ONLY
+    );
 
     let mark = owner
         .slot()
@@ -961,7 +982,11 @@ async fn two_answers_to_one_steer_arriving_together_send_the_asker_one_reply() {
     let model_replied = by_model.unwrap()["status"] == "replied";
     assert_ne!(by_owner.is_ok(), model_replied, "exactly one closer wins");
     let (answered, _) = owner.answered(&raced.id).await;
-    let winner = if model_replied { "model words" } else { OWNER_WORDS };
+    let winner = if model_replied {
+        "model words"
+    } else {
+        OWNER_WORDS
+    };
     assert_eq!(answered.content, winner);
 
     let model_first = owner.propose("model-first-probe").await;
@@ -1140,7 +1165,14 @@ async fn no_model_or_peer_callable_operation_reaches_the_steering_controls() {
         schema_words(&declaration.parameters, &mut words);
         for word in &words {
             let word = word.to_ascii_lowercase();
-            for control in ["grant", "exclu", "switch", "autonomous", "opt_in", "steering"] {
+            for control in [
+                "grant",
+                "exclu",
+                "switch",
+                "autonomous",
+                "opt_in",
+                "steering",
+            ] {
                 assert!(
                     !word.contains(control),
                     "{} declares `{word}`",
