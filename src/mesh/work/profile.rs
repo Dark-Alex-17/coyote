@@ -934,8 +934,12 @@ impl Error for ProfileError {}
 mod tests {
     use super::*;
     use crate::config::mesh_config::ParamType as ConfigType;
-    use crate::mesh::test_support::TempDir;
+    use crate::mesh::card::{RequesterCard, work_view};
+    use crate::mesh::test_support::{TempDir, t_epoch};
     use crate::mesh::trust::parse_hash;
+    use crate::mesh::work::card::WorkOffer;
+    use crate::mesh::work::constants::WORK_PROFILES_MAX;
+    use crate::mesh::work::grant::{Acceptance, BudgetOverrides, ProfileScope, WorkGrant};
     use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
     use indexmap::IndexMap;
     use serde_json::json;
@@ -2297,6 +2301,81 @@ mod tests {
                 serde_json::from_value::<ProfileDescriptor>(wire).unwrap(),
                 descriptor
             );
+        }
+    }
+
+    /// What a peer reads from the `work` field the card serves for `profiles` to the
+    /// holder of an `all` grant.
+    fn served_offer(profiles: Vec<CompiledProfile>) -> WorkOffer {
+        let set = ProfileSet { profiles };
+        let grant = WorkGrant::new(
+            ProfileScope::All,
+            BudgetOverrides::default(),
+            None,
+            None,
+            t_epoch(1),
+        );
+        let view = work_view(
+            RequesterCard {
+                caps: Vec::new(),
+                extra_fields: Vec::new(),
+            },
+            Acceptance::Accept(grant),
+            &set.descriptors(),
+        );
+        let (_, work) = view
+            .extra_fields
+            .into_iter()
+            .find(|(key, _)| key == "work")
+            .expect("an accepted requester is served the work field");
+        WorkOffer::from_value(&work).expect("the served field reads back")
+    }
+
+    fn enforced(compiled: &CompiledProfile) -> Vec<ParamDescriptor> {
+        compiled
+            .params()
+            .iter()
+            .map(|schema| schema.descriptor.clone())
+            .collect()
+    }
+
+    #[test]
+    fn the_served_work_field_reads_back_as_the_schema_the_validator_enforces() {
+        let shapes = every_param_shape();
+        for (config, in_command) in &shapes {
+            let compiled = compile_shape(config, *in_command);
+            let expected = enforced(&compiled);
+            let offer = served_offer(vec![compiled]);
+            assert_eq!(
+                offer.profiles[0].params.as_ref(),
+                Some(&expected),
+                "{config:?} in_command={in_command}"
+            );
+        }
+
+        let mut values = Values(0x51_7cc1_b727_220a);
+        for _ in 0..50 {
+            let count = 1 + (values.next() % WORK_PROFILES_MAX as u64) as usize;
+            let profiles: Vec<CompiledProfile> = (0..count)
+                .map(|at| {
+                    let (config, in_command) =
+                        &shapes[(values.next() % shapes.len() as u64) as usize];
+                    CompiledProfile {
+                        name: format!("p{at}"),
+                        ..compile_shape(config, *in_command)
+                    }
+                })
+                .collect();
+            let expected: Vec<(String, Vec<ParamDescriptor>)> = profiles
+                .iter()
+                .map(|compiled| (compiled.name.clone(), enforced(compiled)))
+                .collect();
+            let offer = served_offer(profiles);
+            assert_eq!(offer.profiles.len(), expected.len());
+            for (read, (name, params)) in offer.profiles.iter().zip(&expected) {
+                assert_eq!(&read.name, name);
+                assert_eq!(read.params.as_ref(), Some(params), "{name}");
+            }
         }
     }
 

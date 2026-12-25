@@ -146,13 +146,14 @@ pub(super) fn named_send_error(err: &SendError, naming: &Naming, identity: Optio
 /// The free text the peer wrote (`session`, `user`, `objective`, `about`, `repo`,
 /// `todo.goal`) reaches the model as one fenced `text` block under the peer's short
 /// marker, one labelled line per field the card carries, or null when it carries none;
-/// the display name, `caps` and the numbers are identifiers and stay bare. A whole short
-/// marker fits inside a display name, and most of one inside a cap, but a bare
-/// identifier is a JSON string value and never opens a line in the serialised result, so
-/// it cannot close the fence or open another; the tests pin that with a same-peer marker
-/// in each. The two advertised names never get a bare key of their own and read
-/// `advertised session:` and `advertised user:` inside the block: `session` and `user`
-/// on a row are always your own words.
+/// the display name, `caps`, the profile names, param names and allowed values in the
+/// `work` offer, and the numbers are identifiers and stay bare. A whole short marker
+/// fits inside a display name or a `work` name or value, and most of one inside a cap,
+/// but a bare identifier is a JSON string value and never opens a line in the serialised
+/// result, so it cannot close the fence or open another; the tests pin that with a
+/// same-peer marker in each. The two advertised names never get a bare key of their own
+/// and read `advertised session:` and `advertised user:` inside the block: `session`
+/// and `user` on a row are always your own words.
 ///
 /// The card carries two instants as Unix seconds, when its state began and when it was
 /// served; they reach the model as ages against `now_unix`, as `state.since_secs_ago` and
@@ -199,6 +200,7 @@ pub(super) fn card_value(card: &StatusCard, destination: &str, now_unix: u64) ->
             "total": todo.total,
         })),
         "caps": card.caps,
+        "work": card.work.as_ref().map(|work| &work.profiles),
         "age_secs": card.snapshot_age_secs,
         "served_secs_ago": ago(card.served_at_secs),
         "text": text,
