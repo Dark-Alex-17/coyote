@@ -4,6 +4,8 @@ pub(crate) const MULTI_SEGMENT_BYTES: usize =
     rns_transport::resource::MAX_EFFICIENT_SIZE + 512 * 1024;
 
 #[cfg(unix)]
+pub(crate) mod envoy_model;
+#[cfg(unix)]
 pub(crate) mod network;
 
 #[cfg(unix)]

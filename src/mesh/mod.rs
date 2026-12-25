@@ -330,8 +330,20 @@ mod tests {
             (knock_tag, never),
         ];
         let mut hits = Vec::new();
+        let (_, shared_steering_files) = steering_scan_files();
         for path in &sources {
-            for (index, line) in fs::read_to_string(path).unwrap().lines().enumerate() {
+            // A steering file shared with the rest of the program is held to this at its
+            // production code only: its tests may name the program's own config directory.
+            let lines: Vec<String> = if shared_steering_files.contains(path) {
+                production_code(path)
+            } else {
+                fs::read_to_string(path)
+                    .unwrap()
+                    .lines()
+                    .map(str::to_string)
+                    .collect()
+            };
+            for (index, line) in lines.iter().enumerate() {
                 for (needle, allowed) in &identifiers {
                     if line.contains(needle) && !allowed(line) {
                         hits.push(format!(
@@ -531,8 +543,8 @@ mod tests {
     /// Words a log line may not interpolate or pass as an argument. The list mirrors
     /// the log rule: "a peer's message content or title, its `fields`, a knock introduction,
     /// an envoy question or answer, a status card or any text of one, nor the human's brief,
-    /// objective or session name".
-    const UNLOGGABLE_WORDS: [&str; 17] = [
+    /// objective or session name". A steer's `proposal` is a peer's message content.
+    const UNLOGGABLE_WORDS: [&str; 18] = [
         "content",
         "body",
         "brief",
@@ -550,6 +562,7 @@ mod tests {
         "reply_text",
         "alias",
         "person_name",
+        "proposal",
     ];
     /// Identifiers that carry a full identity or destination hash; each must be inside
     /// `short(` where it is logged.
@@ -587,10 +600,24 @@ mod tests {
     /// Files the scan reads selectively: a file listed here is scanned only at the log
     /// invocations whose string literal mentions one of its markers, so a shared file's
     /// unrelated sinks are not swept in. The `.mesh` REPL completion file under repl/mesh
-    /// hosts the completion helpers among sinks the redaction rule does not govern.
+    /// hosts the completion helpers among sinks the redaction rule does not govern, and
+    /// the steering code outside src/mesh lives in files shared with the rest of a turn.
+    /// In those four steering files only log invocations whose literal says `steer` or
+    /// `Steer` are read, so a proposal logged under a literal without that word is not
+    /// caught there.
     fn literal_filtered_sources() -> Vec<(PathBuf, &'static [&'static str])> {
         let completion_file = Path::new("repl").join("mesh").join("completion.rs");
-        vec![(completion_file, &[".mesh", "mesh_completion"])]
+        let steering: &'static [&'static str] = &["steer", "Steer"];
+        vec![
+            (completion_file, &[".mesh", "mesh_completion"]),
+            (
+                Path::new("config").join(format!("{}.rs", needles::REQUEST_CTX[1])),
+                steering,
+            ),
+            (Path::new("config").join("input.rs"), steering),
+            (Path::new("function").join("mod.rs"), steering),
+            (Path::new("turn").join("driver.rs"), steering),
+        ]
     }
 
     /// The literal-filter markers of `path`, if it is a literal-filtered file.
@@ -653,6 +680,24 @@ mod tests {
         split_literals(invocation)
             .iter()
             .any(|(_, literal)| markers.iter().any(|marker| literal.contains(marker)))
+    }
+
+    /// How many log invocations of `lines`, read as `path`'s production code, the scan
+    /// reads, and each redaction violation among them as `path:line: violation`.
+    fn redaction_hits(path: &Path, lines: &[String]) -> (usize, Vec<String>) {
+        let invocations: Vec<(usize, String)> = log_invocations(lines)
+            .into_iter()
+            .filter(|(_, invocation)| in_scan(path, invocation))
+            .collect();
+        let hits = invocations
+            .iter()
+            .flat_map(|(line, invocation)| {
+                redaction_violations(invocation)
+                    .into_iter()
+                    .map(move |violation| format!("{}:{line}: {violation}", path.display()))
+            })
+            .collect();
+        (invocations.len(), hits)
     }
 
     /// Every log macro invocation in `lines` as (1-based line, text from the macro name to
@@ -1146,25 +1191,19 @@ mod tests {
     fn mesh_log_lines_never_carry_peer_text_or_a_full_hash() {
         let sources = redaction_scan_sources();
         let repl_mesh = repl_mesh_sources();
+        let (completion_file, _) = literal_filtered_sources().remove(0);
         let mut hits = Vec::new();
         let mut repl_invocations = 0;
         let mut completion_file_invocations = 0;
         for path in &sources {
-            let invocations: Vec<(usize, String)> = log_invocations(&production_code(path))
-                .into_iter()
-                .filter(|(_, invocation)| in_scan(path, invocation))
-                .collect();
+            let (invocations, path_hits) = redaction_hits(path, &production_code(path));
             if repl_mesh.contains(path) {
-                repl_invocations += invocations.len();
+                repl_invocations += invocations;
             }
-            if literal_markers(path).is_some() {
-                completion_file_invocations = invocations.len();
+            if path.ends_with(&completion_file) {
+                completion_file_invocations = invocations;
             }
-            for (line, invocation) in invocations {
-                for violation in redaction_violations(&invocation) {
-                    hits.push(format!("{}:{line}: {violation}", path.display()));
-                }
-            }
+            hits.extend(path_hits);
         }
         assert!(
             repl_invocations > 0,
@@ -1189,6 +1228,102 @@ mod tests {
             Vec::<String>::new(),
             "log lines violating the redaction rule"
         );
+    }
+
+    /// The steering files the redaction scan reads: one under src/mesh/steering, and the
+    /// four steering files outside src/mesh it reads at their steering log lines.
+    fn steering_scan_files() -> (PathBuf, Vec<PathBuf>) {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let inside = src.join("mesh").join("steering").join("eligibility.rs");
+        let outside = literal_filtered_sources()
+            .into_iter()
+            .skip(1)
+            .map(|(suffix, _)| src.join(suffix))
+            .collect();
+        (inside, outside)
+    }
+
+    #[test]
+    fn the_redaction_scan_reads_the_steering_code_inside_and_outside_src_mesh() {
+        let sources = redaction_scan_sources();
+        let (inside, outside) = steering_scan_files();
+        assert_eq!(outside.len(), 4);
+        for path in outside.iter().chain([&inside]) {
+            assert!(sources.contains(path), "{} is not scanned", path.display());
+        }
+        for path in &outside {
+            assert_eq!(literal_markers(path), Some(&["steer", "Steer"][..]));
+        }
+    }
+
+    /// The steering log line a mutation plants: the proposal a peer wrote, interpolated.
+    const PLANTED_STEER_LINE: &str =
+        "\nfn planted(proposal: &str) {\n    debug!(\"steer filed: {proposal}\");\n}\n";
+
+    #[test]
+    fn a_steering_log_line_carrying_proposal_text_fails_the_scan_in_each_steering_file() {
+        let (inside, outside) = steering_scan_files();
+        for path in outside.iter().chain([&inside]) {
+            let real = fs::read_to_string(path).unwrap();
+            let (_, clean) = redaction_hits(path, &production_lines(&real));
+            assert_eq!(clean, Vec::<String>::new(), "{}", path.display());
+
+            let planted = format!("{real}{PLANTED_STEER_LINE}");
+            let (_, hits) = redaction_hits(path, &production_lines(&planted));
+            let line = planted.lines().count() - 1;
+            assert_eq!(
+                hits,
+                [format!(
+                    "{}:{line}: interpolates `{{proposal}}`",
+                    path.display()
+                )],
+                "{}",
+                path.display()
+            );
+        }
+    }
+
+    /// The steering grant and exclusions in the trust file, and the session's switch,
+    /// exclusions and autonomous-turn setting, are written only by the owner's `.mesh
+    /// steering` commands and the one session writer they call, so neither a model tool
+    /// nor a peer request path reaches them.
+    #[test]
+    fn the_steering_controls_have_no_writer_outside_the_owner_s_steering_commands() {
+        let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
+        let commands = "repl/mesh/steering.rs";
+        let session_writer = format!("config/{}.rs", needles::REQUEST_CTX[1]);
+        let writers: [(&str, &str); 6] = [
+            (".grant_steering(", commands),
+            (".revoke_steering(", commands),
+            (".exclude_destination(", commands),
+            (".include_destination(", commands),
+            (".update_session_steering(", commands),
+            (".set_steering(", &session_writer),
+        ];
+        let mut found = Vec::new();
+        for path in source_scan::rust_files(&[&src]) {
+            if source_scan::is_test_file(&path) {
+                continue;
+            }
+            let code = production_code(&path).join("\n");
+            let relative = path
+                .strip_prefix(&src)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            for (call, _) in writers {
+                if code.contains(call) {
+                    found.push((call, relative.clone()));
+                }
+            }
+        }
+        found.sort();
+        let mut expected: Vec<(&str, String)> = writers
+            .iter()
+            .map(|(call, file)| (*call, file.to_string()))
+            .collect();
+        expected.sort();
+        assert_eq!(found, expected);
     }
 
     /// A send a peer refused or met with silence is logged without the `<user> /

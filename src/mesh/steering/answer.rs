@@ -130,9 +130,7 @@ mod tests {
     mod live {
         use super::*;
         use crate::client::{Model, ModelData};
-        use crate::config::{
-            Agent, AgentConfig, AppState, RequestContext, RoleLike, WorkingMode, create_test_ctx,
-        };
+        use crate::config::{Agent, AgentConfig, RoleLike, WorkingMode, create_test_ctx};
         use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
         use crate::hooks::HookEvent;
@@ -236,15 +234,28 @@ mod tests {
             Model::from_config("openai", &[data]).remove(0)
         }
 
+        /// A REPL context on `app` with a silent UI. A macro, because the mesh module
+        /// names no REPL context type, so the context's type is only ever inferred.
+        macro_rules! repl_ctx {
+            ($app:expr) => {{
+                let mut ctx = create_test_ctx();
+                ctx.app = Arc::clone($app);
+                ctx.working_mode = WorkingMode::Repl;
+                ctx.ui = Arc::new(SilentSink);
+                ctx
+            }};
+        }
+
         /// A REPL context on `app` whose model calls functions and whose catalogue
         /// declares the mesh tools, so the open steers are its model's to answer.
-        fn steering_ctx(app: &Arc<AppState>) -> RequestContext {
-            let mut ctx = RequestContext::new(Arc::clone(app), WorkingMode::Repl);
-            ctx.ui = Arc::new(SilentSink);
-            ctx.model = function_calling_model();
-            ctx.tool_scope.functions.append_mesh_functions();
-            assert!(ctx.steering_capable());
-            ctx
+        macro_rules! steering_ctx {
+            ($app:expr) => {{
+                let mut ctx = repl_ctx!($app);
+                ctx.model = function_calling_model();
+                ctx.tool_scope.functions.append_mesh_functions();
+                assert!(ctx.steering_capable());
+                ctx
+            }};
         }
 
         fn answer_call(stub: &PeerStub, id: &str) -> ToolCall {
@@ -273,7 +284,7 @@ mod tests {
             let slot = Arc::clone(&app.mesh);
             let (stub, started) = steering_peer(&slot, "steer-answer-dispatch").await;
             let hooks = RecordingHookSink::attach(&slot.hooks());
-            let mut ctx = steering_ctx(&app);
+            let mut ctx = steering_ctx!(&app);
             assert!(!ctx.tool_scope.functions.contains(&name()));
             let store = slot.inbound_store().unwrap();
             let now = SystemTime::now();
@@ -329,16 +340,16 @@ mod tests {
                 assert!(format!("{err:#}").contains("Unexpected call"), "{err:#}");
             };
 
-            let mut ctx = steering_ctx(&app);
+            let mut ctx = steering_ctx!(&app);
             refused(answer_call(&stub, "s1").eval(&mut ctx).await.unwrap_err());
 
             let store = slot.inbound_store().unwrap();
             let now = SystemTime::now();
             store.upsert(steer(&stub, "s1", now), now).unwrap();
             hooks.drain();
-            let mut in_node = steering_ctx(&app);
+            let mut in_node = steering_ctx!(&app);
             in_node.in_graph_llm_node = true;
-            let mut branch = steering_ctx(&app);
+            let mut branch = steering_ctx!(&app);
             branch.forked_branch = true;
             let mut not_capable = create_test_ctx();
             not_capable.app = Arc::clone(&app);
@@ -367,8 +378,7 @@ mod tests {
             agent.set_model(function_calling_model());
             agent.functions_mut().append_mesh_functions();
             assert!(!agent.functions().contains(&name()));
-            let mut ctx = RequestContext::new(Arc::clone(&app), WorkingMode::Repl);
-            ctx.ui = Arc::new(SilentSink);
+            let mut ctx = repl_ctx!(&app);
             ctx.agent = Some(agent);
             assert!(ctx.steering_capable());
             let store = slot.inbound_store().unwrap();

@@ -3124,8 +3124,9 @@ fn wiki_documents_the_wait_tools() {
     let lead = "`job__wait` answers with a `status`";
     let statuses = flat(&paragraph("Background-Jobs.md", &tools, lead));
     for needle in [
-        "`ready`, `timeout`, `interrupted`, `pending`, `user_message` or `none`",
+        "`ready`, `timeout`, `interrupted`, `pending`, `user_message`, `steer` or `none`",
         "an `outcome` of `success` or `failed`",
+        "When a steer from another session arrives while the wait runs, `job__wait` and `job__collect` return early with `{\"status\":\"steer\"}` instead: the steer is in that tool round's notifications, and the jobs keep running.",
     ] {
         assert!(
             statuses.contains(needle),
@@ -3140,8 +3141,9 @@ fn wiki_documents_the_wait_tools() {
     }
     assert!(
         handle_wait.contains("\"status\": wake.status()")
-            && wake_status_source().contains("Wake::UserMessage => \"user_message\""),
-        "handle_wait no longer returns status \"user_message\" through Wake::status"
+            && wake_status_source().contains("Wake::UserMessage => \"user_message\"")
+            && wake_status_source().contains("Wake::Steer => \"steer\""),
+        "handle_wait no longer returns status \"user_message\" and \"steer\" through Wake::status"
     );
     for outcome in ["success", "failed"] {
         assert!(
@@ -3303,9 +3305,10 @@ fn wiki_documents_the_wait_tools() {
     let agent_lead = "`agent__wait` answers with a `status`";
     let agent_statuses = flat(&paragraph("Agents.md", &agents, agent_lead));
     for needle in [
-        "`ready`, `timeout`, `interrupted`, `pending`, `user_message` or `none`",
+        "`ready`, `timeout`, `interrupted`, `pending`, `user_message`, `steer` or `none`",
         "an `outcome` of `success`, `failed`, or `finished`",
         "(Background-Jobs#the-six-tools)",
+        "When a steer from another session arrives while the wait runs, `agent__wait` and `agent__collect` return early with `{\"status\":\"steer\"}` instead: the steer is in that tool round's notifications, and the agents keep running.",
     ] {
         assert!(
             agent_statuses.contains(needle),
@@ -3320,8 +3323,9 @@ fn wiki_documents_the_wait_tools() {
     }
     assert!(
         agent_wait.contains("\"status\": wake.status()")
-            && wake_status_source().contains("Wake::UserMessage => \"user_message\""),
-        "agents.rs handle_wait no longer returns status \"user_message\" through Wake::status"
+            && wake_status_source().contains("Wake::UserMessage => \"user_message\"")
+            && wake_status_source().contains("Wake::Steer => \"steer\""),
+        "agents.rs handle_wait no longer returns status \"user_message\" and \"steer\" through Wake::status"
     );
     for outcome in [
         "=> \"success\"",

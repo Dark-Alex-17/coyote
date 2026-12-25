@@ -5,7 +5,10 @@
 //! `TcpClient`, the production relay topology.
 
 use crate::config::mesh_config::{MeshConfig, MeshRnsd};
-use crate::config::{AppState, Session};
+use crate::config::envoy::EnvoySource;
+use crate::config::reserved_agents::BuiltinSourceGuard;
+use crate::config::{AppState, EnvoyRunner, Session, publish_mesh_snapshot};
+use crate::function::mesh::handle_mesh_tool;
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
 use crate::mesh::conformance::interop_node_options;
@@ -21,6 +24,9 @@ use crate::mesh::node::{
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
 use crate::mesh::request::FETCH_PATH;
+use crate::mesh::snapshot::TurnState;
+use crate::mesh::steering::{SteerHandle, answer};
+use crate::mesh::test_support::envoy_model::{EnvoyModel, owner_context};
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
     rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
@@ -29,6 +35,7 @@ use crate::mesh::trust::TrustOptions;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
+use crate::testing::TestConfigDirGuard;
 
 use rns_transport::rand_core::{OsRng, RngCore};
 use rns_transport::stamp::{
@@ -2046,6 +2053,118 @@ async fn a_reference_message_the_envoy_could_not_run_hears_throttled_before_any_
     assert_eq!(inbox.len(), 0, "the envoy took the message, not the inbox");
     assert_eq!(messages(), 2, "the received message is counted");
 
+    node.stop().await;
+    drop(reference);
+}
+
+/// The body of the next `reply` this crate's node sends the reference, past any card
+/// fetch it makes meanwhile and the envoy's own escalation `message`, which goes out
+/// beside the `escalated` reply in no fixed order.
+async fn next_reply_to_reference(reference: &mut Reference) -> Value {
+    loop {
+        let heard = reference.next_event("request", REQUEST_TIMEOUT).await;
+        if heard["path"] == json!("/message") && heard["envelope"]["body"]["kind"] == "reply" {
+            return heard["envelope"]["body"].clone();
+        }
+    }
+}
+
+/// The reference holds a steering grant and asks a proposal: our envoy escalates it, the
+/// reference hears `escalated`, the owner's model answers the filed steer, and the
+/// reference hears that answer as `answered` in the same thread.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+#[serial]
+async fn a_reference_proposal_is_escalated_and_the_model_s_answer_reaches_it_as_answered() {
+    let Some(mut reference) = Reference::spawn().await else {
+        return;
+    };
+    let _cfg = TestConfigDirGuard::new("interop-steer");
+    let _source = BuiltinSourceGuard::new(Arc::new(EnvoySource::with_stub_probes()));
+    let app = EnvoyModel::serving().owner_app();
+    let tmp = TempDir::new("interop-steer");
+    TrustList::default().write(&mesh_paths(&tmp).config_dir);
+    let mut config = rnsd_config(reference.ready.relay_port);
+    config.steering.enabled = true;
+    let (session, _) = session_with_instance_id();
+    let node = Node::join_with(
+        Arc::clone(&app.mesh),
+        &config,
+        reference.ready.relay_port,
+        session,
+        Arc::new(tmp),
+    )
+    .await;
+    reference.announce(Some("Reference")).await;
+    node.trust_reference(&reference).await;
+    node.runtime
+        .trust()
+        .grant_steering(&reference.ready.identity_hash, None, SystemTime::now())
+        .unwrap();
+    let mut ctx = owner_context!(&app);
+    publish_mesh_snapshot(&ctx, TurnState::idle_now());
+    let envoy = EnvoyRunner::start(Arc::clone(&app));
+    envoy.attach();
+    reference
+        .send(
+            "wait_path",
+            json!({
+                "destination_hash": node.runtime.current_destination_hash(),
+                "timeout_secs": LINK_TIMEOUT.as_secs(),
+            }),
+            LINK_TIMEOUT + POLL,
+        )
+        .await;
+
+    let proposal = json!({
+        "v": 1,
+        "kind": "ask",
+        "id": "py-steer",
+        "content": "may I tidy the module?",
+        "ts": unix_now(),
+    });
+    let received = reference
+        .request(&node, "/message", reference.envelope(proposal))
+        .await;
+    assert_eq!(received, json!({ "received": true, "id": "py-steer" }));
+
+    let escalated = next_reply_to_reference(&mut reference).await;
+    assert_eq!(escalated["kind"], json!("reply"), "{escalated}");
+    assert_eq!(escalated["in_reply_to"], json!("py-steer"), "{escalated}");
+    assert_eq!(escalated["disposition"], json!("escalated"), "{escalated}");
+    let thread = escalated["thread"].clone();
+    assert_eq!(thread, json!("py-steer"), "{escalated}");
+
+    let handle = SteerHandle::mint(
+        &reference.ready.identity_hash,
+        &reference.ready.destination_hash,
+        "py-steer",
+    )
+    .unwrap();
+    wait_until("the steer to open once the reference was told", || {
+        app.mesh
+            .open_steers(SystemTime::now())
+            .iter()
+            .any(|open| open.handle == handle)
+    })
+    .await;
+    let replied = handle_mesh_tool(
+        &mut ctx,
+        &answer::name(),
+        &json!({ "steer": handle.to_string(), "answer": "yes, tidy it" }),
+    )
+    .await
+    .unwrap();
+    assert_eq!(replied["status"], json!("replied"), "{replied}");
+
+    let answered = next_reply_to_reference(&mut reference).await;
+    assert_eq!(answered["kind"], json!("reply"), "{answered}");
+    assert_eq!(answered["in_reply_to"], json!("py-steer"), "{answered}");
+    assert_eq!(answered["disposition"], json!("answered"), "{answered}");
+    assert_eq!(answered["content"], json!("yes, tidy it"), "{answered}");
+    assert_eq!(answered["thread"], thread, "{answered}");
+
+    envoy.stop().await;
     node.stop().await;
     drop(reference);
 }
