@@ -16,12 +16,14 @@ use crate::mesh::work::fields::{
     AcceptedFields, CancelNotice, FailureReason, FieldsRefusal, TaskFields, is_expired,
 };
 use crate::mesh::work::grant::{Acceptance, WorkGrant, work_acceptance};
-use crate::mesh::work::isolation::{Isolation, IsolationKind};
+use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey};
 use crate::mesh::work::profile::{CompiledProfile, ProfileSet};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
 use crate::mesh::work::sessions::{Evicted, OpenedSession, WorkSessions};
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState, TerminalOutcome};
+use crate::utils::fs::create_private_dir_all;
 
+use anyhow::Context;
 use log::{debug, warn};
 use rns_transport::hash::AddressHash;
 use serde_json::Value;
@@ -232,18 +234,19 @@ impl<R: BoxRuntime> WorkIntake<R> {
         received_at: SystemTime,
         now: u64,
     ) -> Option<Followup> {
-        let opened = self.open_session(envelope, kind, received_at);
+        let placed = self
+            .open_session(envelope, kind, received_at)
+            .and_then(|opened| {
+                let isolation = self.place(&opened.key, kind)?;
+                Ok((opened, isolation))
+            });
         let mut queue = self.queue();
-        let opened = match opened {
-            Ok(opened) => opened,
+        let (opened, isolation) = match placed {
+            Ok(placed) => placed,
             Err(err) => {
                 warn!("Work task {task} could not open its session: {err:#}");
                 return finish_failed(&mut queue, task, now);
             }
-        };
-        let isolation = match kind {
-            IsolationKind::Box => Isolation::Box(opened.key.box_name()),
-            IsolationKind::Local => Isolation::Local(opened.key.state_dir(&self.cache_dir)),
         };
         let accept = TaskEvent::Accept {
             session: opened.flag,
@@ -294,9 +297,30 @@ impl<R: BoxRuntime> WorkIntake<R> {
         Ok(opened)
     }
 
+    /// A host session's local state dir is made here, before the task is accepted, so a
+    /// run never starts without it.
+    fn place(&self, key: &WorkSessionKey, kind: IsolationKind) -> anyhow::Result<Isolation> {
+        match kind {
+            IsolationKind::Box => Ok(Isolation::Box(key.box_name())),
+            IsolationKind::Local => {
+                let dir = key.state_dir(&self.cache_dir);
+                create_private_dir_all(&dir).with_context(|| {
+                    format!("session {} has no local state dir", key.session_name())
+                })?;
+                Ok(Isolation::Local(dir))
+            }
+        }
+    }
+
     fn remove_boxes(&self, evicted: &[Evicted]) -> anyhow::Result<()> {
         for Evicted { box_name } in evicted {
-            self.boxes.remove(&Isolation::Box(box_name.clone()))?;
+            if let Err(err) = self.boxes.remove(&Isolation::Box(box_name.clone())) {
+                warn!(
+                    "Work session box {} could not be removed, so the sessions index keeps it: {err:#}",
+                    box_name.as_str()
+                );
+                return Err(err);
+            }
         }
         Ok(())
     }
@@ -431,6 +455,7 @@ mod tests {
     use crate::mesh::test_support::{TestNode, t_epoch};
     use crate::mesh::work::constants::{
         WORK_HELD_MAX, WORK_HELD_MAX_PER_IDENTITY, WORK_RETRY_AFTER_CAPACITY,
+        WORK_SESSION_MAX_PER_IDENTITY,
     };
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::grant::BudgetOverrides;
@@ -600,21 +625,60 @@ mod tests {
     /// A session on another thread of the requester, last used 31 days ago and so past
     /// the 30 day ttl. Returns its box name.
     fn expired_session(fixture: &WorkerFixture) -> String {
+        seed_sessions(
+            fixture,
+            &[("th0old01".into(), WORK_NOW - 31 * SECS_PER_DAY)],
+        )
+        .pop()
+        .unwrap()
+    }
+
+    /// The requester at its session bound, every session boxed, on a thread of its own and
+    /// inside the ttl, the least recently used first. Returns their box names in that order.
+    fn seed_full_identity(fixture: &WorkerFixture) -> Vec<String> {
+        let threads: Vec<_> = (0..WORK_SESSION_MAX_PER_IDENTITY as u64)
+            .map(|n| (format!("th{n:04}ful"), WORK_NOW - SECS_PER_DAY + n))
+            .collect();
+        seed_sessions(fixture, &threads)
+    }
+
+    fn seed_sessions(fixture: &WorkerFixture, threads: &[(String, u64)]) -> Vec<String> {
         let ttl = Duration::from_secs(fixture.config().session_ttl_days * SECS_PER_DAY);
         let mut sessions = WorkSessions::load(&fixture.cache_dir(), ttl).unwrap();
-        let opened = sessions.resume_or_fresh(
+        let names = threads
+            .iter()
+            .map(|(thread, at)| {
+                let opened = sessions.resume_or_fresh(
+                    &parse_hash(&fixture.requester.identity).unwrap(),
+                    &parse_hash(&fixture.requester.destination).unwrap(),
+                    thread,
+                    IsolationKind::Box,
+                    t_epoch(*at),
+                );
+                assert!(opened.evicted.is_empty());
+                opened.key.box_name().as_str().to_string()
+            })
+            .collect();
+        sessions.save().unwrap();
+        names
+    }
+
+    fn session_key(fixture: &WorkerFixture, thread: &str, kind: IsolationKind) -> WorkSessionKey {
+        WorkSessionKey::new(
             &parse_hash(&fixture.requester.identity).unwrap(),
             &parse_hash(&fixture.requester.destination).unwrap(),
-            "th0old01",
-            IsolationKind::Box,
-            t_epoch(WORK_NOW - 31 * SECS_PER_DAY),
-        );
-        sessions.save().unwrap();
-        opened.key.box_name().as_str().to_string()
+            thread,
+            kind,
+        )
     }
 
     fn sessions_index(fixture: &WorkerFixture) -> String {
         fs::read_to_string(work_sessions_path(&fixture.cache_dir())).unwrap()
+    }
+
+    fn indexed_sessions(fixture: &WorkerFixture) -> usize {
+        let index: Value = serde_json::from_str(&sessions_index(fixture)).unwrap();
+        index["sessions"].as_array().unwrap().len()
     }
 
     #[test]
@@ -997,6 +1061,85 @@ mod tests {
         assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
         assert_eq!(*removals.seen.lock().unwrap(), vec![(old.clone(), true)]);
         assert!(sessions_index(&fixture).contains(&old));
+    }
+
+    #[test]
+    fn a_session_past_the_requester_bound_removes_the_least_recent_box_before_the_save() {
+        let fixture = fixture();
+        let held = seed_full_identity(&fixture);
+        let removals = Arc::new(Removals::default());
+        let intake = intake_with(&fixture, Arc::clone(&removals));
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+        assert_eq!(
+            *removals.seen.lock().unwrap(),
+            vec![(held[0].clone(), true)]
+        );
+        let index = sessions_index(&fixture);
+        assert!(!index.contains(&held[0]));
+        assert!(held[1..].iter().all(|name| index.contains(name)));
+        assert_eq!(indexed_sessions(&fixture), WORK_SESSION_MAX_PER_IDENTITY);
+    }
+
+    #[test]
+    fn a_least_recent_box_that_cannot_be_removed_fails_the_task_and_stays_in_the_index() {
+        let fixture = fixture();
+        let held = seed_full_identity(&fixture);
+        let removals = Arc::new(Removals {
+            fail: true,
+            ..Removals::default()
+        });
+        let intake = intake_with(&fixture, Arc::clone(&removals));
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
+        assert_eq!(
+            *removals.seen.lock().unwrap(),
+            vec![(held[0].clone(), true)]
+        );
+        assert!(sessions_index(&fixture).contains(&held[0]));
+        assert_eq!(indexed_sessions(&fixture), WORK_SESSION_MAX_PER_IDENTITY);
+    }
+
+    #[test]
+    fn a_host_task_is_accepted_with_its_local_state_dir_made() {
+        let fixture = fixture();
+        let task = fixture.task(&fixture.requester, TASK, json!({"profile": HOST_PROFILE}));
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let key = session_key(&fixture, TASK, IsolationKind::Local);
+        let dir = key.state_dir(&fixture.cache_dir());
+        assert!(dir.is_dir(), "{}", dir.display());
+        let leaf = dir.file_name().unwrap().to_str().unwrap();
+        assert_eq!(key.session_name(), format!("w-{leaf}"));
+    }
+
+    #[test]
+    fn a_boxed_task_makes_no_local_state_dir() {
+        let fixture = fixture();
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let state =
+            session_key(&fixture, TASK, IsolationKind::Local).state_dir(&fixture.cache_dir());
+        assert!(!state.parent().unwrap().exists());
+    }
+
+    #[test]
+    fn a_local_state_dir_that_cannot_be_made_fails_the_task_before_it_is_accepted() {
+        let fixture = fixture();
+        let state =
+            session_key(&fixture, TASK, IsolationKind::Local).state_dir(&fixture.cache_dir());
+        let blocker = state.parent().unwrap();
+        fs::create_dir_all(blocker.parent().unwrap()).unwrap();
+        fs::write(blocker, "").unwrap();
+
+        let task = fixture.task(&fixture.requester, TASK, json!({"profile": HOST_PROFILE}));
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
+        assert!(!state.exists());
     }
 
     #[test]
