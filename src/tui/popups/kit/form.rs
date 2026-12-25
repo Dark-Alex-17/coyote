@@ -32,7 +32,7 @@ const OK: &str = "✓ ";
 const WARN: &str = "⚠ ";
 const THUMB: &str = "┃";
 const RULE: &str = "┄"; // debris-exempt: the glyph draws the rule over a box's notes
-/// The widest a form asked in a box grows, as wide as the other forms' boxes.
+/// The widest a form asked in a box grows, as wide as the rags and client-add forms.
 const FORM_WIDTH: u16 = 76;
 /// The columns a label takes in a form asked in a box, before its well.
 const WELL_LABEL_WIDTH: u16 = 10;
