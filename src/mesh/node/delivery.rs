@@ -668,11 +668,13 @@ impl HumanReply {
 }
 
 /// What became of a refused message, for the REPL line: refused on its link before the
-/// acknowledgement with nothing filed, or filed in the inbox after arriving by `via`.
+/// acknowledgement with nothing filed, filed in the inbox after arriving by `via`, or a
+/// task arriving by `via` that the work queue answered with a refusal.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum RefusalPath {
     Link,
     Filed(PeerVia),
+    Task(PeerVia),
 }
 
 /// The REPL lines for one refusal of `reason` from `who`, as `note_refusal` folds it:
@@ -716,8 +718,43 @@ pub(super) fn fold_report_lines(who: &str, reports: &[(RefusalReason, u32)]) -> 
 }
 
 fn refusal_phrase(reason: RefusalReason, path: RefusalPath) -> &'static str {
-    use RefusalPath::{Filed, Link};
+    use PeerVia::{Direct, StoreAndForward};
+    use RefusalPath::{Filed, Link, Task};
     match (reason, path) {
+        (RefusalReason::WorkQueueFull, Task(StoreAndForward)) => {
+            "a task was refused, the work queue is full; arrived store-and-forward, the sender is told once per window"
+        }
+        (RefusalReason::WorkQueueFull, Task(Direct)) => {
+            "a task was refused, the work queue is full; the sender is told by reply"
+        }
+        (RefusalReason::NoProfile, Task(StoreAndForward)) => {
+            "a task named a profile it may not use; arrived store-and-forward, the sender is told once per window"
+        }
+        (RefusalReason::NoProfile, Task(Direct)) => {
+            "a task named a profile it may not use; the sender is told by reply"
+        }
+        (RefusalReason::InvalidParams, Task(StoreAndForward)) => {
+            "a task sent parameters the profile does not accept; arrived store-and-forward, the sender is told once per window"
+        }
+        (RefusalReason::InvalidParams, Task(Direct)) => {
+            "a task sent parameters the profile does not accept; the sender is told by reply"
+        }
+        (RefusalReason::TokenCeiling, Task(StoreAndForward)) => {
+            "a task was refused, over its daily token ceiling; arrived store-and-forward, the sender is told once per window"
+        }
+        (RefusalReason::TokenCeiling, Task(Direct)) => {
+            "a task was refused, over its daily token ceiling; the sender is told by reply"
+        }
+        (RefusalReason::CostCeiling, Task(StoreAndForward)) => {
+            "a task was refused, over its daily cost ceiling; arrived store-and-forward, the sender is told once per window"
+        }
+        (RefusalReason::CostCeiling, Task(Direct)) => {
+            "a task was refused, over its daily cost ceiling; the sender is told by reply"
+        }
+        (_, Task(StoreAndForward)) => {
+            "a task was refused; arrived store-and-forward, the sender is told once per window"
+        }
+        (_, Task(Direct)) => "a task was refused; the sender is told by reply",
         (RefusalReason::RateLimited, Filed(PeerVia::StoreAndForward)) => {
             "over the hourly message limit; arrived store-and-forward, the sender is told once an hour"
         }

@@ -3826,12 +3826,16 @@ impl WorkInbox for RecordingWorkInbox {
         self.routed.lock().push((message, origin));
         self.decision.clone()
     }
+
+    fn reply_settled(&self, _task_id: &str, _reply_id: &str) {}
 }
 
-/// `inner` on a worker: everything but the work inbox is delegated to it.
+/// `inner` on a worker: everything but the work inbox and its followups is delegated
+/// to it.
 struct WorkerSurface {
     inner: RecordingSurface,
     inbox: Arc<RecordingWorkInbox>,
+    followups: Mutex<Vec<(WorkRequester, Followup)>>,
 }
 
 impl WorkerSurface {
@@ -3842,11 +3846,16 @@ impl WorkerSurface {
                 routed: Mutex::new(Vec::new()),
                 decision,
             }),
+            followups: Mutex::new(Vec::new()),
         }
     }
 
     fn routed(&self) -> Vec<(PeerMessage, Origin)> {
         self.inbox.routed.lock().clone()
+    }
+
+    fn followups(&self) -> Vec<(WorkRequester, Followup)> {
+        self.followups.lock().clone()
     }
 }
 
@@ -3874,12 +3883,40 @@ impl PeerSurface for WorkerSurface {
     fn work_inbox(&self) -> Option<Arc<dyn WorkInbox>> {
         Some(self.inbox.clone())
     }
+
+    fn send_work_followup(self: Arc<Self>, requester: WorkRequester, followup: Followup) {
+        self.followups.lock().push((requester, followup));
+    }
 }
 
 fn acked() -> IntakeDecision {
     IntakeDecision::Acked {
         ack_id: "ack-1".to_string(),
         followup: None,
+    }
+}
+
+fn reply_followup() -> Followup {
+    Followup {
+        reply: OutboundPeer::new(PeerKind::Reply, "taken on", None, Some("q-1"), None).unwrap(),
+        refusal: None,
+    }
+}
+
+fn acked_with_followup() -> IntakeDecision {
+    IntakeDecision::Acked {
+        ack_id: "ack-1".to_string(),
+        followup: Some(Box::new(reply_followup())),
+    }
+}
+
+fn owed_followup(decision: &IntakeDecision) -> &Followup {
+    match decision {
+        IntakeDecision::Acked {
+            followup: Some(followup),
+            ..
+        } => followup,
+        other => panic!("no followup is owed: {other:?}"),
     }
 }
 
@@ -4201,6 +4238,127 @@ async fn the_work_inbox_decision_sets_the_link_reply_and_the_stored_delivery() {
     );
     assert_eq!(worker_stored_delivery(refuse, &task), Delivery::Delivered);
     assert_eq!(worker_stored_delivery(acked(), &task), Delivery::Delivered);
+}
+
+/// On a link the followup waits on the acknowledgement: the reply is settled, and the
+/// followup goes to the surface once, when the acknowledgement is sent, to the instance
+/// that sent the task.
+#[tokio::test]
+async fn a_followup_on_a_link_goes_once_the_acknowledgement_is_sent() {
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default(),
+        acked_with_followup(),
+    ));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+
+    let Reply::Settled { value, settlement } = handler
+        .handle(link_request(&task_out(), &stored_sender().0))
+        .await
+    else {
+        panic!("an acknowledgement owing a followup is not settled");
+    };
+    assert!(is_received_reply(&value, "ack-1"), "{value}");
+    assert!(surface.followups().is_empty(), "sent before the ack");
+
+    settlement.sent();
+    let followups = surface.followups();
+    assert_eq!(followups.len(), 1);
+    let (requester, followup) = &followups[0];
+    let (task, _) = &surface.routed()[0];
+    assert_eq!(
+        (
+            requester.identity.as_str(),
+            requester.destination.as_str(),
+            requester.via
+        ),
+        (
+            task.source_identity.as_str(),
+            task.source_destination.as_str(),
+            PeerVia::Direct
+        )
+    );
+    assert_eq!(followup, owed_followup(&surface.inbox.decision));
+}
+
+/// An acknowledgement that never went out still sends its followup: the task is held,
+/// and the sender's resend is acknowledged with nothing more.
+#[tokio::test]
+async fn a_followup_on_a_link_goes_once_even_when_the_acknowledgement_is_not_sent() {
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default(),
+        acked_with_followup(),
+    ));
+    let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+
+    let reply = handler
+        .handle(link_request(&task_out(), &stored_sender().0))
+        .await;
+    assert!(matches!(reply, Reply::Settled { .. }));
+    assert!(surface.followups().is_empty());
+    drop(reply);
+    assert_eq!(surface.followups().len(), 1);
+}
+
+/// Store-and-forward has no acknowledgement to wait on, so the followup goes once, as
+/// the inbox decides, to the instance the stored task names.
+#[test]
+fn a_followup_by_store_and_forward_goes_once() {
+    let surface = Arc::new(WorkerSurface::new(
+        RecordingSurface::default(),
+        acked_with_followup(),
+    ));
+    let (trust, _tmp) = trusting_stored_sender("work-followup-stored");
+    let inner = CountingSink::default();
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+        inner: &inner,
+    };
+
+    assert_eq!(routing.deliver(stored(&task_out())), Delivery::Delivered);
+    let followups = surface.followups();
+    assert_eq!(followups.len(), 1);
+    let (requester, followup) = &followups[0];
+    let (task, _) = &surface.routed()[0];
+    assert_eq!(requester.identity, stored_sender().1);
+    assert_eq!(requester.destination, task.source_destination);
+    assert_eq!(requester.via, PeerVia::StoreAndForward);
+    assert_eq!(followup, owed_followup(&surface.inbox.decision));
+}
+
+/// A task the inbox silences, refuses or acknowledges with nothing owed sends no
+/// followup on either route.
+#[tokio::test]
+async fn no_followup_is_sent_unless_the_inbox_owes_one() {
+    let task = task_out();
+    for decision in [
+        IntakeDecision::Silent,
+        IntakeDecision::Refuse(CoreRefusal::unknown_kind()),
+        acked(),
+    ] {
+        let surface = Arc::new(WorkerSurface::new(
+            RecordingSurface::default(),
+            decision.clone(),
+        ));
+        let handler = PeerMessageHandler::new(Arc::downgrade(&surface) as Weak<dyn PeerSurface>);
+        let reply = handler
+            .handle(link_request(&task, &stored_sender().0))
+            .await;
+        assert!(!matches!(reply, Reply::Settled { .. }), "{decision:?}");
+        drop(reply);
+
+        let (trust, _tmp) = trusting_stored_sender("work-no-followup");
+        let inner = CountingSink::default();
+        PeerRouting {
+            trust: &trust,
+            surface: Some(surface.clone() as Arc<dyn PeerSurface>),
+            inner: &inner,
+        }
+        .deliver(stored(&task));
+
+        assert_eq!(surface.routed().len(), 2, "{decision:?}");
+        assert!(surface.followups().is_empty(), "{decision:?}");
+    }
 }
 
 #[test]

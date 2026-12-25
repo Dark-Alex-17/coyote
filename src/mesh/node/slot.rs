@@ -1,4 +1,5 @@
 use super::*;
+use crate::mesh::message::{Followup, ReplySender, WorkInbox, WorkRequester};
 use crate::mesh::notify::{
     work_requester_accepted, work_requester_answered, work_requester_failed,
     work_requester_progress, work_requester_refused,
@@ -67,6 +68,9 @@ impl Default for Notifier {
 /// `work_offer` is the profiles this node offers to the holders of a work grant; work is
 /// enabled while it is set, and only the worker sets it.
 ///
+/// `work` is the worker's work inbox, which tasks and cancel notices go to; every other
+/// mode leaves it empty and refuses a task.
+///
 /// `progress_without_node` lets a test slot take progress points with no node running.
 #[derive(Default)]
 pub(crate) struct MeshSlot {
@@ -86,6 +90,7 @@ pub(crate) struct MeshSlot {
     own_farewell_told: AtomicBool,
     digest_hook: ArcSwapOption<Arc<dyn MeshDigestHook>>,
     work_offer: ArcSwapOption<ProfileSet>,
+    work: ArcSwapOption<Arc<dyn WorkInbox>>,
     #[cfg(test)]
     progress_without_node: bool,
     #[cfg(test)]
@@ -514,6 +519,17 @@ impl MeshSlot {
 
     pub(crate) fn work_offer(&self) -> Option<Arc<ProfileSet>> {
         self.work_offer.load_full()
+    }
+
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until the worker installs its work inbox"
+        )
+    )]
+    pub(crate) fn set_work_inbox(&self, inbox: Arc<dyn WorkInbox>) {
+        self.work.store(Some(Arc::new(inbox)));
     }
 
     /// Renders once, then hands the lines to the current sink: the one the interactive
@@ -1091,6 +1107,58 @@ impl MeshSlot {
                 warn!("Mesh refusal of {id} to instance {dest8} could not be sent: mesh is off")
             }
         }
+    }
+
+    /// `PeerSurface::send_work_followup` at `now`. A refusal tells the owner through the
+    /// fold, and by store-and-forward it goes to the requester once per identity, reason
+    /// and window, on the claim an admission refusal spends: a worker runs no envoy, so
+    /// nothing else spends it. A reply withheld that way is settled at once; one that is
+    /// sent is settled once the send succeeds, so one that fails stays owed.
+    pub(crate) fn send_work_followup_at(
+        self: Arc<Self>,
+        requester: WorkRequester,
+        followup: Followup,
+        now: Instant,
+    ) {
+        let WorkRequester {
+            identity,
+            destination,
+            via,
+        } = requester;
+        let Followup { reply, refusal } = followup;
+        let owed = match &refusal {
+            None => true,
+            Some(refusal) => {
+                let who = || self.who(&identity, &destination);
+                self.surface_refusal(&identity, refusal, who, RefusalPath::Task(via));
+                via == PeerVia::Direct
+                    || self
+                        .limits
+                        .claim_peer_reply(&identity, refusal.reason, refusal.window, now)
+            }
+        };
+        let id = reply.id.clone();
+        let dest8 = short(&destination).to_string();
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            warn!(
+                "Mesh work reply {id} to instance {dest8} could not be sent: no async runtime to send it with"
+            );
+            return;
+        };
+        let task = reply.in_reply_to.clone().unwrap_or_default();
+        let inbox = self.work_inbox();
+        handle.spawn_blocking(move || {
+            if owed && let Err(err) = ReplySender::send(&*self, &destination, reply) {
+                warn!(
+                    "Mesh work reply {id} to instance {dest8} could not be sent: {}",
+                    redact_hashes(&err.to_string())
+                );
+                return;
+            }
+            if let Some(inbox) = inbox {
+                inbox.reply_settled(&task, &id);
+            }
+        });
     }
 
     /// Whether a message arriving over a link could start an envoy run right now, asked
@@ -2244,6 +2312,25 @@ impl PeerSurface for MeshSlot {
     /// The running instance's inbox; with the mesh off there is nowhere to stage a file.
     fn inbox_staging(&self) -> Option<InboxStaging> {
         self.get().map(|runtime| runtime.inbox_staging())
+    }
+
+    fn work_inbox(&self) -> Option<Arc<dyn WorkInbox>> {
+        self.work.load_full().map(|inbox| Arc::clone(&*inbox))
+    }
+
+    fn send_work_followup(self: Arc<Self>, requester: WorkRequester, followup: Followup) {
+        self.send_work_followup_at(requester, followup, Instant::now());
+    }
+}
+
+impl ReplySender for MeshSlot {
+    fn send(&self, destination: &str, reply: OutboundPeer) -> Result<()> {
+        let runtime = self.get().context("mesh is off")?;
+        let handle = tokio::runtime::Handle::try_current()?;
+        handle
+            .block_on(runtime.send_peer(destination, &reply))
+            .map(drop)
+            .map_err(|err| anyhow!(err.log_text()))
     }
 }
 

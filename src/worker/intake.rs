@@ -7,8 +7,8 @@ use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
 use super::replies::{accepted_reply, terminal_reply};
 use crate::config::mesh_config::WorkerConfig;
 use crate::mesh::message::{
-    CoreRefusal, IntakeDecision, Origin, OutboundPeer, PEER_CONTENT_MAX_CHARS, PeerKind,
-    PeerMessage, WorkInbox, is_wire_id,
+    CoreRefusal, Followup, IntakeDecision, Origin, PEER_CONTENT_MAX_CHARS, PeerKind, PeerMessage,
+    WorkInbox, is_wire_id,
 };
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::work::budget::WorkBudget;
@@ -100,7 +100,7 @@ struct Checked<'a> {
 }
 
 /// What follows the acknowledgement.
-enum Followup {
+enum Answer {
     Accepted(AcceptedFields),
     Terminal(TerminalOutcome),
 }
@@ -174,7 +174,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
         });
         let followup = match admitted {
             Ok(Ok(kind)) => self.accept(task, &envelope, kind, received_at, now),
-            Ok(Err(outcome)) => Some(Followup::Terminal(outcome)),
+            Ok(Err(outcome)) => Some(Answer::Terminal(outcome)),
             Err(QueueError::AlreadyAdmitted { .. }) => {
                 debug!("{DUPLICATE_TASK}");
                 None
@@ -191,7 +191,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
         IntakeDecision::Acked {
             ack_id: task.clone(),
             followup: followup
-                .and_then(|followup| reply(task, &envelope.thread, followup))
+                .and_then(|answer| reply(task, &envelope.thread, answer))
                 .map(Box::new),
         }
     }
@@ -233,7 +233,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
         kind: IsolationKind,
         received_at: SystemTime,
         now: u64,
-    ) -> Option<Followup> {
+    ) -> Option<Answer> {
         let placed = self
             .open_session(envelope, kind, received_at)
             .and_then(|opened| {
@@ -265,7 +265,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             opened.flag.as_str(),
             opened.key.session_name()
         );
-        Some(Followup::Accepted(AcceptedFields {
+        Some(Answer::Accepted(AcceptedFields {
             session: opened.flag,
             queue_position: None,
         }))
@@ -375,6 +375,33 @@ impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
             _ => IntakeDecision::Refuse(CoreRefusal::unknown_kind()),
         }
     }
+
+    /// Only the terminal reply a task still owes is settled; the accepted reply, a reply
+    /// already settled and a repeat call change nothing. The reply is marked sent and
+    /// then retired as its own commits, so a crash between the two leaves it sent and
+    /// not yet tombstoned.
+    fn reply_settled(&self, task_id: &str, reply_id: &str) {
+        let now = unix_secs(SystemTime::now());
+        let mut queue = self.queue();
+        let owed = queue.snapshot().ok().and_then(|snapshot| {
+            snapshot
+                .records()
+                .iter()
+                .find(|record| record.id == task_id)
+                .and_then(TaskRecord::pending_reply)
+        });
+        let Some(token) = owed.filter(|token| token.reply_id() == reply_id) else {
+            return;
+        };
+        let task = token.task_id();
+        if let Err(err) = queue.transition(task, TaskEvent::MarkSent, now) {
+            warn!("Work task {task} reply could not be marked sent: {err}");
+            return;
+        }
+        if let Err(err) = queue.tombstone(task, now) {
+            warn!("Work task {task} could not be retired after its reply: {err}");
+        }
+    }
 }
 
 fn runnable<'a>(
@@ -399,26 +426,30 @@ fn runnable<'a>(
 
 /// Every id and thread a reply names passed `is_wire_id`, so building one does not fail
 /// in practice; if it does, the task's state still says what happened.
-fn reply(task: &str, thread: &str, followup: Followup) -> Option<OutboundPeer> {
-    let built = match &followup {
-        Followup::Accepted(accepted) => accepted_reply(task, thread, *accepted),
-        Followup::Terminal(outcome) => terminal_reply(task, thread, outcome, ""),
+fn reply(task: &str, thread: &str, answer: Answer) -> Option<Followup> {
+    let (built, refusal) = match &answer {
+        Answer::Accepted(accepted) => (accepted_reply(task, thread, *accepted), None),
+        Answer::Terminal(outcome) => (
+            terminal_reply(task, thread, outcome, ""),
+            outcome.peer_refusal(),
+        ),
     };
     built
         .inspect_err(|err| warn!("Work task {task} has no reply to send: {err}"))
         .ok()
+        .map(|reply| Followup { reply, refusal })
 }
 
 /// A task that already ended, as a cancel ends one, is answered with the outcome it
 /// ended with rather than failed again.
-fn finish_failed(queue: &mut WorkQueue, task: &str, now: u64) -> Option<Followup> {
+fn finish_failed(queue: &mut WorkQueue, task: &str, now: u64) -> Option<Answer> {
     if let Some(outcome) = ended_with(queue, task) {
         debug!("Work task {task} ended before it could be accepted");
-        return Some(Followup::Terminal(outcome));
+        return Some(Answer::Terminal(outcome));
     }
     let outcome = TerminalOutcome::from(FailureReason::Error);
     match queue.transition(task, TaskEvent::Finish(outcome.clone()), now) {
-        Ok(()) => Some(Followup::Terminal(outcome)),
+        Ok(()) => Some(Answer::Terminal(outcome)),
         Err(err) => {
             warn!("Work task {task} could not be finished failed: {err}");
             None
@@ -447,12 +478,15 @@ fn unix_secs(time: SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::limits::RefusalReason;
-    use crate::mesh::message::PeerVia;
+    use crate::mesh::idle::IdleSink;
+    use crate::mesh::limits::{RefusalReason, RefusalWindow};
+    use crate::mesh::message::{OutboundPeer, PeerSurface, PeerVia, WorkRequester};
+    use crate::mesh::MeshSlot;
+    use crate::mesh::request::short;
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkerFixture,
     };
-    use crate::mesh::test_support::{TestNode, t_epoch};
+    use crate::mesh::test_support::{RecordingIdleSink, TestNode, t_epoch};
     use crate::mesh::work::constants::{
         WORK_HELD_MAX, WORK_HELD_MAX_PER_IDENTITY, WORK_RETRY_AFTER_CAPACITY,
         WORK_SESSION_MAX_PER_IDENTITY,
@@ -462,13 +496,16 @@ mod tests {
     use crate::mesh::work::isolation::WorkerBoxName;
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
+    use crate::mesh::work::task::{accepted_reply_id, terminal_reply_id};
     use crate::sandbox::worker_box::{KillOutcome, ProbeOutcome};
+    use crate::testing::{install_log_collector, warn_snapshot};
 
     use serde_json::json;
     use std::fs;
     use std::path::Path;
     use std::sync::mpsc;
     use std::thread;
+    use std::time::Instant;
 
     const TASK: &str = "t0001abc";
     const CANCEL: &str = "c0001abc";
@@ -580,7 +617,10 @@ mod tests {
             decision,
             IntakeDecision::Acked {
                 ack_id: id.to_string(),
-                followup: Some(Box::new(reply.clone())),
+                followup: Some(Box::new(Followup {
+                    reply: reply.clone(),
+                    refusal: outcome.peer_refusal(),
+                })),
             },
             "{outcome:?}"
         );
@@ -610,7 +650,10 @@ mod tests {
             decision,
             IntakeDecision::Acked {
                 ack_id: id.to_string(),
-                followup: Some(Box::new(reply)),
+                followup: Some(Box::new(Followup {
+                    reply,
+                    refusal: None,
+                })),
             }
         );
         assert_eq!(
@@ -1453,5 +1496,231 @@ mod tests {
             let decision = task.join().unwrap();
             assert_finished(&fixture, decision, TASK, FailureReason::Cancelled.into());
         });
+    }
+
+    /// A slot carrying `intake` as its work inbox, with every idle line kept.
+    fn worker_slot(intake: Arc<WorkIntake<FakeRuntime>>) -> (Arc<MeshSlot>, Arc<RecordingIdleSink>) {
+        let slot = Arc::new(MeshSlot::default());
+        slot.set_work_inbox(intake);
+        let idle = RecordingIdleSink::new(true);
+        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        (slot, idle)
+    }
+
+    fn owed(decision: IntakeDecision) -> Followup {
+        match decision {
+            IntakeDecision::Acked {
+                followup: Some(followup),
+                ..
+            } => *followup,
+            other => panic!("no followup is owed: {other:?}"),
+        }
+    }
+
+    /// Carries out each followup on `slot` at its instant and returns once every send it
+    /// started has finished: dropping the runtime waits on its blocking threads.
+    fn carry_out(slot: &Arc<MeshSlot>, followups: Vec<(WorkRequester, Followup, Instant)>) {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        {
+            let _entered = runtime.enter();
+            for (requester, followup, now) in followups {
+                Arc::clone(slot).send_work_followup_at(requester, followup, now);
+            }
+        }
+        drop(runtime);
+    }
+
+    /// The replies to `tasks` the slot tried to send, read from their warns: a slot with
+    /// the mesh off fails every send, after the point where a reply is owed.
+    fn reply_attempts(fixture: &WorkerFixture, tasks: &[&str]) -> Vec<String> {
+        let ours: Vec<String> = tasks
+            .iter()
+            .flat_map(|task| [accepted_reply_id(task), terminal_reply_id(task)])
+            .collect();
+        let lead = "Mesh work reply ";
+        let tail = format!(
+            " to instance {} could not be sent: mesh is off",
+            short(&fixture.requester.destination)
+        );
+        warn_snapshot()
+            .iter()
+            .filter_map(|line| line.strip_prefix(lead)?.strip_suffix(tail.as_str()))
+            .filter(|id| ours.iter().any(|ours| ours == id))
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[test]
+    fn a_slot_answers_an_accepted_task_with_one_accepted_reply_after_the_ack_on_either_route() {
+        install_log_collector();
+        for (via, id) in [
+            (PeerVia::Direct, "t0001dir"),
+            (PeerVia::StoreAndForward, "t0001saf"),
+        ] {
+            let fixture = fixture();
+            let intake = Arc::new(intake(&fixture));
+            let (slot, idle) = worker_slot(intake);
+            let inbox = PeerSurface::work_inbox(&*slot).expect("the slot holds the work inbox");
+
+            let decision = inbox.route(coding(&fixture, id), fixture.origin(via));
+            let IntakeDecision::Acked { ack_id, .. } = &decision else {
+                panic!("not acknowledged: {decision:?}");
+            };
+            assert_eq!(ack_id, id);
+            let followup = owed(decision);
+            assert_eq!(followup.reply.id, accepted_reply_id(id));
+            assert_eq!(followup.refusal, None);
+            carry_out(
+                &slot,
+                vec![(fixture.requester.requester(via), followup, Instant::now())],
+            );
+
+            assert_eq!(
+                reply_attempts(&fixture, &[id]),
+                [accepted_reply_id(id)],
+                "{via:?}"
+            );
+            assert!(idle.texts().is_empty(), "{:?}", idle.texts());
+            assert!(
+                matches!(fixture.state(id), Some(TaskState::Accepted { .. })),
+                "{via:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_flood_of_stored_tasks_refused_for_one_reason_earns_one_reply_and_one_owner_line() {
+        install_log_collector();
+        let fixture = fixture();
+        let intake = Arc::new(intake(&fixture));
+        let (slot, idle) = worker_slot(Arc::clone(&intake));
+        let ids: Vec<String> = (0..5).map(|n| format!("f{n:04}abc")).collect();
+        let now = Instant::now();
+        let followups = ids
+            .iter()
+            .map(|id| {
+                let task = fixture.task(
+                    &fixture.requester,
+                    id,
+                    json!({"profile": UNGRANTED_PROFILE}),
+                );
+                let followup = owed(intake.route(task, fixture.origin(PeerVia::StoreAndForward)));
+                assert_eq!(
+                    followup.refusal.as_ref().map(|refusal| refusal.reason),
+                    Some(RefusalReason::NoProfile)
+                );
+                (
+                    fixture.requester.requester(PeerVia::StoreAndForward),
+                    followup,
+                    now,
+                )
+            })
+            .collect();
+        carry_out(&slot, followups);
+
+        let tasks: Vec<&str> = ids.iter().map(String::as_str).collect();
+        assert_eq!(
+            reply_attempts(&fixture, &tasks),
+            [terminal_reply_id(&ids[0])]
+        );
+        let lines = idle.texts();
+        assert_eq!(lines.len(), 1, "{lines:?}");
+        assert!(
+            lines[0].contains("a task named a profile it may not use"),
+            "{}",
+            lines[0]
+        );
+        assert!(
+            matches!(
+                fixture.state(&ids[0]),
+                Some(TaskState::Terminal { sent: false, .. })
+            ),
+            "a reply that could not go stays owed"
+        );
+        for id in &ids[1..] {
+            assert!(is_tombstone(fixture.state(id)), "{id} withheld but not settled");
+        }
+    }
+
+    #[test]
+    fn a_day_window_refusal_is_not_told_again_an_hour_later() {
+        install_log_collector();
+        let fixture = fixture();
+        let overrides = BudgetOverrides {
+            max_tokens_per_day: Some(1_000),
+            ..BudgetOverrides::default()
+        };
+        fixture.grant(&fixture.requester, overrides);
+        fixture.seed(vec![WorkerFixture::tombstoned_spent(
+            &fixture.requester.identity,
+            "s0001abc",
+            1_000,
+            3_600,
+        )]);
+        let intake = Arc::new(intake(&fixture));
+        let (slot, _idle) = worker_slot(Arc::clone(&intake));
+        let now = Instant::now();
+        let followups = [("d0001abc", now), ("d0002abc", now + Duration::from_secs(3_601))]
+            .into_iter()
+            .map(|(id, at)| {
+                let followup = owed(intake.route(
+                    coding(&fixture, id),
+                    fixture.origin(PeerVia::StoreAndForward),
+                ));
+                let refusal = followup.refusal.as_ref().expect("the task is refused");
+                assert_eq!(
+                    (refusal.reason, refusal.window),
+                    (RefusalReason::TokenCeiling, RefusalWindow::Day)
+                );
+                (fixture.requester.requester(PeerVia::StoreAndForward), followup, at)
+            })
+            .collect();
+        carry_out(&slot, followups);
+
+        assert_eq!(
+            reply_attempts(&fixture, &["d0001abc", "d0002abc"]),
+            [terminal_reply_id("d0001abc")]
+        );
+        assert!(is_tombstone(fixture.state("d0002abc")));
+    }
+
+    #[test]
+    fn a_terminal_reply_is_settled_once() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": UNGRANTED_PROFILE}),
+        );
+        route(&fixture, &intake, task);
+
+        intake.reply_settled(TASK, &accepted_reply_id(TASK));
+        assert!(matches!(
+            fixture.state(TASK),
+            Some(TaskState::Terminal { sent: false, .. })
+        ));
+
+        intake.reply_settled(TASK, &terminal_reply_id(TASK));
+        let settled = fixture.state(TASK);
+        assert!(is_tombstone(settled.clone()), "{settled:?}");
+        let file = fs::read(fixture.queue().path()).unwrap();
+
+        intake.reply_settled(TASK, &terminal_reply_id(TASK));
+        assert_eq!(fixture.state(TASK), settled);
+        assert_eq!(fs::read(fixture.queue().path()).unwrap(), file);
+    }
+
+    #[test]
+    fn settling_an_accepted_task_changes_nothing() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        route(&fixture, &intake, coding(&fixture, TASK));
+        let accepted = fixture.state(TASK);
+
+        for reply in [accepted_reply_id(TASK), terminal_reply_id(TASK)] {
+            intake.reply_settled(TASK, &reply);
+            assert_eq!(fixture.state(TASK), accepted);
+        }
     }
 }

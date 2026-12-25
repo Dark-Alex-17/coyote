@@ -10,7 +10,9 @@ use crate::mesh::message::wire::{
 };
 use crate::mesh::pending::sibling_owner;
 use crate::mesh::propagation_fetch::{Delivery, HoldPolicy, InboundMessage, InboundSink};
-use crate::mesh::request::{AdmittedRequest, Handler, RefusalCode, Reply, redact_hashes, short};
+use crate::mesh::request::{
+    AdmittedRequest, Handler, RefusalCode, Reply, Settlement, redact_hashes, short,
+};
 use crate::mesh::trust::{Decision, StoredOrigin, TrustStore};
 
 use async_trait::async_trait;
@@ -57,23 +59,50 @@ pub(crate) struct Origin {
     pub received_at: SystemTime,
 }
 
+/// The reply a work inbox owes once its acknowledgement is out. `refusal` is set when the
+/// reply refuses the task, so a store-and-forward requester is told once per reason and
+/// window and the owner hears of it.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Followup {
+    pub reply: OutboundPeer,
+    pub refusal: Option<PeerRefusal>,
+}
+
 /// A work inbox's verdict on one routed message. On a link `Silent` leaves it
 /// unacknowledged, `Refuse` answers `InvalidData` and `Acked` acknowledges `ack_id`; any
-/// `followup` is the inbox's to send, never the handler's.
+/// `followup` goes to `PeerSurface::send_work_followup` after the acknowledgement.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum IntakeDecision {
     Silent,
     Refuse(CoreRefusal),
     Acked {
         ack_id: String,
-        followup: Option<Box<OutboundPeer>>,
+        followup: Option<Box<Followup>>,
     },
+}
+
+/// Who a followup goes to: the task's signer and the instance it came from, both
+/// lowercase hex, and the route it arrived by.
+#[derive(Debug, Clone)]
+pub(crate) struct WorkRequester {
+    pub identity: String,
+    pub destination: String,
+    pub via: PeerVia,
 }
 
 /// Takes the tasks and cancel notices a worker receives, once the sender has been
 /// admitted. Runs on a blocking thread on a link and in place on the fetch task.
 pub(crate) trait WorkInbox: Send + Sync {
     fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision;
+    /// Nothing more is owed for the reply `reply_id` to `task_id`: it went out, or the
+    /// store-and-forward cap withheld it. Runs on a blocking thread.
+    fn reply_settled(&self, task_id: &str, reply_id: &str);
+}
+
+/// Sends a reply to the requester instance `destination`, lowercase hex. Blocks until the
+/// send is done, so it is called only on a blocking thread.
+pub(crate) trait ReplySender: Send + Sync {
+    fn send(&self, destination: &str, reply: OutboundPeer) -> anyhow::Result<()>;
 }
 
 /// The work inbox for a message, when there is one and the message is work: a task, or a
@@ -121,6 +150,40 @@ pub(crate) trait PeerSurface: Send + Sync {
     /// uncounted.
     fn work_inbox(&self) -> Option<Arc<dyn WorkInbox>> {
         None
+    }
+    /// Sends what a work inbox owes after acknowledging a task, and tells the inbox once
+    /// it is settled. Called where nothing may block, so the send runs elsewhere.
+    fn send_work_followup(self: Arc<Self>, _requester: WorkRequester, _followup: Followup) {}
+}
+
+/// The followup an acknowledgement on a link owes, carried out once the acknowledgement
+/// is sent so the requester never reads the reply before it. One that was not sent still
+/// carries it out: the task is admitted, and a resend is acknowledged with nothing more.
+struct WorkFollowup {
+    surface: Weak<dyn PeerSurface>,
+    owed: Option<(WorkRequester, Followup)>,
+}
+
+impl WorkFollowup {
+    fn carry_out(&mut self) {
+        let Some((requester, followup)) = self.owed.take() else {
+            return;
+        };
+        if let Some(surface) = self.surface.upgrade() {
+            surface.send_work_followup(requester, followup);
+        }
+    }
+}
+
+impl Settlement for WorkFollowup {
+    fn sent(mut self: Box<Self>) {
+        self.carry_out();
+    }
+}
+
+impl Drop for WorkFollowup {
+    fn drop(&mut self) {
+        self.carry_out();
     }
 }
 
@@ -263,7 +326,27 @@ impl Handler for PeerMessageHandler {
                 );
                 Reply::Code(RefusalCode::InvalidData)
             }
-            Ok(Some(IntakeDecision::Acked { ack_id, .. })) => Reply::Value(received_reply(&ack_id)),
+            Ok(Some(IntakeDecision::Acked {
+                ack_id,
+                followup: None,
+            })) => Reply::Value(received_reply(&ack_id)),
+            Ok(Some(IntakeDecision::Acked {
+                ack_id,
+                followup: Some(followup),
+            })) => {
+                let requester = WorkRequester {
+                    identity: identity_hex,
+                    destination: destination_hex,
+                    via: PeerVia::Direct,
+                };
+                Reply::Settled {
+                    value: received_reply(&ack_id),
+                    settlement: Box::new(WorkFollowup {
+                        surface: self.surface.clone(),
+                        owed: Some((requester, *followup)),
+                    }),
+                }
+            }
             Err(err) => {
                 warn!(
                     "Mesh message {id} from {id8} (instance {dest8}) was not delivered to the session: {}; leaving it unacknowledged so the peer stores it instead",
@@ -428,9 +511,23 @@ impl InboundSink for PeerRouting<'_> {
                 via: PeerVia::StoreAndForward,
                 received_at: now,
             };
+            let requester = WorkRequester {
+                identity: peer.source_identity.clone(),
+                destination: peer.source_destination.clone(),
+                via: PeerVia::StoreAndForward,
+            };
             return match inbox.route(peer, origin) {
                 IntakeDecision::Silent => Delivery::Dropped,
-                IntakeDecision::Refuse(_) | IntakeDecision::Acked { .. } => Delivery::Delivered,
+                IntakeDecision::Refuse(_) | IntakeDecision::Acked { followup: None, .. } => {
+                    Delivery::Delivered
+                }
+                IntakeDecision::Acked {
+                    followup: Some(followup),
+                    ..
+                } => {
+                    Arc::clone(surface).send_work_followup(requester, *followup);
+                    Delivery::Delivered
+                }
             };
         }
         debug!(
