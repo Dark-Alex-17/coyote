@@ -1,4 +1,7 @@
 use super::*;
+#[cfg(test)]
+pub(super) use crate::mesh::people::listing::{HeardFacts, unheard_label, unheard_rows};
+pub(super) use crate::mesh::people::listing::{KeyChangeMark, PeerRow, grants_all, listing};
 
 pub(super) const STATUS_REFUSAL_TAIL: &str = "Status is only requested from sessions you trust.";
 
@@ -8,56 +11,11 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
     let runtime = live(ctx)?;
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
-    let sessions = runtime.registered_sessions();
     let namer = runtime.namer();
     let hashes: Vec<_> = records.iter().filter_map(listed_destination).collect();
     let routed = runtime.routed(&hashes).await;
     let now = SystemTime::now();
-    let trust = runtime.trust();
-    let facts: Vec<PeerFacts> = records
-        .iter()
-        .map(|peer| PeerFacts::of(&runtime, peer, &sessions, &trust, &routed))
-        .collect();
-    let heard: Vec<String> = records
-        .iter()
-        .map(|peer| peer.destination_hash.clone())
-        .collect();
-    let trust_records = trust.records();
-    let mut rows: Vec<PeerRow> = records
-        .iter()
-        .zip(facts)
-        .map(|(peer, facts)| {
-            let standing = trust.identity_standing(&peer.identity_hash);
-            let mark = key_change_mark(peer, &trust_records, standing_grants_all(standing));
-            let heard = HeardFacts {
-                no_route: !facts.reachable,
-                own_gone: facts.own_gone,
-                claimed_only: facts.claimed_only,
-                hops: facts.hops,
-            };
-            PeerRow::Heard(peer.clone(), facts.trust_label, mark, heard)
-        })
-        .collect();
-    let successors: Vec<(String, &PeerRecord)> = records
-        .iter()
-        .filter_map(|peer| {
-            let name_hash = decode_name_hash(&peer.name_hash)?;
-            Some(
-                trust
-                    .binding_conflicts(&peer.identity_hash, &name_hash)
-                    .into_iter()
-                    .map(move |conflict| (conflict.destination_hash, peer)),
-            )
-        })
-        .flatten()
-        .collect();
-    rows.extend(unheard_rows(
-        trust_records,
-        &heard,
-        &successors,
-        |record| unheard_label(&trust, record),
-        |identity| grants_all(&trust, identity),
-    ));
+    let rows = listing(&runtime, records, &routed);
     let prefix = live_prefix();
     if rows.is_empty()
         && let Some(note) = runtime.silent_lan_note_now(now).await
@@ -68,37 +26,6 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
     }
     out_path_text(&render_peers(&rows, &namer, now, prefix).render(prefix));
     Ok(())
-}
-
-/// The trust column for a record no heard peer announces from: the store's verdict for the
-/// identity it is bound to, so a stale record of a since-blocked identity reads
-/// `blocked (user)`.
-pub(super) fn unheard_label(trust: &TrustStore, record: &TrustRecord) -> &'static str {
-    let identity = record.identity.as_deref().unwrap_or_default();
-    trust_label(
-        trust.authorize(identity, &record.hash),
-        trust.identity_standing(identity),
-    )
-}
-
-fn key_change_mark(
-    peer: &PeerRecord,
-    trust_records: &[TrustRecord],
-    identity_grants_all: bool,
-) -> Option<KeyChangeMark> {
-    let record = trust_records
-        .iter()
-        .find(|record| record.hash == peer.destination_hash)?;
-    let change = record.key_changed.clone()?;
-    let new_destination = decode_name_hash(&peer.name_hash)
-        .zip(parse_hash(&change.seen_identity))
-        .map(|(name_hash, seen)| destination_address(&name_hash, &seen).to_hex_string());
-    Some(KeyChangeMark {
-        change,
-        new_destination,
-        denied: record.denied,
-        identity_grants_all,
-    })
 }
 
 /// What `.mesh people name` and `.mesh people info` act on: a user, or one session of
@@ -613,86 +540,8 @@ pub(super) fn quote_status_tail(token: &str) -> NoticeText {
         .frame("\"`.")
 }
 
-/// One `.mesh people list` line: a node heard on the mesh with its trust label and the key-change
-/// mark on its trust record; a denied destination nothing has announced from yet, listed
-/// so the deny (and any mark it carries) is visible; or a marked record whose destination
-/// has aged out of the peer table, listed so the mark outlives the row it was first shown on.
-pub(super) enum PeerRow {
-    Heard(PeerRecord, &'static str, Option<KeyChangeMark>, HeardFacts),
-    DenyOnly(TrustRecord, Option<KeyChangeMark>),
-    MarkedOnly(TrustRecord, &'static str, KeyChangeMark),
-}
-
-/// What you know about a heard row beyond its record: whether it has no route, as a row
-/// the transport holds no path to (from the cached path table alone), one that said it
-/// left (rendered as left instead) or one of your sessions that has ended reads; whether
-/// it is one of your own sessions that the instance registry keeps as ended; and the hop
-/// count of the path held to it, `None` when none is. Its user and session names come
-/// from the `Namer` the table is rendered with, under the row's identity only when the
-/// destination re-derives from it: `claimed_only` marks a row whose identity column is
-/// the peer's word alone, which then names no user.
-#[derive(Debug, Default, Clone)]
-pub(super) struct HeardFacts {
-    pub(super) no_route: bool,
-    pub(super) own_gone: bool,
-    pub(super) claimed_only: bool,
-    pub(super) hops: Option<u8>,
-}
-
 fn hops_cell(hops: Option<u8>) -> String {
     hops.map_or_else(|| "-".to_string(), |hops| hops.to_string())
-}
-
-/// A trust record's key-change mark with, when the peer table has heard it, the destination
-/// the same instance announces under the new identity, so the marker can name what to trust,
-/// whether the marked record is denied, so it says what stays with the old key, and whether
-/// the bound identity is granted every destination, so it names the verb that can take the
-/// old key away.
-pub(super) struct KeyChangeMark {
-    change: KeyChange,
-    new_destination: Option<String>,
-    denied: bool,
-    identity_grants_all: bool,
-}
-
-/// The rows for trust records no heard peer announces from, at most one per record: a
-/// denied destination, with its mark when it carries one, else a marked record labelled by
-/// `label_of`. `successors` pairs a superseded trusted destination with the peer now
-/// announcing the same instance under another identity; `grants_all` is the standing of
-/// the identity a marked record is bound to.
-pub(super) fn unheard_rows(
-    records: Vec<TrustRecord>,
-    heard: &[String],
-    successors: &[(String, &PeerRecord)],
-    label_of: impl Fn(&TrustRecord) -> &'static str,
-    grants_all: impl Fn(&str) -> bool,
-) -> Vec<PeerRow> {
-    records
-        .into_iter()
-        .filter(|record| !heard.contains(&record.hash))
-        .filter_map(|record| {
-            let mark = record.key_changed.clone().map(|change| {
-                let new_destination = successors
-                    .iter()
-                    .find(|(superseded, peer)| {
-                        *superseded == record.hash && peer.identity_hash == change.seen_identity
-                    })
-                    .map(|(_, peer)| peer.destination_hash.clone());
-                KeyChangeMark {
-                    change,
-                    new_destination,
-                    denied: record.denied,
-                    identity_grants_all: record.identity.as_deref().is_some_and(&grants_all),
-                }
-            });
-            if record.denied && record.tier == Tier::Destination {
-                return Some(PeerRow::DenyOnly(record, mark));
-            }
-            let mark = mark?;
-            let label = label_of(&record);
-            Some(PeerRow::MarkedOnly(record, label, mark))
-        })
-        .collect()
 }
 
 /// The table is quoted as it stands, since its name cells hold names peers advertised and
