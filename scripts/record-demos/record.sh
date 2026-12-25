@@ -496,6 +496,8 @@ mesh = f"""mesh:
 """
 with open(scenario, encoding="utf-8") as f:
     extra = json.load(f).get("mesh", "")
+if not isinstance(extra, str):
+    sys.exit(f"{scenario}: \"mesh\" must be a string of YAML lines")
 mesh += "".join(f"  {line}\n" for line in extra.splitlines())
 with open(path, encoding="utf-8") as f:
     text = f.read()
