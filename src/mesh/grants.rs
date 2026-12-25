@@ -177,9 +177,10 @@ impl GrantStore {
         self.file.path()
     }
 
-    /// Records `paths` as fetchable by the instance at `peer_destination`, each
-    /// `DEFAULT_GRANT_USES` times until `now + ttl`. A grant with the same `id` for the
-    /// same peer replaces the earlier one rather than adding to it, so answering a request
+    /// Records `paths` as fetchable by the instance at `peer_destination`, each `uses`
+    /// times until `now + ttl`; an access request answered by hand lends
+    /// `DEFAULT_GRANT_USES`. A grant with the same `id` for the same peer replaces the
+    /// earlier one rather than adding to it, so answering a request
     /// twice does not double the uses; two peers may ask under the same id, since each
     /// chooses its own. The id must be a wire id, the peer a canonical 32-hex hash and
     /// every path a wire path, since `consume` compares against the text a peer sends.
@@ -189,6 +190,7 @@ impl GrantStore {
         peer_destination: &str,
         paths: &[String],
         ttl: Option<Duration>,
+        uses: u32,
         now: SystemTime,
     ) -> Result<GrantRecord> {
         if !is_wire_id(id) {
@@ -205,6 +207,9 @@ impl GrantStore {
                 paths.len()
             );
         }
+        if uses == 0 {
+            bail!("A grant lends each path at least one use; refusing to store one with none.");
+        }
         let mut granted: Vec<GrantedPath> = Vec::new();
         for (index, path) in paths.iter().enumerate() {
             WirePath::parse(path).with_context(|| {
@@ -217,8 +222,8 @@ impl GrantStore {
             if !granted.iter().any(|existing| existing.path == *path) {
                 granted.push(GrantedPath {
                     path: path.clone(),
-                    uses: DEFAULT_GRANT_USES,
-                    uses_left: DEFAULT_GRANT_USES,
+                    uses,
+                    uses_left: uses,
                 });
             }
         }
@@ -417,6 +422,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -444,6 +450,7 @@ mod tests {
                 &destination.to_ascii_uppercase(),
                 &paths(&["docs/a.md", "docs/b.md", "docs/a.md"]),
                 Some(Duration::from_secs(60)),
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -453,6 +460,7 @@ mod tests {
                 &destination,
                 &paths(&["src/x.rs"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -462,6 +470,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/c.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -493,18 +502,39 @@ mod tests {
         let (store, _tmp) = store("grants-refused");
 
         let err = store
-            .grant("req", "bob", &paths(&["docs/a.md"]), None, t_epoch(0))
+            .grant(
+                "req",
+                "bob",
+                &paths(&["docs/a.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(0),
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("32-hex destination hash"), "{err}");
         let err = store
-            .grant("req", &fake_hash(0x2b), &[], None, t_epoch(0))
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &[],
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(0),
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("between 1 and 16"), "{err}");
         let many: Vec<String> = (0..17).map(|n| format!("docs/{n}.md")).collect();
         let err = store
-            .grant("req", &fake_hash(0x2b), &many, None, t_epoch(0))
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &many,
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(0),
+            )
             .unwrap_err()
             .to_string();
         assert!(err.contains("not 17"), "{err}");
@@ -512,7 +542,14 @@ mod tests {
             let err = format!(
                 "{:#}",
                 store
-                    .grant("req", &fake_hash(0x2b), &paths(&[bad]), None, t_epoch(0))
+                    .grant(
+                        "req",
+                        &fake_hash(0x2b),
+                        &paths(&[bad]),
+                        None,
+                        DEFAULT_GRANT_USES,
+                        t_epoch(0),
+                    )
                     .unwrap_err()
             );
             assert!(err.contains("not a wire path"), "{bad:?}: {err}");
@@ -539,6 +576,7 @@ mod tests {
                     &fake_hash(0x2b),
                     &paths(&["docs/a.md"]),
                     None,
+                    DEFAULT_GRANT_USES,
                     t_epoch(0),
                 )
                 .unwrap_err()
@@ -552,6 +590,7 @@ mod tests {
                     &fake_hash(0x2b),
                     &paths(&["docs/a.md"]),
                     None,
+                    DEFAULT_GRANT_USES,
                     t_epoch(0),
                 )
                 .unwrap();
@@ -564,10 +603,24 @@ mod tests {
         let (store, _tmp) = store("grants-two-peers");
         let (first, second) = (fake_hash(0x2b), fake_hash(0x3c));
         store
-            .grant("req", &first, &paths(&["docs/a.md"]), None, t_epoch(1_000))
+            .grant(
+                "req",
+                &first,
+                &paths(&["docs/a.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .grant("req", &second, &paths(&["docs/b.md"]), None, t_epoch(1_000))
+            .grant(
+                "req",
+                &second,
+                &paths(&["docs/b.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(1_000),
+            )
             .unwrap();
 
         let records = store.list().unwrap();
@@ -593,7 +646,14 @@ mod tests {
                 .unwrap()
         );
         store
-            .grant("req", &second, &paths(&["docs/c.md"]), None, t_epoch(1_000))
+            .grant(
+                "req",
+                &second,
+                &paths(&["docs/c.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(1_000),
+            )
             .unwrap();
         assert!(
             store
@@ -612,10 +672,24 @@ mod tests {
         let (store, _tmp) = store("grants-revoke");
         let (identity, first, second) = (fake_hash(0x1a), fake_hash(0x2b), fake_hash(0x3c));
         store
-            .grant("req", &first, &paths(&["docs/a.md"]), None, t_epoch(1_000))
+            .grant(
+                "req",
+                &first,
+                &paths(&["docs/a.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(1_000),
+            )
             .unwrap();
         store
-            .grant("req", &second, &paths(&["docs/b.md"]), None, t_epoch(1_000))
+            .grant(
+                "req",
+                &second,
+                &paths(&["docs/b.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(1_000),
+            )
             .unwrap();
         store
             .grant(
@@ -623,6 +697,7 @@ mod tests {
                 &first,
                 &paths(&["docs/c.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -667,6 +742,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -712,7 +788,14 @@ mod tests {
         };
         let granted = ["docs/a.md", "src/b.rs", "notes/c.txt"];
         store
-            .grant("req", &destination, &paths(&granted), None, t_epoch(1_000))
+            .grant(
+                "req",
+                &destination,
+                &paths(&granted),
+                None,
+                DEFAULT_GRANT_USES,
+                t_epoch(1_000),
+            )
             .unwrap();
 
         for path in granted {
@@ -760,6 +843,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md", "docs/b.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -795,6 +879,45 @@ mod tests {
     }
 
     #[test]
+    fn an_explicit_uses_count_lends_exactly_that_many_fetches() {
+        let (store, _tmp) = store("grants-uses");
+        let destination = fake_hash(0x2b);
+        let peer = PeerRef {
+            identity: &fake_hash(0x1a),
+            destination: &destination,
+        };
+        let record = store
+            .grant(
+                "req",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                3,
+                t_epoch(1_000),
+            )
+            .unwrap();
+        assert_eq!(record.paths[0].uses, 3);
+
+        for _ in 0..3 {
+            assert!(store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
+        }
+        assert!(!store.consume(&peer, "docs/a.md", t_epoch(1_000)).unwrap());
+
+        let err = store
+            .grant(
+                "none",
+                &destination,
+                &paths(&["docs/a.md"]),
+                None,
+                0,
+                t_epoch(1_000),
+            )
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("at least one use"), "{err}");
+    }
+
+    #[test]
     fn refund_restores_one_use_and_a_refund_after_expiry_restores_nothing() {
         let (store, _tmp) = store("grants-refund");
         let destination = fake_hash(0x2b);
@@ -808,6 +931,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 Some(Duration::from_secs(10)),
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -841,6 +965,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -873,6 +998,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -902,6 +1028,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 Some(Duration::from_secs(10)),
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -911,6 +1038,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/b.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -961,6 +1089,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -970,6 +1099,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/b.md"]),
                 Some(Duration::from_secs(1)),
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -979,6 +1109,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/c.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1001,6 +1132,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1035,6 +1167,7 @@ mod tests {
                     &destination,
                     &paths(&["docs/b.md"]),
                     None,
+                    DEFAULT_GRANT_USES,
                     t_epoch(1_000)
                 )
                 .is_err()
@@ -1050,6 +1183,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1074,6 +1208,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1098,6 +1233,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1125,6 +1261,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1149,6 +1286,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1203,6 +1341,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1235,6 +1374,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1244,6 +1384,7 @@ mod tests {
                 &destination,
                 &paths(&["src/x.rs"]),
                 Some(Duration::from_secs(60)),
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1256,6 +1397,7 @@ mod tests {
                 &destination,
                 &paths(&["docs/c.md", "docs/d.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1273,6 +1415,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap();
@@ -1367,6 +1510,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &paths(&["docs/a.md"]),
                 None,
+                DEFAULT_GRANT_USES,
                 t_epoch(1_000),
             )
             .unwrap_err()
@@ -1401,7 +1545,7 @@ mod tests {
             .into_iter()
             .map(|(id, peer, paths, ttl)| {
                 store
-                    .grant(id, peer, &paths, ttl, t_epoch(1_000))
+                    .grant(id, peer, &paths, ttl, DEFAULT_GRANT_USES, t_epoch(1_000))
                     .unwrap_err()
                     .to_string()
             })
@@ -1498,6 +1642,7 @@ mod tests {
                     &fake_hash(0x2b),
                     &paths(&["docs/a.md"]),
                     None,
+                    DEFAULT_GRANT_USES,
                     t_epoch(1_000),
                 )
             }
@@ -1534,6 +1679,7 @@ mod tests {
                     &fake_hash(0x2b),
                     &paths(&["docs/a.md"]),
                     None,
+                    DEFAULT_GRANT_USES,
                     t_epoch(1_000),
                 )
                 .unwrap();
