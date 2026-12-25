@@ -1,6 +1,6 @@
 #![cfg(unix)]
 
-use super::*;
+use super::super::dialogs::compose::{broadcast, send, trust_session, trust_user};
 use crate::config::AppState;
 use crate::mesh::message::PeerKind;
 use crate::mesh::short;
@@ -9,8 +9,11 @@ use crate::mesh::test_support::{
 };
 use crate::mesh::trust::{IdentityStanding, Tier, TrustOptions, TrustRecord};
 use crate::prompt::{PromptAnswer, ScriptedPrompter};
+use crate::repl::mesh::{CoreCx, CoreOutcome};
 use crate::testing::TestConfigDirGuard;
+use crate::tui::popups::run::CoreJob;
 use crate::utils::create_abort_signal;
+use anyhow::Result;
 use rns_transport::iface::tcp_server::TcpServer;
 use serial_test::serial;
 use std::sync::Arc;

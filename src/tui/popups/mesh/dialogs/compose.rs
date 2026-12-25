@@ -327,7 +327,7 @@ fn on_offer(answer: Answer, target: &Target<'_>, aside: Option<Box<OpenModal>>) 
     }
 }
 
-fn send(destination: String, text: String) -> CoreJob {
+pub(in crate::tui::popups::mesh) fn send(destination: String, text: String) -> CoreJob {
     Box::new(move |cx| Box::pin(async move { send_message(&cx, &destination, &text).await }))
 }
 
@@ -353,7 +353,7 @@ fn nothing_sent() -> CoreOutcome {
     }
 }
 
-fn broadcast(text: String) -> CoreJob {
+pub(in crate::tui::popups::mesh) fn broadcast(text: String) -> CoreJob {
     Box::new(move |cx| {
         Box::pin(async move {
             confirmed(&cx, broadcast_confirm(), |consent| {
@@ -364,7 +364,7 @@ fn broadcast(text: String) -> CoreJob {
     })
 }
 
-fn trust_session(destination: String) -> CoreJob {
+pub(in crate::tui::popups::mesh) fn trust_session(destination: String) -> CoreJob {
     Box::new(move |cx| {
         Box::pin(async move {
             let store = cx
@@ -384,7 +384,7 @@ fn trust_session(destination: String) -> CoreJob {
 
 /// Trusts every session of the user as `.mesh access trust user` does; one
 /// whose every session is trusted already is told so with nothing asked.
-fn trust_user(identity: String) -> CoreJob {
+pub(in crate::tui::popups::mesh) fn trust_user(identity: String) -> CoreJob {
     Box::new(move |cx| {
         Box::pin(async move {
             let store = cx
@@ -581,9 +581,6 @@ impl PickRows for Recipients {
         (styled(&row.segments, theme), tag)
     }
 }
-
-#[cfg(test)]
-mod live_tests;
 
 #[cfg(test)]
 mod tests {
