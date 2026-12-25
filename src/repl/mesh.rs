@@ -6521,7 +6521,8 @@ mod tests {
 
         /// The `sections:` line names every section of the served brief, present or not:
         /// a missing digest reads differently under auto (none yet) and manual (not used),
-        /// and a missing note says what sets it.
+        /// a missing note says what sets it, and the session note shows as served under
+        /// auto and as not served, with the reason, under manual.
         #[test]
         #[serial]
         fn bare_mesh_brief_names_each_section_present_or_not() {
@@ -6537,7 +6538,7 @@ mod tests {
             assert_eq!(lines[0], "brief mode: auto", "{out}");
             assert_eq!(
                 lines[1],
-                "sections: card . digest (none yet) . your note (none; .mesh envoy brief note \"text\" sets it) . todo (empty)",
+                "sections: card . digest (none yet) . session notes (none; the model writes them with mesh__envoy_note) . your note (none; .mesh envoy brief note \"text\" sets it) . todo (empty)",
                 "{out}"
             );
             assert_eq!(
@@ -6555,12 +6556,23 @@ mod tests {
             ctx.app
                 .mesh
                 .set_user_brief(Some("we ship on Friday".to_string()));
+            ctx.app
+                .mesh
+                .set_session_note(Some("switched to the streaming parser".to_string()));
             let out = run_async(out_of(&mut ctx, ".mesh envoy brief")).unwrap();
             assert!(
                 out.contains(&format!(
-                    "\nsections: card . digest (as of {}) . your note . todo (empty)\n",
+                    "\nsections: card . digest (as of {}) . session notes . your note . todo (empty)\n",
                     rfc3339_utc(generated_at)
                 )),
+                "{out}"
+            );
+            assert!(
+                out.contains("## Notes from the session\nswitched to the streaming parser"),
+                "{out}"
+            );
+            assert!(
+                out.contains(ctx.app.mesh.brief().unwrap().render_for_human()),
                 "{out}"
             );
 
@@ -6571,10 +6583,11 @@ mod tests {
             let out = run_async(out_of(&mut ctx, ".mesh envoy brief")).unwrap();
             assert!(
                 out.contains(
-                    "\nsections: card . digest (not used in manual mode) . your note . todo (empty)\n"
+                    "\nsections: card . digest (not used in manual mode) . session notes (not served in manual mode, which keeps model-written text out) . your note . todo (empty)\n"
                 ),
                 "{out}"
             );
+            assert!(!out.contains("streaming parser"), "{out}");
         }
 
         /// Each mode confirmation says what the envoy answers peers from under that mode

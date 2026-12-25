@@ -4,16 +4,16 @@ use super::*;
 /// it, the brief derived from them, and the progress-point deferral that feeds the
 /// snapshot inside a long turn.
 ///
-/// The snapshot, objective override, digest, user brief and brief live in lock-free slots:
-/// the REPL holds the session context write-locked for a whole turn, so anything that
-/// serves peers must be readable without it.
+/// The snapshot, objective override, digest, session note, user brief and brief live in
+/// lock-free slots: the REPL holds the session context write-locked for a whole turn, so
+/// anything that serves peers must be readable without it.
 ///
 /// `snapshot()` is the picture taken at the last turn boundary, or at the last progress
 /// point inside a long turn. `objective_override()`,
-/// `digest()` and `user_brief()` are live and may be newer than it. Consumers overlay
-/// `objective_override()` on `snapshot().objective` when it is `Some`. `brief()` is
-/// derived: `reassemble` rebuilds it from the snapshot, the digest and the user
-/// brief whenever any of them changes. The live `brief()` is authoritative, including
+/// `digest()`, `session_note()` and `user_brief()` are live and may be newer than it.
+/// Consumers overlay `objective_override()` on `snapshot().objective` when it is `Some`.
+/// `brief()` is derived: `reassemble` rebuilds it from the snapshot, the digest and the
+/// two notes whenever any of them changes. The live `brief()` is authoritative, including
 /// `None`: a cleared brief must not fall back to `snapshot().brief`, which is the value
 /// at capture, kept so a snapshot is self-describing.
 ///
@@ -35,6 +35,7 @@ pub(super) struct BriefBoard {
     objective_override: ArcSwapOption<String>,
     digest: ArcSwapOption<Digest>,
     digest_epoch: AtomicU64,
+    session_note: ArcSwapOption<String>,
     user_brief: ArcSwapOption<String>,
     brief: ArcSwapOption<Brief>,
     reassembly: parking_lot::Mutex<()>,
@@ -203,11 +204,30 @@ impl BriefBoard {
         self.user_brief.load_full()
     }
 
+    /// Stores or clears the note the session's model writes for its envoy, beside the
+    /// user's own note, which it never touches.
+    pub(super) fn set_session_note(
+        &self,
+        text: Option<String>,
+        card: &dyn CardSource,
+        hooks: &MeshHooks,
+    ) {
+        let rebuilding = self.reassembly.lock();
+        self.session_note.store(non_blank(text));
+        if self.reassemble_locked(&rebuilding, card) {
+            self.fire_brief_updated(hooks, BriefUpdateSource::Session);
+        }
+    }
+
+    pub(super) fn session_note(&self) -> Option<Arc<String>> {
+        self.session_note.load_full()
+    }
+
     pub(super) fn brief(&self) -> Option<Arc<Brief>> {
         self.brief.load_full()
     }
 
-    /// Rebuilds the served brief from the current snapshot, digest and user brief, its card
+    /// Rebuilds the served brief from the current snapshot, digest and notes, its card
     /// carrying the session and person names `/status` serves. The
     /// snapshot's `brief.mode` decides what goes in; with no snapshot yet there is no mode
     /// to honour, so nothing is served. Rebuilds are serialised: the digest task and the
@@ -247,11 +267,13 @@ impl BriefBoard {
                 true,
             )
             .with_session_label(card.session_label().as_deref());
+            let session_note = self.session_note();
             let user_brief = self.user_brief();
             assemble_brief(
                 snapshot.brief.mode,
                 Some(&status_card),
                 digest.as_deref(),
+                session_note.as_deref().map(String::as_str),
                 user_brief.as_deref().map(String::as_str),
                 &snapshot.todo,
             )

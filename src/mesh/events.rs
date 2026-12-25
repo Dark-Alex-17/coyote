@@ -79,6 +79,7 @@ pub(crate) enum Routed {
 pub(crate) enum BriefUpdateSource {
     User,
     Digest,
+    Session,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -591,6 +592,7 @@ impl MeshEvent {
                 let source = match source {
                     BriefUpdateSource::User => "user",
                     BriefUpdateSource::Digest => "digest",
+                    BriefUpdateSource::Session => "session",
                 };
                 envs.push((BRIEF_SOURCE, source.to_string()));
                 envs.push((BRIEF_CHARS, chars.to_string()));

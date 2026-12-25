@@ -36,7 +36,7 @@ use crate::function::FunctionDeclaration;
 use crate::function::mesh::{
     ALREADY_STAGED_AT_KEY, ALREADY_STAGED_PRESENT_KEY, ANSWERED_FROM_LOCAL_CLAIMS, EXPIRED_AT_KEY,
     LIST_PEER_CALL_LEAD, MESH_FUNCTION_PREFIX, MESSAGE_ID_KEY, NOT_SHARED_ALREADY_FETCHED,
-    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, mesh_function_declarations,
+    NOT_SHARED_GRANT_EXPIRED, NOT_SHARED_UNKNOWN, envoy_note, mesh_function_declarations,
 };
 use crate::hooks::HookEvent;
 use crate::mesh::brief::{Digest, assemble_brief};
@@ -94,13 +94,15 @@ use crate::repl::mesh::{
     BRIEF_DIGEST_NONE_YET_LABEL, BRIEF_DIGEST_UNUSED_LEAD, BRIEF_DIGEST_UNUSED_TAIL,
     BRIEF_MANUAL_PREVIEW_ROW, BRIEF_MODE_AUTO_LINE, BRIEF_MODE_MANUAL_LINE, BRIEF_MODE_OFF_LINE,
     BRIEF_NOT_YET, BRIEF_NOTE_LABEL, BRIEF_NOTE_NONE_LABEL, BRIEF_OFF_BARE, BRIEF_OFF_PREVIEW_ROW,
-    BRIEF_SECTION_SEPARATOR, BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL, COLLECT_FROM_THAT_SESSION,
-    COMMANDS, CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL, DID_YOU_MEAN_LEAD,
-    DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD, DISMISS_ALL_SILENT_TAIL,
-    DISMISS_ALL_TOLD_TAIL, DISMISSED_SILENT_TEMPLATE, DISMISSED_TOLD_TEMPLATE,
-    DROPPED_WARNING_TAIL, EARLIER_USER_HASHES_KEY, EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL,
-    ENVOY_MEMORY_KEY, FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD,
-    FETCH_PROGRESS_TAIL, FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
+    BRIEF_SECTION_SEPARATOR, BRIEF_SESSION_NOTE_LABEL, BRIEF_SESSION_NOTE_MANUAL_LABEL,
+    BRIEF_SESSION_NOTE_NONE_LABEL, BRIEF_TODO_EMPTY_LABEL, BRIEF_TODO_LABEL,
+    COLLECT_FROM_THAT_SESSION, COMMANDS, CONNECTING_WARNING_TAIL, DECLINING_LEAD, DECLINING_TAIL,
+    DID_YOU_MEAN_LEAD, DID_YOU_MEAN_TAIL, DISCONNECTED_WARNING_TAIL, DISMISS_ALL_LEAD,
+    DISMISS_ALL_SILENT_TAIL, DISMISS_ALL_TOLD_TAIL, DISMISSED_SILENT_TEMPLATE,
+    DISMISSED_TOLD_TEMPLATE, DROPPED_WARNING_TAIL, EARLIER_USER_HASHES_KEY,
+    EFFECTIVE_SHARES_TABLE_HEADER, ENVOY_ASKS_LABEL, ENVOY_MEMORY_KEY,
+    FETCH_ANSWERED_LOCALLY_TEMPLATE, FETCH_PROGRESS_FROM, FETCH_PROGRESS_LEAD, FETCH_PROGRESS_TAIL,
+    FETCH_PROGRESS_WAIT, FETCH_UNREACHABLE_TAIL, FOLLOW_UP_FROM_THAT_SESSION,
     FOLLOW_UP_PROGRESS_TEMPLATE, FORGET_CLAIMS_MANY, FORGET_CLAIMS_ONE, FORGET_CLAIMS_TAIL,
     FORGOT_LEAD, FORGOT_MEMORY_LEAD, FORGOT_MEMORY_TAIL, FORGOT_TAIL, GROUPS, HOURLY_CADENCE,
     INBOUND_AWAITING, INBOX_ANSWERING, INBOX_CLEAR_LEAD, INBOX_CLEAR_TAIL, INBOX_CLEAR_UNDONE,
@@ -3171,19 +3173,20 @@ fn the_configuration_page_gives_every_steering_key_the_code_default() {
 
 /// Mesh.md's and Mesh-Trust-Model.md's steering sections say steering is off until the
 /// user turns it on. Mesh.md keeps `mesh__answer_steer` apart from the counted mesh tools,
-/// which do not declare it, and says an escalated proposal reaches the model only as a
-/// steer; the trust page calls an exclusion a sending session address and quotes the
-/// steering help on what revoking, blocking or forgetting a user takes.
+/// which do not declare it or `mesh__envoy_note`, and says an escalated proposal reaches
+/// the model only as a steer; the trust page calls an exclusion a sending session address
+/// and quotes the steering help on what revoking, blocking or forgetting a user takes.
 #[test]
 fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
     let declarations = mesh_function_declarations();
-    assert!(
-        declarations
-            .iter()
-            .all(|declaration| declaration.name != answer::name()),
-        "mesh_function_declarations now declares {}",
-        answer::name()
-    );
+    for per_request in [answer::name(), envoy_note::name()] {
+        assert!(
+            declarations
+                .iter()
+                .all(|declaration| declaration.name != per_request),
+            "mesh_function_declarations now declares {per_request}"
+        );
+    }
     let records = "Revoking, blocking or forgetting a user takes their steering records with them.";
     assert!(
         source_reads::fn_body("src/repl/mesh/help.rs", "group_under_the_hood").contains(records),
@@ -5123,7 +5126,7 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
 /// card is served to trusted peers, the brief is what the envoy answers them from, never
 /// the transcript and never sent as such. The same section explains the digest with the
 /// two thresholds the code applies, the heading `assemble_brief` gives it, the two config
-/// keys that shape it, the note's role beside it, and the four section labels bare
+/// keys that shape it, the note's role beside it, and the five section labels bare
 /// `.mesh envoy brief` prints in the order the code joins them. The card-vs-brief box is
 /// read with its `> ` markers stripped, so a phrase it wraps across lines is pinned as the
 /// sentence it is. The mode table's `off` row says no brief is assembled and the card
@@ -5140,6 +5143,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
         MeshBrief::Auto,
         None,
         Some(&digest),
+        None,
         None,
         &TodoList::default(),
     )
@@ -5158,6 +5162,7 @@ fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
     let present_labels = [
         BRIEF_CARD_LABEL.to_string(),
         format!("{BRIEF_DIGEST_AS_OF_LEAD}<time>{BRIEF_DIGEST_AS_OF_TAIL}"),
+        BRIEF_SESSION_NOTE_LABEL.to_string(),
         BRIEF_NOTE_LABEL.to_string(),
         BRIEF_TODO_LABEL.to_string(),
     ]
@@ -6202,6 +6207,9 @@ fn the_brief_section_labels_are_ascii_and_the_pages_quote_them() {
         format!("{BRIEF_DIGEST_AS_OF_LEAD}<time>{BRIEF_DIGEST_AS_OF_TAIL}"),
         BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
         format!("{BRIEF_DIGEST_UNUSED_LEAD}<mode>{BRIEF_DIGEST_UNUSED_TAIL}"),
+        BRIEF_SESSION_NOTE_LABEL.to_string(),
+        BRIEF_SESSION_NOTE_NONE_LABEL.to_string(),
+        BRIEF_SESSION_NOTE_MANUAL_LABEL.to_string(),
         BRIEF_NOTE_LABEL.to_string(),
         BRIEF_NOTE_NONE_LABEL.to_string(),
         BRIEF_TODO_LABEL.to_string(),
@@ -7579,6 +7587,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             BRIEF_DIGEST_NONE_YET_LABEL,
             BRIEF_DIGEST_UNUSED_LEAD,
             BRIEF_DIGEST_UNUSED_TAIL,
+            BRIEF_SESSION_NOTE_LABEL,
+            BRIEF_SESSION_NOTE_NONE_LABEL,
+            BRIEF_SESSION_NOTE_MANUAL_LABEL,
             BRIEF_NOTE_LABEL,
             BRIEF_NOTE_NONE_LABEL,
             BRIEF_TODO_LABEL,
@@ -7593,6 +7604,9 @@ fn the_messages_the_pages_quote_keep_their_wording() {
             "digest (none yet)",
             "digest (not used in ",
             " mode)",
+            "session notes",
+            "session notes (none; the model writes them with mesh__envoy_note)",
+            "session notes (not served in manual mode, which keeps model-written text out)",
             "your note",
             "your note (none; .mesh envoy brief note \"text\" sets it)",
             "todo",
@@ -9967,7 +9981,7 @@ mod mesh_docs {
             (
                 "brief_sections",
                 "the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest",
-                "[card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)",
+                "[card, &digest, session_note, note, todo].join(BRIEF_SECTION_SEPARATOR)",
             ),
             (
                 "render_sync",

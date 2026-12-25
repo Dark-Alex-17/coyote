@@ -86,6 +86,13 @@ fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
         _ if mode == MeshBrief::Auto => BRIEF_DIGEST_NONE_YET_LABEL.to_string(),
         _ => format!("{BRIEF_DIGEST_UNUSED_LEAD}{mode}{BRIEF_DIGEST_UNUSED_TAIL}"),
     };
+    let session_note = if has(BriefSource::SessionNote) {
+        BRIEF_SESSION_NOTE_LABEL
+    } else if mode == MeshBrief::Auto {
+        BRIEF_SESSION_NOTE_NONE_LABEL
+    } else {
+        BRIEF_SESSION_NOTE_MANUAL_LABEL
+    };
     let note = if has(BriefSource::UserBrief) {
         BRIEF_NOTE_LABEL
     } else {
@@ -96,7 +103,7 @@ fn brief_sections(brief: &Brief, mode: MeshBrief) -> String {
     } else {
         BRIEF_TODO_EMPTY_LABEL
     };
-    [card, &digest, note, todo].join(BRIEF_SECTION_SEPARATOR)
+    [card, &digest, session_note, note, todo].join(BRIEF_SECTION_SEPARATOR)
 }
 
 pub(crate) const BRIEF_CARD_LABEL: &str = "card";
@@ -106,6 +113,11 @@ pub(crate) const BRIEF_DIGEST_AS_OF_TAIL: &str = ")";
 pub(crate) const BRIEF_DIGEST_NONE_YET_LABEL: &str = "digest (none yet)";
 pub(crate) const BRIEF_DIGEST_UNUSED_LEAD: &str = "digest (not used in ";
 pub(crate) const BRIEF_DIGEST_UNUSED_TAIL: &str = " mode)";
+pub(crate) const BRIEF_SESSION_NOTE_LABEL: &str = "session notes";
+pub(crate) const BRIEF_SESSION_NOTE_NONE_LABEL: &str =
+    "session notes (none; the model writes them with mesh__envoy_note)";
+pub(crate) const BRIEF_SESSION_NOTE_MANUAL_LABEL: &str =
+    "session notes (not served in manual mode, which keeps model-written text out)";
 pub(crate) const BRIEF_NOTE_LABEL: &str = "your note";
 pub(crate) const BRIEF_NOTE_NONE_LABEL: &str =
     "your note (none; .mesh envoy brief note \"text\" sets it)";

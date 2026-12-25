@@ -2536,6 +2536,9 @@ impl RequestContext {
             self.graph_chat_fc_warned = false;
             self.edit_todos(TodoState::reset);
             self.notices = NoticeStore::default();
+            if self.owns_mesh_session() {
+                self.app.mesh.set_session_note(None);
+            }
             if let Some(delegate) = self.delegate_agent_mut() {
                 delegate.exit_session();
             }
@@ -18298,6 +18301,37 @@ mod tests {
         assert!(ctx.session.is_some());
         ctx.exit_session().unwrap();
         assert!(ctx.session.is_none());
+    }
+
+    #[test]
+    fn ending_the_session_clears_the_session_note_and_keeps_the_user_note() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.app
+            .mesh
+            .set_user_brief(Some("Ask before merging".into()));
+        ctx.app
+            .mesh
+            .set_session_note(Some("Chose the streaming parser".into()));
+
+        let mut child = create_test_ctx();
+        child.app = Arc::clone(&ctx.app);
+        child.current_depth = 1;
+        child.self_agent_id = Some("child-1".into());
+        child.session = Some(Session::default());
+        child.exit_session().unwrap();
+        assert!(
+            ctx.app.mesh.session_note().is_some(),
+            "a child's session is not the one the note was written for"
+        );
+
+        ctx.exit_session().unwrap();
+
+        assert!(ctx.app.mesh.session_note().is_none());
+        assert_eq!(
+            ctx.app.mesh.user_brief().unwrap().as_str(),
+            "Ask before merging"
+        );
     }
 
     fn exit_a_session_saved_on_disk(agent: Option<&str>) -> Option<ExitedSession> {

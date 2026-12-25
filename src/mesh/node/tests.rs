@@ -1142,6 +1142,92 @@ fn set_user_brief_fires_brief_updated_only_when_the_served_brief_changes() {
 }
 
 #[test]
+fn set_session_note_fires_brief_updated_from_the_session_without_the_text() {
+    let slot = MeshSlot::default();
+    slot.publish(snapshot_fixture());
+    let sink = RecordingHookSink::attach(&slot.hooks());
+
+    slot.set_session_note(Some("Chose the streaming parser".to_string()));
+
+    let envs = one_fire(&sink, HookEvent::MeshBriefUpdated);
+    assert_eq!(
+        env_value(&envs, "COYOTE_MESH_BRIEF_SOURCE"),
+        Some("session")
+    );
+    let served = slot.brief().unwrap().text.chars().count();
+    assert_eq!(
+        env_value(&envs, "COYOTE_MESH_BRIEF_CHARS"),
+        Some(served.to_string().as_str())
+    );
+    for (key, value) in &envs {
+        assert!(
+            !value.contains("streaming"),
+            "{key}={value} carries the note"
+        );
+    }
+    slot.set_session_note(Some("Chose the streaming parser".to_string()));
+    assert!(sink.drain().is_empty(), "the same text changes nothing");
+}
+
+#[test]
+fn a_session_note_is_served_beside_the_user_note_and_never_replaces_it() {
+    let slot = MeshSlot::default();
+    slot.publish(snapshot_fixture());
+    slot.set_user_brief(Some("Ask before merging".into()));
+
+    slot.set_session_note(Some("Chose the streaming parser".into()));
+    assert_eq!(slot.user_brief().unwrap().as_str(), "Ask before merging");
+    let text = slot.brief().unwrap().text.clone();
+    let session = text
+        .find("## Notes from the session\nChose the streaming parser")
+        .unwrap();
+    let user = text
+        .find("## Note from the user\nAsk before merging")
+        .unwrap();
+    assert!(session < user, "{text}");
+
+    slot.set_session_note(None);
+    assert!(slot.session_note().is_none());
+    assert_eq!(slot.user_brief().unwrap().as_str(), "Ask before merging");
+    let text = slot.brief().unwrap().text.clone();
+    assert!(!text.contains("## Notes from the session"), "{text}");
+    assert!(
+        text.contains("## Note from the user\nAsk before merging"),
+        "{text}"
+    );
+}
+
+#[test]
+fn a_session_note_is_not_served_under_manual_or_off() {
+    for mode in [MeshBrief::Manual, MeshBrief::Off] {
+        let slot = MeshSlot::default();
+        let mut snapshot = snapshot_fixture();
+        snapshot.brief.mode = mode;
+        slot.publish(snapshot);
+        slot.set_session_note(Some("Chose the streaming parser".into()));
+        let served = slot.brief().map(|brief| brief.text.clone());
+        assert!(
+            !served.as_deref().unwrap_or_default().contains("streaming"),
+            "{mode}: {served:?}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn stopping_the_mesh_clears_the_session_note() {
+    let slot = MeshSlot::default();
+    slot.publish(snapshot_fixture());
+    slot.set_user_brief(Some("Ask before merging".into()));
+    slot.set_session_note(Some("Chose the streaming parser".into()));
+
+    slot.stop().await.unwrap();
+
+    assert!(slot.session_note().is_none());
+    assert_eq!(slot.user_brief().unwrap().as_str(), "Ask before merging");
+    assert!(!slot.brief().unwrap().text.contains("streaming"));
+}
+
+#[test]
 fn publish_digest_at_fires_brief_updated_from_the_digest_for_the_current_epoch_only() {
     let slot = MeshSlot::default();
     slot.publish(snapshot_fixture());
