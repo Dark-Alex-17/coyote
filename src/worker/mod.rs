@@ -2,6 +2,8 @@
 //! envoy attached, every peer message and ask lands in the node's inbox unanswered.
 
 mod boxes;
+mod intake;
+mod replies;
 mod runs_bridge;
 
 use crate::config::mesh_config::WorkerConfig;

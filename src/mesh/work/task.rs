@@ -30,10 +30,6 @@ pub(crate) struct TaskRecord {
 }
 
 impl TaskRecord {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker admits tasks")
-    )]
     pub(crate) fn admit(
         id: String,
         requester: String,
@@ -335,10 +331,6 @@ pub(crate) enum TerminalOutcome {
 }
 
 impl TerminalOutcome {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker sends replies")
-    )]
     pub(crate) fn disposition(&self) -> Disposition {
         match self {
             Self::Answered {} => Disposition::Answered,
@@ -350,10 +342,6 @@ impl TerminalOutcome {
 
     /// The refusal the reply tells the peer, `None` for an answer or a failure. A plain
     /// refusal has no wait that cures it, so its wait is the capacity one.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker sends replies")
-    )]
     pub(crate) fn peer_refusal(&self) -> Option<PeerRefusal> {
         match *self {
             Self::Answered {} | Self::Failed(_) => None,
@@ -449,12 +437,17 @@ impl TerminalReply {
     }
 }
 
-/// The first 16 bytes of SHA-256 over the task id then `terminal`, as 32 lowercase hex
-/// characters: the width of a message id.
-fn terminal_reply_id(task_id: &str) -> String {
+pub(crate) fn terminal_reply_id(task_id: &str) -> String {
+    reply_id(task_id, "terminal")
+}
+
+/// The first 16 bytes of SHA-256 over the task id then `tag`, as 32 lowercase hex
+/// characters: the width of a message id. Each reply a task gets has its own tag, so a
+/// resend of any of them carries the id the first send did.
+pub(crate) fn reply_id(task_id: &str, tag: &str) -> String {
     let digest = Sha256::new()
         .chain_update(task_id.as_bytes())
-        .chain_update(b"terminal")
+        .chain_update(tag.as_bytes())
         .finalize();
     hex_lower(&digest[..16])
 }

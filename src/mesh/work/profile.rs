@@ -2,7 +2,9 @@
 //! params a task may pass and the descriptors a card lists. Nothing else reads that config.
 
 use super::area::WorkArea;
-use super::fields::{ParamDescriptor, ParamType, ParamViolation, ProfileDescriptor};
+use super::fields::{FieldsRefusal, ParamDescriptor, ParamType, ParamViolation, ProfileDescriptor};
+use super::isolation::IsolationKind;
+use super::task::TerminalOutcome;
 use crate::config::CommandPrefix;
 use crate::config::mesh_config::{
     self, ParamConfig, ProfileConfig, WORKER_PARAM_NAME_MAX_CHARS, WORKER_PARAM_VALUE_MAX_CHARS,
@@ -164,6 +166,12 @@ pub(crate) enum InvalidParams {
     Rejected { param: String, fault: ParamFault },
 }
 
+impl From<InvalidParams> for TerminalOutcome {
+    fn from(_: InvalidParams) -> Self {
+        FieldsRefusal::InvalidParams.into()
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum ParamFault {
     Violation(ParamViolation),
@@ -200,6 +208,7 @@ fn value_text(value: &Value) -> String {
 pub(crate) struct CompiledProfile {
     name: String,
     default: bool,
+    sandbox: bool,
     steps: Vec<Step>,
     params: Vec<ParamSchema>,
     /// False when a card cannot describe the params exactly, such as an allowed value
@@ -208,10 +217,6 @@ pub(crate) struct CompiledProfile {
 }
 
 impl CompiledProfile {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker runs tasks")
-    )]
     pub(crate) fn name(&self) -> &str {
         &self.name
     }
@@ -234,10 +239,6 @@ impl CompiledProfile {
 
     /// Refuses an undeclared key, a missing required param and a value the param's schema
     /// rejects.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker validates task params")
-    )]
     pub(crate) fn validate(
         &self,
         raw: &Map<String, Value>,
@@ -272,6 +273,15 @@ impl CompiledProfile {
             }
         }
         Ok(ValidatedParams(accepted))
+    }
+
+    /// A sandboxed profile runs in a box; one with `sandbox: false` runs on the host.
+    pub(crate) fn isolation_kind(&self) -> IsolationKind {
+        if self.sandbox {
+            IsolationKind::Box
+        } else {
+            IsolationKind::Local
+        }
     }
 
     pub(crate) fn descriptor(&self) -> ProfileDescriptor {
@@ -423,6 +433,7 @@ impl CompiledProfile {
         Ok(Self {
             name: name.clone(),
             default,
+            sandbox: profile.sandbox,
             steps,
             params,
             expressible,
@@ -710,6 +721,11 @@ impl ProfileSet {
 
     pub(crate) fn get(&self, name: &str) -> Option<&CompiledProfile> {
         self.profiles.iter().find(|profile| profile.name == name)
+    }
+
+    /// The profile a task naming none runs, when `default_profile` is set.
+    pub(crate) fn default_profile(&self) -> Option<&CompiledProfile> {
+        self.profiles.iter().find(|profile| profile.default)
     }
 
     pub(crate) fn descriptors(&self) -> Vec<ProfileDescriptor> {

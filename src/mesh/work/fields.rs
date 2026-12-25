@@ -1,14 +1,6 @@
 //! Every `fields.work` key a task and its replies carry, read by the receiver rules of spec
 //! sections 6.2 and 7.1 and built for sending, plus the profile descriptors a card lists.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until the worker and requester exchange tasks"
-    )
-)]
-
 use super::constants::WORK_PROFILE_MAX_CHARS;
 use crate::mesh::text::display_text;
 
@@ -97,6 +89,10 @@ pub(crate) enum FieldsRefusal {
 
 impl FieldsRefusal {
     /// The refusal reason on the wire.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until a requester reads work refusals")
+    )]
     pub(crate) fn as_str(self) -> &'static str {
         match self {
             Self::NoProfile => "no_profile",
@@ -223,6 +219,10 @@ impl ProgressFields {
         }
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker reports progress")
+    )]
     pub(crate) fn to_fields(self) -> Fields {
         let mut work = Map::new();
         if let Some(percent) = self.percent {

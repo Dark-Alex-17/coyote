@@ -60,10 +60,6 @@ pub(crate) struct Origin {
 /// A work inbox's verdict on one routed message. On a link `Silent` leaves it
 /// unacknowledged, `Refuse` answers `InvalidData` and `Acked` acknowledges `ack_id`; any
 /// `followup` is the inbox's to send, never the handler's.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no worker installs a work inbox yet")
-)]
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum IntakeDecision {
     Silent,

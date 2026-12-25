@@ -90,7 +90,7 @@ impl Default for Boxes {
     expect(dead_code, reason = "no caller until the worker scheduler runs tasks")
 )]
 impl<R: BoxRuntime> Boxes<R> {
-    fn with_runtime(runtime: R) -> Self {
+    pub(crate) fn with_runtime(runtime: R) -> Self {
         Self {
             runtime,
             probed: Mutex::new(HashSet::new()),

@@ -237,6 +237,13 @@ impl WorkSessions {
         })
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until revoking a grant ends its sessions"
+        )
+    )]
     pub(crate) fn purge_identity(&mut self, identity: &AddressHash) -> Vec<Evicted> {
         self.evict_where(|session| session.identity == *identity)
     }

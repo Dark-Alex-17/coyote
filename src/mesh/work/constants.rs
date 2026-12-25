@@ -33,6 +33,13 @@ pub(crate) const WORK_ARTIFACT_GRANT_TTL_SECS: u64 = 604_800;
 pub(crate) const WORK_ARTIFACT_GRANT_USES: usize = 3;
 pub(crate) const WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY: u64 = 268_435_456;
 
+/// Records the work queue holds, tombstones included, before it admits no more. Not a
+/// spec value: a record stays under 1 KiB with every id at its cap, so this keeps the
+/// queue file at a quarter of `WORK_QUEUE_MAX_BYTES` and a cancel or tombstone always fits.
+pub(crate) const WORK_HELD_MAX: usize = 4_096;
+/// The same bound for one requester identity, so one requester cannot fill the queue.
+pub(crate) const WORK_HELD_MAX_PER_IDENTITY: usize = 512;
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -1,0 +1,1117 @@
+//! The worker's task intake. A task from a granted peer is judged and admitted to the work
+//! queue in one commit before it is acknowledged, so the one terminal reply a task gets is
+//! durable by the time the requester hears the task arrived. A requester's cancel notice
+//! comes through here too.
+
+use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
+use super::replies::{accepted_reply, terminal_reply};
+use crate::config::mesh_config::WorkerConfig;
+use crate::mesh::message::{
+    CoreRefusal, IntakeDecision, Origin, OutboundPeer, PEER_CONTENT_MAX_CHARS, PeerKind,
+    PeerMessage, WorkInbox, is_wire_id,
+};
+use crate::mesh::trust::{TrustStore, parse_hash};
+use crate::mesh::work::budget::WorkBudget;
+use crate::mesh::work::fields::{
+    AcceptedFields, CancelNotice, FailureReason, FieldsRefusal, TaskFields, is_expired,
+};
+use crate::mesh::work::grant::{Acceptance, WorkGrant, work_acceptance};
+use crate::mesh::work::isolation::{Isolation, IsolationKind};
+use crate::mesh::work::profile::{CompiledProfile, ProfileSet};
+use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
+use crate::mesh::work::sessions::{Evicted, OpenedSession, WorkSessions};
+use crate::mesh::work::task::{TaskEvent, TaskRecord, TerminalOutcome};
+
+use log::{debug, warn};
+use rns_transport::hash::AddressHash;
+use serde_json::Value;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// What either duplicate path logs. It names no id, so an id another requester holds never
+/// reaches a log line.
+const DUPLICATE_TASK: &str = "Work task id is already held; the task was not admitted again";
+
+const SECS_PER_DAY: u64 = 86_400;
+
+pub(crate) struct WorkIntake<R: BoxRuntime = SbxRuntime> {
+    trust: Arc<TrustStore>,
+    profiles: ProfileSet,
+    budget: WorkBudget,
+    enabled: bool,
+    cache_dir: PathBuf,
+    session_ttl: Duration,
+    /// Held for the whole of a task, so the sessions index, which has no lock of its own,
+    /// changes one task at a time.
+    queue: Mutex<WorkQueue>,
+    boxes: Arc<Boxes<R>>,
+}
+
+/// The parts of a task checked before it is acknowledged.
+struct Envelope {
+    identity: AddressHash,
+    destination: AddressHash,
+    thread: String,
+}
+
+impl Envelope {
+    fn read(message: &PeerMessage) -> Result<Self, CoreRefusal> {
+        // No refusal names the content and each one answers `InvalidData`; `IdMissing`
+        // keeps a missing body apart from a bad id in the handler's log.
+        if message.content.trim().is_empty()
+            || message.content.chars().count() > PEER_CONTENT_MAX_CHARS
+        {
+            return Err(CoreRefusal::IdMissing);
+        }
+        let thread = message
+            .thread
+            .clone()
+            .unwrap_or_else(|| message.message_id.clone());
+        // The id alphabet has no zero byte, so a box session's key can never be the key a
+        // host session derives from `<thread>\0local`.
+        if !is_wire_id(&message.message_id) || !is_wire_id(&thread) {
+            return Err(CoreRefusal::IdInvalid);
+        }
+        match (
+            parse_hash(&message.source_identity),
+            parse_hash(&message.source_destination),
+        ) {
+            (Some(identity), Some(destination)) => Ok(Self {
+                identity,
+                destination,
+                thread,
+            }),
+            _ => Err(CoreRefusal::IdInvalid),
+        }
+    }
+}
+
+/// What the checks after the acknowledgement resolved, kept on the record whether or not
+/// they passed.
+struct Checked<'a> {
+    profile: Option<&'a CompiledProfile>,
+    expires_at_secs: Option<u64>,
+    verdict: Result<&'a CompiledProfile, TerminalOutcome>,
+}
+
+/// What follows the acknowledgement.
+enum Followup {
+    Accepted(AcceptedFields),
+    Terminal(TerminalOutcome),
+}
+
+impl<R: BoxRuntime> WorkIntake<R> {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until the worker installs its work inbox"
+        )
+    )]
+    pub(crate) fn new(
+        config: &WorkerConfig,
+        trust: Arc<TrustStore>,
+        profiles: ProfileSet,
+        queue: WorkQueue,
+        cache_dir: PathBuf,
+        boxes: Arc<Boxes<R>>,
+    ) -> Self {
+        Self {
+            trust,
+            profiles,
+            budget: WorkBudget::from(config),
+            enabled: config.enabled,
+            cache_dir,
+            session_ttl: Duration::from_secs(config.session_ttl_days.saturating_mul(SECS_PER_DAY)),
+            queue: Mutex::new(queue),
+            boxes,
+        }
+    }
+
+    fn take_task(&self, message: PeerMessage, received_at: SystemTime) -> IntakeDecision {
+        let grant = match work_acceptance(
+            &self.trust,
+            &message.source_identity,
+            &message.source_destination,
+            self.enabled,
+        ) {
+            Acceptance::Accept(grant) => grant,
+            Acceptance::NotAccepting(_) => {
+                return IntakeDecision::Refuse(CoreRefusal::unknown_kind());
+            }
+        };
+        let envelope = match Envelope::read(&message) {
+            Ok(envelope) => envelope,
+            Err(refusal) => return IntakeDecision::Refuse(refusal),
+        };
+        let now = unix_secs(received_at);
+        let checked = self.check(&message, &grant, now);
+        let task = &message.message_id;
+        let record = TaskRecord::admit(
+            task.clone(),
+            message.source_identity.clone(),
+            message.source_destination.clone(),
+            envelope.thread.clone(),
+            checked
+                .profile
+                .map_or_else(String::new, |profile| profile.name().to_string()),
+            now,
+            checked.expires_at_secs,
+        );
+
+        let mut queue = self.queue();
+        let admitted = queue.admit_checked(record, now, |held| {
+            let profile = checked.verdict?;
+            self.budget
+                .check(&message.source_identity, &grant.overrides, held, now)
+                .map_err(TerminalOutcome::from)?;
+            Ok(profile.isolation_kind())
+        });
+        let followup = match admitted {
+            Ok(Ok(kind)) => self.accept(&mut queue, task, &envelope, kind, received_at, now),
+            Ok(Err(outcome)) => Some(Followup::Terminal(outcome)),
+            Err(QueueError::AlreadyAdmitted { .. }) => {
+                debug!("{DUPLICATE_TASK}");
+                None
+            }
+            Err(QueueError::IdTaken { .. }) => {
+                debug!("{DUPLICATE_TASK}");
+                return IntakeDecision::Refuse(CoreRefusal::IdInvalid);
+            }
+            Err(err) => {
+                warn!("Work task {task} was not admitted, so it is left unacknowledged: {err}");
+                return IntakeDecision::Silent;
+            }
+        };
+        IntakeDecision::Acked {
+            ack_id: task.clone(),
+            followup: followup
+                .and_then(|followup| reply(task, &envelope.thread, followup))
+                .map(Box::new),
+        }
+    }
+
+    /// The checks between the acknowledgement and the budget, in the order a task is
+    /// answered by: fields, expiry, the content flags, the profile, its params. They read
+    /// nothing but the task, so they run before the one queue commit that records them.
+    fn check(&self, message: &PeerMessage, grant: &WorkGrant, now: u64) -> Checked<'_> {
+        let fields = match TaskFields::read(message.fields.as_ref().unwrap_or(&Value::Null)) {
+            Ok(fields) => fields,
+            Err(refusal) => {
+                return Checked {
+                    profile: None,
+                    expires_at_secs: None,
+                    verdict: Err(refusal.into()),
+                };
+            }
+        };
+        let profile = match &fields.profile {
+            Some(name) => self.profiles.get(name),
+            None => self.profiles.default_profile(),
+        }
+        .filter(|profile| grant.covers(profile.name()));
+        Checked {
+            profile,
+            expires_at_secs: fields.expires_at_secs,
+            verdict: runnable(message, &fields, profile, now),
+        }
+    }
+
+    /// Opens the task's session and marks it accepted. A failure after the acknowledgement
+    /// still owes the requester a reply, so it finishes the task failed instead; only a
+    /// queue that cannot record even that leaves no reply to send.
+    fn accept(
+        &self,
+        queue: &mut WorkQueue,
+        task: &str,
+        envelope: &Envelope,
+        kind: IsolationKind,
+        received_at: SystemTime,
+        now: u64,
+    ) -> Option<Followup> {
+        let opened = match self.open_session(envelope, kind, received_at) {
+            Ok(opened) => opened,
+            Err(err) => {
+                warn!("Work task {task} could not open its session: {err:#}");
+                return finish_failed(queue, task, now);
+            }
+        };
+        let isolation = match kind {
+            IsolationKind::Box => Isolation::Box(opened.key.box_name()),
+            IsolationKind::Local => Isolation::Local(opened.key.state_dir(&self.cache_dir)),
+        };
+        let accept = TaskEvent::Accept {
+            session: opened.flag,
+            position: None,
+        };
+        if let Err(err) = queue.transition(task, accept, now) {
+            warn!("Work task {task} could not be accepted: {err}");
+            return finish_failed(queue, task, now);
+        }
+        debug!(
+            "Work task {task} accepted into {} session {} ({isolation:?})",
+            opened.flag.as_str(),
+            opened.key.session_name()
+        );
+        Some(Followup::Accepted(AcceptedFields {
+            session: opened.flag,
+            queue_position: None,
+        }))
+    }
+
+    /// Every evicted box is removed before the index that names it is saved: a failure or
+    /// a crash in between leaves the index naming the box, so the eviction runs again.
+    fn open_session(
+        &self,
+        envelope: &Envelope,
+        kind: IsolationKind,
+        now: SystemTime,
+    ) -> anyhow::Result<OpenedSession> {
+        let mut sessions = WorkSessions::load(&self.cache_dir, self.session_ttl)?;
+        let expired = sessions.evict_expired(now);
+        self.remove_boxes(&expired)?;
+        let opened = sessions.resume_or_fresh(
+            &envelope.identity,
+            &envelope.destination,
+            &envelope.thread,
+            kind,
+            now,
+        );
+        self.remove_boxes(&opened.evicted)?;
+        sessions.save()?;
+        Ok(opened)
+    }
+
+    fn remove_boxes(&self, evicted: &[Evicted]) -> anyhow::Result<()> {
+        for Evicted { box_name } in evicted {
+            self.boxes.remove(&Isolation::Box(box_name.clone()))?;
+        }
+        Ok(())
+    }
+
+    /// No work grant is asked for: a requester whose grant was taken back may still stop
+    /// its own task.
+    fn take_cancel(
+        &self,
+        message: &PeerMessage,
+        task: &str,
+        received_at: SystemTime,
+    ) -> IntakeDecision {
+        let by = CancelBy::Requester(message.source_identity.clone());
+        match self
+            .queue()
+            .request_cancel(task, by, unix_secs(received_at))
+        {
+            // A task that already ended or is already stopping has nothing left to cancel.
+            Ok(()) | Err(QueueError::Illegal(_)) => IntakeDecision::Acked {
+                ack_id: message.message_id.clone(),
+                followup: None,
+            },
+            // One refusal for both, so a stranger cannot learn which task ids are held.
+            Err(QueueError::NotRequester { .. } | QueueError::NoSuchTask(_)) => {
+                IntakeDecision::Refuse(CoreRefusal::InReplyTo)
+            }
+            Err(err) => {
+                warn!(
+                    "Cancel notice {} was not recorded, so it is left unacknowledged: {err}",
+                    message.message_id
+                );
+                IntakeDecision::Silent
+            }
+        }
+    }
+
+    /// A panic elsewhere leaves the queue file whole, since every change is written by
+    /// rename, so a poisoned lock is still sound.
+    fn queue(&self) -> MutexGuard<'_, WorkQueue> {
+        self.queue.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
+    fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision {
+        let cancel = message.fields.as_ref().and_then(CancelNotice::read);
+        match (message.kind, message.in_reply_to.clone(), cancel) {
+            (PeerKind::Task, _, _) => self.take_task(message, origin.received_at),
+            (PeerKind::Message, Some(task), Some(CancelNotice)) => {
+                self.take_cancel(&message, &task, origin.received_at)
+            }
+            _ => IntakeDecision::Refuse(CoreRefusal::unknown_kind()),
+        }
+    }
+}
+
+fn runnable<'a>(
+    message: &PeerMessage,
+    fields: &TaskFields,
+    profile: Option<&'a CompiledProfile>,
+    now: u64,
+) -> Result<&'a CompiledProfile, TerminalOutcome> {
+    if is_expired(fields.expires_at_secs, now) {
+        return Err(FailureReason::Expired.into());
+    }
+    if message.content_truncated {
+        return Err(FailureReason::Truncated.into());
+    }
+    if message.content_lossy {
+        return Err(FailureReason::Undecodable.into());
+    }
+    let profile = profile.ok_or(FieldsRefusal::NoProfile)?;
+    profile.validate(&fields.params)?;
+    Ok(profile)
+}
+
+/// Every id and thread a reply names passed `is_wire_id`, so building one does not fail
+/// in practice; if it does, the task's state still says what happened.
+fn reply(task: &str, thread: &str, followup: Followup) -> Option<OutboundPeer> {
+    let built = match &followup {
+        Followup::Accepted(accepted) => accepted_reply(task, thread, *accepted),
+        Followup::Terminal(outcome) => terminal_reply(task, thread, outcome, ""),
+    };
+    built
+        .inspect_err(|err| warn!("Work task {task} has no reply to send: {err}"))
+        .ok()
+}
+
+fn finish_failed(queue: &mut WorkQueue, task: &str, now: u64) -> Option<Followup> {
+    let outcome = TerminalOutcome::from(FailureReason::Error);
+    match queue.transition(task, TaskEvent::Finish(outcome.clone()), now) {
+        Ok(()) => Some(Followup::Terminal(outcome)),
+        Err(err) => {
+            warn!("Work task {task} could not be finished failed: {err}");
+            None
+        }
+    }
+}
+
+fn unix_secs(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::limits::RefusalReason;
+    use crate::mesh::message::PeerVia;
+    use crate::mesh::test_support::work::{
+        BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkerFixture,
+    };
+    use crate::mesh::test_support::{TestNode, t_epoch};
+    use crate::mesh::work::constants::{
+        WORK_HELD_MAX, WORK_HELD_MAX_PER_IDENTITY, WORK_RETRY_AFTER_CAPACITY,
+    };
+    use crate::mesh::work::fields::SessionFlag;
+    use crate::mesh::work::grant::BudgetOverrides;
+    use crate::mesh::work::isolation::WorkerBoxName;
+    use crate::mesh::work::queue::work_queue_dir;
+    use crate::mesh::work::sessions::work_sessions_path;
+    use crate::mesh::work::task::TaskState;
+    use crate::sandbox::worker_box::{KillOutcome, ProbeOutcome};
+
+    use serde_json::json;
+    use std::fs;
+    use std::path::Path;
+
+    const TASK: &str = "t0001abc";
+    const CANCEL: &str = "c0001abc";
+
+    /// Each box removed, with whether the sessions index on disk still named it then.
+    #[derive(Default)]
+    struct Removals {
+        seen: Mutex<Vec<(String, bool)>>,
+        fail: bool,
+    }
+
+    struct FakeRuntime {
+        sessions: PathBuf,
+        removals: Arc<Removals>,
+    }
+
+    impl BoxRuntime for FakeRuntime {
+        fn prepare(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<PathBuf> {
+            anyhow::bail!("intake prepares no box")
+        }
+
+        fn probe(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<ProbeOutcome> {
+            anyhow::bail!("intake probes no box")
+        }
+
+        fn kill_in_box(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<KillOutcome> {
+            anyhow::bail!("intake kills nothing")
+        }
+
+        fn stop(&self, _: &WorkerBoxName) -> anyhow::Result<()> {
+            anyhow::bail!("intake stops no box")
+        }
+
+        fn remove(&self, name: &WorkerBoxName) -> anyhow::Result<()> {
+            let listed =
+                fs::read_to_string(&self.sessions).is_ok_and(|index| index.contains(name.as_str()));
+            let mut seen = self.removals.seen.lock().unwrap();
+            seen.push((name.as_str().to_string(), listed));
+            if self.removals.fail {
+                anyhow::bail!("sbx rm failed");
+            }
+            Ok(())
+        }
+    }
+
+    fn fixture() -> WorkerFixture {
+        WorkerFixture::new(TestNode::new("intake"))
+    }
+
+    fn intake_with(fixture: &WorkerFixture, removals: Arc<Removals>) -> WorkIntake<FakeRuntime> {
+        let runtime = FakeRuntime {
+            sessions: work_sessions_path(&fixture.cache_dir()),
+            removals,
+        };
+        WorkIntake::new(
+            fixture.config(),
+            Arc::clone(&fixture.trust),
+            fixture.profiles(),
+            fixture.queue(),
+            fixture.cache_dir(),
+            Arc::new(Boxes::with_runtime(runtime)),
+        )
+    }
+
+    fn intake(fixture: &WorkerFixture) -> WorkIntake<FakeRuntime> {
+        intake_with(fixture, Arc::default())
+    }
+
+    fn route(
+        fixture: &WorkerFixture,
+        intake: &WorkIntake<FakeRuntime>,
+        message: PeerMessage,
+    ) -> IntakeDecision {
+        intake.route(message, fixture.origin(PeerVia::Direct))
+    }
+
+    fn coding(fixture: &WorkerFixture, id: &str) -> PeerMessage {
+        fixture.task(
+            &fixture.requester,
+            id,
+            json!({"profile": BOXED_PROFILE, "params": {"repo": "coyote"}}),
+        )
+    }
+
+    fn assert_refused_before_admission(
+        fixture: &WorkerFixture,
+        decision: IntakeDecision,
+        refusal: CoreRefusal,
+    ) {
+        assert_eq!(decision, IntakeDecision::Refuse(refusal));
+        assert_eq!(fixture.held_count(), 0);
+    }
+
+    /// The task was acknowledged with one reply, the terminal one for `outcome`, and the
+    /// queue file already holds that outcome. Returns that reply.
+    fn assert_finished(
+        fixture: &WorkerFixture,
+        decision: IntakeDecision,
+        id: &str,
+        outcome: TerminalOutcome,
+    ) -> OutboundPeer {
+        let reply = terminal_reply(id, id, &outcome, "").unwrap();
+        assert_eq!(
+            decision,
+            IntakeDecision::Acked {
+                ack_id: id.to_string(),
+                followup: Some(Box::new(reply.clone())),
+            },
+            "{outcome:?}"
+        );
+        assert_eq!(
+            fixture.state(id),
+            Some(TaskState::Terminal {
+                reply: outcome,
+                sent: false,
+            })
+        );
+        reply
+    }
+
+    fn assert_accepted(
+        fixture: &WorkerFixture,
+        decision: IntakeDecision,
+        id: &str,
+        thread: &str,
+        session: SessionFlag,
+    ) {
+        let accepted = AcceptedFields {
+            session,
+            queue_position: None,
+        };
+        let reply = accepted_reply(id, thread, accepted).unwrap();
+        assert_eq!(
+            decision,
+            IntakeDecision::Acked {
+                ack_id: id.to_string(),
+                followup: Some(Box::new(reply)),
+            }
+        );
+        assert_eq!(
+            fixture.state(id),
+            Some(TaskState::Accepted {
+                session,
+                position: None,
+            })
+        );
+    }
+
+    /// A session on another thread of the requester, last used 31 days ago and so past
+    /// the 30 day ttl. Returns its box name.
+    fn expired_session(fixture: &WorkerFixture) -> String {
+        let ttl = Duration::from_secs(fixture.config().session_ttl_days * SECS_PER_DAY);
+        let mut sessions = WorkSessions::load(&fixture.cache_dir(), ttl).unwrap();
+        let opened = sessions.resume_or_fresh(
+            &parse_hash(&fixture.requester.identity).unwrap(),
+            &parse_hash(&fixture.requester.destination).unwrap(),
+            "th0old01",
+            IsolationKind::Box,
+            t_epoch(WORK_NOW - 31 * SECS_PER_DAY),
+        );
+        sessions.save().unwrap();
+        opened.key.box_name().as_str().to_string()
+    }
+
+    fn sessions_index(fixture: &WorkerFixture) -> String {
+        fs::read_to_string(work_sessions_path(&fixture.cache_dir())).unwrap()
+    }
+
+    #[test]
+    fn work_turned_off_refuses_a_task_as_an_unknown_kind() {
+        let fixture = fixture().worker(|worker| worker.enabled = false);
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
+        assert_refused_before_admission(&fixture, decision, CoreRefusal::unknown_kind());
+    }
+
+    #[test]
+    fn a_requester_without_a_work_grant_is_refused_and_opens_no_session() {
+        let fixture = fixture();
+        let task = fixture.task(&fixture.stranger, TASK, json!({"profile": HOST_PROFILE}));
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_refused_before_admission(&fixture, decision, CoreRefusal::unknown_kind());
+        assert!(!work_sessions_path(&fixture.cache_dir()).exists());
+    }
+
+    #[test]
+    fn an_empty_body_is_refused_before_admission() {
+        let fixture = fixture();
+        let mut task = coding(&fixture, TASK);
+        task.content = " \n ".to_string();
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_refused_before_admission(&fixture, decision, CoreRefusal::IdMissing);
+    }
+
+    #[test]
+    fn an_oversize_body_is_refused_before_admission() {
+        let fixture = fixture();
+        let mut task = coding(&fixture, TASK);
+        task.content = "x".repeat(PEER_CONTENT_MAX_CHARS + 1);
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_refused_before_admission(&fixture, decision, CoreRefusal::IdMissing);
+    }
+
+    #[test]
+    fn a_thread_that_is_not_a_wire_id_is_refused_before_admission() {
+        let fixture = fixture();
+        let mut task = coding(&fixture, TASK);
+        task.thread = Some("th0001abc\0local".to_string());
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_refused_before_admission(&fixture, decision, CoreRefusal::IdInvalid);
+        assert!(!work_sessions_path(&fixture.cache_dir()).exists());
+    }
+
+    #[test]
+    fn a_task_id_that_is_not_a_wire_id_is_refused_before_admission() {
+        let fixture = fixture();
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, "t0001 abc"));
+        assert_refused_before_admission(&fixture, decision, CoreRefusal::IdInvalid);
+    }
+
+    #[test]
+    fn a_queue_that_cannot_be_written_leaves_the_task_unanswered() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        let dir = work_queue_dir(&fixture.cache_dir());
+        fs::create_dir_all(dir.parent().unwrap()).unwrap();
+        fs::write(&dir, "not a directory").unwrap();
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_eq!(decision, IntakeDecision::Silent);
+    }
+
+    #[test]
+    fn fields_that_do_not_read_are_answered_invalid_params() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": BOXED_PROFILE, "params": "coyote"}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(
+            &fixture,
+            decision,
+            TASK,
+            FieldsRefusal::InvalidParams.into(),
+        );
+    }
+
+    #[test]
+    fn an_expired_task_is_answered_failed() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": BOXED_PROFILE, "expires_at_secs": WORK_NOW - 1}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FailureReason::Expired.into());
+    }
+
+    #[test]
+    fn a_truncated_task_is_answered_failed() {
+        let fixture = fixture();
+        let mut task = coding(&fixture, TASK);
+        task.content_truncated = true;
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FailureReason::Truncated.into());
+    }
+
+    #[test]
+    fn a_lossy_task_is_answered_failed() {
+        let fixture = fixture();
+        let mut task = coding(&fixture, TASK);
+        task.content_lossy = true;
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FailureReason::Undecodable.into());
+    }
+
+    #[test]
+    fn an_unknown_profile_is_answered_no_profile() {
+        let fixture = fixture();
+        let task = fixture.task(&fixture.requester, TASK, json!({"profile": "nonesuch"}));
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FieldsRefusal::NoProfile.into());
+    }
+
+    #[test]
+    fn a_profile_the_grant_does_not_cover_is_answered_no_profile() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": UNGRANTED_PROFILE, "params": {"topic": "rust"}}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FieldsRefusal::NoProfile.into());
+    }
+
+    #[test]
+    fn no_profile_named_and_no_default_is_answered_no_profile() {
+        let fixture = fixture();
+        let task = fixture.task(&fixture.requester, TASK, json!({}));
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FieldsRefusal::NoProfile.into());
+    }
+
+    #[test]
+    fn no_profile_named_runs_the_default_profile_when_the_grant_covers_it() {
+        let fixture = fixture().worker(|worker| worker.default_profile = Some(HOST_PROFILE.into()));
+        let decision = route(
+            &fixture,
+            &intake(&fixture),
+            fixture.task(&fixture.requester, TASK, json!({})),
+        );
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+    }
+
+    #[test]
+    fn a_default_profile_the_grant_does_not_cover_is_answered_no_profile() {
+        let fixture =
+            fixture().worker(|worker| worker.default_profile = Some(UNGRANTED_PROFILE.into()));
+        let task = fixture.task(&fixture.requester, TASK, json!({}));
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(&fixture, decision, TASK, FieldsRefusal::NoProfile.into());
+    }
+
+    #[test]
+    fn a_param_its_schema_rejects_is_answered_invalid_params() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": BOXED_PROFILE, "params": {"repo": "x".repeat(33)}}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(
+            &fixture,
+            decision,
+            TASK,
+            FieldsRefusal::InvalidParams.into(),
+        );
+    }
+
+    #[test]
+    fn an_undeclared_param_is_answered_invalid_params() {
+        let fixture = fixture();
+        let task = fixture.task(
+            &fixture.requester,
+            TASK,
+            json!({"profile": BOXED_PROFILE, "params": {"branch": "main"}}),
+        );
+        let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(
+            &fixture,
+            decision,
+            TASK,
+            FieldsRefusal::InvalidParams.into(),
+        );
+    }
+
+    #[test]
+    fn a_spent_token_grant_is_answered_with_the_wait_until_the_day_is_up() {
+        let fixture = fixture();
+        let overrides = BudgetOverrides {
+            max_tokens_per_day: Some(1_000),
+            ..BudgetOverrides::default()
+        };
+        fixture.grant(&fixture.requester, overrides);
+        fixture.seed(vec![WorkerFixture::spent(
+            &fixture.requester.identity,
+            "s0001abc",
+            1_000,
+            0.0,
+            3_600,
+        )]);
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
+        let outcome = TerminalOutcome::BudgetExhausted {
+            reason: RefusalReason::TokenCeiling,
+            retry_after: SECS_PER_DAY - 3_600,
+        };
+        let reply = assert_finished(&fixture, decision, TASK, outcome);
+        assert!(reply.content.contains("last 24 hours"), "{}", reply.content);
+        assert_eq!(reply.retry_after, Some(82_800));
+    }
+
+    #[test]
+    fn a_spent_cost_ceiling_is_answered_with_the_wait_until_the_day_is_up() {
+        let fixture = fixture().worker(|worker| worker.max_cost_usd_per_day = 1.0);
+        fixture.seed(vec![WorkerFixture::spent(
+            &fixture.requester.identity,
+            "s0001abc",
+            0,
+            1.0,
+            7_200,
+        )]);
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
+        let outcome = TerminalOutcome::BudgetExhausted {
+            reason: RefusalReason::CostCeiling,
+            retry_after: SECS_PER_DAY - 7_200,
+        };
+        let reply = assert_finished(&fixture, decision, TASK, outcome);
+        assert!(reply.content.contains("last 24 hours"), "{}", reply.content);
+        assert_eq!(reply.retry_after, Some(79_200));
+    }
+
+    #[test]
+    fn a_full_queue_is_answered_with_the_capacity_wait() {
+        let fixture = fixture().worker(|worker| worker.queue_max = 1);
+        fixture.seed(vec![WorkerFixture::admitted(
+            &fixture.other.identity,
+            "q0001abc",
+        )]);
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
+        let outcome = TerminalOutcome::BudgetExhausted {
+            reason: RefusalReason::WorkQueueFull,
+            retry_after: WORK_RETRY_AFTER_CAPACITY,
+        };
+        let reply = assert_finished(&fixture, decision, TASK, outcome);
+        assert_eq!(reply.retry_after, Some(WORK_RETRY_AFTER_CAPACITY as u32));
+    }
+
+    #[test]
+    fn a_task_failing_two_checks_is_answered_for_the_earlier_one() {
+        let fixture = fixture();
+        let overrides = BudgetOverrides {
+            max_tokens_per_day: Some(1),
+            ..BudgetOverrides::default()
+        };
+        fixture.grant(&fixture.requester, overrides);
+        fixture.seed(vec![WorkerFixture::spent(
+            &fixture.requester.identity,
+            "s0001abc",
+            1,
+            0.0,
+            60,
+        )]);
+        let intake = intake(&fixture);
+        let expired = WORK_NOW - 1;
+        let cases: [(Value, bool, bool, TerminalOutcome); 6] = [
+            (
+                json!({"params": "coyote", "expires_at_secs": expired}),
+                false,
+                false,
+                FieldsRefusal::InvalidParams.into(),
+            ),
+            (
+                json!({"profile": BOXED_PROFILE, "expires_at_secs": expired}),
+                true,
+                false,
+                FailureReason::Expired.into(),
+            ),
+            (
+                json!({"profile": BOXED_PROFILE}),
+                true,
+                true,
+                FailureReason::Truncated.into(),
+            ),
+            (
+                json!({"profile": "nonesuch"}),
+                false,
+                true,
+                FailureReason::Undecodable.into(),
+            ),
+            (
+                json!({"profile": UNGRANTED_PROFILE, "params": {"branch": "main"}}),
+                false,
+                false,
+                FieldsRefusal::NoProfile.into(),
+            ),
+            (
+                json!({"profile": BOXED_PROFILE, "params": {"branch": "main"}}),
+                false,
+                false,
+                FieldsRefusal::InvalidParams.into(),
+            ),
+        ];
+        for (index, (work, truncated, lossy, outcome)) in cases.into_iter().enumerate() {
+            let id = format!("t{index:04}ord");
+            let mut task = fixture.task(&fixture.requester, &id, work);
+            task.content_truncated = truncated;
+            task.content_lossy = lossy;
+            let decision = route(&fixture, &intake, task);
+            assert_finished(&fixture, decision, &id, outcome);
+        }
+    }
+
+    #[test]
+    fn a_task_passing_every_check_is_accepted_fresh_then_resumed_on_its_thread() {
+        let fixture = fixture().worker(|worker| worker.max_queued_per_identity = 0);
+        let intake = intake(&fixture);
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let mut next = coding(&fixture, "t0002abc");
+        next.thread = Some(TASK.to_string());
+        let decision = route(&fixture, &intake, next);
+        assert_accepted(&fixture, decision, "t0002abc", TASK, SessionFlag::Resumed);
+    }
+
+    #[test]
+    fn a_thread_switching_isolation_gets_a_fresh_session() {
+        let fixture = fixture().worker(|worker| worker.max_queued_per_identity = 0);
+        let intake = intake(&fixture);
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let mut host = fixture.task(
+            &fixture.requester,
+            "t0002abc",
+            json!({"profile": HOST_PROFILE}),
+        );
+        host.thread = Some(TASK.to_string());
+        let decision = route(&fixture, &intake, host);
+        assert_accepted(&fixture, decision, "t0002abc", TASK, SessionFlag::Fresh);
+
+        let mut boxed = coding(&fixture, "t0003abc");
+        boxed.thread = Some(TASK.to_string());
+        let decision = route(&fixture, &intake, boxed);
+        assert_accepted(&fixture, decision, "t0003abc", TASK, SessionFlag::Resumed);
+    }
+
+    #[test]
+    fn an_expired_session_box_is_removed_while_the_index_still_names_it() {
+        let fixture = fixture();
+        let old = expired_session(&fixture);
+        let removals = Arc::new(Removals::default());
+        let intake = intake_with(&fixture, Arc::clone(&removals));
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+        assert_eq!(*removals.seen.lock().unwrap(), vec![(old.clone(), true)]);
+        assert!(!sessions_index(&fixture).contains(&old));
+    }
+
+    #[test]
+    fn a_box_that_cannot_be_removed_fails_the_task_and_stays_in_the_index() {
+        let fixture = fixture();
+        let old = expired_session(&fixture);
+        let removals = Arc::new(Removals {
+            fail: true,
+            ..Removals::default()
+        });
+        let intake = intake_with(&fixture, Arc::clone(&removals));
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
+        assert_eq!(*removals.seen.lock().unwrap(), vec![(old.clone(), true)]);
+        assert!(sessions_index(&fixture).contains(&old));
+    }
+
+    #[test]
+    fn a_cancel_from_the_requester_is_recorded_and_acked_on_either_path() {
+        for via in [PeerVia::Direct, PeerVia::StoreAndForward] {
+            let fixture = fixture();
+            let intake = intake(&fixture);
+            route(&fixture, &intake, coding(&fixture, TASK));
+
+            let cancel = fixture.cancel(&fixture.requester, CANCEL, TASK);
+            let decision = intake.route(cancel, fixture.origin(via));
+            assert_eq!(
+                decision,
+                IntakeDecision::Acked {
+                    ack_id: CANCEL.to_string(),
+                    followup: None,
+                },
+                "{via:?}"
+            );
+            assert_eq!(
+                fixture.state(TASK),
+                Some(TaskState::Terminal {
+                    reply: FailureReason::Cancelled.into(),
+                    sent: false,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_cancel_from_anyone_else_is_refused_as_if_the_task_were_unknown() {
+        for via in [PeerVia::Direct, PeerVia::StoreAndForward] {
+            let fixture = fixture();
+            let intake = intake(&fixture);
+            route(&fixture, &intake, coding(&fixture, TASK));
+
+            let stranger = fixture.cancel(&fixture.other, CANCEL, TASK);
+            let unknown = fixture.cancel(&fixture.requester, "c0002abc", "t0009abc");
+            for cancel in [stranger, unknown] {
+                let decision = intake.route(cancel, fixture.origin(via));
+                assert_eq!(
+                    decision,
+                    IntakeDecision::Refuse(CoreRefusal::InReplyTo),
+                    "{via:?}"
+                );
+            }
+            assert_eq!(
+                fixture.state(TASK),
+                Some(TaskState::Accepted {
+                    session: SessionFlag::Fresh,
+                    position: None,
+                })
+            );
+        }
+    }
+
+    #[test]
+    fn a_resent_task_is_acked_again_with_nothing_more() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        route(&fixture, &intake, coding(&fixture, TASK));
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_eq!(
+            decision,
+            IntakeDecision::Acked {
+                ack_id: TASK.to_string(),
+                followup: None,
+            }
+        );
+        assert_eq!(fixture.held_count(), 1);
+    }
+
+    #[test]
+    fn an_id_another_task_holds_is_refused_without_naming_it() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        route(&fixture, &intake, coding(&fixture, TASK));
+
+        let other = fixture.task(&fixture.other, TASK, json!({"profile": HOST_PROFILE}));
+        let case_variant = coding(&fixture, &TASK.to_uppercase());
+        for task in [other, case_variant] {
+            let decision = route(&fixture, &intake, task);
+            assert_eq!(decision, IntakeDecision::Refuse(CoreRefusal::IdInvalid));
+        }
+        assert_eq!(fixture.held_count(), 1);
+        assert!(!DUPLICATE_TASK.to_lowercase().contains(TASK));
+    }
+
+    #[test]
+    fn the_node_wide_held_bound_counts_tombstones() {
+        let fixture = fixture();
+        let held = (1..WORK_HELD_MAX)
+            .map(|n| WorkerFixture::tombstoned(&fixture.other.identity, &format!("h{n:05}")))
+            .collect();
+        fixture.seed(held);
+        let intake = intake(&fixture);
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let decision = route(&fixture, &intake, coding(&fixture, "t0002abc"));
+        assert_eq!(decision, IntakeDecision::Silent);
+        assert_eq!(fixture.held_count(), WORK_HELD_MAX);
+        assert_eq!(
+            held_bound_refusal(&fixture, "t0002abc"),
+            format!("the work queue already holds {WORK_HELD_MAX} records, as many as it keeps")
+        );
+    }
+
+    #[test]
+    fn the_per_requester_held_bound_counts_tombstones() {
+        let fixture = fixture();
+        let held = (1..WORK_HELD_MAX_PER_IDENTITY)
+            .map(|n| WorkerFixture::tombstoned(&fixture.requester.identity, &format!("h{n:05}")))
+            .collect();
+        fixture.seed(held);
+        let intake = intake(&fixture);
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+
+        let decision = route(&fixture, &intake, coding(&fixture, "t0003abc"));
+        assert_eq!(decision, IntakeDecision::Silent);
+        assert_eq!(fixture.state("t0003abc"), None);
+        let refusal = held_bound_refusal(&fixture, "t0003abc");
+        assert_eq!(
+            refusal,
+            format!(
+                "this requester already holds {WORK_HELD_MAX_PER_IDENTITY} records, as many as it keeps"
+            )
+        );
+        assert!(!refusal.contains(&fixture.requester.identity));
+
+        let other = fixture.task(&fixture.other, "t0002abc", json!({"profile": HOST_PROFILE}));
+        let decision = route(&fixture, &intake, other);
+        assert_accepted(
+            &fixture,
+            decision,
+            "t0002abc",
+            "t0002abc",
+            SessionFlag::Fresh,
+        );
+    }
+
+    /// The text intake's warn carries when the requester's task `id` is held back by a
+    /// held bound.
+    fn held_bound_refusal(fixture: &WorkerFixture, id: &str) -> String {
+        let task = WorkerFixture::admitted(&fixture.requester.identity, id);
+        fixture
+            .queue()
+            .admit_checked(task, WORK_NOW, |_| Ok(()))
+            .expect_err("the held bound refuses the task")
+            .to_string()
+    }
+}

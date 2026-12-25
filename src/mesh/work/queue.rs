@@ -5,9 +5,13 @@
 
 use crate::mesh::mesh_cache_dir;
 use crate::mesh::schema::Remedy;
-use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
+use crate::mesh::work::constants::{
+    WORK_CANCEL_GRACE_SECS, WORK_HELD_MAX, WORK_HELD_MAX_PER_IDENTITY,
+};
 use crate::mesh::work::store::{Unreadable, UnreadableKind, VersionedDoc};
-use crate::mesh::work::task::{IllegalTransition, TaskEvent, TaskRecord, TaskState, Transition};
+use crate::mesh::work::task::{
+    IllegalTransition, TaskEvent, TaskRecord, TaskState, TerminalOutcome, Transition,
+};
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all};
 
 use anyhow::Context;
@@ -51,6 +55,46 @@ impl QueueDoc {
             |task| !matches!(task.state(), TaskState::Tombstone { until } if *until <= now),
         );
     }
+
+    fn refuse_held_id(&self, task: &TaskRecord) -> Result<(), QueueError> {
+        let Some(held) = self
+            .tasks
+            .iter()
+            .find(|held| held.id.eq_ignore_ascii_case(&task.id))
+        else {
+            return Ok(());
+        };
+        Err(if held.id == task.id && held.requester == task.requester {
+            QueueError::AlreadyAdmitted {
+                task: task.id.clone(),
+            }
+        } else {
+            QueueError::IdTaken {
+                task: task.id.clone(),
+                held: held.id.clone(),
+            }
+        })
+    }
+
+    /// Tombstones count: they are what a flood of short tasks leaves behind for a week.
+    fn refuse_past_held_bounds(&self, requester: &str) -> Result<(), QueueError> {
+        if self.tasks.len() >= WORK_HELD_MAX {
+            return Err(QueueError::Full {
+                limit: WORK_HELD_MAX,
+            });
+        }
+        let own = self
+            .tasks
+            .iter()
+            .filter(|task| task.requester == requester)
+            .count();
+        if own >= WORK_HELD_MAX_PER_IDENTITY {
+            return Err(QueueError::RequesterFull {
+                limit: WORK_HELD_MAX_PER_IDENTITY,
+            });
+        }
+        Ok(())
+    }
 }
 
 /// A queue file that exists but cannot be trusted. The worker refuses to start on it and
@@ -59,6 +103,13 @@ impl QueueDoc {
 pub(crate) struct QueueUnreadable(Unreadable);
 
 impl QueueUnreadable {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until the worker opens its queue at start"
+        )
+    )]
     pub(crate) fn kind(&self) -> &UnreadableKind {
         &self.0.kind
     }
@@ -92,6 +143,15 @@ pub(crate) enum QueueError {
         task: String,
         held: String,
     },
+    /// Admitting the task would take the records held, tombstones included, past `limit`.
+    Full {
+        limit: usize,
+    },
+    /// Admitting the task would take the records its requester holds, tombstones
+    /// included, past `limit`.
+    RequesterFull {
+        limit: usize,
+    },
     /// The lock could not be taken or the file could not be written; nothing changed.
     Io(anyhow::Error),
 }
@@ -112,6 +172,14 @@ impl std::fmt::Display for QueueError {
                 f,
                 "task id `{task}` clashes with task `{held}` already in the work queue"
             ),
+            Self::Full { limit } => write!(
+                f,
+                "the work queue already holds {limit} records, as many as it keeps"
+            ),
+            Self::RequesterFull { limit } => write!(
+                f,
+                "this requester already holds {limit} records, as many as it keeps"
+            ),
             Self::Io(err) => write!(f, "{err:#}"),
         }
     }
@@ -130,6 +198,10 @@ pub(crate) enum CancelBy {
     /// The identity hash, hex, of whoever asks; only the task's requester may.
     Requester(String),
     /// The person running the worker, who may cancel any task.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until a command cancels work")
+    )]
     Owner,
 }
 
@@ -147,6 +219,13 @@ pub(crate) struct WorkQueue {
 }
 
 impl WorkQueue {
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no caller until the worker opens its queue at start"
+        )
+    )]
     pub(crate) fn open(cache_dir: &Path) -> Result<Self, QueueUnreadable> {
         Self::open_in(&work_queue_dir(cache_dir))
     }
@@ -161,6 +240,10 @@ impl WorkQueue {
         Ok(queue)
     }
 
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no observer reports work events yet")
+    )]
     pub(crate) fn with_observer(mut self, observer: TransitionObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -178,29 +261,63 @@ impl WorkQueue {
 
     /// The queue as the file holds it now. Readers take no lock: the file is replaced by
     /// rename, so a read sees one whole version.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker schedules tasks")
+    )]
     pub(crate) fn snapshot(&self) -> Result<QueueSnapshot, QueueUnreadable> {
         Ok(QueueSnapshot::new(self.load()?.tasks))
     }
 
+    #[cfg(test)]
     pub(crate) fn admit(&mut self, task: TaskRecord, now: u64) -> Result<(), QueueError> {
         self.commit(now, |doc| {
-            if let Some(held) = doc
-                .tasks
-                .iter()
-                .find(|held| held.id.eq_ignore_ascii_case(&task.id))
-            {
-                return Err(if held.id == task.id && held.requester == task.requester {
-                    QueueError::AlreadyAdmitted { task: task.id }
-                } else {
-                    QueueError::IdTaken {
-                        task: task.id,
-                        held: held.id.clone(),
-                    }
-                });
-            }
+            doc.refuse_held_id(&task)?;
             doc.tasks.push(task);
             Ok(())
         })
+    }
+
+    /// Admits `task` and judges it in the same commit, so the verdict is durable before
+    /// the task is acknowledged. A held id is refused first, then a task past the held
+    /// bounds. `verdict` sees the queue without the new task; when it fails, the task is
+    /// admitted already finished with that outcome, which is returned in place of what
+    /// `verdict` passes with.
+    pub(crate) fn admit_checked<T>(
+        &mut self,
+        mut task: TaskRecord,
+        now: u64,
+        verdict: impl FnOnce(&QueueSnapshot) -> Result<T, TerminalOutcome>,
+    ) -> Result<Result<T, TerminalOutcome>, QueueError> {
+        let (verdict, transition) = self.commit(now, |doc| {
+            doc.refuse_held_id(&task)?;
+            doc.refuse_past_held_bounds(&task.requester)?;
+            let verdict = verdict(&QueueSnapshot::new(doc.tasks.clone()));
+            let transition = match &verdict {
+                Ok(_) => None,
+                Err(outcome) => Some(
+                    task.apply(TaskEvent::Finish(outcome.clone()))
+                        .map_err(QueueError::Illegal)?,
+                ),
+            };
+            doc.tasks.push(task);
+            Ok((verdict, transition))
+        })?;
+        if let (Some(observer), Some(transition)) = (&mut self.observer, transition) {
+            observer(transition);
+        }
+        Ok(verdict)
+    }
+
+    /// Writes `records` in one commit, past every bound, for a test that starts on a
+    /// crowded queue.
+    #[cfg(test)]
+    pub(crate) fn seed(&mut self, records: Vec<TaskRecord>, now: u64) {
+        self.commit(now, |doc| {
+            doc.tasks.extend(records);
+            Ok(())
+        })
+        .unwrap();
     }
 
     /// The one path a task's state changes by: applies `event`, writes the file, and only
@@ -238,6 +355,10 @@ impl WorkQueue {
     }
 
     /// Retires a task whose reply went out, keeping its id for `WORK_TOMBSTONE_KEEP_SECS`.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker sends replies")
+    )]
     pub(crate) fn tombstone(&mut self, task: &str, now: u64) -> Result<(), QueueError> {
         let until = now.saturating_add(WORK_TOMBSTONE_KEEP_SECS);
         self.transition(task, TaskEvent::Tombstone { until }, now)
@@ -307,6 +428,10 @@ impl QueueSnapshot {
     /// `(queued, running)` per requester identity hash. Queued is admitted or accepted and
     /// not yet handed to the runs group; running is every state that holds its thread,
     /// cancelling included. An identity with neither is absent.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no caller until the worker schedules tasks")
+    )]
     pub(crate) fn per_identity(&self) -> BTreeMap<&str, (usize, usize)> {
         let mut counts = BTreeMap::new();
         for record in &self.records {

@@ -5,6 +5,8 @@ pub(crate) const MULTI_SEGMENT_BYTES: usize =
 
 #[cfg(unix)]
 pub(crate) mod network;
+#[cfg(test)]
+pub(crate) mod work;
 
 #[cfg(unix)]
 use super::access::{AccessOutcome, ValidAccess, access_reply, decode_access};
