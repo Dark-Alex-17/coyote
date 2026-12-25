@@ -2316,6 +2316,8 @@ mod tests {
             .filter(|(path, text)| {
                 path != "src/tui/popups/mesh/view.rs"
                     && !path.starts_with("src/tui/popups/mesh/view/")
+                    // A live test drives a running node through the mesh crate's test support.
+                    && !path.ends_with("/live_tests.rs")
                     && text.contains(needle)
             })
             .map(|(path, _)| path)

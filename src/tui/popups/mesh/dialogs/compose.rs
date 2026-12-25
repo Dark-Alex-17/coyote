@@ -583,6 +583,9 @@ impl PickRows for Recipients {
 }
 
 #[cfg(test)]
+mod live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::super::super::test_support::{CX, open_on, press, select, state_of};
     use super::super::super::tests::hint_keys;
@@ -931,6 +934,49 @@ mod tests {
         let line = harness.app.composer_text();
         assert!(line.starts_with(".mesh access "), "{line}");
         assert!(line.contains(UNTRUSTED_SESSION), "{line}");
+    }
+
+    /// A recipient the view no longer lists sends nothing and trusts nothing: the form
+    /// comes back instead, whether it was sent or a way forward was chosen for it.
+    #[test]
+    fn a_recipient_gone_from_the_view_reopens_the_form() {
+        let view = fixtures::view();
+        let gone = view
+            .people
+            .iter()
+            .flat_map(|person| &person.sessions)
+            .find(|session| session.id.as_str().starts_with(UNTRUSTED_SESSION))
+            .map(|session| session.id.clone())
+            .expect("the fixture lists the untrusted session");
+        let mut stale = view.clone();
+        stale
+            .people
+            .retain(|person| person.sessions.iter().all(|session| session.id != gone));
+        let target = Target {
+            key: None,
+            view: &stale,
+            now: fixtures::now(),
+        };
+        let addressed = || message_form(&view, Some(&gone));
+        let reopened = |next: Next| {
+            assert!(matches!(next.outcome, PopupOutcome::None));
+            assert!(next.aside.is_none());
+            match next.open.map(|open| open.body) {
+                Some(Body::Form(dialog)) => dialog.state,
+                _ => panic!("the form is not back"),
+            }
+        };
+
+        let Body::Form(form) = addressed().body else {
+            panic!("the message form is a form");
+        };
+        let state = reopened(on_answer(Answer::Submitted(form), &target, None));
+        assert_eq!(state.value(TO), Some(Value::Text(String::new())));
+
+        for index in [TRUST_SESSION, TRUST_USER] {
+            let aside = Some(Box::new(addressed()));
+            reopened(on_offer(Answer::Chose(index), &target, aside));
+        }
     }
 
     #[test]
