@@ -312,7 +312,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 87]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".mesh invite",
-            "Make invite codes for people you want to trust, and see or cancel the open ones",
+            "Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
             AssertState::pass(),
         ),
         ReplCommand::new(

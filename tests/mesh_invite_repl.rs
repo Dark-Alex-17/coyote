@@ -11,6 +11,7 @@
 //!   never kept, so only whoever holds one can cancel it.
 //! - `.mesh invite cancel <code>` cancels a matching code; a code that matches nothing
 //!   (including one already cancelled) is an error.
+//! - `.mesh invite accept` alone prints its usage, and a mistyped reply code is an error.
 //! - `.mesh invite help` prints the group's help, which says `.mesh on --fresh` leaves
 //!   older codes naming the old address; the `.mesh on --fresh` preview says the same.
 //! - No retired mesh term appears in any of it.
@@ -217,6 +218,11 @@ fn with_the_mesh_off_create_is_refused_but_list_and_cancel_work() {
         &mut session,
         ".mesh invite cancel nosuchcodeatall1234567890",
     );
+    let accept_bare = run(&mut session, ".mesh invite accept");
+    let accept_typo = run(
+        &mut session,
+        ".mesh invite accept nosuchcodeatall1234567890",
+    );
     exit_clean(&mut session);
 
     let all = [
@@ -229,6 +235,8 @@ fn with_the_mesh_off_create_is_refused_but_list_and_cancel_work() {
         ("bogus", &bogus),
         ("list", &list),
         ("cancel", &cancel),
+        ("accept_bare", &accept_bare),
+        ("accept_typo", &accept_typo),
     ];
     for (name, text) in all {
         eprintln!("--- {name}\n{text}");
@@ -270,6 +278,16 @@ fn with_the_mesh_off_create_is_refused_but_list_and_cancel_work() {
     if !is_error(&cancel) {
         failures.push(format!(
             "cancel of an unknown code is not an error: {cancel}"
+        ));
+    }
+    if !accept_bare.contains("Usage: .mesh invite accept <reply-code>") {
+        failures.push(format!(
+            "bare accept does not print its usage: {accept_bare}"
+        ));
+    }
+    if !accept_typo.starts_with("Error:") {
+        failures.push(format!(
+            "accept of a mistyped code is not an error: {accept_typo}"
         ));
     }
     for (name, text) in all {
@@ -428,7 +446,7 @@ fn invite_help_and_the_fresh_preview_say_old_codes_name_the_old_address() {
 
     eprintln!("--- help\n{help}\n--- mesh help\n{mesh_help}\n--- preview\n{preview}");
     let mut failures = Vec::new();
-    for sub in ["create", "list", "cancel"] {
+    for sub in ["create", "list", "cancel", ".mesh invite accept"] {
         if !help.contains(sub) {
             failures.push(format!("invite help does not name {sub}"));
         }

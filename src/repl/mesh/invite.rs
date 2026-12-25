@@ -1,6 +1,6 @@
 use super::*;
 
-use crate::mesh::invite::InviteCode;
+use crate::mesh::invite::{AcceptOutcome, AcceptRefusal, InviteCode, ReplyCode, accept_reply};
 use crate::mesh::invites::{InviteRecord, InviteScope, InviteStore, NewInvite};
 
 pub(super) const INVITE_MAX_USES: u32 = 100;
@@ -27,13 +27,7 @@ pub(super) fn invite_create(ctx: &RequestContext, rest: Option<&str>) -> Result<
         );
     }
     let runtime = live(ctx)?;
-    let Some(address) = decode_hex(&runtime.current_destination_hash())
-        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
-    else {
-        bail!(
-            "This session's address could not be read; run `.mesh off` and `.mesh on`, then try again."
-        );
-    };
+    let address = own_address(&runtime)?;
     let scope = if args.user {
         InviteScope::User
     } else {
@@ -58,6 +52,16 @@ pub(super) fn invite_create(ctx: &RequestContext, rest: Option<&str>) -> Result<
         now,
     ));
     Ok(())
+}
+
+fn own_address(runtime: &MeshRuntime) -> Result<[u8; 16]> {
+    decode_hex(&runtime.current_destination_hash())
+        .and_then(|bytes| <[u8; 16]>::try_from(bytes).ok())
+        .ok_or_else(|| {
+            anyhow!(
+                "This session's address could not be read; run `.mesh off` and `.mesh on`, then try again."
+            )
+        })
 }
 
 /// What `.mesh invite` prints: the code alone on an indented line, then who it is for,
@@ -91,7 +95,7 @@ pub(super) fn created_text(
     };
     NoticeText::from_template(
         &format!(
-            "{head}\n\n  {{code}}\n\nSend it to them yourself. They answer it from their Coyote and send you back a reply code; accepting that reply trusts {{trusts}}.\nAnyone holding this code can answer it, so share it only with them and accept only a reply code they sent you.\nIt names this session's address: after `.mesh on --fresh` it no longer reaches you. `.mesh invite list` shows your open invites."
+            "{head}\n\n  {{code}}\n\nSend it to them yourself. They answer it from their Coyote and send you back a reply code; accepting that reply with `.mesh invite accept <reply-code>` trusts {{trusts}}.\nAnyone holding this code can answer it, so share it only with them and accept only a reply code they sent you.\nIt names this session's address: after `.mesh on --fresh` it no longer reaches you. `.mesh invite list` shows your open invites."
         ),
         &[("terms", &terms), ("trusts", trusts)],
         &[("label", label.unwrap_or_default()), ("code", &code)],
@@ -171,6 +175,98 @@ pub(super) fn invite_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<
     Ok(())
 }
 
+/// The whole of `rest` is the reply code, as for `invite_cancel`. Every refusal ahead of
+/// the core comes before the network is asked and spends no use; a blocked session is
+/// refused because trusting it would lift the block.
+pub(super) async fn invite_accept(
+    ctx: &RequestContext,
+    abort_signal: &AbortSignal,
+    rest: Option<&str>,
+) -> Result<()> {
+    let Some(rest) = rest else {
+        MeshOutput.usage("invite", "accept");
+        return Ok(());
+    };
+    let reply = ReplyCode::decode(rest)?;
+    let runtime = live(ctx)?;
+    let own_session = own_address(&runtime)?;
+    if *reply.session_address() == own_session {
+        bail!(AcceptRefusal::OwnSession.to_string());
+    }
+    let destination = hex_lower(reply.session_address());
+    let store = runtime.trust();
+    if session_blocked(&store, &destination) {
+        bail!(
+            "You blocked this session ({}). Unblock it with `.mesh access unblock session {}` first if you want to accept their reply code.",
+            session_who(ctx, &store, &destination),
+            short(&destination)
+        );
+    }
+    if runtime.peer_row(&destination).is_none() {
+        match heard_or_missed(&runtime, &destination, INFO_REFUSAL_TAIL, abort_signal).await? {
+            Ok(Some(_)) => {}
+            Ok(None) => return Ok(()),
+            Err(FirstContactMiss::NoAnswer) => bail!(
+                "{} is not reachable yet; try again once both sessions are on the mesh. The invite was not used.",
+                short(&destination)
+            ),
+            Err(miss) => bail!(miss.refusal(&destination)),
+        }
+    }
+    let outcome = accept_reply(
+        &InviteStore::new(runtime.cache_dir()),
+        &store,
+        &*ctx.app.mesh,
+        &own_session,
+        &reply,
+        SystemTime::now(),
+    )?;
+    let (scope, identity, label) = match outcome {
+        AcceptOutcome::Refused(refusal) => bail!(refusal.to_string()),
+        AcceptOutcome::Trusted {
+            scope,
+            identity_hash,
+            label,
+            ..
+        } => (scope, identity_hash, label),
+    };
+    reset_knock_surfacing(ctx, &identity);
+    let who = match scope {
+        InviteScope::Session => {
+            fetch_cards_after_grant(ctx, &identity, Some(&destination));
+            session_who(ctx, &store, &destination).to_string()
+        }
+        InviteScope::User => {
+            fetch_cards_after_grant(ctx, &identity, None);
+            runtime.namer().user(Some(&identity))
+        }
+    };
+    MeshOutput.say(accepted_text(scope, &who, label.as_deref()));
+    Ok(())
+}
+
+/// What an accepted reply code prints. The names and the label are quoted as they stand.
+pub(super) fn accepted_text(scope: InviteScope, who: &str, label: Option<&str>) -> NoticeText {
+    let for_label = if label.is_some() {
+        " (invite for {label})"
+    } else {
+        ""
+    };
+    let template = match scope {
+        InviteScope::Session => format!(
+            "{{who}} is now trusted{for_label}: that session can message you, ask your envoy and fetch the files you share."
+        ),
+        InviteScope::User => {
+            format!("{{who}} is now trusted{for_label}, every session of theirs, now and later.")
+        }
+    };
+    NoticeText::from_template(
+        &template,
+        &[],
+        &[("who", who), ("label", label.unwrap_or_default())],
+    )
+}
+
 /// The store under the running node's cache dir or, with the mesh off, the configured one.
 fn invite_store(ctx: &RequestContext) -> InviteStore {
     let cache_dir = ctx
@@ -206,7 +302,7 @@ mod tests {
         assert_eq!(
             text,
             format!(
-                "Invite code for Bob (one use, expires in 24h at 1970-01-02 00:00 UTC):\n\n  {}\n\nSend it to them yourself. They answer it from their Coyote and send you back a reply code; accepting that reply trusts the one session that answered.\nAnyone holding this code can answer it, so share it only with them and accept only a reply code they sent you.\nIt names this session's address: after `.mesh on --fresh` it no longer reaches you. `.mesh invite list` shows your open invites.",
+                "Invite code for Bob (one use, expires in 24h at 1970-01-02 00:00 UTC):\n\n  {}\n\nSend it to them yourself. They answer it from their Coyote and send you back a reply code; accepting that reply with `.mesh invite accept <reply-code>` trusts the one session that answered.\nAnyone holding this code can answer it, so share it only with them and accept only a reply code they sent you.\nIt names this session's address: after `.mesh on --fresh` it no longer reaches you. `.mesh invite list` shows your open invites.",
                 code()
             )
         );
@@ -230,7 +326,9 @@ mod tests {
             "Invite code (3 uses, expires in 90m at 1970-01-01 01:30 UTC):"
         );
         assert!(
-            text.contains("accepting that reply trusts every session of the user who answered."),
+            text.contains(
+                "accepting that reply with `.mesh invite accept <reply-code>` trusts every session of the user who answered."
+            ),
             "{text}"
         );
     }
@@ -249,6 +347,35 @@ mod tests {
         let slash = text.render(CommandPrefix::Slash);
         assert!(slash.starts_with("Invite code for .mesh off ("), "{slash}");
         assert!(slash.contains("`/mesh invite list`"), "{slash}");
+        assert!(
+            slash.contains("`/mesh invite accept <reply-code>`"),
+            "{slash}"
+        );
+    }
+
+    #[test]
+    fn accepted_text_names_who_is_trusted_by_scope() {
+        assert_eq!(
+            accepted_text(InviteScope::Session, "bob / laptop", None).plain(),
+            "bob / laptop is now trusted: that session can message you, ask your envoy and fetch the files you share."
+        );
+        assert_eq!(
+            accepted_text(InviteScope::User, "bob", None).plain(),
+            "bob is now trusted, every session of theirs, now and later."
+        );
+    }
+
+    #[test]
+    fn accepted_text_quotes_the_label_as_it_stands_right_after_trusted() {
+        let session = accepted_text(InviteScope::Session, "bob / laptop", Some(".mesh off"));
+        assert_eq!(
+            session.render(CommandPrefix::Slash),
+            "bob / laptop is now trusted (invite for .mesh off): that session can message you, ask your envoy and fetch the files you share."
+        );
+        assert_eq!(
+            accepted_text(InviteScope::User, "bob", Some("Bob")).plain(),
+            "bob is now trusted (invite for Bob), every session of theirs, now and later."
+        );
     }
 
     #[test]

@@ -411,7 +411,7 @@ pub(super) async fn trust(
 }
 
 /// Whether the session at `destination` itself is blocked, as opposed to its user.
-fn session_blocked(store: &TrustStore, destination: &str) -> bool {
+pub(super) fn session_blocked(store: &TrustStore, destination: &str) -> bool {
     store.records().iter().any(|record| {
         record.tier == Tier::Destination && record.hash == destination && record.denied
     })
@@ -456,7 +456,7 @@ fn trust_session(
 
 /// The owner just acted on `identity`, so each of its instances earns one knock line
 /// again. A mesh that is off holds no gate and so nothing to reset.
-fn reset_knock_surfacing(ctx: &RequestContext, identity: &str) {
+pub(super) fn reset_knock_surfacing(ctx: &RequestContext, identity: &str) {
     if let Some(runtime) = ctx.app.mesh.get() {
         runtime.reset_knocks_surfaced(identity);
     }
@@ -464,7 +464,11 @@ fn reset_knock_surfacing(ctx: &RequestContext, identity: &str) {
 
 /// The owner just trusted `identity` (or its one session `destination`), so each session
 /// the grant covers is asked for its card once, for the names it advertises.
-fn fetch_cards_after_grant(ctx: &RequestContext, identity: &str, destination: Option<&str>) {
+pub(super) fn fetch_cards_after_grant(
+    ctx: &RequestContext,
+    identity: &str,
+    destination: Option<&str>,
+) {
     if let Some(runtime) = ctx.app.mesh.get() {
         runtime.fetch_cards_after_owner_grant(identity, destination);
     }
@@ -1930,7 +1934,7 @@ impl UserWords {
 
 /// `<user> / <session>` for the session at `destination`, its user read as
 /// `named_identity_of_session` reads it.
-fn session_who(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Who {
+pub(super) fn session_who(ctx: &RequestContext, store: &TrustStore, destination: &str) -> Who {
     trust_namer(ctx, store).who(
         named_identity_of_session(ctx, destination).as_deref(),
         destination,

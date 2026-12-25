@@ -9640,7 +9640,7 @@ mod mesh_docs {
                 ".frame(ASKING_LEAD).peer(name.as_str()).frame(KNOCK_PROGRESS_TAIL)",
             ),
             (
-                "heard_or_asked",
+                "heard_or_missed",
                 "first_contact_lines",
                 "\"{ANNOUNCE_WAIT_LEAD}{}{ANNOUNCE_WAIT_TAIL}\", short(destination)",
             ),
@@ -13311,7 +13311,7 @@ mod mesh_docs {
     fn the_pages_say_a_typed_own_hash_is_refused_at_once() {
         assert!(fn_body("src/repl/mesh.rs", "refuse_own_session").contains("own_session_refusal("));
         assert!(
-            fn_body("src/repl/mesh.rs", "heard_or_asked").contains(
+            fn_body("src/repl/mesh.rs", "heard_or_missed").contains(
                 "Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own))"
             )
         );

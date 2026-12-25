@@ -305,7 +305,7 @@ mod help_output_tests {
                 ".mesh help | List the mesh commands by group",
                 ".mesh people | See the users and sessions you have seen on the mesh, and what one session is doing",
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",
-                ".mesh invite | Make invite codes for people you want to trust, and see or cancel the open ones",
+                ".mesh invite | Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
@@ -426,11 +426,12 @@ mod help_output_tests {
         assert_eq!(
             flat(&render_group_help("invite")),
             [
-                "invite: Make invite codes for people you want to trust, and see or cancel the open ones",
+                "invite: Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
                 "command | what it does",
                 ".mesh invite create | Make an invite code to send to someone; `.mesh invite` alone does the same",
                 ".mesh invite list | List your open invites: whom each is for, its uses left and when it expires",
                 ".mesh invite cancel | Cancel an open invite so its code stops working",
+                ".mesh invite accept | Accept the code someone sent back for your invite, trusting the session that answered",
                 "`.mesh invite` alone, or followed by flags, runs `.mesh invite create`.",
                 "`.mesh invite <command> --help` shows a command's usage.",
                 "What the words mean:",
