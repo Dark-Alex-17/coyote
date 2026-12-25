@@ -553,7 +553,7 @@ mod tests {
             "{lines:#?}"
         );
         assert!(
-            lines[5].starts_with("└ ↑↓ choose  Enter run  c to composer ─"),
+            lines[5].starts_with("└ ↑↓ choose  Enter run  c to composer ─"), // debris-exempt: the border and arrows are drawn
             "{lines:#?}"
         );
         assert_eq!(actions.fire(PopupKey::Act('a')), None);

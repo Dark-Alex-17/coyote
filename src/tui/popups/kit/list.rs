@@ -89,6 +89,15 @@ impl Column {
             ..self
         }
     }
+
+    /// The columns a cell `width` wide takes with its separator; an empty
+    /// fit cell takes none, so the flex cell runs on to the list edge.
+    fn span(&self, width: u16) -> u16 {
+        match (self.width, width) {
+            (ColumnWidth::Fit, 0) => 0,
+            _ => width + 1,
+        }
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -346,7 +355,7 @@ impl FilterList {
             .iter()
             .zip(&sized)
             .filter(|(column, _)| shown(column))
-            .filter_map(|(_, sized)| sized.map(|width| width + 1))
+            .filter_map(|(column, sized)| sized.map(|width| column.span(width)))
             .sum();
         let trailing = u16::from(!self.compact);
         let flex = width
@@ -527,7 +536,7 @@ fn draw_header(
             column.right_aligned,
             style,
         );
-        x = x.saturating_add(width + 1);
+        x = x.saturating_add(column.span(width));
     }
 }
 
@@ -565,7 +574,7 @@ fn draw_row(
     for ((cell, column), width) in cells.zip(&list.columns).zip(widths) {
         let Some(width) = *width else { continue };
         draw_line_cell(buf, x, area, &cell, width, column.right_aligned);
-        x = x.saturating_add(width + 1);
+        x = x.saturating_add(column.span(width));
     }
 }
 
@@ -940,7 +949,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [
                 "▸a long label that is…  tag 1m", // debris-exempt: the cursor and the ellipsis are drawn
-                " a tag-less row runs past th…",  // debris-exempt: the ellipsis marks a cut cell
+                " a tag-less row runs past the…", // debris-exempt: the ellipsis marks a cut cell
                 " short        a tag wider tha…", // debris-exempt: the ellipsis marks a cut cell
             ]
         );
