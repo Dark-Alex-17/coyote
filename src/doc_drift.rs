@@ -3199,6 +3199,7 @@ fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
         ),
         "an escalated proposal reaches the model only as a steer".to_string(),
         "`mesh.steering.autonomous_turns: true`".to_string(),
+        "In the REPL such a turn starts only while the prompt is empty".to_string(),
     ];
     let trust_needles = [
         off,
