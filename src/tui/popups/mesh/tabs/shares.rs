@@ -76,6 +76,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| Some(Box::new(|cx| Box::pin(async move { allow(&cx).await }))),
         danger: false,
         core_confirms: true,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::FilesDeny),
@@ -86,6 +87,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| Some(Box::new(|cx| Box::pin(async move { deny(&cx).await }))),
         danger: false,
         core_confirms: true,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::FilesUnshare),
@@ -101,6 +103,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::FilesList),
@@ -128,6 +131,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        opens: None,
     },
 ];
 

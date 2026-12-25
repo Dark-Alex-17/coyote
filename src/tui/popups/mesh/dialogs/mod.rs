@@ -8,13 +8,15 @@ use super::DIALOG_HINTS;
 use super::actions::{ActionSpec, Target};
 use crate::tui::popups::PopupOutcome;
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption, TypedConfirm};
-use crate::tui::popups::kit::form::FormState;
+use crate::tui::popups::kit::form::FormDialog;
 
 /// A dialog open over the tab, which takes the keys until it closes.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum Modal {
     Answer,
     Compose,
+    /// The ways forward when the session a message is for is not trusted.
+    Untrusted,
     Confirm,
 }
 
@@ -23,6 +25,7 @@ impl Modal {
         match self {
             Modal::Answer => "Answer",
             Modal::Compose => "New message",
+            Modal::Untrusted => "Not trusted",
             Modal::Confirm => "Run this?",
         }
     }
@@ -31,6 +34,7 @@ impl Modal {
         match self {
             Modal::Answer => &answer::SPEC,
             Modal::Compose => &compose::SPEC,
+            Modal::Untrusted => &compose::UNTRUSTED,
             Modal::Confirm => &confirm::SPEC,
         }
     }
@@ -40,8 +44,9 @@ impl Modal {
 pub(super) struct DialogSpec {
     pub(super) actions: fn() -> &'static [ActionSpec],
     /// What an answer does that no action of the dialog's table and no
-    /// outcome held for a yes stands for.
-    pub(super) on_answer: fn(Answer, &Target<'_>) -> PopupOutcome,
+    /// outcome held for a yes stands for, given the dialog set aside under
+    /// this one, if any.
+    pub(super) on_answer: fn(Answer, &Target<'_>, Option<Box<OpenModal>>) -> Next,
 }
 
 /// The dialog open over the tab and the outcome confirming it releases.
@@ -56,20 +61,48 @@ pub(super) struct OpenModal {
 pub(super) enum Body {
     Choice(Dialog),
     Typed(Box<TypedConfirm>),
-    #[expect(dead_code, reason = "TASK-1818: the compose dialog opens it")]
-    Form(Box<FormState>),
+    Form(Box<FormDialog>),
 }
 
-/// How the human closed a dialog.
+/// How the human closed a dialog, or what they asked of it.
 pub(super) enum Answer {
     /// The option at this index.
     Chose(usize),
     /// The token, typed exactly.
     Typed(String),
     /// The form, once every required field is filled.
-    #[expect(dead_code, reason = "TASK-1818: the compose dialog reads the form")]
-    Submitted(Box<FormState>),
+    Submitted(Box<FormDialog>),
+    /// The form, once a row of one of its pick fields was picked.
+    Picked(Box<FormDialog>),
+    /// `c` on the option at this index: the command line it stands for, to
+    /// the composer. The dialog stays open unless the answer leads elsewhere.
+    Command(usize),
     Dismissed,
+}
+
+/// What an answer leads to: the outcome the area hands on, the dialog it
+/// opens next and the one it sets aside under that, to open again later.
+pub(super) struct Next {
+    pub(super) outcome: PopupOutcome,
+    pub(super) open: Option<OpenModal>,
+    pub(super) aside: Option<Box<OpenModal>>,
+}
+
+impl Next {
+    pub(super) fn outcome(outcome: PopupOutcome) -> Self {
+        Self {
+            outcome,
+            open: None,
+            aside: None,
+        }
+    }
+
+    pub(super) fn open(open: OpenModal) -> Self {
+        Self {
+            open: Some(open),
+            ..Self::outcome(PopupOutcome::None)
+        }
+    }
 }
 
 /// A dialog of `kind` that offers each action of its table as an option.
@@ -88,6 +121,6 @@ fn choosing(kind: Modal) -> OpenModal {
     }
 }
 
-fn no_answer(_answer: Answer, _target: &Target<'_>) -> PopupOutcome {
-    PopupOutcome::None
+fn no_answer(_answer: Answer, _target: &Target<'_>, _aside: Option<Box<OpenModal>>) -> Next {
+    Next::outcome(PopupOutcome::None)
 }

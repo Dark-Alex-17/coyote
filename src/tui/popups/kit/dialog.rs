@@ -29,6 +29,8 @@ const WIDTH: u16 = 64;
 const WIDE_WIDTH: u16 = 78;
 /// The borders and a blank inside each of them.
 const CHROME: u16 = 4;
+/// Where an option's detail starts, under its label past the number.
+const DETAIL_INDENT: &str = "    ";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DialogOption {
@@ -79,6 +81,18 @@ pub(crate) struct Dialog {
     options: Vec<DialogOption>,
     selected: usize,
     hints: HintLadder<'static>,
+    /// Boxed so a plain dialog stays small.
+    menu: Option<Box<Menu>>,
+    width: Option<u16>,
+}
+
+/// What a dialog drawn as a menu shows beyond its options.
+#[derive(Debug, Clone)]
+struct Menu {
+    /// A faded line under each option that has one.
+    details: Vec<Option<String>>,
+    /// Faded words after the options.
+    note: Vec<String>,
 }
 
 impl Dialog {
@@ -95,6 +109,8 @@ impl Dialog {
             options,
             selected: 0,
             hints,
+            menu: None,
+            width: None,
         }
     }
 
@@ -114,6 +130,51 @@ impl Dialog {
         self
     }
 
+    /// The dialog drawn as a menu: its options numbered from 1, each its
+    /// digit's key, with no blank rows inside the border.
+    pub(crate) fn menu(mut self) -> Self {
+        self.drawn_as_menu();
+        self
+    }
+
+    /// A faded line under the option at `index`, such as what it does or the
+    /// command line it stands for; only a menu shows one.
+    pub(crate) fn detail(mut self, index: usize, detail: impl Into<String>) -> Self {
+        if let Some(slot) = self.drawn_as_menu().details.get_mut(index) {
+            *slot = Some(detail.into());
+        }
+        self
+    }
+
+    /// Faded paragraphs after the options, a blank row above them; only a
+    /// menu shows them.
+    pub(crate) fn note(mut self, note: Vec<String>) -> Self {
+        self.drawn_as_menu().note = note;
+        self
+    }
+
+    fn drawn_as_menu(&mut self) -> &mut Menu {
+        let options = self.options.len();
+        debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
+        self.menu.get_or_insert_with(|| {
+            Box::new(Menu {
+                details: vec![None; options],
+                note: Vec::new(),
+            })
+        })
+    }
+
+    /// At most `width` columns wide, for a dialog whose lines are longer.
+    pub(crate) fn width(mut self, width: u16) -> Self {
+        self.width = Some(width);
+        self
+    }
+
+    /// The index of the option the highlight is on.
+    pub(crate) fn highlighted(&self) -> usize {
+        self.selected
+    }
+
     pub(crate) fn on_key(&mut self, key: PopupKey) -> Option<DialogAnswer> {
         match key {
             PopupKey::Up => self.selected = self.selected.saturating_sub(1),
@@ -122,6 +183,14 @@ impl Dialog {
             }
             PopupKey::Enter if !self.options.is_empty() => {
                 return Some(DialogAnswer::Chose(self.selected));
+            }
+            PopupKey::Act(c) if self.menu.is_some() => {
+                let index = c.to_digit(10).and_then(|digit| usize::try_from(digit).ok());
+                if let Some(index) =
+                    index.filter(|&index| (1..=self.options.len()).contains(&index))
+                {
+                    return Some(DialogAnswer::Chose(index - 1));
+                }
             }
             PopupKey::Esc => return Some(DialogAnswer::Dismissed),
             _ => {}
@@ -138,6 +207,9 @@ impl Dialog {
     /// the section and the section before any option, and options that do
     /// not fit are windowed to keep the selected one shown.
     fn rows(&self, width: u16, height: usize) -> Vec<Row<'_>> {
+        if let Some(menu) = &self.menu {
+            return self.menu_rows(menu, width, height);
+        }
         let options = self.options.len().min(height);
         let mut rows = lead_rows(
             &self.body,
@@ -155,6 +227,49 @@ impl Dialog {
                 .take(options)
                 .map(|(index, option)| Row::Option(option, index == self.selected)),
         );
+        rows
+    }
+
+    /// The body, each option with its detail under it, then the note, in at
+    /// most `height` rows. The body is cut first, then the note and then the
+    /// details are left out, and options that still do not fit are windowed
+    /// to keep the selected one shown.
+    fn menu_rows<'a>(&'a self, menu: &'a Menu, width: u16, height: usize) -> Vec<Row<'a>> {
+        let mut note: Vec<Row> = Vec::new();
+        if !menu.note.is_empty() {
+            note.push(Row::Text(String::new()));
+            note.extend(wrapped(&menu.note, width).into_iter().map(Row::Note));
+        }
+        let with_details = self.options.len() + menu.details.iter().flatten().count();
+        let details = with_details <= height;
+        if with_details + note.len() > height {
+            note.clear();
+        }
+        let options = self.options.len().min(height);
+        let mut tail: Vec<Row> = Vec::new();
+        for (index, (option, detail)) in self
+            .options
+            .iter()
+            .zip(&menu.details)
+            .enumerate()
+            .skip(window_start(self.selected, options))
+            .take(options)
+        {
+            tail.push(Row::Option(option, index == self.selected));
+            if let Some(detail) = detail.as_ref().filter(|_| details) {
+                tail.push(Row::Note(format!("{DETAIL_INDENT}{detail}")));
+            }
+        }
+        tail.extend(note);
+        let room = height - tail.len();
+        let mut rows = lead_rows(
+            &self.body,
+            self.preview.as_ref(),
+            !self.options.is_empty(),
+            width,
+            room,
+        );
+        rows.extend(tail);
         rows
     }
 }
@@ -328,15 +443,17 @@ pub(crate) struct DialogView<'a> {
 impl Widget for DialogView<'_> {
     fn render(self, upper: Rect, buf: &mut Buffer) {
         let dialog = self.dialog;
+        let width = match (dialog.width, &dialog.preview) {
+            (Some(width), _) => width,
+            (None, Some(_)) => WIDE_WIDTH,
+            (None, None) => WIDTH,
+        };
         let framing = Framing {
             title: &dialog.title,
             hints: dialog.hints,
             danger: dialog.danger(),
-            width: if dialog.preview.is_some() {
-                WIDE_WIDTH
-            } else {
-                WIDTH
-            },
+            width,
+            menu: dialog.menu.is_some(),
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             dialog.rows(width, height)
@@ -358,6 +475,7 @@ impl Widget for TypedConfirmView<'_> {
             hints: confirm.hints,
             danger: true,
             width: WIDE_WIDTH,
+            menu: false,
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             confirm.rows(width, height)
@@ -370,6 +488,8 @@ struct Framing<'a> {
     hints: HintLadder<'static>,
     danger: bool,
     width: u16,
+    /// No blank rows inside the border, and the options numbered.
+    menu: bool,
 }
 
 /// Centres a box at most `framing.width` wide in `upper` and draws the
@@ -383,15 +503,19 @@ fn render_frame<'a>(
 ) {
     let room = upper.inner(MARGIN).intersection(*buf.area());
     let width = framing.width.min(room.width.saturating_sub(2));
-    if width <= CHROME || room.height <= CHROME {
+    let inset = u16::from(!framing.menu);
+    let chrome_rows = 2 + 2 * inset;
+    if width <= CHROME || room.height <= chrome_rows {
         return;
     }
     let text_width = width - CHROME;
-    let rows = rows(text_width, usize::from(room.height - CHROME));
-    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX) + CHROME;
+    let rows = rows(text_width, usize::from(room.height - chrome_rows));
+    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX) + chrome_rows;
+    // A menu sits one row above centre, its hint row clear of the area's foot.
+    let top = room.y - u16::from(framing.menu);
     let area = Rect {
         x: upper.x + (upper.width - width) / 2,
-        y: room.y
+        y: top
             + ((room.height - height) / 2)
                 .max(1)
                 .min(room.height - height),
@@ -422,7 +546,8 @@ fn render_frame<'a>(
     block.render(area, buf);
     let x = area.x + 2;
     let room = usize::from(text_width);
-    for (y, row) in (area.y + 2..area.bottom() - 1).zip(&rows) {
+    let mut number = 0;
+    for (y, row) in (area.y + 1 + inset..area.bottom() - 1).zip(&rows) {
         let line = Rect::new(x, y, text_width, 1);
         match row {
             Row::Text(text) => {
@@ -433,6 +558,11 @@ fn render_frame<'a>(
             }
             Row::Heading(text) => {
                 buf.set_stringn(x, y, cut(text, room), room, theme.heading);
+            }
+            Row::Option(option, selected) if framing.menu => {
+                number += 1;
+                let inner = Rect::new(area.x + 1, y, area.width - 2, 1);
+                draw_menu_option(buf, inner, number, option, *selected, theme);
             }
             Row::Option(option, selected) => draw_option(buf, line, option, *selected, theme),
             Row::Type { token, input } => draw_typed(buf, line, token, input, theme),
@@ -456,6 +586,40 @@ fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bo
     }
     let room = usize::from(area.width.saturating_sub(2));
     buf.set_stringn(area.x + 2, area.y, cut(&option.label, room), room, style);
+}
+
+/// A menu's option across the whole inside of the frame: the mark in the
+/// blank by the border, then its number and its label.
+fn draw_menu_option(
+    buf: &mut Buffer,
+    inner: Rect,
+    number: usize,
+    option: &DialogOption,
+    selected: bool,
+    theme: &Theme,
+) {
+    let mut style = if option.danger {
+        theme.thread_failed
+    } else {
+        Style::new()
+    };
+    if selected {
+        buf.set_style(inner, theme.selection);
+        buf.set_stringn(inner.x, inner.y, SELECTED_MARK, 1, theme.option_highlight);
+        style = style.add_modifier(Modifier::BOLD);
+    }
+    let room = |x: u16| usize::from(inner.right().saturating_sub(x));
+    let number_x = inner.x + 2;
+    buf.set_stringn(
+        number_x,
+        inner.y,
+        number.to_string(),
+        room(number_x),
+        theme.option_highlight,
+    );
+    let label_x = number_x + 3;
+    let label = cut(&option.label, room(label_x).saturating_sub(1));
+    buf.set_stringn(label_x, inner.y, label, room(label_x), style);
 }
 
 /// `Type <token>`, then the field on its own background to the end of
@@ -762,6 +926,60 @@ mod tests {
         assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(1)));
         assert_eq!(dialog.on_key(PopupKey::Up), None);
         assert_eq!(dialog.on_key(PopupKey::Enter), Some(DialogAnswer::Chose(0)));
+    }
+
+    fn three_way_menu() -> Dialog {
+        let option = |label: &str| DialogOption {
+            label: label.to_string(),
+            danger: false,
+        };
+        Dialog::new(
+            "Send it?",
+            vec!["To Ann over the mesh.".to_string()],
+            vec![option("Send"), option("Edit"), option("Cancel")],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .detail(0, "send detail")
+        .detail(1, "edit detail")
+        .detail(2, "cancel detail")
+        .note(vec!["The note.".to_string()])
+    }
+
+    #[test]
+    fn a_menu_digit_chooses_its_option_and_others_do_nothing() {
+        for digit in 1..=3 {
+            let mut menu = three_way_menu();
+            let key = PopupKey::Act(char::from_digit(digit, 10).unwrap());
+            let index = usize::try_from(digit).unwrap() - 1;
+            assert_eq!(menu.on_key(key), Some(DialogAnswer::Chose(index)));
+        }
+        let mut menu = three_way_menu();
+        assert_eq!(menu.on_key(PopupKey::Act('0')), None);
+        assert_eq!(menu.on_key(PopupKey::Act('4')), None);
+        let mut plain = delete_docs_token();
+        assert_eq!(plain.on_key(PopupKey::Act('1')), None);
+    }
+
+    #[test]
+    fn a_short_menu_drops_the_note_then_the_details_before_any_option() {
+        let menu = three_way_menu().selected(2);
+        let shown = |height| described(menu.rows(40, height));
+        let details = [
+            "> Send",
+            "    send detail",
+            "> Edit",
+            "    edit detail",
+            "> Cancel",
+            "    cancel detail",
+        ];
+        assert_eq!(shown(8), [&details[..], &["", "The note."]].concat());
+        assert_eq!(shown(6), details);
+        assert_eq!(
+            shown(4),
+            ["To Ann over the mesh.", "> Send", "> Edit", "> Cancel"]
+        );
+        assert_eq!(shown(2), ["> Edit", "> Cancel"]);
     }
 
     #[test]
