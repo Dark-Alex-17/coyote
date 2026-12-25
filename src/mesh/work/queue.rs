@@ -261,10 +261,6 @@ impl WorkQueue {
 
     /// The queue as the file holds it now. Readers take no lock: the file is replaced by
     /// rename, so a read sees one whole version.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker schedules tasks")
-    )]
     pub(crate) fn snapshot(&self) -> Result<QueueSnapshot, QueueUnreadable> {
         Ok(QueueSnapshot::new(self.load()?.tasks))
     }

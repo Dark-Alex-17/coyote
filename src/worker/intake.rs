@@ -20,7 +20,7 @@ use crate::mesh::work::isolation::{Isolation, IsolationKind};
 use crate::mesh::work::profile::{CompiledProfile, ProfileSet};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
 use crate::mesh::work::sessions::{Evicted, OpenedSession, WorkSessions};
-use crate::mesh::work::task::{TaskEvent, TaskRecord, TerminalOutcome};
+use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState, TerminalOutcome};
 
 use log::{debug, warn};
 use rns_transport::hash::AddressHash;
@@ -42,9 +42,11 @@ pub(crate) struct WorkIntake<R: BoxRuntime = SbxRuntime> {
     enabled: bool,
     cache_dir: PathBuf,
     session_ttl: Duration,
-    /// Held for the whole of a task, so the sessions index, which has no lock of its own,
-    /// changes one task at a time.
     queue: Mutex<WorkQueue>,
+    /// Held from loading the sessions index to saving it, so the index, which has no lock
+    /// of its own, changes one task at a time. The queue lock is not held meanwhile: a box
+    /// removal can take a minute, and a cancel must not wait on it.
+    sessions: Mutex<()>,
     boxes: Arc<Boxes<R>>,
 }
 
@@ -125,6 +127,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             cache_dir,
             session_ttl: Duration::from_secs(config.session_ttl_days.saturating_mul(SECS_PER_DAY)),
             queue: Mutex::new(queue),
+            sessions: Mutex::new(()),
             boxes,
         }
     }
@@ -160,8 +163,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             checked.expires_at_secs,
         );
 
-        let mut queue = self.queue();
-        let admitted = queue.admit_checked(record, now, |held| {
+        let admitted = self.queue().admit_checked(record, now, |held| {
             let profile = checked.verdict?;
             self.budget
                 .check(&message.source_identity, &grant.overrides, held, now)
@@ -169,7 +171,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             Ok(profile.isolation_kind())
         });
         let followup = match admitted {
-            Ok(Ok(kind)) => self.accept(&mut queue, task, &envelope, kind, received_at, now),
+            Ok(Ok(kind)) => self.accept(task, &envelope, kind, received_at, now),
             Ok(Err(outcome)) => Some(Followup::Terminal(outcome)),
             Err(QueueError::AlreadyAdmitted { .. }) => {
                 debug!("{DUPLICATE_TASK}");
@@ -220,21 +222,23 @@ impl<R: BoxRuntime> WorkIntake<R> {
 
     /// Opens the task's session and marks it accepted. A failure after the acknowledgement
     /// still owes the requester a reply, so it finishes the task failed instead; only a
-    /// queue that cannot record even that leaves no reply to send.
+    /// queue that cannot record even that leaves no reply to send. A cancel can land while
+    /// the session opens, and then the task is answered as the cancel ended it.
     fn accept(
         &self,
-        queue: &mut WorkQueue,
         task: &str,
         envelope: &Envelope,
         kind: IsolationKind,
         received_at: SystemTime,
         now: u64,
     ) -> Option<Followup> {
-        let opened = match self.open_session(envelope, kind, received_at) {
+        let opened = self.open_session(envelope, kind, received_at);
+        let mut queue = self.queue();
+        let opened = match opened {
             Ok(opened) => opened,
             Err(err) => {
                 warn!("Work task {task} could not open its session: {err:#}");
-                return finish_failed(queue, task, now);
+                return finish_failed(&mut queue, task, now);
             }
         };
         let isolation = match kind {
@@ -245,9 +249,13 @@ impl<R: BoxRuntime> WorkIntake<R> {
             session: opened.flag,
             position: None,
         };
-        if let Err(err) = queue.transition(task, accept, now) {
-            warn!("Work task {task} could not be accepted: {err}");
-            return finish_failed(queue, task, now);
+        match queue.transition(task, accept, now) {
+            Ok(()) => {}
+            Err(QueueError::Illegal(_)) => return finish_failed(&mut queue, task, now),
+            Err(err) => {
+                warn!("Work task {task} could not be accepted: {err}");
+                return finish_failed(&mut queue, task, now);
+            }
         }
         debug!(
             "Work task {task} accepted into {} session {} ({isolation:?})",
@@ -268,6 +276,9 @@ impl<R: BoxRuntime> WorkIntake<R> {
         kind: IsolationKind,
         now: SystemTime,
     ) -> anyhow::Result<OpenedSession> {
+        // The index is read afresh under the lock and written by rename, so a poisoned
+        // lock is still sound.
+        let _sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let mut sessions = WorkSessions::load(&self.cache_dir, self.session_ttl)?;
         let expired = sessions.evict_expired(now);
         self.remove_boxes(&expired)?;
@@ -374,7 +385,13 @@ fn reply(task: &str, thread: &str, followup: Followup) -> Option<OutboundPeer> {
         .ok()
 }
 
+/// A task that already ended, as a cancel ends one, is answered with the outcome it
+/// ended with rather than failed again.
 fn finish_failed(queue: &mut WorkQueue, task: &str, now: u64) -> Option<Followup> {
+    if let Some(outcome) = ended_with(queue, task) {
+        debug!("Work task {task} ended before it could be accepted");
+        return Some(Followup::Terminal(outcome));
+    }
     let outcome = TerminalOutcome::from(FailureReason::Error);
     match queue.transition(task, TaskEvent::Finish(outcome.clone()), now) {
         Ok(()) => Some(Followup::Terminal(outcome)),
@@ -382,6 +399,19 @@ fn finish_failed(queue: &mut WorkQueue, task: &str, now: u64) -> Option<Followup
             warn!("Work task {task} could not be finished failed: {err}");
             None
         }
+    }
+}
+
+fn ended_with(queue: &WorkQueue, task: &str) -> Option<TerminalOutcome> {
+    let snapshot = queue.snapshot().ok()?;
+    match snapshot
+        .records()
+        .iter()
+        .find(|record| record.id == task)?
+        .state()
+    {
+        TaskState::Terminal { reply, .. } => Some(reply.clone()),
+        _ => None,
     }
 }
 
@@ -407,12 +437,13 @@ mod tests {
     use crate::mesh::work::isolation::WorkerBoxName;
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
-    use crate::mesh::work::task::TaskState;
     use crate::sandbox::worker_box::{KillOutcome, ProbeOutcome};
 
     use serde_json::json;
     use std::fs;
     use std::path::Path;
+    use std::sync::mpsc;
+    use std::thread;
 
     const TASK: &str = "t0001abc";
     const CANCEL: &str = "c0001abc";
@@ -422,6 +453,8 @@ mod tests {
     struct Removals {
         seen: Mutex<Vec<(String, bool)>>,
         fail: bool,
+        /// Runs inside each removal, before it returns.
+        during: Option<Box<dyn Fn() + Send + Sync>>,
     }
 
     struct FakeRuntime {
@@ -449,8 +482,11 @@ mod tests {
         fn remove(&self, name: &WorkerBoxName) -> anyhow::Result<()> {
             let listed =
                 fs::read_to_string(&self.sessions).is_ok_and(|index| index.contains(name.as_str()));
-            let mut seen = self.removals.seen.lock().unwrap();
-            seen.push((name.as_str().to_string(), listed));
+            let removed = (name.as_str().to_string(), listed);
+            self.removals.seen.lock().unwrap().push(removed);
+            if let Some(during) = &self.removals.during {
+                during();
+            }
             if self.removals.fail {
                 anyhow::bail!("sbx rm failed");
             }
@@ -1113,5 +1149,166 @@ mod tests {
             .admit_checked(task, WORK_NOW, |_| Ok(()))
             .expect_err("the held bound refuses the task")
             .to_string()
+    }
+
+    #[test]
+    fn racing_intakes_on_one_queue_accept_no_more_than_the_per_requester_bound() {
+        let fixture = fixture().worker(|worker| worker.max_queued_per_identity = 1);
+        let intakes = [intake(&fixture), intake(&fixture)];
+        let ids: Vec<String> = (0..8).map(|n| format!("t{n:04}run")).collect();
+        let origin = fixture.origin(PeerVia::Direct);
+        let decisions: Vec<IntakeDecision> = thread::scope(|scope| {
+            let routed: Vec<_> = ids
+                .iter()
+                .enumerate()
+                .map(|(n, id)| {
+                    let task =
+                        fixture.task(&fixture.requester, id, json!({"profile": HOST_PROFILE}));
+                    let intake = &intakes[n % 2];
+                    scope.spawn(move || intake.route(task, origin))
+                })
+                .collect();
+            routed
+                .into_iter()
+                .map(|task| task.join().unwrap())
+                .collect()
+        });
+        for decision in &decisions {
+            assert!(
+                matches!(
+                    decision,
+                    IntakeDecision::Acked {
+                        followup: Some(_),
+                        ..
+                    }
+                ),
+                "{decision:?}"
+            );
+        }
+
+        let full = TaskState::Terminal {
+            reply: TerminalOutcome::BudgetExhausted {
+                reason: RefusalReason::WorkQueueFull,
+                retry_after: WORK_RETRY_AFTER_CAPACITY,
+            },
+            sent: false,
+        };
+        let states: Vec<TaskState> = ids
+            .iter()
+            .map(|id| fixture.state(id).expect("every task is held"))
+            .collect();
+        let accepted = states
+            .iter()
+            .filter(|state| matches!(state, TaskState::Accepted { .. }))
+            .count();
+        let refused = states.iter().filter(|state| **state == full).count();
+        assert_eq!((accepted, refused), (1, ids.len() - 1), "{states:?}");
+        assert_eq!(fixture.held_count(), ids.len());
+    }
+
+    /// A requester granted 1000 tokens a day whose tombstoned task spent all of them `ago`
+    /// seconds back, then routes a task.
+    fn route_after_a_spent_tombstone(ago: u64) -> (WorkerFixture, IntakeDecision) {
+        let fixture = fixture();
+        let overrides = BudgetOverrides {
+            max_tokens_per_day: Some(1_000),
+            ..BudgetOverrides::default()
+        };
+        fixture.grant(&fixture.requester, overrides);
+        fixture.seed(vec![WorkerFixture::tombstoned_spent(
+            &fixture.requester.identity,
+            "s0001abc",
+            1_000,
+            ago,
+        )]);
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
+        (fixture, decision)
+    }
+
+    fn is_tombstone(state: Option<TaskState>) -> bool {
+        matches!(state, Some(TaskState::Tombstone { .. }))
+    }
+
+    #[test]
+    fn a_tombstone_spent_23_hours_ago_is_kept_and_still_counts_against_the_tokens() {
+        let (fixture, decision) = route_after_a_spent_tombstone(23 * 3_600);
+        let outcome = TerminalOutcome::BudgetExhausted {
+            reason: RefusalReason::TokenCeiling,
+            retry_after: 3_600,
+        };
+        assert_finished(&fixture, decision, TASK, outcome);
+        assert!(is_tombstone(fixture.state("s0001abc")));
+    }
+
+    #[test]
+    fn a_tombstone_spent_25_hours_ago_is_kept_but_no_longer_counts() {
+        let (fixture, decision) = route_after_a_spent_tombstone(25 * 3_600);
+        assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
+        assert!(is_tombstone(fixture.state("s0001abc")));
+    }
+
+    #[test]
+    fn a_cancel_landing_while_a_box_is_removed_is_what_the_task_is_answered_with() {
+        for fail in [false, true] {
+            let fixture = fixture();
+            expired_session(&fixture);
+            let cache_dir = fixture.cache_dir();
+            let requester = fixture.requester.identity.clone();
+            let removals = Arc::new(Removals {
+                fail,
+                during: Some(Box::new(move || {
+                    let by = CancelBy::Requester(requester.clone());
+                    WorkQueue::open(&cache_dir)
+                        .unwrap()
+                        .request_cancel(TASK, by, WORK_NOW)
+                        .unwrap();
+                })),
+                ..Removals::default()
+            });
+            let intake = intake_with(&fixture, removals);
+
+            let decision = route(&fixture, &intake, coding(&fixture, TASK));
+            assert_finished(&fixture, decision, TASK, FailureReason::Cancelled.into());
+        }
+    }
+
+    #[test]
+    fn a_cancel_is_taken_while_a_box_removal_is_still_running() {
+        let fixture = fixture();
+        expired_session(&fixture);
+        let (removing, removal_started) = mpsc::channel();
+        let (cancelled, cancel_taken) = mpsc::channel();
+        let cancel_taken = Mutex::new(cancel_taken);
+        let removals = Arc::new(Removals {
+            during: Some(Box::new(move || {
+                removing.send(()).unwrap();
+                cancel_taken
+                    .lock()
+                    .unwrap()
+                    .recv_timeout(Duration::from_secs(10))
+                    .expect("the cancel is taken while the removal runs");
+            })),
+            ..Removals::default()
+        });
+        let intake = intake_with(&fixture, removals);
+
+        let task = coding(&fixture, TASK);
+        let origin = fixture.origin(PeerVia::Direct);
+        thread::scope(|scope| {
+            let intake = &intake;
+            let task = scope.spawn(move || intake.route(task, origin));
+            removal_started.recv().unwrap();
+            let cancel = fixture.cancel(&fixture.requester, CANCEL, TASK);
+            assert_eq!(
+                route(&fixture, intake, cancel),
+                IntakeDecision::Acked {
+                    ack_id: CANCEL.to_string(),
+                    followup: None,
+                }
+            );
+            cancelled.send(()).unwrap();
+            let decision = task.join().unwrap();
+            assert_finished(&fixture, decision, TASK, FailureReason::Cancelled.into());
+        });
     }
 }

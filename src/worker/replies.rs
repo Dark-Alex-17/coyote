@@ -4,7 +4,7 @@
 use crate::mesh::message::{Disposition, OutboundPeer, PeerKind, SendError};
 use crate::mesh::refusal_reply;
 use crate::mesh::work::fields::{AcceptedFields, FailureReason};
-use crate::mesh::work::task::{TerminalOutcome, reply_id, terminal_reply_id};
+use crate::mesh::work::task::{TerminalOutcome, accepted_reply_id, terminal_reply_id};
 
 use serde_json::Value;
 
@@ -29,7 +29,7 @@ pub(crate) fn accepted_reply(
         Disposition::Accepted,
     )?;
     Ok(OutboundPeer {
-        id: reply_id(task_id, "accepted"),
+        id: accepted_reply_id(task_id),
         ..reply
     })
 }

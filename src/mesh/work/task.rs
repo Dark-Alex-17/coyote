@@ -437,14 +437,22 @@ impl TerminalReply {
     }
 }
 
+const ACCEPTED_REPLY_TAG: &str = "accepted";
+const TERMINAL_REPLY_TAG: &str = "terminal";
+
+pub(crate) fn accepted_reply_id(task_id: &str) -> String {
+    reply_id(task_id, ACCEPTED_REPLY_TAG)
+}
+
+/// The id of the one reply that closes the task, whatever its outcome.
 pub(crate) fn terminal_reply_id(task_id: &str) -> String {
-    reply_id(task_id, "terminal")
+    reply_id(task_id, TERMINAL_REPLY_TAG)
 }
 
 /// The first 16 bytes of SHA-256 over the task id then `tag`, as 32 lowercase hex
 /// characters: the width of a message id. Each reply a task gets has its own tag, so a
 /// resend of any of them carries the id the first send did.
-pub(crate) fn reply_id(task_id: &str, tag: &str) -> String {
+fn reply_id(task_id: &str, tag: &str) -> String {
     let digest = Sha256::new()
         .chain_update(task_id.as_bytes())
         .chain_update(tag.as_bytes())

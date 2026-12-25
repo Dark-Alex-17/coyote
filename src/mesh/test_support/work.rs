@@ -232,7 +232,15 @@ impl WorkerFixture {
 
     /// A task of `requester` whose reply went out, kept as a tombstone for its id.
     pub(crate) fn tombstoned(requester: &str, id: &str) -> TaskRecord {
-        let mut record = Self::finished(Self::admitted(requester, id));
+        Self::tombstone(Self::finished(Self::admitted(requester, id)))
+    }
+
+    /// `spent`, then kept as a tombstone for its id.
+    pub(crate) fn tombstoned_spent(requester: &str, id: &str, tokens: u64, ago: u64) -> TaskRecord {
+        Self::tombstone(Self::spent(requester, id, tokens, 0.0, ago))
+    }
+
+    fn tombstone(mut record: TaskRecord) -> TaskRecord {
         record
             .apply(TaskEvent::Tombstone {
                 until: WORK_NOW + WORK_TOMBSTONE_KEEP_SECS,

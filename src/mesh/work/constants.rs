@@ -43,6 +43,78 @@ pub(crate) const WORK_HELD_MAX_PER_IDENTITY: usize = 512;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::limits::RefusalReason;
+    use crate::mesh::message::PEER_ID_MAX_CHARS;
+    use crate::mesh::work::fields::SessionFlag;
+    use crate::mesh::work::grant::UsdAmount;
+    use crate::mesh::work::queue::WORK_QUEUE_MAX_BYTES;
+    use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskUsage, TerminalOutcome};
+    use serde_json::json;
+
+    /// The bytes `record` adds to the queue file, which is written pretty-printed.
+    fn queue_file_bytes(record: &TaskRecord) -> usize {
+        let file = |tasks: Vec<&TaskRecord>| {
+            serde_json::to_vec_pretty(&json!({ "tasks": tasks }))
+                .unwrap()
+                .len()
+        };
+        file(vec![record]) - file(Vec::new())
+    }
+
+    /// A record with every id at its cap and every number at its widest.
+    fn widest_record() -> TaskRecord {
+        let id = "i".repeat(PEER_ID_MAX_CHARS);
+        let hash = "f".repeat(32);
+        let mut record = TaskRecord::admit(
+            id.clone(),
+            hash.clone(),
+            hash,
+            id,
+            "p".repeat(WORK_PROFILE_MAX_CHARS),
+            u64::MAX,
+            Some(u64::MAX),
+        );
+        record.record_usage(TaskUsage {
+            tokens: u64::MAX,
+            cost_usd: UsdAmount::new(f64::MAX).unwrap(),
+            at: u64::MAX,
+        });
+        record
+    }
+
+    #[test]
+    fn the_held_bounds_keep_the_queue_file_at_a_quarter_of_its_cap() {
+        const { assert!(WORK_HELD_MAX_PER_IDENTITY < WORK_HELD_MAX) };
+
+        let mut widest = 0;
+        let mut running = widest_record();
+        for event in [
+            TaskEvent::Accept {
+                session: SessionFlag::Resumed,
+                position: Some(u64::MAX),
+            },
+            TaskEvent::Submit { run_id: u64::MAX },
+            TaskEvent::Start {
+                started_at: u64::MAX,
+            },
+            TaskEvent::Cancel { deadline: u64::MAX },
+        ] {
+            running.apply(event).unwrap();
+            widest = widest.max(queue_file_bytes(&running));
+        }
+        for reason in RefusalReason::ALL {
+            let mut ended = widest_record();
+            let outcome = TerminalOutcome::BudgetExhausted {
+                reason,
+                retry_after: u64::MAX,
+            };
+            ended.apply(TaskEvent::Finish(outcome)).unwrap();
+            widest = widest.max(queue_file_bytes(&ended));
+        }
+
+        assert!(widest <= 1024, "{widest}");
+        assert!((WORK_HELD_MAX * widest) as u64 <= WORK_QUEUE_MAX_BYTES / 4);
+    }
 
     #[test]
     fn every_constant_holds_its_spec_value() {
