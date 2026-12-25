@@ -18175,6 +18175,7 @@ async fn rekey_rebinds_the_grant_store_to_the_fork_instance() {
                 &peer_destination,
                 &[path.into()],
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -18719,6 +18720,7 @@ async fn a_refused_rekey_rolls_the_grant_store_back_to_the_original() {
                 &peer_destination,
                 &[path.into()],
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -18777,6 +18779,7 @@ async fn an_unreadable_fork_grants_file_refuses_the_rekey_and_keeps_the_original
             &peer_destination,
             &["docs/original.md".into()],
             None,
+            crate::mesh::grants::DEFAULT_GRANT_USES,
             now,
         )
         .unwrap();
@@ -18848,6 +18851,7 @@ async fn a_newer_fork_sent_threads_file_refuses_the_rekey_and_keeps_the_original
             &peer_destination,
             &["docs/original.md".into()],
             None,
+            crate::mesh::grants::DEFAULT_GRANT_USES,
             now,
         )
         .unwrap();
@@ -20909,6 +20913,7 @@ async fn a_refused_rekey_puts_back_the_displaced_grant_store_even_when_its_file_
                 &peer_destination,
                 &[path.into()],
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();

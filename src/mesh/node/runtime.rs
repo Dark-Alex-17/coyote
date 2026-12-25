@@ -1163,6 +1163,7 @@ impl MeshRuntime {
                 destination_hex,
                 &references,
                 None,
+                crate::mesh::grants::DEFAULT_GRANT_USES,
                 SystemTime::now(),
             )?;
         }

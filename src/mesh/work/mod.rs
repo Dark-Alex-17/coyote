@@ -1,8 +1,5 @@
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the worker does not lay out work areas yet")
-)]
 pub(crate) mod area;
+pub(crate) mod artifacts;
 pub(crate) mod budget;
 pub(crate) mod card;
 pub(crate) mod constants;

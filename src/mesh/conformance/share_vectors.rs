@@ -528,7 +528,14 @@ fn run_schema(probe: &SchemaProbe) -> Result<(), String> {
             let (store, _tmp) = grant_store("schema-grant-line");
             let destination = fake_hash(0x2b);
             let record = store
-                .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+                .grant(
+                    "req",
+                    &destination,
+                    &paths(&["docs/a.md"]),
+                    None,
+                    DEFAULT_GRANT_USES,
+                    t(1_000),
+                )
                 .map_err(|err| err.to_string())?;
             let mut line = serde_json::to_value(&record).unwrap();
             edit(&mut line);
@@ -1002,7 +1009,14 @@ fn a_refused_file_serves_nothing_from_either_layer_and_takes_no_mutation() -> Re
     let (identity, destination) = named_peer();
     let store = fx.grants();
     store
-        .grant("req", &destination, &paths(&["README.md"]), None, t(1_000))
+        .grant(
+            "req",
+            &destination,
+            &paths(&["README.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     ensure(
         matches!(
@@ -1293,6 +1307,7 @@ fn a_grant_serves_a_not_allowed_file_once_and_never_a_denied_one() -> Result<(),
             &destination,
             &paths(&["src/a.rs", ".env", "src/secret/k.txt", ".git/config"]),
             None,
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
@@ -1338,6 +1353,7 @@ fn a_grant_matches_byte_for_byte_without_glob_or_case_fold() -> Result<(), Strin
             &destination,
             &paths(&["src/*", "SRC/A.RS"]),
             None,
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
@@ -1351,7 +1367,14 @@ fn a_grant_matches_byte_for_byte_without_glob_or_case_fold() -> Result<(), Strin
         "a case variant in a grant matched under the fold",
     )?;
     store
-        .grant("exact", &destination, &paths(&["src/a.rs"]), None, t(1_000))
+        .grant(
+            "exact",
+            &destination,
+            &paths(&["src/a.rs"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     ensure(
         is_file_via(&serve(&set, "src/a.rs", true, grants), Via::Grant),
@@ -1367,7 +1390,7 @@ fn grant_err(id: &str, peer: &str, texts: &[&str]) -> Result<(), String> {
     let (store, _tmp) = grant_store("grant-refused");
     ensure(
         store
-            .grant(id, peer, &paths(texts), None, t(1_000))
+            .grant(id, peer, &paths(texts), None, DEFAULT_GRANT_USES, t(1_000))
             .is_err(),
         "the grant was written",
     )?;
@@ -1398,7 +1421,14 @@ fn a_grant_over_the_path_cap_is_refused_and_one_at_it_is_written() -> Result<(),
     let (store, _tmp) = grant_store("grant-cap");
     let at: Vec<String> = (0..GRANT_MAX_PATHS).map(|n| format!("p{n}.md")).collect();
     let record = store
-        .grant("req", &fake_hash(0x2b), &at, None, t(1_000))
+        .grant(
+            "req",
+            &fake_hash(0x2b),
+            &at,
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     same("paths kept", record.paths.len(), GRANT_MAX_PATHS)
 }
@@ -1411,6 +1441,7 @@ fn repeats_are_dropped_and_each_path_lends_one_use_until_the_ttl() -> Result<(),
             &fake_hash(0x2b),
             &paths(&["docs/a.md", "docs/b.md", "docs/a.md"]),
             None,
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
@@ -1436,6 +1467,7 @@ fn repeats_are_dropped_and_each_path_lends_one_use_until_the_ttl() -> Result<(),
             &fake_hash(0x2b),
             &paths(&["docs/c.md"]),
             Some(Duration::from_secs(60)),
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
@@ -1450,13 +1482,34 @@ fn a_grant_under_the_same_id_replaces_the_earlier_one_for_that_peer_alone() -> R
     let (store, _tmp) = grant_store("grant-replace");
     let (alice, bob) = (fake_hash(0x2b), fake_hash(0x4d));
     store
-        .grant("req", &alice, &paths(&["docs/a.md"]), None, t(1_000))
+        .grant(
+            "req",
+            &alice,
+            &paths(&["docs/a.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     store
-        .grant("req", &bob, &paths(&["docs/b.md"]), None, t(1_000))
+        .grant(
+            "req",
+            &bob,
+            &paths(&["docs/b.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     store
-        .grant("req", &alice, &paths(&["docs/c.md"]), None, t(1_001))
+        .grant(
+            "req",
+            &alice,
+            &paths(&["docs/c.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_001),
+        )
         .map_err(|err| err.to_string())?;
     let records = store.list().map_err(|err| err.to_string())?;
     let mut held: Vec<(String, Vec<String>)> = records
@@ -1489,7 +1542,14 @@ fn a_refund_restores_the_use_and_never_above_what_was_lent() -> Result<(), Strin
     let (identity, destination) = named_peer();
     let peer = peer_for(&identity, &destination);
     store
-        .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+        .grant(
+            "req",
+            &destination,
+            &paths(&["docs/a.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     let step = |what: &str, outcome: anyhow::Result<bool>, expected: bool| {
         same(what, outcome.map_err(|err| err.to_string())?, expected)
@@ -1541,6 +1601,7 @@ fn an_exhausted_grant_stays_on_file_until_it_expires() -> Result<(), String> {
             &destination,
             &paths(&["docs/a.md"]),
             Some(Duration::from_secs(10)),
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
@@ -1580,7 +1641,14 @@ fn revoke_takes_one_peers_grant_under_the_id_and_leaves_the_rest() -> Result<(),
     let (alice, bob) = (fake_hash(0x2b), fake_hash(0x4d));
     for (id, peer) in [("req", &alice), ("req", &bob), ("other", &alice)] {
         store
-            .grant(id, peer, &paths(&["docs/a.md"]), None, t(1_000))
+            .grant(
+                id,
+                peer,
+                &paths(&["docs/a.md"]),
+                None,
+                DEFAULT_GRANT_USES,
+                t(1_000),
+            )
             .map_err(|err| err.to_string())?;
     }
     same(
@@ -1619,11 +1687,19 @@ fn expired_grants_are_swept_on_open_and_on_every_check() -> Result<(), String> {
             &destination,
             &paths(&["docs/a.md"]),
             Some(Duration::from_secs(10)),
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
     store
-        .grant("long", &destination, &paths(&["docs/b.md"]), None, t(1_000))
+        .grant(
+            "long",
+            &destination,
+            &paths(&["docs/b.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     same(
         "granted at the last second",
@@ -1660,7 +1736,14 @@ fn a_line_whose_expires_does_not_parse_refuses_the_store() -> Result<(), String>
     let (identity, destination) = named_peer();
     let peer = peer_for(&identity, &destination);
     let record = store
-        .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+        .grant(
+            "req",
+            &destination,
+            &paths(&["docs/a.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     let mut edited = serde_json::to_value(&record).unwrap();
     edited["expires"] = serde_json::json!("yesterday");
@@ -1680,7 +1763,14 @@ fn a_line_with_more_uses_left_than_lent_refuses_the_store() -> Result<(), String
     let (identity, destination) = named_peer();
     let peer = peer_for(&identity, &destination);
     let record = store
-        .grant("req", &destination, &paths(&["docs/a.md"]), None, t(1_000))
+        .grant(
+            "req",
+            &destination,
+            &paths(&["docs/a.md"]),
+            None,
+            DEFAULT_GRANT_USES,
+            t(1_000),
+        )
         .map_err(|err| err.to_string())?;
     let mut edited = serde_json::to_value(&record).unwrap();
     edited["paths"][0]["uses_left"] = serde_json::json!(2);
@@ -1750,6 +1840,7 @@ fn the_share_list_and_grant_store_refuse_in_the_common_wording() -> Result<(), S
             &fake_hash(0x2b),
             &paths(&["docs/a.md"]),
             None,
+            DEFAULT_GRANT_USES,
             t(1_000),
         )
         .map_err(|err| err.to_string())?;
@@ -1951,6 +2042,7 @@ impl Serve {
                 &self.destination,
                 &strings(paths),
                 None,
+                DEFAULT_GRANT_USES,
                 SystemTime::now(),
             )
             .unwrap();

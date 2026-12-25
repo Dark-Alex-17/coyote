@@ -2003,6 +2003,7 @@ mod tests {
     use super::*;
     use crate::config::WORKSPACE_COYOTE_DIR_NAME;
     use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
+    use crate::mesh::grants::DEFAULT_GRANT_USES;
     use crate::mesh::hex_lower;
     use crate::mesh::test_support::{TempDir, fake_hash};
     use crate::mesh::work::area::RESERVED_DIRS;
@@ -4942,6 +4943,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &["src/x.rs".to_string()],
                 None,
+                DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -4985,6 +4987,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &["src/vault/seed.txt".to_string()],
                 None,
+                DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -5003,7 +5006,14 @@ mod tests {
         let store = grant_store(&fx);
         let now = now();
         store
-            .grant("req", &fake_hash(0x2b), &[".env".to_string()], None, now)
+            .grant(
+                "req",
+                &fake_hash(0x2b),
+                &[".env".to_string()],
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         let verdict = fetch_with(&set, ".env", false, Some((&store, now)));
@@ -5026,6 +5036,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &["src/x.rs".to_string()],
                 None,
+                DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -5067,7 +5078,14 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &granted.map(str::to_string), None, now)
+            .grant(
+                "req",
+                &destination,
+                &granted.map(str::to_string),
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         for path in granted {
@@ -5110,7 +5128,14 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &["src/x.rs".to_string()], None, now)
+            .grant(
+                "req",
+                &destination,
+                &["src/x.rs".to_string()],
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         let verdicts: Vec<Served> = std::thread::scope(|scope| {
@@ -5169,7 +5194,14 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &["docs".to_string()], None, now)
+            .grant(
+                "req",
+                &destination,
+                &["docs".to_string()],
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         let verdict = set.is_served(
@@ -5205,7 +5237,14 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &["src/x.rs".to_string()], None, now)
+            .grant(
+                "req",
+                &destination,
+                &["src/x.rs".to_string()],
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         let verdict = set.is_served(
@@ -5244,7 +5283,14 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &["src/x.rs".to_string()], None, now)
+            .grant(
+                "req",
+                &destination,
+                &["src/x.rs".to_string()],
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         let allowed = set.is_served(&peer, "docs/a.md", false, 5, None);
@@ -5309,7 +5355,14 @@ mod tests {
             destination: &destination,
         };
         store
-            .grant("req", &destination, &["src/x.rs".to_string()], None, now)
+            .grant(
+                "req",
+                &destination,
+                &["src/x.rs".to_string()],
+                None,
+                DEFAULT_GRANT_USES,
+                now,
+            )
             .unwrap();
 
         let verdict = set.is_served(
@@ -5765,6 +5818,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &["src/x.rs".to_string()],
                 None,
+                DEFAULT_GRANT_USES,
                 now,
             )
             .unwrap();
@@ -5928,6 +5982,7 @@ mod tests {
                 &fake_hash(0x2b),
                 &[wire_text.to_string()],
                 None,
+                DEFAULT_GRANT_USES,
                 now(),
             )
             .unwrap();

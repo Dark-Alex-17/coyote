@@ -17,7 +17,7 @@ use crate::mesh::events::{AccessDecision, MeshEvent};
 use crate::mesh::file_share::{
     FetchServing, ShareSource, UNREADABLE_GRANT_EXPIRY_DEBUG, grant_expires_at, versioned_reader,
 };
-use crate::mesh::grants::DEFAULT_GRANT_TTL;
+use crate::mesh::grants::{DEFAULT_GRANT_TTL, DEFAULT_GRANT_USES};
 use crate::mesh::idle::IdleNotify;
 #[cfg(test)]
 use crate::mesh::idle::Origin;
@@ -1411,6 +1411,7 @@ impl AccessStore<'_> {
                 &record.peer_destination,
                 &record.paths,
                 ttl,
+                DEFAULT_GRANT_USES,
                 SystemTime::now(),
             )?;
             let expires = parse_rfc3339(&granted.expires)
