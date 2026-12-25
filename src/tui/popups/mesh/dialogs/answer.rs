@@ -37,6 +37,10 @@ const ANSWER: usize = 0;
 const DISMISS: usize = 2;
 /// The choice is as wide as the question's lines it leads with.
 const CHOICE_WIDTH: u16 = 78;
+const WRITE_WIDTH: u16 = 76;
+const WRITE_ROWS: usize = 4;
+/// The answer's text the write box's `Same as` line quotes, cut to this.
+const QUOTE_WIDTH: usize = 32;
 /// The question's lines past the borders, the blanks inside them and the bar.
 const BODY_WIDTH: usize = 72;
 /// The write box's To and Answering values, cut to one row of their column.
@@ -58,6 +62,7 @@ const TEXT_TO_WRITE: &str = "\"…\""; // debris-exempt: the ellipsis is drawn
 const TO: &str = "To";
 const ANSWERING: &str = "Answering";
 const YOUR_ANSWER: &str = "Your answer";
+const MARKDOWN: &str = "Markdown";
 
 /// Each option of the choice and the command it stands for. The options
 /// answer through `on_answer` rather than as the frame's table: attaching
@@ -218,6 +223,26 @@ fn same_as(index: usize, target: &Target<'_>) -> Option<String> {
     ))
 }
 
+/// The write box's `Same as` line: the answer to question `id` with the
+/// text written so far, cut short, or with its text still to write.
+fn same_as_written(id: &str, state: &FormState) -> String {
+    let text = match state.value(YOUR_ANSWER) {
+        Some(Value::Text(text)) => {
+            printable(&text.split_whitespace().collect::<Vec<_>>().join(" "))
+        }
+        _ => String::new(),
+    };
+    let quoted = if text.is_empty() {
+        TEXT_TO_WRITE.to_string()
+    } else {
+        format!("\"{}\"", cut(&text, QUOTE_WIDTH))
+    };
+    format!(
+        "Same as {}",
+        command_line(&answer_line(id)).replacen(NO_TEXT, &quoted, 1)
+    )
+}
+
 /// What to do with the highlighted question, the first option selected.
 pub(crate) fn open(target: &Target<'_>) -> OpenModal {
     choice(target, ANSWER)
@@ -276,22 +301,24 @@ fn write_box(target: &Target<'_>) -> OpenModal {
         VALUE_WIDTH,
     );
     let asker = cut(&question.asker(), VALUE_WIDTH);
-    let mut fields = vec![
+    let fields = vec![
         Field::note(&format!("{TO:<HEADER_LABEL_WIDTH$}{asker}")),
         Field::note(&format!("{ANSWERING:<HEADER_LABEL_WIDTH$}{answering}")),
         Field::note(""),
-        Field::lines(YOUR_ANSWER, "").required(),
+        Field::lines(YOUR_ANSWER, "")
+            .required()
+            .rows(WRITE_ROWS)
+            .label_tag(MARKDOWN),
     ];
-    fields.extend(same_as(ANSWER, target).map(|line| Field::note(&line)));
-    let state = FormState::new(fields);
+    let id = question.id.to_string();
+    let dialog = FormDialog::new(question.title(), "", FormState::new(fields), FORM_HINTS)
+        .width(WRITE_WIDTH)
+        .centred()
+        .rule_above_notes()
+        .live_note(move |state| same_as_written(&id, state));
     OpenModal {
         kind: Modal::Answer,
-        body: Body::Form(Box::new(FormDialog::new(
-            question.title(),
-            "",
-            state,
-            FORM_HINTS,
-        ))),
+        body: Body::Form(Box::new(dialog)),
         on_yes: None,
     }
 }
@@ -680,6 +707,20 @@ mod tests {
             .position(|row| row.contains(&format!("│ {TO:<HEADER_LABEL_WIDTH$}ephemeris")))
             .unwrap_or_else(|| panic!("{screen}"));
         assert!(rows[to + 1].contains(ANSWERING), "{screen}");
+    }
+
+    #[test]
+    fn the_write_boxs_same_as_line_quotes_the_text_written() {
+        let mut harness = write_box_open(120, 36);
+        let screen = harness.draw();
+        let unwritten = command_line(&option_line(ANSWER)).replacen(NO_TEXT, TEXT_TO_WRITE, 1);
+        assert!(screen.contains(&format!("Same as {unwritten}")), "{screen}");
+
+        press_text(&mut harness, FIRST_LINE);
+        let screen = harness.draw();
+        let quoted = "\"Wait for my merge, I'll push it…\""; // debris-exempt: the ellipsis is drawn
+        let written = command_line(&option_line(ANSWER)).replacen(NO_TEXT, quoted, 1);
+        assert!(screen.contains(&format!("Same as {written}")), "{screen}");
     }
 
     #[test]
