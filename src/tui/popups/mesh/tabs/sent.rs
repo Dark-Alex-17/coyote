@@ -64,6 +64,7 @@ static ACTIONS: &[ActionSpec] = &[
                 .ok()
                 .map(|sent| format!("{FOLLOW_UP} {}", printable(sent.id.as_str())))
         },
+        opens: None,
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -74,6 +75,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "sync",
         applies: |_, _| Ok(()),
         command: |_| Some(SYNC.to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|cx| {
                 Box::pin(async move { sync_core(&cx, Consent::Yes).await })

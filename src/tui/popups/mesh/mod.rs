@@ -22,7 +22,7 @@ pub(crate) use view::say_progress;
 use super::kit::actions::{Action, ActionList, ActionListView, BoxedActionsView, command_line};
 use super::kit::detail::{Banner, BannerKind, DetailPane};
 use super::kit::dialog::{DialogAnswer, DialogView, TypedAnswer, TypedConfirmView};
-use super::kit::form::{FormEvent, FormState, FormView};
+use super::kit::form::{FormDialog, FormDialogView, FormEvent, FormState};
 use super::kit::frame::HintLadder;
 use super::kit::hub::{Hub, HubItem};
 use super::kit::list::{Column, StyledRow};
@@ -42,7 +42,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
-use ratatui::widgets::{Clear, Widget};
+use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::collections::HashSet;
 use std::sync::mpsc;
@@ -85,8 +85,16 @@ const STRIP: [(&str, Tab); 5] = [
     ("Files", Tab::Files),
     ("Me", Tab::Me),
 ];
-/// The two views of the Inbox tab, which `v` switches between.
-const VIEWS: [(&str, Tab); 2] = [("Received", Tab::Inbox), ("Sent", Tab::Sent)];
+/// The views of the Inbox tab and of the Files tab, in the order `v` steps
+/// through them.
+const VIEWS: [&[(&str, Tab)]; 2] = [
+    &[("Received", Tab::Inbox), ("Sent", Tab::Sent)],
+    &[
+        ("Their files", Tab::Files),
+        ("Downloaded", Tab::Downloaded),
+        ("My shares", Tab::Shares),
+    ],
+];
 const SWITCH_HINT: &str = "v switches";
 const SEARCH_HINT: &str = "/ search";
 /// Rows the views or a tab's heading take over the list: a row and a rule.
@@ -146,20 +154,29 @@ enum Tab {
     Requests,
     Contacts,
     Files,
+    Downloaded,
     Shares,
     Me,
 }
 
 impl Tab {
-    /// The tab's other view, which `v` switches to.
+    /// The views of the tab this is one view of; `None` for a tab of one view.
+    fn views(self) -> Option<&'static [(&'static str, Tab)]> {
+        VIEWS
+            .into_iter()
+            .find(|views| views.iter().any(|(_, tab)| *tab == self))
+    }
+
+    /// The tab's next view, which `v` switches to.
     fn other_view(self) -> Self {
-        match self {
-            Tab::Inbox => Tab::Sent,
-            Tab::Sent => Tab::Inbox,
-            Tab::Files => Tab::Shares,
-            Tab::Shares => Tab::Files,
-            tab => tab,
-        }
+        let Some(views) = self.views() else {
+            return self;
+        };
+        let at = views
+            .iter()
+            .position(|(_, tab)| *tab == self)
+            .expect("views() returns the group holding the tab");
+        views[(at + 1) % views.len()].1
     }
 }
 
@@ -171,6 +188,10 @@ pub(crate) struct State {
     /// Boxed, like `hub`, to keep the pop-up enum's largest variant within
     /// clippy's size limit.
     modal: Option<Box<OpenModal>>,
+    /// The dialog set aside under the open one: a form a core's question
+    /// is asked over, drawn beneath it, or the form the ways forward from
+    /// an untrusted session go back to.
+    under: Option<Box<OpenModal>>,
     /// The core's confirmation the open dialog asks, which its closing answers.
     asked: Option<dialogs::confirm::Asked>,
     /// The command line of the core action the frame started last, which the
@@ -220,6 +241,7 @@ impl State {
             tabs: Tabs::new(STRIP.len()),
             tab,
             modal: None,
+            under: None,
             asked: None,
             run_line: None,
             tree: Tree::default(),
@@ -416,8 +438,9 @@ impl State {
 
     pub(crate) fn pane(&self) -> PopupPane {
         if let Some(open) = &self.modal {
-            // A token is typed into a field, so its letters are text, not keys.
-            if matches!(open.body, Body::Typed(_)) {
+            // A token or a form is typed into fields, so its letters are
+            // text, not keys.
+            if matches!(open.body, Body::Typed(_) | Body::Form(_)) {
                 PopupPane::Form
             } else {
                 PopupPane::Dialog
@@ -454,9 +477,9 @@ impl State {
         } else {
             PLAIN_PANE_HINTS
         };
-        let views = VIEWS.iter().any(|(_, tab)| *tab == self.tab);
+        let views = self.tab.views();
         let heading = self.spec().header;
-        let headed = views || heading.is_some();
+        let headed = views.is_some() || heading.is_some();
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
@@ -504,9 +527,10 @@ impl State {
         drop(hub);
         *self.pane.borrow_mut() = shown.zip(drawn.pane);
         if let Some(header) = drawn.list_header {
-            match heading {
-                Some(heading) if !views => draw_heading(header, buf, heading, theme),
-                _ => draw_views(header, buf, self.tab, theme),
+            match (views, heading) {
+                (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
+                (None, Some(heading)) => draw_heading(header, buf, heading, theme),
+                (None, None) => {}
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
@@ -538,14 +562,12 @@ impl State {
                 }
             }
         }
-        if let Some(open) = &self.modal {
+        let shown_under = self.under.as_deref().filter(|_| self.asked.is_some());
+        for open in shown_under.into_iter().chain(self.modal.as_deref()) {
             match &open.body {
                 Body::Choice(dialog) => DialogView { dialog, theme }.render(area, buf),
                 Body::Typed(confirm) => TypedConfirmView { confirm, theme }.render(area, buf),
-                Body::Form(state) => {
-                    Clear.render(body, buf);
-                    FormView { state, theme }.render(body, buf);
-                }
+                Body::Form(dialog) => FormDialogView { dialog, theme }.render(area, buf),
             }
         }
     }
@@ -555,15 +577,19 @@ impl State {
     }
 
     /// Asks a confirmation the running core sends as a dialog over the
-    /// mesh, while no other dialog is open; any other question is handed
-    /// back.
+    /// mesh, while no other dialog is open or over a form, which it sets
+    /// aside until it closes; any other question is handed back.
     pub(crate) fn take_question(
         &mut self,
         req: Box<PromptRequest>,
         reply: mpsc::Sender<PromptAnswer>,
     ) -> Result<(), (Box<PromptRequest>, mpsc::Sender<PromptAnswer>)> {
         let on = self.view.as_ref().is_some_and(|data| data.view.on);
-        let asked = (on && self.modal.is_none())
+        let over_form = self
+            .modal
+            .as_ref()
+            .is_some_and(|open| matches!(open.body, Body::Form(_)));
+        let asked = (on && (self.modal.is_none() || over_form))
             .then(|| dialogs::confirm::ask(&req, self.run_line.as_deref()))
             .flatten();
         let Some((open, ask)) = asked else {
@@ -571,6 +597,9 @@ impl State {
         };
         self.run_line = None;
         self.menu = false;
+        if over_form {
+            self.under = self.modal.take();
+        }
         self.modal = Some(Box::new(open));
         self.asked = Some(dialogs::confirm::Asked::new(ask, reply));
         // The confirm dialog offers no actions, and with no context to hand
@@ -734,15 +763,20 @@ impl State {
         }
     }
 
-    /// What `spec` does: its core as the one kind of job a mesh action runs,
-    /// else its command line, asked about first when it cannot be undone
-    /// and its core does not ask itself.
+    /// What `spec` does: the dialog it opens, else its core as the one kind
+    /// of job a mesh action runs, else its command line, asked about first
+    /// when it cannot be undone and its core does not ask itself.
     fn run(&mut self, spec: &'static ActionSpec, cx: &PopupCx) -> PopupOutcome {
         let key = self.selected_key();
         let Some(data) = &self.view else {
             return PopupOutcome::None;
         };
         let target = data.target(key.as_ref());
+        if let Some(open) = spec.opens {
+            let open = open(&target);
+            self.show_modal(open, cx);
+            return PopupOutcome::None;
+        }
         let command = (spec.command)(&target);
         let outcome = if let Some(core) = (spec.job)(&target) {
             self.run_line = command.as_deref().map(command_line);
@@ -770,17 +804,23 @@ impl State {
     }
 
     /// Routes `key` to the open dialog's body. A letter the options take no
-    /// note of fires the dialog's action of that key.
+    /// note of fires the dialog's action of that key; `c` asks the dialog
+    /// for the highlighted option's command line, unless a core asked it.
     fn modal_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         let Some(open) = self.modal.as_mut() else {
             return PopupOutcome::None;
         };
+        let kind = open.kind;
         let answer = match &mut open.body {
             Body::Choice(dialog) => match dialog.on_key(key) {
                 Some(DialogAnswer::Chose(i)) => Answer::Chose(i),
                 Some(DialogAnswer::Dismissed) => Answer::Dismissed,
                 None => {
+                    let highlighted = dialog.highlighted();
                     return match key {
+                        PopupKey::Act('c') if self.asked.is_none() => {
+                            self.answered(kind, Answer::Command(highlighted), cx)
+                        }
                         PopupKey::Act(c) => self.fire(c, cx),
                         _ => PopupOutcome::None,
                     };
@@ -791,11 +831,9 @@ impl State {
                 Some(TypedAnswer::Dismissed) => Answer::Dismissed,
                 None => return PopupOutcome::None,
             },
-            Body::Form(form) => match form.on_key(key) {
-                FormEvent::Submit if form.submit() => Answer::Submitted(std::mem::replace(
-                    form,
-                    Box::new(FormState::new(Vec::new())),
-                )),
+            Body::Form(form) => match form.state.on_key(key) {
+                FormEvent::Submit if form.state.submit() => Answer::Submitted(taken(form)),
+                FormEvent::Picked => Answer::Picked(taken(form)),
                 FormEvent::Unused if key == PopupKey::Esc => Answer::Dismissed,
                 FormEvent::Submit | FormEvent::Taken | FormEvent::Unused => {
                     return PopupOutcome::None;
@@ -807,7 +845,17 @@ impl State {
         };
         self.on_context(cx);
         if let Some(asked) = self.asked.take() {
+            let yes = matches!(answer, Answer::Chose(0) | Answer::Typed(_));
             asked.answer(&answer);
+            if let Some(under) = self.under.take() {
+                let under = *under;
+                // A dialog that holds an outcome for a yes is done once the
+                // question asked over it is answered yes.
+                match (yes, under.on_yes) {
+                    (true, Some(outcome)) => return outcome,
+                    (_, on_yes) => self.show_modal(OpenModal { on_yes, ..under }, cx),
+                }
+            }
             return PopupOutcome::None;
         }
         let actions = (open.kind.spec().actions)();
@@ -819,16 +867,27 @@ impl State {
                 }
                 outcome
             }
-            (answer, _) => self.answered(open.kind, answer),
+            (answer, _) => self.answered(open.kind, answer, cx),
         }
     }
 
-    fn answered(&self, kind: Modal, answer: Answer) -> PopupOutcome {
+    /// What the dialog `kind` makes of `answer`: the outcome to hand on,
+    /// the dialog it opens next and the one it sets aside under that.
+    fn answered(&mut self, kind: Modal, answer: Answer, cx: &PopupCx) -> PopupOutcome {
         let key = self.selected_key();
-        match &self.view {
-            Some(data) => (kind.spec().on_answer)(answer, &data.target(key.as_ref())),
-            None => PopupOutcome::None,
+        let aside = self.under.take();
+        let Some(data) = &self.view else {
+            return PopupOutcome::None;
+        };
+        let next = (kind.spec().on_answer)(answer, &data.target(key.as_ref()), aside);
+        if let Some(open) = next.open {
+            self.show_modal(open, cx);
         }
+        self.under = next.aside;
+        if matches!(next.outcome, PopupOutcome::Run(_)) {
+            self.show_banner(None);
+        }
+        next.outcome
     }
 
     /// Shows `banner` in the reading pane and at the foot of the list, where
@@ -843,6 +902,18 @@ impl State {
         }
         self.banner = banner;
     }
+}
+
+/// The form `form` held, an empty one left in its place until the dialog
+/// that held it closes.
+fn taken(form: &mut FormDialog) -> Box<FormDialog> {
+    let empty = FormDialog::new(
+        String::new(),
+        String::new(),
+        FormState::new(Vec::new()),
+        &[],
+    );
+    Box::new(std::mem::replace(form, empty))
 }
 
 /// The strip's tabs with their badges: what is new or waits on the user.
@@ -867,12 +938,12 @@ fn frame_state(view: &MeshView) -> String {
     }
 }
 
-/// Draws the tab's views on the top row of `header`, over the list, the
-/// one `shown` in the accent and `v switches` at the right edge.
-fn draw_views(header: Rect, buf: &mut Buffer, shown: Tab, theme: &Theme) {
+/// Draws `views` on the top row of `header`, over the list, the one
+/// `shown` in the accent and `v switches` at the right edge.
+fn draw_views(header: Rect, buf: &mut Buffer, views: &[(&str, Tab)], shown: Tab, theme: &Theme) {
     let right = header.right();
     let mut x = header.x + 2;
-    for (label, tab) in VIEWS {
+    for &(label, tab) in views {
         let style = if tab == shown {
             theme.your_turn.add_modifier(Modifier::BOLD)
         } else {
@@ -1336,6 +1407,7 @@ mod tests {
         label: "run",
         applies: |_, _| Ok(()),
         command: |_| Some(".mesh status".to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|_| {
                 Box::pin(async {
@@ -1356,6 +1428,7 @@ mod tests {
         label: "leave",
         applies: |_, _| Ok(()),
         command: |_| Some(".mesh off".to_string()),
+        opens: None,
         job: |_| None,
         danger: true,
         core_confirms: false,
@@ -1524,6 +1597,7 @@ mod tests {
         job: |_| None,
         danger: true,
         core_confirms: false,
+        opens: None,
     };
 
     #[test]
@@ -1586,12 +1660,13 @@ mod tests {
         ));
     }
 
-    const TABS: [Tab; 7] = [
+    const TABS: [Tab; 8] = [
         Tab::Inbox,
         Tab::Sent,
         Tab::Requests,
         Tab::Contacts,
         Tab::Files,
+        Tab::Downloaded,
         Tab::Shares,
         Tab::Me,
     ];
@@ -1677,6 +1752,7 @@ mod tests {
             _ => Err("nothing new here"),
         },
         command: |_| Some(".mesh messaging inbox".to_string()),
+        opens: None,
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -1703,6 +1779,7 @@ mod tests {
         label: "forget",
         applies: |_, _| Ok(()),
         command: |_| Some(".mesh access forget ab12cd34".to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|_| {
                 Box::pin(async {
@@ -1890,6 +1967,15 @@ mod tests {
                 }
                 "s" => runs(&mut harness, 's'),
                 "x" => runs(&mut harness, 'x'),
+                "n" => {
+                    press(&mut harness, KeyCode::Char('n'));
+                    assert!(
+                        state_of(&mut harness)
+                            .modal
+                            .as_ref()
+                            .is_some_and(|open| open.kind == Modal::Compose)
+                    );
+                }
                 "Space" => {
                     press(&mut harness, KeyCode::Char(' '));
                     assert!(state_of(&mut harness).menu);
@@ -1973,7 +2059,10 @@ mod tests {
         for tab in TABS {
             assert_eq!(
                 tabs::spec(tab).hints == ON_HINTS,
-                !matches!(tab, Tab::Inbox | Tab::Sent | Tab::Contacts | Tab::Me),
+                !matches!(
+                    tab,
+                    Tab::Inbox | Tab::Sent | Tab::Contacts | Tab::Files | Tab::Downloaded | Tab::Me
+                ),
                 "{tab:?}"
             );
         }
@@ -2045,14 +2134,17 @@ mod tests {
     }
 
     #[test]
-    fn only_the_inbox_and_sent_views_draw_their_switch_over_the_list() {
+    fn only_the_inbox_and_files_views_draw_their_switch_over_the_list() {
         for tab in TABS {
             let mut harness = open_on(120, 36, fixtures::view());
             let state = state_of(&mut harness);
             state.tab = tab;
             state.rebuild();
             let screen = harness.draw();
-            let views = matches!(tab, Tab::Inbox | Tab::Sent);
+            let views = matches!(
+                tab,
+                Tab::Inbox | Tab::Sent | Tab::Files | Tab::Downloaded | Tab::Shares
+            );
             assert_eq!(screen.contains(SWITCH_HINT), views, "{tab:?}:\n{screen}");
         }
     }

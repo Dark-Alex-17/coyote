@@ -2,6 +2,7 @@
 
 use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
+use super::super::dialogs::compose;
 use super::super::glyphs;
 use super::super::tree::{Item, RowKey, Tone, printable};
 use super::super::view::{
@@ -39,13 +40,20 @@ const HINTS: HintLadder = &[
         MOVE,
         "Enter read",
         "v received/sent",
+        "n new",
         "s sync",
         "x clear",
         "Space actions",
         "? keys",
         "Esc close",
     ],
-    &["Tab next tab", "Enter read", "Space actions", "Esc close"],
+    &[
+        "Tab next tab",
+        "Enter read",
+        "n new",
+        "Space actions",
+        "Esc close",
+    ],
 ];
 const RECEIVED_FOOTER: &[&str] = &["d details"];
 const RECEIVED_UNFOCUSED_FOOTER: &[&str] = &["Enter focus to scroll"];
@@ -57,6 +65,7 @@ const FACTS_ROWS: usize = 10;
 const SYNC: &str = ".mesh messaging sync";
 const INBOX: &str = ".mesh messaging inbox";
 const CLEAR: &str = ".mesh messaging inbox clear";
+const SEND: &str = ".mesh messaging send";
 /// What leads each line someone said: the peer, or the user's envoy.
 pub(super) const BAR: &str = "▌ "; // debris-exempt: the bar is drawn
 const NOTE_INDENT: &str = "  ";
@@ -69,6 +78,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "sync",
         applies: |_, _| Ok(()),
         command: |_| Some(SYNC.to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|cx| {
                 Box::pin(async move { sync_core(&cx, Consent::Yes).await })
@@ -83,6 +93,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "mark read",
         applies: |target, _| unread(target),
         command: |_| Some(INBOX.to_string()),
+        opens: None,
         job: |_| Some(read_mark()),
         danger: false,
         core_confirms: false,
@@ -93,14 +104,35 @@ static ACTIONS: &[ActionSpec] = &[
         label: "clear",
         applies: anything_shown,
         command: |_| Some(CLEAR.to_string()),
+        opens: None,
         job: |_| Some(Box::new(|cx| Box::pin(async move { clear(&cx).await }))),
         danger: true,
         core_confirms: true,
+    },
+    ActionSpec {
+        verb: Some(Verb::MessagingSend),
+        key: "n",
+        label: "new",
+        applies: |_, _| Ok(()),
+        command: |target| Some(send_line(target)),
+        opens: Some(compose::open),
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
     },
 ];
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     ACTIONS
+}
+
+/// `.mesh messaging send`, to the sender of the highlighted message, if one
+/// is highlighted, with the text still to type.
+fn send_line(target: &Target<'_>) -> String {
+    match compose::sender(target) {
+        Some(session) => format!("{SEND} {} ", session.as_str()),
+        None => SEND.to_string(),
+    }
 }
 
 /// The read mark covers the whole inbox, so it is offered on a received
@@ -1052,6 +1084,12 @@ mod tests {
                     let clear = actions().iter().find(|spec| spec.key == "x").unwrap();
                     assert!(clear.core_confirms, "{chord}");
                 }
+                "n" => assert!(
+                    state.modal.as_ref().is_some_and(
+                        |open| open.kind == super::super::super::dialogs::Modal::Compose
+                    ),
+                    "{chord}"
+                ),
                 key => panic!("nothing checks what {key} does"),
             }
         }
@@ -1079,8 +1117,8 @@ mod tests {
     #[test]
     fn every_action_key_runs_its_core_without_the_areas_question() {
         let keys: Vec<&str> = actions().iter().map(|spec| spec.key).collect();
-        assert_eq!(keys, ["s", "m", "x"]);
-        for spec in actions() {
+        assert_eq!(keys, ["s", "m", "x", "n"]);
+        for spec in actions().iter().filter(|spec| spec.opens.is_none()) {
             let mut state = loaded(fixtures::view());
             select(&mut state, &envoy_replied());
             let key = spec.key.chars().next().unwrap();

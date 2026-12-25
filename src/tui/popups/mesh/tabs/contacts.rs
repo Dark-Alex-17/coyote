@@ -88,6 +88,7 @@ static ACTIONS: &[ActionSpec] = &[
             let session = card_session(target).ok()?;
             Some(format!(".mesh people status {}", session.id.as_str()))
         },
+        opens: None,
         job: |target| {
             let destination = card_session(target).ok()?.id.as_str().to_string();
             Some(Box::new(move |cx| {
@@ -109,6 +110,7 @@ static ACTIONS: &[ActionSpec] = &[
             }
         },
         command: |_| None,
+        opens: None,
         job: |target| {
             let destination = card_session(target).ok()?.id.as_str().to_string();
             let known = known_sessions(target.view);
@@ -125,6 +127,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "New message to one of their sessions",
         applies: |target, _| message_to(target).map(drop),
         command: |target| Some(format!(".mesh messaging send {}", message_to(target).ok()?)),
+        opens: None,
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -141,6 +144,7 @@ static ACTIONS: &[ActionSpec] = &[
                 who(target.view, person)
             ))
         },
+        opens: None,
         job: |target| {
             let person = renamed(target).ok()?;
             let identity = person.id.as_str().to_string();
@@ -158,6 +162,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "Show what you know",
         applies: |target, _| described(target).map(drop),
         command: |target| Some(format!(".mesh people info {}", described(target).ok()?.0)),
+        opens: None,
         job: |target| {
             let (_, subject) = described(target).ok()?;
             Some(Box::new(move |cx| {
@@ -179,6 +184,7 @@ static ACTIONS: &[ActionSpec] = &[
                 who(target.view, person)
             ))
         },
+        opens: None,
         job: |target| {
             let identity = person(target).ok()?.0.id.as_str().to_string();
             Some(Box::new(move |cx| {
@@ -207,6 +213,7 @@ static ACTIONS: &[ActionSpec] = &[
                 who(target.view, person)
             ))
         },
+        opens: None,
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -228,6 +235,7 @@ static ACTIONS: &[ActionSpec] = &[
                 Some(format!(".mesh access trust session {destination}"))
             }
         },
+        opens: None,
         job: |target| {
             let grant = trusted_next(target).ok()?;
             Some(Box::new(move |cx| {
@@ -252,6 +260,7 @@ static ACTIONS: &[ActionSpec] = &[
                 who(target.view, person)
             ))
         },
+        opens: None,
         job: |target| {
             let identity = person(target).ok()?.0.id.as_str().to_string();
             Some(Box::new(move |cx| {
@@ -283,6 +292,7 @@ static ACTIONS: &[ActionSpec] = &[
                 who(target.view, person)
             ))
         },
+        opens: None,
         job: |_| None,
         danger: true,
         core_confirms: false,
@@ -299,6 +309,7 @@ static ACTIONS: &[ActionSpec] = &[
                 who(target.view, person)
             ))
         },
+        opens: None,
         job: |target| {
             let identity = person(target).ok()?.0.id.as_str().to_string();
             Some(Box::new(move |cx| {

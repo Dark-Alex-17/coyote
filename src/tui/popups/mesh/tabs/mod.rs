@@ -97,6 +97,7 @@ pub(super) fn spec(tab: Tab) -> &'static TabSpec {
         Tab::Requests => &requests::SPEC,
         Tab::Contacts => &contacts::SPEC,
         Tab::Files => &files::SPEC,
+        Tab::Downloaded => &files::DOWNLOADED,
         Tab::Shares => &shares::SPEC,
         Tab::Me => &me::SPEC,
     }

@@ -265,6 +265,16 @@ fn nothing_staged(inbox_root: &Path) -> String {
     format!("Nothing is staged under {}.", inbox_root.display())
 }
 
+/// The question a purge of the running node's inbox asks, as the pop-up asks it; `None`
+/// while nothing is staged.
+pub(crate) fn purge_inbox_files_question(cx: &CoreCx<'_>) -> Result<Option<Confirm>> {
+    let runtime = running(cx)?;
+    let staging = runtime.inbox_staging();
+    let inbox_root = staging.root();
+    let staged = staged_for_purge(inbox_root, &runtime.current_instance_id())?;
+    Ok(staged.map(|staged| purge_inbox_files_confirm(inbox_root, &staged, false)))
+}
+
 /// The question a purge of `inbox_root` asks, or with `dry_run` the list `--dry-run`
 /// prints of what it takes, with the token of the walk either came from. The staged
 /// paths are printed byte for byte.
@@ -1389,26 +1399,21 @@ pub(super) async fn message(
         MeshOutput.usage("messaging", "send");
         return Ok(());
     };
-    let runtime = live(ctx)?;
-    let Some(Contact { peer, asked }) =
-        peer_for_contact(&runtime, &destination, MESSAGE_REFUSAL_TAIL, abort_signal).await?
+    let cx = CoreCx {
+        app: &ctx.app,
+        abort: abort_signal,
+        prompter: ctx.prompter.as_ref(),
+    };
+    let Some((confirm, mut message)) =
+        prepare_message(&cx, target, &destination, outgoing.text, |runtime| {
+            prepared_attachment(ctx, attach, runtime)
+        })
+        .await?
     else {
         return Ok(());
     };
-    let attachment = prepared_attachment(ctx, attach, &runtime)?;
-    let trust = runtime.trust();
-    let name = runtime.who_at(&destination).to_string();
-    let lines = send_preview(
-        &name,
-        &destination,
-        trust_label(
-            trust.authorize(&peer.identity_hash, &destination),
-            trust.identity_standing(&peer.identity_hash),
-        ),
-        attachment.as_ref(),
-    );
-    let preview = message_confirm(&lines).text().render(live_prefix());
-    for line in lines {
+    let preview = confirm.text().render(live_prefix());
+    for line in std::mem::take(&mut message.preview) {
         MeshOutput.say(line);
     }
     if !confirm_preview_or_flag(
@@ -1421,20 +1426,7 @@ pub(super) async fn message(
         MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
-    let message = MessageToSend {
-        target,
-        destination: &destination,
-        identity: &peer.identity_hash,
-        first_contact: asked,
-        text: outgoing.text,
-        attachment,
-    };
-    let cx = CoreCx {
-        app: &ctx.app,
-        abort: abort_signal,
-        prompter: ctx.prompter.as_ref(),
-    };
-    say_outcome(message_core(&cx, message, Consent::Yes).await?);
+    say_outcome(message_core(&cx, message.take_send(), Consent::Yes).await?);
     Ok(())
 }
 
@@ -1468,6 +1460,74 @@ pub(crate) struct MessageToSend<'a> {
     pub(crate) first_contact: bool,
     pub(crate) text: &'a str,
     pub(crate) attachment: Option<Attachment>,
+}
+
+/// A message `prepare_message` readied, owned, for `message_core` once the human agrees.
+pub(crate) struct PreparedMessage {
+    target: String,
+    destination: String,
+    identity: String,
+    first_contact: bool,
+    text: String,
+    attachment: Option<Attachment>,
+    /// The lines the question is made of, for a caller that prints them before it asks.
+    preview: Vec<NoticeText>,
+}
+
+impl PreparedMessage {
+    /// Hands the attachment over, so a second call sends none.
+    pub(crate) fn take_send(&mut self) -> MessageToSend<'_> {
+        MessageToSend {
+            attachment: self.attachment.take(),
+            target: &self.target,
+            destination: &self.destination,
+            identity: &self.identity,
+            first_contact: self.first_contact,
+            text: &self.text,
+        }
+    }
+}
+
+/// What `.mesh messaging send` runs before it asks: the pre-flight on the session at
+/// `destination` (typed as `target`), then the question and the message that sends `text`
+/// there. `attachment` is read only once the peer is known, so a bad path never shows
+/// before the peer's refusal. `None` when Ctrl-C ended the wait for an unheard one.
+pub(crate) async fn prepare_message(
+    cx: &CoreCx<'_>,
+    target: &str,
+    destination: &str,
+    text: &str,
+    attachment: impl FnOnce(&MeshRuntime) -> Result<Option<Attachment>>,
+) -> Result<Option<(Confirm, PreparedMessage)>> {
+    let runtime = running(cx)?;
+    let Some(Contact { peer, asked }) =
+        peer_for_contact(&runtime, destination, MESSAGE_REFUSAL_TAIL, cx.abort).await?
+    else {
+        return Ok(None);
+    };
+    let attachment = attachment(&runtime)?;
+    let trust = runtime.trust();
+    let name = runtime.who_at(destination).to_string();
+    let lines = send_preview(
+        &name,
+        destination,
+        trust_label(
+            trust.authorize(&peer.identity_hash, destination),
+            trust.identity_standing(&peer.identity_hash),
+        ),
+        attachment.as_ref(),
+    );
+    let confirm = message_confirm(&lines);
+    let message = PreparedMessage {
+        target: target.to_string(),
+        destination: destination.to_string(),
+        identity: peer.identity_hash,
+        first_contact: asked,
+        text: text.to_string(),
+        attachment,
+        preview: lines,
+    };
+    Ok(Some((confirm, message)))
 }
 
 pub(crate) async fn message_core(

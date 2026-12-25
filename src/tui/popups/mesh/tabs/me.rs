@@ -110,6 +110,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::Status),
@@ -128,6 +129,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        opens: None,
     },
     // No job: the mode lives in the session's context, which only the REPL
     // line can change.
@@ -144,6 +146,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyBrief),
@@ -167,6 +170,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyBrief),
@@ -185,6 +189,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyMemory),
@@ -211,6 +216,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::Off),
@@ -224,6 +230,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: true,
         core_confirms: false,
+        opens: None,
     },
     ActionSpec {
         verb: Some(Verb::ConfigRotateIdentity),
@@ -245,6 +252,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        opens: None,
     },
 ];
 
