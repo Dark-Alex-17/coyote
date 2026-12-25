@@ -1950,6 +1950,7 @@ fn send_error_classes_are_stable_snake_case_tokens() {
             "title_too_long",
         ),
         (SendError::InvalidFields("too deep"), "invalid_fields"),
+        (SendError::InvalidWork("x".into()), "invalid_work"),
         (SendError::UnknownThread("t-1".into()), "unknown_thread"),
         (SendError::Refused(RefusalCode::NoAccess), "refused"),
         (
