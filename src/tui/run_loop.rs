@@ -2,7 +2,7 @@ use super::command_timing::{self, Timing};
 use super::context::{self, SAVED_SESSION_LINE};
 use super::control::{
     TurnOutcome, spawn_control_request, spawn_detached_run, spawn_exit, spawn_popup_run,
-    spawn_run_now, spawn_turn,
+    spawn_run_now, spawn_steer_turn, spawn_turn,
 };
 use super::events::SystemClock;
 use super::lend::{OwnerGuard, TtyHandles, remember_tty};
@@ -20,7 +20,10 @@ use super::{
     App, CONTROL_TASK_WAIT, Command, FooterInfo, Overlay, events, queued, redirect, render,
 };
 use crate::client::Model;
-use crate::config::{AppState, CommandPrefix, ExitedSession, RequestContext};
+use crate::config::{
+    AppState, CommandPrefix, ExitedSession, RequestContext, SteerTurn, begin_steer_turn,
+    steer_turn_ready,
+};
 use crate::events::{EventSink, NoticeKind, SubscriptionId};
 use crate::prompt::Prompter;
 use crate::repl::{
@@ -36,7 +39,7 @@ use std::collections::VecDeque;
 use std::io::IsTerminal;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
@@ -74,6 +77,8 @@ const TYPEAHEAD_GRACE: Duration = Duration::from_millis(5);
 pub(super) const TYPEAHEAD_LIMIT: usize = 50;
 /// The command the resume hint on the way out tells the user to run.
 const BINARY_NAME: &str = "coyote";
+/// How often an idle loop looks at the steer epoch, which has no notifier.
+const STEER_POLL: Duration = Duration::from_secs(1);
 
 struct BusSubscription(SubscriptionId);
 
@@ -97,6 +102,8 @@ pub(super) enum TurnOrigin {
     Composer { command: bool },
     /// A pop-up's action, which leaves no cell and reports to the pop-up.
     Popup(RunId),
+    /// An autonomous steer turn, headed by the steer's header cell.
+    Steer,
 }
 
 pub(super) enum Task {
@@ -328,6 +335,8 @@ pub(super) enum TurnLine {
     /// guess from its text. It runs under the dot prefix and its cell shows
     /// it in the user's, which is the form `end_turn` reads it in.
     Command(String),
+    /// A claimed steer, opened on its own input.
+    Steer(SteerTurn),
 }
 
 /// Sends `line` off with the context as a turn, keeping a fork of the
@@ -351,6 +360,17 @@ pub(super) fn start_turn(
         TurnLine::Command(line) => {
             app.begin_turn_with_images(&ctx.app.config.command_prefix.spell(&line), true, 0);
             (line, Vec::new(), true, Some(CommandPrefix::Dot))
+        }
+        TurnLine::Steer(turn) => {
+            app.begin_steer_turn(&turn.header);
+            ctx.pasted_images = Vec::new();
+            immediate.turn_started(&ctx);
+            let queue = Arc::clone(&ctx.notification_queue);
+            return Task::Turn {
+                handle: spawn_steer_turn(ctx, abort.clone(), turn, tx.clone()),
+                origin: TurnOrigin::Steer,
+                queue,
+            };
         }
     };
     ctx.pasted_images = images;
@@ -384,6 +404,82 @@ fn start_popup_run(
         origin,
         queue,
     }
+}
+
+/// When the idle loop asks whether a steer can open a turn: the store's
+/// steer epoch moved since the last look, a turn ended, or a steer found
+/// ready waits for the composer to empty.
+#[derive(Default)]
+pub(super) struct SteerWatch {
+    /// `None` before the first look and after a turn, so the next idle pass
+    /// checks readiness again: turning autonomous turns on during a turn
+    /// moves no epoch.
+    seen: Option<u64>,
+    waiting: bool,
+}
+
+impl SteerWatch {
+    pub(super) fn turn_ended(&mut self) {
+        self.seen = None;
+    }
+
+    /// The claimed steer to open a turn with now; `None` while nothing
+    /// changed, no steer is ready or the composer holds a draft.
+    fn take_ready(
+        &mut self,
+        ctx: &RequestContext,
+        composer_empty: bool,
+        now: SystemTime,
+    ) -> Option<SteerTurn> {
+        let epoch = ctx.app.mesh.steer_epoch();
+        if self.seen != Some(epoch) {
+            self.seen = Some(epoch);
+            self.waiting = steer_turn_ready(ctx, now);
+        }
+        if !self.waiting || !composer_empty {
+            return None;
+        }
+        self.waiting = false;
+        begin_steer_turn(ctx, now)
+    }
+
+    /// Resolves once the steer epoch differs from the one last looked at;
+    /// never while the context is away.
+    pub(super) async fn moved(&self, ctx: Option<&RequestContext>) {
+        let Some(ctx) = ctx else {
+            return std::future::pending().await;
+        };
+        loop {
+            tokio::time::sleep(STEER_POLL).await;
+            if self.seen != Some(ctx.app.mesh.steer_epoch()) {
+                return;
+            }
+        }
+    }
+}
+
+/// Starts a turn on a ready steer while the context is in hand and the
+/// composer is empty; the context stays in `ctx` when none starts. The
+/// caller checks that no turn runs and the session is not ending.
+pub(super) fn start_idle_steer(
+    app: &mut App,
+    ctx: &mut Option<RequestContext>,
+    watch: &mut SteerWatch,
+    immediate: &mut ImmediateCommands,
+    abort: &AbortSignal,
+    tx: &UnboundedSender<UiMsg>,
+    now: SystemTime,
+) -> Option<Task> {
+    let turn = watch.take_ready(ctx.as_ref()?, app.composer.is_empty(), now)?;
+    let idle = ctx.take().expect("the context was in hand for the claim");
+    Some(start_turn(
+        app,
+        idle,
+        immediate,
+        abort,
+        tx,
+        TurnLine::Steer(turn),
+    ))
 }
 
 /// Hands the live context the settings the snapshot took during the
@@ -438,9 +534,17 @@ pub(super) async fn finish_turn(
 ) -> AfterTurn {
     immediate.turn_ended();
     close_sign_in(app);
-    match origin {
+    let undid_steer = match origin {
         TurnOrigin::Composer { command } => app.end_turn(command, outcome),
-        TurnOrigin::Popup(run) => app.end_popup_run(run, outcome),
+        TurnOrigin::Popup(run) => {
+            app.end_popup_run(run, outcome);
+            false
+        }
+        TurnOrigin::Steer => app.end_turn(false, outcome),
+    };
+    if undid_steer {
+        returned.pending_prefill = None;
+        returned.pending_prefill_images.clear();
     }
     app.sync_from_ctx(&mut returned);
     app.refresh_palette(Some(&returned));
@@ -550,6 +654,8 @@ enum Step {
     Ran(Box<RanCommand>),
     /// A pop-up action that ran without the context finished.
     Detached(RunId, Result<TurnOutcome, tokio::task::JoinError>),
+    /// The steer epoch moved while the loop was idle.
+    SteerMoved,
     Signal,
 }
 
@@ -1286,6 +1392,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
     let mut task: Option<Task> = None;
     let mut detached: Option<DetachedRun> = None;
     let mut immediate = ImmediateCommands::default();
+    let mut steers = SteerWatch::default();
     let mut quit_requested = false;
     let mut frame_failing = false;
     // The user's lines an Esc took off the stopping turn's queue, so that
@@ -1305,6 +1412,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             done = join(&mut task), if task.is_some() && !immediate.setting_pending() => Step::Work(Box::new(done)),
             ran = immediate.join(), if immediate.is_running() => Step::Ran(Box::new(ran)),
             (id, joined) = join_detached(&mut detached), if detached.is_some() => Step::Detached(id, joined),
+            () = steers.moved(ctx.as_ref()), if task.is_none() && ctx.is_some() && !quit_requested && !immediate.is_running() => Step::SteerMoved,
             _ = termination.recv() => Step::Signal,
         };
         match step {
@@ -1571,6 +1679,8 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
             }
             Step::Msg(Some(msg)) => app.handle_msg(msg),
             Step::Msg(None) => {}
+            // The idle start below takes the steer.
+            Step::SteerMoved => {}
             Step::Ran(ran) => {
                 app.handle_msg(immediate.finish(*ran));
             }
@@ -1602,6 +1712,7 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                         continue;
                     };
                     stopping = false;
+                    steers.turn_ended();
                     restore_held_back(&queue, &mut held_back);
                     match joined {
                         Ok((returned, outcome)) => {
@@ -1721,6 +1832,21 @@ async fn run_loop(shell: &mut Shell<'_>, ctx: RequestContext) -> Leave {
                     images: Vec::new(),
                 },
             ));
+        }
+        if task.is_none()
+            && !quit_requested
+            && !immediate.is_running()
+            && let Some(started) = start_idle_steer(
+                app,
+                &mut ctx,
+                &mut steers,
+                &mut immediate,
+                abort,
+                tx,
+                SystemTime::now(),
+            )
+        {
+            task = Some(started);
         }
         // A detached action may be writing the vault or a config file,
         // which the exit must not cut short.

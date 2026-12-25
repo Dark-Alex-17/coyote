@@ -13,6 +13,9 @@ mod rewind;
 mod rich_blocks;
 mod run_loop;
 mod runs;
+// The mesh test node it runs on is built for unix only.
+#[cfg(unix)]
+mod steer;
 mod todo_tree;
 mod todo_tree_usage;
 
