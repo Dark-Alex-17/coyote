@@ -16,7 +16,7 @@ expression: harness.draw()
 " │     ▾ ● ephemeris a71c04d2                                           2 new │ "
 " │▸      ● ? Rebase parser-fix onto main first?                  needs you 2m │ "
 " │       ● ? Are you touching the parser tests?            envoy replied ◌ 6m │ "
-" └ Tab next tab  Enter read  Space actions  Esc close ────────────────────────┘ "
+" └ Tab next tab  Enter read  n new  Space actions  Esc close ─────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"
 "Alt+M = close mesh  ? = keys  Alt+A = notifications                             "

@@ -194,6 +194,7 @@ mod tests {
         label: "forget",
         applies: |_, _| Ok(()),
         command: |_| Some(FORGET_LINE.to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|_| {
                 Box::pin(async {

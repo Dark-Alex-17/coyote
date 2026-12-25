@@ -95,6 +95,7 @@ static DOWNLOADED_ACTIONS: &[ActionSpec] = &[ActionSpec {
     label: "purge downloads",
     applies: anything_downloaded,
     command: |_| Some(PURGE.to_string()),
+    opens: None,
     job: |_| Some(Box::new(|cx| Box::pin(async move { purge(&cx).await }))),
     danger: true,
     core_confirms: true,

@@ -980,6 +980,9 @@ pub(crate) fn deliver_test_message(app: &AppState, id: &str) {
 mod live_tests;
 
 #[cfg(test)]
+mod compose_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::PEER_STALE_AFTER;
