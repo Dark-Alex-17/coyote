@@ -283,6 +283,7 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         assert_eq!(timing(line), Some(Timing::Now), "{line}");
     }
     for (line, reason) in [
+        (".mesh setup", "asks questions while it runs"),
         (".mesh on", "changes the tools the model is offered"),
         (".mesh on --fresh", "changes the tools the model is offered"),
         (
@@ -351,7 +352,12 @@ const MESH_NOW: &[(&str, &str)] = &[
 ];
 
 /// The `.mesh` commands that wait for the turn, by (group, verb).
-const MESH_QUEUED: &[(&str, &str)] = &[("", "on"), ("", "off"), ("config", "rotate-identity")];
+const MESH_QUEUED: &[(&str, &str)] = &[
+    ("", "setup"),
+    ("", "on"),
+    ("", "off"),
+    ("config", "rotate-identity"),
+];
 
 /// Every `.mesh` command is classified here on purpose, so one added to the
 /// mesh dispatch fails until someone decides whether it may run beside a turn.

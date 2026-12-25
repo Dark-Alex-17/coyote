@@ -93,6 +93,7 @@ pub(super) const COMMAND_TIMINGS: &[(&str, Timing)] = &[
     (".mcp disable", CHANGES_TOOLS),
     (".mesh", Timing::Now),
     (".mesh help", Timing::Now),
+    (".mesh setup", PROMPTS_USER),
     (".mesh on", CHANGES_TOOLS),
     (".mesh off", CHANGES_TOOLS),
     (".mesh status", Timing::Now),

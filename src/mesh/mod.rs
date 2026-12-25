@@ -59,10 +59,6 @@ mod routes;
 pub(crate) mod schema;
 mod sent_threads;
 mod session_directory;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the mesh setup wizard will call it")
-)]
 pub(crate) mod setup;
 pub(crate) mod shares;
 pub(crate) mod snapshot;
@@ -89,6 +85,7 @@ pub(crate) use fsio::{
 };
 pub(crate) use instances::InstanceSession;
 pub(crate) use lan_count::ReadEffort;
+pub(crate) use lan_count::RnsdLocator;
 #[cfg(test)]
 pub(crate) use node::MESH_PROGRESS_MIN_INTERVAL;
 #[cfg(test)]

@@ -52,6 +52,7 @@ src/config/mesh_envoy.rs comment-hygiene
 src/config/mesh_hooks.rs comment-hygiene
 src/config/mesh_snapshot.rs comment-hygiene
 src/config/reserved_agents.rs comment-hygiene
+src/config/rns_block.rs comment-hygiene
 src/hygiene_pins.rs comment-hygiene
 src/repl/idle.rs comment-hygiene
 src/repl/idle/context_target.rs comment-hygiene

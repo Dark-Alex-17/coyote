@@ -219,8 +219,8 @@ fn literal_hits(code: &str) -> Vec<(usize, &'static str, String)> {
 }
 
 /// The production files the scan reads: every file under `src/mesh` and
-/// `src/function/mesh`, the REPL's `mesh` module and the `src/config/mesh*.rs` files that
-/// hold the mesh config, without the test-only ones.
+/// `src/function/mesh`, the REPL's `mesh` module, the `src/config/mesh*.rs` files that
+/// hold the mesh config and `src/config/rns_block.rs`, without the test-only ones.
 fn sources(root: &Path) -> Vec<PathBuf> {
     let src = root.join("src");
     let mut files =
@@ -237,6 +237,7 @@ fn sources(root: &Path) -> Vec<PathBuf> {
                         .is_some_and(|name| name.to_string_lossy().starts_with("mesh"))
             }),
     );
+    files.push(config.join("rns_block.rs"));
     files.retain(|path| !source_scan::is_test_file(path));
     files
 }
