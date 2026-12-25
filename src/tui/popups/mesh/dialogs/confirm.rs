@@ -616,7 +616,10 @@ mod tests {
         confirm: &Confirm,
         typed: &str,
     ) -> (Harness, mpsc::Receiver<PromptAnswer>) {
-        let mut harness = open_on(width, height, fixtures::view());
+        let view = fixtures::view_with(|view| {
+            view.pinned = vec![fixtures::session_id("ephemeris")];
+        });
+        let mut harness = open_on(width, height, view);
         press(&mut harness, KeyCode::Tab);
         press(&mut harness, KeyCode::Tab);
         let state = state_of(&mut harness);

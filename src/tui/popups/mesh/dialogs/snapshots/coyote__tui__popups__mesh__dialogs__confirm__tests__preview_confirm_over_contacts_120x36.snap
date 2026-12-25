@@ -13,7 +13,7 @@ expression: harness.draw()
 " │     ● docs-rewrit ┌ Run this? ─────────────────────────────────────────────────────────────────┐                   │ "
 " │ ▾ TRUSTED (3)     │                                                                            │                   │ "
 "R│▸  ▾ Maki 3f9a1c2e │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │                   │ "
-" │       ● ephemeris │ Preview                                                                    │                   │ "
+" │       ● ★ ephemer │ Preview                                                                    │                   │ "
 " │       ◐ review 5b │ 2 rules match                                                              │                   │ "
 " │   ▾ Bea c41d77a0  │   .env                                                                     │                   │ "
 " │       ○ laptop 88 │   secrets/*                                                                │                   │ "

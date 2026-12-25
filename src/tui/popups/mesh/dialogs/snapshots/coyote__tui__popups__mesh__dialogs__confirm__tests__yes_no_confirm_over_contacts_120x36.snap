@@ -13,7 +13,7 @@ expression: harness.draw()
 " │     ● docs-rewrite your other sess…                    │                                                           │ "
 " │ ▾ TRUSTED (3)            ┌ Run this? ───────────────────────────────────────────────────┐                          │ "
 "R│▸  ▾ Maki 3f9a1c2e        │                                                              │                          │ "
-" │       ● ephemeris a71c04 │ Turn mesh off? Other sessions lose this one and the mesh__*  │                          │ "
+" │       ● ★ ephemeris a71c │ Turn mesh off? Other sessions lose this one and the mesh__*  │                          │ "
 " │       ◐ review 5be0e913  │ tools leave the tool catalog.                                │                          │ "
 " │   ▾ Bea c41d77a0         │                                                              │                          │ "
 " │       ○ laptop 88f2b0c4  │   Run this?                                                  │                          │ "

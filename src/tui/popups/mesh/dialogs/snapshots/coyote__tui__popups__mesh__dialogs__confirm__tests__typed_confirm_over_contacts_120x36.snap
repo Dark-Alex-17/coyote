@@ -13,7 +13,7 @@ expression: harness.draw()
 " │     ● docs-rewrit │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄ │                   │ "
 " │ ▾ TRUSTED (3)     │ Preview                                                                    │                   │ "
 "R│▸  ▾ Maki 3f9a1c2e │ Forgetting Maki (3f9a1c2e) erases:                                         │                   │ "
-" │       ● ephemeris │   trust: every session of Maki (seen: ephemeris, review)                   │                   │ "
+" │       ● ★ ephemer │   trust: every session of Maki (seen: ephemeris, review)                   │                   │ "
 " │       ◐ review 5b │   knocks: 2 requests to be trusted                                         │                   │ "
 " │   ▾ Bea c41d77a0  │                                                                            │                   │ "
 " │       ○ laptop 88 │ Nothing changed. To erase it all, run: .mesh access forget user maki       │                   │ "
