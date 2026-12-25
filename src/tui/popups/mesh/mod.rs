@@ -31,6 +31,7 @@ use super::run::{core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAnswer, PromptRequest};
+use crate::repl::mesh::{ShareMatches, share_matches};
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
@@ -45,6 +46,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::SystemTime;
 use tabs::{Enter, MenuSpec, TabSpec};
@@ -133,8 +135,13 @@ impl Data {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Detail {}
+/// How many of the files a share pattern reaches its pane names.
+const MATCH_SAMPLE: usize = 3;
+
+#[derive(Debug)]
+pub(crate) struct Detail {
+    matches: Result<ShareMatches, String>,
+}
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     Ok(Data {
@@ -143,8 +150,16 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     })
 }
 
-pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Result<Detail> {
-    Ok(Detail::default())
+/// Walks the share root for what the share pattern `key` reaches, which the view's
+/// load leaves out so opening the area never walks the tree. A walk that fails is
+/// kept as the reason, for the pane to say.
+pub(crate) async fn load_detail(ctx: &RequestContext, key: &str) -> anyhow::Result<Detail> {
+    let app = Arc::clone(&ctx.app);
+    let pattern = key.to_string();
+    let matches = tokio::task::spawn_blocking(move || share_matches(&app, &pattern, MATCH_SAMPLE))
+        .await?
+        .map_err(|err| format!("{err:#}"));
+    Ok(Detail { matches })
 }
 
 /// The tab, or the view inside one, the area shows.
@@ -217,6 +232,9 @@ pub(crate) struct State {
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
     actions: ActionList,
+    /// A job's result dropped the match counts, so the next tick asks for
+    /// the highlighted rule's again.
+    recount: bool,
     /// A table that stands in for the tab's, so a test drives a
     /// table-sourced action through the keys.
     #[cfg(test)]
@@ -229,11 +247,12 @@ pub(crate) struct State {
 
 impl State {
     pub(crate) fn new(opts: OpenOpts) -> Self {
+        let tab = Tab::Inbox;
         let mut hub = Hub::new(
             TITLE,
             COMMAND,
             vec![Column::flex(""), Column::fit("")],
-            LIST_COLUMNS,
+            tabs::spec(tab).list_columns,
         )
         .compact();
         if let Some(filter) = opts.filter {
@@ -242,7 +261,7 @@ impl State {
         Self {
             view: None,
             tabs: Tabs::new(STRIP.len()),
-            tab: Tab::Inbox,
+            tab,
             modal: None,
             under: None,
             asked: None,
@@ -256,6 +275,7 @@ impl State {
             menu: false,
             banner: None,
             actions: ActionList::default(),
+            recount: false,
             #[cfg(test)]
             test_actions: None,
             #[cfg(test)]
@@ -263,7 +283,14 @@ impl State {
         }
     }
 
-    pub(crate) fn set_data(&mut self, data: Data) {
+    /// The counts the last view's panes loaded carry over: what a pattern reaches
+    /// does not depend on the rules a reload may have changed. A count that
+    /// failed is dropped, so the pane asks for it again.
+    pub(crate) fn set_data(&mut self, mut data: Data) {
+        if let Some(before) = self.view.take() {
+            data.view.share_matches = before.view.share_matches;
+            data.view.share_matches.retain(|_, matches| matches.is_ok());
+        }
         self.view = Some(data);
         self.rebuild();
         self.answer_pending();
@@ -323,7 +350,15 @@ impl State {
         self.actions = ActionList::default();
     }
 
-    pub(crate) fn set_detail(&mut self, _key: &str, _detail: Detail) {}
+    /// Keeps what the share pattern `key` reaches, which the panes of its rules
+    /// show from the next frame on.
+    pub(crate) fn set_detail(&mut self, key: &str, detail: Detail) {
+        if let Some(data) = &mut self.view {
+            data.view
+                .share_matches
+                .insert(key.to_string(), detail.matches);
+        }
+    }
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         if self.modal.is_some() {
@@ -407,7 +442,7 @@ impl State {
                 }
                 PopupOutcome::None
             }
-            PopupKey::Act('l') => {
+            PopupKey::Act('l') if selected.is_some_and(|at| self.tree.has_children(at)) => {
                 if let Some(child) = selected.and_then(|at| unfold(&self.tree, &mut self.folds, at))
                 {
                     self.move_to(child, cx);
@@ -441,7 +476,7 @@ impl State {
                 *self.pane.get_mut() = None;
                 self.rebuild();
                 self.on_context(cx);
-                PopupOutcome::None
+                self.detail_to_load()
             }
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
@@ -473,6 +508,9 @@ impl State {
     }
 
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
+        if std::mem::take(&mut self.recount) {
+            return self.detail_to_load();
+        }
         match &self.view {
             Some(data) => (self.spec().on_tick)(&data.view, cx),
             None => PopupOutcome::None,
@@ -480,8 +518,16 @@ impl State {
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
+    /// One of a job run on My shares drops the match counts, so its panes
+    /// count afresh.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.run_line = None;
+        if self.tab == Tab::Shares
+            && let Some(data) = &mut self.view
+        {
+            data.view.share_matches.clear();
+            self.recount = true;
+        }
         self.show_banner(result_banner(&result));
     }
 
@@ -686,6 +732,8 @@ impl State {
     }
 
     fn rebuild(&mut self) {
+        let list_columns = self.spec().list_columns;
+        self.hub.get_mut().set_list_columns(list_columns);
         if let Some(data) = &self.view {
             self.tree = tree::build(&data.view, self.spec(), data.read_at);
             if self.shown_tabs.insert(self.tab) {
@@ -722,16 +770,37 @@ impl State {
     }
 
     /// A key the list takes: a move, the filter or the reading pane; Esc
-    /// the list has no use for closes the area.
+    /// the list has no use for closes the area. A move onto a row whose
+    /// pane waits on a detail asks for it.
     fn list_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         if self.hub.get_mut().on_key(key, cx.width) {
             self.on_context(cx);
-            PopupOutcome::None
+            self.detail_to_load()
         } else if key == PopupKey::Esc {
             PopupOutcome::Close
         } else {
             PopupOutcome::None
         }
+    }
+
+    /// Asks for the detail the highlighted row's pane waits on, if any. Right
+    /// after a switch of view the hub still holds the old view's row until it
+    /// draws, and the first row is the one it will highlight.
+    fn detail_to_load(&self) -> PopupOutcome {
+        let Some(data) = &self.view else {
+            return PopupOutcome::None;
+        };
+        let key = self
+            .selected_key()
+            .filter(|key| self.tree.position(key).is_some())
+            .or_else(|| {
+                self.tree
+                    .visible(&self.folds)
+                    .next()
+                    .map(|row| row.key.clone())
+            });
+        (self.spec().detail_key)(&data.target(key.as_ref()))
+            .map_or(PopupOutcome::None, PopupOutcome::LoadDetail)
     }
 
     fn spec(&self) -> &'static TabSpec {
@@ -1154,6 +1223,7 @@ fn tone_style(tone: Tone, theme: &Theme) -> Style {
         Tone::Kind => theme.your_turn,
         Tone::Attention => theme.thread_running.add_modifier(Modifier::BOLD),
         Tone::Envoy => theme.thread_completed,
+        Tone::Danger => theme.thread_failed,
     }
 }
 
@@ -1397,7 +1467,7 @@ mod tests {
         for (table, keeps_v) in tables {
             for spec in table {
                 assert!(
-                    !["h", "l", "c", "j"].contains(&spec.key),
+                    !["h", "c", "j"].contains(&spec.key),
                     "{} is the frame's key",
                     spec.key
                 );
@@ -1667,6 +1737,52 @@ mod tests {
         assert_eq!(highlighted(&mut state), Some(leaf));
     }
 
+    static LEAVES_ON_L: ActionSpec = ActionSpec {
+        verb: None,
+        key: "l",
+        label: "leave",
+        applies: |_, _| Ok(()),
+        command: |_| Some(".mesh off".to_string()),
+        job: |_| None,
+        danger: true,
+        core_confirms: false,
+        opens: None,
+    };
+
+    #[test]
+    fn l_on_a_row_with_children_unfolds_it_rather_than_firing_the_tabs_l() {
+        let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&LEAVES_ON_L));
+        let group = RowKey::Group(Standing::Trusted);
+        select(&mut state, &group);
+        state.on_key(PopupKey::Act('h'), &CX);
+        assert!(matches!(
+            state.on_key(PopupKey::Act('l'), &CX),
+            PopupOutcome::None
+        ));
+        assert!(!state.folds.contains(&group));
+        assert!(state.modal.is_none());
+        assert_eq!(highlighted(&mut state), Some(group));
+    }
+
+    #[test]
+    fn l_on_a_row_without_children_fires_the_tabs_l() {
+        let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&LEAVES_ON_L));
+        select(&mut state, &received("m-ci"));
+        assert!(matches!(
+            state.on_key(PopupKey::Act('l'), &CX),
+            PopupOutcome::None
+        ));
+        assert_eq!(
+            state.modal.as_ref().map(|open| open.kind),
+            Some(Modal::Confirm)
+        );
+        state.on_key(PopupKey::Up, &CX);
+        match state.on_key(PopupKey::Enter, &CX) {
+            PopupOutcome::Leave(line) => assert_eq!(line, ".mesh off"),
+            _ => panic!("yes does not run the l action"),
+        }
+    }
+
     #[test]
     fn c_puts_the_highlighted_actions_command_in_the_composer() {
         let mut state = with_table(loaded(fixtures::view()), std::slice::from_ref(&RUNS_A_CORE));
@@ -1712,6 +1828,7 @@ mod tests {
         rows: Rows::Tree(|view, now| tree::build(view, tabs::spec(Tab::Inbox), now)),
         hints: ON_HINTS,
         detail: |_, _| Some(DetailPane::new(PROBE_TITLE)),
+        detail_key: |_| None,
         on_enter: |target| {
             (target.now == fixtures::now()).then(|| Enter::Modal(dialogs::compose::open(target)))
         },
@@ -1719,6 +1836,7 @@ mod tests {
         menu: None,
         header: None,
         folded: &[],
+        list_columns: LIST_COLUMNS,
     };
 
     #[test]
@@ -2093,7 +2211,13 @@ mod tests {
                 tabs::spec(tab).hints == ON_HINTS,
                 !matches!(
                     tab,
-                    Tab::Inbox | Tab::Sent | Tab::Contacts | Tab::Files | Tab::Downloaded
+                    Tab::Inbox
+                        | Tab::Sent
+                        | Tab::Contacts
+                        | Tab::Files
+                        | Tab::Downloaded
+                        | Tab::Shares
+                        | Tab::Me
                 ),
                 "{tab:?}"
             );

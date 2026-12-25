@@ -663,7 +663,6 @@ pub(crate) fn allow_confirm(app: &AppState, args: &FilesAllowArgs) -> Result<Sha
 
 /// Writes the allow rule when `consent` carries the token of the share files as they
 /// are now; a stale or missing token writes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn allow_core(
     cx: &CoreCx<'_>,
     args: FilesAllowArgs,
@@ -965,7 +964,6 @@ pub(crate) fn deny_confirm(app: &AppState, args: &FilesDenyArgs) -> Result<Share
 
 /// Writes the deny rule when `consent` carries the token of the share files as they are
 /// now; a stale or missing token writes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn deny_core(
     cx: &CoreCx<'_>,
     args: FilesDenyArgs,
@@ -1143,6 +1141,13 @@ pub(crate) struct FilesUnshareArgs {
     pub(crate) scope: WriteScope,
 }
 
+/// `pattern` written so the share verbs' parser reads it back as one argument: in double
+/// quotes, which `split_tokens` strips. `None` when no spelling reaches the parser intact,
+/// since it drops every `"` and has no escape, and reads a leading `--` as a flag.
+pub(crate) fn quoted_pattern(pattern: &str) -> Option<String> {
+    (!pattern.contains('"') && !pattern.starts_with("--")).then(|| format!("\"{pattern}\""))
+}
+
 /// The preview `.mesh files unshare` shows and the question it asks before more than one
 /// rule or a broad pattern goes.
 pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result<SharePreview> {
@@ -1160,7 +1165,6 @@ pub(crate) fn unshare_confirm(app: &AppState, args: &FilesUnshareArgs) -> Result
 
 /// Removes the rules when `consent` carries the token of the share files as they are
 /// now; a stale or missing token removes nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1823: my shares tab"))]
 pub(crate) async fn unshare_core(
     cx: &CoreCx<'_>,
     args: FilesUnshareArgs,
@@ -2786,6 +2790,51 @@ fn describe_matches(
             root.display()
         ),
         words,
+    })
+}
+
+/// What a share pattern reaches under the root, counted as `.mesh files allow` counts
+/// it, and the first of the files it reaches in path order.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ShareMatches {
+    pub(crate) count: usize,
+    pub(crate) bound: MatchBound,
+    pub(crate) paths: Vec<String>,
+}
+
+/// How far a match count can be trusted, as `breadth_words` words it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum MatchBound {
+    Exact,
+    /// At least `count`: the walk stopped at its bound before the cap.
+    AtLeast,
+    /// More than `count`, where the count stopped.
+    MoreThan,
+}
+
+/// `pattern`'s matches with up to `sample` of their paths, read without writing anything.
+/// A walk of the share root, so a screen loads it apart from the rest of its view.
+pub(crate) fn share_matches(app: &AppState, pattern: &str, sample: usize) -> Result<ShareMatches> {
+    let (root, set) = loaded_for_writing(app)?;
+    let case_insensitive = root_case_of(app, &root)?.unwrap_or(false);
+    let (count, paths) = set.sample_matches(
+        pattern,
+        case_insensitive,
+        DEFAULT_LIST_WALK_BOUND,
+        BROAD_MATCH_LIMIT + 1,
+        sample,
+    )?;
+    let (count, bound) = if count.capped {
+        (BROAD_MATCH_LIMIT, MatchBound::MoreThan)
+    } else if count.truncated {
+        (count.files, MatchBound::AtLeast)
+    } else {
+        (count.files, MatchBound::Exact)
+    };
+    Ok(ShareMatches {
+        count,
+        bound,
+        paths,
     })
 }
 

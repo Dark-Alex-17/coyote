@@ -295,8 +295,7 @@ pub(super) fn show_config(ctx: &RequestContext) {
     }));
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
-async fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
+pub(crate) async fn show_config_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> {
     Ok(show_config_apply(cx))
 }
 
@@ -376,8 +375,7 @@ async fn status_core(cx: &CoreCx<'_>, _consent: Consent) -> Result<CoreOutcome> 
 }
 
 /// Sets the card's objective override, or clears it with `None`.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
-async fn status_objective_core(
+pub(crate) async fn status_objective_core(
     cx: &CoreCx<'_>,
     objective: Option<&str>,
     _consent: Consent,
@@ -490,7 +488,6 @@ pub(crate) fn rotate_identity_confirm(cx: &CoreCx<'_>) -> Result<Confirm> {
 /// Rotates only on the token for the key it reads itself, so a token from a dry run of an
 /// earlier key, or a plain yes, is refused and the key is left as it is. A trust list the
 /// rotation could not update is a warning beside the rotation's own text.
-#[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: the Me tab runs it"))]
 pub(crate) async fn rotate_identity_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
     let rotation = rotate_identity_apply(cx, consent)?;
     Ok(CoreOutcome {

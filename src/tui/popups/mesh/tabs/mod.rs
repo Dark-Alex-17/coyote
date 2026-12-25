@@ -12,7 +12,7 @@ use super::actions::{ActionSpec, Target};
 use super::dialogs::OpenModal;
 use super::tree::{Item, RowKey, Tone, Tree};
 use super::view::MeshView;
-use super::{ON_HINTS, Tab};
+use super::{LIST_COLUMNS, ON_HINTS, Tab};
 use crate::tui::popups::kit::detail::DetailPane;
 use crate::tui::popups::kit::frame::HintLadder;
 use crate::tui::popups::run::CoreJob;
@@ -29,6 +29,9 @@ pub(super) struct TabSpec {
     /// The reading pane for the highlighted row, its pieces coloured by the
     /// style the area gives each `Tone`; `None` shows the row's text alone.
     pub(super) detail: fn(&Target<'_>, &dyn Fn(Tone) -> Style) -> Option<DetailPane>,
+    /// The key `load_detail` takes for what the highlighted row's pane waits
+    /// on, while the view does not hold it yet.
+    pub(super) detail_key: fn(&Target<'_>) -> Option<String>,
     /// What Enter does on a row with nothing to fold, besides giving the
     /// reading pane the keys.
     pub(super) on_enter: fn(&Target<'_>) -> Option<Enter>,
@@ -39,6 +42,8 @@ pub(super) struct TabSpec {
     pub(super) header: Option<&'static str>,
     /// The rows folded the first time the tab is shown.
     pub(super) folded: &'static [RowKey],
+    /// The list's width beside the reading pane while the tab is shown.
+    pub(super) list_columns: u16,
 }
 
 /// How a tab's action menu is drawn for the highlighted row.
@@ -79,11 +84,13 @@ impl TabSpec {
         },
         hints: ON_HINTS,
         detail: |_, _| None,
+        detail_key: |_| None,
         on_enter: |_| None,
         on_tick: |_, _| PopupOutcome::None,
         menu: None,
         header: None,
         folded: &[],
+        list_columns: LIST_COLUMNS,
     };
 }
 

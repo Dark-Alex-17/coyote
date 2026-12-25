@@ -4,9 +4,7 @@ use crate::tui::popups::PopupKey;
 use crate::tui::popups::kit::actions::ActionList;
 use crate::tui::popups::kit::detail::{DetailPane, DetailView};
 use crate::tui::popups::kit::frame::{Fold, HintLadder, HubFrame, hub_frame, hub_panes};
-use crate::tui::popups::kit::list::{
-    Column, FilterList, FilterListView, ListItem, ListRow, StyledRow,
-};
+use crate::tui::popups::kit::list::{Column, FilterList, FilterListView, ListItem, StyledRow};
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
@@ -14,13 +12,9 @@ use ratatui::text::Line;
 use ratatui::widgets::Widget;
 
 pub(crate) enum HubItem<D> {
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: Me tab headings"))]
-    Group(String),
-    /// A row known to the caller by `key`; the row's own text key is what
-    /// the filter matches and the selection follows across reloads.
-    #[cfg_attr(not(test), expect(dead_code, reason = "TASK-1824: Me tab settings"))]
-    Row { key: D, row: ListRow },
-    /// A `Row` whose cells each carry several styles.
+    /// A row known to the caller by `key`, whose cells each carry several
+    /// styles; the row's own text key is what the filter matches and the
+    /// selection follows across reloads.
     Styled { key: D, row: StyledRow },
 }
 
@@ -78,16 +72,9 @@ impl<D> Hub<D> {
         self.keys.clear();
         let items = items
             .into_iter()
-            .map(|item| match item {
-                HubItem::Group(heading) => ListItem::Group(heading),
-                HubItem::Row { key, row } => {
-                    self.keys.push((row.key.clone(), key));
-                    ListItem::Row(row)
-                }
-                HubItem::Styled { key, row } => {
-                    self.keys.push((row.key.clone(), key));
-                    ListItem::Styled(row)
-                }
+            .map(|HubItem::Styled { key, row }| {
+                self.keys.push((row.key.clone(), key));
+                ListItem::Styled(row)
             })
             .collect();
         debug_assert!(
@@ -115,6 +102,10 @@ impl<D> Hub<D> {
 
     pub(crate) fn set_list_header(&mut self, rows: u16) {
         self.list_header = rows;
+    }
+
+    pub(crate) fn set_list_columns(&mut self, columns: u16) {
+        self.list_columns = columns;
     }
 
     /// The key of the highlighted row.
@@ -295,12 +286,11 @@ mod tests {
     }
 
     fn row(key: Client, cells: [&str; 5]) -> HubItem<Client> {
-        HubItem::Row {
+        HubItem::Styled {
             key,
-            row: ListRow {
+            row: StyledRow {
                 key: cells[0].to_string(),
-                cells: cells.map(|cell| Span::raw(cell.to_string())).to_vec(),
-                faded: false,
+                cells: cells.map(|cell| Line::raw(cell.to_string())).to_vec(),
             },
         }
     }
@@ -413,7 +403,7 @@ mod tests {
         hub.set_query("local".to_string());
         assert_eq!(hub.selected(), Some(&Client::Local));
         hub.set_query(String::new());
-        hub.set_rows(vec![HubItem::Group("Configured".to_string())]);
+        hub.set_rows(Vec::new());
         assert_eq!(hub.selected(), None);
     }
 

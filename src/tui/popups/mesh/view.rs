@@ -13,13 +13,17 @@ use crate::mesh::pending::{
     Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,
 };
 use crate::mesh::people::Namer;
+pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
 use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, TrustStore, trust_label};
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
+use crate::repl::mesh::ShareMatches;
 use crate::supervisor::mailbox::EnvelopePayload;
 
 #[cfg(test)]
 pub(crate) use crate::mesh::say_progress;
+#[cfg(test)]
+pub(crate) use crate::mesh::test_support::{TempDir, snapshot_fixture, started_runtime};
 use rns_transport::hash::AddressHash;
 use std::collections::{HashMap, HashSet};
 use std::io;
@@ -121,19 +125,21 @@ pub(crate) struct MeshView {
     /// The files fetched from other sessions, by session then path.
     pub(crate) downloaded: Vec<Downloaded>,
     pub(crate) downloads: DownloadsRead,
+    /// What each share pattern reaches, or why it could not be counted, by
+    /// pattern. A walk of the share root, so the load never fills it; each
+    /// rule's pane asks for its own.
+    pub(crate) share_matches: HashMap<String, Result<ShareMatches, String>>,
 }
 
 impl MeshView {
     /// The sessions heard recently enough to count as online; agrees with
     /// `online_count` read at the same moment.
-    #[cfg(test)]
     pub(crate) fn online(&self) -> usize {
         self.sessions()
             .filter(|(_, session)| session.presence == Presence::Online)
             .count()
     }
 
-    #[cfg(test)]
     pub(crate) fn session(&self, id: &SessionId) -> Option<(&Person, &Session)> {
         self.sessions().find(|(_, session)| session.id == *id)
     }
@@ -147,7 +153,6 @@ impl MeshView {
         self.received.iter().find(|received| received.id == *id)
     }
 
-    #[cfg(test)]
     fn sessions(&self) -> impl Iterator<Item = (&Person, &Session)> {
         self.people
             .iter()
@@ -472,11 +477,27 @@ fn off_view(config: &AppConfig) -> MeshView {
     view
 }
 
+/// The config rows `.mesh config show` lists, then a `propagation_nodes` row
+/// naming the configured propagation nodes by short id when any are
+/// configured. While the mesh is on, `.mesh config show` itself lists those
+/// nodes by full hash.
 pub(crate) fn settings_of(mesh: &MeshConfig) -> Vec<Setting> {
-    mesh_settings_rows(mesh)
+    let mut settings: Vec<Setting> = mesh_settings_rows(mesh)
         .into_iter()
         .map(|(key, value)| Setting { key, value })
-        .collect()
+        .collect();
+    let nodes = mesh.propagation_node_hashes();
+    if !nodes.is_empty() {
+        settings.push(Setting {
+            key: "propagation_nodes".to_string(),
+            value: nodes
+                .iter()
+                .map(|node| short(node))
+                .collect::<Vec<_>>()
+                .join(", "),
+        });
+    }
+    settings
 }
 
 /// What every row is named and judged by, read once per load.
@@ -612,6 +633,7 @@ fn on_view(
         pins_refusal,
         downloaded,
         downloads,
+        share_matches: HashMap::new(),
     })
 }
 
@@ -984,6 +1006,12 @@ mod compose_live_tests;
 
 #[cfg(test)]
 mod answer_live_tests;
+
+#[cfg(test)]
+mod shares_live_tests;
+
+#[cfg(test)]
+mod me_live_tests;
 
 #[cfg(test)]
 mod tests {
