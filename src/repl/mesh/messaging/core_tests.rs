@@ -140,6 +140,32 @@ async fn clear_inbox_core_takes_exactly_the_view_the_question_counted() {
     );
 }
 
+/// The purge walks the staging tree itself, so a peer directory no known session maps
+/// to is still listed and counted even though the Downloaded view leaves it out.
+#[test]
+fn purge_question_counts_a_file_under_a_peer_dir_no_session_maps_to() {
+    let tmp = crate::mesh::test_support::TempDir::new("purge-unknown-peer");
+    let instance_id = "instance-a";
+    let root = tmp.path.join(instance_id);
+    let peer_dir = "ab".repeat(16);
+    fs::create_dir_all(root.join(&peer_dir)).unwrap();
+    fs::write(root.join(&peer_dir).join("notes.txt"), "notes").unwrap();
+    let staged = staged_for_purge(&root, instance_id).unwrap().unwrap();
+
+    let Confirm::Preview { text: dry_run, .. } = purge_inbox_files_confirm(&root, &staged, true)
+    else {
+        panic!("the dry run is a preview");
+    };
+    let Confirm::Preview { text: question, .. } = purge_inbox_files_confirm(&root, &staged, false)
+    else {
+        panic!("the purge question is a preview");
+    };
+
+    let listed = format!("{peer_dir}/notes.txt");
+    assert!(dry_run.plain().contains(&listed), "{dry_run}");
+    assert!(question.plain().contains("1 file"), "{question}");
+}
+
 #[cfg(unix)]
 mod live {
     use super::*;
