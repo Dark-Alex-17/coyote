@@ -1269,9 +1269,10 @@ fn request_question(who: &Who, record: &InboundRecord, now: SystemTime) -> Strin
 
 /// The full-screen UI shows the listing only once the command returns, so each question
 /// carries the paths, the reason and what each answer does. The share file named is the
-/// one a typed `--standing` would write to.
+/// one a typed `--standing` would write to. A shares file refused at load still names it,
+/// so Refuse stays answerable; the grants then fail with the refusal as the typed verb does.
 fn request_help(ctx: &RequestContext, record: &InboundRecord) -> Result<String> {
-    let (_, set) = loaded_for_writing(ctx)?;
+    let (_, set) = share_set(ctx)?;
     let share_file = ShareTarget::of(&set, WriteScope::Auto).written_to();
     let reason = match peer_line(Some(&record.reason), ACCESS_REASON_MAX_CHARS) {
         Some(reason) => format!("Reason: \"{reason}\""),

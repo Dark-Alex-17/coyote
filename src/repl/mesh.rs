@@ -35426,6 +35426,35 @@ mod tests {
                     });
                 }
 
+                /// A shares file refused at load does not stop the walk asking, so Refuse
+                /// still decides in place as `.mesh files refuse <id>` does.
+                #[test]
+                #[serial]
+                fn requests_walk_refuse_still_decides_when_the_share_list_is_refused() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-requests-refused-list");
+                    let _capture = capture::install();
+                    let _script = prompt_script::install_picks(&[PromptAnswer::Selected(
+                        "Refuse".to_string(),
+                    )]);
+                    run_async(async {
+                        let mut fx = PeerFixture::new("repl-mesh-requests-refused-list").await;
+                        let (_, locations) = share_locations(&fx.ctx).unwrap();
+                        fs::create_dir_all(locations.global.parent().unwrap()).unwrap();
+                        fs::write(&locations.global, "version: 99\n").unwrap();
+                        let before = fs::read(&locations.global).unwrap();
+                        fx.file("a-1", InboundKind::Access, &["x.rs"]);
+
+                        let out = out_of(&mut fx.ctx, ".mesh files requests").await.unwrap();
+
+                        assert!(out.contains("Refused a-1: 1 path"), "{out}");
+                        assert_eq!(prompt_script::prompts_asked(), 1);
+                        assert_eq!(fx.heard(), "access denied: 1 path");
+                        assert!(fx.pending_ids().is_empty());
+                        assert_eq!(fs::read(&locations.global).unwrap(), before);
+                        fx.stop().await;
+                    });
+                }
+
                 /// Skip leaves a request listed and Esc ends the walk at the next one.
                 #[test]
                 #[serial]
