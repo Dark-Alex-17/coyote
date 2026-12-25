@@ -16301,7 +16301,7 @@ mod steer_turn_tests {
     use crate::mesh::steering::SteerHandle;
     use crate::mesh::steering::handoff::STEER_OPENING_PREAMBLE;
     use crate::mesh::test_support::{
-        TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay,
+        TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay, steer_mark,
     };
     use std::sync::atomic::Ordering;
     use tokio::task::JoinHandle;
@@ -16374,19 +16374,16 @@ mod steer_turn_tests {
             let now = SystemTime::now();
             let (identity, destination) = (&self.identity, &self.destination);
             let handle = SteerHandle::mint(identity, destination, id).unwrap();
-            let mut mark = SteerMark {
-                handle: handle.clone(),
-                proposal: SteerProposal {
+            let mut mark = SteerMark::new(
+                handle.clone(),
+                SteerProposal {
                     title: None,
                     content: content.to_string(),
                     fields: None,
                     parts: Vec::new(),
                     files_withheld: 0,
                 },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            };
+            );
             adjust(&mut mark);
             let record = InboundRecord {
                 id: id.to_string(),
@@ -16400,11 +16397,6 @@ mod steer_turn_tests {
             let store = self.mesh.inbound_store().unwrap();
             store.upsert(record, now).unwrap();
             handle
-        }
-
-        fn mark(&self, id: &str) -> SteerMark {
-            let store = self.mesh.inbound_store().unwrap();
-            store.get(id).unwrap().unwrap().steer.unwrap()
         }
 
         async fn stop(self) {
@@ -16487,7 +16479,7 @@ mod steer_turn_tests {
         };
         assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
         assert!(request.contains("tidy-the-docs-probe"), "{request}");
-        let mark = steering.mark("s1");
+        let mark = steer_mark(&steering.mesh, "s1");
         assert!(mark.turn_begun && mark.delivered);
         assert!(
             !steer_turn_ready(&ctx, SystemTime::now()),
@@ -16510,7 +16502,7 @@ mod steer_turn_tests {
         };
         assert!(request.starts_with(STEER_OPENING_PREAMBLE), "{request}");
         assert!(request.contains(".help"), "{request}");
-        assert!(steering.mark("s1").delivered);
+        assert!(steer_mark(&steering.mesh, "s1").delivered);
         steering.stop().await;
     }
 
@@ -16522,7 +16514,7 @@ mod steer_turn_tests {
 
         assert!(steer_turn_at_break(&ctx, "half a line", &DeferredSteers::default()).is_none());
 
-        let mark = steering.mark("s1");
+        let mark = steer_mark(&steering.mesh, "s1");
         assert!(!mark.turn_begun && !mark.delivered);
         assert!(
             steer_turn_ready(&ctx, SystemTime::now()),

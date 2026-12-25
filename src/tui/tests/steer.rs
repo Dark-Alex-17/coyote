@@ -1,12 +1,10 @@
 use super::*;
 use crate::client::{ExtraConfig, ModelData};
 use crate::config::begin_steer_turn;
-use crate::mesh::pending::{EscalationClass, InboundRecord, SteerMark, SteerProposal};
-use crate::mesh::steering::SteerHandle;
+use crate::mesh::pending::{InboundRecord, SteerProposal};
 use crate::mesh::steering::handoff::STEER_OPENING_PREAMBLE;
 use crate::mesh::test_support::{
-    PeerSighting, TestNode, TestNodeHandle, TrustList, derived_sighting, loopback_relay,
-    snapshot_fixture,
+    PeerSighting, TestNodeHandle, derived_sighting, heard_by, steer_mark, steering_node,
 };
 use crate::mesh::{MeshSlot, Rfc3339};
 use crate::rag::{DocumentId, GraphRagConfig, Rag, RagData, RagFile};
@@ -35,33 +33,9 @@ struct Steering {
 
 impl Steering {
     async fn start(tag: &str) -> Self {
-        let (addr, relay, _) = loopback_relay().await;
         let sender = derived_sighting(tag, None);
-        let trusted =
-            TrustList::default().destination(&sender.destination_hash, &sender.identity_hash);
-        let node = TestNode::new(tag)
-            .rnsd_port(addr.port())
-            .adjust(|config| config.steering.enabled = true)
-            .prepare(move |paths| trusted.write(&paths.config_dir))
-            .start()
-            .await;
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(node.runtime.clone()).unwrap();
-        node.runtime
-            .trust()
-            .grant_steering(&sender.identity_hash, None, SystemTime::now())
-            .unwrap();
-        node.runtime.peers().observe(
-            PeerSighting {
-                destination_hash: sender.destination_hash.clone(),
-                identity_hash: sender.identity_hash.clone(),
-                name_hash: sender.name_hash.clone(),
-                public_key: None,
-                display_name: None,
-                protocol_version: 1,
-            },
-            SystemTime::now(),
-        );
+        let (node, slot, relay) = steering_node(tag, &sender).await;
+        heard_by(&node, &sender);
         node.runtime
             .trust()
             .set_person_alias(&sender.identity_hash, Some("Alice"), &[])
@@ -75,10 +49,6 @@ impl Steering {
                 &[],
             )
             .unwrap();
-        let mut snapshot = snapshot_fixture();
-        snapshot.steering.switch_on = true;
-        snapshot.steering.capable = true;
-        slot.publish(snapshot);
         Self {
             _node: node,
             slot,
@@ -92,25 +62,14 @@ impl Steering {
         let now = SystemTime::now();
         let (identity, destination) = (&self.sender.identity_hash, &self.sender.destination_hash);
         let record = InboundRecord {
-            id: id.to_string(),
-            peer_identity: identity.clone(),
-            peer_destination: destination.clone(),
             received_at: Rfc3339::at(now),
-            class: EscalationClass::Proposal,
-            steer: Some(SteerMark {
-                handle: SteerHandle::mint(identity, destination, id).unwrap(),
-                proposal: SteerProposal {
-                    title: title.map(str::to_string),
-                    content: content.to_string(),
-                    fields: None,
-                    parts: Vec::new(),
-                    files_withheld: 0,
-                },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..InboundRecord::fixture()
+            ..InboundRecord::steer_fixture(identity, destination, id).with_proposal(SteerProposal {
+                title: title.map(str::to_string),
+                content: content.to_string(),
+                fields: None,
+                parts: Vec::new(),
+                files_withheld: 0,
+            })
         };
         self.slot
             .inbound_store()
@@ -120,20 +79,15 @@ impl Steering {
     }
 
     fn claimed(&self, id: &str) -> bool {
-        self.mark(id).turn_begun
+        steer_mark(&self.slot, id).turn_begun
     }
 
     fn delivered(&self, id: &str) -> bool {
-        self.mark(id).delivered
+        steer_mark(&self.slot, id).delivered
     }
 
     fn opening_failed(&self, id: &str) -> bool {
-        self.mark(id).opening_failed
-    }
-
-    fn mark(&self, id: &str) -> SteerMark {
-        let record = self.slot.inbound_store().unwrap().get(id).unwrap().unwrap();
-        record.steer.unwrap()
+        steer_mark(&self.slot, id).opening_failed
     }
 
     /// A dry-run chat context on the slot, able to steer, taking autonomous turns

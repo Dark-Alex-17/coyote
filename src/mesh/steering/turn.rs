@@ -4,6 +4,7 @@ use super::handoff::HandOff;
 use super::{SteerHandle, SteerNotice, SteerRef};
 use crate::config::SteerTurn;
 use crate::mesh::MeshSlot;
+use crate::mesh::pending::SteerStep;
 use crate::mesh::redact_hashes;
 
 use log::warn;
@@ -20,7 +21,7 @@ impl MeshSlot {
     pub(crate) fn begin_steer_turn(&self, candidates: Vec<SteerRef>) -> Option<SteerTurn> {
         for (open, handoff) in self.renderable_steers(candidates) {
             let store = self.inbound_store()?;
-            match store.claim_turn(&open.record.id) {
+            match store.advance_steer(&open.record.id, SteerStep::ClaimTurn) {
                 Ok(true) => {}
                 Ok(false) => continue,
                 Err(err) => {
@@ -41,34 +42,30 @@ impl MeshSlot {
         None
     }
 
-    /// Saves the steer `handle` names delivered to the model, so no route hands it over
-    /// again, after a restart included. A failed write is only logged: the steer stays
-    /// handed for this process.
-    pub(crate) fn mark_steer_delivered(&self, handle: &SteerHandle) {
+    /// Saves `step` for the steer `handle` names, after a restart included; `true` only
+    /// when this call took it. `Delivered` keeps every route from handing the steer
+    /// over again. `OpeningFailed` lets the turn-start and tool-round routes hand over
+    /// a steer whose autonomous turn was let go before its opening reached the model;
+    /// the claim stays, so no second autonomous turn is begun. A failed write is only
+    /// logged: the steer stays as this process already treats it.
+    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: SteerStep) -> bool {
         let Some(store) = self.inbound_store() else {
-            return;
+            return false;
         };
-        if let Err(err) = store.mark_delivered(handle.correlation_id()) {
-            warn!(
-                "Mesh inbound store could not mark a steer delivered: {}",
-                redact_hashes(&format!("{err:#}"))
-            );
-        }
-    }
-
-    /// Saves that the autonomous turn claimed for `handle` was let go without its
-    /// opening reaching the model, so the turn-start and tool-round routes may hand
-    /// the steer over, after a restart included. The claim stays: no second
-    /// autonomous turn is begun. A failed write is only logged.
-    pub(crate) fn mark_steer_opening_failed(&self, handle: &SteerHandle) {
-        let Some(store) = self.inbound_store() else {
-            return;
-        };
-        if let Err(err) = store.mark_opening_failed(handle.correlation_id()) {
-            warn!(
-                "Mesh inbound store could not mark a steer turn failed: {}",
-                redact_hashes(&format!("{err:#}"))
-            );
+        match store.advance_steer(handle.correlation_id(), step) {
+            Ok(advanced) => advanced,
+            Err(err) => {
+                let what = match step {
+                    SteerStep::ClaimTurn => "claim a steer turn",
+                    SteerStep::Delivered => "mark a steer delivered",
+                    SteerStep::OpeningFailed => "mark a steer turn failed",
+                };
+                warn!(
+                    "Mesh inbound store could not {what}: {}",
+                    redact_hashes(&format!("{err:#}"))
+                );
+                false
+            }
         }
     }
 
@@ -90,12 +87,12 @@ impl MeshSlot {
         candidates: Vec<SteerRef>,
     ) -> impl Iterator<Item = (SteerRef, HandOff)> {
         candidates.into_iter().filter_map(move |open| {
-            let unclaimed = open
+            let claimable = open
                 .record
                 .steer
                 .as_ref()
-                .is_some_and(|steer| !steer.turn_begun);
-            if !unclaimed {
+                .is_some_and(|steer| steer.turn_claimable());
+            if !claimable {
                 return None;
             }
             let handoff = HandOff::load(self, &open.record)?;
@@ -113,88 +110,25 @@ mod tests {
     };
     use crate::mesh::Rfc3339;
     use crate::mesh::idle::IdleSink;
-    use crate::mesh::pending::{
-        EscalationClass, InboundRecord, InboundStore, PENDING_TTL, SteerMark, SteerProposal,
-    };
+    use crate::mesh::pending::{InboundRecord, InboundStore, PENDING_TTL};
     use crate::mesh::steering::handoff::steer_opening_header;
     use crate::mesh::test_support::{
-        PeerSighting, RecordingIdleSink, TestNode, TestNodeHandle, TrustList, derived_sighting,
-        loopback_relay, snapshot_fixture,
+        PeerSighting, RecordingIdleSink, TestNodeHandle, derived_sighting, heard_by, steer_mark,
+        steer_record, steering_node,
     };
     use std::sync::Arc;
     use std::time::{Duration, SystemTime};
     use tokio::task::JoinHandle;
 
     #[cfg(unix)]
-    fn steer_record(sender: &PeerSighting, id: &str, received: SystemTime) -> InboundRecord {
-        let (identity, destination) = (&sender.identity_hash, &sender.destination_hash);
-        InboundRecord {
-            id: id.to_string(),
-            peer_identity: identity.clone(),
-            peer_destination: destination.clone(),
-            received_at: Rfc3339::at(received),
-            class: EscalationClass::Proposal,
-            steer: Some(SteerMark {
-                handle: SteerHandle::mint(identity, destination, id).unwrap(),
-                proposal: SteerProposal {
-                    title: None,
-                    content: format!("tidy the docs for {id}\nand the rest"),
-                    fields: None,
-                    parts: Vec::new(),
-                    files_withheld: 0,
-                },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..InboundRecord::fixture()
-        }
-    }
-
-    #[cfg(unix)]
-    /// A running node that trusts and grants steering to the sender it returns, in a slot
-    /// with a snapshot published that takes steers. The node has not heard the sender.
-    async fn steering_node(
+    /// A node from `steering_node` for a sender derived from `tag`, which it has not
+    /// heard.
+    async fn steering_node_for(
         tag: &str,
     ) -> (TestNodeHandle, Arc<MeshSlot>, PeerSighting, JoinHandle<()>) {
-        let (addr, relay_handle, _) = loopback_relay().await;
         let sender = derived_sighting(tag, None);
-        let trusted =
-            TrustList::default().destination(&sender.destination_hash, &sender.identity_hash);
-        let node = TestNode::new(tag)
-            .rnsd_port(addr.port())
-            .adjust(|config| config.steering.enabled = true)
-            .prepare(move |paths| trusted.write(&paths.config_dir))
-            .start()
-            .await;
-        let slot = Arc::new(MeshSlot::default());
-        slot.install(node.runtime.clone()).unwrap();
-        node.runtime
-            .trust()
-            .grant_steering(&sender.identity_hash, None, SystemTime::now())
-            .unwrap();
-        let mut snapshot = snapshot_fixture();
-        snapshot.steering.switch_on = true;
-        snapshot.steering.capable = true;
-        slot.publish(snapshot);
+        let (node, slot, relay_handle) = steering_node(tag, &sender).await;
         (node, slot, sender, relay_handle)
-    }
-
-    #[cfg(unix)]
-    /// Files `sender` in the node's peer table, as its announce would, so its origin
-    /// proves.
-    fn heard_by(node: &TestNodeHandle, sender: &PeerSighting) {
-        node.runtime.peers().observe(
-            PeerSighting {
-                destination_hash: sender.destination_hash.clone(),
-                identity_hash: sender.identity_hash.clone(),
-                name_hash: sender.name_hash.clone(),
-                public_key: None,
-                display_name: None,
-                protocol_version: 1,
-            },
-            SystemTime::now(),
-        );
     }
 
     #[cfg(unix)]
@@ -210,8 +144,7 @@ mod tests {
 
     #[cfg(unix)]
     fn claimed(slot: &MeshSlot, id: &str) -> bool {
-        let record = slot.inbound_store().unwrap().get(id).unwrap().unwrap();
-        record.steer.unwrap().turn_begun
+        steer_mark(slot, id).turn_begun
     }
 
     /// A test context on `$slot`, steering-capable with autonomous turns off.
@@ -239,7 +172,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_takes_a_steer_turn_only_when_autonomous_and_capable() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-session").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-session").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
@@ -299,7 +232,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_steer_already_handed_to_the_model_is_not_claimed_as_a_turn() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-handed").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-handed").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
@@ -335,7 +268,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unproven_or_withheld_session_takes_no_steer_turn() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-unproven").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-unproven").await;
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
         store.upsert(steer_record(&sender, "s1", now), now).unwrap();
@@ -376,7 +309,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_open_steers_give_two_turns_then_none() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-two").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-two").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
@@ -426,7 +359,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_expired_steer_is_not_claimed() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-expired").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-expired").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
@@ -437,7 +370,7 @@ mod tests {
         assert!(begin(&slot, later).is_none());
         assert!(!claimed(&slot, "s1"));
         assert!(
-            store.claim_turn("s1").unwrap(),
+            store.advance_steer("s1", SteerStep::ClaimTurn).unwrap(),
             "the store itself would claim an expired steer"
         );
 
@@ -448,13 +381,13 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_steer_claimed_elsewhere_gives_no_turn() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-double").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-double").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
         store.upsert(steer_record(&sender, "s1", now), now).unwrap();
 
-        assert!(store.claim_turn("s1").unwrap());
+        assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
         assert!(!ready(&slot, now));
         assert!(begin(&slot, now).is_none());
 
@@ -465,7 +398,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_without_a_steer_gives_no_turn() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-question").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-question").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let question = InboundRecord {
@@ -487,7 +420,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claimed_steer_stays_claimed_after_a_restart() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-restart").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-restart").await;
         heard_by(&node, &sender);
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
@@ -516,7 +449,7 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_untitled_steer_taken_as_a_turn_is_named_untitled_to_the_owner() {
-        let (node, slot, sender, relay_handle) = steering_node("steer-turn-untitled").await;
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-untitled").await;
         heard_by(&node, &sender);
         let idle = RecordingIdleSink::new(true);
         slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);

@@ -4449,7 +4449,10 @@ const STEER_PROBES: [&str; 3] = ["title-probe", "content-probe", "answer-probe"]
 
 #[cfg(unix)]
 fn probed_steer(identity: &str, destination: &str, id: &str) -> InboundRecord {
-    let mut record = steer_record(identity, destination, id, SystemTime::now());
+    let mut record = InboundRecord {
+        received_at: Rfc3339::at(SystemTime::now()),
+        ..InboundRecord::steer_fixture(identity, destination, id)
+    };
     let proposal = &mut record.steer.as_mut().unwrap().proposal;
     proposal.title = Some(STEER_PROBES[0].to_string());
     proposal.content = STEER_PROBES[1].to_string();
@@ -21277,79 +21280,11 @@ async fn a_refused_rekey_puts_back_the_displaced_grant_store_even_when_its_file_
 }
 
 #[cfg(unix)]
-fn steer_record(identity: &str, destination: &str, id: &str, now: SystemTime) -> InboundRecord {
-    use crate::mesh::pending::{SteerMark, SteerProposal};
-    use crate::mesh::steering::SteerHandle;
-
-    InboundRecord {
-        id: id.to_string(),
-        peer_identity: identity.to_string(),
-        peer_destination: destination.to_string(),
-        received_at: Rfc3339::at(now),
-        class: EscalationClass::Proposal,
-        steer: Some(SteerMark {
-            handle: SteerHandle::mint(identity, destination, id).unwrap(),
-            proposal: SteerProposal {
-                title: None,
-                content: "tidy the docs".to_string(),
-                fields: None,
-                parts: Vec::new(),
-                files_withheld: 0,
-            },
-            turn_begun: false,
-            delivered: false,
-            opening_failed: false,
-        }),
-        ..InboundRecord::fixture()
-    }
-}
-
-#[cfg(unix)]
 fn open_steer_ids(slot: &MeshSlot, now: SystemTime) -> Vec<String> {
     slot.open_steers(now)
         .into_iter()
         .map(|open| open.record.id)
         .collect()
-}
-
-/// A node opted in to steering, trusting and granting steering to `sender` and having
-/// heard its announce so its origin proves, installed in a slot with a snapshot
-/// published that takes steers.
-#[cfg(unix)]
-async fn steering_node(
-    tag: &str,
-    sender: &PeerSighting,
-) -> (TestNodeHandle, Arc<MeshSlot>, JoinHandle<()>) {
-    let (addr, relay_handle, _) = loopback_relay().await;
-    let trusted = TrustList::default().destination(&sender.destination_hash, &sender.identity_hash);
-    let node = TestNode::new(tag)
-        .rnsd_port(addr.port())
-        .adjust(|config| config.steering.enabled = true)
-        .prepare(move |paths| trusted.write(&paths.config_dir))
-        .start()
-        .await;
-    let slot = Arc::new(MeshSlot::default());
-    slot.install(node.runtime.clone()).unwrap();
-    node.runtime
-        .trust()
-        .grant_steering(&sender.identity_hash, None, SystemTime::now())
-        .unwrap();
-    node.runtime.peers().observe(
-        PeerSighting {
-            destination_hash: sender.destination_hash.clone(),
-            identity_hash: sender.identity_hash.clone(),
-            name_hash: sender.name_hash.clone(),
-            public_key: None,
-            display_name: None,
-            protocol_version: 1,
-        },
-        SystemTime::now(),
-    );
-    let mut snapshot = snapshot_fixture();
-    snapshot.steering.switch_on = true;
-    snapshot.steering.capable = true;
-    slot.publish(snapshot);
-    (node, slot, relay_handle)
 }
 
 #[cfg(unix)]
@@ -21358,7 +21293,9 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
     use crate::mesh::card::Requester;
     use crate::mesh::pending::PENDING_TTL;
     use crate::mesh::steering::SteerHandle;
-    use crate::mesh::test_support::{Announced, announced_as};
+    use crate::mesh::test_support::{
+        Announced, announced_as, heard_by, steer_record, steering_node,
+    };
 
     let transport = TransportIdentity::new_from_rand(OsRng);
     let sender = *transport.as_identity();
@@ -21377,6 +21314,7 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
         protocol_version: 1,
     };
     let (node, slot, relay_handle) = steering_node("node-steer-open", &sighting).await;
+    heard_by(&node, &sighting);
     let requester = Requester {
         identity: sender,
         destination: home,
@@ -21388,7 +21326,7 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
     let now = SystemTime::now();
     let store = slot.inbound_store().unwrap();
     store
-        .upsert(steer_record(&identity, &destination, "s1", now), now)
+        .upsert(steer_record(&sighting, "s1", now), now)
         .unwrap();
     let question = InboundRecord {
         id: "q1".to_string(),
@@ -21425,19 +21363,17 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
-    use crate::mesh::test_support::derived_sighting;
+    use crate::mesh::test_support::{derived_sighting, heard_by, steer_record, steering_node};
 
     let sender = derived_sighting("node-steer-epoch", None);
-    let (identity, destination) = (&sender.identity_hash, &sender.destination_hash);
-    let (_node, slot, relay_handle) = steering_node("node-steer-epoch", &sender).await;
+    let (node, slot, relay_handle) = steering_node("node-steer-epoch", &sender).await;
+    heard_by(&node, &sender);
     let now = SystemTime::now();
     let store = slot.inbound_store().unwrap();
 
     let before = slot.steer_epoch();
     let announcing = slot.steer_announcing("s1");
-    store
-        .upsert(steer_record(identity, destination, "s1", now), now)
-        .unwrap();
+    store.upsert(steer_record(&sender, "s1", now), now).unwrap();
     assert!(slot.steer_epoch() > before);
     assert!(
         slot.open_steers(now).is_empty(),
@@ -21476,17 +21412,17 @@ async fn a_steer_opens_once_announced_and_again_when_its_close_is_undone() {
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
-    use crate::mesh::test_support::derived_sighting;
+    use crate::mesh::test_support::{derived_sighting, heard_by, steer_record, steering_node};
 
     let sender = derived_sighting("node-steer-guard", None);
-    let (identity, destination) = (&sender.identity_hash, &sender.destination_hash);
-    let (_node, slot, relay_handle) = steering_node("node-steer-guard", &sender).await;
+    let (node, slot, relay_handle) = steering_node("node-steer-guard", &sender).await;
+    heard_by(&node, &sender);
     let now = SystemTime::now();
     let store = slot.inbound_store().unwrap();
 
     let file_then_fail = |id: &str| -> anyhow::Result<()> {
         let _announcing = slot.steer_announcing(id);
-        store.upsert(steer_record(identity, destination, id, now), now)?;
+        store.upsert(steer_record(&sender, id, now), now)?;
         assert!(!open_steer_ids(&slot, now).contains(&id.to_string()));
         Err(anyhow!("the reply could not be sent"))
     };
@@ -21495,9 +21431,7 @@ async fn a_filed_steer_opens_when_its_filing_returns_early_or_panics() {
 
     let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
         let _announcing = slot.steer_announcing("s2");
-        store
-            .upsert(steer_record(identity, destination, "s2", now), now)
-            .unwrap();
+        store.upsert(steer_record(&sender, "s2", now), now).unwrap();
         panic!("the filing task panicked");
     }));
     assert!(panicked.is_err());

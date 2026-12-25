@@ -484,30 +484,21 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn note_steer_settled_files_the_steer_and_nothing_else() {
-        use crate::mesh::pending::{SteerMark, SteerProposal};
+        use crate::mesh::pending::SteerProposal;
         use crate::mesh::test_support::started_runtime;
         use std::sync::Arc;
 
         let started = started_runtime("steer-review-note").await;
         let slot = Arc::new(MeshSlot::default());
         slot.install(started.runtime.clone()).unwrap();
-        let steer = InboundRecord {
-            id: "m-1".into(),
-            steer: Some(SteerMark {
-                handle: handle("m-1"),
-                proposal: SteerProposal {
-                    title: Some("Rename the flag".into()),
-                    content: "Should `--fast` become `--quick`?".into(),
-                    fields: None,
-                    parts: Vec::new(),
-                    files_withheld: 0,
-                },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..InboundRecord::fixture()
-        };
+        let steer = InboundRecord::steer_fixture(&fake_hash(0x1a), &fake_hash(0x2b), "m-1")
+            .with_proposal(SteerProposal {
+                title: Some("Rename the flag".into()),
+                content: "Should `--fast` become `--quick`?".into(),
+                fields: None,
+                parts: Vec::new(),
+                files_withheld: 0,
+            });
         let question = InboundRecord {
             id: "m-2".into(),
             ..InboundRecord::fixture()
@@ -551,27 +542,18 @@ mod tests {
     fn note_steer_settled_fires_answered_for_a_steer_without_its_text() {
         use crate::hooks::HookEvent;
         use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
-        use crate::mesh::pending::{SteerMark, SteerProposal};
+        use crate::mesh::pending::SteerProposal;
 
         let slot = MeshSlot::default();
         let hooks = RecordingHookSink::attach(&slot.hooks());
-        let steer = InboundRecord {
-            id: "m-1".into(),
-            steer: Some(SteerMark {
-                handle: handle("m-1"),
-                proposal: SteerProposal {
-                    title: Some("title-probe".into()),
-                    content: "content-probe".into(),
-                    fields: None,
-                    parts: Vec::new(),
-                    files_withheld: 0,
-                },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..InboundRecord::fixture()
-        };
+        let steer = InboundRecord::steer_fixture(&fake_hash(0x1a), &fake_hash(0x2b), "m-1")
+            .with_proposal(SteerProposal {
+                title: Some("title-probe".into()),
+                content: "content-probe".into(),
+                fields: None,
+                parts: Vec::new(),
+                files_withheld: 0,
+            });
         let question = InboundRecord {
             id: "m-2".into(),
             ..InboundRecord::fixture()

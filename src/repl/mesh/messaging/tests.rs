@@ -850,21 +850,20 @@ fn pending_marks_a_steer_and_whether_its_turn_began() {
         let record = inbound(id, "");
         let handle =
             SteerHandle::mint(&record.peer_identity, &record.peer_destination, id).unwrap();
+        let mut mark = SteerMark::new(
+            handle,
+            SteerProposal {
+                title: None,
+                content: "may I read the plan?".to_string(),
+                fields: None,
+                parts: Vec::new(),
+                files_withheld: 0,
+            },
+        );
+        mark.turn_begun = turn_begun;
         let record = InboundRecord {
             class: EscalationClass::Proposal,
-            steer: Some(SteerMark {
-                handle,
-                proposal: SteerProposal {
-                    title: None,
-                    content: "may I read the plan?".to_string(),
-                    fields: None,
-                    parts: Vec::new(),
-                    files_withheld: 0,
-                },
-                turn_begun,
-                delivered: false,
-                opening_failed: false,
-            }),
+            steer: Some(mark),
             ..record
         };
         QuestionRow::inbound(&record, "alice".to_string(), now)

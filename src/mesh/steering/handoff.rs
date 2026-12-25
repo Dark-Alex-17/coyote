@@ -248,7 +248,6 @@ fn indented(text: &str) -> String {
 mod tests {
     use super::*;
     use crate::config::mesh_config::EnvoyMemoryConfig;
-    use crate::mesh::pending::SteerMark;
     use crate::mesh::test_support::TempDir;
     use crate::utils::untrusted_content::short_end_line;
     use crate::utils::{IMAGE_SLOT, render_image_slots};
@@ -258,20 +257,11 @@ mod tests {
 
     const LABEL: &str = "alice / research";
 
-    fn steer_record(proposal: SteerProposal) -> InboundRecord {
+    /// The fixture record's own question, filed as a steer proposing `proposal`.
+    fn proposing(proposal: SteerProposal) -> InboundRecord {
         let record = InboundRecord::fixture();
-        let handle =
-            SteerHandle::mint(&record.peer_identity, &record.peer_destination, &record.id).unwrap();
-        InboundRecord {
-            steer: Some(SteerMark {
-                handle,
-                proposal,
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
-            ..record
-        }
+        InboundRecord::steer_fixture(&record.peer_identity, &record.peer_destination, &record.id)
+            .with_proposal(proposal)
     }
 
     fn proposal(content: &str) -> SteerProposal {
@@ -315,7 +305,7 @@ mod tests {
     }
 
     fn hand_off(proposal: SteerProposal, turns: &[EnvoyTurn]) -> HandOff {
-        render(&steer_record(proposal), turns, LABEL).unwrap()
+        render(&proposing(proposal), turns, LABEL).unwrap()
     }
 
     /// The fence body: every line strictly between the one begin and the one end
@@ -475,7 +465,7 @@ mod tests {
 
     #[test]
     fn a_peer_label_that_could_pass_for_a_marker_is_replaced() {
-        let record = steer_record(proposal("hello"));
+        let record = proposing(proposal("hello"));
         let handoff = render(&record, &[], &short_end_line(LABEL)).unwrap();
 
         assert_eq!(handoff.header(), "Steer from untrusted source: hello");
@@ -611,7 +601,7 @@ mod tests {
         let store = Arc::new(EnvoySessions::open(&tmp.path, "inst", &config).unwrap());
         let record = InboundRecord {
             session_thread: "s-1".to_string(),
-            ..steer_record(proposal("go on"))
+            ..proposing(proposal("go on"))
         };
         store
             .save(
@@ -642,7 +632,7 @@ mod tests {
 
     #[test]
     fn load_without_a_memory_hands_the_steer_over_without_turns() {
-        let record = steer_record(proposal("go on"));
+        let record = proposing(proposal("go on"));
 
         let handoff = HandOff::load(&MeshSlot::default(), &record).unwrap();
 

@@ -21,8 +21,7 @@ use super::{
 };
 use crate::client::Model;
 use crate::config::{
-    AppState, CommandPrefix, ExitedSession, RequestContext, SteerTurn, begin_steer_turn,
-    steer_turn_ready,
+    AppState, CommandPrefix, ExitedSession, RequestContext, SteerTurn, autonomous_candidates,
 };
 use crate::events::{EventSink, NoticeKind, SubscriptionId};
 use crate::prompt::Prompter;
@@ -424,7 +423,8 @@ impl SteerWatch {
     }
 
     /// The claimed steer to open a turn with now; `None` while nothing
-    /// changed, no steer is ready or the composer holds a draft.
+    /// changed, no steer is ready or the composer holds a draft. A look that
+    /// asks the slot anything derives the candidates once for both questions.
     fn take_ready(
         &mut self,
         ctx: &RequestContext,
@@ -432,15 +432,20 @@ impl SteerWatch {
         now: SystemTime,
     ) -> Option<SteerTurn> {
         let epoch = ctx.app.mesh.steer_epoch();
-        if self.seen != Some(epoch) {
+        let changed = self.seen != Some(epoch);
+        if !(changed || (self.waiting && composer_empty)) {
+            return None;
+        }
+        let candidates = autonomous_candidates(ctx, now);
+        if changed {
             self.seen = Some(epoch);
-            self.waiting = steer_turn_ready(ctx, now);
+            self.waiting = ctx.app.mesh.steer_turn_ready(candidates.clone());
         }
         if !self.waiting || !composer_empty {
             return None;
         }
         self.waiting = false;
-        begin_steer_turn(ctx, now)
+        ctx.app.mesh.begin_steer_turn(candidates)
     }
 
     /// Resolves once the steer epoch differs from the one last looked at;

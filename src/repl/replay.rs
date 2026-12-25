@@ -352,19 +352,16 @@ mod tests {
         let handle =
             SteerHandle::mint(&record.peer_identity, &record.peer_destination, &record.id).unwrap();
         let record = InboundRecord {
-            steer: Some(SteerMark {
+            steer: Some(SteerMark::new(
                 handle,
-                proposal: SteerProposal {
+                SteerProposal {
                     title: None,
                     content: "Rename the crate.".to_string(),
                     fields: None,
                     parts: Vec::new(),
                     files_withheld: 0,
                 },
-                turn_begun: false,
-                delivered: false,
-                opening_failed: false,
-            }),
+            )),
             ..record
         };
         let opening = handoff::render(&record, &[], "alice").unwrap().as_opening();

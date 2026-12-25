@@ -62,7 +62,7 @@ use crate::mesh::message::{
     is_received_reply, peer_lxmf_message, to_request_body,
 };
 use crate::mesh::node::MeshSlot;
-use crate::mesh::pending::{EscalationClass, InboundRecord, SteerMark, SteerProposal};
+use crate::mesh::pending::{EscalationClass, InboundRecord, SteerProposal};
 use crate::mesh::request as link;
 use crate::mesh::request::{MESSAGE_PATH, OriginName};
 use crate::mesh::snapshot::{MeshSnapshot, SteeringView, TurnState};
@@ -228,25 +228,14 @@ fn wire_bytes_without_content_ids_and_ts(body: &Value) -> Vec<u8> {
 fn file_steer(slot: &MeshSlot, identity: &str, destination: &str, id: &str, content: &str) {
     let now = SystemTime::now();
     let record = InboundRecord {
-        id: id.to_string(),
-        peer_identity: identity.to_string(),
-        peer_destination: destination.to_string(),
         received_at: Rfc3339::at(now),
-        class: EscalationClass::Proposal,
-        steer: Some(SteerMark {
-            handle: SteerHandle::mint(identity, destination, id).unwrap(),
-            proposal: SteerProposal {
-                title: None,
-                content: content.to_string(),
-                fields: None,
-                parts: Vec::new(),
-                files_withheld: 0,
-            },
-            turn_begun: false,
-            delivered: false,
-            opening_failed: false,
-        }),
-        ..InboundRecord::fixture()
+        ..InboundRecord::steer_fixture(identity, destination, id).with_proposal(SteerProposal {
+            title: None,
+            content: content.to_string(),
+            fields: None,
+            parts: Vec::new(),
+            files_withheld: 0,
+        })
     };
     slot.inbound_store().unwrap().upsert(record, now).unwrap();
 }
