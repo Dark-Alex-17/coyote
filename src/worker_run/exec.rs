@@ -9,41 +9,138 @@ use super::protocol::{
 };
 use crate::config::{
     AppConfig, AppState, Config, Input, MacroModeGuard, RenderMode, RequestContext,
-    RunStatsSnapshot, WorkingMode,
+    RunStatsSnapshot, WorkingMode, refresh_mesh_snapshot,
 };
 use crate::function::user_interaction::{take_worker_denied_question, worker_denied_question};
 use crate::graph::llm::{CompletionFuture, CompletionRunner};
 use crate::hooks;
 use crate::mesh::work::area::{RUN_STATE_DIR, confine_in};
 use crate::mesh::write_atomically;
-use crate::repl::{
-    EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, TurnBracket, run_repl_command_with_prefix,
-};
+use crate::render::render_error;
+use crate::repl::run_repl_command_with_prefix;
+use crate::repl::{EXIT_CANCEL_WAIT, EXIT_HOOK_DRAIN_TIMEOUT, TurnBracket};
 use crate::turn::{SilentSink, TurnDriver, TurnMode};
 use crate::utils::{AbortSignal, HEADLESS, create_abort_signal};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use parking_lot::Mutex;
 use std::env;
 use std::fs;
+use std::future::Future;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+/// How long a stopped run's own teardown may take before the stop writes the outcome
+/// in its place and ends the process.
+const STOP_GRACE: Duration = Duration::from_secs(5);
 
 pub(super) async fn run(run: &TaskRun) -> Result<()> {
     let session_dir = env::current_dir().context("Failed to read the work session directory")?;
-    let plan = silence_stdout()
-        .context("Failed to silence stdout for the worker run")
+    let abort = create_abort_signal();
+    let stop = Arc::new(StopState::default());
+    let plan = watch_for_stop(&session_dir, &run.task, &abort, &stop)
+        .context("Failed to listen for SIGTERM")
+        .and_then(|()| silence_stdout().context("Failed to silence stdout for the worker run"))
         .and_then(|()| Ok(RunPlan::read_capped(io::stdin().lock())?));
     let outcome = match plan {
-        Ok(plan) => run_plan(&plan, &session_dir).await,
+        Ok(plan) => run_plan(&plan, &session_dir, abort).await,
         Err(err) => failed(err, RunUsage::default(), None),
     };
+    let outcome = if stop.stopped.load(Ordering::SeqCst) {
+        stopped_outcome(outcome.usage)
+    } else {
+        outcome
+    };
+    if !stop.claim_outcome() {
+        // The stop watcher is writing the outcome and ends the process itself.
+        return std::future::pending().await;
+    }
     write_outcome(&session_dir, &run.task, outcome)
 }
 
-async fn run_plan(plan: &RunPlan, session_dir: &Path) -> RunOutcome {
+/// Shared by the run and its stop watcher so exactly one of them writes the outcome.
+#[derive(Default)]
+struct StopState {
+    stopped: AtomicBool,
+    outcome_claimed: AtomicBool,
+}
+
+impl StopState {
+    fn claim_outcome(&self) -> bool {
+        self.outcome_claimed
+            .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .is_ok()
+    }
+}
+
+/// The host stops a box run with SIGTERM. The watcher aborts the run so its normal
+/// teardown cancels child agents, saves the session and writes a stopped outcome; a
+/// headless turn does not always end on abort, so past the grace the watcher writes
+/// that outcome itself and exits non-zero.
+fn watch_for_stop(
+    session_dir: &Path,
+    task: &WorkerTaskId,
+    abort: &AbortSignal,
+    stop: &Arc<StopState>,
+) -> io::Result<()> {
+    let terminated = terminate_signal()?;
+    let session_dir = session_dir.to_path_buf();
+    let task = task.clone();
+    let abort = Arc::clone(abort);
+    let stop = Arc::clone(stop);
+    tokio::spawn(async move {
+        if !stop_after_grace(terminated, &abort, &stop, STOP_GRACE).await {
+            return;
+        }
+        if let Err(err) = write_outcome(&session_dir, &task, stopped_outcome(RunUsage::default())) {
+            render_error(err);
+        }
+        crate::config::envoy::exit_process(1);
+    });
+    Ok(())
+}
+
+/// Waits for `terminated`, then stops the run and gives its teardown `grace` to claim
+/// the outcome. True when it did not, so the caller writes the outcome.
+async fn stop_after_grace(
+    terminated: impl Future<Output = ()>,
+    abort: &AbortSignal,
+    stop: &StopState,
+    grace: Duration,
+) -> bool {
+    terminated.await;
+    stop.stopped.store(true, Ordering::SeqCst);
+    abort.set_ctrlc();
+    tokio::time::sleep(grace).await;
+    stop.claim_outcome()
+}
+
+#[cfg(unix)]
+fn terminate_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    use tokio::signal::unix::{SignalKind, signal};
+
+    let mut terminate = signal(SignalKind::terminate())?;
+    Ok(async move {
+        if terminate.recv().await.is_none() {
+            std::future::pending::<()>().await;
+        }
+    })
+}
+
+/// A worker box runs Linux, the only place the host stops a run with SIGTERM.
+#[cfg(not(unix))]
+fn terminate_signal() -> io::Result<impl Future<Output = ()> + Send + 'static> {
+    Ok(std::future::pending())
+}
+
+fn stopped_outcome(usage: RunUsage) -> RunOutcome {
+    failed(anyhow!("The run was stopped"), usage, None)
+}
+
+async fn run_plan(plan: &RunPlan, session_dir: &Path, abort: AbortSignal) -> RunOutcome {
     let log_path = match crate::setup_logger(true) {
         Ok(log_path) => log_path,
         Err(err) => return failed(err, RunUsage::default(), None),
@@ -51,7 +148,6 @@ async fn run_plan(plan: &RunPlan, session_dir: &Path) -> RunOutcome {
     // Headless without AUTO_CONFIRM, as `--worker` runs: a tool that asks for approval
     // is refused, never approved on the requester's behalf.
     HEADLESS.store(true, Ordering::SeqCst);
-    let abort = create_abort_signal();
     let mut ctx = match load_context(log_path, starts_with_agent(plan), abort.clone()).await {
         Ok(ctx) => ctx,
         Err(err) => return failed(err, RunUsage::default(), None),
@@ -104,7 +200,11 @@ async fn execute(
     ctx.cancel_background_tasks_and_wait(EXIT_CANCEL_WAIT).await;
     let question = take_worker_denied_question();
     let steps = match steps {
-        Err(_) if question.is_some() => Ok(()),
+        Err(_) if question.is_some() => {
+            // The error may quote peer text, so only the fact of it is logged.
+            log::debug!("A step error after a denied question was discarded");
+            Ok(())
+        }
         steps => steps,
     };
     // Cmd mode never saves a session on exit, so the save comes first.
@@ -224,9 +324,9 @@ fn session_step(plan: &RunPlan) -> (String, &[Step]) {
 async fn run_command(ctx: &mut RequestContext, abort: AbortSignal, line: &str) -> Result<()> {
     let prefix = ctx.command_prefix().with_dot();
     let mut live = MacroModeGuard::new(ctx);
-    run_repl_command_with_prefix(&mut live, abort, line, prefix)
-        .await
-        .map(drop)
+    let result = run_repl_command_with_prefix(&mut live, abort, line, prefix).await;
+    refresh_mesh_snapshot(&live);
+    result.map(drop)
 }
 
 /// A prompt step is only ever text for the model, whatever it starts with.
@@ -911,5 +1011,45 @@ mod tests {
         let parsed = RunOutcome::from_json(&json).unwrap();
         assert!(parsed.content.starts_with("\u{e9}\""));
         assert_eq!(parsed.interaction_question, Some(question));
+    }
+
+    #[tokio::test]
+    async fn a_stop_aborts_the_run_and_takes_the_outcome_when_teardown_misses_the_grace() {
+        let abort = create_abort_signal();
+        let stop = StopState::default();
+
+        let claimed = stop_after_grace(std::future::ready(()), &abort, &stop, Duration::ZERO).await;
+
+        assert!(claimed);
+        assert!(abort.aborted_ctrlc());
+        assert!(stop.stopped.load(Ordering::SeqCst));
+        assert!(!stop.claim_outcome(), "a second writer must lose");
+    }
+
+    #[tokio::test]
+    async fn a_stop_leaves_the_outcome_to_a_teardown_that_claimed_it_within_the_grace() {
+        let abort = create_abort_signal();
+        let stop = StopState::default();
+        assert!(stop.claim_outcome());
+
+        let claimed = stop_after_grace(std::future::ready(()), &abort, &stop, Duration::ZERO).await;
+
+        assert!(!claimed);
+        assert!(abort.aborted_ctrlc());
+    }
+
+    #[test]
+    fn a_stopped_outcome_fails_naming_the_stop_and_keeps_the_usage() {
+        let usage = RunUsage {
+            turns: 2,
+            ..RunUsage::default()
+        };
+
+        let outcome = stopped_outcome(usage.clone());
+
+        assert_eq!(outcome.status, RunOutcomeStatus::Failed);
+        assert_eq!(outcome.content, "The run was stopped");
+        assert_eq!(outcome.usage, usage);
+        assert_eq!(outcome.interaction_question, None);
     }
 }

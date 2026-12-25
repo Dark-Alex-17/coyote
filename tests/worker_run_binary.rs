@@ -26,6 +26,13 @@ use support::bin::{Dirs, DryRunConfig, coyote_command};
 const BOX: &str = "coyote-work-0123456789abcdef01234567";
 const SESSION: &str = "work-0123456789abcdef01234567";
 const TASK: &str = "t1";
+const EXEC_ARGS: [&str; 5] = [
+    "--worker-run=exec",
+    "--worker-task",
+    TASK,
+    "--worker-box",
+    BOX,
+];
 /// Hooks are fire-and-forget, so a loaded host can land the hook's file after the run
 /// has exited.
 const HOOK_DEADLINE: Duration = Duration::from_secs(30);
@@ -92,13 +99,7 @@ impl Sandbox {
     fn exec(&self, plan: &Value) -> Output {
         self.run_in(
             &self.root.join("work"),
-            &[
-                "--worker-run=exec",
-                "--worker-task",
-                TASK,
-                "--worker-box",
-                BOX,
-            ],
+            &EXEC_ARGS,
             plan.to_string().as_bytes(),
         )
     }
@@ -637,6 +638,59 @@ fn worker_run_exec_fails_on_stderr_rather_than_write_through_a_symlinked_state_d
     assert_eq!(entries(&outside), Vec::<PathBuf>::new());
 }
 
+/// The model holds its reply, so the run is mid-turn when SIGTERM, the signal the host
+/// stops a box run with, arrives.
+#[cfg(unix)]
+#[test]
+fn worker_run_exec_stopped_by_sigterm_mid_turn_exits_with_a_failed_outcome() {
+    let sandbox = Sandbox::new("exec-sigterm");
+    let route = sandbox.root.join("route");
+    let fake = FakeLlm::start(vec![Reply::After {
+        gate: sandbox.root.join("never-opened"),
+        reply: Box::new(Reply::Text("never seen".to_string())),
+    }]);
+    write_fake_config(&sandbox.dirs().config, &fake, &route);
+    let mut child = sandbox
+        .command()
+        .args(EXEC_ARGS)
+        .current_dir(sandbox.root.join("work"))
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let held = plan(json!([{ "kind": "prompt", "text": "hello" }]));
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(held.to_string().as_bytes())
+        .unwrap();
+    let deadline = Instant::now() + HOOK_DEADLINE;
+    while fake.served() == 0 {
+        assert!(Instant::now() < deadline, "the run never asked the model");
+        thread::sleep(Duration::from_millis(50));
+    }
+
+    let pid = libc::pid_t::try_from(child.id()).unwrap();
+    // SAFETY: kill takes a pid and a signal number and touches no memory.
+    assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+    let deadline = Instant::now() + HOOK_DEADLINE;
+    while child.try_wait().unwrap().is_none() {
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the stopped run did not exit");
+        }
+        thread::sleep(Duration::from_millis(50));
+    }
+    let output = child.wait_with_output().unwrap();
+
+    assert_eq!(text(&output.stdout), "", "{}", describe(&output));
+    let outcome = sandbox.exec_outcome(&output);
+    assert_eq!(outcome["status"], "failed", "{outcome}");
+    assert_eq!(outcome["content"], "The run was stopped", "{outcome}");
+}
+
 /// The same config and agent serve a plain headless prompt first, which shows the
 /// withheld tools are on offer outside a worker run. Global hooks reach an agent only
 /// through its whitelist, so the agent lets the route hook through.
@@ -752,7 +806,10 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
         "{outcome}"
     );
     assert!(
-        state.join("sessions").join(format!("{SESSION}.yaml")).is_file(),
+        state
+            .join("sessions")
+            .join(format!("{SESSION}.yaml"))
+            .is_file(),
         "{}",
         describe(&output)
     );
