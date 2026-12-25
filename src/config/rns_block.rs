@@ -5,12 +5,13 @@
 //! what catches that.
 
 use super::mesh_config::{DEFAULT_LOCAL_RNSD_INSTANCE, DEFAULT_LOCAL_RNSD_PORT, MeshRnsd};
+use crate::function::write_file_atomic;
 use crate::mesh::{LocalEndpoint, RnsdLocator};
 
 use anyhow::{Context, Result, anyhow, bail};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs;
-use std::io::ErrorKind;
+use std::fs::{self, File};
+use std::io::{ErrorKind, Read};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -23,6 +24,16 @@ const MARKER: &str = "# Added by Coyote (managed entry)";
 const NAME_PREFIX: &str = "Coyote: ";
 const RETICULUM: &str = "reticulum";
 const INTERFACES: &str = "interfaces";
+/// The top-level `[reticulum]` keys rnsd reads as one value each; a comma would make
+/// ConfigObj hand rnsd a list.
+const SINGLE_VALUE_KEYS: [&str; 6] = [
+    "share_instance",
+    "shared_instance_type",
+    "shared_instance_port",
+    "instance_name",
+    "discover_interfaces",
+    "autoconnect_discovered_interfaces",
+];
 
 /// rnsd's config file, read whole: every line classified, the `[reticulum]` and
 /// `[interfaces]` sections and the blocks under `[interfaces]` found.
@@ -30,6 +41,8 @@ const INTERFACES: &str = "interfaces";
 pub(crate) struct RnsConfig {
     /// `<dir>/config`, the name rnsd reads, even when it is a link to another file.
     path: PathBuf,
+    /// The file `path` resolves to, which a write replaces so a link survives it.
+    target: PathBuf,
     text: String,
     /// Concatenating every line's span gives `text` back.
     lines: Vec<Line>,
@@ -38,6 +51,9 @@ pub(crate) struct RnsConfig {
     interfaces: Option<Range<usize>>,
     blocks: Vec<Block>,
     writable: Writability,
+    /// The endpoint the file serves, which no edit may change.
+    served: LocalEndpoint,
+    abstract_sockets: bool,
 }
 
 impl RnsConfig {
@@ -53,16 +69,240 @@ impl RnsConfig {
 
     /// The names of the blocks Coyote added, without their `Coyote: ` prefix.
     pub(crate) fn added(&self) -> impl Iterator<Item = &str> {
-        self.blocks
-            .iter()
-            .filter(|block| block.marked)
-            .filter_map(|block| block.name.strip_prefix(NAME_PREFIX))
+        added_names(&self.blocks)
+    }
+
+    /// The text after `changes`, applied in order and read back; nothing is written.
+    pub(crate) fn edited(&self, changes: &[Change]) -> Result<String> {
+        let mut text = self.text.clone();
+        for change in changes {
+            let layout = parse(&self.path, &text).map_err(|_| self.not_read_back())?;
+            text = match change {
+                Change::Add { name, settings } => {
+                    add_block(&self.path, &text, &layout, &clean_name(name)?, settings)?
+                }
+                Change::Remove { name } => remove_block(&self.path, &text, &layout, name)?,
+                Change::Set(setting) => set_key(&text, &layout, *setting),
+            };
+        }
+        self.check_read_back(changes, &text)?;
+        Ok(text)
+    }
+
+    /// Refuses `text` unless parsing it gives what `changes` should leave: the added
+    /// blocks, each with exactly its settings in order, the set keys, and the served
+    /// endpoint unchanged.
+    fn check_read_back(&self, changes: &[Change], text: &str) -> Result<()> {
+        let after = parse(&self.path, text).map_err(|_| self.not_read_back())?;
+        let mut expected: BTreeSet<String> = self.added().map(str::to_string).collect();
+        let mut blocks = BTreeMap::new();
+        let mut keys = BTreeMap::new();
+        for change in changes {
+            match change {
+                Change::Add { name, settings } => {
+                    let name = clean_name(name)?;
+                    expected.insert(name.clone());
+                    blocks.insert(name, settings);
+                }
+                Change::Remove { name } => {
+                    expected.remove(name);
+                    blocks.remove(name);
+                }
+                Change::Set(setting) => {
+                    keys.insert(setting.key(), setting.value());
+                }
+            }
+        }
+        let added: BTreeSet<String> = added_names(&after.blocks).map(str::to_string).collect();
+        let blocks_read_back = blocks.iter().all(|(name, settings)| {
+            block_settings(text, &after, name).is_some_and(|read| {
+                read.iter().copied().eq(settings
+                    .iter()
+                    .map(|(key, value)| (key.as_str(), value.as_str())))
+            })
+        });
+        let keys_read_back = keys.iter().all(|(key, value)| {
+            after
+                .reticulum_keys
+                .get(*key)
+                .is_some_and(|(_, read)| read == value)
+        });
+        let served = served_endpoint(&self.path, &after.reticulum_keys, self.abstract_sockets)
+            .ok()
+            .flatten();
+        if added != expected
+            || !blocks_read_back
+            || !keys_read_back
+            || served.as_ref() != Some(&self.served)
+        {
+            return Err(self.not_read_back());
+        }
+        Ok(())
+    }
+
+    fn not_read_back(&self) -> anyhow::Error {
+        anyhow!(
+            "Coyote's change to your mesh service config at {} did not read back as written; \
+             nothing was written",
+            self.path.display()
+        )
+    }
+
+    /// Writes [`Self::edited`] over the file after backing it up to `<file>.bak`, or
+    /// returns what to do by hand when the file is not writable; writes nothing when the
+    /// edit leaves the text as it is. The backup holds the text
+    /// from before the last apply only, and the rewritten file keeps its mode bits but not
+    /// its group, ACLs or extended attributes.
+    pub(crate) fn apply(&self, changes: &[Change]) -> Result<Applied> {
+        let edited = self.edited(changes)?;
+        if edited == self.text {
+            return Ok(Applied::Unchanged);
+        }
+        if let Writability::NotWritable { reason } = &self.writable {
+            return Ok(Applied::Manual {
+                path: self.path.clone(),
+                reason: reason.clone(),
+                steps: changes
+                    .iter()
+                    .map(|change| self.manual_step(change))
+                    .collect::<Result<_>>()?,
+            });
+        }
+
+        let shown = self.path.display();
+        let cannot_read = || format!("Your mesh service config at {shown} cannot be read");
+        // A second open of the target `read` resolved, not a new resolution of `path`: the
+        // bytes on disk must still be the ones parsed before anything replaces them.
+        let mut file = File::open(&self.target).with_context(cannot_read)?;
+        let metadata = file.metadata().with_context(cannot_read)?;
+        let mut on_disk = Vec::new();
+        file.read_to_end(&mut on_disk).with_context(cannot_read)?;
+        if on_disk != self.text.as_bytes() {
+            bail!(
+                "Your mesh service config at {shown} changed after Coyote read it; nothing was \
+                 written, try again"
+            );
+        }
+        let file_name = self
+            .target
+            .file_name()
+            .and_then(|name| name.to_str())
+            .ok_or_else(|| {
+                anyhow!(
+                    "Unable to extract file name from path: {}",
+                    self.target.display()
+                )
+            })?;
+        let backup = self.target.with_file_name(format!("{file_name}.bak"));
+        if fs::symlink_metadata(&backup).is_ok_and(|metadata| metadata.file_type().is_symlink()) {
+            bail!(
+                "Your mesh service config backup at {} is a symlink; Coyote does not write \
+                 through it. Replace it with a regular file or delete it, then try again",
+                backup.display()
+            );
+        }
+        write_private_copy(&backup, &format!("{file_name}.bak"), &self.text)
+            .with_context(|| format!("Failed to write '{}'", backup.display()))?;
+        write_file_atomic(&self.target, &edited, file_mode(&metadata))
+            .with_context(|| format!("Failed to write '{}'", self.target.display()))?;
+        Ok(Applied::Written { backup })
+    }
+
+    fn manual_step(&self, change: &Change) -> Result<ManualStep> {
+        Ok(match change {
+            Change::Add { name, settings } => {
+                let name = clean_name(name)?;
+                let lines = block_lines(&self.text, &self.lines, &self.blocks, &name, settings);
+                ManualStep::AddBlock {
+                    text: lines.iter().map(|line| format!("{line}\n")).collect(),
+                }
+            }
+            Change::Remove { name } => ManualStep::RemoveBlock {
+                name: format!("{NAME_PREFIX}{name}"),
+            },
+            Change::Set(setting) => ManualStep::SetKey {
+                line: setting.line(),
+            },
+        })
     }
 }
 
+/// A `[reticulum]` key Coyote sets, and only these: discovery on or off, and how many
+/// discovered interfaces rnsd connects to on its own.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Setting {
+    DiscoverInterfaces(bool),
+    AutoconnectDiscoveredInterfaces(u8),
+}
+
+impl Setting {
+    fn key(self) -> &'static str {
+        match self {
+            Self::DiscoverInterfaces(_) => "discover_interfaces",
+            Self::AutoconnectDiscoveredInterfaces(_) => "autoconnect_discovered_interfaces",
+        }
+    }
+
+    fn value(self) -> String {
+        match self {
+            Self::DiscoverInterfaces(true) => "Yes".to_string(),
+            Self::DiscoverInterfaces(false) => "No".to_string(),
+            Self::AutoconnectDiscoveredInterfaces(count) => count.to_string(),
+        }
+    }
+
+    fn line(self) -> String {
+        format!("{} = {}", self.key(), self.value())
+    }
+}
+
+/// One edit [`RnsConfig::edited`] makes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Change {
+    /// Adds `[[Coyote: <name>]]` under `[interfaces]` with `settings`, in order. `[` and
+    /// `]` are dropped from the name.
+    Add {
+        name: String,
+        settings: Vec<(String, String)>,
+    },
+    /// Removes the block Coyote added as `[[Coyote: <name>]]`, its marker line with it.
+    Remove {
+        name: String,
+    },
+    Set(Setting),
+}
+
+/// What to do by hand when Coyote cannot write the file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum ManualStep {
+    /// Lines to put under `[interfaces]`.
+    AddBlock { text: String },
+    /// The full name, `Coyote: <name>`, of the block to delete with its marker line.
+    RemoveBlock { name: String },
+    /// A `key = value` line for `[reticulum]`, replacing the key's line if it has one.
+    SetKey { line: String },
+}
+
+/// What [`RnsConfig::apply`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum Applied {
+    /// The file holds the edited text, with its old mode bits but not its group, ACLs or
+    /// extended attributes; `backup` holds the text from before this apply, replacing any
+    /// earlier backup.
+    Written { backup: PathBuf },
+    /// The changes leave the text as it is, so neither the file nor its backup was written.
+    Unchanged,
+    /// Nothing was written: `reason` says why, `steps` what to change in `path` by hand.
+    Manual {
+        path: PathBuf,
+        reason: String,
+        steps: Vec<ManualStep>,
+    },
+}
+
 /// Whether Coyote can change rnsd's config. Not an error: a caller that cannot write
-/// still shows the block and where it goes. A writer must also refuse a file whose owner
-/// is not the current user (unix), which this does not check.
+/// still shows the block and where it goes. On unix a file owned by another user is not
+/// writable either.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Writability {
     Writable,
@@ -127,34 +367,45 @@ fn read(dir: &Path, wanted: &LocalEndpoint, abstract_sockets: bool) -> Result<Rn
     let path = dir.join("config");
     let shown = path.display();
     let cannot_read = || format!("Your mesh service config at {shown} cannot be read");
-    let target = match fs::metadata(&path) {
-        Ok(metadata) if metadata.is_file() => {
-            if fs::symlink_metadata(&path)
-                .with_context(cannot_read)?
-                .file_type()
-                .is_symlink()
-            {
-                crate::mesh::canonicalize(&path).with_context(cannot_read)?
-            } else {
-                path.clone()
-            }
-        }
-        Ok(_) => bail!(
+    let not_a_file = || {
+        anyhow!(
             "Your mesh service config at {shown} is not a regular file; move it aside and \
              start the mesh service once so it writes its config, then try again"
-        ),
-        Err(err) if err.kind() == ErrorKind::NotFound => bail!(
-            "Your mesh service config at {shown} does not exist; start the mesh service once \
-             so it writes its config, then try again"
-        ),
-        Err(err) => return Err(err).with_context(cannot_read),
+        )
     };
-    let text = match fs::read_to_string(&path) {
-        Ok(text) => text,
-        Err(err) if err.kind() == ErrorKind::InvalidData => bail!(
+    let refuse = |err: std::io::Error| {
+        if err.kind() == ErrorKind::NotFound {
+            anyhow!(
+                "Your mesh service config at {shown} does not exist; start the mesh service \
+                 once so it writes its config, then try again"
+            )
+        } else {
+            anyhow::Error::new(err).context(cannot_read())
+        }
+    };
+    // One lstat decides whether to resolve: a plain file keeps its path as given, since
+    // canonicalize would also resolve links in the dir. Everything else about the file
+    // comes from the one open handle below; a directory is refused before opening it,
+    // which Windows does not allow.
+    let entry = fs::symlink_metadata(&path).map_err(refuse)?;
+    let target = if entry.file_type().is_symlink() {
+        crate::mesh::canonicalize(&path).map_err(refuse)?
+    } else if entry.is_dir() {
+        return Err(not_a_file());
+    } else {
+        path.clone()
+    };
+    let mut file = File::open(&target).map_err(refuse)?;
+    let metadata = file.metadata().with_context(cannot_read)?;
+    if !metadata.is_file() {
+        return Err(not_a_file());
+    }
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).with_context(cannot_read)?;
+    let Ok(text) = String::from_utf8(bytes) else {
+        bail!(
             "Your mesh service config at {shown} is not UTF-8 text; fix it by hand and try again"
-        ),
-        Err(err) => return Err(err).with_context(cannot_read),
+        );
     };
     let layout = parse(&path, &text)?;
     let Some(served) = served_endpoint(&path, &layout.reticulum_keys, abstract_sockets)? else {
@@ -171,15 +422,18 @@ fn read(dir: &Path, wanted: &LocalEndpoint, abstract_sockets: bool) -> Result<Rn
              again"
         );
     }
-    let writable = writability(target.parent().unwrap_or(dir), &target);
+    let writable = writability(target.parent().unwrap_or(dir), &target, &metadata);
     Ok(RnsConfig {
         path,
+        target,
         text,
         lines: layout.lines,
         reticulum: layout.reticulum,
         interfaces: layout.interfaces,
         blocks: layout.blocks,
         writable,
+        served,
+        abstract_sockets,
     })
 }
 
@@ -314,7 +568,18 @@ fn parse(path: &Path, text: &str) -> Result<Layout> {
                     ));
                 }
                 if block.is_none() && in_section(&section, RETICULUM) {
-                    let value = unquoted(&text[value.clone()]).to_string();
+                    let raw = &text[value.clone()];
+                    if SINGLE_VALUE_KEYS.contains(&key.as_str())
+                        && !raw.starts_with(['\'', '"'])
+                        && raw.contains(',')
+                    {
+                        return Err(doubt(
+                            path,
+                            index + 1,
+                            &format!("sets `{key}` to more than one value, separated by a comma"),
+                        ));
+                    }
+                    let value = unquoted(raw).to_string();
                     layout.reticulum_keys.insert(key.clone(), (index, value));
                 }
             }
@@ -366,6 +631,10 @@ fn classify(text: &str, span: Range<usize>, first: bool) -> Result<LineKind, Str
     let raw = &text[span.clone()];
     let mut offset = span.start;
     let mut content = raw.trim_end_matches(['\n', '\r']);
+    // ConfigObj splits lines on `\n` alone, so it reads one line where an editor may show two.
+    if content.contains('\r') {
+        return Err("has a carriage return in the middle of a line".to_string());
+    }
     if first && let Some(rest) = content.strip_prefix('\u{feff}') {
         offset += '\u{feff}'.len_utf8();
         content = rest;
@@ -450,7 +719,8 @@ fn unquoted(value: &str) -> &str {
     value
 }
 
-/// A ConfigObj boolean, as rnsd reads `share_instance`.
+/// A ConfigObj boolean, as rnsd reads `share_instance` with `as_bool` (RNS 1.6.2,
+/// RNS/Reticulum.py:593-595, in `__apply_config`).
 fn config_bool(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "yes" | "true" | "on" | "1" => Some(true),
@@ -463,6 +733,14 @@ fn config_bool(value: &str) -> Option<bool> {
 /// none. rnsd binds the abstract socket `@rns/<instance_name>` on Linux and Android
 /// unless `shared_instance_type` is tcp, and loopback TCP on `shared_instance_port`
 /// everywhere else.
+///
+/// Read from RNS 1.6.2, RNS/Reticulum.py (`__init__` and `__apply_config`):
+/// `share_instance` defaults on (:330); `shared_instance_type` is lowercased and only
+/// `tcp` or `unix` counts (:602-606), unix unless tcp on Linux and Android and tcp
+/// elsewhere (:874-879, `use_af_unix` in RNS/vendor/platformutils.py:59-61);
+/// `instance_name` is read on Linux and Android only (:597-600) and defaults to
+/// `default` (:884-885); `shared_instance_port` is `int()`'d whenever set (:608-610) and
+/// defaults to 37428 (:327).
 fn served_endpoint(
     path: &Path,
     keys: &BTreeMap<String, (usize, String)>,
@@ -506,13 +784,25 @@ fn served_endpoint(
     )))))
 }
 
-/// Whether the file at `path` can be changed and a new file made in `dir`, the directory
-/// it sits in. The second check creates a dot-file in `dir` and deletes it at once.
-fn writability(dir: &Path, path: &Path) -> Writability {
-    if fs::metadata(path).is_ok_and(|metadata| metadata.permissions().readonly()) {
+/// Whether the file at `path`, whose `metadata` this is, can be changed and a new file
+/// made in `dir`, the directory it sits in. The last check creates a dot-file in `dir` and
+/// deletes it at once.
+fn writability(dir: &Path, path: &Path, metadata: &fs::Metadata) -> Writability {
+    if metadata.permissions().readonly() {
         return Writability::NotWritable {
             reason: format!("{} is read-only", path.display()),
         };
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        // SAFETY: geteuid has no preconditions and cannot fail.
+        let me = unsafe { libc::geteuid() };
+        if let foreign @ Writability::NotWritable { .. } =
+            owner_writability(metadata.uid(), me, path)
+        {
+            return foreign;
+        }
     }
     let nanos = SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
@@ -535,6 +825,300 @@ fn writability(dir: &Path, path: &Path) -> Writability {
             reason: format!("you cannot change files in {}", dir.display()),
         },
     }
+}
+
+/// A file owned by `file_uid` is not Coyote's to change when it runs as another user.
+#[cfg(unix)]
+fn owner_writability(file_uid: u32, my_uid: u32, path: &Path) -> Writability {
+    if file_uid == my_uid {
+        Writability::Writable
+    } else {
+        Writability::NotWritable {
+            reason: format!("{} belongs to another user", path.display()),
+        }
+    }
+}
+
+#[cfg(unix)]
+fn file_mode(metadata: &fs::Metadata) -> Option<u32> {
+    use std::os::unix::fs::PermissionsExt;
+    Some(metadata.permissions().mode() & 0o7777)
+}
+
+#[cfg(not(unix))]
+fn file_mode(_metadata: &fs::Metadata) -> Option<u32> {
+    None
+}
+
+/// Writes `text` to a new sibling file readable only by its owner, then renames it over
+/// `path`, which replaces a link at `path` instead of writing through it.
+fn write_private_copy(path: &Path, file_name: &str, text: &str) -> std::io::Result<()> {
+    use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+
+    let nanos = SystemTime::now()
+        .duration_since(SystemTime::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let staging = path.with_file_name(format!(".{file_name}.tmp.{}.{nanos}", std::process::id()));
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    options.mode(0o600);
+    let file = options.open(&staging)?;
+    let write_synced = |mut file: File| -> std::io::Result<()> {
+        file.write_all(text.as_bytes())?;
+        // The umask can strip bits from the creation mode, so set it exactly.
+        #[cfg(unix)]
+        file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        file.sync_all()
+    };
+    let written = write_synced(file).and_then(|()| fs::rename(&staging, path));
+    if written.is_err() {
+        let _ = fs::remove_file(&staging);
+    }
+    written
+}
+
+fn added_names(blocks: &[Block]) -> impl Iterator<Item = &str> {
+    blocks
+        .iter()
+        .filter(|block| block.marked)
+        .filter_map(|block| block.name.strip_prefix(NAME_PREFIX))
+}
+
+/// `name` without `[` and `]` and trimmed, refused when nothing is left or it holds text
+/// Coyote cannot write.
+fn clean_name(name: &str) -> Result<String> {
+    let cleaned: String = name.chars().filter(|c| !matches!(c, '[' | ']')).collect();
+    let cleaned = cleaned.trim();
+    if cleaned.is_empty() {
+        bail!("Coyote cannot add a block with an empty name to your mesh service config");
+    }
+    check_writable_text(cleaned)?;
+    Ok(cleaned.to_string())
+}
+
+/// Refuses text that would end a line, start a comment, make a list, open a quote, split
+/// a setting or read as a header.
+fn check_writable_text(text: &str) -> Result<()> {
+    if text.contains(['\n', '\r', '#', ',', '\'', '"', '=']) || text.trim().starts_with('[') {
+        bail!(
+            "Coyote cannot write `{text}` into your mesh service config: it holds a line \
+             break, a `#`, a comma, a quote or an `=`, or starts with `[`"
+        );
+    }
+    Ok(())
+}
+
+fn check_setting_name(key: &str) -> Result<()> {
+    if key.is_empty() || !key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
+        bail!(
+            "Coyote cannot write the setting `{key}` into your mesh service config: a setting \
+             name may hold only letters, digits and `_`"
+        );
+    }
+    Ok(())
+}
+
+/// `text` with `[[Coyote: <name>]]` and its marker line added after the last block under
+/// `[interfaces]`, so comments between that block and what follows stay below it.
+fn add_block(
+    path: &Path,
+    text: &str,
+    layout: &Layout,
+    name: &str,
+    settings: &[(String, String)],
+) -> Result<String> {
+    for (key, value) in settings {
+        check_setting_name(key)?;
+        check_writable_text(value)?;
+    }
+    let full = format!("{NAME_PREFIX}{name}");
+    if layout.blocks.iter().any(|block| block.name == full) {
+        bail!(
+            "Your mesh service config at {} already has the block `[[{full}]]`; remove it \
+             first or pick another name",
+            path.display()
+        );
+    }
+    let mut lines = block_lines(text, &layout.lines, &layout.blocks, name, settings);
+    let at = match (&layout.interfaces, layout.blocks.last()) {
+        (_, Some(block)) => {
+            layout.lines[last_content_line(&layout.lines, block)]
+                .span
+                .end
+        }
+        (Some(section), None) => layout.lines[section.start].span.end,
+        (None, None) => {
+            lines.insert(0, format!("[{INTERFACES}]"));
+            text.len()
+        }
+    };
+    Ok(insert_lines(text, at, &lines))
+}
+
+/// The `(key, value)` lines of the marked block `Coyote: <name>` above its first
+/// sub-block, in order and unquoted, or `None` when there is no such block.
+fn block_settings<'a>(
+    text: &'a str,
+    layout: &'a Layout,
+    name: &str,
+) -> Option<Vec<(&'a str, &'a str)>> {
+    let full = format!("{NAME_PREFIX}{name}");
+    let block = layout
+        .blocks
+        .iter()
+        .find(|block| block.marked && block.name == full)?;
+    Some(
+        layout.lines[block.lines.start + 1..block.lines.end]
+            .iter()
+            .take_while(|line| !matches!(line.kind, LineKind::Header { .. }))
+            .filter_map(|line| match &line.kind {
+                LineKind::Key { key, value } => {
+                    Some((key.as_str(), unquoted(&text[value.clone()])))
+                }
+                _ => None,
+            })
+            .collect(),
+    )
+}
+
+/// The marker line, header and settings of the block `Coyote: <name>`, indented like the
+/// last block in `lines` or, with none, like rnsd's own template.
+fn block_lines(
+    text: &str,
+    lines: &[Line],
+    blocks: &[Block],
+    name: &str,
+    settings: &[(String, String)],
+) -> Vec<String> {
+    let (header, key) = match blocks.last() {
+        Some(block) => {
+            let header = indent(text, &lines[block.lines.start]);
+            let key = lines[block.lines.start + 1..block.lines.end]
+                .iter()
+                .take_while(|line| !matches!(line.kind, LineKind::Header { .. }))
+                .find(|line| matches!(line.kind, LineKind::Key { .. }))
+                .map_or_else(
+                    || format!("{header}  "),
+                    |line| indent(text, line).to_string(),
+                );
+            (header.to_string(), key)
+        }
+        None => ("  ".to_string(), "    ".to_string()),
+    };
+    let mut block = vec![
+        format!("{header}{MARKER}"),
+        format!("{header}[[{NAME_PREFIX}{name}]]"),
+    ];
+    block.extend(
+        settings
+            .iter()
+            .map(|(setting, value)| format!("{key}{setting} = {value}")),
+    );
+    block
+}
+
+/// `text` without the marked block `Coyote: <name>`: its marker line through its last line
+/// that is neither blank nor a comment.
+fn remove_block(path: &Path, text: &str, layout: &Layout, name: &str) -> Result<String> {
+    let full = format!("{NAME_PREFIX}{name}");
+    let Some(block) = layout
+        .blocks
+        .iter()
+        .find(|block| block.marked && block.name == full)
+    else {
+        bail!(
+            "Your mesh service config at {} has no block `[[{full}]]` that Coyote added",
+            path.display()
+        );
+    };
+    let start = layout.lines[block.lines.start - 1].span.start;
+    let end = layout.lines[last_content_line(&layout.lines, block)]
+        .span
+        .end;
+    Ok(format!("{}{}", &text[..start], &text[end..]))
+}
+
+/// `text` with `setting` as a top-level `[reticulum]` key: an existing value replaced in
+/// place, else a new line after the section's last top-level key.
+fn set_key(text: &str, layout: &Layout, setting: Setting) -> String {
+    let value = setting.value();
+    if let Some((index, current)) = layout.reticulum_keys.get(setting.key())
+        && let LineKind::Key { value: range, .. } = &layout.lines[*index].kind
+    {
+        if *current == value {
+            return text.to_string();
+        }
+        return format!("{}{value}{}", &text[..range.start], &text[range.end..]);
+    }
+    let Some(section) = &layout.reticulum else {
+        // ConfigObj files keys above the first section under no section, so the new
+        // section goes right above it rather than at the very start.
+        let at = layout
+            .lines
+            .iter()
+            .find(|line| matches!(line.kind, LineKind::Header { .. }))
+            .map_or(text.len(), |line| {
+                if line.span.start == 0 && text.starts_with('\u{feff}') {
+                    '\u{feff}'.len_utf8()
+                } else {
+                    line.span.start
+                }
+            });
+        return insert_lines(text, at, &[format!("[{RETICULUM}]"), setting.line()]);
+    };
+    match layout
+        .reticulum_keys
+        .values()
+        .map(|(index, _)| *index)
+        .max()
+    {
+        Some(last) => {
+            let line = &layout.lines[last];
+            let indented = format!("{}{}", indent(text, line), setting.line());
+            insert_lines(text, line.span.end, &[indented])
+        }
+        None => insert_lines(
+            text,
+            layout.lines[section.start].span.end,
+            &[setting.line()],
+        ),
+    }
+}
+
+/// `text` with `lines` inserted at byte `at`, each ended the way `text` ends its lines.
+/// `at` is the start of a line or the end of `text`.
+fn insert_lines(text: &str, at: usize, lines: &[String]) -> String {
+    let eol = if text.contains("\r\n") { "\r\n" } else { "\n" };
+    let mut out = String::from(&text[..at]);
+    if at == text.len() && !text.is_empty() && !text.ends_with('\n') {
+        out.push_str(eol);
+    }
+    for line in lines {
+        out.push_str(line);
+        out.push_str(eol);
+    }
+    out.push_str(&text[at..]);
+    out
+}
+
+fn indent<'a>(text: &'a str, line: &Line) -> &'a str {
+    let raw = &text[line.span.clone()];
+    &raw[..raw.len() - raw.trim_start().len()]
+}
+
+/// The index of the last line of `block` that is neither blank nor a comment; comments
+/// after it more likely belong to what follows.
+fn last_content_line(lines: &[Line], block: &Block) -> usize {
+    block
+        .lines
+        .clone()
+        .rev()
+        .find(|&index| !matches!(lines[index].kind, LineKind::Blank | LineKind::Comment))
+        .unwrap_or(block.lines.start)
 }
 
 #[cfg(test)]
@@ -575,6 +1159,83 @@ mod tests {
 
     fn doubt_text(rest: &str) -> String {
         format!("Your mesh service config at <path> {rest}; fix it by hand and try again")
+    }
+
+    /// The block `add("Lan")` writes, indented like the template's blocks.
+    const LAN: &str = "  # Added by Coyote (managed entry)\n  [[Coyote: Lan]]\n    \
+                       type = AutoInterface\n    enabled = Yes\n";
+
+    fn relay_template() -> String {
+        TEMPLATE
+            .replace("@RELAY_HOST@", "relay.example")
+            .replace("@RELAY_PORT@", "4242")
+    }
+
+    fn add(name: &str) -> Change {
+        Change::Add {
+            name: name.to_string(),
+            settings: vec![
+                ("type".to_string(), "AutoInterface".to_string()),
+                ("enabled".to_string(), "Yes".to_string()),
+            ],
+        }
+    }
+
+    fn add_with(key: &str, value: &str) -> Change {
+        Change::Add {
+            name: "Lan".to_string(),
+            settings: vec![(key.to_string(), value.to_string())],
+        }
+    }
+
+    fn remove(name: &str) -> Change {
+        Change::Remove {
+            name: name.to_string(),
+        }
+    }
+
+    fn edited(text: &str, changes: &[Change]) -> String {
+        read_text(text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false)
+            .unwrap()
+            .edited(changes)
+            .unwrap_or_else(|err| panic!("{text:?}: {err:#}"))
+    }
+
+    /// The refusal of `changes` to the config holding `text`, with its path shown as `<path>`.
+    fn edit_refusal(text: &str, changes: &[Change]) -> String {
+        let dir = config_dir(text);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let err = config.edited(changes).unwrap_err();
+        format!("{err:#}").replace(&config.path().display().to_string(), "<path>")
+    }
+
+    /// The refusal to apply a change to a config edited after Coyote read it.
+    fn lost_update_refusal() -> String {
+        let dir = config_dir(TEMPLATE);
+        let path = dir.path.join("config");
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        fs::write(&path, format!("{TEMPLATE}# edited\n")).unwrap();
+        let err = config.apply(&[add("Lan")]).unwrap_err();
+        format!("{err:#}").replace(&path.display().to_string(), "<path>")
+    }
+
+    /// `(removed, inserted)`: the bytes of `original` that `edited` replaces and what it
+    /// puts in their place, every byte before and after them being identical.
+    fn difference(original: &str, edited: &str) -> (String, String) {
+        let (old, new) = (original.as_bytes(), edited.as_bytes());
+        let prefix = old.iter().zip(new).take_while(|(a, b)| a == b).count();
+        let room = old.len().min(new.len()) - prefix;
+        let suffix = old
+            .iter()
+            .rev()
+            .zip(new.iter().rev())
+            .take(room)
+            .take_while(|(a, b)| a == b)
+            .count();
+        (
+            String::from_utf8(old[prefix..old.len() - suffix].to_vec()).unwrap(),
+            String::from_utf8(new[prefix..new.len() - suffix].to_vec()).unwrap(),
+        )
     }
 
     const DOUBTS: &[(&str, &str)] = &[
@@ -681,6 +1342,22 @@ mod tests {
         (
             "[a]b]\n",
             "has a section header without a usable name (line 1)",
+        ),
+        (
+            "[reticulum]\nshare_instance = Yes\rinstance_name = x\n",
+            "has a carriage return in the middle of a line (line 2)",
+        ),
+        (
+            "[interfaces]\n  [[a]]\n    type = x\r    enabled = Yes\r\n",
+            "has a carriage return in the middle of a line (line 3)",
+        ),
+        (
+            "[reticulum]\ninstance_name = a, b\n",
+            "sets `instance_name` to more than one value, separated by a comma (line 2)",
+        ),
+        (
+            "[reticulum]\nshare_instance = Yes,\n",
+            "sets `share_instance` to more than one value, separated by a comma (line 2)",
         ),
     ];
 
@@ -829,6 +1506,10 @@ mod tests {
              type = x\n    [[[s]]]\n      type = y\n  [[b]]\n    type = x\n    [[[s]]]\n      \
              type = y\n"
                 .to_string(),
+            "[reticulum]\ninterface_discovery_sources = a, b\n".to_string(),
+            "[interfaces]\n  [[a]]\n    type = AutoInterface\n    devices = wlan0, eth0\n"
+                .to_string(),
+            "[reticulum]\ninstance_name = default # a, b\n".to_string(),
         ];
         for text in shapes {
             let config = read_text(&text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false)
@@ -958,6 +1639,485 @@ mod tests {
         );
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn a_file_owned_by_another_user_is_not_writable() {
+        let path = Path::new("/etc/reticulum/config");
+        assert_eq!(owner_writability(1000, 1000, path), Writability::Writable);
+        assert_eq!(
+            owner_writability(0, 1000, path),
+            Writability::NotWritable {
+                reason: "/etc/reticulum/config belongs to another user".to_string()
+            }
+        );
+    }
+
+    #[test]
+    fn an_added_block_follows_the_last_block_and_removing_it_restores_the_text() {
+        let empty = "[reticulum]\nshare_instance = Yes\n[interfaces]\n\n[logging]\nloglevel = 4\n";
+        for (text, before) in [
+            (TEMPLATE.to_string(), "    target_port = @RELAY_PORT@\n"),
+            (relay_template(), "    target_port = 4242\n"),
+            (empty.to_string(), "[interfaces]\n"),
+        ] {
+            let added = edited(&text, &[add("Lan")]);
+            assert_eq!(difference(&text, &added), (String::new(), LAN.to_string()));
+            assert!(added.contains(&format!("{before}{LAN}")), "{added}");
+
+            let config = read_text(&added, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+            assert_eq!(config.added().collect::<Vec<_>>(), ["Lan"]);
+            assert_eq!(config.edited(&[remove("Lan")]).unwrap(), text);
+            assert_eq!(edited(&text, &[add("Lan"), remove("Lan")]), text);
+        }
+    }
+
+    #[test]
+    fn an_added_block_keeps_crlf_line_endings() {
+        let text = "[reticulum]\r\nshare_instance = Yes\r\n[interfaces]\r\n  [[a]]\r\n    \
+                    type = x\r\n\r\n[logging]\r\n";
+        let added = edited(text, &[add("Lan")]);
+        assert_eq!(
+            difference(text, &added),
+            (String::new(), LAN.replace('\n', "\r\n"))
+        );
+        assert_eq!(edited(&added, &[remove("Lan")]), text);
+    }
+
+    #[test]
+    fn an_added_block_lands_at_the_end_when_nothing_follows_it() {
+        let unended = "[interfaces]\n  [[a]]\n    type = x";
+        assert_eq!(edited(unended, &[add("Lan")]), format!("{unended}\n{LAN}"));
+
+        let no_interfaces = "[reticulum]\nshare_instance = Yes\n";
+        assert_eq!(
+            edited(no_interfaces, &[add("Lan")]),
+            format!("{no_interfaces}[interfaces]\n{LAN}")
+        );
+        assert_eq!(edited("", &[add("Lan")]), format!("[interfaces]\n{LAN}"));
+        assert_eq!(
+            edited("[reticulum]\nshare_instance = Yes", &[add("Lan")]),
+            format!("[reticulum]\nshare_instance = Yes\n[interfaces]\n{LAN}")
+        );
+    }
+
+    #[test]
+    fn an_added_block_copies_the_indentation_of_the_last_block() {
+        let text = "[interfaces]\n\t[[a]]\n\t\ttype = x\n";
+        assert_eq!(
+            edited(text, &[add("Lan")]),
+            format!(
+                "{text}\t# Added by Coyote (managed entry)\n\t[[Coyote: Lan]]\n\t\t\
+                 type = AutoInterface\n\t\tenabled = Yes\n"
+            )
+        );
+    }
+
+    #[test]
+    fn brackets_and_outer_spaces_are_cleaned_from_a_name() {
+        for name in ["[Lan]", " Lan ", "[[Lan]]"] {
+            assert_eq!(edited("", &[add(name)]), format!("[interfaces]\n{LAN}"));
+        }
+    }
+
+    #[test]
+    fn a_set_key_replaces_only_its_value_or_follows_the_last_key() {
+        let on = Setting::DiscoverInterfaces(true);
+        let set = |text: &str, setting: Setting| edited(text, &[Change::Set(setting)]);
+
+        let added = set(TEMPLATE, on);
+        assert_eq!(
+            difference(TEMPLATE, &added),
+            (String::new(), "discover_interfaces = Yes\n".to_string())
+        );
+        assert!(added.contains("instance_name = default\ndiscover_interfaces = Yes\n"));
+        let keys = parse(Path::new("config"), &added).unwrap().reticulum_keys;
+        assert_eq!(keys["discover_interfaces"].1, "Yes");
+
+        let relay = relay_template();
+        let count = set(&relay, Setting::AutoconnectDiscoveredInterfaces(3));
+        assert_eq!(
+            difference(&relay, &count),
+            (
+                String::new(),
+                "autoconnect_discovered_interfaces = 3\n".to_string()
+            )
+        );
+
+        let quoted = "[reticulum]\ndiscover_interfaces = \"No\"  # off\n";
+        assert_eq!(
+            difference(quoted, &set(quoted, on)),
+            ("\"No\"".to_string(), "Yes".to_string())
+        );
+        assert_eq!(set(quoted, Setting::DiscoverInterfaces(false)), quoted);
+
+        for (text, expected) in [
+            (
+                "[reticulum]\n  share_instance = Yes\n[interfaces]\n",
+                "[reticulum]\n  share_instance = Yes\n  discover_interfaces = Yes\n[interfaces]\n",
+            ),
+            (
+                "[reticulum]\n\n[interfaces]\n",
+                "[reticulum]\ndiscover_interfaces = Yes\n\n[interfaces]\n",
+            ),
+            (
+                "[reticulum]\r\nshare_instance = Yes\r\n",
+                "[reticulum]\r\nshare_instance = Yes\r\ndiscover_interfaces = Yes\r\n",
+            ),
+            (
+                "[reticulum]\nshare_instance = Yes",
+                "[reticulum]\nshare_instance = Yes\ndiscover_interfaces = Yes\n",
+            ),
+            (
+                "[interfaces]\n  [[a]]\n",
+                "[reticulum]\ndiscover_interfaces = Yes\n[interfaces]\n  [[a]]\n",
+            ),
+            (
+                "\u{feff}[interfaces]\n",
+                "\u{feff}[reticulum]\ndiscover_interfaces = Yes\n[interfaces]\n",
+            ),
+            (
+                "loglevel = 4\n[logging]\n",
+                "loglevel = 4\n[reticulum]\ndiscover_interfaces = Yes\n[logging]\n",
+            ),
+            ("", "[reticulum]\ndiscover_interfaces = Yes\n"),
+        ] {
+            assert_eq!(set(text, on), expected, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn edits_coyote_cannot_make_are_refused() {
+        let unmarked = "[interfaces]\n  [[Coyote: Lan]]\n    type = AutoInterface\n";
+        let marked = "[interfaces]\n  # Added by Coyote (managed entry)\n  [[Coyote: Lan]]\n";
+        for text in [unmarked, marked] {
+            assert_eq!(
+                edit_refusal(text, &[add("Lan")]),
+                "Your mesh service config at <path> already has the block `[[Coyote: Lan]]`; \
+                 remove it first or pick another name"
+            );
+        }
+        for (text, name) in [(unmarked, "Lan"), (marked, "Other"), ("", "Lan")] {
+            assert_eq!(
+                edit_refusal(text, &[remove(name)]),
+                format!(
+                    "Your mesh service config at <path> has no block `[[Coyote: {name}]]` that \
+                     Coyote added"
+                )
+            );
+        }
+
+        let cannot_write = |text: &str| {
+            format!(
+                "Coyote cannot write `{text}` into your mesh service config: it holds a line \
+                 break, a `#`, a comma, a quote or an `=`, or starts with `[`"
+            )
+        };
+        for name in ["a#b", "a,b", "a'b", "a\"b", "a\nb", "a\rb", "a=b"] {
+            assert_eq!(edit_refusal("", &[add(name)]), cannot_write(name));
+        }
+        for value in ["'x'", "a=b", "[x", " [[x]]"] {
+            assert_eq!(
+                edit_refusal("", &[add_with("type", value)]),
+                cannot_write(value)
+            );
+        }
+        for key in [
+            "", "type, x", "type = x", "[type", "ty pe", "type#", "t\u{e9}",
+        ] {
+            assert_eq!(
+                edit_refusal("", &[add_with(key, "y")]),
+                format!(
+                    "Coyote cannot write the setting `{key}` into your mesh service config: a \
+                     setting name may hold only letters, digits and `_`"
+                )
+            );
+        }
+        for name in ["", " [ ] ", "[[]]"] {
+            assert_eq!(
+                edit_refusal("", &[add(name)]),
+                "Coyote cannot add a block with an empty name to your mesh service config"
+            );
+        }
+    }
+
+    /// The read-back refusal for `text` claimed as the result of adding `add("Lan")` to
+    /// the template, with the config path shown as `<path>`.
+    fn read_back_refusal(text: &str) -> String {
+        let dir = config_dir(TEMPLATE);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let err = config.check_read_back(&[add("Lan")], text).unwrap_err();
+        format!("{err:#}").replace(&config.path().display().to_string(), "<path>")
+    }
+
+    #[test]
+    fn an_added_block_must_read_back_with_its_settings_in_order() {
+        let dir = config_dir(TEMPLATE);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let added = config.edited(&[add("Lan")]).unwrap();
+        config.check_read_back(&[add("Lan")], &added).unwrap();
+
+        let not_read_back = "Coyote's change to your mesh service config at <path> did not \
+                             read back as written; nothing was written";
+        let changed = added.replace("enabled = Yes", "enabled = No");
+        let swapped = added.replace(
+            "type = AutoInterface\n    enabled = Yes",
+            "enabled = Yes\n    type = AutoInterface",
+        );
+        let extra = added.replace("enabled = Yes\n", "enabled = Yes\n    devices = eth0\n");
+        let short = added.replace("    enabled = Yes\n", "");
+        for text in [changed, swapped, extra, short, TEMPLATE.to_string()] {
+            assert_ne!(text, added);
+            assert_eq!(read_back_refusal(&text), not_read_back, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn the_instance_type_is_read_as_rnsd_reads_it() {
+        for kind in ["unix", "UNIX", "foo"] {
+            let text = format!(
+                "[reticulum]\nshared_instance_type = {kind}\nshared_instance_port = 4243\n"
+            );
+            read_text(&text, &abstract_instance("default"), true).unwrap();
+            read_text(&text, &tcp(4243), false).unwrap();
+        }
+    }
+
+    #[cfg(unix)]
+    fn backup_link_refusal(held: &str) -> String {
+        let dir = config_dir(TEMPLATE);
+        let elsewhere = TempDir::new("rns-block-bak");
+        let aimed = elsewhere.path.join("kept");
+        fs::write(&aimed, held).unwrap();
+        let backup = dir.path.join("config.bak");
+        std::os::unix::fs::symlink(&aimed, &backup).unwrap();
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let err = config.apply(&[add("Lan")]).unwrap_err();
+        assert_eq!(
+            fs::read_link(&backup).unwrap(),
+            aimed,
+            "the backup link was replaced"
+        );
+        assert_eq!(fs::read_to_string(&aimed).unwrap(), held);
+        assert_eq!(
+            fs::read_to_string(dir.path.join("config")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+        format!("{err:#}").replace(&backup.display().to_string(), "<bak path>")
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_refuses_a_backup_that_is_a_link_and_writes_nothing() {
+        for held in ["something else\n", TEMPLATE] {
+            assert_eq!(
+                backup_link_refusal(held),
+                "Your mesh service config backup at <bak path> is a symlink; Coyote does not \
+                 write through it. Replace it with a regular file or delete it, then try again"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_backs_up_the_file_and_writes_the_edit() {
+        let dir = config_dir(TEMPLATE);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let changes = [add("Lan"), Change::Set(Setting::DiscoverInterfaces(true))];
+        let expected = config.edited(&changes).unwrap();
+        assert_eq!(
+            config.apply(&changes).unwrap(),
+            Applied::Written {
+                backup: dir.path.join("config.bak")
+            }
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path.join("config")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(dir.path.join("config.bak")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+
+        let written = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        assert_eq!(written.added().collect::<Vec<_>>(), ["Lan"]);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_keeps_the_file_mode_and_writes_a_private_backup() {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = |path: &Path| fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+        for original in [0o640, 0o600] {
+            let dir = config_dir(TEMPLATE);
+            let path = dir.path.join("config");
+            fs::set_permissions(&path, fs::Permissions::from_mode(original)).unwrap();
+            let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+            config.apply(&[add("Lan")]).unwrap();
+            assert_eq!(mode(&path), original);
+            assert_eq!(mode(&dir.path.join("config.bak")), 0o600);
+            assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_replaces_the_file_by_rename() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = config_dir(TEMPLATE);
+        let path = dir.path.join("config");
+        let before = fs::metadata(&path).unwrap().ino();
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        config.apply(&[add("Lan")]).unwrap();
+        assert_ne!(fs::metadata(&path).unwrap().ino(), before);
+
+        let real = config_dir(TEMPLATE);
+        let aimed = real.path.join("config");
+        let linked = TempDir::new("rns-block-link");
+        let link = linked.path.join("config");
+        std::os::unix::fs::symlink(&aimed, &link).unwrap();
+        let target_before = fs::metadata(&aimed).unwrap().ino();
+        let link_before = fs::symlink_metadata(&link).unwrap().ino();
+        let config = read(&linked.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        config.apply(&[add("Lan")]).unwrap();
+        assert_ne!(fs::metadata(&aimed).unwrap().ino(), target_before);
+        let link_after = fs::symlink_metadata(&link).unwrap();
+        assert!(link_after.file_type().is_symlink());
+        assert_eq!(link_after.ino(), link_before);
+        assert_eq!(fs::read_link(&link).unwrap(), aimed);
+    }
+
+    #[test]
+    fn apply_of_a_change_that_keeps_the_text_writes_nothing() {
+        let text = "[reticulum]\ndiscover_interfaces = Yes\n";
+        let dir = config_dir(text);
+        let path = dir.path.join("config");
+        let backup = dir.path.join("config.bak");
+        fs::write(&backup, "older\n").unwrap();
+        #[cfg(unix)]
+        let inode = |path: &Path| std::os::unix::fs::MetadataExt::ino(&fs::metadata(path).unwrap());
+        #[cfg(unix)]
+        let before = (inode(&path), inode(&backup));
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        assert_eq!(
+            config
+                .apply(&[Change::Set(Setting::DiscoverInterfaces(true))])
+                .unwrap(),
+            Applied::Unchanged
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(fs::read_to_string(&backup).unwrap(), "older\n");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+        #[cfg(unix)]
+        assert_eq!((inode(&path), inode(&backup)), before);
+    }
+
+    #[test]
+    fn a_backup_that_cannot_be_replaced_leaves_the_file_and_no_staging_copy() {
+        let dir = config_dir(TEMPLATE);
+        let backup = dir.path.join("config.bak");
+        fs::create_dir(&backup).unwrap();
+        fs::write(backup.join("kept"), "kept\n").unwrap();
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        config.apply(&[add("Lan")]).unwrap_err();
+        assert_eq!(
+            fs::read_to_string(dir.path.join("config")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(fs::read_to_string(backup.join("kept")).unwrap(), "kept\n");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_to_a_read_only_file_returns_the_steps_and_writes_nothing() {
+        let text = "[interfaces]\n  # Added by Coyote (managed entry)\n  [[Coyote: Old]]\n    \
+                    type = AutoInterface\n";
+        let dir = config_dir(text);
+        let path = dir.path.join("config");
+        let _restore = crate::testing::RestoreMode::read_only(&path);
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let changes = [
+            add("Lan"),
+            remove("Old"),
+            Change::Set(Setting::AutoconnectDiscoveredInterfaces(2)),
+        ];
+        assert_eq!(
+            config.apply(&changes).unwrap(),
+            Applied::Manual {
+                path: path.clone(),
+                reason: format!("{} is read-only", path.display()),
+                steps: vec![
+                    ManualStep::AddBlock {
+                        text: LAN.to_string()
+                    },
+                    ManualStep::RemoveBlock {
+                        name: "Coyote: Old".to_string()
+                    },
+                    ManualStep::SetKey {
+                        line: "autoconnect_discovered_interfaces = 2".to_string()
+                    },
+                ],
+            }
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
+    #[test]
+    fn apply_refuses_a_file_changed_after_it_was_read() {
+        assert_eq!(
+            lost_update_refusal(),
+            "Your mesh service config at <path> changed after Coyote read it; nothing was \
+             written, try again"
+        );
+
+        let dir = config_dir(TEMPLATE);
+        let path = dir.path.join("config");
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        fs::write(&path, "").unwrap();
+        config.apply(&[add("Lan")]).unwrap_err();
+        assert_eq!(fs::read_to_string(&path).unwrap(), "");
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn apply_through_a_link_writes_the_file_it_points_to() {
+        let real = config_dir(TEMPLATE);
+        let dir = TempDir::new("rns-block-link");
+        let link = dir.path.join("config");
+        std::os::unix::fs::symlink(real.path.join("config"), &link).unwrap();
+
+        let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let expected = config.edited(&[add("Lan")]).unwrap();
+        assert_eq!(
+            config.apply(&[add("Lan")]).unwrap(),
+            Applied::Written {
+                backup: real.path.join("config.bak")
+            }
+        );
+        assert!(
+            fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink()
+        );
+        assert_eq!(
+            fs::read_to_string(real.path.join("config")).unwrap(),
+            expected
+        );
+        assert_eq!(
+            fs::read_to_string(real.path.join("config.bak")).unwrap(),
+            TEMPLATE
+        );
+        assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
+    }
+
     #[test]
     fn refusals_use_the_mesh_glossary() {
         let missing = TempDir::new("rns-block");
@@ -974,6 +2134,25 @@ mod tests {
         fs::create_dir(missing.path.join("config")).unwrap();
         refused.push(refusal_in(&missing, &tcp(DEFAULT_LOCAL_RNSD_PORT), false));
         refused.extend(DOUBTS.iter().map(|(text, _)| refusal(text)));
+        refused.extend([
+            edit_refusal("[interfaces]\n  [[Coyote: Lan]]\n", &[add("Lan")]),
+            edit_refusal("", &[remove("Lan")]),
+            edit_refusal("", &[add("a#b")]),
+            edit_refusal("", &[add("[]")]),
+            edit_refusal("", &[add_with("type", "[x")]),
+            edit_refusal("", &[add_with("type = x", "y")]),
+            read_back_refusal(TEMPLATE),
+            lost_update_refusal(),
+        ]);
+        #[cfg(unix)]
+        {
+            if let Writability::NotWritable { reason } =
+                owner_writability(0, 1, Path::new("config"))
+            {
+                refused.push(reason);
+            }
+            refused.push(backup_link_refusal("x\n"));
+        }
         for text in refused {
             assert!(
                 crate::mesh::vocabulary::retired_terms(&text).is_empty(),
