@@ -3,7 +3,7 @@ use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
 use crate::mesh::idle::plural;
 use crate::mesh::knocks::KnockRecord;
-use crate::mesh::pending::{CorrelationKind, InboundKind, InboundRecord, PendingState};
+use crate::mesh::pending::{InboundKind, InboundRecord};
 use crate::mesh::people::UNNAMED;
 use crate::mesh::shares::GLOB_METACHARACTERS;
 use crate::mesh::trust::{
@@ -1146,13 +1146,7 @@ impl RequestContext {
             .correlations()
             .list()
             .into_iter()
-            .filter(|correlation| {
-                correlation.record.kind == CorrelationKind::Task
-                    && matches!(
-                        correlation.record.state,
-                        PendingState::Open | PendingState::Accepted
-                    )
-            })
+            .filter(|correlation| correlation.record.is_open_task())
             .map(|correlation| {
                 let record = correlation.record;
                 let description = self.describe_question(

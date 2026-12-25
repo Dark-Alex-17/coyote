@@ -159,6 +159,15 @@ const STORE_OPTIONS: StoreOptions = StoreOptions {
     lock_wait: LockWait::Blocking,
 };
 
+impl PendingRecord {
+    /// A task this node sent that is still open or accepted: the only task a cancel may
+    /// name.
+    pub(crate) fn is_open_task(&self) -> bool {
+        self.kind == CorrelationKind::Task
+            && matches!(self.state, PendingState::Open | PendingState::Accepted)
+    }
+}
+
 impl StoreRecord for PendingRecord {
     // Spelled with its path because the schema scan takes every `: Store =` for a
     // literal; this one names the literal above, which the scan does read.
@@ -1285,13 +1294,8 @@ impl Correlations {
     /// Correlation `id` when it is a task this node sent that is still open or accepted:
     /// the only task a cancel may name, sent only to its `peer_destination`.
     pub(crate) fn open_task(&self, id: &str) -> Option<Correlation> {
-        self.get(id).filter(|correlation| {
-            correlation.record.kind == CorrelationKind::Task
-                && matches!(
-                    correlation.record.state,
-                    PendingState::Open | PendingState::Accepted
-                )
-        })
+        self.get(id)
+            .filter(|correlation| correlation.record.is_open_task())
     }
 
     /// Whether any correlation in flight was opened in `thread`, which makes it a thread
@@ -3576,6 +3580,26 @@ mod tests {
 
         correlations.answer("t1", reply_with("t1", Disposition::Answered, None));
         assert!(!correlations.awaits_task_progress_from("t1", &worker));
+    }
+
+    #[test]
+    fn only_a_task_still_open_or_accepted_is_open_for_a_cancel() {
+        let correlations = Correlations::new();
+        let now = SystemTime::now();
+        correlations.open(task("t1", now)).unwrap();
+        correlations
+            .open(record("q1", now, PendingState::Open))
+            .unwrap();
+
+        assert!(correlations.open_task("t1").is_some());
+        assert!(correlations.open_task("q1").is_none());
+        assert!(correlations.open_task("t2").is_none());
+
+        correlations.answer("t1", reply_with("t1", Disposition::Accepted, None));
+        assert!(correlations.open_task("t1").is_some());
+
+        correlations.answer("t1", reply_with("t1", Disposition::Failed, None));
+        assert!(correlations.open_task("t1").is_none());
     }
 
     #[test]
