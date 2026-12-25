@@ -3,6 +3,7 @@
 //! shown at the moment of granting (spec section 3).
 
 use super::constants::{WORK_PROFILE_MAX_CHARS, WORK_PROFILES_MAX};
+use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::trust::{TRUST_TEXT_MAX_CHARS, TrustStore};
 use crate::mesh::{parse_rfc3339, rfc3339_utc};
 
@@ -39,10 +40,6 @@ pub(crate) struct WorkGrant {
 
 impl WorkGrant {
     /// Floors `granted_at` to the second.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until a command grants work")
-    )]
     pub(crate) fn new(
         profiles: ProfileScope,
         overrides: BudgetOverrides,
@@ -179,6 +176,11 @@ impl<'de> Deserialize<'de> for ProfileScope {
                             "a profile name is longer than {WORK_PROFILE_MAX_CHARS} characters"
                         )));
                     }
+                    if name.chars().any(is_control_or_invisible) {
+                        return Err(de::Error::custom(
+                            "a profile name holds a control or invisible character",
+                        ));
+                    }
                     names.push(name);
                 }
                 Ok(ProfileScope::Named(names))
@@ -259,10 +261,6 @@ pub(crate) enum Why {
 
 impl Why {
     /// Owner-facing, shown as "inert: <text>".
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the work grants are listed")
-    )]
     pub(crate) fn text(self) -> &'static str {
         match self {
             Self::WorkOff => "work is turned off here",
@@ -343,10 +341,6 @@ pub(crate) struct GrantWarning {
 }
 
 impl GrantWarning {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until a command grants work")
-    )]
     pub(crate) fn lines(&self) -> Vec<&'static str> {
         let mut lines = vec![WORK_GRANT_WARNING];
         if !self.unsandboxed.is_empty() {
@@ -357,10 +351,6 @@ impl GrantWarning {
 }
 
 /// `profiles` pairs each profile name with whether it is sandboxed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until a command grants work")
-)]
 pub(crate) fn grant_warning(grant: &WorkGrant, profiles: &[(&str, bool)]) -> GrantWarning {
     GrantWarning {
         unsandboxed: profiles
@@ -650,6 +640,20 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("longer than"), "{err}");
+    }
+
+    #[test]
+    fn a_profile_name_with_a_control_or_invisible_character_is_refused_at_load() {
+        for name in ["\"cod\\u0007ing\"", "\"cod\\u200bing\"", "\"cod\\u202eing\""] {
+            let text = format!("granted_at: 2023-11-14T22:13:20Z\nprofiles: [{name}]\n");
+            let err = serde_yaml::from_str::<WorkGrant>(&text)
+                .unwrap_err()
+                .to_string();
+            assert!(
+                err.contains("control or invisible character"),
+                "{name}: {err}"
+            );
+        }
     }
 
     /// A trust list holding `identities`, each with an owner alias, opened as a store.

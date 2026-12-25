@@ -6378,6 +6378,14 @@ mod tests {
                 ),
                 "longer than",
             ),
+            (
+                work_grant(named(&["cod\u{7}ing"]), t_epoch(3_000)),
+                "control or invisible character",
+            ),
+            (
+                work_grant(named(&["cod\u{202e}ing"]), t_epoch(3_000)),
+                "control or invisible character",
+            ),
             (long_label, "label is longer than"),
         ] {
             let err = fx

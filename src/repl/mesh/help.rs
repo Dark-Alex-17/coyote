@@ -192,6 +192,32 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "Where fetched files land, outside your project, until you move them.",
             ),
         ],
+        "work" => &[
+            (
+                "work grant",
+                "Lets a user's sessions send this machine tasks under the profiles it covers, within its limits.",
+            ),
+            (
+                "profile",
+                "A kind of task your worker runs, set in mesh.worker.profiles in config.yaml; a sandboxed one runs inside a sandbox.",
+            ),
+            (
+                "inert",
+                "A grant that cannot take tasks now, such as while work is turned off here; the reason follows.",
+            ),
+            (
+                "concurrency",
+                "How many of a user's tasks run at once; 0 is no limit, and without it the worker's default holds.",
+            ),
+            (
+                "label / note",
+                "Your own words on a grant; they are never sent.",
+            ),
+            (
+                "queued / running",
+                "A task waiting for its turn, or one handed to its run.",
+            ),
+        ],
         "config" => &[
             (
                 "settings",
@@ -227,6 +253,9 @@ fn group_under_the_hood(group: &str) -> &'static str {
         }
         "files" => {
             "Under the hood: share rules live in two files, a global one and one per workspace, which `.mesh files list` names; a fetch runs over a Reticulum link to the destination that shares the file, which checks its trust list first."
+        }
+        "work" => {
+            "Under the hood: a work grant is kept beside the identity it covers in your trust list, mesh/trust.yaml, and the worker (`coyote --worker`) reads it for every task; each task runs in the runs queue, in a run group named after the identity whose limit is the grant's concurrency."
         }
         "config" => {
             "Under the hood: your key is the Reticulum identity under the mesh/ directory, and each session's address is a destination derived from it, so rotating the identity changes every destination."
@@ -285,6 +314,7 @@ mod help_output_tests {
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
+                ".mesh work | Let other users' sessions run tasks on this machine, and see and cancel what is queued",
                 ".mesh config | Show your mesh settings and replace your mesh key",
                 "What the words mean:",
                 "word | meaning",

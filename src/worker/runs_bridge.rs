@@ -9,10 +9,11 @@
 
 use crate::hooks::HookEvent;
 use crate::mesh::request::short;
+use crate::mesh::work::constants::WORK_MAX_CONCURRENT_DEFAULT;
 use crate::mesh::work::isolation::Isolation;
 use crate::runs::actions::{self, ActionReport, OutcomeKind, RunsAction, groups, perform};
 use crate::runs::model::{RunId, RunRecord, RunStatus, RunsSnapshot};
-use crate::runs::paths::RunsPaths;
+pub(crate) use crate::runs::paths::RunsPaths;
 use crate::runs::records::{self, WorkerRunTag};
 use crate::runs::submit::{EnvBase, SubmitRequest};
 use crate::runs::watcher::run_events;
@@ -28,6 +29,20 @@ use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 
 pub(crate) const WORK_GROUP_PREFIX: &str = "work-";
+
+/// The limit a grant's `concurrency: 0` gives its group. The runs queue refuses a group
+/// limit of 0, so no limit is spelled as the largest one a grant could name.
+pub(crate) const UNLIMITED_GROUP_LIMIT: usize = u32::MAX as usize;
+
+/// The group limit a grant's `concurrency` stands for; a re-grant sets it on the
+/// requester's group.
+pub(crate) fn group_limit_for(concurrency: Option<u32>) -> usize {
+    match concurrency {
+        None => WORK_MAX_CONCURRENT_DEFAULT,
+        Some(0) => UNLIMITED_GROUP_LIMIT,
+        Some(limit) => limit as usize,
+    }
+}
 
 /// Worker-owned directories a run's environment points at.
 pub(crate) struct WorkerEnvDirs {
@@ -153,6 +168,34 @@ pub(crate) async fn set_group_limit(
     limit: usize,
 ) -> Result<()> {
     groups::set_group_parallel(paths, &requester_group(identity), limit).await
+}
+
+/// The limit `identity`'s group runs under now; `None` when it has no group.
+pub(crate) async fn requester_group_limit(
+    paths: &RunsPaths,
+    identity: &AddressHash,
+) -> Result<Option<usize>> {
+    let mut limits = requester_group_limits(paths, std::slice::from_ref(identity)).await?;
+    Ok(limits.pop().flatten())
+}
+
+/// The limit each of `identities`' groups runs under now, in the same order and read
+/// from one snapshot; `None` for one with no group.
+pub(crate) async fn requester_group_limits(
+    paths: &RunsPaths,
+    identities: &[AddressHash],
+) -> Result<Vec<Option<usize>>> {
+    let groups = snapshot(paths).await?.groups;
+    Ok(identities
+        .iter()
+        .map(|identity| {
+            let name = requester_group(identity);
+            groups
+                .iter()
+                .find(|group| group.name == name)
+                .map(|group| group.parallel)
+        })
+        .collect())
 }
 
 /// True when the group was removed; one that still holds runs is kept.
@@ -310,12 +353,23 @@ fn read_outcome(session_dir: &Path, task: &WorkerTaskId) -> Option<RunOutcome> {
     RunOutcome::read_from(file.parent()?).ok()
 }
 
+/// A test daemon writes no `daemon.json`, and `connect_or_start` shuts down a daemon of
+/// unknown version that has no active runs, which would end the test process. This
+/// records it as the current version.
+#[cfg(test)]
+pub(super) async fn test_daemon() -> crate::runs::engine::test_daemon::TestDaemon {
+    let daemon = crate::runs::engine::test_daemon::TestDaemon::start().await;
+    let info =
+        serde_json::json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
+    std::fs::write(daemon.paths().daemon_info(), info.to_string()).unwrap();
+    daemon
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
     use crate::mesh::work::isolation::WorkerBoxName;
-    use crate::runs::engine::test_daemon::TestDaemon;
     use crate::runs::model::test_support::record;
     use crate::runs::records::RunMeta;
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
@@ -379,17 +433,6 @@ mod tests {
 
     fn display(path: &Path) -> String {
         path.to_str().unwrap().to_string()
-    }
-
-    /// A test daemon writes no `daemon.json`, and `connect_or_start` shuts down a
-    /// daemon of unknown version that has no active runs, which would end the test
-    /// process. This records it as the current version.
-    async fn test_daemon() -> TestDaemon {
-        let daemon = TestDaemon::start().await;
-        let info =
-            serde_json::json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
-        std::fs::write(daemon.paths().daemon_info(), info.to_string()).unwrap();
-        daemon
     }
 
     /// The requester group is paused so the run stays queued rather than starting the
@@ -637,6 +680,42 @@ mod tests {
         );
         assert!(remove_group_if_empty(paths, &other).await.unwrap());
         assert_eq!(parallel_of(paths, &group).await, None);
+    }
+
+    #[test]
+    fn a_grant_concurrency_maps_to_a_group_limit_the_runs_queue_takes() {
+        assert_eq!(group_limit_for(None), WORK_MAX_CONCURRENT_DEFAULT);
+        assert_eq!(group_limit_for(Some(0)), UNLIMITED_GROUP_LIMIT);
+        assert_eq!(group_limit_for(Some(1)), 1);
+        assert_eq!(group_limit_for(Some(7)), 7);
+        assert_eq!(group_limit_for(Some(u32::MAX)), UNLIMITED_GROUP_LIMIT);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn every_mapped_limit_is_one_the_group_runs_under() {
+        let _config = TestConfigDirGuard::new("worker-bridge-group-limit");
+        let daemon = test_daemon().await;
+        let paths = daemon.paths();
+        let other = AddressHash::new_from_hex_string("fedcba9876543210fedcba9876543210").unwrap();
+        assert_eq!(requester_group_limit(paths, &other).await.unwrap(), None);
+
+        ensure_group(paths, &other, group_limit_for(None))
+            .await
+            .unwrap();
+        assert_eq!(
+            requester_group_limit(paths, &other).await.unwrap(),
+            Some(WORK_MAX_CONCURRENT_DEFAULT)
+        );
+        for concurrency in [Some(0), Some(3)] {
+            set_group_limit(paths, &other, group_limit_for(concurrency))
+                .await
+                .unwrap();
+            assert_eq!(
+                requester_group_limit(paths, &other).await.unwrap(),
+                Some(group_limit_for(concurrency))
+            );
+        }
     }
 
     #[tokio::test]

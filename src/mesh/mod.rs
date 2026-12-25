@@ -70,7 +70,9 @@ mod wire_golden;
 pub(crate) mod wire_path;
 pub(crate) mod work;
 
-pub(crate) use announce::{HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT};
+pub(crate) use announce::{
+    HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT, is_control_or_invisible,
+};
 pub(crate) use format::{
     age_text, decode_hex, hex_lower, human_size, parse_rfc3339, rfc3339_utc, span_text,
 };

@@ -124,6 +124,40 @@ fn parse_mutation_args_reads_flags_anywhere_and_refuses_the_rest() {
 }
 
 #[test]
+fn concurrency_zero_is_a_limit_the_grant_parser_takes() {
+    let args = parse_mutation_args("bob --concurrency 0 --yes", "work", "grant").unwrap();
+    assert_eq!(args.concurrency, Some(0));
+    assert_eq!(args.positional, vec!["bob".to_string()]);
+    assert!(args.yes);
+}
+
+#[test]
+fn optional_positional_takes_one_word_and_refuses_flags_and_a_second() {
+    assert_eq!(optional_positional(None, "work", "queue").unwrap(), None);
+    assert_eq!(
+        optional_positional(Some(" bob "), "work", "queue").unwrap(),
+        Some("bob".to_string())
+    );
+    for (rest, stray) in [
+        ("--yes", "--yes"),
+        ("bob --yes", "--yes"),
+        ("bob carol", "carol"),
+    ] {
+        let err = optional_positional(Some(rest), "work", "queue")
+            .unwrap_err()
+            .to_string();
+        assert_eq!(
+            err,
+            format!(
+                "Unexpected '{stray}'. {}",
+                render_verb_help("work", "queue")
+            ),
+            "{rest}"
+        );
+    }
+}
+
+#[test]
 fn older_than_accepts_days_hours_minutes_only() {
     for (text, secs) in [("30d", 30 * 86_400), ("12h", 12 * 3_600), ("90m", 90 * 60)] {
         let duration = parse_duration_text(text).unwrap();

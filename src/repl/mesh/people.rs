@@ -67,6 +67,9 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
         return Ok(());
     }
     out_path_text(&render_peers(&rows, &namer, now, prefix).render(prefix));
+    if let Some(line) = work_footer(&trust, ctx.app.config.mesh.worker.enabled) {
+        out_text(&line);
+    }
     Ok(())
 }
 
@@ -310,8 +313,13 @@ fn write_name(
 
 /// `.mesh people info <user>`: the user's name and where it comes from, their hash in full,
 /// and every session of theirs you know, each as `<user> / <session>` with its hash, trust
-/// and when it was last heard.
-fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) -> NoticeText {
+/// and when it was last heard, then `work`, the `work:` line.
+fn render_user_detail(
+    runtime: &MeshRuntime,
+    identity: &str,
+    work: String,
+    now: SystemTime,
+) -> NoticeText {
     let namer = runtime.namer();
     let user = namer.user(Some(identity));
     let source = match namer.people().person(identity) {
@@ -356,6 +364,7 @@ fn render_user_detail(runtime: &MeshRuntime, identity: &str, now: SystemTime) ->
                 .frame(format!(" . {destination} . {trust} . {heard}")),
         );
     }
+    lines.push(work.into());
     lines.push(
         "A name a user advertised is their own text; `.mesh people info <user>/<session>` shows one session in full."
             .into(),
@@ -377,7 +386,13 @@ pub(super) async fn info(
     if !token.contains('/')
         && let Ok(PeopleSubject::User(identity)) = people_subject(ctx, &runtime, token)
     {
-        MeshOutput.say(render_user_detail(&runtime, &identity, SystemTime::now()));
+        let work = work_status_line(&runtime, ctx.app.config.mesh.worker.enabled, &identity);
+        MeshOutput.say(render_user_detail(
+            &runtime,
+            &identity,
+            work,
+            SystemTime::now(),
+        ));
         return Ok(());
     }
     let destination = destination_hash(ctx, token)?;
