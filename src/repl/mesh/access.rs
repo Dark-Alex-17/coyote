@@ -1218,7 +1218,7 @@ struct UserTarget<'a> {
 /// hash or prefix of a user; failing those, a session's address, which names that
 /// session's user (returned with the session's destination so the confirmation can say
 /// so). A whole hash is a user unless only a session is known by it.
-fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<String>)> {
+pub(super) fn user_target(ctx: &RequestContext, token: &str) -> Result<(String, Option<String>)> {
     let as_user = identity_hash(ctx, token);
     if let Ok(identity) = &as_user {
         let known_user = known_hashes(ctx, HashKind::Identity)

@@ -61,6 +61,9 @@ mod mesh_path {
     pub(super) const FILES_REFUSE: (&str, &str) = ("files", "refuse");
     pub(super) const FILES_REQUEST: (&str, &str) = ("files", "request");
     pub(super) const FILES_FETCH: (&str, &str) = ("files", "fetch");
+    pub(super) const WORK_GRANT: (&str, &str) = ("work", "grant");
+    pub(super) const WORK_REVOKE: (&str, &str) = ("work", "revoke");
+    pub(super) const WORK_QUEUE: (&str, &str) = ("work", "queue");
     pub(super) const CONFIG_ROTATE_IDENTITY: (&str, &str) = ("config", "rotate-identity");
 
     #[cfg(test)]
@@ -94,6 +97,9 @@ mod mesh_path {
         FILES_REFUSE,
         FILES_REQUEST,
         FILES_FETCH,
+        WORK_GRANT,
+        WORK_REVOKE,
+        WORK_QUEUE,
         CONFIG_ROTATE_IDENTITY,
     ];
 }
@@ -958,6 +964,9 @@ impl RequestContext {
             }
             (mesh_path::FILES_FETCH, [_, ..]) => self.mesh_completion_fetch(rest),
             (mesh_path::FILES_REQUEST, [_, ..]) => self.mesh_completion_request(rest),
+            (mesh_path::WORK_GRANT | mesh_path::WORK_REVOKE | mesh_path::WORK_QUEUE, [_]) => {
+                self.mesh_completion_trusted_identities()
+            }
             (mesh_path::MESSAGING_INBOX, [_, ..]) => mesh_completion_inbox(rest),
             (mesh_path::ENVOY_MEMORY, [_]) => map_completion_values(vec!["forget "]),
             (mesh_path::ENVOY_MEMORY, ["forget", forget @ ..]) if !forget.is_empty() => {

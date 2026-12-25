@@ -8,6 +8,7 @@ mod help;
 mod messaging;
 mod output;
 mod people;
+mod work;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -19,6 +20,7 @@ pub(crate) use output::*;
 pub(crate) use people::*;
 
 use args::*;
+use work::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
 use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
@@ -168,6 +170,12 @@ enum Verb {
     FilesRefuse,
     FilesRequest,
     FilesFetch,
+    WorkGrant,
+    WorkRevoke,
+    WorkGrants,
+    WorkProfiles,
+    WorkQueue,
+    WorkCancel,
     ConfigShow,
     ConfigRotateIdentity,
 }
@@ -193,6 +201,10 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
         name: "files",
         summary: "Share files, decide requests for them and fetch other sessions' files",
+    },
+    GroupSpec {
+        name: "work",
+        summary: "Let other users' sessions run tasks on this machine, and see and cancel what is queued",
     },
     GroupSpec {
         name: "config",
@@ -635,6 +647,87 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
+        group: "work",
+        verb: "grant",
+        id: Verb::WorkGrant,
+        usage: ".mesh work grant <user> [--profiles a,b|--all-profiles] [--concurrency N] [--max-queued N] [--max-tokens-per-day N] [--max-cost-usd-per-day X] [--run-timeout-secs N] [--label \"text\"] [--note \"text\"] [--yes]",
+        flags: &[
+            "--profiles",
+            "--all-profiles",
+            "--concurrency",
+            "--max-queued",
+            "--max-tokens-per-day",
+            "--max-cost-usd-per-day",
+            "--run-timeout-secs",
+            "--label",
+            "--note",
+            "--yes",
+        ],
+        refused_flags: &[],
+        summary: "Let a user's sessions run tasks on this machine under your worker profiles; run it again to change the grant",
+        note: Some(
+            "It shows what the grant lets them do and asks first; a grant covers every profile unless `--profiles` names some. `--concurrency 0` lets any number of their tasks run at once.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "revoke",
+        id: Verb::WorkRevoke,
+        usage: ".mesh work revoke <user> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
+        summary: "Take back a user's work grant",
+        note: Some(
+            "Their sessions can no longer send this machine tasks; `.mesh work grant` gives one again.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "grants",
+        id: Verb::WorkGrants,
+        usage: ".mesh work grants",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the work grants you gave, with their profiles, limits and labels",
+        note: Some(
+            "A grant that cannot take tasks now says why after `inert:`. Labels and notes are yours alone and never sent.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "profiles",
+        id: Verb::WorkProfiles,
+        usage: ".mesh work profiles",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the worker profiles: sandboxed or not, their params, the default and what the card shows",
+        note: Some(
+            "The card column is what a session you granted work sees of each profile. Profiles change in mesh.worker.profiles in config.yaml.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "queue",
+        id: Verb::WorkQueue,
+        usage: ".mesh work queue [<user>]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "List the tasks queued and running on this machine, from every user or one",
+        note: Some(
+            "Each row shows the task id, who sent it, its profile, its state and its run id; `.mesh work cancel <task id>` cancels one.",
+        ),
+    },
+    VerbSpec {
+        group: "work",
+        verb: "cancel",
+        id: Verb::WorkCancel,
+        usage: ".mesh work cancel <task id> [--yes]",
+        flags: &["--yes"],
+        refused_flags: &[],
+        summary: "Cancel a queued or running task on this machine",
+        note: Some("The worker stops it and the session that sent it hears it was cancelled."),
+    },
+    VerbSpec {
         group: "config",
         verb: "show",
         id: Verb::ConfigShow,
@@ -791,6 +884,12 @@ async fn run_verb(
         Verb::FilesRefuse => refuse(ctx, rest).await,
         Verb::FilesRequest => request(ctx, &abort_signal, rest).await,
         Verb::FilesFetch => fetch(ctx, &abort_signal, rest).await,
+        Verb::WorkGrant => work_grant(ctx, rest).await,
+        Verb::WorkRevoke => work_revoke(ctx, rest),
+        Verb::WorkGrants => work_grants(ctx, rest),
+        Verb::WorkProfiles => work_profiles(ctx, rest),
+        Verb::WorkQueue => work_queue(ctx, rest).await,
+        Verb::WorkCancel => work_cancel(ctx, rest),
         Verb::ConfigShow => {
             parse_args(rest, &[], "config", "show")?;
             show_config(ctx);
@@ -5224,7 +5323,7 @@ mod tests {
             use super::*;
 
             /// Every flag `parse_mutation_args` knows how to read.
-            const KNOWN_FLAGS: [&str; 19] = [
+            const KNOWN_FLAGS: [&str; 27] = [
                 "--yes",
                 "--dry-run",
                 "--stale",
@@ -5244,11 +5343,19 @@ mod tests {
                 "--silent",
                 "--prefix",
                 "--next",
+                "--profiles",
+                "--all-profiles",
+                "--concurrency",
+                "--max-queued",
+                "--max-tokens-per-day",
+                "--max-cost-usd-per-day",
+                "--run-timeout-secs",
+                "--label",
             ];
 
             /// The verbs read through `parse_mutation_args` and every flag each accepts,
             /// refused-with-teaching ones included.
-            const ACCEPTED: [(&str, &str, &[&str]); 14] = [
+            const ACCEPTED: [(&str, &str, &[&str]); 17] = [
                 (
                     "messaging",
                     "inbox",
@@ -5310,6 +5417,24 @@ mod tests {
                     "grant",
                     &["--standing", "--for", "--global", "--workspace"],
                 ),
+                (
+                    "work",
+                    "grant",
+                    &[
+                        "--profiles",
+                        "--all-profiles",
+                        "--concurrency",
+                        "--max-queued",
+                        "--max-tokens-per-day",
+                        "--max-cost-usd-per-day",
+                        "--run-timeout-secs",
+                        "--label",
+                        "--note",
+                        "--yes",
+                    ],
+                ),
+                ("work", "revoke", &["--yes"]),
+                ("work", "cancel", &["--yes"]),
             ];
 
             /// `files grant` reads its flags after the request id.
@@ -5324,9 +5449,11 @@ mod tests {
             fn with_value(flag: &str) -> String {
                 match flag {
                     "--older-than" | "--for" => format!("{flag} 30m"),
-                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next" => {
-                        format!("{flag} x")
-                    }
+                    "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
+                    | "--profiles" | "--label" => format!("{flag} x"),
+                    "--concurrency" | "--max-queued" | "--max-tokens-per-day"
+                    | "--run-timeout-secs" => format!("{flag} 1"),
+                    "--max-cost-usd-per-day" => format!("{flag} 1.5"),
                     _ => flag.to_string(),
                 }
             }
@@ -5558,6 +5685,128 @@ mod tests {
                 run_async(run(&mut ctx, ".mesh access revoke session --yes --dry-run"))
                     .expect("with no target the usage is printed instead");
                 assert!(!stdout_lines().is_empty());
+            }
+        }
+
+        mod work_verbs {
+            use super::*;
+
+            #[test]
+            #[serial]
+            fn every_work_verb_is_refused_while_the_mesh_is_off() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                for line in [
+                    ".mesh work grant bob",
+                    ".mesh work grant bob --concurrency 2 --yes",
+                    ".mesh work revoke bob --yes",
+                    ".mesh work grants",
+                    ".mesh work profiles",
+                    ".mesh work queue",
+                    ".mesh work queue bob",
+                    ".mesh work cancel t0001abc --yes",
+                ] {
+                    assert_eq!(err_of(&mut ctx, line), MESH_OFF, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
+            }
+
+            #[test]
+            #[serial]
+            fn a_malformed_work_argument_is_a_usage_error_naming_the_fix() {
+                let _capture = capture::install();
+                let _script = prompt_script::install(&[]);
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                let grant = render_verb_help("work", "grant");
+                let cases = [
+                    (
+                        ".mesh work grant bob --concurrency -1".to_string(),
+                        format!(
+                            "`--concurrency` takes a whole number, 0 for no limit; '-1' is not one. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --concurrency many".to_string(),
+                        format!(
+                            "`--concurrency` takes a whole number, 0 for no limit; 'many' is not one. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --max-cost-usd-per-day -2".to_string(),
+                        format!(
+                            "`--max-cost-usd-per-day` takes an amount of US dollars, such as 2.50; '-2' is not one. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --profiles ,".to_string(),
+                        format!(
+                            "`--profiles` takes at least one profile name, such as `--profiles coding,review`; `--all-profiles` covers them all. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --profiles \"\"".to_string(),
+                        format!(
+                            "`--profiles` takes at least one profile name, such as `--profiles coding,review`; `--all-profiles` covers them all. {grant}"
+                        ),
+                    ),
+                    (
+                        ".mesh work grant bob --profiles coding --all-profiles".to_string(),
+                        format!("Pass `--profiles` or `--all-profiles`, not both. {grant}"),
+                    ),
+                    (
+                        ".mesh work grant bob --concurrency".to_string(),
+                        format!("'--concurrency' needs a value. {grant}"),
+                    ),
+                    (
+                        ".mesh work grant".to_string(),
+                        format!("Name the user to grant work to. {grant}"),
+                    ),
+                    (
+                        ".mesh work grant --yes".to_string(),
+                        format!("Name the user to grant work to. {grant}"),
+                    ),
+                    (
+                        ".mesh work revoke --yes".to_string(),
+                        format!(
+                            "Name the user whose work grant to take back. {}",
+                            render_verb_help("work", "revoke")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel".to_string(),
+                        format!(
+                            "Name the task to cancel by its id; `.mesh work queue` lists them. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel \"\" --yes".to_string(),
+                        format!(
+                            "Name the task to cancel by its id; `.mesh work queue` lists them. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work cancel t\u{7}x".to_string(),
+                        format!(
+                            "'t\\u{{7}}x' is not a task id: it holds a control character; `.mesh work queue` lists the ids. {}",
+                            render_verb_help("work", "cancel")
+                        ),
+                    ),
+                    (
+                        ".mesh work grants extra".to_string(),
+                        format!("Unexpected 'extra'. {}", render_verb_help("work", "grants")),
+                    ),
+                    (
+                        ".mesh work queue bob carol".to_string(),
+                        format!("Unexpected 'carol'. {}", render_verb_help("work", "queue")),
+                    ),
+                ];
+                for (line, expected) in cases {
+                    assert_eq!(err_of(&mut ctx, &line), expected, "{line}");
+                }
+                assert!(stdout_lines().is_empty(), "{:?}", stdout_lines());
             }
         }
 
@@ -7305,15 +7554,15 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "c0423e7e8f17eba51e36c5b39d41702701eccc5fed9e16aa062d317d7664562f",
             ),
             (
                 "--help",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "c0423e7e8f17eba51e36c5b39d41702701eccc5fed9e16aa062d317d7664562f",
             ),
             (
                 "help",
-                "2bcc397dec7faab2ebf0819b984211c77f6d9f843fa4ad6c064c7618e150739c",
+                "c0423e7e8f17eba51e36c5b39d41702701eccc5fed9e16aa062d317d7664562f",
             ),
             (
                 "people",
@@ -7394,6 +7643,22 @@ mod tests {
             (
                 "help files",
                 "7399ac3d1532f8d57755d0e62e36199291aa1e6ab1f4a67a61edd5a971f3cd94",
+            ),
+            (
+                "work",
+                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+            ),
+            (
+                "work help",
+                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+            ),
+            (
+                "work --help",
+                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
+            ),
+            (
+                "help work",
+                "363bcade9fd6e7c60bd0e2eab7566485462e76ce848bcc2d931280eebab5890b",
             ),
             (
                 "config",
@@ -7554,6 +7819,30 @@ mod tests {
             (
                 "files fetch --help",
                 "731ab7f9a2a9c1b7a4bace521dd87d5ca7089d7db89d8b89ef0cda972c5f2286",
+            ),
+            (
+                "work grant --help",
+                "ec85cc1dd5a65499023c5a8bb2c93fd0ef7e85153498e187e9e5c176cb9a2244",
+            ),
+            (
+                "work revoke --help",
+                "412885d738f9a34128f4d3a890bd872e19c63d68914fd9d42d4401f4aa50466d",
+            ),
+            (
+                "work grants --help",
+                "68fbf493b39d3dcfae5a1e6aa1e37999ebfeb02f82f3913ad9f36f55b712ec86",
+            ),
+            (
+                "work profiles --help",
+                "b204c9886bbb539b9831e576dd265cc818d4208a102d3956f6cb7c6063ddc422",
+            ),
+            (
+                "work queue --help",
+                "b30560d5593c07422d864660b55ba555491926abcfcf8ac90e9a003f2f48b391",
+            ),
+            (
+                "work cancel --help",
+                "d0a441623767d761e75f73d86010373f1934347f5080d4f2031584d2ac6360d2",
             ),
             (
                 "config show --help",

@@ -220,7 +220,7 @@ impl TurnBracket {
     }
 }
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 85]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -317,6 +317,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mesh files",
             "Share files, decide requests for them and fetch other sessions' files",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh work",
+            "Let other users' sessions run tasks on this machine, and see and cancel what is queued",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -10307,8 +10312,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_84_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 84);
+    fn repl_commands_has_85_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 85);
     }
 
     #[test]
@@ -10337,7 +10342,7 @@ local_hello() {\n\
             .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))
             .map(|cmd| (cmd.name.to_string(), cmd.description))
             .collect();
-        assert_eq!(rows.len(), 12);
+        assert_eq!(rows.len(), 13);
         assert_eq!(rows, expected);
     }
 

@@ -3,6 +3,7 @@ use super::file::{DelegationGrant, DelegationKind, TrustFile};
 use super::names::namer_of;
 use super::steering::known_on_disk;
 use super::{TrustStore, check_text, normalize_hash, valid_hash};
+use crate::mesh::announce::is_control_or_invisible;
 use crate::mesh::work::constants::{WORK_PROFILE_MAX_CHARS, WORK_PROFILES_MAX};
 use crate::mesh::work::grant::{ProfileScope, WorkGrant};
 
@@ -22,10 +23,6 @@ impl TrustStore {
     /// Grants `identity_hash` work, replacing a work grant it already holds and keeping
     /// its grants of any other kind. Refused for an identity the list on disk does not
     /// know, for a blocked one, and for a grant the list would refuse to load.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until a command grants work")
-    )]
     pub(crate) fn set_work_grant(&self, identity_hash: &str, grant: WorkGrant) -> Result<()> {
         let identity = valid_hash("identity", identity_hash)?;
         check_grant(&grant)?;
@@ -53,10 +50,6 @@ impl TrustStore {
     }
 
     /// Takes back the work grant alone. Refused when there is none to take back.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until a command takes work grants back")
-    )]
     pub(crate) fn remove_work_grant(&self, identity_hash: &str) -> Result<()> {
         let identity = valid_hash("identity", identity_hash)?;
         let mut state = self.writing()?;
@@ -132,6 +125,15 @@ fn check_grant(grant: &WorkGrant) -> Result<()> {
     {
         bail!(
             "The profile name '{name}' is longer than {WORK_PROFILE_MAX_CHARS} characters. Nothing was changed."
+        );
+    }
+    if let Some(name) = names
+        .iter()
+        .find(|name| name.chars().any(is_control_or_invisible))
+    {
+        bail!(
+            "The profile name '{}' holds a control or invisible character. Nothing was changed.",
+            name.escape_debug()
         );
     }
     Ok(())

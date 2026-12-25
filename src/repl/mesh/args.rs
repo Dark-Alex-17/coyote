@@ -1,4 +1,6 @@
 use super::*;
+use crate::mesh::work::grant::UsdAmount;
+use std::str::FromStr;
 
 #[derive(Debug)]
 pub(super) struct AttachArgs {
@@ -286,6 +288,14 @@ pub(super) struct MutationArgs {
     pub(super) silent: bool,
     pub(super) prefix: Option<String>,
     pub(super) next: Option<String>,
+    pub(super) profiles: Option<Vec<String>>,
+    pub(super) all_profiles: bool,
+    pub(super) concurrency: Option<u32>,
+    pub(super) max_queued: Option<u32>,
+    pub(super) max_tokens_per_day: Option<u64>,
+    pub(super) max_cost_usd_per_day: Option<UsdAmount>,
+    pub(super) run_timeout_secs: Option<u64>,
+    pub(super) label: Option<String>,
 }
 
 /// The trust verbs take one hash and valued flags, so every token is parsed and a flag may
@@ -336,10 +346,77 @@ pub(super) fn parse_mutation_args(rest: &str, group: &str, verb: &str) -> Result
             "--silent" => args.silent = true,
             "--prefix" => args.prefix = Some(value()?),
             "--next" => args.next = Some(value()?),
+            "--profiles" => args.profiles = Some(profile_names(&value()?, group, verb)?),
+            "--all-profiles" => args.all_profiles = true,
+            "--concurrency" => {
+                let takes = "a whole number, 0 for no limit";
+                args.concurrency = Some(whole_number(&value()?, &token, takes, group, verb)?);
+            }
+            "--max-queued" => {
+                let takes = "a whole number";
+                args.max_queued = Some(whole_number(&value()?, &token, takes, group, verb)?);
+            }
+            "--max-tokens-per-day" => {
+                let takes = "a whole number";
+                args.max_tokens_per_day =
+                    Some(whole_number(&value()?, &token, takes, group, verb)?);
+            }
+            "--max-cost-usd-per-day" => {
+                args.max_cost_usd_per_day = Some(dollars(&value()?, group, verb)?);
+            }
+            "--run-timeout-secs" => {
+                let takes = "a whole number of seconds";
+                args.run_timeout_secs = Some(whole_number(&value()?, &token, takes, group, verb)?);
+            }
+            "--label" => args.label = Some(value()?),
             _ => return Err(unexpected(&token, group, verb)),
         }
     }
     Ok(args)
+}
+
+fn whole_number<T: FromStr>(
+    text: &str,
+    flag: &str,
+    takes: &str,
+    group: &str,
+    verb: &str,
+) -> Result<T> {
+    text.parse().map_err(|_| {
+        anyhow!(
+            "`{flag}` takes {takes}; '{text}' is not one. {}",
+            render_verb_help(group, verb)
+        )
+    })
+}
+
+fn dollars(text: &str, group: &str, verb: &str) -> Result<UsdAmount> {
+    text.parse()
+        .ok()
+        .and_then(UsdAmount::new)
+        .ok_or_else(|| {
+            anyhow!(
+                "`--max-cost-usd-per-day` takes an amount of US dollars, such as 2.50; '{text}' is not one. {}",
+                render_verb_help(group, verb)
+            )
+        })
+}
+
+/// The comma-separated names `--profiles` takes, refused when none is named.
+fn profile_names(text: &str, group: &str, verb: &str) -> Result<Vec<String>> {
+    let names: Vec<String> = text
+        .split(',')
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect();
+    if names.is_empty() {
+        bail!(
+            "`--profiles` takes at least one profile name, such as `--profiles coding,review`; `--all-profiles` covers them all. {}",
+            render_verb_help(group, verb)
+        );
+    }
+    Ok(names)
 }
 
 /// Whitespace-separated tokens, a double-quoted run being one token with its quotes

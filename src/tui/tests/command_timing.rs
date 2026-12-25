@@ -277,6 +277,13 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         ".mesh files refuse r1",
         ".mesh files request ab12cd34 docs/a.md",
         ".mesh files fetch ab12cd34 docs/a.md",
+        ".mesh work grant ab12cd34 --profiles review --yes",
+        ".mesh work revoke ab12cd34 --yes",
+        ".mesh work grants",
+        ".mesh work profiles",
+        ".mesh work queue",
+        ".mesh work queue ab12cd34",
+        ".mesh work cancel t0001abc --yes",
         ".mesh config",
         ".mesh config show",
     ] {
@@ -346,6 +353,12 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("files", "refuse"),
     ("files", "request"),
     ("files", "fetch"),
+    ("work", "grant"),
+    ("work", "revoke"),
+    ("work", "grants"),
+    ("work", "profiles"),
+    ("work", "queue"),
+    ("work", "cancel"),
     ("config", "show"),
 ];
 
