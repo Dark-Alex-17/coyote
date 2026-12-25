@@ -31,6 +31,15 @@ set -euo pipefail
 # peer then types. The tape fails when the peer never joins or never sends,
 # when its mock got a request, or when that rnsd ignored SIGTERM or left a
 # process behind.
+# The peer starts once the filmed session draws "Joined the mesh as ". The
+# TUI moves the cursor over the space between words, so the peer never sees
+# that text there: a TUI tape names one word drawn after its join, such as
+# "Joined", in the peer's optional "start_after", and its trigger is one word
+# too.
+# The mesh block of the config is written here, so a mesh tape cannot set
+# mesh keys in the scenario's "config"; its optional "mesh" string holds
+# them instead, as YAML lines that go under mesh: as they stand, such as
+# "steering:\n  enabled: true\n".
 #
 # Each tape runs against a scripted model (mock_llm.py replaying
 # scenarios/<tape>.json) with HOME set to a fresh /tmp/demo, the config dir at
@@ -102,6 +111,12 @@ usage() {
   echo "peer's \"session\" name, the \"trigger\" text the filmed session must show, and"
   echo "the \"send\" line the peer types then, such as"
   echo "  .mesh messaging send <filmed session> --yes \"<text>\""
+  echo "The peer starts once the filmed session shows \"Joined the mesh as \", or the"
+  echo "peer's optional \"start_after\" text. The TUI draws each word apart, so a TUI"
+  echo "tape sets \"start_after\" to one word, such as \"Joined\", and its trigger"
+  echo "is one word too."
+  echo "An optional \"mesh\" string in the scenario holds more YAML lines for the"
+  echo "mesh: block, such as \"steering:\\n  enabled: true\\n\"."
   echo "Start the filmed session with --session, and have the tape wait for what"
   echo "the peer's message causes."
   echo
@@ -457,13 +472,14 @@ EOF
   die "rnsd for $name never listened on ports $rnsd_port and $control"
 }
 
-# Gives the demo config the mesh block for the tape's rnsd and a peer client
-# for the hidden peer's mock model on port $2.
+# Gives the demo config the mesh block for the tape's rnsd, with the lines of
+# scenario $3's "mesh" string under it, and a peer client for the hidden
+# peer's mock model on port $2.
 write_mesh_config() {
-  local dir="$1" peer_port="$2"
-  env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$peer_port" "$rnsd_port" << 'EOF'
-import sys
-path, peer_port, rnsd_port = sys.argv[1:]
+  local dir="$1" peer_port="$2" scenario="$3"
+  env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$peer_port" "$rnsd_port" "$scenario" << 'EOF'
+import json, sys
+path, peer_port, rnsd_port, scenario = sys.argv[1:]
 peer = f"""  - type: openai-compatible
     name: peer
     api_base: 'http://127.0.0.1:{peer_port}/v1'
@@ -478,6 +494,11 @@ mesh = f"""mesh:
   rnsd:
     port: {rnsd_port}
 """
+with open(scenario, encoding="utf-8") as f:
+    extra = json.load(f).get("mesh", "")
+if not isinstance(extra, str):
+    sys.exit(f"{scenario}: \"mesh\" must be a string of YAML lines")
+mesh += "".join(f"  {line}\n" for line in extra.splitlines())
 with open(path, encoding="utf-8") as f:
     text = f.read()
 if "\nclients:\n" not in text or "\nmesh:" in text:
@@ -487,9 +508,12 @@ with open(path, "w", encoding="utf-8") as f:
 EOF
 }
 
-# Prints the "peer" object's $2 from scenario $1.
+# Prints the "peer" object's $2 from scenario $1, or $3 when given and the
+# object has no $2.
 peer_setting() {
-  python3 -c 'import json, sys; print(json.load(open(sys.argv[1]))["peer"][sys.argv[2]])' "$1" "$2" \
+  python3 -c 'import json, sys
+peer = json.load(open(sys.argv[1]))["peer"]
+print(peer.get(sys.argv[2], sys.argv[3]) if sys.argv[3:] else peer[sys.argv[2]])' "$@" \
     || die "${1##*/} has no peer.$2"
 }
 
@@ -497,14 +521,15 @@ peer_setting() {
 # session has. It runs under the launcher's pinned env with the peer client's
 # model.
 start_peer() {
-  local meta="$demo/.demo" scenario="$here/scenarios/$1.json" session trigger send
+  local meta="$demo/.demo" scenario="$here/scenarios/$1.json" session trigger send start_after
   session="$(peer_setting "$scenario" session)"
   trigger="$(peer_setting "$scenario" trigger)"
   send="$(peer_setting "$scenario" send)"
+  start_after="$(peer_setting "$scenario" start_after "Joined the mesh as ")"
   peer_args="$binary --repl --session $session --model peer:demo-model"
   (cd "$demo/work" && exec env -i PATH="$PATH" HOME="$demo" python3 "$here/mesh_peer.py" \
     --log "$meta/peer.log" --status "$meta/peer.status" --watch "$meta/screen.log" \
-    --start-after "Joined the mesh as " --joined "Joined the mesh as " --prompt "$session) " \
+    --start-after "$start_after" --joined "Joined the mesh as " --prompt "$session) " \
     --trigger "$trigger" --send "$send" --sent "Sent " -- \
     env -i PATH="$(pinned_path git sqlite3 python3 jq)" HOME="$demo" TERM=xterm-256color \
     LANG=en_US.UTF-8 LC_ALL=en_US.UTF-8 TZ=UTC SHELL=/bin/bash EDITOR=vi VISUAL=vi \
@@ -1010,7 +1035,7 @@ record() {
     mkdir -p "$meta/peer"
     printf '{"replies": []}\n' > "$meta/peer/scenario.json"
     start_mock "$meta/peer" "$meta/peer/scenario.json" "the peer of $name"
-    write_mesh_config "$conf" "$(cat "$meta/peer/port")"
+    write_mesh_config "$conf" "$(cat "$meta/peer/port")" "$here/scenarios/$name.json"
   fi
   fixtures "$name"
   cat "$here/settings.tape" "$here/tapes/$name.tape" > "$meta/run.tape"

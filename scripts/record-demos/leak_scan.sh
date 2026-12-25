@@ -23,12 +23,21 @@ secret_values() {
 # Prints the text of the raw terminal output in $1. Cursor moves become line
 # breaks so text from different places on screen is not run together, and
 # colour changes are dropped so a word drawn in two colours stays whole.
+# A move to the row the last move went to becomes a space instead: the TUI
+# steps over the blank cells between words that way, and its lines would
+# otherwise lose the text the mesh id allowances below are anchored on.
 screen_text() {
   python3 - "$1" << 'EOF'
 import re, sys
 data = open(sys.argv[1], "rb").read().decode("utf-8", "replace")
 data = re.sub(r"\x1b\[[0-9;?]*m", "", data)
-data = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "\n", data)
+row = None
+def moved(match):
+    global row
+    last, place = row, re.fullmatch(r"\x1b\[(\d+);\d+H", match.group(0))
+    row = place and place.group(1)
+    return " " if row and row == last else "\n"
+data = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", moved, data)
 data = re.sub(r"\x1b\][^\x07\x1b]*(\x07|\x1b\\)?", "", data)
 data = re.sub(r"\x1b[()][0-9A-Za-z]|\x1b.", "", data)
 sys.stdout.write(data)
@@ -102,8 +111,29 @@ dump_leaks() {
 # show, which are random message ids and not keys: 32 lower-case hex digits
 # right after `.mesh envoy answer `, `.mesh envoy dismiss ` or the ` . id `
 # of a `.mesh envoy questions` entry, and not followed by more of a key.
+# The user IDs and session addresses the steering tapes show after `user ID `,
+# `session address ` or `.mesh steering revoke user ` go the same way: they
+# are the public hashes of the demo HOME's throwaway identity, made fresh for
+# each tape. So does that user ID as the TUI offers it for completion, right
+# before ` this node . `, and the steer handles steer_handles_dropped takes out.
 message_ids_dropped() {
-  sed -E 's/(\.mesh envoy (answer|dismiss) | \. id )[0-9a-f]{32}([^A-Za-z0-9_-]|$)/\1\3/g' "$1"
+  sed -E \
+    -e 's/(\.mesh envoy (answer|dismiss) | \. id |user ID |session address |\.mesh steering revoke user )[0-9a-f]{32}([^A-Za-z0-9_-]|$)/\1\3/g' \
+    -e 's/(^|[^A-Za-z0-9_-])[0-9a-f]{32}( this node \. )/\1\2/g' \
+    "$1" | steer_handles_dropped
+}
+
+# Prints stdin without the steer handles the steering tapes show the model
+# passing to mesh__answer_steer: `steer:`, the sender's two hashes and the
+# message id in unpadded base64url, 43 characters, joined by colons and not
+# followed by more of a key. A handle is longer than a REPL row, so the text
+# dump of the screen cuts it in two: the whole text is read in so a row break
+# right after the start of a handle can be joined up first, and only a handle
+# that is exact once joined is taken out.
+steer_handles_dropped() {
+  sed -E -e ':a' -e '$!N' -e '$!ba' \
+    -e 's/((^|[^A-Za-z0-9_-])steer:[A-Za-z0-9_:-]*) *\n([A-Za-z0-9_:-])/\1\3/g' \
+    -e 's/(^|[^A-Za-z0-9_-])steer:[0-9a-f]{32}:[0-9a-f]{32}:[A-Za-z0-9_-]{43}([^A-Za-z0-9_-]|$)/\1steer:\2/g'
 }
 
 # True when dump $1 shows $3 as is or squashed dump $2 shows it with all

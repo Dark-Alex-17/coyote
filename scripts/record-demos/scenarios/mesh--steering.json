@@ -1,0 +1,20 @@
+{
+  "note": "planner grants its own user steering and turns autonomous turns on, so the hidden reviewer session of that user may steer it. reviewer then proposes a change: planner's envoy is the model here and escalates it with user__input, which files it as a steer. The idle TUI starts a turn for the steer, and the scripted working model answers it with mesh__answer_steer, passing on the handle it was handed. The TUI draws each word apart, so the peer watches for single words.",
+  "config": "save_session: false\n",
+  "mesh": "steering:\n  enabled: true\n",
+  "peer": {
+    "session": "reviewer",
+    "start_after": "Joined",
+    "trigger": "Autonomous",
+    "send": ".mesh messaging send planner --yes \"Can I switch the parser tests to the shared fixtures? It touches tests/parse.rs.\""
+  },
+  "replies": [
+    {"match": "switch the parser tests",
+     "tool_calls": [{"name": "user__input", "arguments": {"question": "Switch the parser tests to the shared fixtures?"}}]},
+    {"match": "mesh__answer_steer",
+     "capture": "steer:[0-9a-f]{32}:[0-9a-f]{32}:[A-Za-z0-9_-]+",
+     "tool_calls": [{"name": "mesh__answer_steer", "arguments": {"steer": "{captured}", "answer": "Yes, go ahead. The shared fixtures cover every case in tests/parse.rs."}}]},
+    {"match_tool": "replied",
+     "text": "I told reviewer to go ahead with the shared fixtures."}
+  ]
+}
