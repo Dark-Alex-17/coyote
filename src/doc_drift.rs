@@ -3100,6 +3100,16 @@ fn every_worker_key_carries_the_code_default_on_every_repo_surface() {
         &expected,
     );
     report("repo worker entries that differ from the code", &hits);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Configuration.md";
+    default_hits(
+        &mut hits,
+        label,
+        &keyed_defaults(&wiki_page(&wiki, label), "worker."),
+        &expected,
+    );
+    report("wiki worker rows that differ from the code", &hits);
 }
 
 #[test]
