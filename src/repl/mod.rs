@@ -291,6 +291,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 86]> = LazyLock::new(|| {
             AssertState::pass(),
         ),
         ReplCommand::new(
+            ".mesh doctor",
+            "Check this session's mesh, or what stands between you and one session",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
             ".mesh help",
             "List the mesh commands by group",
             AssertState::pass(),

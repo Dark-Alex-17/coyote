@@ -36,6 +36,7 @@ mod mesh_path {
     pub(super) const OFF: (&str, &str) = ("", "off");
     pub(super) const STATUS: (&str, &str) = ("", "status");
     pub(super) const SESSION: (&str, &str) = ("", "session");
+    pub(super) const DOCTOR: (&str, &str) = ("", "doctor");
     pub(super) const PEOPLE_NAME: (&str, &str) = ("people", "name");
     pub(super) const PEOPLE_INFO: (&str, &str) = ("people", "info");
     pub(super) const PEOPLE_STATUS: (&str, &str) = ("people", "status");
@@ -70,6 +71,7 @@ mod mesh_path {
         OFF,
         STATUS,
         SESSION,
+        DOCTOR,
         PEOPLE_NAME,
         PEOPLE_INFO,
         PEOPLE_STATUS,
@@ -954,7 +956,7 @@ impl RequestContext {
                 | mesh_path::FILES_LIST,
                 [_, ..],
             ) => self.mesh_completion_share_verb(verb, rest),
-            (mesh_path::PEOPLE_INFO, [_]) => {
+            (mesh_path::PEOPLE_INFO | mesh_path::DOCTOR, [_]) => {
                 self.mesh_completion_destinations(DestinationFilter::HeardOrKnocked)
             }
             (mesh_path::PEOPLE_NAME, [_]) => {
@@ -2534,6 +2536,19 @@ mod tests {
             let offered = fixture.complete(&[verb, ""]);
             assert!(offered.is_empty(), "{verb}: {offered:?}");
         }
+        fixture.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repl_complete_mesh_doctor_offers_the_sessions_people_info_does() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-doctor").await;
+        let info = fixture.complete(&["people", "info", ""]);
+        assert!(!info.is_empty(), "the fixture has sessions to offer");
+        assert_eq!(fixture.complete(&["doctor", ""]), info);
+        assert!(fixture.complete(&["doctor", "x", ""]).is_empty());
         fixture.stop().await;
     }
 
