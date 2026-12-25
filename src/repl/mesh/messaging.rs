@@ -1136,7 +1136,7 @@ pub(super) async fn message(
 
 /// Whether a `.mesh messaging send` line leaves `<who>` off: it is empty, carries only
 /// the send's flags, or its text opens with a quote. Any other first word is the target,
-/// as it always was, and a flag that would be refused is left for that path to refuse.
+/// and a flag that would be refused is left for the parse to refuse.
 fn send_target_missing(rest: &str) -> bool {
     let (_, rest) = take_flag(rest, "--yes");
     if !(rest.is_empty() || rest.starts_with('"') || rest.starts_with("--")) {
