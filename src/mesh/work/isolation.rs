@@ -80,10 +80,6 @@ impl WorkSessionKey {
         &self.0
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the sessions index names sessions")
-    )]
     pub(crate) fn session_name(&self) -> String {
         format!("w-{}", self.0)
     }
@@ -93,10 +89,6 @@ impl WorkSessionKey {
         WorkerBoxName(format!("{WORKER_BOX_PREFIX}{}", self.0))
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker places local state")
-    )]
     pub(crate) fn state_dir(&self, cache_dir: &Path) -> PathBuf {
         mesh_cache_dir(cache_dir).join("work-state").join(&self.0)
     }
