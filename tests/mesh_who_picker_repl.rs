@@ -523,3 +523,121 @@ fn no_candidates_or_mesh_off_prints_the_usage() {
         exit_clean(&mut session);
     }
 }
+
+/// Spec-first (owner ruling b): trust offers users not trusted for every session;
+/// revoke offers users trusted for every session and sessions with their own grant.
+/// After `trust user`, the user leaves trust's user list and joins revoke's, while
+/// the session (covered by the user grant, no grant of its own) is no revoke
+/// candidate. With nothing trusted, a bare revoke prints the usage.
+#[test]
+fn trusted_user_moves_from_trust_to_revoke_and_session_has_no_own_grant() {
+    let probe = new_probe("trust-user", true);
+    let ada = Peer::new();
+    plant_peers(&probe, &[&ada]);
+    let mut session = start(&probe, true);
+
+    let none = expect_step(&mut session, ".mesh access revoke\r", End::Prompt);
+    assert!(
+        none.contains("Usage: .mesh access revoke"),
+        "nothing is trusted yet: {none}"
+    );
+
+    let users = expect_step(&mut session, ".mesh access trust user --yes\r", End::Menu);
+    assert!(!users.contains(ONE_SESSION), "{users}");
+    assert!(users.contains(ada.short_user()), "{users}");
+    let done = expect_step(&mut session, "\r", End::Prompt);
+    assert!(done.contains("Trusted"), "{done}");
+    assert!(
+        trust_list(&probe).contains(&ada.user),
+        "{}",
+        trust_list(&probe)
+    );
+
+    let again = expect_step(&mut session, ".mesh access trust user\r", End::Prompt);
+    assert!(
+        again.contains("Usage: .mesh access trust"),
+        "a user trusted for every session is no trust candidate: {again}"
+    );
+
+    let revoke = expect_step(&mut session, ".mesh access revoke user\r", End::Menu);
+    assert!(revoke.contains(ada.short_user()), "{revoke}");
+    expect_step(&mut session, ESC, End::Prompt);
+    assert!(trust_list(&probe).contains(&ada.user), "Esc revoked");
+
+    let sessions = expect_step(&mut session, ".mesh access revoke session\r", End::Prompt);
+    assert!(
+        sessions.contains("Usage: .mesh access revoke"),
+        "the session has no grant of its own: {sessions}"
+    );
+
+    exit_clean(&mut session);
+}
+
+/// Spec-first (owner ruling b): block offers sessions not blocked; unblock offers
+/// blocked sessions; ask offers sessions not blocked. Blocking the one session through
+/// the picker empties block-session and ask, and fills unblock-session.
+#[test]
+fn blocked_session_leaves_block_and_ask_and_joins_unblock() {
+    let probe = new_probe("block-session", true);
+    let ada = Peer::new();
+    plant_peers(&probe, &[&ada]);
+    let mut session = start(&probe, true);
+
+    let menu = expect_step(&mut session, ".mesh access block --yes\r", End::Menu);
+    assert!(
+        menu.contains(ONE_SESSION) && menu.contains(A_USER),
+        "{menu}"
+    );
+    let sessions = expect_step(&mut session, "\r", End::Menu);
+    assert!(sessions.contains(ada.short_session()), "{sessions}");
+    let done = expect_step(&mut session, "\r", End::Prompt);
+    assert!(done.contains("Blocked"), "{done}");
+    assert!(
+        trust_list(&probe).contains(&ada.session),
+        "{}",
+        trust_list(&probe)
+    );
+
+    let again = expect_step(&mut session, ".mesh access block session\r", End::Prompt);
+    assert!(
+        again.contains("Usage: .mesh access block"),
+        "a blocked session is no block candidate: {again}"
+    );
+    let ask = expect_step(&mut session, ".mesh access ask\r", End::Prompt);
+    assert!(
+        ask.contains("Usage: .mesh access ask"),
+        "a blocked session is no ask candidate: {ask}"
+    );
+
+    let unblock = expect_step(&mut session, ".mesh access unblock session\r", End::Menu);
+    assert!(!unblock.contains(ONE_SESSION), "{unblock}");
+    assert!(unblock.contains(ada.short_session()), "{unblock}");
+    expect_step(&mut session, ESC, End::Prompt);
+    assert!(trust_list(&probe).contains(&ada.session), "Esc unblocked");
+
+    exit_clean(&mut session);
+}
+
+/// Spec-first (owner ruling b): info lists sessions seen, then users known.
+#[test]
+fn bare_info_lists_sessions_then_users() {
+    let probe = new_probe("info-order", true);
+    let ada = Peer::new();
+    plant_peers(&probe, &[&ada]);
+    let mut session = start(&probe, true);
+
+    expect_step(&mut session, ".mesh access trust user --yes\r", End::Menu);
+    expect_step(&mut session, "\r", End::Prompt);
+
+    let info = expect_step(&mut session, ".mesh people info\r", End::Menu);
+    let menu = &info[info.rfind("Show which").unwrap_or(0)..];
+    let at_session = menu.find(&format!("{} / {}", ada.short_user(), ada.short_session()));
+    let at_user = menu.find(&format!("({})", ada.short_user()));
+    assert!(
+        matches!((at_session, at_user), (Some(s), Some(u)) if s < u),
+        "the session, then the user: {menu}"
+    );
+    expect_step(&mut session, ESC, End::Prompt);
+
+    exit_clean(&mut session);
+}
