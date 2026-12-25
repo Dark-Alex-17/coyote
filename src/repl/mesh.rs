@@ -73,13 +73,15 @@ use crate::mesh::shares::{
     WriteScope, case_folding_hint, is_broad_pattern, is_canonical_peer, protected_segment,
     quoted_share_write, refused_at_load, shown_refusal, validate_override, validate_pattern,
 };
+#[cfg(test)]
+use crate::mesh::trust::KeyChange;
 use crate::mesh::trust::{
     BindingConflict, Decision, Forgotten, IdentityStanding, LiveMesh, Rule, SELF_TRUST_LABEL,
     SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions, TrustOutcome,
     TrustRecord, TrustStore, Verdict, same_hash, trust_label,
 };
-#[cfg(test)]
-use crate::mesh::trust::{KeyChange, decode_name_hash, parse_hash};
+#[cfg(all(test, unix))]
+use crate::mesh::trust::{decode_name_hash, parse_hash};
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
     AddressName, AlreadyClosed, AskPolicy, AskRefusal, DialAdvice, DialFailure, FetchReport,
