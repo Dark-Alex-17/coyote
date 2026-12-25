@@ -31,7 +31,6 @@ use super::run::{core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAnswer, PromptRequest};
-use crate::repl::mesh::Verb;
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
@@ -678,26 +677,24 @@ impl State {
         }
     }
 
-    /// What `spec` does: its core as the one kind of job a mesh action runs,
-    /// else the form a send writes its text in, else its command line,
-    /// asked about first when it cannot be undone and its core does not ask
-    /// itself.
+    /// What `spec` does: the dialog it opens, else its core as the one kind
+    /// of job a mesh action runs, else its command line, asked about first
+    /// when it cannot be undone and its core does not ask itself.
     fn run(&mut self, spec: &'static ActionSpec, cx: &PopupCx) -> PopupOutcome {
         let key = self.selected_key();
         let Some(data) = &self.view else {
             return PopupOutcome::None;
         };
         let target = data.target(key.as_ref());
+        if let Some(open) = spec.opens {
+            let open = open(&target);
+            self.show_modal(open, cx);
+            return PopupOutcome::None;
+        }
         let command = (spec.command)(&target);
         let outcome = if let Some(core) = (spec.job)(&target) {
             self.run_line = command.as_deref().map(command_line);
             PopupOutcome::Run(core_job(core))
-        } else if spec.verb == Some(Verb::MessagingSend) {
-            // A send has no core until its text is written, so a send
-            // action with no job of its own opens the compose dialog.
-            let open = dialogs::compose::open(&target);
-            self.show_modal(open, cx);
-            return PopupOutcome::None;
         } else if let Some(line) = &command {
             PopupOutcome::Leave(line.clone())
         } else {
@@ -1293,6 +1290,7 @@ mod tests {
         label: "run",
         applies: |_, _| Ok(()),
         command: |_| Some(".mesh status".to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|_| {
                 Box::pin(async {
@@ -1313,6 +1311,7 @@ mod tests {
         label: "leave",
         applies: |_, _| Ok(()),
         command: |_| Some(".mesh off".to_string()),
+        opens: None,
         job: |_| None,
         danger: true,
         core_confirms: false,
@@ -1585,6 +1584,7 @@ mod tests {
             _ => Err("nothing new here"),
         },
         command: |_| Some(".mesh messaging inbox".to_string()),
+        opens: None,
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -1611,6 +1611,7 @@ mod tests {
         label: "forget",
         applies: |_, _| Ok(()),
         command: |_| Some(".mesh access forget ab12cd34".to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|_| {
                 Box::pin(async {

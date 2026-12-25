@@ -78,6 +78,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "sync",
         applies: |_, _| Ok(()),
         command: |_| Some(SYNC.to_string()),
+        opens: None,
         job: |_| {
             Some(Box::new(|cx| {
                 Box::pin(async move { sync_core(&cx, Consent::Yes).await })
@@ -92,6 +93,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "mark read",
         applies: |target, _| unread(target),
         command: |_| Some(INBOX.to_string()),
+        opens: None,
         job: |_| Some(read_mark()),
         danger: false,
         core_confirms: false,
@@ -102,6 +104,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "clear",
         applies: anything_shown,
         command: |_| Some(CLEAR.to_string()),
+        opens: None,
         job: |_| Some(Box::new(|cx| Box::pin(async move { clear(&cx).await }))),
         danger: true,
         core_confirms: true,
@@ -112,6 +115,7 @@ static ACTIONS: &[ActionSpec] = &[
         label: "new",
         applies: |_, _| Ok(()),
         command: |target| Some(send_line(target)),
+        opens: Some(compose::open),
         job: |_| None,
         danger: false,
         core_confirms: false,
@@ -1114,10 +1118,7 @@ mod tests {
     fn every_action_key_runs_its_core_without_the_areas_question() {
         let keys: Vec<&str> = actions().iter().map(|spec| spec.key).collect();
         assert_eq!(keys, ["s", "m", "x", "n"]);
-        for spec in actions()
-            .iter()
-            .filter(|spec| spec.verb != Some(Verb::MessagingSend))
-        {
+        for spec in actions().iter().filter(|spec| spec.opens.is_none()) {
             let mut state = loaded(fixtures::view());
             select(&mut state, &envoy_replied());
             let key = spec.key.chars().next().unwrap();

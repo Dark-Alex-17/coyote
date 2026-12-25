@@ -1,5 +1,6 @@
 //! The actions a mesh row offers, declared as static tables by the tabs and dialogs.
 
+use super::dialogs::OpenModal;
 use super::tree::RowKey;
 use super::view::MeshView;
 use crate::repl::mesh::Verb;
@@ -21,6 +22,7 @@ pub(crate) struct Target<'a> {
 pub(crate) struct ActionSpec {
     /// The `.mesh` verb the action runs; `None` for an action only the
     /// screen offers.
+    #[expect(dead_code, reason = "TASK-1825: the coverage test reads it")]
     pub(crate) verb: Option<Verb>,
     pub(crate) key: &'static str,
     pub(crate) label: &'static str,
@@ -28,6 +30,9 @@ pub(crate) struct ActionSpec {
     pub(crate) applies: fn(&Target<'_>, &PopupCx) -> Result<(), &'static str>,
     /// The command line the action stands for, as the user would type it.
     pub(crate) command: fn(&Target<'_>) -> Option<String>,
+    /// The dialog the action opens instead of running a job; the area
+    /// checks it before `job`.
+    pub(crate) opens: Option<fn(&Target<'_>) -> OpenModal>,
     /// The core the action runs; the area wraps it with `run::core_job`, so
     /// no table builds a job of another kind.
     pub(crate) job: fn(&Target<'_>) -> Option<CoreJob>,
@@ -64,6 +69,7 @@ mod tests {
             label: "send",
             applies: |_, _| Ok(()),
             command: |_| Some(".mesh status".to_string()),
+            opens: None,
             job: |_| None,
             danger: false,
             core_confirms: false,
@@ -80,6 +86,7 @@ mod tests {
                 }
             },
             command: |_| Some(".mesh access revoke ab12cd34".to_string()),
+            opens: None,
             job: |_| None,
             danger: true,
             core_confirms: false,
@@ -96,6 +103,7 @@ mod tests {
                 }
             },
             command: |_| None,
+            opens: None,
             job: |_| None,
             danger: false,
             core_confirms: false,

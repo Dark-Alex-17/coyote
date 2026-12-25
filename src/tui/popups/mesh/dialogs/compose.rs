@@ -334,14 +334,16 @@ fn send(destination: String, text: String) -> CoreJob {
 /// Sends as `.mesh messaging send` does: its pre-flight, then its question
 /// asked through the area, then its core.
 async fn send_message(cx: &CoreCx<'_>, destination: &str, text: &str) -> Result<CoreOutcome> {
-    let Some((confirm, message)) = prepare_message(cx, destination, text).await? else {
+    let Some((confirm, mut message)) =
+        prepare_message(cx, destination, destination, text, |_| Ok(None)).await?
+    else {
         return Ok(CoreOutcome {
             text: "".into(),
             warnings: Vec::new(),
         });
     };
     confirmed(cx, confirm, move |consent| async move {
-        message_core(cx, message.to_send(), consent).await
+        message_core(cx, message.take_send(), consent).await
     })
     .await
 }
@@ -586,7 +588,7 @@ mod tests {
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::repl::mesh::message_confirm;
     use crate::tui::keys::{OverlayKind, PopupPane};
-    use crate::tui::popups::PopupKey;
+    use crate::tui::popups::{PopupKey, RunResult};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::utils::create_abort_signal;
@@ -813,18 +815,29 @@ mod tests {
 
     #[test]
     fn letters_the_area_takes_as_keys_are_typed_into_the_form() {
-        let mut harness = message_form_open(120, 36);
-        press_text(&mut harness, "jkq?");
-        assert!(harness.app.top_popup().is_some());
-        assert!(!matches!(
-            harness.app.overlay_kind(),
-            Some(OverlayKind::Help)
-        ));
-        let state = state_of(&mut harness);
-        assert_eq!(
-            form(state).value(MESSAGE),
-            Some(Value::Text("jkq?".to_string()))
-        );
+        for send in [true, false] {
+            let mut harness = message_form_open(120, 36);
+            assert_eq!(state_of(&mut harness).pane(), PopupPane::Form);
+            press_text(&mut harness, "jkq?");
+            assert!(harness.app.top_popup().is_some());
+            assert!(!matches!(
+                harness.app.overlay_kind(),
+                Some(OverlayKind::Help)
+            ));
+            let state = state_of(&mut harness);
+            assert_eq!(
+                form(state).value(MESSAGE),
+                Some(Value::Text("jkq?".to_string()))
+            );
+            if send {
+                let outcome = state.on_key(PopupKey::Text(ctrl_s()), &CX);
+                assert!(matches!(outcome, PopupOutcome::Run(_)));
+            } else {
+                press(&mut harness, KeyCode::Esc);
+                assert!(state_of(&mut harness).modal.is_none());
+                assert!(harness.app.top_popup().is_some());
+            }
+        }
     }
 
     #[test]
@@ -909,7 +922,13 @@ mod tests {
     }
 
     #[test]
-    fn a_yes_to_the_send_closes_the_form_and_a_no_keeps_it() {
+    fn a_question_over_the_form_keeps_its_message_until_answered() {
+        fn message(open: Option<&OpenModal>) -> Option<Value> {
+            match open.map(|open| &open.body) {
+                Some(Body::Form(dialog)) => dialog.state.value(MESSAGE),
+                _ => None,
+            }
+        }
         for (keys, answer, open) in [
             (
                 &[KeyCode::Up, KeyCode::Enter][..],
@@ -919,11 +938,29 @@ mod tests {
             (&[KeyCode::Enter][..], PromptAnswer::Confirmed(false), true),
         ] {
             let (mut harness, answers) = send_confirm(120, 36);
+            let typed = message(state_of(&mut harness).under.as_deref());
+            assert!(
+                matches!(&typed, Some(Value::Text(text)) if text.contains("flaky test")),
+                "{typed:?}"
+            );
             for &key in keys {
                 press(&mut harness, key);
             }
             assert_eq!(answers.try_recv(), Ok(answer));
-            assert_eq!(state_of(&mut harness).modal.is_some(), open);
+            let state = state_of(&mut harness);
+            assert!(state.under.is_none());
+            if open {
+                assert_eq!(message(state.modal.as_deref()), typed);
+            } else {
+                assert!(state.modal.is_none());
+                state.on_result(RunResult {
+                    output: "Sent 3f9a1c2e to ephemeris (Maki).".to_string(),
+                    error: None,
+                    cancelled: false,
+                });
+                let screen = harness.draw();
+                assert!(screen.contains("Sent 3f9a1c2e to ephemeris"), "{screen}");
+            }
         }
     }
 
