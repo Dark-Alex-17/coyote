@@ -11,6 +11,7 @@
 //! included when they do not exist yet, and every file it writes is `0o600`; a directory
 //! that already existed, that same `inbox_dir` or the cache dir, keeps the mode it had.
 
+use crate::mesh::shares::DEFAULT_LIST_WALK_BOUND;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{canonical_hash, canonicalize, hex_lower, mesh_cache_dir};
 use crate::utils::fs::create_private_dir_all;
@@ -81,6 +82,14 @@ pub(crate) struct StagedFile {
     pub(crate) modified: Option<SystemTime>,
 }
 
+/// What a bounded walk of the inbox read, sorted by peer directory then path.
+#[derive(Debug, Default)]
+pub(crate) struct StagedFiles {
+    pub(crate) files: Vec<StagedFile>,
+    /// The walk stopped at its bound, so `files` holds only what it read before.
+    pub(crate) truncated: bool,
+}
+
 impl InboxStaging {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
@@ -104,27 +113,48 @@ impl InboxStaging {
     /// Every regular file staged under the root, sorted by peer directory then path,
     /// read without writing anything. A link is neither followed nor listed, a root that
     /// is itself a link is refused, and a root not created yet holds nothing. The temp
-    /// file a write holds for a moment is left out.
-    pub(crate) fn staged_files(&self) -> io::Result<Vec<StagedFile>> {
+    /// file a write holds for a moment is left out. The walk stops after
+    /// `DEFAULT_LIST_WALK_BOUND` directory entries, as the purge's walk does.
+    pub(crate) fn staged_files(&self) -> io::Result<StagedFiles> {
+        self.staged_files_within(DEFAULT_LIST_WALK_BOUND)
+    }
+
+    fn staged_files_within(&self, bound: usize) -> io::Result<StagedFiles> {
         match fs::symlink_metadata(&self.root) {
             Ok(meta) if meta.file_type().is_symlink() => {
                 return Err(io::Error::other("the inbox root is a link"));
             }
             Ok(_) => {}
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                return Ok(StagedFiles::default());
+            }
             Err(err) => return Err(err),
         }
-        let mut files = Vec::new();
+        let mut staged = StagedFiles::default();
+        let mut visited = 0;
+        let mut peers = Vec::new();
         for peer in fs::read_dir(&self.root)? {
-            let peer = peer?;
-            if !peer.file_type()?.is_dir() {
-                continue;
+            if visited == bound {
+                staged.truncated = true;
+                return Ok(staged);
             }
+            visited += 1;
+            let peer = peer?;
+            if peer.file_type()?.is_dir() {
+                peers.push(peer);
+            }
+        }
+        'walk: for peer in peers {
             let peer_dir = peer.file_name().to_string_lossy().into_owned();
             let top = peer.path();
             let mut pending = vec![top.clone()];
             while let Some(dir) = pending.pop() {
                 for entry in fs::read_dir(&dir)? {
+                    if visited == bound {
+                        staged.truncated = true;
+                        break 'walk;
+                    }
+                    visited += 1;
                     let entry = entry?;
                     let kind = entry.file_type()?;
                     if kind.is_dir() {
@@ -142,7 +172,7 @@ impl InboxStaging {
                         .components()
                         .map(|part| part.as_os_str().to_string_lossy().into_owned())
                         .collect();
-                    files.push(StagedFile {
+                    staged.files.push(StagedFile {
                         peer_dir: peer_dir.clone(),
                         path: relative.join("/"),
                         size: meta.len(),
@@ -151,8 +181,10 @@ impl InboxStaging {
                 }
             }
         }
-        files.sort_by(|a, b| (&a.peer_dir, &a.path).cmp(&(&b.peer_dir, &b.path)));
-        Ok(files)
+        staged
+            .files
+            .sort_by(|a, b| (&a.peer_dir, &a.path).cmp(&(&b.peer_dir, &b.path)));
+        Ok(staged)
     }
 
     /// A file already at the target with the same `sha256` is reused without a write; one
@@ -1303,7 +1335,7 @@ mod tests {
         fs::write(inbox.root.join(DEST32).join(".tmp-0001"), "partial").unwrap();
         fs::write(inbox.root.join("stray.txt"), "not under a peer").unwrap();
 
-        let files = inbox.staged_files().unwrap();
+        let files = inbox.staged_files().unwrap().files;
 
         let listed: Vec<(&str, &str, u64)> = files
             .iter()
@@ -1325,7 +1357,7 @@ mod tests {
         let tmp = TempDir::new("inbox-staged-missing");
         let inbox = staging(&tmp);
 
-        assert!(inbox.staged_files().unwrap().is_empty());
+        assert!(inbox.staged_files().unwrap().files.is_empty());
         assert!(!inbox.root.exists(), "listing writes nothing");
     }
 
@@ -1353,10 +1385,35 @@ mod tests {
         let paths: Vec<String> = inbox
             .staged_files()
             .unwrap()
+            .files
             .into_iter()
             .map(|file| file.path)
             .collect();
 
         assert_eq!(paths, ["kept.txt"]);
+    }
+
+    #[test]
+    fn staged_files_stop_at_the_bound_and_say_so() {
+        let tmp = TempDir::new("inbox-staged-bound");
+        let inbox = staging(&tmp);
+        let peer_dir = inbox.root.join(DEST32);
+        fs::create_dir_all(&peer_dir).unwrap();
+        let names = ["a.txt", "b.txt", "c.txt", "d.txt"];
+        for name in names {
+            fs::write(peer_dir.join(name), name).unwrap();
+        }
+
+        let cut = inbox.staged_files_within(3).unwrap();
+        assert!(cut.truncated);
+        let read: Vec<&str> = cut.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(read.len(), 2, "the peer directory and two files: {read:?}");
+        assert!(read.is_sorted(), "{read:?}");
+        assert!(read.iter().all(|path| names.contains(path)), "{read:?}");
+
+        let whole = inbox.staged_files_within(5).unwrap();
+        assert!(!whole.truncated);
+        let read: Vec<&str> = whole.files.iter().map(|file| file.path.as_str()).collect();
+        assert_eq!(read, names);
     }
 }

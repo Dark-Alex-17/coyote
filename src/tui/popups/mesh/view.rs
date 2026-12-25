@@ -113,6 +113,9 @@ pub(crate) struct MeshView {
     pub(crate) shares: Shares,
     /// The files fetched from other sessions, by session then path.
     pub(crate) downloaded: Vec<Downloaded>,
+    /// The read of the download folder stopped at its bound, so `downloaded`
+    /// holds only part of what is there.
+    pub(crate) downloaded_partial: bool,
 }
 
 impl MeshView {
@@ -579,7 +582,7 @@ fn on_view(
         .map(|entry| sent_of(entry, now))
         .collect();
     let shares = read_shares(slot, config, &people);
-    let downloaded = read_downloaded(runtime, now);
+    let (downloaded, downloaded_partial) = read_downloaded(runtime, now);
     Ok(MeshView {
         on: true,
         me,
@@ -589,6 +592,7 @@ fn on_view(
         sent,
         shares,
         downloaded,
+        downloaded_partial,
     })
 }
 
@@ -886,15 +890,18 @@ fn share_with(hash: String, people: &[Person]) -> ShareWith {
     ShareWith::Unknown(hash)
 }
 
-/// What the download folder holds; nothing when it cannot be read.
-fn read_downloaded(runtime: &MeshRuntime, now: SystemTime) -> Vec<Downloaded> {
-    let Ok(files) = runtime.inbox_staging().staged_files() else {
-        return Vec::new();
+/// What the download folder holds and whether the read stopped short of the
+/// end; nothing when it cannot be read.
+fn read_downloaded(runtime: &MeshRuntime, now: SystemTime) -> (Vec<Downloaded>, bool) {
+    let Ok(staged) = runtime.inbox_staging().staged_files() else {
+        return (Vec::new(), false);
     };
-    files
+    let files = staged
+        .files
         .into_iter()
         .map(|file| downloaded_of(file, now))
-        .collect()
+        .collect();
+    (files, staged.truncated)
 }
 
 /// `now` stands in for a modified time the filesystem does not keep.

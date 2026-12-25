@@ -78,6 +78,8 @@ const NOTHING_DOWNLOADED: &str = "nothing is downloaded";
 const NOT_DOWNLOADED: &str = "highlight a downloaded file";
 const DOWNLOAD_FOLDER_NOTE: &str =
     "A file you fetch lands in this session's download folder, never your working tree.";
+const PARTIAL_NOTE: &str =
+    "The folder is too large to list whole; P still removes everything in it.";
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     &[]
@@ -298,7 +300,7 @@ fn downloaded_detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Optio
         .field("Changed", ago(file.modified, target.now))
         .field("Here", "in this session's download folder");
     let details = Section::collapsible(FILE_DETAILS).field("Saved as", printable(file.id.as_str()));
-    let pane = DetailPane::new(format!("{FILE} {}", printable(&file.path)))
+    let mut pane = DetailPane::new(format!("{FILE} {}", printable(&file.path)))
         .ruled()
         .title_style(tone(Tone::Kind).add_modifier(Modifier::BOLD))
         .status(Span::styled("downloaded", tone(Tone::Faded)))
@@ -310,6 +312,9 @@ fn downloaded_detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Optio
             "P removes everything downloaded into this session's folder, after asking.",
             tone,
         ));
+    if target.view.downloaded_partial {
+        pane = pane.section(note(Section::new(""), PARTIAL_NOTE, tone));
+    }
     Some(pane)
 }
 
@@ -592,6 +597,24 @@ mod tests {
         let session = session("ephemeris");
         let target = target(&view, &session);
         assert!(downloaded_detail(&target, &|_| Style::new()).is_none());
+    }
+
+    #[test]
+    fn a_downloaded_pane_says_when_the_list_is_partial() {
+        let says_partial = |view: &MeshView| {
+            let mut pane = pane_of(view, &notes(), &DOWNLOADED);
+            let buf = draw(&mut pane, Rect::new(0, 0, 160, 30));
+            (0..buf.area.height).any(|y| {
+                let row: String = (0..buf.area.width).map(|x| buf[(x, y)].symbol()).collect();
+                row.contains(PARTIAL_NOTE)
+            })
+        };
+        assert!(!says_partial(&downloaded_view()));
+        let partial = fixtures::view_with(|view| {
+            fixtures::with_downloads(view);
+            view.downloaded_partial = true;
+        });
+        assert!(says_partial(&partial));
     }
 
     #[test]
