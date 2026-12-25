@@ -18,6 +18,7 @@ use crate::utils::fs::create_private_dir_all;
 use sha2::{Digest, Sha256};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use std::{fmt, fs, io};
 
 pub(crate) fn inbox_root(cache_dir: &Path, instance_id: &str) -> PathBuf {
@@ -68,6 +69,18 @@ pub(crate) struct InboxStaging {
     root: PathBuf,
 }
 
+/// A file `stage` left under the inbox root.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct StagedFile {
+    /// The directory it sits under, named for the session it came from.
+    pub(crate) peer_dir: String,
+    /// Its path under that directory, `/`-separated.
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    /// `None` where the filesystem keeps no modified time.
+    pub(crate) modified: Option<SystemTime>,
+}
+
 impl InboxStaging {
     pub(crate) fn new(root: PathBuf) -> Self {
         Self { root }
@@ -86,6 +99,60 @@ impl InboxStaging {
 
     pub(crate) fn root(&self) -> &Path {
         &self.root
+    }
+
+    /// Every regular file staged under the root, sorted by peer directory then path,
+    /// read without writing anything. A link is neither followed nor listed, a root that
+    /// is itself a link is refused, and a root not created yet holds nothing. The temp
+    /// file a write holds for a moment is left out.
+    pub(crate) fn staged_files(&self) -> io::Result<Vec<StagedFile>> {
+        match fs::symlink_metadata(&self.root) {
+            Ok(meta) if meta.file_type().is_symlink() => {
+                return Err(io::Error::other("the inbox root is a link"));
+            }
+            Ok(_) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => return Err(err),
+        }
+        let mut files = Vec::new();
+        for peer in fs::read_dir(&self.root)? {
+            let peer = peer?;
+            if !peer.file_type()?.is_dir() {
+                continue;
+            }
+            let peer_dir = peer.file_name().to_string_lossy().into_owned();
+            let top = peer.path();
+            let mut pending = vec![top.clone()];
+            while let Some(dir) = pending.pop() {
+                for entry in fs::read_dir(&dir)? {
+                    let entry = entry?;
+                    let kind = entry.file_type()?;
+                    if kind.is_dir() {
+                        pending.push(entry.path());
+                        continue;
+                    }
+                    if !kind.is_file() || entry.file_name().to_string_lossy().starts_with(".tmp-") {
+                        continue;
+                    }
+                    let meta = entry.metadata()?;
+                    let path = entry.path();
+                    let relative: Vec<String> = path
+                        .strip_prefix(&top)
+                        .expect("the walk only visits entries under the directory it started in")
+                        .components()
+                        .map(|part| part.as_os_str().to_string_lossy().into_owned())
+                        .collect();
+                    files.push(StagedFile {
+                        peer_dir: peer_dir.clone(),
+                        path: relative.join("/"),
+                        size: meta.len(),
+                        modified: meta.modified().ok(),
+                    });
+                }
+            }
+        }
+        files.sort_by(|a, b| (&a.peer_dir, &a.path).cmp(&(&b.peer_dir, &b.path)));
+        Ok(files)
     }
 
     /// A file already at the target with the same `sha256` is reused without a write; one
@@ -1219,5 +1286,77 @@ mod tests {
             !tmp.path.join("cache-unused").exists(),
             "the cache dir is not consulted when an override is set"
         );
+    }
+
+    #[test]
+    fn staged_files_lists_every_file_under_each_peer_directory_sorted() {
+        let tmp = TempDir::new("inbox-staged-files");
+        let inbox = staging(&tmp);
+        for (rel, bytes) in [("docs/sub/b.md", &b"bb"[..]), ("a.txt", b"a")] {
+            inbox
+                .stage(PEER, &WirePath::parse(rel).unwrap(), &digest(bytes), bytes)
+                .unwrap();
+        }
+        let other = "0123456789abcdef0123456789abcdef";
+        fs::create_dir_all(inbox.root.join(other)).unwrap();
+        fs::write(inbox.root.join(other).join("c.md"), "ccc").unwrap();
+        fs::write(inbox.root.join(DEST32).join(".tmp-0001"), "partial").unwrap();
+        fs::write(inbox.root.join("stray.txt"), "not under a peer").unwrap();
+
+        let files = inbox.staged_files().unwrap();
+
+        let listed: Vec<(&str, &str, u64)> = files
+            .iter()
+            .map(|file| (file.peer_dir.as_str(), file.path.as_str(), file.size))
+            .collect();
+        assert_eq!(
+            listed,
+            [
+                (other, "c.md", 3),
+                (DEST32, "a.txt", 1),
+                (DEST32, "docs/sub/b.md", 2),
+            ]
+        );
+        assert!(files.iter().all(|file| file.modified.is_some()));
+    }
+
+    #[test]
+    fn staged_files_of_a_root_not_created_yet_is_empty() {
+        let tmp = TempDir::new("inbox-staged-missing");
+        let inbox = staging(&tmp);
+
+        assert!(inbox.staged_files().unwrap().is_empty());
+        assert!(!inbox.root.exists(), "listing writes nothing");
+    }
+
+    #[test]
+    fn staged_files_never_follows_a_link() {
+        let tmp = TempDir::new("inbox-staged-links");
+        let inbox = staging(&tmp);
+        let outside = tmp.path.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::write(outside.join("secret.txt"), "secret").unwrap();
+        let peer_dir = inbox.root.join(DEST32);
+        fs::create_dir_all(&peer_dir).unwrap();
+        fs::write(peer_dir.join("kept.txt"), "kept").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            symlink(&outside, peer_dir.join("dir-link")).unwrap();
+            symlink(outside.join("secret.txt"), peer_dir.join("file-link")).unwrap();
+            symlink(&outside, inbox.root.join("peer-link")).unwrap();
+            let linked_root = tmp.path.join("linked-root");
+            symlink(&inbox.root, &linked_root).unwrap();
+            assert!(InboxStaging::new(linked_root).staged_files().is_err());
+        }
+
+        let paths: Vec<String> = inbox
+            .staged_files()
+            .unwrap()
+            .into_iter()
+            .map(|file| file.path)
+            .collect();
+
+        assert_eq!(paths, ["kept.txt"]);
     }
 }

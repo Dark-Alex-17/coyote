@@ -3,6 +3,8 @@
 use crate::config::mesh_config::{MeshBrief, MeshConfig, mesh_settings_rows};
 use crate::config::{AppConfig, AppState};
 use crate::mesh::card::{CardSource, STATE_IDLE, STATE_WORKING, StatusCard, StatusHandler};
+pub(crate) use crate::mesh::human_size;
+use crate::mesh::inbox::StagedFile;
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
 pub(crate) use crate::mesh::pending::SentBy;
@@ -34,6 +36,11 @@ pub(crate) struct SessionId(String);
 /// A peer message, by the id it carries.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub(crate) struct MessageId(String);
+
+/// A downloaded file, by where it sits in the download folder:
+/// `<session's destination hash>/<path>`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(crate) struct DownloadId(String);
 
 impl UserId {
     pub(crate) fn new(hash: &str) -> Self {
@@ -73,6 +80,16 @@ impl MessageId {
     }
 }
 
+impl DownloadId {
+    pub(crate) fn new(path: &str) -> Self {
+        Self(path.to_string())
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
 /// What a request is filed under: an escalated question or access request by its
 /// message id, a knock by the session that knocked.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -94,6 +111,8 @@ pub(crate) struct MeshView {
     /// Newest first.
     pub(crate) sent: Vec<Sent>,
     pub(crate) shares: Shares,
+    /// The files fetched from other sessions, by session then path.
+    pub(crate) downloaded: Vec<Downloaded>,
 }
 
 impl MeshView {
@@ -366,6 +385,18 @@ pub(crate) enum ShareWith {
     Unknown(String),
 }
 
+/// A file fetched from a session, waiting in this session's download folder.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct Downloaded {
+    pub(crate) id: DownloadId,
+    /// The session whose folder holds it; the folder is named for its destination.
+    pub(crate) from: SessionId,
+    /// Where it sits in that folder, `/`-separated, as the peer named it.
+    pub(crate) path: String,
+    pub(crate) size: u64,
+    pub(crate) modified: SystemTime,
+}
+
 /// Reads the mesh as it stands without changing it: no read mark moves and no
 /// store is pruned. The file reads run off the async runtime.
 pub(crate) async fn load(app: &AppState) -> anyhow::Result<MeshView> {
@@ -548,6 +579,7 @@ fn on_view(
         .map(|entry| sent_of(entry, now))
         .collect();
     let shares = read_shares(slot, config, &people);
+    let downloaded = read_downloaded(runtime, now);
     Ok(MeshView {
         on: true,
         me,
@@ -556,6 +588,7 @@ fn on_view(
         requests,
         sent,
         shares,
+        downloaded,
     })
 }
 
@@ -851,6 +884,28 @@ fn share_with(hash: String, people: &[Person]) -> ShareWith {
         return ShareWith::Session(SessionId::new(&hash));
     }
     ShareWith::Unknown(hash)
+}
+
+/// What the download folder holds; nothing when it cannot be read.
+fn read_downloaded(runtime: &MeshRuntime, now: SystemTime) -> Vec<Downloaded> {
+    let Ok(files) = runtime.inbox_staging().staged_files() else {
+        return Vec::new();
+    };
+    files
+        .into_iter()
+        .map(|file| downloaded_of(file, now))
+        .collect()
+}
+
+/// `now` stands in for a modified time the filesystem does not keep.
+fn downloaded_of(file: StagedFile, now: SystemTime) -> Downloaded {
+    Downloaded {
+        id: DownloadId::new(&format!("{}/{}", file.peer_dir, file.path)),
+        from: SessionId::new(&file.peer_dir),
+        path: file.path,
+        size: file.size,
+        modified: file.modified.unwrap_or(now),
+    }
 }
 
 /// Delivers a direct message with id `id` to `app`'s peer inbox, unread by
@@ -1223,5 +1278,32 @@ mod tests {
         let (_, mine) = view.session(&SessionId::new(&mine_at)).unwrap();
         assert_eq!(mine.standing, Standing::Me);
         assert_eq!(view.people.len(), 3);
+    }
+
+    #[test]
+    fn a_staged_file_maps_to_the_session_its_folder_is_named_for() {
+        let destination = hash("a7");
+        let staged = StagedFile {
+            peer_dir: destination.clone(),
+            path: "docs/notes.md".to_string(),
+            size: 4_096,
+            modified: Some(at(1_000)),
+        };
+        let undated = StagedFile {
+            modified: None,
+            ..staged.clone()
+        };
+
+        let file = downloaded_of(staged, at(2_000));
+
+        assert_eq!(file.from, SessionId::new(&destination));
+        assert_eq!(file.path, "docs/notes.md");
+        assert_eq!(file.size, 4_096);
+        assert_eq!(file.modified, at(1_000));
+        assert_eq!(
+            file.id,
+            DownloadId::new(&format!("{destination}/docs/notes.md"))
+        );
+        assert_eq!(downloaded_of(undated, at(2_000)).modified, at(2_000));
     }
 }

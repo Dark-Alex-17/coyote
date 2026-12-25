@@ -3,7 +3,7 @@
 use super::glyphs;
 use super::tabs::{Rows, TabSpec};
 use super::view::{
-    MeshView, MessageId, Presence, RequestKey, Session, SessionId, Standing, UserId,
+    DownloadId, MeshView, MessageId, Presence, RequestKey, Session, SessionId, Standing, UserId,
 };
 use crate::tui::fold::FoldTree;
 use std::collections::HashSet;
@@ -33,6 +33,7 @@ pub(crate) enum RowKey {
     Received(MessageId),
     Request(RequestKey),
     Sent(MessageId),
+    Downloaded(DownloadId),
 }
 
 /// How a piece of a row is coloured; the area maps each onto the theme.
@@ -90,7 +91,7 @@ impl Row {
         };
         let item = matches!(
             self.key,
-            RowKey::Received(_) | RowKey::Request(_) | RowKey::Sent(_)
+            RowKey::Received(_) | RowKey::Request(_) | RowKey::Sent(_) | RowKey::Downloaded(_)
         );
         let mut parts = Vec::new();
         if !item {
@@ -350,6 +351,7 @@ fn item_row(item: &Item, depth: usize, now: SystemTime) -> Row {
             id.as_str()
         }
         RowKey::Request(RequestKey::Knock(session)) => session.as_str(),
+        RowKey::Downloaded(id) => id.as_str(),
         RowKey::Group(_) | RowKey::User { .. } | RowKey::Session(_) => "",
     };
     let kind_tone = if item.tone == Tone::Attention {
