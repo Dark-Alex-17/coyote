@@ -25,7 +25,7 @@ expression: harness.draw()
 " │ ▾ KNOWN (1)   └ ↑↓ choose  Enter select  c command to composer  Esc back ──────────────────────────┘               │ "
 " │   ▾ Jo 7d20e5a1                                        │                                                           │ "
 " │     ▾ ● build-bot e2c9f310                       1 new │                                                           │ "
-" │       ● ⚑ Jo's CI bot; it posts bu…      needs you 14m │                                                           │ "
+" │       ● ⚑ Jo's CI bot; it posts build …  needs you 14m │                                                           │ "
 " │                                                        │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
 " │                                                        │  Enter focus to scroll   d details                        │ "
 " └ Tab next tab  ↑↓ move  Enter read  v received/sent  n new  s sync  x clear  Space actions  ? keys  Esc close ──────┘ "
