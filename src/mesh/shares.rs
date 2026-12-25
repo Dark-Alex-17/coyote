@@ -1074,6 +1074,19 @@ impl ShareSet {
         walk_bound: usize,
         cap: usize,
     ) -> Result<MatchCount> {
+        self.sample_matches(pattern, case_insensitive, walk_bound, cap, 0)
+            .map(|(count, _)| count)
+    }
+
+    /// `count_matches`, with the first `sample` of the matched paths in path order.
+    pub(crate) fn sample_matches(
+        &self,
+        pattern: &str,
+        case_insensitive: bool,
+        walk_bound: usize,
+        cap: usize,
+        sample: usize,
+    ) -> Result<(MatchCount, Vec<String>)> {
         validate_pattern(pattern)?;
         let rules = ShareRules {
             allow: compile([pattern], case_insensitive)?,
@@ -1086,11 +1099,18 @@ impl ShareSet {
         };
         let mut walk = Walk::new(&rules, walk_bound, cap);
         walk.run_from([pattern]);
-        Ok(MatchCount {
+        let count = MatchCount {
             files: walk.candidates.len(),
             capped: walk.capped,
             truncated: walk.truncated,
-        })
+        };
+        let paths = walk
+            .sorted()
+            .into_iter()
+            .take(sample)
+            .map(|candidate| candidate.path)
+            .collect();
+        Ok((count, paths))
     }
 
     /// The directory nothing may serve out of that `pattern` names or lands in, so
@@ -3640,6 +3660,51 @@ mod tests {
             .unwrap_err()
             .to_string();
         assert!(err.contains("relative to the workspace root"), "{err}");
+    }
+
+    #[test]
+    fn sample_matches_keeps_the_first_paths_in_path_order_and_counts_them_all() {
+        let fx = Fixture::new("sample-matches");
+        let set = fx.load();
+        for path in ["docs/c.md", "docs/a.md", "docs/deep/d.md", "docs/b.md"] {
+            fx.file(path);
+        }
+
+        let (count, paths) = set
+            .sample_matches("docs/**", false, DEFAULT_LIST_WALK_BOUND, LIST_PAGE_SIZE, 2)
+            .unwrap();
+
+        assert_eq!(
+            count,
+            MatchCount {
+                files: 4,
+                capped: false,
+                truncated: false,
+            }
+        );
+        assert_eq!(paths, ["docs/a.md", "docs/b.md"]);
+    }
+
+    #[test]
+    fn sample_matches_with_no_sample_counts_as_count_matches_does() {
+        let fx = Fixture::new("sample-matches-none");
+        let set = fx.load();
+        for path in ["docs/a.md", "docs/b.md", "docs/deep/c.md", "src/x.rs"] {
+            fx.file(path);
+        }
+
+        for (pattern, cap) in [("docs/**", LIST_PAGE_SIZE), ("docs/**", 2), ("**", 3)] {
+            let (count, paths) = set
+                .sample_matches(pattern, false, DEFAULT_LIST_WALK_BOUND, cap, 0)
+                .unwrap();
+            assert!(paths.is_empty(), "{pattern}");
+            assert_eq!(
+                count,
+                set.count_matches(pattern, false, DEFAULT_LIST_WALK_BOUND, cap)
+                    .unwrap(),
+                "{pattern} capped at {cap}"
+            );
+        }
     }
 
     #[test]

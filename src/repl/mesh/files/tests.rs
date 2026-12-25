@@ -522,6 +522,19 @@ const EFFECTIVE_SHARES_SNAPSHOT: &str = r#"Files every trusted session can fetch
 │ src/vault/keys.yaml ┆ denied        │
 └─────────────────────┴───────────────┘"#;
 
+#[test]
+fn a_quoted_pattern_reads_back_whole_and_one_the_parser_cannot_read_is_not_spelled() {
+    for pattern in ["docs/**", "my notes/*.md", " padded *.md "] {
+        let quoted = quoted_pattern(pattern).expect("the parser reads it");
+        let args = parse_mutation_args(&format!("{quoted} --global"), "files", "unshare").unwrap();
+        assert_eq!(args.positional, [pattern]);
+        assert!(args.global, "{quoted}");
+    }
+    for pattern in ["say \"hi\" there/*", "--global"] {
+        assert_eq!(quoted_pattern(pattern), None, "{pattern}");
+    }
+}
+
 mod effective_all_snapshot {
     use super::*;
 

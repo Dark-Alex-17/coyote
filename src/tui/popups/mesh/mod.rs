@@ -31,6 +31,7 @@ use super::run::{core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAnswer, PromptRequest};
+use crate::repl::mesh::{ShareMatches, share_matches};
 use crate::tui::fold::{fold, toggle, unfold};
 use crate::tui::keys::PopupPane;
 use crate::tui::notice_center::side_by_side;
@@ -45,6 +46,7 @@ use ratatui::text::{Line, Span};
 use ratatui::widgets::Widget;
 use std::cell::RefCell;
 use std::collections::HashSet;
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::SystemTime;
 use tabs::{Enter, MenuSpec, TabSpec};
@@ -132,8 +134,13 @@ impl Data {
     }
 }
 
-#[derive(Debug, Default)]
-pub(crate) struct Detail {}
+/// How many of the files a share pattern reaches its pane names.
+const MATCH_SAMPLE: usize = 3;
+
+#[derive(Debug)]
+pub(crate) struct Detail {
+    matches: Result<ShareMatches, String>,
+}
 
 pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     Ok(Data {
@@ -142,8 +149,16 @@ pub(crate) async fn load(ctx: &RequestContext) -> anyhow::Result<Data> {
     })
 }
 
-pub(crate) async fn load_detail(_ctx: &RequestContext, _key: &str) -> anyhow::Result<Detail> {
-    Ok(Detail::default())
+/// Walks the share root for what the share pattern `key` reaches, which the view's
+/// load leaves out so opening the area never walks the tree. A walk that fails is
+/// kept as the reason, for the pane to say.
+pub(crate) async fn load_detail(ctx: &RequestContext, key: &str) -> anyhow::Result<Detail> {
+    let app = Arc::clone(&ctx.app);
+    let pattern = key.to_string();
+    let matches = tokio::task::spawn_blocking(move || share_matches(&app, &pattern, MATCH_SAMPLE))
+        .await?
+        .map_err(|err| format!("{err:#}"));
+    Ok(Detail { matches })
 }
 
 /// The tab, or the view inside one, the area shows.
@@ -213,6 +228,9 @@ pub(crate) struct State {
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
     actions: ActionList,
+    /// A job's result dropped the match counts, so the next tick asks for
+    /// the highlighted rule's again.
+    recount: bool,
     /// A table that stands in for the tab's, so a test drives a
     /// table-sourced action through the keys.
     #[cfg(test)]
@@ -252,6 +270,7 @@ impl State {
             menu: false,
             banner: None,
             actions: ActionList::default(),
+            recount: false,
             #[cfg(test)]
             test_actions: None,
             #[cfg(test)]
@@ -259,12 +278,27 @@ impl State {
         }
     }
 
-    pub(crate) fn set_data(&mut self, data: Data) {
+    /// The counts the last view's panes loaded carry over: what a pattern reaches
+    /// does not depend on the rules a reload may have changed. A count that
+    /// failed is dropped, so the pane asks for it again.
+    pub(crate) fn set_data(&mut self, mut data: Data) {
+        if let Some(before) = self.view.take() {
+            data.view.share_matches = before.view.share_matches;
+            data.view.share_matches.retain(|_, matches| matches.is_ok());
+        }
         self.view = Some(data);
         self.rebuild();
     }
 
-    pub(crate) fn set_detail(&mut self, _key: &str, _detail: Detail) {}
+    /// Keeps what the share pattern `key` reaches, which the panes of its rules
+    /// show from the next frame on.
+    pub(crate) fn set_detail(&mut self, key: &str, detail: Detail) {
+        if let Some(data) = &mut self.view {
+            data.view
+                .share_matches
+                .insert(key.to_string(), detail.matches);
+        }
+    }
 
     pub(crate) fn on_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         if self.modal.is_some() {
@@ -382,7 +416,7 @@ impl State {
                 *self.pane.get_mut() = None;
                 self.rebuild();
                 self.on_context(cx);
-                PopupOutcome::None
+                self.detail_to_load()
             }
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
@@ -412,6 +446,9 @@ impl State {
     }
 
     pub(crate) fn on_tick(&mut self, cx: &PopupCx) -> PopupOutcome {
+        if std::mem::take(&mut self.recount) {
+            return self.detail_to_load();
+        }
         match &self.view {
             Some(data) => (self.spec().on_tick)(&data.view, cx),
             None => PopupOutcome::None,
@@ -419,8 +456,16 @@ impl State {
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
+    /// One of a job run on My shares drops the match counts, so its panes
+    /// count afresh.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.run_line = None;
+        if self.tab == Tab::Shares
+            && let Some(data) = &mut self.view
+        {
+            data.view.share_matches.clear();
+            self.recount = true;
+        }
         self.show_banner(result_banner(&result));
     }
 
@@ -663,16 +708,37 @@ impl State {
     }
 
     /// A key the list takes: a move, the filter or the reading pane; Esc
-    /// the list has no use for closes the area.
+    /// the list has no use for closes the area. A move onto a row whose
+    /// pane waits on a detail asks for it.
     fn list_key(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         if self.hub.get_mut().on_key(key, cx.width) {
             self.on_context(cx);
-            PopupOutcome::None
+            self.detail_to_load()
         } else if key == PopupKey::Esc {
             PopupOutcome::Close
         } else {
             PopupOutcome::None
         }
+    }
+
+    /// Asks for the detail the highlighted row's pane waits on, if any. Right
+    /// after a switch of view the hub still holds the old view's row until it
+    /// draws, and the first row is the one it will highlight.
+    fn detail_to_load(&self) -> PopupOutcome {
+        let Some(data) = &self.view else {
+            return PopupOutcome::None;
+        };
+        let key = self
+            .selected_key()
+            .filter(|key| self.tree.position(key).is_some())
+            .or_else(|| {
+                self.tree
+                    .visible(&self.folds)
+                    .next()
+                    .map(|row| row.key.clone())
+            });
+        (self.spec().detail_key)(&data.target(key.as_ref()))
+            .map_or(PopupOutcome::None, PopupOutcome::LoadDetail)
     }
 
     fn spec(&self) -> &'static TabSpec {
@@ -1075,6 +1141,7 @@ fn tone_style(tone: Tone, theme: &Theme) -> Style {
         Tone::Kind => theme.your_turn,
         Tone::Attention => theme.thread_running.add_modifier(Modifier::BOLD),
         Tone::Envoy => theme.thread_completed,
+        Tone::Danger => theme.thread_failed,
     }
 }
 
@@ -1679,6 +1746,7 @@ mod tests {
         rows: Rows::Tree(|view, now| tree::build(view, tabs::spec(Tab::Inbox), now)),
         hints: ON_HINTS,
         detail: |_, _| Some(DetailPane::new(PROBE_TITLE)),
+        detail_key: |_| None,
         on_enter: |target| {
             (target.now == fixtures::now()).then(|| Enter::Modal(dialogs::compose::open(target)))
         },
@@ -2061,7 +2129,13 @@ mod tests {
                 tabs::spec(tab).hints == ON_HINTS,
                 !matches!(
                     tab,
-                    Tab::Inbox | Tab::Sent | Tab::Contacts | Tab::Files | Tab::Downloaded | Tab::Me
+                    Tab::Inbox
+                        | Tab::Sent
+                        | Tab::Contacts
+                        | Tab::Files
+                        | Tab::Downloaded
+                        | Tab::Shares
+                        | Tab::Me
                 ),
                 "{tab:?}"
             );
