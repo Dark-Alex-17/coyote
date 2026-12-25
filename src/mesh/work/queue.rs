@@ -215,13 +215,6 @@ pub(crate) struct WorkQueue {
 }
 
 impl WorkQueue {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until the worker opens its queue at start"
-        )
-    )]
     pub(crate) fn open(cache_dir: &Path) -> Result<Self, QueueUnreadable> {
         Self::open_in(&work_queue_dir(cache_dir))
     }
@@ -420,10 +413,6 @@ impl QueueSnapshot {
     /// `(queued, running)` per requester identity hash. Queued is admitted or accepted and
     /// not yet handed to the runs group; running is every state that holds its thread,
     /// cancelling included. An identity with neither is absent.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker schedules tasks")
-    )]
     pub(crate) fn per_identity(&self) -> BTreeMap<&str, (usize, usize)> {
         let mut counts = BTreeMap::new();
         for record in &self.records {
