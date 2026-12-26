@@ -832,6 +832,7 @@ pub(crate) fn offerable(c: &Candidate, show_all: bool) -> bool {
 /// labels. A name under a two-label public suffix such as `co.uk` therefore shares its
 /// key with every other name there, which can only make two picks look more alike.
 pub(crate) fn operator_key(host: &str) -> String {
+    let host = host.strip_suffix('.').unwrap_or(host);
     if host.parse::<IpAddr>().is_ok() {
         return host.to_string();
     }
@@ -1704,6 +1705,12 @@ mod tests {
         ] {
             assert_eq!(operator_key(host), key, "{host}");
         }
+    }
+
+    #[test]
+    fn a_fully_qualified_name_shares_its_operator_with_the_bare_name() {
+        assert_eq!(operator_key("rns.example.org."), "example.org");
+        assert_eq!(operator_key("example.org."), "example.org");
     }
 
     #[test]

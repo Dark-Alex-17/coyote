@@ -627,6 +627,7 @@ clients:
     #[serial]
     async fn esc_at_any_question_changes_nothing() {
         let body = "  display_name: old\n  person_name: Old\n";
+        const ANSWERS_BEFORE_THE_MAILBOX_LIST: usize = 5;
         let answered = [
             keep("old"),
             keep("Old"),
@@ -651,7 +652,7 @@ clients:
             vec![None],
             vec![keep("old"), keep("Old"), selected(NAMED_SERVICE)],
         ));
-        let mut adding = answered[..5].to_vec();
+        let mut adding = answered[..ANSWERS_BEFORE_THE_MAILBOX_LIST].to_vec();
         adding.push(selected(ADD_MAILBOX));
         cases.push((vec![None], adding));
 

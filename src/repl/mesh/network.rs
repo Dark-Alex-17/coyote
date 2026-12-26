@@ -5,7 +5,7 @@ use crate::config::rns_block::{self, Applied, ManualStep, Setting};
 use crate::mesh::RnsdLocator;
 use crate::mesh::public_nodes::{
     Candidate, CandidateList, DIRECTORY_URL, Hidden, HostResolver, ListSource, Platform,
-    PreviewRow, SystemResolver, candidates, directory_client, first_private, offerable,
+    PreviewRow, SystemResolver, bundled, candidates, directory_client, first_private, offerable,
     pick_for_me, plan_add,
 };
 use crate::mesh::service_restart::{
@@ -83,7 +83,13 @@ pub(super) async fn find_with(
 ) -> Result<()> {
     let rns = rns_block::locate(&deps.locator, deps.rnsd)?;
     out_text(LOOKING_UP);
-    let list = candidates(&directory_client()?, deps.list_url, deps.platform).await;
+    let list = match directory_client() {
+        Ok(client) => candidates(&client, deps.list_url, deps.platform).await,
+        Err(err) => CandidateList {
+            live_error: Some(format!("{err:#}")),
+            ..bundled(deps.platform)
+        },
+    };
     // The reason the directory gave can hold a URL, which a hint rewrite must not touch.
     out_path_text(&source_text(&list));
     if !list.entries.iter().any(|entry| offerable(entry, false)) {
@@ -100,9 +106,10 @@ pub(super) async fn find_with(
     out_text(PRIVACY_NOTICE);
 
     let plan = plan_add(&rns, &picks, keep)?;
-    let applied = if plan.rows.is_empty() {
+    // An unchanged file is checked against every pick, a written one against what was written.
+    let (applied, changes) = if plan.rows.is_empty() {
         out_path_text(&already_text(rns.path(), &plan.already));
-        Applied::Unchanged
+        (Applied::Unchanged, &plan.intended)
     } else {
         if let Detection::NotFound(Unidentified::OtherConfig(service)) =
             detect(deps.tools, deps.platform, rns.path()).await
@@ -130,7 +137,7 @@ pub(super) async fn find_with(
             } => out_path_text(&manual_text(path, reason, steps, &plan.rows)),
             Applied::Unchanged => {}
         }
-        applied
+        (applied, &plan.apply)
     };
     offer_restart(
         prompter,
@@ -139,7 +146,7 @@ pub(super) async fn find_with(
         deps.platform,
         RestartRequest {
             config_path: rns.path(),
-            changes: &plan.intended,
+            changes,
             applied: &applied,
         },
         yes,
@@ -151,13 +158,13 @@ fn source_text(list: &CandidateList) -> String {
     match list.source {
         ListSource::Live => LIVE_LIST.to_string(),
         ListSource::Bundled => {
-            let fetched = list
+            let from = list
                 .fetched_at
-                .expect("the bundled list carries the time it was fetched; a test checks it");
+                .map(|at| format!(", from {}", DateTime::<Utc>::from(at).format("%Y-%m-%d")))
+                .unwrap_or_default();
             format!(
-                "directory.rns.recipes did not answer ({}), so this is the list shipped with Coyote, from {}. Some entries may be offline.",
+                "directory.rns.recipes did not answer ({}), so this is the list shipped with Coyote{from}. Some entries may be offline.",
                 list.live_error.as_deref().unwrap_or_default(),
-                DateTime::<Utc>::from(fetched).format("%Y-%m-%d")
             )
         }
     }
@@ -383,7 +390,7 @@ mod tests {
     };
     use super::super::service_restart::restart_preview;
     use super::*;
-    use crate::mesh::public_nodes::{Kind, Network, bundled};
+    use crate::mesh::public_nodes::{Kind, Network};
     use crate::mesh::service_restart::{InterfaceHosts, Service, ServiceKind};
     use crate::mesh::test_support::TempDir;
     use serde_json::{Value, json};
@@ -1008,6 +1015,55 @@ mod tests {
             ]
         );
         assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn writing_only_the_settings_does_not_claim_the_entries_were_loaded() {
+        let dir = config_dir();
+        written_before(&dir).await;
+        let path = config_path(&dir);
+        let without_settings: String = fs::read_to_string(&path)
+            .unwrap()
+            .lines()
+            .filter(|line| {
+                !line.contains("discover_interfaces")
+                    && !line.contains("autoconnect_discovered_interfaces")
+            })
+            .map(|line| format!("{line}\n"))
+            .collect();
+        fs::write(&path, without_settings).unwrap();
+        let _capture = capture::install();
+        let _script = prompt_script::install_picks(&[selected(PICK_FOR_ME)]);
+        let url = two_operators().await;
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(online(&["A", "B"]));
+        let run = Run {
+            dir: &dir,
+            url: &url,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+            resolver: &NO_NAMES,
+        };
+
+        find(run, false, true).await.unwrap();
+
+        let lines = capture::stdout_lines();
+        assert_eq!(
+            lines[3],
+            format!(
+                "Coyote will change the mesh service (rnsd) config at {}:\n  \
+                 set  discover_interfaces = yes              (now: not set)\n  \
+                 set  autoconnect_discovered_interfaces = 3  (now: not set)\n\
+                 The old file is kept as config.bak.",
+                path.display()
+            )
+        );
+        assert_eq!(
+            lines.last().unwrap(),
+            "The mesh service restarted. Coyote cannot check the discovery settings from here."
+        );
     }
 
     #[tokio::test]
