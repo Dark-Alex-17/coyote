@@ -3,7 +3,7 @@ use super::types::ScriptNode;
 use super::wall_clock;
 use super::{GRAPH_STATE_ENV, GRAPH_STATE_FILE_ENV};
 use crate::config::{UiKind, paths};
-use crate::function::Language;
+use crate::function::{Language, withhold_auto_approval};
 use anyhow::{Context, Result, anyhow, bail};
 use serde_json::Value;
 use std::collections::HashMap;
@@ -69,6 +69,7 @@ impl ScriptExecutor {
             cmd.env(UiKind::ENV, UiKind::current().as_str());
         }
         cmd.env("AUTO_CONFIRM", "true");
+        withhold_auto_approval(cmd.as_std_mut());
         // A graph run nested inside another graph's script node inherits that
         // node's GRAPH_STATE*; scripts prefer the file form, so the parent's
         // state would shadow the one handed over here.
@@ -355,6 +356,44 @@ printf '{"ui": "%s"}' "$COYOTE_UI"
             .await
             .unwrap();
         assert_eq!(state.state().get("ui"), Some(&json!("repl")));
+        cleanup(&dir);
+    }
+
+    /// A script node always gets `AUTO_CONFIRM` and here also an agent's `auto_confirm`
+    /// variable; a worker run hands it neither.
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn script_env_withholds_auto_approval_only_in_a_worker_run() {
+        if !cmd_available("bash") {
+            eprintln!("skipping: bash not available");
+            return;
+        }
+        let (dir, path) = write_script(
+            r#"#!/bin/bash
+printf '{"auto": "%s", "var": "%s"}' "${AUTO_CONFIRM-unset}" "${LLM_AGENT_VAR_AUTO_CONFIRM-unset}"
+"#,
+            "sh",
+        );
+        let node = node_for(path.file_name().unwrap().to_str().unwrap(), 30);
+        let agent_envs =
+            HashMap::from([("LLM_AGENT_VAR_AUTO_CONFIRM".to_string(), "true".to_string())]);
+
+        for (worker_run, expected) in [(true, "unset"), (false, "true")] {
+            let _worker = crate::function::user_interaction::WorkerRunGuard::set(worker_run);
+            let mut state = StateManager::new(HashMap::new());
+            let _ = ScriptExecutor::new(&dir)
+                .with_envs(agent_envs.clone())
+                .execute(&node, &mut state)
+                .await
+                .unwrap();
+            for key in ["auto", "var"] {
+                assert_eq!(
+                    state.state().get(key),
+                    Some(&json!(expected)),
+                    "worker_run={worker_run} {key}"
+                );
+            }
+        }
         cleanup(&dir);
     }
 

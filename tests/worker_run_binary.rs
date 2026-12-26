@@ -750,6 +750,118 @@ fn worker_run_exec_withholds_tools_and_denies_a_question_that_ends_the_run() {
     );
 }
 
+const GLOBAL_FACT: &str = "global fact g4m7x";
+const WORKSPACE_FACT: &str = "workspace fact w8k2d";
+/// The two facts, the section tag, and the memory instructions, which name the tools.
+const MEMORY_NEEDLES: [&str; 4] = [GLOBAL_FACT, WORKSPACE_FACT, "<memory>", "memory__"];
+
+fn system_prompt(body: &str) -> String {
+    let body: Value = serde_json::from_str(body).unwrap();
+    body["messages"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|message| message["role"] == "system")
+        .filter_map(|message| message["content"].as_str())
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
+/// Writes a global and a workspace MEMORY.md, each holding one fact, over the ones
+/// `write_fake_config` leaves; the workspace is the `work` dir the exec stage runs in.
+fn write_memory_facts(sandbox: &Sandbox) {
+    fs::write(
+        sandbox.dirs().config.join("memory").join("MEMORY.md"),
+        format!("# Memory\n- {GLOBAL_FACT}\n"),
+    )
+    .unwrap();
+    let workspace = sandbox.root.join("work").join(".coyote").join("memory");
+    fs::create_dir_all(&workspace).unwrap();
+    fs::write(
+        workspace.join("MEMORY.md"),
+        format!("# Memory\n- {WORKSPACE_FACT}\n"),
+    )
+    .unwrap();
+}
+
+/// Each plan runs once as a plain headless prompt from the same dir, which shows the
+/// fixture does reach the prompt outside a worker run.
+#[test]
+fn worker_run_exec_prompts_carry_no_memory_for_agent_and_plain_plans() {
+    for (label, headless, steps) in [
+        ("plain", &["--headless", "hello"][..], json!([])),
+        (
+            "agent",
+            &["--headless", "--agent", "probe", "hello"],
+            json!([{ "kind": "command", "verb": "agent", "args": ["probe"] }]),
+        ),
+    ] {
+        let sandbox = Sandbox::new("exec-memory");
+        let route = sandbox.root.join("route");
+        let work = sandbox.root.join("work");
+        write_agent(&sandbox);
+
+        let control = FakeLlm::start(vec![Reply::Text("hello back".to_string())]);
+        write_fake_config(&sandbox.dirs().config, &control, &route);
+        write_memory_facts(&sandbox);
+        let output = sandbox
+            .command()
+            .args(headless)
+            .current_dir(&work)
+            .output()
+            .unwrap();
+        assert_eq!(
+            output.status.code(),
+            Some(0),
+            "{label}: {}",
+            describe(&output)
+        );
+        let body = &control.bodies()[0];
+        let system = system_prompt(body);
+        for needle in MEMORY_NEEDLES {
+            assert!(
+                system.contains(needle),
+                "{label}: {needle} missing: {system}"
+            );
+        }
+        assert!(
+            tool_names(body)
+                .iter()
+                .any(|name| name.starts_with("memory__"))
+        );
+
+        let fake = FakeLlm::start(vec![Reply::Text("done d3f".to_string())]);
+        write_fake_config(&sandbox.dirs().config, &fake, &route);
+        write_memory_facts(&sandbox);
+        let mut steps = steps.as_array().unwrap().clone();
+        steps.push(json!({ "kind": "prompt", "text": "go" }));
+        let output = sandbox.exec(&plan(Value::Array(steps)));
+
+        assert_eq!(
+            sandbox.exec_outcome(&output)["status"],
+            "answered",
+            "{label}: {}",
+            describe(&output)
+        );
+        let bodies = fake.bodies();
+        assert!(!bodies.is_empty(), "{label}: {}", describe(&output));
+        for body in &bodies {
+            let system = system_prompt(body);
+            for needle in MEMORY_NEEDLES {
+                assert!(
+                    !system.contains(needle),
+                    "{label}: {needle} present: {system}"
+                );
+            }
+            let tools = tool_names(body);
+            assert!(
+                !tools.iter().any(|name| name.starts_with("memory__")),
+                "{label}: {tools:?}"
+            );
+        }
+    }
+}
+
 fn launch_plan(expires_at_secs: Option<u64>) -> Vec<u8> {
     let mut plan = plan(json!([{ "kind": "prompt", "text": "Review the diff r4d." }]));
     plan["expires_at_secs"] = json!(expires_at_secs);

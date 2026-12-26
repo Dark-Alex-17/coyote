@@ -3048,7 +3048,11 @@ impl RequestContext {
     /// and `should_register_memory_tools()` holds, so the memory tools are
     /// also executable inside the graph's own llm nodes; without the flag (or
     /// without a block) memory is off regardless of the cascade.
+    /// A worker exec run serves a peer's task, so the operator's memory stays out of it.
     pub fn memory_config(&self) -> MemoryConfig {
+        if worker_run_exec() {
+            return MemoryConfig::disabled();
+        }
         if let Some(agent) = self.chat_agent()
             && (agent.is_builtin()
                 || (graph::agent_has_graph(agent.name())
@@ -3092,9 +3096,7 @@ impl RequestContext {
     }
 
     pub fn should_register_memory_tools(&self) -> bool {
-        self.should_inject_memory()
-            && self.app.config.function_calling_support
-            && !worker_run_exec()
+        self.should_inject_memory() && self.app.config.function_calling_support
     }
 
     pub fn auto_continue_config(&self) -> AutoContinueConfig {
@@ -31638,6 +31640,52 @@ mod tests {
                 .prompt()
                 .contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS)
         );
+    }
+
+    #[test]
+    #[serial]
+    fn a_worker_run_prompt_carries_no_memory_section_or_memory_instructions() {
+        let _guard = HelperConfigDirGuard::new();
+        write_global_memory_store();
+        let agent_name = unique_name("test_config_agent");
+        let agent_dir = paths::agent_data_dir(&agent_name);
+        create_dir_all(&agent_dir).unwrap();
+        write(
+            agent_dir.join("config.yaml"),
+            format!("name: {agent_name}\ninstructions: hi\n"),
+        )
+        .unwrap();
+        let prompts_for = |worker_run: bool| -> Vec<String> {
+            let _worker = WorkerRunGuard::set(worker_run);
+            let plain = create_test_ctx();
+            let app = plain.app.config.clone();
+            let mut agent = create_test_ctx();
+            run_async(agent.use_agent(&app, &agent_name, None, utils::create_abort_signal()))
+                .unwrap();
+            [plain, agent]
+                .iter()
+                .map(|ctx| ctx.extract_role(&app).unwrap().prompt().to_string())
+                .collect()
+        };
+
+        for prompt in prompts_for(false) {
+            assert!(prompt.contains("<memory>"), "{prompt}");
+            assert!(
+                prompt.contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS),
+                "{prompt}"
+            );
+        }
+        for prompt in prompts_for(true) {
+            assert!(!prompt.contains("<memory>"), "{prompt}");
+            assert!(
+                !prompt.contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS),
+                "{prompt}"
+            );
+            assert!(
+                !prompt.contains(prompts::DEFAULT_MEMORY_INSTRUCTIONS_READONLY),
+                "{prompt}"
+            );
+        }
     }
 
     #[test]

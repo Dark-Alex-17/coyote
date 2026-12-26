@@ -1524,6 +1524,7 @@ async fn run_process_job(
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .kill_on_drop(true);
+    super::withhold_auto_approval(command.as_std_mut());
     #[cfg(unix)]
     command.process_group(0);
     let mut attachment = std::mem::take(&mut snapshot.prompt);
@@ -3585,6 +3586,47 @@ mod tests {
 
                 assert_eq!(result.exit_code, Some(0), "env_clear={env_clear}");
                 assert_eq!(result.output, expected, "env_clear={env_clear}");
+            });
+        }
+    }
+
+    /// The snapshot carries the graph agent's `AUTO_CONFIRM` and the process env an
+    /// agent's `auto_confirm` variable; a worker run hands the job neither.
+    #[cfg(unix)]
+    #[test]
+    #[serial_test::serial]
+    fn run_process_job_withholds_auto_approval_only_in_a_worker_run() {
+        use crate::function::user_interaction::WorkerRunGuard;
+
+        let _no_auto_confirm = crate::testing::EnvVarGuard::unset("AUTO_CONFIRM");
+        let _inherited = crate::testing::EnvVarGuard::set("LLM_AGENT_VAR_AUTO_CONFIRM", "true");
+        for (worker_run, expected) in [(true, "unset|unset"), (false, "true|true")] {
+            let _worker = WorkerRunGuard::set(worker_run);
+            run_async(async {
+                let state = Arc::new(Mutex::new(JobState {
+                    status: JobStatus::Running,
+                    pgid: None,
+                }));
+                let output_buf = Arc::new(Mutex::new(RingBuf::default()));
+                let mut snapshot = test_snapshot(
+                    "bash",
+                    &[
+                        "-c",
+                        "printf '%s|%s' \"${AUTO_CONFIRM-unset}\" \"${LLM_AGENT_VAR_AUTO_CONFIRM-unset}\" > \"$LLM_OUTPUT\"",
+                    ],
+                    0,
+                );
+                snapshot
+                    .envs
+                    .insert("AUTO_CONFIRM".to_string(), "true".to_string());
+
+                let result = run_process_job(snapshot, state, output_buf).await.unwrap();
+
+                assert_eq!(
+                    result.output,
+                    json!({ "output": expected }),
+                    "worker_run={worker_run}"
+                );
             });
         }
     }
