@@ -107,10 +107,6 @@ pub(crate) struct WorkArea {
 
 impl WorkArea {
     /// `work_root` is `WorkerConfig::work_root`, so the default stays in one place.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the scheduler does not lay out work areas yet")
-    )]
     pub(crate) fn new(work_root: &Path, identity: &AddressHash, session: &WorkSessionKey) -> Self {
         let identity = identity.to_hex_string();
         let identity_dir = work_root.join(&identity);
@@ -144,10 +140,6 @@ impl WorkArea {
             .context("A work output has no wire path under the work root")
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the scheduler does not stage inputs yet")
-    )]
     pub(crate) fn inputs_dir(&self, task: &WorkerTaskId) -> PathBuf {
         self.session_dir.join(INPUTS_DIR).join(task.as_segment())
     }

@@ -27,6 +27,11 @@ pub(crate) struct TaskRecord {
     state: TaskState,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     usage: Option<TaskUsage>,
+    /// When a sender last took the unsent terminal reply to send it, so two senders
+    /// sharing the queue file do not both send it. A queue file written before this
+    /// field existed has none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_claimed_at: Option<u64>,
 }
 
 impl TaskRecord {
@@ -49,6 +54,7 @@ impl TaskRecord {
             expires_at_secs,
             state: TaskState::Admitted {},
             usage: None,
+            reply_claimed_at: None,
         }
     }
 
@@ -71,12 +77,24 @@ impl TaskRecord {
         self.usage
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until finished runs report usage")
-    )]
     pub(crate) fn record_usage(&mut self, usage: TaskUsage) {
         self.usage = Some(usage);
+    }
+
+    /// The reply `pending_reply` gives, claimed at `now` for one sender. `None` when no
+    /// reply is owed or another claim is less than `ttl` seconds from `now` either way,
+    /// so a claim whose sender crashed or failed is taken again once it is that old, and
+    /// a clock stepped back does not hold the reply for ever.
+    pub(crate) fn claim_reply(&mut self, now: u64, ttl: u64) -> Option<TerminalReply> {
+        let reply = self.pending_reply()?;
+        if self
+            .reply_claimed_at
+            .is_some_and(|claimed| claimed.abs_diff(now) < ttl)
+        {
+            return None;
+        }
+        self.reply_claimed_at = Some(now);
+        Some(reply)
     }
 
     /// Moves the task to the state `event` leads to, or refuses an event its state does
@@ -201,10 +219,6 @@ impl TaskState {
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no caller until the worker drives tasks")
-)]
 pub(crate) enum TaskEvent {
     Accept {
         session: SessionFlag,
@@ -416,10 +430,6 @@ impl TerminalReply {
         &self.reply_id
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker sends replies")
-    )]
     pub(crate) fn outcome(&self) -> &TerminalOutcome {
         &self.outcome
     }
@@ -1098,5 +1108,42 @@ mod tests {
         let mut value = serde_json::to_value(&used).unwrap();
         value["usage"]["cost_usd"] = json!(-1.0);
         assert!(serde_json::from_value::<TaskRecord>(value).is_err());
+    }
+
+    #[test]
+    fn a_reply_claim_is_given_once_until_it_is_old_and_survives_a_reload() {
+        const NOW: u64 = 1_700_000_000;
+        const TTL: u64 = 300;
+        let mut waiting = record();
+        assert!(waiting.claim_reply(NOW, TTL).is_none());
+
+        let mut finished = in_state(TaskState::Terminal {
+            reply: TerminalOutcome::Answered {},
+            sent: false,
+        });
+        let claimed = finished
+            .claim_reply(NOW, TTL)
+            .expect("an unsent reply is claimed");
+        assert_eq!(claimed.task_id(), TASK_ID);
+        assert_eq!(claimed.reply_id(), terminal_reply_id(TASK_ID));
+        assert!(finished.claim_reply(NOW + TTL - 1, TTL).is_none());
+        assert!(finished.claim_reply(NOW - TTL + 1, TTL).is_none());
+
+        let value = serde_json::to_value(&finished).unwrap();
+        assert_eq!(value["reply_claimed_at"], json!(NOW));
+        let mut reloaded: TaskRecord = serde_json::from_value(value).unwrap();
+        assert!(reloaded.claim_reply(NOW + 1, TTL).is_none());
+        assert!(reloaded.claim_reply(NOW + TTL, TTL).is_some());
+        assert!(reloaded.claim_reply(NOW + TTL, TTL).is_none());
+
+        reloaded.apply(TaskEvent::MarkSent).unwrap();
+        assert!(reloaded.claim_reply(NOW + 10 * TTL, TTL).is_none());
+        assert!(
+            serde_json::to_value(record())
+                .unwrap()
+                .get("reply_claimed_at")
+                .is_none(),
+            "a record never claimed is written as before"
+        );
     }
 }

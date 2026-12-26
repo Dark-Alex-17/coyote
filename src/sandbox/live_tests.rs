@@ -622,8 +622,16 @@ fn a_worker_box_runs_its_whole_lifecycle() -> Result<()> {
     let _guard = SandboxGuard::new(which::which(super::SBX_BINARY)?, name.as_str());
 
     worker_box::ensure_sbx_ready()?;
-    assert_eq!(worker_box::prepare(&name, &workspace)?, workspace);
-    assert_eq!(worker_box::prepare(&name, &workspace)?, workspace);
+    let created = worker_box::prepare(&name, &workspace)?;
+    assert_eq!(
+        (created.workspace, created.created),
+        (workspace.clone(), true)
+    );
+    let reused = worker_box::prepare(&name, &workspace)?;
+    assert_eq!(
+        (reused.workspace, reused.created),
+        (workspace.clone(), false)
+    );
     let box_config = sbx_exec(
         "box config",
         name.as_str(),

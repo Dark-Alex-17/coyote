@@ -2,17 +2,13 @@
 //! per-requester groups those runs go in, and what the worker learns back about them.
 //! No other worker file touches `crate::runs`.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "called by the worker's scheduler")
-)]
-
 use crate::hooks::HookEvent;
 use crate::mesh::request::short;
 use crate::mesh::work::constants::WORK_MAX_CONCURRENT_DEFAULT;
 use crate::mesh::work::isolation::Isolation;
 use crate::runs::actions::{self, ActionReport, OutcomeKind, RunsAction, groups, perform};
-use crate::runs::model::{RunId, RunRecord, RunStatus, RunsSnapshot};
+use crate::runs::model::RunRecord;
+pub(crate) use crate::runs::model::{RunId, RunStatus, RunsSnapshot};
 pub(crate) use crate::runs::paths::RunsPaths;
 use crate::runs::records::{self, WorkerRunTag};
 use crate::runs::submit::{EnvBase, SubmitRequest};
@@ -185,20 +181,31 @@ pub(crate) async fn requester_group_limits(
     paths: &RunsPaths,
     identities: &[AddressHash],
 ) -> Result<Vec<Option<usize>>> {
-    let groups = snapshot(paths).await?.groups;
+    let snapshot = snapshot(paths).await?;
     Ok(identities
         .iter()
-        .map(|identity| {
-            let name = requester_group(identity);
-            groups
-                .iter()
-                .find(|group| group.name == name)
-                .map(|group| group.parallel)
-        })
+        .map(|identity| group_limit_in(&snapshot, identity))
         .collect())
 }
 
+/// The limit `identity`'s group runs under in `snapshot`; `None` when it has no group.
+pub(crate) fn group_limit_in(snapshot: &RunsSnapshot, identity: &AddressHash) -> Option<usize> {
+    let name = requester_group(identity);
+    snapshot
+        .groups
+        .iter()
+        .find(|group| group.name == name)
+        .map(|group| group.parallel)
+}
+
 /// True when the group was removed; one that still holds runs is kept.
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "no caller until revoking a grant ends its requester's runs"
+    )
+)]
 pub(crate) async fn remove_group_if_empty(
     paths: &RunsPaths,
     identity: &AddressHash,
@@ -363,6 +370,109 @@ pub(super) async fn test_daemon() -> crate::runs::engine::test_daemon::TestDaemo
         serde_json::json!({ "pid": std::process::id(), "version": env!("CARGO_PKG_VERSION") });
     std::fs::write(daemon.paths().daemon_info(), info.to_string()).unwrap();
     daemon
+}
+
+/// What other worker files' tests drive the runs queue with, since only this file may
+/// name `crate::runs`.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::*;
+
+    pub(crate) use crate::runs::engine::test_daemon::TestDaemon;
+
+    /// The plan run `id` was queued with, as its stdin record holds it.
+    pub(crate) fn read_plan(paths: &RunsPaths, id: RunId) -> RunPlan {
+        let stdin = records::read_stdin(paths, id).unwrap().unwrap();
+        RunPlan::from_json(&stdin).unwrap()
+    }
+
+    /// Holds `identity`'s group, so a run submitted through the bridge stays queued
+    /// rather than starting the test binary as its wrapper.
+    pub(crate) async fn pause_group(paths: &RunsPaths, identity: &AddressHash) {
+        let paused = perform(
+            paths,
+            RunsAction::Pause {
+                ids: Vec::new(),
+                group: Some(requester_group(identity)),
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            paused
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.kind == OutcomeKind::Ok),
+            "{}",
+            messages(&paused)
+        );
+    }
+
+    /// Runs `command` as run `run` in `identity`'s group, made if missing, under the
+    /// worker tag of `task` and with `session_dir` as its cwd. It is a plain command for
+    /// the reason `pause_group` gives.
+    #[cfg(unix)]
+    pub(crate) async fn start_tagged(
+        paths: &RunsPaths,
+        run: RunId,
+        task: &str,
+        identity: &AddressHash,
+        session_dir: &Path,
+        command: &str,
+    ) {
+        use crate::runs::engine::AddSpec;
+        use crate::runs::records::RunMeta;
+        use std::collections::HashMap;
+
+        ensure_group(paths, identity, 1).await.unwrap();
+        let meta = RunMeta {
+            cwd: session_dir.to_path_buf(),
+            worker: Some(WorkerRunTag {
+                task: task.to_string(),
+                requester_label: "test requester".to_string(),
+            }),
+            ..RunMeta::default()
+        };
+        records::write_meta(paths, run, &meta).unwrap();
+        let spec = AddSpec {
+            run_id: run,
+            envs: HashMap::new(),
+            group: requester_group(identity),
+            label: None,
+            priority: None,
+            enqueue_at: None,
+            stashed: false,
+            start_immediately: false,
+            dependencies: Vec::new(),
+            cwd: session_dir.to_path_buf(),
+        };
+        actions::add_command(paths, spec, command).await.unwrap();
+    }
+
+    /// The first snapshot in which run `run` has `status`, waiting at most ten seconds.
+    #[cfg(unix)]
+    pub(crate) async fn wait_for(paths: &RunsPaths, run: RunId, status: RunStatus) -> RunsSnapshot {
+        use std::time::{Duration, Instant};
+
+        const WAIT: Duration = Duration::from_secs(10);
+        let deadline = Instant::now() + WAIT;
+        loop {
+            let snapshot = snapshot(paths).await.unwrap();
+            if snapshot
+                .runs
+                .iter()
+                .any(|record| record.id == run && record.status == status)
+            {
+                return snapshot;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "run {run} did not become {} within {WAIT:?}",
+                status.as_str()
+            );
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
 }
 
 #[cfg(test)]
