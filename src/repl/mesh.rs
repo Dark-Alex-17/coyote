@@ -12098,10 +12098,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     let (_, id_a) = heard_peer(&started.runtime, "Ann", now);
@@ -19604,10 +19606,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -19767,6 +19771,7 @@ mod tests {
                     let turns = vec![EnvoyTurn {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
+                        answered_by: None,
                     }];
                     store
                         .save(
@@ -19932,10 +19937,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20079,10 +20086,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20250,10 +20259,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20486,10 +20497,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20782,10 +20795,12 @@ mod tests {
                                 EnvoyTurn {
                                     role: EnvoyRole::User,
                                     text: "where were we?".into(),
+                                    answered_by: None,
                                 },
                                 EnvoyTurn {
                                     role: EnvoyRole::Assistant,
                                     text: "the build".into(),
+                                    answered_by: None,
                                 },
                             ],
                             now,
@@ -21370,10 +21385,12 @@ mod tests {
                         EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
+                            answered_by: None,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
+                            answered_by: None,
                         },
                     ];
                     store
@@ -39392,6 +39409,7 @@ mod tests {
                         let asked = EnvoyTurn {
                             role: EnvoyRole::User,
                             text: "which one?".to_string(),
+                            answered_by: None,
                         };
                         memory
                             .save(&identity, &to, id, vec![asked.clone()], now)
@@ -39524,6 +39542,9 @@ mod tests {
                                 EnvoyTurn {
                                     role: EnvoyRole::Assistant,
                                     text: HUMAN_DECLINED.to_string(),
+                                    answered_by: Some(
+                                        crate::mesh::steering::review::AnsweredBy::Owner
+                                    ),
                                 }
                             ],
                             "the sent refusal is the thread's next turn"
@@ -45376,10 +45397,12 @@ mod tests {
                     EnvoyTurn {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
+                        answered_by: None,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "the build".into(),
+                        answered_by: None,
                     },
                 ];
                 let first = EnvoySessions::open(cache_dir, "inst-a", &enabled()).unwrap();
@@ -46704,6 +46727,7 @@ mod tests {
                             vec![EnvoyTurn {
                                 role: EnvoyRole::User,
                                 text: "behind the link".into(),
+                                answered_by: None,
                             }],
                             now,
                         )

@@ -296,10 +296,12 @@ mod tests {
             EnvoyTurn {
                 role: EnvoyRole::User,
                 text: "is the build slow?".to_string(),
+                answered_by: None,
             },
             EnvoyTurn {
                 role: EnvoyRole::Assistant,
                 text: "about twelve minutes".to_string(),
+                answered_by: None,
             },
         ]
     }
@@ -427,10 +429,12 @@ mod tests {
                 EnvoyTurn {
                     role: EnvoyRole::User,
                     text: forgery,
+                    answered_by: None,
                 },
                 EnvoyTurn {
                     role: EnvoyRole::Assistant,
                     text: "noted".to_string(),
+                    answered_by: None,
                 },
             ],
         );
@@ -484,6 +488,7 @@ mod tests {
             &[EnvoyTurn {
                 role: EnvoyRole::User,
                 text: format!("an earlier {IMAGE_SLOT}"),
+                answered_by: None,
             }],
         );
 

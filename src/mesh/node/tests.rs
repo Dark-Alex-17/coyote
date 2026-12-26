@@ -8,7 +8,7 @@ use crate::hooks::HookEvent;
 use crate::mesh::access::{AccessOptions, access_message, validate_access};
 #[cfg(unix)]
 use crate::mesh::announce::PATH_REQUEST_TIMEOUT;
-use crate::mesh::envoy_sessions::{EnvoyMemoryError, session_key};
+use crate::mesh::envoy_sessions::{EnvoyMemoryError, EnvoyRole, session_key};
 use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
 use crate::mesh::limits::PEER_RETRY_AFTER_CAPACITY;
 use crate::mesh::message::{
@@ -25,6 +25,7 @@ use crate::mesh::request::{
     AdmittedRequest, DEFAULT_LINK_TIMEOUT, Deadline, Handler, NAME_HASH_LEN, PathHash, Reply,
     RequestId,
 };
+use crate::mesh::steering::review::AnsweredBy;
 #[cfg(unix)]
 use crate::mesh::test_support::{
     PeerStub, StartedRuntime, TestNodeHandle, TransportRelay, closed_port, held_port,
@@ -16582,10 +16583,12 @@ fn peer_turns() -> Vec<EnvoyTurn> {
         EnvoyTurn {
             role: EnvoyRole::User,
             text: "where were we?".to_string(),
+            answered_by: None,
         },
         EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: "the build".to_string(),
+            answered_by: None,
         },
     ]
 }
@@ -16632,6 +16635,7 @@ fn a_late_answer_to_a_thread_that_is_not_a_wire_id_remembers_nothing() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16670,8 +16674,8 @@ fn a_late_answer_sent_again_is_remembered_once() {
         ..inbound_record("a-1")
     };
 
-    slot.remember_human_answer(&record, "the owner says yes");
-    slot.remember_human_answer(&record, "the owner says yes");
+    slot.remember_human_answer(&record, "the owner says yes", Closer::Owner);
+    slot.remember_human_answer(&record, "the owner says yes", Closer::Owner);
 
     let turns = store
         .load(REMEMBERED_PEER, &remembered_from(), "t-9", now)
@@ -16680,6 +16684,61 @@ fn a_late_answer_sent_again_is_remembered_once() {
         .turns;
     assert_eq!(turns.len(), peer_turns().len() + 1, "{turns:?}");
     assert_eq!(turns.last().unwrap().text, "the owner says yes");
+}
+
+/// The late answer keeps who gave it, so a later run is shown the owner's or their
+/// model's words as theirs; the envoy's own last words are kept unmarked.
+#[test]
+fn a_late_answer_keeps_who_answered_it() {
+    for (n, (by, kept)) in [
+        (Closer::Owner, Some(AnsweredBy::Owner)),
+        (Closer::Model, Some(AnsweredBy::Model)),
+        (Closer::Envoy, None),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let tmp = TempDir::new(&format!("node-late-answer-closer-{n}"));
+        let config = EnvoyMemoryConfig {
+            enabled: true,
+            ..EnvoyMemoryConfig::default()
+        };
+        let store = Arc::new(EnvoySessions::open(&tmp.path, "inst", &config).unwrap());
+        let now = SystemTime::now();
+        store
+            .save(
+                REMEMBERED_PEER,
+                &remembered_from(),
+                "t-9",
+                peer_turns(),
+                now,
+            )
+            .unwrap();
+        let slot = MeshSlot::default();
+        slot.set_envoy_memory_for_tests(store.clone());
+        let record = InboundRecord {
+            peer_identity: REMEMBERED_PEER.to_string(),
+            thread: "t-9".to_string(),
+            ..inbound_record("a-1")
+        };
+
+        slot.remember_human_answer(&record, "the answer", by);
+
+        let turns = store
+            .load(REMEMBERED_PEER, &remembered_from(), "t-9", now)
+            .unwrap()
+            .unwrap()
+            .turns;
+        assert_eq!(
+            turns.last().unwrap(),
+            &EnvoyTurn {
+                role: EnvoyRole::Assistant,
+                text: "the answer".to_string(),
+                answered_by: kept,
+            },
+            "{by:?}"
+        );
+    }
 }
 
 /// An escalated question naming a thread the store did not hold ran in a new
@@ -16713,6 +16772,7 @@ fn a_late_answer_in_a_fresh_session_lands_under_the_question_id() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16773,6 +16833,7 @@ fn a_late_answer_stays_in_its_session_when_the_wire_thread_is_held_since() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16825,6 +16886,7 @@ fn a_late_answer_never_writes_over_another_identitys_record() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     assert_eq!(std::fs::read_to_string(&path).unwrap(), planted);
@@ -16876,6 +16938,7 @@ fn a_late_answer_lands_in_the_session_the_record_names() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     let turns = store
@@ -16935,6 +16998,7 @@ fn a_late_answer_whose_session_is_gone_is_remembered_nowhere() {
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     assert!(
@@ -16993,6 +17057,7 @@ fn a_late_answer_over_an_unreadable_session_writes_nothing_to_the_wire_thread() 
             ..inbound_record("a-1")
         },
         "the owner says yes",
+        Closer::Owner,
     );
 
     assert!(

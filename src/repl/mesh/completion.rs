@@ -6964,10 +6964,12 @@ mod tests {
             EnvoyTurn {
                 role: EnvoyRole::User,
                 text: "where were we?".into(),
+                answered_by: None,
             },
             EnvoyTurn {
                 role: EnvoyRole::Assistant,
                 text: "the build".into(),
+                answered_by: None,
             },
         ];
         let own = EnvoySessions::open(cache_dir, "inst", &config).unwrap();
@@ -7137,6 +7139,7 @@ mod tests {
         let turns = vec![crate::mesh::envoy_sessions::EnvoyTurn {
             role: crate::mesh::envoy_sessions::EnvoyRole::User,
             text: "where were we?".into(),
+            answered_by: None,
         }];
         store
             .save(
