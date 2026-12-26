@@ -368,6 +368,7 @@ fn settled_text(record: &ReviewRecord) -> String {
     let settled = match record.disposition {
         review::Disposition::Answered => "answered",
         review::Disposition::Declined => "declined",
+        review::Disposition::Dismissed => "dismissed",
     };
     let by = match record.answered_by {
         AnsweredBy::Owner => "you",

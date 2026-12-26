@@ -153,6 +153,13 @@ fn the_log_says_who_settled_each_steer_and_what_they_answered() {
             review::Disposition::Declined,
             "No, they stay.",
         ),
+        settled(
+            "m-4",
+            "Move the docs",
+            AnsweredBy::Owner,
+            review::Disposition::Dismissed,
+            "",
+        ),
     ] {
         store.record(entry, t_epoch(SETTLED_AT)).unwrap();
     }
@@ -176,6 +183,9 @@ fn the_log_says_who_settled_each_steer_and_what_they_answered() {
             &sender,
             "    \"Drop the tests\"",
             "    declined by you: No, they stay.",
+            &sender,
+            "    \"Move the docs\"",
+            "    dismissed by you",
         ],
         "{text}"
     );
@@ -192,6 +202,10 @@ fn every_answerer_and_disposition_has_its_own_words() {
     assert_eq!(words(AnsweredBy::Model, declined), "declined by your model");
     assert_eq!(words(AnsweredBy::Owner, declined), "declined by you");
     assert_eq!(words(AnsweredBy::Envoy, declined), "declined by your envoy");
+    assert_eq!(
+        words(AnsweredBy::Owner, review::Disposition::Dismissed),
+        "dismissed by you"
+    );
 }
 
 #[test]

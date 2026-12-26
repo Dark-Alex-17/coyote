@@ -1,6 +1,6 @@
 use super::*;
 use crate::mesh::message::Filing;
-use crate::mesh::steering::review::{self, note_steer_settled};
+use crate::mesh::steering::review::{self, note_steer_dismissed, note_steer_settled};
 use crate::mesh::steering::{Eligibility, Policy, SteerRef};
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
@@ -1448,19 +1448,21 @@ impl MeshSlot {
     }
 
     /// The human's refusal of the escalated inbound question `id`: the record goes, and
-    /// unless `silent` the asker hears a `refused` reply in the question's thread, filed
-    /// for the leader like an answer. A run still holding the question is not bypassed,
-    /// since its own reply would follow this one once the hold lapsed. A send that fails
-    /// leaves the question filed and says so with the retry and the silent form.
-    /// Never touches `correlations`: this closes a peer's question, not one of ours.
+    /// unless `silent` the asker hears a `refused` reply in the question's thread; a steer
+    /// dismissed silently is still kept for review. A run still holding the question is
+    /// not bypassed, since its own reply would follow this one once the hold lapsed. A
+    /// send that fails leaves the question filed and says so with the retry and the
+    /// silent form. Never touches `correlations`: this closes a peer's question, not one
+    /// of ours.
     pub(crate) async fn dismiss_inbound(&self, id: &str, silent: bool) -> Result<()> {
         let lost = |err: CloseError| err.into_error(id, Closer::Owner);
         let (store, record) = self.open_to_close(id).map_err(lost)?;
         self.refuse_dismiss_held_by_envoy(id)?;
         if silent {
-            close_question(&store, record, Closer::Owner, &self.closes)
-                .map_err(lost)?
-                .settle();
+            let closed =
+                close_question(&store, record, Closer::Owner, &self.closes).map_err(lost)?;
+            note_steer_dismissed(self, closed.record());
+            closed.settle();
             return Ok(());
         }
         let runtime = self.runtime_to_answer(id, &record)?;

@@ -1,6 +1,7 @@
 //! The store of answered steers kept for review, for seven days, in
 //! `<cache_dir>/mesh/steering-review-<instance_id>.jsonl`. Each entry is one steer as it
-//! was settled: who answered it, whether it was answered or declined, and what was said.
+//! was settled: who answered it, whether it was answered, declined or dismissed, and what
+//! was said.
 //! An entry is dropped once its answer is more than seven days old, on open and on every
 //! write, and a read leaves out what has aged past that without rewriting the file. Every
 //! read parses the whole file and refuses it on the first bad line, as the grant store
@@ -66,6 +67,8 @@ impl From<Closer> for AnsweredBy {
 pub(crate) enum Disposition {
     Answered,
     Declined,
+    /// Closed by the owner with nothing sent to the peer.
+    Dismissed,
 }
 
 const STEER_REVIEW_STORE: Store = Store {
@@ -199,12 +202,11 @@ impl ReviewStore {
     }
 }
 
-/// The one writer of the review store: files the steer `record` carries as settled
-/// `by` with `text`, under the running node's cache dir and instance. Called only once
-/// the reply that settles it was sent; a question that is no steer files nothing. A
-/// write that fails is logged and leaves the sent reply as it is. Fires
-/// `mesh.steer.answered` for every steer, whether or not the write lands, since the
-/// reply already settled it.
+/// Files the steer `record` carries as settled `by` with `text`, under the running node's
+/// cache dir and instance. Called only once the reply that settles it was sent; a
+/// question that is no steer files nothing. A write that fails is logged and leaves the
+/// sent reply as it is. Fires `mesh.steer.answered` for every steer, whether or not the
+/// write lands, since the reply already settled it.
 pub(crate) fn note_steer_settled(
     slot: &MeshSlot,
     record: &InboundRecord,
@@ -221,6 +223,26 @@ pub(crate) fn note_steer_settled(
         id: steer.handle.correlation_id().to_string(),
         closer: by,
     });
+    file_review(slot, record, by, text, disposition);
+}
+
+/// Files the steer `record` carries as dismissed by the owner, who sent the peer nothing.
+/// Fires no hook: nothing answered the peer. A question that is no steer files nothing.
+pub(crate) fn note_steer_dismissed(slot: &MeshSlot, record: &InboundRecord) {
+    file_review(slot, record, Closer::Owner, "", Disposition::Dismissed);
+}
+
+/// The one writer of the review store. A write that fails is logged.
+fn file_review(
+    slot: &MeshSlot,
+    record: &InboundRecord,
+    by: Closer,
+    text: &str,
+    disposition: Disposition,
+) {
+    let Some(steer) = &record.steer else {
+        return;
+    };
     let Some(runtime) = slot.get() else {
         return;
     };
@@ -533,6 +555,62 @@ mod tests {
             }
         );
         assert!(parse_rfc3339(&listed[0].answered_at).is_some());
+        assert!(slot.stop().await.unwrap());
+        started.relay_handle.abort();
+    }
+
+    /// A steer the owner dismisses silently is kept for review as dismissed by them, with
+    /// no answer and no `mesh.steer.answered` fire; a plain question dismissed the same
+    /// way files nothing.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_silent_dismissal_files_a_steer_as_dismissed_without_firing() {
+        use crate::hooks::HookEvent;
+        use crate::mesh::Rfc3339;
+        use crate::mesh::events::RecordingHookSink;
+        use crate::mesh::test_support::started_runtime;
+        use std::sync::Arc;
+
+        let started = started_runtime("steer-review-dismiss").await;
+        let slot = Arc::new(MeshSlot::default());
+        slot.install(started.runtime.clone()).unwrap();
+        let hooks = RecordingHookSink::attach(&slot.hooks());
+        let now = SystemTime::now();
+        let inbound = slot.inbound_store().unwrap();
+        let steer = InboundRecord {
+            received_at: Rfc3339::at(now),
+            ..InboundRecord::steer_fixture(&fake_hash(0x1a), &fake_hash(0x2b), "m-1")
+        };
+        let question = InboundRecord {
+            id: "m-2".into(),
+            received_at: Rfc3339::at(now),
+            ..InboundRecord::fixture()
+        };
+        inbound.upsert(steer, now).unwrap();
+        inbound.upsert(question, now).unwrap();
+
+        slot.dismiss_inbound("m-1", true).await.unwrap();
+        slot.dismiss_inbound("m-2", true).await.unwrap();
+
+        let store = ReviewStore::new(
+            started.runtime.cache_dir(),
+            &started.runtime.current_instance_id(),
+        );
+        let listed = store.list(SystemTime::now()).unwrap();
+        let [filed] = &listed[..] else {
+            panic!("{listed:?}");
+        };
+        assert_eq!(filed.handle, handle("m-1"));
+        assert_eq!(filed.answered_by, AnsweredBy::Owner);
+        assert_eq!(filed.disposition, Disposition::Dismissed);
+        assert_eq!(filed.answer, "");
+        let fired = hooks.snapshot();
+        assert!(
+            !fired
+                .iter()
+                .any(|(event, _)| *event == HookEvent::MeshSteerAnswered),
+            "{fired:?}"
+        );
         assert!(slot.stop().await.unwrap());
         started.relay_handle.abort();
     }
