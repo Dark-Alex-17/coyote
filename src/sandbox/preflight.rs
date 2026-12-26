@@ -192,7 +192,7 @@ mod tests {
     use crate::config::BASE_KIT_HANDLE;
     use crate::sandbox::kit::{KitSummary, SYNTAX_LINE};
     use crate::sandbox::mcp_credentials::{
-        CredentialSpec, MCP_MIXIN_NAME, render_mixin_yaml, secret_service_id,
+        CredentialSource, CredentialSpec, MCP_MIXIN_NAME, render_mixin_yaml, secret_service_id,
     };
     use std::env;
     use std::fs;
@@ -280,7 +280,7 @@ mod tests {
 
     fn generated(root: &Path, secret_name: &str) -> KitDir {
         let spec = CredentialSpec {
-            secret_name: secret_name.to_string(),
+            source: CredentialSource::VaultSecret(secret_name.to_string()),
             service_id: secret_service_id(secret_name),
             env_var: "KEY".to_string(),
             proxy_managed: true,

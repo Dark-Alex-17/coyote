@@ -1,4 +1,7 @@
-use crate::mcp::oauth::{force_refresh_mcp_token, load_or_refresh_mcp_token};
+use crate::mcp::oauth::{
+    force_refresh_mcp_token, load_or_refresh_mcp_token, sandbox_not_signed_in_hint,
+};
+use crate::sandbox::SANDBOX_ENV_FLAG;
 use http::{HeaderName, HeaderValue};
 use log::debug;
 use rmcp::model::ClientJsonRpcMessage;
@@ -7,6 +10,7 @@ use rmcp::transport::streamable_http_client::{
     AuthRequiredError, StreamableHttpClient, StreamableHttpError, StreamableHttpPostResponse,
 };
 use std::collections::HashMap;
+use std::env;
 use std::future::Future;
 use std::sync::Arc;
 
@@ -53,11 +57,16 @@ impl<C: StreamableHttpClient + Sync> McpOAuthClient<C> {
     }
 
     fn auth_required(&self) -> StreamableHttpError<C::Error> {
-        StreamableHttpError::AuthRequired(AuthRequiredError::new(format!(
-            "no valid OAuth token for MCP server '{server}'; \
-             run `.mcp auth {server}` to re-authenticate",
-            server = self.server
-        )))
+        let message = if env::var_os(SANDBOX_ENV_FLAG).is_some() {
+            sandbox_not_signed_in_hint(&self.server)
+        } else {
+            format!(
+                "no valid OAuth token for MCP server '{server}'; \
+                 run `.mcp auth {server}` to re-authenticate",
+                server = self.server
+            )
+        };
+        StreamableHttpError::AuthRequired(AuthRequiredError::new(message))
     }
 
     async fn post_with_retry<F, Fut>(
@@ -206,6 +215,8 @@ mod tests {
     use super::*;
     use crate::config::paths;
     use crate::mcp::oauth::test_support::with_temp_cache;
+    use crate::sandbox::mcp_credentials::mcp_oauth_env_var;
+    use crate::testing::EnvVarGuard;
     use futures_util::StreamExt;
     use parking_lot::Mutex;
     use serial_test::serial;
@@ -370,6 +381,7 @@ mod tests {
     #[test]
     #[serial]
     fn injects_token_from_disk_when_auth_header_none() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-inject", "tok-live", FRESH);
             let inner = FakeInner::default();
@@ -427,13 +439,20 @@ mod tests {
     #[test]
     #[serial]
     fn missing_token_returns_auth_required_without_calling_inner() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             let inner = FakeInner::default();
             let client = McpOAuthClient::new(inner.clone(), "wrapper-no-token");
 
             let result = post(&client, None);
 
-            assert!(matches!(result, Err(StreamableHttpError::AuthRequired(_))));
+            let Err(StreamableHttpError::AuthRequired(err)) = result else {
+                panic!("expected AuthRequired, got {result:?}");
+            };
+            assert_eq!(
+                err.www_authenticate_header,
+                "no valid OAuth token for MCP server 'wrapper-no-token'; run `.mcp auth wrapper-no-token` to re-authenticate"
+            );
             assert!(inner.calls.lock().is_empty());
         });
     }
@@ -441,6 +460,7 @@ mod tests {
     #[test]
     #[serial]
     fn rejected_token_forces_refresh_and_retries_once() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-retry", "tok-a", FRESH);
             let inner = FakeInner::default();
@@ -468,6 +488,7 @@ mod tests {
     #[test]
     #[serial]
     fn failed_force_refresh_propagates_original_error_after_one_call() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-refresh-fail", "tok-a", FRESH);
             let inner = FakeInner::default();
@@ -488,6 +509,7 @@ mod tests {
     #[test]
     #[serial]
     fn second_rejection_after_retry_propagates_original_error() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-double-401", "tok-a", FRESH);
             let inner = FakeInner::default();
@@ -510,6 +532,7 @@ mod tests {
     #[test]
     #[serial]
     fn non_auth_retry_error_propagates_as_is() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-retry-transport", "tok-a", FRESH);
             let inner = FakeInner::default();
@@ -533,6 +556,7 @@ mod tests {
     #[test]
     #[serial]
     fn sized_post_delegates_to_inner_sized_variant() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-sized-post", "tok-live", FRESH);
             let inner = FakeInner::default();
@@ -561,6 +585,7 @@ mod tests {
     #[test]
     #[serial]
     fn sized_get_stream_delegates_to_inner_sized_variant() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-sized-get", "tok-live", FRESH);
             let inner = FakeInner::default();
@@ -589,6 +614,7 @@ mod tests {
     #[test]
     #[serial]
     fn get_stream_does_not_retry_on_rejection() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-get-401", "tok-live", FRESH);
             let inner = FakeInner::default();
@@ -611,6 +637,7 @@ mod tests {
     #[test]
     #[serial]
     fn delete_session_injects_token() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-delete", "tok-live", FRESH);
             let inner = FakeInner::default();
@@ -634,6 +661,7 @@ mod tests {
     #[test]
     #[serial]
     fn auth_required_error_contains_no_token_material() {
+        let _sandbox = EnvVarGuard::unset(SANDBOX_ENV_FLAG);
         with_temp_cache(|| {
             write_token_file("wrapper-redact", "stale-secret-token", 0);
             let inner = FakeInner::default();
@@ -645,6 +673,79 @@ mod tests {
             let debug = format!("{err:?}");
             assert!(!display.contains("stale-secret-token"));
             assert!(!debug.contains("stale-secret-token"));
+            assert!(inner.calls.lock().is_empty());
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_injects_the_env_token_over_the_token_on_disk() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::set(mcp_oauth_env_var("sbx-inject"), "sentinel");
+        with_temp_cache(|| {
+            write_token_file("sbx-inject", "tok-disk", FRESH);
+            let inner = FakeInner::default();
+            let client = McpOAuthClient::new(inner.clone(), "sbx-inject");
+
+            let result = post(&client, None);
+
+            assert!(result.is_ok());
+            assert_eq!(
+                *inner.calls.lock(),
+                vec![("post_message", Some("sentinel".to_string()))]
+            );
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_rejection_returns_the_original_error_without_retrying_or_touching_the_token_file() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::set(mcp_oauth_env_var("sbx-401"), "sentinel");
+        with_temp_cache(|| {
+            write_token_file("sbx-401", "tok-disk", FRESH);
+            let path = paths::token_file("mcp_sbx-401");
+            let mtime = fs::metadata(&path).unwrap().modified().unwrap();
+            let inner = FakeInner::default();
+            inner.reject_times.store(1, Ordering::SeqCst);
+            let client = McpOAuthClient::new(inner.clone(), "sbx-401");
+
+            let result = post(&client, None);
+
+            let Err(StreamableHttpError::AuthRequired(err)) = result else {
+                panic!("expected AuthRequired, got {result:?}");
+            };
+            assert_eq!(
+                err.www_authenticate_header,
+                "Bearer error=\"invalid_token\""
+            );
+            assert_eq!(
+                *inner.calls.lock(),
+                vec![("post_message", Some("sentinel".to_string()))]
+            );
+            assert_eq!(fs::metadata(&path).unwrap().modified().unwrap(), mtime);
+        });
+    }
+
+    #[test]
+    #[serial]
+    fn sandbox_without_the_env_token_returns_the_sandbox_hint_without_calling_inner() {
+        let _sandbox = EnvVarGuard::set(SANDBOX_ENV_FLAG, "1");
+        let _token = EnvVarGuard::unset(mcp_oauth_env_var("sbx-no-token"));
+        with_temp_cache(|| {
+            write_token_file("sbx-no-token", "tok-disk", FRESH);
+            let inner = FakeInner::default();
+            let client = McpOAuthClient::new(inner.clone(), "sbx-no-token");
+
+            let result = post(&client, None);
+
+            let Err(StreamableHttpError::AuthRequired(err)) = result else {
+                panic!("expected AuthRequired, got {result:?}");
+            };
+            assert_eq!(
+                err.www_authenticate_header,
+                sandbox_not_signed_in_hint("sbx-no-token")
+            );
             assert!(inner.calls.lock().is_empty());
         });
     }
