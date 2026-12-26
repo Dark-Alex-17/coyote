@@ -46,7 +46,9 @@ pub(super) async fn offer_restart(
                 && expect.met_by(&states)
             {
                 let listed = expect.listed();
-                if !listed.is_empty() {
+                if listed.is_empty() {
+                    out_path_text(&no_longer_has_text(&expect.gone()));
+                } else {
                     out_path_text(&already_loaded_text(&listed));
                 }
                 return Ok(());
@@ -242,6 +244,13 @@ fn already_loaded_text(names: &[String]) -> String {
     )
 }
 
+fn no_longer_has_text(names: &[String]) -> String {
+    format!(
+        "Nothing changed: the mesh service no longer has {}.",
+        quoted_names(names)
+    )
+}
+
 /// `'a'`, `'a' and 'b'`, `'a', 'b' and 'c'`.
 fn quoted_names(names: &[String]) -> String {
     let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
@@ -282,7 +291,8 @@ mod tests {
     const KICKSTART: &str = "launchctl kickstart -k gui/501/com.coyote.rnsd";
     const RUNNING_AGENT: &str = "gui/501/com.coyote.rnsd = {\n\tstate = running\n\targuments = {\n\t\t/Users/ada/.local/bin/rnsd\n\t\t--config\n\t\t/Users/ada/.reticulum\n\t}\n}\n";
 
-    /// Answers each call from `answer` by its call line, recording the calls.
+    /// Answers each call from `answer` by its call line, recording the calls with any env
+    /// as leading `KEY=value` words.
     struct Tools {
         answer: fn(&str) -> (i32, &'static str),
         calls: Mutex<Vec<String>>,
@@ -303,9 +313,17 @@ mod tests {
 
     #[async_trait]
     impl ServiceTools for Tools {
-        async fn run(&self, program: &str, args: &[&str]) -> io::Result<ToolOutput> {
-            let call = std::iter::once(program)
-                .chain(args.iter().copied())
+        async fn run(
+            &self,
+            program: &str,
+            args: &[&str],
+            env: &[(&str, &str)],
+        ) -> io::Result<ToolOutput> {
+            let call = env
+                .iter()
+                .map(|(key, value)| format!("{key}={value}"))
+                .chain(std::iter::once(program.to_string()))
+                .chain(args.iter().map(|arg| arg.to_string()))
                 .collect::<Vec<_>>()
                 .join(" ");
             let (code, stdout) = (self.answer)(&call);
@@ -604,6 +622,14 @@ mod tests {
             already_loaded_text(&names(&["Hub"])),
             "Nothing changed: the mesh service already has 'Hub'."
         );
+        assert_eq!(
+            no_longer_has_text(&names(&["a"])),
+            "Nothing changed: the mesh service no longer has 'a'."
+        );
+        assert_eq!(
+            no_longer_has_text(&names(&["a", "b"])),
+            "Nothing changed: the mesh service no longer has 'a' and 'b'."
+        );
     }
 
     #[test]
@@ -630,7 +656,12 @@ mod tests {
                 verified_text(&service, &Verified::NoAnswer),
             ]);
         }
-        texts.extend([NO_SERVICE.to_string(), UNSUPPORTED_PLATFORM.to_string()]);
+        texts.extend([
+            NO_SERVICE.to_string(),
+            UNSUPPORTED_PLATFORM.to_string(),
+            already_loaded_text(&names(&["Hub"])),
+            no_longer_has_text(&names(&["Hub"])),
+        ]);
         for text in texts {
             // The fixtures' config dirs are named `.reticulum`, which is the user's text.
             let prose = [SYSTEMD_UNIT, LAUNCHD_LABEL, SCHEDULED_TASK, ".reticulum"]
@@ -727,6 +758,34 @@ mod tests {
         assert_eq!(
             capture::stdout_lines(),
             ["Nothing changed: the mesh service already has 'Hub'."]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_unchanged_removal_already_gone_says_so_without_an_offer() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(Some(Vec::new()));
+        let remove = [
+            Change::Remove {
+                name: "a".to_string(),
+            },
+            Change::Remove {
+                name: "b".to_string(),
+            },
+        ];
+
+        offer(&tools, &probe, &remove, &Applied::Unchanged, false)
+            .await
+            .unwrap();
+
+        assert!(tools.calls().is_empty());
+        assert_eq!(probe.polls(), 1);
+        assert_eq!(
+            capture::stdout_lines(),
+            ["Nothing changed: the mesh service no longer has 'a' and 'b'."]
         );
     }
 

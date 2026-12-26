@@ -60,10 +60,16 @@ fn first_line(text: &str) -> Option<&str> {
 }
 
 /// The service-manager tools: systemctl, launchctl, id and powershell. Async so a restart
-/// never blocks a runtime worker, and `&self` so a REPL future can hold it.
+/// never blocks a runtime worker, and `&self` so a REPL future can hold it. `env` is set
+/// on the child on top of the inherited environment.
 #[async_trait]
 pub(crate) trait ServiceTools: Send + Sync {
-    async fn run(&self, program: &str, args: &[&str]) -> io::Result<ToolOutput>;
+    async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> io::Result<ToolOutput>;
 }
 
 /// Runs the tools on this host. The caller bounds each run with `TOOL_TIMEOUT`, and a run
@@ -72,7 +78,12 @@ pub(crate) struct SystemTools;
 
 #[async_trait]
 impl ServiceTools for SystemTools {
-    async fn run(&self, program: &str, args: &[&str]) -> io::Result<ToolOutput> {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> io::Result<ToolOutput> {
         // A test hands in a scripted fake; this keeps one that forgets from restarting the
         // developer's own service.
         if cfg!(test) {
@@ -80,6 +91,7 @@ impl ServiceTools for SystemTools {
         }
         let output = tokio::process::Command::new(program)
             .args(args)
+            .envs(env.iter().copied())
             .stdin(Stdio::null())
             .kill_on_drop(true)
             .output()
@@ -180,31 +192,44 @@ impl Service {
         }
     }
 
-    fn restart_call(&self) -> (&'static str, Vec<String>) {
+    fn restart_call(&self) -> RestartCall {
         match &self.kind {
-            ServiceKind::SystemdUser => (
-                "systemctl",
-                ["--user", "restart", SYSTEMD_UNIT]
+            ServiceKind::SystemdUser => RestartCall {
+                program: "systemctl",
+                args: ["--user", "restart", SYSTEMD_UNIT]
                     .map(String::from)
                     .to_vec(),
-            ),
-            ServiceKind::LaunchdAgent { domain } => (
-                "launchctl",
-                vec![
+                env: Vec::new(),
+            },
+            ServiceKind::LaunchdAgent { domain } => RestartCall {
+                program: "launchctl",
+                args: vec![
                     "kickstart".to_string(),
                     "-k".to_string(),
                     format!("{domain}/{LAUNCHD_LABEL}"),
                 ],
-            ),
-            ServiceKind::ScheduledTask => (
-                POWERSHELL,
-                powershell_args(&format!(
-                    "$ErrorActionPreference = 'Stop'; {}",
-                    self.restart_command()
+                env: Vec::new(),
+            },
+            // Unlike the printed line, the run script takes the dir from the environment:
+            // powershell treats the curly single quotes as quotes too, so a dir spliced
+            // into a literal could end it. Windows paths ignore case, and so does the match.
+            ServiceKind::ScheduledTask => RestartCall {
+                program: POWERSHELL,
+                args: powershell_args(&format!(
+                    "$ErrorActionPreference = 'Stop'; $needle = '--config \"' + $env:{RESTART_DIR_VAR} + '\"'; Stop-ScheduledTask -TaskName '{SCHEDULED_TASK}'; Get-CimInstance Win32_Process | Where-Object {{ $_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.ProcessId -ne $PID }} | ForEach-Object {{ taskkill.exe /PID $_.ProcessId /T /F }}; Start-ScheduledTask -TaskName '{SCHEDULED_TASK}'"
                 )),
-            ),
+                env: vec![(RESTART_DIR_VAR, self.config_dir.display().to_string())],
+            },
         }
     }
+}
+
+const RESTART_DIR_VAR: &str = "COYOTE_RNSD_DIR";
+
+struct RestartCall {
+    program: &'static str,
+    args: Vec<String>,
+    env: Vec<(&'static str, String)>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -261,7 +286,7 @@ async fn detect_systemd(tools: &dyn ServiceTools, config_dir: &Path) -> Detectio
         SYSTEMD_UNIT,
         "--property=ActiveState,FragmentPath",
     ];
-    let shown = match run_bounded(tools, "systemctl", &args).await {
+    let shown = match run_bounded(tools, "systemctl", &args, &[]).await {
         Ok(output) if output.success() => output.stdout,
         Ok(output) => return unavailable(output.detail()),
         Err(failed) => return unavailable(failed.detail()),
@@ -295,7 +320,7 @@ async fn detect_systemd(tools: &dyn ServiceTools, config_dir: &Path) -> Detectio
 }
 
 async fn detect_launchd(tools: &dyn ServiceTools, config_dir: &Path) -> Detection {
-    let uid = match run_bounded(tools, "id", &["-u"]).await {
+    let uid = match run_bounded(tools, "id", &["-u"], &[]).await {
         Ok(output) if output.success() => match output.stdout.trim().parse::<u32>() {
             Ok(uid) => uid,
             Err(_) => {
@@ -309,7 +334,7 @@ async fn detect_launchd(tools: &dyn ServiceTools, config_dir: &Path) -> Detectio
     let domain = format!("gui/{uid}");
     let target = format!("{domain}/{LAUNCHD_LABEL}");
     let kind = ServiceKind::LaunchdAgent { domain };
-    let printed = match run_bounded(tools, "launchctl", &["print", &target]).await {
+    let printed = match run_bounded(tools, "launchctl", &["print", &target], &[]).await {
         Ok(output) if output.success() => output.stdout,
         // launchctl print exits non-zero, 113 in practice, for a job that is not loaded.
         Ok(_) => return Detection::NotFound(Unidentified::NoService),
@@ -342,7 +367,7 @@ async fn detect_scheduled_task(tools: &dyn ServiceTools, config_dir: &Path) -> D
     );
     let args = powershell_args(&script);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    let printed = match run_bounded(tools, POWERSHELL, &args).await {
+    let printed = match run_bounded(tools, POWERSHELL, &args, &[]).await {
         Ok(output) if output.success() => output.stdout,
         Ok(output) => return manager_unavailable("Task Scheduler", output.detail(), None),
         Err(failed) => return manager_unavailable("Task Scheduler", failed.detail(), None),
@@ -477,8 +502,9 @@ async fn run_bounded(
     tools: &dyn ServiceTools,
     program: &str,
     args: &[&str],
+    env: &[(&str, &str)],
 ) -> Result<ToolOutput, RunFailure> {
-    match timeout(TOOL_TIMEOUT, tools.run(program, args)).await {
+    match timeout(TOOL_TIMEOUT, tools.run(program, args, env)).await {
         Ok(Ok(output)) => Ok(output),
         Ok(Err(err)) => Err(RunFailure::NotRun(err)),
         Err(_) => Err(RunFailure::TimedOut),
@@ -496,9 +522,14 @@ pub(crate) async fn restart(
     tools: &dyn ServiceTools,
     service: &Service,
 ) -> Result<(), RestartFailed> {
-    let (program, args) = service.restart_call();
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-    match run_bounded(tools, program, &args).await {
+    let call = service.restart_call();
+    let args: Vec<&str> = call.args.iter().map(String::as_str).collect();
+    let env: Vec<(&str, &str)> = call
+        .env
+        .iter()
+        .map(|(key, value)| (*key, value.as_str()))
+        .collect();
+    match run_bounded(tools, call.program, &args, &env).await {
         Ok(output) if output.success() => Ok(()),
         Ok(output) => Err(RestartFailed::Exited {
             detail: output.detail(),
@@ -557,6 +588,10 @@ impl Expectation {
 
     pub(crate) fn listed(&self) -> Vec<String> {
         shown(&self.listed)
+    }
+
+    pub(crate) fn gone(&self) -> Vec<String> {
+        shown(&self.gone)
     }
 
     /// Whether `states` already shows every change, each added interface online. An empty

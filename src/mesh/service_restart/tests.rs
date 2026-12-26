@@ -27,16 +27,22 @@ fn answer(code: i32, stdout: impl Into<String>, stderr: &str) -> Reply {
 }
 
 /// Answers each call with the next scripted reply after checking it is the expected call
-/// line, with an `-EncodedCommand` argument shown decoded.
+/// line, with an `-EncodedCommand` argument shown decoded, and records each call's env.
 struct ScriptedTools {
     script: Mutex<VecDeque<(String, Reply)>>,
+    envs: Mutex<Vec<Vec<(String, String)>>>,
 }
 
 impl ScriptedTools {
     fn new(script: impl IntoIterator<Item = (String, Reply)>) -> Self {
         Self {
             script: Mutex::new(script.into_iter().collect()),
+            envs: Mutex::new(Vec::new()),
         }
+    }
+
+    fn envs(&self) -> Vec<Vec<(String, String)>> {
+        self.envs.lock().unwrap().clone()
     }
 
     fn assert_done(&self) {
@@ -53,8 +59,18 @@ impl ScriptedTools {
 
 #[async_trait]
 impl ServiceTools for ScriptedTools {
-    async fn run(&self, program: &str, args: &[&str]) -> io::Result<ToolOutput> {
+    async fn run(
+        &self,
+        program: &str,
+        args: &[&str],
+        env: &[(&str, &str)],
+    ) -> io::Result<ToolOutput> {
         let call = call_line(program, args);
+        self.envs.lock().unwrap().push(
+            env.iter()
+                .map(|(key, value)| (key.to_string(), value.to_string()))
+                .collect(),
+        );
         let (expected, reply) = self
             .script
             .lock()
@@ -557,11 +573,33 @@ async fn each_restart_runs_exactly_the_scripts_line() {
         Ok(())
     );
     let task = scheduled_task(WINDOWS_DIR);
-    let line = format!(
-        "powershell.exe -NoProfile -NonInteractive -EncodedCommand $ErrorActionPreference = 'Stop'; {}",
-        task.restart_command()
+    let tools = ScriptedTools::new([call(TASK_RESTART, ok())]);
+    assert_eq!(restart(&tools, &task).await, Ok(()));
+    tools.assert_done();
+    assert_eq!(
+        tools.envs(),
+        [vec![(
+            "COYOTE_RNSD_DIR".to_string(),
+            WINDOWS_DIR.to_string()
+        )]]
     );
-    assert_eq!(restart_with(call(&line, ok()), &task).await, Ok(()));
+}
+
+const TASK_RESTART: &str = "powershell.exe -NoProfile -NonInteractive -EncodedCommand $ErrorActionPreference = 'Stop'; $needle = '--config \"' + $env:COYOTE_RNSD_DIR + '\"'; Stop-ScheduledTask -TaskName 'Coyote rnsd'; Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -and $_.CommandLine.IndexOf($needle, [System.StringComparison]::OrdinalIgnoreCase) -ge 0 -and $_.ProcessId -ne $PID } | ForEach-Object { taskkill.exe /PID $_.ProcessId /T /F }; Start-ScheduledTask -TaskName 'Coyote rnsd'";
+
+#[tokio::test]
+async fn the_windows_restart_takes_a_dir_with_any_quote_as_data() {
+    let dir = "C:\\Users\\Ada O\u{2019}Hara\\.reticulum";
+    let tools = ScriptedTools::new([call(TASK_RESTART, answer(0, "", ""))]);
+
+    assert_eq!(restart(&tools, &scheduled_task(dir)).await, Ok(()));
+
+    tools.assert_done();
+    assert!(!TASK_RESTART.contains(dir));
+    assert_eq!(
+        tools.envs(),
+        [vec![("COYOTE_RNSD_DIR".to_string(), dir.to_string())]]
+    );
 }
 
 #[tokio::test(start_paused = true)]
@@ -745,7 +783,7 @@ async fn interfaces_are_matched_by_their_config_name_never_their_full_name() {
 
 #[tokio::test]
 async fn system_tools_refuse_in_tests() {
-    let refused = SystemTools.run("true", &[]).await.unwrap_err();
+    let refused = SystemTools.run("true", &[], &[]).await.unwrap_err();
     assert_eq!(refused.to_string(), "a test never runs the service manager");
 }
 
