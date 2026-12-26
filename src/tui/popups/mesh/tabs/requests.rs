@@ -1118,4 +1118,140 @@ mod tests {
             assert!(state.modal.is_none());
         });
     }
+
+    /// The Requests tab open on `row` in the list, drawn at `width` x `height`.
+    fn listed_on(width: u16, height: u16, row: &RowKey) -> Harness {
+        let mut harness = open_on(width, height, fixtures::view());
+        press(&mut harness, KeyCode::Tab);
+        assert_eq!(state_of(&mut harness).tab, Tab::Requests);
+        select(state_of(&mut harness), row);
+        harness.draw();
+        harness
+    }
+
+    #[test]
+    fn enter_on_a_question_opens_the_answer_dialog() {
+        let mut harness = listed_on(120, 36, &question());
+        press(&mut harness, KeyCode::Enter);
+        assert_eq!(modal_kind(state_of(&mut harness)), Some(Modal::Answer));
+    }
+
+    #[test]
+    fn the_grant_dialogs_same_as_line_follows_the_highlight() {
+        let lines = [
+            ".mesh files grant fr --for 30m",
+            ".mesh files grant fr --for 2h",
+            ".mesh files grant fr --for 1d",
+            ".mesh files grant fr --for <up to 30d>",
+            ".mesh files grant fr --standing --workspace",
+            ".mesh files grant fr --standing --global",
+            ".mesh files refuse fr",
+        ];
+        for (width, height) in [(120, 36), (80, 24)] {
+            let mut harness = listed_on(width, height, &file_ask());
+            press(&mut harness, KeyCode::Enter);
+            assert_eq!(modal_kind(state_of(&mut harness)), Some(Modal::Grant));
+            for (at, line) in lines.iter().enumerate() {
+                if at > 0 {
+                    press(&mut harness, KeyCode::Down);
+                }
+                let screen = harness.draw();
+                let same_as = screen
+                    .lines()
+                    .find(|row| row.contains("Same as "))
+                    .unwrap_or_else(|| panic!("no Same as line at {width}x{height}:\n{screen}"));
+                assert!(
+                    same_as.contains(&format!("Same as {line} ")),
+                    "option {} at {width}x{height}: {same_as}",
+                    at + 1
+                );
+                for digit in 1..=7 {
+                    assert!(
+                        screen.contains(&format!(" {digit}  ")),
+                        "option {digit} is not drawn at {width}x{height}:\n{screen}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_list_narrowed_to_files_still_grants_from_its_one_row() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        press(&mut harness, KeyCode::Tab);
+        press(&mut harness, KeyCode::Char('3'));
+        assert_eq!(shown_requests(state_of(&mut harness)), vec![file_ask()]);
+        select(state_of(&mut harness), &file_ask());
+        harness.draw();
+        press(&mut harness, KeyCode::Enter);
+        assert_eq!(modal_kind(state_of(&mut harness)), Some(Modal::Grant));
+        press(&mut harness, KeyCode::Esc);
+        let state = state_of(&mut harness);
+        assert!(state.modal.is_none());
+        assert_eq!(state.filter, 2, "cancelling the dialog keeps the filter");
+        assert_eq!(shown_requests(state), vec![file_ask()]);
+    }
+
+    #[test]
+    fn no_hidden_entry_shows_on_requests_or_its_key_help() {
+        let hidden = [
+            "Health check",
+            "health check",
+            "setup wizard",
+            "S setup",
+            "p public nodes",
+            "Invite someone",
+            "Connect with a code",
+            "Accept a reply code",
+        ];
+        let mut screens = Vec::new();
+        for row in [question(), file_ask(), knock()] {
+            let mut harness = listed_on(120, 36, &row);
+            screens.push(harness.draw());
+            press(&mut harness, KeyCode::Right);
+            screens.push(harness.draw());
+            press(&mut harness, KeyCode::Char('?'));
+            screens.push(harness.draw());
+        }
+        let mut harness = listed_on(120, 36, &file_ask());
+        press(&mut harness, KeyCode::Char(' '));
+        screens.push(harness.draw());
+        for screen in &screens {
+            for entry in hidden {
+                assert!(!screen.contains(entry), "{entry} is shown:\n{screen}");
+            }
+        }
+    }
+
+    #[test]
+    fn with_no_requests_every_key_is_quiet() {
+        let none = fixtures::view_with(|view| view.requests.clear());
+        let mut state = requests(none);
+        assert_eq!(shown_requests(&state), vec![]);
+        for key in [
+            PopupKey::Enter,
+            PopupKey::Act('t'),
+            PopupKey::Act('T'),
+            PopupKey::Act('i'),
+            PopupKey::Act('r'),
+            PopupKey::Act('c'),
+            PopupKey::Act('2'),
+            PopupKey::Act('4'),
+            PopupKey::Act('1'),
+        ] {
+            let outcome = state.on_key(key, &CX);
+            assert!(
+                !matches!(outcome, PopupOutcome::Run(_) | PopupOutcome::ToComposer(_)),
+                "a key acted on no request"
+            );
+            assert!(state.modal.is_none(), "a dialog opened on no request");
+        }
+        let mut harness = open_on(80, 24, fixtures::view_with(|view| view.requests.clear()));
+        press(&mut harness, KeyCode::Tab);
+        let row = heading_row(&mut harness);
+        for filter in FILTERS {
+            let counted = format!("{} 0", filter.label);
+            assert!(row.contains(&counted), "{counted} in {row}");
+        }
+    }
 }

@@ -733,12 +733,14 @@ fn draw_menu_option(
     );
     let label_x = number_x + 3;
     let text_end = inner.right().saturating_sub(1);
-    let aside_x = aside.map_or(text_end, |aside| {
+    let aside = aside.map(|aside| {
         let width = u16::try_from(aside.width()).unwrap_or(u16::MAX);
-        text_end.saturating_sub(width).max(label_x)
+        (aside, text_end.saturating_sub(width).max(label_x))
     });
-    if let Some(aside) = aside {
-        let left = usize::from(text_end - aside_x);
+    let aside = aside.filter(|&(_, aside_x)| aside_x < text_end);
+    let aside_x = aside.map_or(text_end, |(_, aside_x)| aside_x);
+    if let Some((aside, aside_x)) = aside {
+        let left = usize::from(text_end.saturating_sub(aside_x));
         buf.set_stringn(aside_x, inner.y, aside, left, theme.faded);
     }
     let label_room = match aside {
@@ -1200,6 +1202,20 @@ mod tests {
             assert!(found(&buf, label).is_some(), "{label}");
         }
         assert!(found(&buf, "Same as").is_none());
+    }
+
+    #[test]
+    fn a_narrow_menu_with_asides_draws_without_panicking() {
+        let menu = noted_menu();
+        for width in 1..=14 {
+            let area = Rect::new(0, 0, width, 12);
+            let mut buf = Buffer::empty(area);
+            DialogView {
+                dialog: &menu,
+                theme: &Theme::fallback(true),
+            }
+            .render(area, &mut buf);
+        }
     }
 
     #[test]
