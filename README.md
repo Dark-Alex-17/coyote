@@ -461,8 +461,8 @@ is the mesh service:
 1. Install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`; on Windows `winget install astral-sh.uv`), or pipx.
 2. `uv tool install rns==1.6.2`, or `pipx install rns==1.6.2`.
 3. Start it with `rnsd`. To keep it running in the background, run `nohup rnsd -s >/dev/null 2>&1 &` (Linux, macOS)
-   or `Start-Process rnsd -ArgumentList '-s' -WindowStyle Hidden` (Windows). To start it at every login, use the relay
-   script above.
+   or `Start-Process rnsd -ArgumentList '-s' -WindowStyle Hidden` (Windows). To start it at every login, use the mesh
+   relay script from [Prerequisites](#prerequisites).
 4. If a step fails, follow the [Reticulum install guide](https://reticulum.network/manual/gettingstartedfast.html).
 
 ---

@@ -15,8 +15,10 @@
 //! - `.mesh help` lists the verb; `--help` and a stray argument print the usage.
 //! - The configured local port is offered as Keep "port <port>".
 //! - With no mesh service running, the default one gets the offer to install it, which
-//!   defaults to No; a named one gets the steps by hand and no offer. No test here ever
-//!   answers yes to the offer, so the relay script never runs.
+//!   defaults to No; a named one gets the steps by hand and no offer. Yes is answered
+//!   only with stub `bash`, `systemctl`, `launchctl` and `powershell` first on PATH, so
+//!   the relay script never runs: the stub `bash` logs what it was handed and exits the
+//!   way the test asks.
 //!
 //! Not covered here: with no terminal the wizard prints the usage only. No black-box
 //! path reaches that: `--repl` refuses a non-terminal stdin and macros refuse literal
@@ -243,6 +245,20 @@ fn mesh_block(config: &str) -> String {
         }
     }
     out.join("\n")
+}
+
+/// The `rns==<version>` the bundled relay script installs, which Coyote's own texts
+/// name; tests/scripts_pins.rs keeps the two equal.
+fn rns_spec() -> String {
+    let script =
+        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/mesh-relay.sh"))
+            .unwrap();
+    script
+        .lines()
+        .find_map(|line| line.strip_prefix("DEFAULT_RNS_SPEC=\""))
+        .and_then(|rest| rest.strip_suffix('"'))
+        .expect("scripts/mesh-relay.sh sets no DEFAULT_RNS_SPEC=\"...\"")
+        .to_string()
 }
 
 /// Yes at the confirm writes the `mesh:` block, keeps every other key and the old file
@@ -512,8 +528,14 @@ fn help_lists_setup_and_a_stray_argument_asks_nothing() {
 
 /// With the named mesh service not running, the wizard still writes the block and then
 /// prints the steps to install a mesh service by hand, with no offer to install one.
+/// Skipped where a mesh service answers at the default endpoint, which the named one
+/// shares off Linux.
 #[test]
 fn a_named_mesh_service_not_running_gets_the_steps_by_hand_after_the_write() {
+    if default_service_may_answer() {
+        eprintln!("skipped: something answers where the default mesh service listens");
+        return;
+    }
     let install = fresh_install_on_port("no-service", closed_port());
     let mut session = start(&install);
     walk_fresh_answers(&mut session);
@@ -524,9 +546,10 @@ fn a_named_mesh_service_not_running_gets_the_steps_by_hand_after_the_write() {
     let shown = format!("{after}{tail}");
     exit_clean(&mut session);
 
+    let uv_install = format!("uv tool install {}", rns_spec());
     for want in [
         "The mesh service Coyote is set to use (work) is not running.",
-        "uv tool install rns==1.6.2",
+        uv_install.as_str(),
     ] {
         assert!(
             shown.contains(want),
@@ -610,11 +633,12 @@ fn the_default_mesh_service_not_running_gets_the_offer_and_enter_declines_it() {
     let shown = format!("{after}{tail}");
     exit_clean(&mut session);
 
+    let uv_install = format!("uv tool install {}", rns_spec());
     for want in [
         "The mesh service was not installed.",
         "scripts/mesh-relay.sh | bash",
         "To install the mesh service yourself:",
-        "uv tool install rns==1.6.2",
+        uv_install.as_str(),
     ] {
         assert!(
             shown.contains(want),
@@ -694,4 +718,250 @@ fn reaching_beyond_this_network_names_network_find_and_does_not_run_it() {
             && !shown.contains("Looking up public entries"),
         "the wizard ran the find flow inline:\n{shown}"
     );
+}
+
+/// How the stub `bash` ends.
+#[derive(Clone, Copy)]
+enum StubEnd {
+    Exit(i32),
+    Signal,
+}
+
+/// A dir holding the stub tools, and the dir they log into.
+struct Stubs {
+    bin: PathBuf,
+    log: PathBuf,
+}
+
+fn stub_tools(install: &Probe) -> Stubs {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = install.temp_root.join("stub-bin");
+    let log = install.temp_root.join("stub-log");
+    fs::create_dir_all(&bin).unwrap();
+    fs::create_dir_all(&log).unwrap();
+    let bash = "#!/bin/sh\n\
+        echo \"bash $*\" >> \"$STUB_LOG/calls\"\n\
+        if [ -f \"$1\" ]; then\n\
+          cp \"$1\" \"$STUB_LOG/script\"\n\
+          dirname \"$1\" > \"$STUB_LOG/dir\"\n\
+          ls -ld \"$(dirname \"$1\")\" > \"$STUB_LOG/dir-mode\"\n\
+        fi\n\
+        echo '[coyote-mesh] stub relay script ran'\n\
+        if [ \"$STUB_END\" = signal ]; then kill -9 $$; fi\n\
+        exit \"$STUB_END\"\n";
+    let other = "#!/bin/sh\necho \"$(basename \"$0\") $*\" >> \"$STUB_LOG/calls\"\nexit 1\n";
+    for (name, body) in [
+        ("bash", bash),
+        ("systemctl", other),
+        ("launchctl", other),
+        ("powershell", other),
+        ("powershell.exe", other),
+    ] {
+        let path = bin.join(name);
+        fs::write(&path, body).unwrap();
+        fs::set_permissions(&path, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    Stubs { bin, log }
+}
+
+/// Collapses every run of whitespace to one space, so a line the REPL wraps still
+/// matches its sentence.
+fn flat(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Runs `.mesh setup` on a fresh install picking the default mesh service, answers y to
+/// the install offer with the stub `bash` ending as `end`, and returns what was shown
+/// after the offer, the stubs, and the install.
+fn accept_the_offer(label: &str, end: StubEnd) -> (String, Stubs, Probe) {
+    let install = fresh_install_on_port(label, closed_port());
+    let stubs = stub_tools(&install);
+    let path = format!(
+        "{}:{}",
+        stubs.bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut cmd = command(&install);
+    cmd.env("PATH", path)
+        .env("STUB_LOG", &stubs.log)
+        .env(
+            "STUB_END",
+            match end {
+                StubEnd::Exit(code) => code.to_string(),
+                StubEnd::Signal => "signal".to_string(),
+            },
+        )
+        .args(["--repl", "--session", "setup"]);
+    let mut session = spawn_repl(cmd);
+    wait_for(&mut session, SESSION_PROMPT);
+    settle(&mut session);
+
+    keys(&mut session, ".mesh setup\r");
+    ask(&mut session, Q_DISPLAY, TEXT_READY);
+    keys(&mut session, "Alpha");
+    enter(&mut session);
+    ask(&mut session, Q_PERSON, TEXT_READY);
+    enter(&mut session);
+    ask(&mut session, Q_SERVICE, MENU_READY);
+    pick(&mut session, "The default one");
+    ask(&mut session, Q_JOIN, MENU_READY);
+    pick(&mut session, "No");
+    ask(&mut session, Q_BRIEF, MENU_READY);
+    pick(&mut session, "manual");
+    ask(&mut session, Q_MAILBOX, MENU_READY);
+    pick(&mut session, "Keep the list");
+    ask(&mut session, Q_WIDER, MENU_READY);
+    pick(&mut session, "only this network");
+    ask(&mut session, Q_CONFIRM, CONFIRM_READY);
+    keys(&mut session, "y");
+    enter(&mut session);
+    let offer = strip_escapes(ask(&mut session, Q_INSTALL, CONFIRM_READY).as_bytes());
+    assert!(
+        flat(&offer).contains(&format!(
+            "The mesh service (`rnsd`) is not running on this machine. Coyote can install it now with the relay script that ships with this version of Coyote. The script installs {}",
+            rns_spec()
+        )),
+        "the install question came without the worded offer:\n{offer}"
+    );
+    keys(&mut session, "y");
+    enter(&mut session);
+    let after = strip_escapes(&wait_for(&mut session, SESSION_PROMPT));
+    let tail = settle(&mut session);
+    exit_clean(&mut session);
+    (format!("{after}{tail}"), stubs, install)
+}
+
+/// Asserts the relay script ran once, from an owner-only temp dir under TMPDIR holding
+/// the bundled script byte for byte, and that the dir is gone afterwards.
+fn assert_ran_the_bundled_script_privately(stubs: &Stubs, install: &Probe, shown: &str) {
+    let calls = fs::read_to_string(stubs.log.join("calls")).unwrap_or_default();
+    let relay_runs: Vec<&str> = calls
+        .lines()
+        .filter(|l| l.starts_with("bash ") && l.ends_with("mesh-relay.sh"))
+        .collect();
+    assert_eq!(
+        relay_runs.len(),
+        1,
+        "the relay script did not run exactly once:\n{calls}\n--- shown ---\n{shown}"
+    );
+    let bundled =
+        fs::read_to_string(PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("scripts/mesh-relay.sh"))
+            .unwrap();
+    let ran = fs::read_to_string(stubs.log.join("script")).unwrap();
+    assert!(
+        ran == bundled,
+        "the script run is not the bundled scripts/mesh-relay.sh"
+    );
+    let dir = PathBuf::from(fs::read_to_string(stubs.log.join("dir")).unwrap().trim());
+    assert!(
+        dir.starts_with(&install.temp_root),
+        "the script ran from {dir:?}, outside TMPDIR {:?}",
+        install.temp_root
+    );
+    let mode = fs::read_to_string(stubs.log.join("dir-mode")).unwrap();
+    assert!(
+        mode.starts_with("drwx------"),
+        "the script dir is not owner-only: {mode}"
+    );
+    assert!(!dir.exists(), "the script dir {dir:?} was left behind");
+}
+
+fn assert_manual_steps(shown: &str) {
+    let flat = flat(shown);
+    let spec = rns_spec();
+    for want in [
+        "To install the mesh service yourself:".to_string(),
+        "curl -LsSf https://astral.sh/uv/install.sh | sh".to_string(),
+        format!("uv tool install {spec}"),
+        format!("pipx install {spec}"),
+        "nohup rnsd -s >/dev/null 2>&1 &".to_string(),
+        "https://reticulum.network/manual/gettingstartedfast.html".to_string(),
+    ] {
+        assert!(
+            flat.contains(&want),
+            "the steps by hand lack {want:?}:\n{shown}"
+        );
+    }
+}
+
+/// Yes at the offer with a relay script that exits 3: the progress line, the script's
+/// own line, the worded failure with the exit code, then the steps by hand; no check.
+#[test]
+fn yes_with_a_failing_relay_script_prints_the_exit_code_and_the_steps() {
+    if default_service_may_answer() {
+        eprintln!("skipped: something answers where the default mesh service listens");
+        return;
+    }
+    let (shown, stubs, install) = accept_the_offer("offer-fail", StubEnd::Exit(3));
+    let text = flat(&shown);
+    for want in [
+        "Installing the mesh service. This can take a few minutes; the relay script's own lines follow.",
+        "[coyote-mesh] stub relay script ran",
+        "The relay script stopped before the mesh service was installed (exit code 3); its lines above say why.",
+    ] {
+        assert!(
+            text.contains(want),
+            "yes with a failing script lacks {want:?}:\n{shown}"
+        );
+    }
+    assert!(
+        !text.contains("Checking that the mesh service answers"),
+        "a failed script was still checked:\n{shown}"
+    );
+    assert_manual_steps(&shown);
+    assert_ran_the_bundled_script_privately(&stubs, &install, &shown);
+    assert!(mesh_block(&read_config(&install)).contains("display_name: Alpha"));
+}
+
+/// Yes at the offer with a relay script a signal stops: the approved signal wording.
+#[test]
+fn yes_with_a_relay_script_stopped_by_a_signal_says_so() {
+    if default_service_may_answer() {
+        eprintln!("skipped: something answers where the default mesh service listens");
+        return;
+    }
+    let (shown, stubs, install) = accept_the_offer("offer-signal", StubEnd::Signal);
+    assert!(
+        flat(&shown).contains(
+            "The relay script stopped before the mesh service was installed (stopped by a signal); its lines above say why."
+        ),
+        "a script stopped by a signal was not reported as such:\n{shown}"
+    );
+    assert_manual_steps(&shown);
+    assert_ran_the_bundled_script_privately(&stubs, &install, &shown);
+}
+
+/// Yes at the offer with a relay script that exits 0 but leaves no service: the check
+/// runs and reports that no service runs through the label, then the steps by hand.
+#[test]
+fn yes_with_a_relay_script_that_sets_up_no_service_reports_the_detection() {
+    if default_service_may_answer() {
+        eprintln!("skipped: something answers where the default mesh service listens");
+        return;
+    }
+    let (shown, stubs, install) = accept_the_offer("offer-none", StubEnd::Exit(0));
+    let text = flat(&shown);
+    let label = if cfg!(target_os = "macos") {
+        "the `com.coyote.rnsd` launchd agent"
+    } else {
+        "the `coyote-rnsd` systemd user service"
+    };
+    for want in [
+        "Installing the mesh service.".to_string(),
+        "Checking that the mesh service answers".to_string(),
+        format!(
+            "The relay script finished, but Coyote found no mesh service running through {label}."
+        ),
+    ] {
+        assert!(
+            text.contains(&want),
+            "yes with no service set up lacks {want:?}:\n{shown}"
+        );
+    }
+    assert!(
+        !text.contains("The mesh service is installed and running"),
+        "no service was set up, yet success was reported:\n{shown}"
+    );
+    assert_manual_steps(&shown);
+    assert_ran_the_bundled_script_privately(&stubs, &install, &shown);
 }

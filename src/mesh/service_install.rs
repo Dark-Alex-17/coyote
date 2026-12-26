@@ -28,6 +28,8 @@ const RELAY_PS1: &str = include_str!("../../scripts/mesh-relay.ps1");
 
 pub(crate) const SCRIPT_TIMEOUT: Duration = Duration::from_secs(600);
 
+const SCRIPT_DIR_ATTEMPTS: u32 = 8;
+
 pub(crate) const INSTALL_QUESTION: &str = "Install the mesh service now?";
 pub(crate) const INSTALLING: &str = "Installing the mesh service. This can take a few minutes; the relay script's own lines follow.";
 pub(crate) const CHECKING: &str = "Checking that the mesh service answers...";
@@ -154,15 +156,23 @@ impl ScriptRunner for SystemRunner {
 struct ScriptDir(PathBuf);
 
 impl ScriptDir {
-    /// The name is unique per run and the dir is created without `recursive`, so a dir
-    /// someone planted under the name is refused rather than used.
     fn create() -> io::Result<Self> {
-        let nanos = SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_nanos();
-        let path =
-            env::temp_dir().join(format!("coyote-mesh-relay-{}-{nanos}", std::process::id()));
+        Self::create_in(&env::temp_dir(), || {
+            let nanos = SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_nanos();
+            format!(
+                "coyote-mesh-relay-{}-{nanos}-{:08x}",
+                std::process::id(),
+                rand::random::<u32>()
+            )
+        })
+    }
+
+    /// The dir is created without `recursive`, so a planted or stale dir under the name is
+    /// never reused; a collision retries with a fresh name, a bounded number of times.
+    fn create_in(root: &Path, mut name: impl FnMut() -> String) -> io::Result<Self> {
         let mut builder = fs::DirBuilder::new();
         builder.recursive(false);
         #[cfg(unix)]
@@ -170,8 +180,20 @@ impl ScriptDir {
             use std::os::unix::fs::DirBuilderExt;
             builder.mode(0o700);
         }
-        builder.create(&path)?;
-        Ok(Self(path))
+        let mut attempts = 0;
+        loop {
+            let path = root.join(name());
+            match builder.create(&path) {
+                Ok(()) => return Ok(Self(path)),
+                Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+                    attempts += 1;
+                    if attempts == SCRIPT_DIR_ATTEMPTS {
+                        return Err(err);
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+        }
     }
 
     fn write(&self, relay: Relay) -> io::Result<PathBuf> {
@@ -424,6 +446,7 @@ mod tests {
     use super::fakes::{Outcome, Runner};
     use super::*;
     use crate::mesh::service_restart::{InterfaceHosts, SCHEDULED_TASK, ToolOutput};
+    use crate::mesh::test_support::TempDir;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -838,5 +861,47 @@ mod tests {
                 "{text}"
             );
         }
+    }
+
+    #[test]
+    fn a_script_dir_name_taken_already_is_retried_with_the_next_name() {
+        let root = TempDir::new("script-dir-retry");
+        let planted = root.path.join("taken");
+        fs::create_dir(&planted).unwrap();
+        fs::write(planted.join("relay"), "planted").unwrap();
+        let mut names = ["taken", "fresh"].into_iter();
+
+        let dir = ScriptDir::create_in(&root.path, || names.next().unwrap().to_string()).unwrap();
+
+        assert_eq!(dir.0, root.path.join("fresh"));
+        assert!(dir.0.is_dir());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&dir.0).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        assert_eq!(
+            fs::read_to_string(planted.join("relay")).unwrap(),
+            "planted"
+        );
+    }
+
+    #[test]
+    fn a_script_dir_gives_up_when_every_name_is_taken() {
+        let root = TempDir::new("script-dir-taken");
+        fs::create_dir(root.path.join("taken")).unwrap();
+        let mut tries = 0;
+
+        let err = ScriptDir::create_in(&root.path, || {
+            tries += 1;
+            "taken".to_string()
+        })
+        .err()
+        .expect("every name collided, yet a dir was created");
+
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(tries, SCRIPT_DIR_ATTEMPTS);
+        assert!(root.path.join("taken").is_dir());
     }
 }
