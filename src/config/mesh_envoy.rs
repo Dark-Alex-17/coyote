@@ -12034,6 +12034,17 @@ mod tests {
         let id = answered["id"].as_str().unwrap().to_string();
         assert_collected(&answered, &id, &peer.to_b, "answered", "four");
 
+        let to_a = peer.a.runtime.current_destination_hash();
+        let identity_a = app_b.mesh.identity_at(&to_a).unwrap();
+        wait_until("B to give back the first run's place", || {
+            app_b
+                .mesh
+                .limits()
+                .window_of(&identity_a, Instant::now())
+                .map_or(0, |window| window.in_flight)
+                == 0
+        })
+        .await;
         let id = peer.ask("send me src/mesh/peer.rs").await;
         let refused = peer.collect(&id, 30).await;
         assert_collected(
