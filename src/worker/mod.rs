@@ -8,27 +8,34 @@ pub(crate) mod owner;
 mod publish;
 mod replies;
 mod runs_bridge;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "run_worker does not start the scheduler yet")
-)]
 mod scheduler;
 
+use self::boxes::Boxes;
+use self::intake::WorkIntake;
+use self::runs_bridge::RunsPaths;
+use self::scheduler::{Scheduler, SchedulerSetup, WORK_PUBLISH_TIMEOUT};
 use crate::config::mesh_config::WorkerConfig;
 use crate::config::{MeshConfig, RequestContext, Session};
-use crate::mesh::message::FAREWELL_BUDGET;
+use crate::mesh::file_share::InputFetcher;
+use crate::mesh::message::{FAREWELL_BUDGET, ReplySender};
+use crate::mesh::work::artifacts::ArtifactIndex;
 use crate::mesh::work::profile::ProfileSet;
+use crate::mesh::work::queue::{QueueUnreadable, WorkQueue};
+use crate::mesh::work::store::UnreadableKind;
 use crate::mesh::{
     MeshPaths, MeshRuntime, MeshSlot, NodeOptions, POST_STOP_GRACE, SHUTDOWN_GRACE, mesh_cache_dir,
 };
-use crate::sandbox::{bail_if_nested, ensure_sbx_installed};
+use crate::sandbox::bail_if_nested;
+use crate::sandbox::worker_box::ensure_sbx_ready;
 use crate::utils::fs::{ExclusiveLock, create_private_dir_all};
 use crate::utils::worker_run_exec;
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
+use log::warn;
 use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
+use tokio::sync::oneshot;
 
 /// The most the stop waits: the farewell to peers, then the runtime's two
 /// `SHUTDOWN_GRACE` windows, the second of which can run `POST_STOP_GRACE` past its
@@ -37,6 +44,10 @@ const STOP_BUDGET: Duration = FAREWELL_BUDGET
     .saturating_add(SHUTDOWN_GRACE)
     .saturating_add(SHUTDOWN_GRACE)
     .saturating_add(POST_STOP_GRACE);
+
+/// How long the stop waits for the scheduler's tick in progress to end before it
+/// drops the tick at its next await.
+const SCHEDULER_STOP_BUDGET: Duration = Duration::from_secs(10);
 
 #[cfg(unix)]
 const STOP_HINT: &str = "SIGTERM or Ctrl-C stops it";
@@ -51,28 +62,96 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     let paths = MeshPaths::from_env();
     let worker = config.mesh.worker.clone();
     let cache_dir = paths.cache_dir.clone();
-    let checks = move || check_startup(&worker, &cache_dir, bail_if_nested, ensure_sbx_installed);
+    let checks = {
+        let (worker, cache_dir) = (worker.clone(), cache_dir.clone());
+        move || check_startup(&worker, &cache_dir, bail_if_nested, ensure_sbx_ready)
+    };
     let Some((_lock, profiles)) = checks_unless_stopped(checks, signals.recv()).await? else {
         eprintln!("Worker stopped before its node started.");
         return Ok(());
     };
-    ctx.app.mesh.offer_work(Arc::new(profiles));
+    let work_root = worker.work_root_in(&cache_dir);
+    enter_work_root(&work_root)?;
+    let queue = WorkQueue::open(&cache_dir).map_err(queue_refusal)?;
+    // A transition observer goes on the queue here, before the intake holds it.
+    let boxes = Arc::new(Boxes::default());
+    ctx.app.mesh.offer_work(Arc::new(profiles.clone()));
+    let slot = &ctx.app.mesh;
+    let config_dir = paths.config_dir.clone();
     let runtime = start(
-        &ctx.app.mesh,
+        slot,
         &config.mesh,
         config.function_calling_support,
         paths,
+        |runtime| {
+            slot.set_work_inbox(Arc::new(WorkIntake::new(
+                &worker,
+                runtime.trust(),
+                profiles.clone(),
+                queue,
+                cache_dir.clone(),
+                Arc::clone(&boxes),
+            )));
+        },
     )
     .await?;
+    let scheduler = Scheduler::new(SchedulerSetup {
+        index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
+        work_root,
+        cache_dir,
+        config_dir,
+        run_timeout_secs: worker.run_timeout_secs,
+        runs: RunsPaths::resolve(),
+        trust: runtime.trust(),
+        profiles,
+        boxes,
+        replies: Arc::clone(slot) as Arc<dyn ReplySender>,
+        inputs: Arc::clone(slot) as Arc<dyn InputFetcher>,
+        grants: runtime.serving().grants(),
+        worker,
+        fetch: config.mesh.fetch.clone(),
+        publish_timeout: WORK_PUBLISH_TIMEOUT,
+    })
+    .map_err(queue_refusal)?;
     eprintln!(
         "Worker node up as {} (identity {}); {STOP_HINT}.",
         runtime.current_destination_hash(),
         runtime.fingerprint()
     );
     drop(runtime);
-    serve_until(&ctx.app.mesh, signals.recv()).await?;
+    let scheduling = |stop: oneshot::Receiver<()>| {
+        reattach_on_start();
+        scheduler.run(async {
+            let _ = stop.await;
+        })
+    };
+    serve_until(slot, scheduling, signals.recv()).await?;
     eprintln!("Worker node stopped.");
     Ok(())
+}
+
+/// Runs once before the scheduler's first tick: the place to pick up runs a previous
+/// worker process left in flight.
+fn reattach_on_start() {}
+
+/// The worker runs in `work_root`, so nothing it resolves against its cwd lands
+/// anywhere else.
+fn enter_work_root(work_root: &Path) -> Result<()> {
+    create_private_dir_all(work_root)
+        .with_context(|| format!("Failed to create the work root '{}'", work_root.display()))?;
+    std::env::set_current_dir(work_root)
+        .with_context(|| format!("Failed to enter the work root '{}'", work_root.display()))
+}
+
+fn queue_refusal(unreadable: QueueUnreadable) -> anyhow::Error {
+    let what = match unreadable.kind() {
+        UnreadableKind::Read(_) => "a work queue it cannot read",
+        UnreadableKind::Unversioned(_) | UnreadableKind::Malformed(_) => {
+            "a work queue it cannot parse"
+        }
+        UnreadableKind::Version(_) => "a work queue another version of Coyote wrote",
+    };
+    anyhow!("The worker does not start on {what}. {unreadable}")
 }
 
 /// Runs the blocking `checks` on their own thread and returns `None` if `shutdown`
@@ -131,14 +210,17 @@ fn check_startup(
     Ok((lock, profiles))
 }
 
-/// Starts the node on a session that lives only in memory and installs it in `slot`.
-/// The slot's hook handle goes to the node, as the REPL's join passes it. A worker-run
-/// exec process keeps off the mesh, so it is refused here before anything starts.
+/// Starts the node on a session that lives only in memory and installs it in `slot`,
+/// calling `before_install` in between: the node takes no peer traffic until it is
+/// installed. The slot's hook handle goes to the node, as the REPL's join passes it. A
+/// worker-run exec process keeps off the mesh, so it is refused here before anything
+/// starts.
 async fn start(
     slot: &Arc<MeshSlot>,
     config: &MeshConfig,
     function_calling_support: bool,
     paths: MeshPaths,
+    before_install: impl FnOnce(&Arc<MeshRuntime>),
 ) -> Result<Arc<MeshRuntime>> {
     if worker_run_exec() {
         bail!("A worker run's exec stage never starts a mesh node");
@@ -155,13 +237,39 @@ async fn start(
         },
     )
     .await?;
+    before_install(&runtime);
     slot.install(Arc::clone(&runtime))?;
     Ok(runtime)
 }
 
-/// Serves until `shutdown` resolves, then stops the node in `slot` within `STOP_BUDGET`.
-async fn serve_until(slot: &MeshSlot, shutdown: impl Future<Output = ()>) -> Result<()> {
-    shutdown.await;
+/// Runs the scheduler `scheduling` builds until `shutdown` resolves, then stops it and
+/// waits for its tick in progress, dropping that tick at its next await past
+/// `SCHEDULER_STOP_BUDGET`, so no tick acts on the node while it goes. Then stops the
+/// node in `slot` within `STOP_BUDGET`. The scheduler runs on this task rather than a
+/// spawned one because the runs queue calls it makes are not `Send`.
+async fn serve_until<F: Future<Output = ()>>(
+    slot: &MeshSlot,
+    scheduling: impl FnOnce(oneshot::Receiver<()>) -> F,
+    shutdown: impl Future<Output = ()>,
+) -> Result<()> {
+    let (stop, requested) = oneshot::channel();
+    let mut scheduler = Box::pin(scheduling(requested));
+    let ended = tokio::select! {
+        () = &mut scheduler => true,
+        () = shutdown => false,
+    };
+    let _ = stop.send(());
+    if !ended
+        && tokio::time::timeout(SCHEDULER_STOP_BUDGET, &mut scheduler)
+            .await
+            .is_err()
+    {
+        warn!(
+            "The work scheduler did not stop within {}s, so its tick is dropped",
+            SCHEDULER_STOP_BUDGET.as_secs()
+        );
+    }
+    drop(scheduler);
     match tokio::time::timeout(STOP_BUDGET, slot.stop()).await {
         Ok(stopped) => stopped.map(drop),
         Err(_) => bail!(
@@ -226,7 +334,7 @@ mod tests {
     use crate::supervisor::mailbox::EnvelopePayload;
     use indexmap::IndexMap;
     use serial_test::serial;
-    use tokio::sync::oneshot;
+    use std::sync::Mutex;
 
     fn enabled(profiles: Vec<ProfileConfig>) -> WorkerConfig {
         WorkerConfig {
@@ -258,6 +366,10 @@ mod tests {
 
     fn lock_path(tmp: &TempDir) -> std::path::PathBuf {
         mesh_cache_dir(&tmp.path).join("work").join("worker.lock")
+    }
+
+    async fn idle_scheduler(stop: oneshot::Receiver<()>) {
+        let _ = stop.await;
     }
 
     #[test]
@@ -457,10 +569,13 @@ mod tests {
             assert_eq!(unsafe { libc::raise(signal) }, 0);
             let (slot, _tmp, relay) = started_slot("worker-early-signal").await;
 
-            tokio::time::timeout(STOP_BUDGET, serve_until(&slot, signals.recv()))
-                .await
-                .expect("the buffered signal ends the serve")
-                .unwrap();
+            tokio::time::timeout(
+                STOP_BUDGET,
+                serve_until(&slot, idle_scheduler, signals.recv()),
+            )
+            .await
+            .expect("the buffered signal ends the serve")
+            .unwrap();
             assert!(slot.get().is_none());
             relay.abort();
         }
@@ -470,10 +585,41 @@ mod tests {
         let (addr, relay, _) = loopback_relay().await;
         let tmp = TempDir::new(tag);
         let slot = Arc::new(MeshSlot::default());
-        start(&slot, &rnsd_config(addr.port()), true, mesh_paths(&tmp))
-            .await
-            .unwrap();
+        start(
+            &slot,
+            &rnsd_config(addr.port()),
+            true,
+            mesh_paths(&tmp),
+            |_| {},
+        )
+        .await
+        .unwrap();
         (slot, tmp, relay)
+    }
+
+    #[tokio::test]
+    async fn the_before_install_hook_runs_on_the_started_node_before_the_slot_holds_it() {
+        let (addr, relay, _) = loopback_relay().await;
+        let tmp = TempDir::new("worker-before-install");
+        let slot = Arc::new(MeshSlot::default());
+        let mut seen = None;
+
+        let runtime = start(
+            &slot,
+            &rnsd_config(addr.port()),
+            true,
+            mesh_paths(&tmp),
+            |runtime| {
+                seen = Some((runtime.fingerprint().to_string(), slot.get().is_some()));
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen, Some((runtime.fingerprint().to_string(), false)));
+        assert!(slot.get().is_some());
+        slot.stop().await.unwrap();
+        relay.abort();
     }
 
     #[tokio::test]
@@ -482,8 +628,12 @@ mod tests {
         let _worker = WorkerRunGuard::set(true);
         let tmp = TempDir::new("worker-exec-no-node");
         let slot = Arc::new(MeshSlot::default());
+        let config = MeshConfig::default();
 
-        let Err(error) = start(&slot, &MeshConfig::default(), true, mesh_paths(&tmp)).await else {
+        let started = start(&slot, &config, true, mesh_paths(&tmp), |_| {
+            panic!("the hook ran for a node that must not start")
+        });
+        let Err(error) = started.await else {
             panic!("a worker-run exec process started a mesh node");
         };
 
@@ -523,7 +673,7 @@ mod tests {
         let mut serving = tokio::spawn({
             let slot = Arc::clone(&slot);
             async move {
-                serve_until(&slot, async {
+                serve_until(&slot, idle_scheduler, async {
                     let _ = stopped.await;
                 })
                 .await
@@ -546,5 +696,59 @@ mod tests {
             .unwrap();
         assert!(slot.get().is_none());
         relay.abort();
+    }
+
+    #[tokio::test]
+    async fn the_schedulers_tick_in_progress_ends_before_the_node_stops() {
+        let (slot, _tmp, relay) = started_slot("worker-scheduler-first").await;
+        let ticks = Arc::new(Mutex::new(Vec::new()));
+        let scheduling = |stop: oneshot::Receiver<()>| {
+            let (slot, ticks) = (Arc::clone(&slot), Arc::clone(&ticks));
+            async move {
+                let _ = stop.await;
+                tokio::time::sleep(Duration::from_millis(200)).await;
+                ticks.lock().unwrap().push(slot.get().is_some());
+            }
+        };
+
+        tokio::time::timeout(
+            STOP_BUDGET,
+            serve_until(&slot, scheduling, std::future::ready(())),
+        )
+        .await
+        .expect("the stop finishes within its budget")
+        .unwrap();
+
+        assert_eq!(*ticks.lock().unwrap(), [true]);
+        assert!(slot.get().is_none());
+        relay.abort();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_scheduler_that_will_not_stop_is_dropped_past_its_budget_before_the_node_stops() {
+        struct SetOnDrop(Arc<Mutex<bool>>);
+        impl Drop for SetOnDrop {
+            fn drop(&mut self) {
+                *self.0.lock().unwrap() = true;
+            }
+        }
+        let dropped = Arc::new(Mutex::new(false));
+        let guard = SetOnDrop(Arc::clone(&dropped));
+        let slot = MeshSlot::default();
+        let started = tokio::time::Instant::now();
+
+        serve_until(
+            &slot,
+            |_stop| async move {
+                let _guard = guard;
+                std::future::pending::<()>().await;
+            },
+            std::future::ready(()),
+        )
+        .await
+        .unwrap();
+
+        assert!(*dropped.lock().unwrap());
+        assert!(started.elapsed() >= SCHEDULER_STOP_BUDGET);
     }
 }

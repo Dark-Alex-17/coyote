@@ -114,13 +114,6 @@ enum Answer {
 }
 
 impl<R: BoxRuntime> WorkIntake<R> {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until the worker installs its work inbox"
-        )
-    )]
     pub(crate) fn new(
         config: &WorkerConfig,
         trust: Arc<TrustStore>,

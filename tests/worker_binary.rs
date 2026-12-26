@@ -634,6 +634,40 @@ mod signals {
         assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
 
+    /// The working directory of the live process `pid`.
+    fn cwd_of(pid: u32) -> PathBuf {
+        if cfg!(target_os = "linux") {
+            return fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+        }
+        let output = Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&output.stdout);
+        let path = listed
+            .lines()
+            .find_map(|line| line.strip_prefix('n'))
+            .unwrap_or_else(|| panic!("lsof named no cwd: {listed:?}"));
+        PathBuf::from(path)
+    }
+
+    #[test]
+    fn the_running_worker_works_in_its_work_root() {
+        let sandbox = Sandbox::new("cwd");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let running = Running::spawn(&mut sandbox.worker(&[]));
+
+        let cwd = cwd_of(running.child.id());
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+        let work_root = sandbox.dirs().cache.join("mesh").join("work");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap(),
+            fs::canonicalize(&work_root).unwrap()
+        );
+    }
+
     #[test]
     fn a_signal_during_startup_stops_the_worker_without_hanging() {
         // Startup takes a fraction of a second, so the delays land in its different

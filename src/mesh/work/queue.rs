@@ -109,13 +109,6 @@ impl QueueDoc {
 pub(crate) struct QueueUnreadable(Unreadable);
 
 impl QueueUnreadable {
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until the worker opens its queue at start"
-        )
-    )]
     pub(crate) fn kind(&self) -> &UnreadableKind {
         &self.0.kind
     }

@@ -5,7 +5,7 @@
 //! owes, whoever finished the task.
 
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
-use super::fetch_inputs::{fetch_inputs, write_inputs};
+use super::fetch_inputs::{FetchedInput, fetch_inputs, has_references, write_inputs};
 use super::publish::{FinishedRun, answered_with_artifacts, capped_answer};
 use super::replies::{started_notice, terminal_reply};
 use super::runs_bridge::{
@@ -21,7 +21,7 @@ use crate::mesh::request::short;
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::{TaskInputs, WorkArea};
-use crate::mesh::work::artifacts::ArtifactIndex;
+use crate::mesh::work::artifacts::{ArtifactIndex, PublishGate};
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
 use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired};
 use crate::mesh::work::grant::{UsdAmount, WorkGrant};
@@ -43,6 +43,7 @@ use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tokio::task::JoinHandle;
 use tokio::time::MissedTickBehavior;
 
 const TICK_EVERY: Duration = Duration::from_secs(1);
@@ -342,6 +343,11 @@ pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
     stopping: BTreeMap<String, FailureReason>,
     /// Each answered task whose reply has not gone out yet.
     answers: BTreeMap<String, SettledAnswer>,
+    /// Each task whose reference inputs are being fetched, by task id.
+    fetching: BTreeMap<String, InputsFetch>,
+    /// Publishes cancelled when they ran past `publish_timeout`, still finishing on
+    /// their threads; dropped once done.
+    late_publishes: Vec<JoinHandle<Result<OutboundPeer>>>,
 }
 
 struct SettledAnswer {
@@ -349,6 +355,11 @@ struct SettledAnswer {
     /// False when the box stop failed, so a process of the run may still change its
     /// outputs and the box is stopped again before any are published.
     box_stopped: bool,
+}
+
+struct InputsFetch {
+    requester: String,
+    job: JoinHandle<Result<Vec<FetchedInput>>>,
 }
 
 /// Where a task's run lives.
@@ -369,10 +380,13 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             replay: Vec::new(),
             stopping: BTreeMap::new(),
             answers: BTreeMap::new(),
+            fetching: BTreeMap::new(),
+            late_publishes: Vec::new(),
         })
     }
 
-    /// Ticks every second until `stop` resolves. A tick runs to its end once started.
+    /// Ticks every second until `stop` resolves. A tick runs to its end once started;
+    /// the input fetches still running are aborted at the stop.
     pub(crate) async fn run(mut self, stop: impl Future<Output = ()>) {
         let mut ticks = tokio::time::interval(TICK_EVERY);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);
@@ -380,7 +394,12 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         loop {
             tokio::select! {
                 biased;
-                () = &mut stop => return,
+                () = &mut stop => {
+                    for fetch in self.fetching.values() {
+                        fetch.job.abort();
+                    }
+                    return;
+                }
                 _ = ticks.tick() => {}
             }
             if let Err(err) = self.tick(unix_now()).await {
@@ -542,7 +561,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     /// The task's run is staged and queued in its requester's group; a failure on the
     /// way ends the task, since its input may already be gone. A grant taken back since
-    /// the plan leaves the task waiting.
+    /// the plan leaves the task waiting. A task with reference inputs waits for them on
+    /// the ticks before.
     async fn submit(&mut self, record: &TaskRecord, now: u64) {
         let Some(grant) = self.setup.trust.work_grant(&record.requester) else {
             return;
@@ -580,21 +600,17 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 anyhow!("its params no longer pass its profile"),
             )
         })?;
-        let fetch_started = tokio::time::Instant::now();
-        let fetched = fetch_inputs(
-            self.setup.inputs.as_ref(),
-            &record.destination,
+        let fetched = match fetched_inputs(
+            &mut self.fetching,
+            &self.setup.inputs,
+            record,
             &input.parts,
         )
         .await
-        .map_err(failed)?;
-        let now_after_fetch = now.saturating_add(fetch_started.elapsed().as_secs());
-        if is_expired(record.expires_at_secs, now_after_fetch) {
-            return Err(Ended(
-                FailureReason::Expired.into(),
-                anyhow!("it expired while its input files were fetched"),
-            ));
-        }
+        {
+            Some(fetched) => fetched.map_err(failed)?,
+            None => return Ok(()),
+        };
         let state_dir = placement.key.state_dir(&self.setup.cache_dir);
         for dir in [placement.area.session_dir(), state_dir.as_path()] {
             create_private_dir_all(dir)
@@ -829,6 +845,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     /// Answers every task whose terminal reply is still unsent, retires every task whose
     /// reply went out, and removes the input of every task no longer waiting to start.
+    /// The input fetch of such a task, or of one whose requester lost its grant, is
+    /// aborted and its bytes dropped.
     async fn sweep(&mut self, now: u64) -> Result<()> {
         let snapshot = self.queue.snapshot()?;
         let records = snapshot.records();
@@ -844,6 +862,22 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 .iter()
                 .any(|record| record.id == *task && run_of(record).is_some())
         });
+        let trust = &self.setup.trust;
+        self.fetching.retain(|task, fetch| {
+            let waiting = records.iter().any(|record| {
+                record.id == *task
+                    && matches!(
+                        record.state(),
+                        TaskState::Admitted {} | TaskState::Accepted { .. }
+                    )
+            });
+            let keep = waiting && trust.work_grant(&fetch.requester).is_some();
+            if !keep {
+                fetch.job.abort();
+            }
+            keep
+        });
+        self.late_publishes.retain(|publish| !publish.is_finished());
         for record in records {
             match record.state() {
                 TaskState::Terminal { sent: false, .. } => self.answer(record, records, now).await,
@@ -902,7 +936,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     /// will not stop, a box a later task of the thread now runs in, or a task whose
     /// profile is gone, is answered with the text alone. Publishing is idempotent, so a
     /// resend after a failed send or a restart rebuilds the same reply and grants nothing
-    /// new.
+    /// new. A publish still waiting to commit at `publish_timeout` is cancelled, so it
+    /// grants and records nothing when it ends late.
     async fn answered_reply(
         &mut self,
         record: &TaskRecord,
@@ -972,22 +1007,34 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         );
         let (finished, answer) = (record.clone(), text.clone());
         let at = UNIX_EPOCH + Duration::from_secs(now);
-        let publishing = tokio::task::spawn_blocking(move || {
+        let gate = Arc::new(PublishGate::default());
+        let publish_gate = Arc::clone(&gate);
+        let mut publishing = tokio::task::spawn_blocking(move || {
             let run = FinishedRun {
                 task: &finished,
                 area: &placement.area,
                 outputs: &outputs,
                 answer: &answer,
+                gate: &publish_gate,
             };
             answered_with_artifacts(&run, &index, &grants, &worker, &fetch, at)
         });
         let limit = self.setup.publish_timeout;
-        let published = match tokio::time::timeout(limit, publishing).await {
-            Ok(joined) => joined
-                .context("Publishing the outputs did not finish")
-                .and_then(|published| published),
-            Err(_) => Err(anyhow!("Publishing the outputs took longer than {limit:?}")),
+        let timed = tokio::time::timeout(limit, &mut publishing).await;
+        let joined = match timed {
+            Ok(joined) => joined,
+            Err(_) if gate.cancel() => {
+                self.late_publishes.push(publishing);
+                Ok(Err(anyhow!(
+                    "Publishing the outputs took longer than {limit:?}"
+                )))
+            }
+            // Past the gate only the index write and the reply's assembly are left.
+            Err(_) => publishing.await,
         };
+        let published = joined
+            .context("Publishing the outputs did not finish")
+            .and_then(|published| published);
         published.or_else(|err| {
             warn!(
                 "Work task {task} outputs were not published, so its reply has none: {}",
@@ -1045,6 +1092,50 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
 /// A task that cannot start, the outcome it ends with and why.
 struct Ended(TerminalOutcome, anyhow::Error);
+
+/// The reference inputs of `record`'s task, or `None` while they are on their way. Each
+/// fetch runs as a job of its own, with at most one running per requester, so a slow
+/// requester holds up only its own tasks. The plan submits the task again every tick
+/// until its inputs are in.
+async fn fetched_inputs(
+    fetching: &mut BTreeMap<String, InputsFetch>,
+    fetcher: &Arc<dyn InputFetcher>,
+    record: &TaskRecord,
+    parts: &[Part],
+) -> Option<Result<Vec<FetchedInput>>> {
+    if !has_references(parts) {
+        return Some(Ok(Vec::new()));
+    }
+    if let Some(fetch) = fetching.get(&record.id) {
+        if !fetch.job.is_finished() {
+            return None;
+        }
+        let fetch = fetching.remove(&record.id)?;
+        let joined = fetch.job.await.context("The input fetch did not finish");
+        return Some(joined.and_then(|fetched| fetched));
+    }
+    let busy = fetching
+        .values()
+        .any(|fetch| fetch.requester == record.requester && !fetch.job.is_finished());
+    if busy {
+        return None;
+    }
+    let (fetcher, destination, parts) = (
+        Arc::clone(fetcher),
+        record.destination.clone(),
+        parts.to_vec(),
+    );
+    let job =
+        tokio::spawn(async move { fetch_inputs(fetcher.as_ref(), &destination, &parts).await });
+    fetching.insert(
+        record.id.clone(),
+        InputsFetch {
+            requester: record.requester.clone(),
+            job,
+        },
+    );
+    None
+}
 
 /// Writes each part into `inputs`, which `WorkArea::create_inputs_dir` just made, as its
 /// own new file: text as `NN.txt`, data as `NN.json` and a staged file as `NN-<name>`,
@@ -1846,6 +1937,22 @@ mod tests {
         names
     }
 
+    async fn fetches_done(scheduler: &Scheduler<Fake>) {
+        while scheduler
+            .fetching
+            .values()
+            .any(|fetch| !fetch.job.is_finished())
+        {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn fetch_done(scheduler: &Scheduler<Fake>, task: &str) {
+        while !scheduler.fetching[task].job.is_finished() {
+            tokio::task::yield_now().await;
+        }
+    }
+
     fn closing(id: &str, outcome: TerminalOutcome, answer: &str) -> OutboundPeer {
         terminal_reply(id, &format!("th-{id}"), &outcome, answer).unwrap()
     }
@@ -1927,6 +2034,8 @@ mod tests {
         let mut scheduler = driver.scheduler();
 
         scheduler.tick(WORK_NOW).await.unwrap();
+        fetches_done(&scheduler).await;
+        scheduler.tick(WORK_NOW).await.unwrap();
 
         let record = driver.record("t1");
         let TaskState::Submitted { run_id } = *record.state() else {
@@ -1986,6 +2095,13 @@ mod tests {
         let mut scheduler = driver.scheduler();
 
         scheduler.tick(WORK_NOW).await.unwrap();
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Accepted { .. }
+        ));
+        fetches_done(&scheduler).await;
+        assert!(driver.runs().await.runs.is_empty());
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
 
         let record = driver.record("t1");
         let TaskState::Submitted { run_id } = *record.state() else {
@@ -2011,6 +2127,7 @@ mod tests {
         let mut scheduler = driver.scheduler();
 
         scheduler.tick(WORK_NOW).await.unwrap();
+        fetches_done(&scheduler).await;
         scheduler.tick(WORK_NOW + 1).await.unwrap();
 
         assert_eq!(
@@ -2096,8 +2213,11 @@ mod tests {
         driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
         driver.fetcher.serve("shared/in.txt", b"in");
         *driver.fetcher.delay.lock().unwrap() = Some(Duration::from_secs(10));
+        let mut scheduler = driver.scheduler();
 
-        driver.scheduler().tick(WORK_NOW).await.unwrap();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        fetches_done(&scheduler).await;
+        scheduler.tick(WORK_NOW + 10).await.unwrap();
 
         assert_eq!(driver.fetcher.calls().len(), 1);
         assert_eq!(
@@ -2106,6 +2226,7 @@ mod tests {
         );
         assert!(driver.runs().await.runs.is_empty());
         assert!(driver.calls().is_empty());
+        assert!(scheduler.fetching.is_empty());
     }
 
     #[cfg(unix)]
@@ -2123,6 +2244,7 @@ mod tests {
         std::os::unix::fs::symlink(&outside, session.join("inputs")).unwrap();
 
         scheduler.tick(WORK_NOW).await.unwrap();
+        fetches_done(&scheduler).await;
         scheduler.tick(WORK_NOW + 1).await.unwrap();
 
         assert_eq!(driver.fetcher.calls().len(), 1);
@@ -2132,6 +2254,136 @@ mod tests {
         );
         assert!(driver.runs().await.runs.is_empty());
         assert!(names_in(&outside.join("t1")).is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_requester_whose_fetch_stalls_holds_up_no_other_requesters_task() {
+        let driver = Driver::new("scheduler-fetch-stalled").await;
+        let theirs = advanced(
+            driver.task(&driver.fixture.other, "t2", HOST_PROFILE),
+            vec![accept()],
+        );
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE), theirs]);
+        driver.save_input("t1", vec![reference_part("a.txt", "shared/slow.txt", b"a")]);
+        driver.save_input("t2", vec![reference_part("b.txt", "shared/fast.txt", b"b")]);
+        driver
+            .fetcher
+            .stalled
+            .lock()
+            .unwrap()
+            .push("shared/slow.txt".to_string());
+        driver.fetcher.serve("shared/fast.txt", b"b");
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        fetch_done(&scheduler, "t2").await;
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert!(matches!(
+            driver.record("t2").state(),
+            TaskState::Submitted { .. }
+        ));
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Accepted { .. }
+        ));
+        assert_eq!(driver.runs().await.runs.len(), 1);
+        let mut paths: Vec<String> = driver
+            .fetcher
+            .calls()
+            .into_iter()
+            .map(|(_, path)| path)
+            .collect();
+        paths.sort();
+        assert_eq!(paths, ["shared/fast.txt", "shared/slow.txt"]);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn one_requester_has_one_input_fetch_running_at_a_time() {
+        let driver = Driver::new("scheduler-fetch-one-each").await;
+        driver.seed(vec![
+            driver.accepted("t1", HOST_PROFILE),
+            driver.accepted("t2", HOST_PROFILE),
+        ]);
+        for (task, path) in [("t1", "shared/one.txt"), ("t2", "shared/two.txt")] {
+            driver.save_input(task, vec![reference_part("in.txt", path, b"in")]);
+            driver
+                .fetcher
+                .stalled
+                .lock()
+                .unwrap()
+                .push(path.to_string());
+        }
+        let mut scheduler = driver.scheduler();
+
+        for now in WORK_NOW..WORK_NOW + 3 {
+            scheduler.tick(now).await.unwrap();
+            tokio::task::yield_now().await;
+        }
+
+        assert_eq!(driver.fetcher.calls().len(), 1);
+        assert_eq!(scheduler.fetching.len(), 1);
+        assert!(driver.runs().await.runs.is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_grant_taken_back_while_inputs_are_fetched_starts_no_run_and_stages_nothing() {
+        let driver = Driver::new("scheduler-fetch-revoked").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
+        driver.fetcher.serve("shared/in.txt", b"in");
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        fetches_done(&scheduler).await;
+        driver
+            .fixture
+            .trust
+            .remove_work_grant(&driver.fixture.requester.identity)
+            .unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        let record = driver.record("t1");
+        assert!(matches!(record.state(), TaskState::Accepted { .. }));
+        assert!(scheduler.fetching.is_empty());
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.replies().is_empty());
+        let placement = driver.placement(&scheduler, &record);
+        assert!(!placement.area.inputs_dir(&placement.task).exists());
+        assert!(driver.calls().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_task_cancelled_while_its_inputs_are_fetched_starts_no_run() {
+        let driver = Driver::new("scheduler-fetch-cancelled").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
+        driver
+            .fetcher
+            .stalled
+            .lock()
+            .unwrap()
+            .push("shared/in.txt".to_string());
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        driver
+            .fixture
+            .queue()
+            .request_cancel("t1", CancelBy::Owner, WORK_NOW)
+            .unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert!(scheduler.fetching.is_empty());
+        assert!(driver.runs().await.runs.is_empty());
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Cancelled.into(), "")]
+        );
     }
 
     #[tokio::test]
@@ -2999,6 +3251,12 @@ mod tests {
             [closing("t1", TerminalOutcome::Answered {}, "Done.")]
         );
         assert!(is_tombstone(&driver.record("t1")));
+        let [late] = std::mem::take(&mut scheduler.late_publishes)
+            .try_into()
+            .unwrap();
+        assert!(late.await.unwrap().is_err());
+        assert!(driver.grants.list().unwrap().is_empty());
+        assert!(!scheduler.setup.index.holds("t1").unwrap());
     }
 
     #[tokio::test]

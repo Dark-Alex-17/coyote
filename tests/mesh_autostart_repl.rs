@@ -39,9 +39,10 @@ use tokio::net::TcpSocket;
 use support::bin::{DryRunConfig, coyote_command};
 use support::pty::{
     CURSOR_POSITION_QUERY, CURSOR_POSITION_QUERY_BYTES, EXPECT_TIMEOUT, Probe, TERMINAL_COLUMNS,
-    Target, answer_cursor_queries, cursor_position_reply, fresh_dir, row_of, spawn_repl,
+    Target, answer_cursor_queries, cursor_position_reply, row_of, spawn_repl,
     spawn_repl_with_columns, strip_escapes, utf8_text, wait_for, wait_for_match,
 };
+use support::rnsd::RnsdRelay;
 
 const DIR_PREFIX: &str = "coyote-mesh-autostart";
 
@@ -5023,58 +5024,6 @@ fn people_names_at_a_cold_prompt_show_everywhere_and_the_naming_rules_refuse_wha
 
     let status = exit_clean(&mut session);
     assert!(matches!(status, WaitStatus::Exited(_, 0)), "{status:?}");
-}
-
-/// A real rnsd with one loopback TCP server interface on a free port and no shared
-/// instance, under its own config dir, so the nodes joined to it hear each other's
-/// announces and nothing else on the host is touched. Killed and removed on drop.
-struct RnsdRelay {
-    port: u16,
-    dir: PathBuf,
-    child: std::process::Child,
-}
-
-impl RnsdRelay {
-    /// `None` when no `rnsd` is on the PATH.
-    fn start(label: &str) -> Option<Self> {
-        let port = TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let dir = fresh_dir(DIR_PREFIX, &format!("{label}-rnsd"));
-        fs::write(
-            dir.join("config"),
-            format!(
-                "[reticulum]\n  enable_transport = True\n  share_instance = No\n  panic_on_interface_error = No\n\n\
-                 [logging]\n  loglevel = 4\n\n\
-                 [interfaces]\n  [[Probe Server]]\n    type = TCPServerInterface\n    enabled = yes\n    listen_ip = 127.0.0.1\n    listen_port = {port}\n"
-            ),
-        )
-        .unwrap();
-        let child = Command::new("rnsd")
-            .arg("--config")
-            .arg(&dir)
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .spawn()
-            .ok()?;
-        let relay = Self { port, dir, child };
-        let deadline = Instant::now() + Duration::from_secs(30);
-        while std::net::TcpStream::connect(("127.0.0.1", relay.port)).is_err() {
-            assert!(Instant::now() < deadline, "rnsd never listened on {port}");
-            thread::sleep(Duration::from_millis(100));
-        }
-        Some(relay)
-    }
-}
-
-impl Drop for RnsdRelay {
-    fn drop(&mut self) {
-        let _ = self.child.kill();
-        let _ = self.child.wait();
-        let _ = fs::remove_dir_all(&self.dir);
-    }
 }
 
 /// The session hashes `.mesh people list` shows under user `user8`, from its `hashes`

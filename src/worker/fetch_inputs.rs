@@ -20,8 +20,9 @@ use std::time::Duration;
 /// How long one part's fetch may take: the request's own deadline plus bringing its link up.
 const PART_FETCH_TIMEOUT: Duration = FILE_FETCH_REQUEST_TIMEOUT.saturating_add(PEER_LINK_TIMEOUT);
 
-/// How long all of a task's fetches may take together. The scheduler tick awaits them
-/// inline, so this bounds how long every other task waits behind one task's inputs.
+/// How long all of a task's fetches may take together. They run as a job of their own,
+/// one per requester at a time, so this bounds how long the requester's other tasks
+/// wait behind one task's inputs.
 const INPUTS_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// A reference part's checked bytes and the `NN-<name>` file they are written to.
@@ -29,6 +30,20 @@ const INPUTS_FETCH_TIMEOUT: Duration = Duration::from_secs(300);
 pub(super) struct FetchedInput {
     name: String,
     bytes: Vec<u8>,
+}
+
+/// Whether `parts` holds a part `fetch_inputs` would fetch.
+pub(super) fn has_references(parts: &[Part]) -> bool {
+    parts.iter().any(|part| {
+        matches!(
+            part,
+            Part::File {
+                staged: None,
+                reference: Some(_),
+                ..
+            }
+        )
+    })
 }
 
 /// Fetches every reference `file` part of `parts` (no staged copy, a `reference` path)
@@ -140,6 +155,8 @@ pub(crate) mod fake {
         /// How long each fetch takes. The clock is paused and advanced past it, so a slow
         /// fetch costs no real time; the test must run on a current-thread runtime.
         pub(crate) delay: Mutex<Option<Duration>>,
+        /// Paths whose fetch never answers.
+        pub(crate) stalled: Mutex<Vec<String>>,
         /// Each fetch as its destination and path.
         pub(crate) calls: Mutex<Vec<(String, String)>>,
     }
@@ -176,6 +193,9 @@ pub(crate) mod fake {
                 .lock()
                 .unwrap()
                 .push((destination.to_string(), path.to_string()));
+            if self.stalled.lock().unwrap().iter().any(|held| held == path) {
+                std::future::pending::<()>().await;
+            }
             let delay = *self.delay.lock().unwrap();
             if let Some(delay) = delay {
                 tokio::time::pause();

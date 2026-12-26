@@ -17,12 +17,13 @@ use crate::mesh::work::store::VersionedDoc;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, redact_hashes};
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all};
 
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const NOUN: &str = "work artifact index";
@@ -228,6 +229,48 @@ pub(crate) struct Publication<'a> {
     pub retention: Duration,
     pub listing_budget: usize,
     pub now: SystemTime,
+    pub gate: &'a PublishGate,
+}
+
+const GATE_OPEN: u8 = 0;
+const GATE_CANCELLED: u8 = 1;
+const GATE_COMMITTING: u8 = 2;
+
+/// Lets a caller that stopped waiting call a publish off. The publish checks it under
+/// the index lock and writes nothing once it is cancelled; once the publish is
+/// committing it can no longer be cancelled, and its rows and grants stand.
+#[derive(Debug, Default)]
+pub(crate) struct PublishGate(AtomicU8);
+
+impl PublishGate {
+    /// False when the publish is already committing, so it will finish.
+    pub(crate) fn cancel(&self) -> bool {
+        self.0
+            .compare_exchange(
+                GATE_OPEN,
+                GATE_CANCELLED,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+    }
+
+    fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Acquire) == GATE_CANCELLED
+    }
+
+    /// False when the gate was cancelled first.
+    fn commit(&self) -> bool {
+        match self.0.compare_exchange(
+            GATE_OPEN,
+            GATE_COMMITTING,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            Ok(_) => true,
+            Err(held) => held == GATE_COMMITTING,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
@@ -288,10 +331,6 @@ pub(crate) struct ArtifactIndex {
 impl ArtifactIndex {
     /// The index in `<mesh cache dir>/work`, for the files under `work_root`, the share
     /// root its rows' paths are relative to.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the worker does not open its artifact index yet")
-    )]
     pub(crate) fn new(cache_dir: &Path, work_root: &Path) -> Self {
         Self {
             dir: mesh_cache_dir(cache_dir).join("work"),
@@ -330,7 +369,8 @@ impl ArtifactIndex {
     /// the requester's oldest rows past the byte cap go, other than this task's.
     /// This task's own rows still go once their retention ends, so a reply resent after
     /// that carries none of those files; that is logged as a warning with only a count.
-    /// When the index cannot be written, the grants this call made are revoked.
+    /// When the index cannot be written, or `publication.gate` is cancelled before the
+    /// write, the grants this call made are revoked and the index is left as it was.
     pub(crate) fn publish(
         &self,
         publication: &Publication<'_>,
@@ -338,8 +378,12 @@ impl ArtifactIndex {
         grants: &GrantStore,
     ) -> Result<Published> {
         let task = publication.task;
+        let gate = publication.gate;
         let mut granted = Vec::new();
         let committed = self.commit(|doc| {
+            if gate.is_cancelled() {
+                bail!("The publish was cancelled");
+            }
             if !doc.artifacts.iter().any(|row| row.task == task) {
                 let rows = self.new_rows(publication, offered, grants, &mut granted)?;
                 doc.artifacts.extend(rows);
@@ -351,6 +395,9 @@ impl ArtifactIndex {
                 .filter(|row| row.task == task)
                 .cloned()
                 .collect();
+            if !gate.commit() {
+                bail!("The publish was cancelled");
+            }
             Ok((rows, evicted))
         });
         let (rows, evicted) = match committed {
@@ -641,6 +688,7 @@ mod tests {
         index: ArtifactIndex,
         grants: GrantStore,
         limits: PartLimits,
+        gate: PublishGate,
     }
 
     impl Fixture {
@@ -662,6 +710,7 @@ mod tests {
                 index: ArtifactIndex::new(&cache_dir, &work_root),
                 grants: GrantStore::new(&cache_dir, "inst"),
                 limits: PartLimits::default(),
+                gate: PublishGate::default(),
                 tmp,
                 identity,
                 destination,
@@ -712,6 +761,7 @@ mod tests {
                 retention: RETENTION,
                 listing_budget: LISTING_BUDGET,
                 now: t_epoch(NOW),
+                gate: &self.gate,
             }
         }
 
@@ -1175,5 +1225,32 @@ mod tests {
         assert!(format!("{err:#}").contains("artifacts.json"), "{err:#}");
         assert!(fx.grant_ids().is_empty());
         assert!(fx.rows().is_empty());
+    }
+
+    #[test]
+    fn a_cancelled_publish_writes_no_rows_and_leaves_no_grants() {
+        let mut fx = Fixture::new("artifacts-cancelled");
+        fx.limits = NO_INLINE;
+        fx.write("a.txt", b"result");
+        assert!(fx.gate.cancel());
+
+        let err = fx.publish("t1", &fx.collected()).unwrap_err();
+
+        assert_eq!(err.to_string(), "The publish was cancelled");
+        assert!(fx.grant_ids().is_empty());
+        assert!(!fx.index.path().exists());
+    }
+
+    #[test]
+    fn a_publish_that_committed_cannot_be_cancelled() {
+        let mut fx = Fixture::new("artifacts-committed");
+        fx.limits = NO_INLINE;
+        fx.write("a.txt", b"result");
+
+        fx.publish("t1", &fx.collected()).unwrap();
+
+        assert!(!fx.gate.cancel());
+        assert_eq!(fx.rows().len(), 1);
+        assert_eq!(fx.grant_ids().len(), 1);
     }
 }

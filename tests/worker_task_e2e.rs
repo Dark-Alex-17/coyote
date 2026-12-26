@@ -1,0 +1,460 @@
+//! A task end to end on a real rnsd: a REPL session sends it to a running
+//! `coyote --worker` that has granted the sender work, the worker answers `accepted`,
+//! and the run it queues lands in the sender's work group with no task text in the
+//! run's argv or the runs list. SIGTERM then stops the worker and frees its lock.
+//!
+//! Skipped when no `rnsd` is on the PATH.
+
+#![cfg(unix)]
+
+mod support;
+
+use std::fs::{self, File};
+use std::io::{BufRead, BufReader};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::mpsc;
+use std::thread;
+use std::time::{Duration, Instant};
+use std::{env, process};
+
+use expectrl::{Any, Eof, Expect, Regex};
+use support::bin::{Dirs, DryRunConfig, coyote_command};
+use support::pty::{
+    CURSOR_POSITION_QUERY, CURSOR_POSITION_QUERY_BYTES, Target, answer_cursor_queries,
+    spawn_repl_with_columns, strip_escapes, wait_for,
+};
+use support::rnsd::RnsdRelay;
+
+const SESSION_PROMPT: &str = r"dry-model\)(\x1b\[[0-9;]*m)*probe(\x1b\[[0-9;]*m)*\)";
+const UP_LINE: &str = "Worker node up as ";
+const STOPPED_LINE: &str = "Worker node stopped.";
+const TASK_TEXT: &str = "tally the zebra ledger by quarter";
+const STAMP: &str = "2025-01-01T00:00:00Z";
+const WAIT: Duration = Duration::from_secs(90);
+/// Wide enough that no command line scrolls the editor sideways.
+const COLUMNS: u16 = 240;
+
+static SEQ: AtomicUsize = AtomicUsize::new(0);
+
+/// Config, home and temp dirs under one short root, so the runs daemon's socket path
+/// stays within the platform's limit. Stops the runs daemon the worker started, then
+/// removes the root, on drop.
+struct Node {
+    root: PathBuf,
+}
+
+impl Node {
+    fn new(label: &str) -> Self {
+        let root = env::temp_dir().join(format!(
+            "cwt-{label}-{}-{}",
+            process::id(),
+            SEQ.fetch_add(1, Ordering::Relaxed)
+        ));
+        let _ = fs::remove_dir_all(&root);
+        for dir in ["config", "home", "tmp", "rnsd-config"] {
+            fs::create_dir_all(root.join(dir)).unwrap();
+        }
+        fs::write(root.join("config").join("vault-pass"), "test-password\n").unwrap();
+        Self { root }
+    }
+
+    fn dirs(&self) -> Dirs {
+        Dirs {
+            config: self.root.join("config"),
+            cache: self.root.join("tmp").join("coyote"),
+            home: self.root.join("home"),
+            temp: self.root.join("tmp"),
+        }
+    }
+
+    fn write_config(&self, mesh: &str) {
+        let config = self.dirs().config;
+        DryRunConfig::default()
+            .vault_password_file(&config.join("vault-pass"))
+            .setting("function_calling_support: true")
+            .append(mesh)
+            .write(&config);
+    }
+
+    fn write_trust(&self, text: &str) {
+        let dir = self.dirs().config.join("mesh");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("trust.yaml"), text).unwrap();
+    }
+
+    fn command(&self) -> Command {
+        let dirs = self.dirs();
+        let mut command = coyote_command(&dirs);
+        command
+            .env("XDG_CACHE_HOME", &dirs.temp)
+            // The rnsd stats reader looks in /etc/reticulum before HOME; a debug build
+            // reads this dir instead, so the test never reads the developer's rnsd.
+            .env("COYOTE_TEST_RNSD_CONFIG_DIR", self.root.join("rnsd-config"))
+            .env_remove("IS_SANDBOX")
+            .current_dir(&dirs.home);
+        command
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        let daemon = self.dirs().cache.join("runs").join("daemon.json");
+        let pid = fs::read_to_string(daemon)
+            .ok()
+            .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
+            .and_then(|info| info["pid"].as_i64())
+            .and_then(|pid| libc::pid_t::try_from(pid).ok());
+        if let Some(pid) = pid {
+            // SAFETY: kill takes a pid and a signal number and touches no memory.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+            let deadline = Instant::now() + Duration::from_secs(10);
+            // SAFETY: as above; signal 0 only probes whether the pid is alive.
+            while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+                thread::sleep(Duration::from_millis(50));
+            }
+        }
+        let _ = fs::remove_dir_all(&self.root);
+    }
+}
+
+/// The sender's REPL config: a mesh node that announces and writes its identity hash
+/// to `identity_log` once it is up.
+fn sender_mesh(rnsd_port: u16, identity_log: &Path) -> String {
+    format!(
+        "save_session: false\n\
+         hooks:\n\
+         \x20 mesh.started:\n\
+         \x20   - name: mark\n\
+         \x20     command: 'echo \"$COYOTE_MESH_IDENTITY\" > \"{}\"'\n\
+         mesh:\n\
+         \x20 enabled: true\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {rnsd_port}}}\n",
+        identity_log.display()
+    )
+}
+
+fn sender_repl(sender: &Node) -> Target {
+    let mut command = sender.command();
+    command
+        .args(["--repl", "--session", "probe"])
+        .env("TERM", "xterm-256color")
+        .env_remove("NO_COLOR");
+    let mut session = spawn_repl_with_columns(command, COLUMNS);
+    wait_for(&mut session, SESSION_PROMPT);
+    session
+}
+
+fn exit_repl(session: &mut Target) {
+    session.send(".exit\r").unwrap();
+    session.expect(Eof).unwrap();
+    session.get_process().wait().unwrap();
+}
+
+/// Waits up to `WAIT` for `path` to hold a 32 character hash.
+fn hash_in(path: &Path) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = fs::read_to_string(path).unwrap_or_default();
+        if text.trim().len() == 32 {
+            return text.trim().to_string();
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no identity in {path:?}: {text:?}"
+        );
+        thread::sleep(Duration::from_millis(50));
+    }
+}
+
+/// A trust list knowing `identity` with every session of theirs trusted, and holding
+/// `grant` under its delegations when given.
+fn trust_list(identity: &str, grant: Option<&str>) -> String {
+    let mut text = format!(
+        "version: 2\nidentities:\n  {identity}:\n    added_at: {STAMP}\n    last_seen_at: {STAMP}\n    label: null\n    note: null\n    all_destinations: true\n"
+    );
+    if let Some(grant) = grant {
+        text.push_str(&format!("delegations:\n  {identity}:\n{grant}"));
+    }
+    text
+}
+
+/// A running worker and the stderr lines it has printed so far.
+struct Worker {
+    child: Child,
+    received: mpsc::Receiver<String>,
+    seen: Vec<String>,
+}
+
+impl Worker {
+    fn spawn(command: &mut Command) -> Self {
+        let mut child = command
+            .arg("--worker")
+            .env("NO_COLOR", "1")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let (lines, received) = mpsc::channel();
+        let stderr = BufReader::new(child.stderr.take().unwrap());
+        thread::spawn(move || {
+            for line in stderr.lines().map_while(Result::ok) {
+                let _ = lines.send(line);
+            }
+        });
+        let mut worker = Self {
+            child,
+            received,
+            seen: Vec::new(),
+        };
+        worker.line_starting(UP_LINE);
+        worker
+    }
+
+    fn line_starting(&mut self, prefix: &str) -> String {
+        let deadline = Instant::now() + WAIT;
+        loop {
+            if let Some(line) = self.seen.iter().find(|line| line.starts_with(prefix)) {
+                return line.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.received.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(_) => {
+                    let _ = self.child.kill();
+                    panic!("no line starting {prefix:?}: {:#?}", self.seen);
+                }
+            }
+        }
+    }
+
+    /// The destination and identity hashes the up line names.
+    fn hashes(&mut self) -> (String, String) {
+        let line = self.line_starting(UP_LINE);
+        let rest = &line[UP_LINE.len()..];
+        let destination = rest[..32].to_string();
+        let identity = rest
+            .split("(identity ")
+            .nth(1)
+            .map(|tail| tail[..32].to_string())
+            .unwrap_or_else(|| panic!("no identity in {line:?}"));
+        (destination, identity)
+    }
+
+    fn terminate(&mut self) -> (Option<i32>, Vec<String>) {
+        let pid = libc::pid_t::try_from(self.child.id()).unwrap();
+        // SAFETY: kill takes a pid and a signal number and touches no memory.
+        assert_eq!(unsafe { libc::kill(pid, libc::SIGTERM) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(60);
+        let status = loop {
+            if let Some(status) = self.child.try_wait().unwrap() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                panic!("the worker outlived SIGTERM: {:#?}", self.seen);
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        let left = Instant::now() + Duration::from_secs(5);
+        while let Ok(line) = self
+            .received
+            .recv_timeout(left.saturating_duration_since(Instant::now()))
+        {
+            self.seen.push(line);
+        }
+        (status.code(), std::mem::take(&mut self.seen))
+    }
+}
+
+/// Kills a worker a failed assertion left running, so it starts no runs daemon after
+/// its node's dirs are gone.
+impl Drop for Worker {
+    fn drop(&mut self) {
+        if let Ok(None) = self.child.try_wait() {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+}
+
+/// Runs `line` and returns what it printed through the next prompt. The editor
+/// repaints the prompt for every key typed, so Enter goes only once the whole line is
+/// echoed, and only a prompt painted after a cursor position query ends the output.
+fn command(session: &mut Target, line: &str) -> String {
+    session.send(line).unwrap();
+    let echoed: Vec<String> = line
+        .chars()
+        .map(|c| fancy_regex::escape(&c.to_string()).into_owned())
+        .collect();
+    wait_for(session, &echoed.join(r"(\x1b\[[0-9;]*m)*"));
+    session.send("\r").unwrap();
+    let mut seen = Vec::new();
+    let mut asked = false;
+    loop {
+        let captures = session
+            .expect(Any([Regex(SESSION_PROMPT), Regex(CURSOR_POSITION_QUERY)]))
+            .unwrap_or_else(|err| panic!("waiting for the prompt after {line:?}: {err}"));
+        let involved = captures.as_bytes().to_vec();
+        asked |= answer_cursor_queries(session, &involved);
+        let prompt = captures.get(0).unwrap_or_default() != CURSOR_POSITION_QUERY_BYTES;
+        seen.extend_from_slice(&involved);
+        if prompt && asked {
+            return strip_escapes(&seen);
+        }
+    }
+}
+
+/// Runs `line` until its output contains `needle`.
+fn command_until(session: &mut Target, line: &str, needle: &str) -> String {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let out = command(session, line);
+        if out.contains(needle) {
+            return out;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "{line}: no {needle:?} in {out:?}"
+        );
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The argv the worker's one run was recorded with, which its child is started with.
+fn run_argv(worker: &Node) -> Vec<String> {
+    let records = worker.dirs().cache.join("runs").join("records");
+    let [record] = fs::read_dir(&records)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>()
+        .try_into()
+        .unwrap_or_else(|found| panic!("not one run in {records:?}: {found:?}"));
+    let meta: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(record.join("meta.json")).unwrap()).unwrap();
+    serde_json::from_value(meta["argv"].clone()).unwrap()
+}
+
+/// The worker's runs list as JSON, once it holds a run.
+fn listed_runs(worker: &Node) -> serde_json::Value {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let output = worker
+            .command()
+            .args(["runs", "list", "--all", "--json"])
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        if output.status.success() {
+            let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+            if report["runs"]
+                .as_array()
+                .is_some_and(|runs| !runs.is_empty())
+            {
+                return report;
+            }
+        }
+        assert!(
+            Instant::now() < deadline,
+            "no run listed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+#[test]
+fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
+    let Some(relay) = RnsdRelay::start("worker-task") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let sender = Node::new("s");
+    let identity_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &identity_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&identity_log);
+    exit_repl(&mut minting);
+
+    let worker = Node::new("w");
+    worker.write_config(&format!(
+        "mesh:\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+        relay.port
+    ));
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
+        )),
+    ));
+    let mut running = Worker::spawn(&mut worker.command());
+    let (worker_destination, worker_identity) = running.hashes();
+
+    sender.write_trust(&trust_list(&worker_identity, None));
+    let mut session = sender_repl(&sender);
+    // A task goes only to a worker whose card lists work, and the card comes from the
+    // status request; a send refused for want of it sends nothing, so it is retried.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        command(
+            &mut session,
+            &format!(".mesh people status {worker_destination}"),
+        );
+        let sent = command(
+            &mut session,
+            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+        );
+        if sent.contains("`.mesh task list` follows it") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never sent: {sent}");
+        thread::sleep(Duration::from_secs(1));
+    }
+    // The footer names every state, so only the state column's cell counts.
+    command_until(&mut session, ".mesh task list", " accepted ");
+
+    let report = listed_runs(&worker);
+    let group = format!("work-{}", &sender_identity[..8]);
+    let runs = report["runs"].as_array().unwrap();
+    assert!(
+        runs.iter().any(|run| run["group"] == group.as_str()),
+        "no run in {group}: {report}"
+    );
+    assert!(!report.to_string().contains(TASK_TEXT), "{report}");
+    let plain = worker
+        .command()
+        .args(["runs", "list", "--all"])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
+    assert!(plain.contains(&group), "{plain}");
+    assert!(!plain.contains(TASK_TEXT), "{plain}");
+    let argv = run_argv(&worker);
+    assert!(!argv.is_empty());
+    assert!(!argv.iter().any(|arg| arg.contains(TASK_TEXT)), "{argv:?}");
+
+    exit_repl(&mut session);
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+    let lock = worker
+        .dirs()
+        .cache
+        .join("mesh")
+        .join("work")
+        .join("worker.lock");
+    File::options()
+        .write(true)
+        .open(&lock)
+        .unwrap()
+        .try_lock()
+        .expect("the stopped worker left its lock free");
+}

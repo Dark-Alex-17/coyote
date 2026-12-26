@@ -123,13 +123,6 @@ fn sandbox_plan(kind: IsolationKind) -> Option<(CopyPolicy, MeshSandboxPlan)> {
 }
 
 /// The worker's startup check: unlike the interactive launch, it fails closed.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until worker startup checks sbx with it"
-    )
-)]
 pub(crate) fn ensure_sbx_ready() -> Result<()> {
     bail_if_nested()?;
     Sbx::default().ensure_ready()
