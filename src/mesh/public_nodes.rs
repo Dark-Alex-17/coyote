@@ -8,17 +8,16 @@
 //!
 //! Refresh the bundled list from the live directory with
 //! `COYOTE_MESH_PUBLIC_NODES_WRITE=1 cargo test --bin coyote -- --ignored mesh::public_nodes`.
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the network find verb is the first caller")
-)]
 
-use crate::mesh::{parse_rfc3339, rfc3339_utc};
+use crate::config::rns_block::{Change, RnsConfig, Setting, block_name};
+use crate::mesh::parse_rfc3339;
 
 use anyhow::{Context, Result, anyhow, bail};
+use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::fmt;
+use std::io;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr};
 use std::time::{Duration, SystemTime};
 
@@ -89,6 +88,7 @@ impl Kind {
         }
     }
 
+    #[cfg(test)]
     fn wire(self) -> &'static str {
         match self {
             Self::Backbone => "backbone",
@@ -164,6 +164,8 @@ impl Platform {
     }
 }
 
+/// The client for the directory. It honours `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, as
+/// reqwest does unless told not to.
 pub(crate) fn directory_client() -> Result<reqwest::Client> {
     reqwest::ClientBuilder::new()
         .timeout(Duration::from_secs(10))
@@ -348,9 +350,10 @@ fn parse_snapshot(json: &str) -> Result<(Option<SystemTime>, Vec<RawNode>)> {
 
 /// `nodes` in the bundled list's file form: pretty JSON with every non-ASCII character
 /// escaped, ending in a newline.
+#[cfg(test)]
 fn snapshot_json(nodes: &[Node], fetched: SystemTime, source: &str) -> String {
     let snapshot = Snapshot {
-        fetched: rfc3339_utc(fetched),
+        fetched: crate::mesh::rfc3339_utc(fetched),
         source: source.to_string(),
         nodes: nodes
             .iter()
@@ -710,9 +713,207 @@ fn for_platform(nodes: Vec<Node>, platform: Platform) -> Vec<Candidate> {
         .collect()
 }
 
+/// What adding the picked entries changes in the mesh service config.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct AddPlan {
+    /// Only what the file lacks: adding a block that already exists is refused.
+    pub apply: Vec<Change>,
+    /// Every pick's `Add` and both discovery settings, which the running service must show
+    /// whether or not the file already has them.
+    pub intended: Vec<Change>,
+    /// The preview rows, in `apply` order; empty when the file already has everything.
+    pub rows: Vec<PreviewRow>,
+    /// The picked names Coyote already added to the file.
+    pub already: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) enum PreviewRow {
+    Add {
+        name: String,
+        host: String,
+        port: Option<u16>,
+        keep: bool,
+    },
+    Set {
+        setting: Setting,
+        now: Option<String>,
+    },
+}
+
+/// Interface discovery on, and as many discovered interfaces connected as the
+/// recommended setup uses.
+const DISCOVERY: [Setting; 2] = [
+    Setting::DiscoverInterfaces(true),
+    Setting::AutoconnectDiscoveredInterfaces(3),
+];
+
+/// The plan for adding `picks` to `rns`; `keep` writes them without `bootstrap_only`, so
+/// the mesh service never drops them. Refuses a name the config cannot hold.
+pub(crate) fn plan_add(rns: &RnsConfig, picks: &[&Candidate], keep: bool) -> Result<AddPlan> {
+    let added: HashSet<&str> = rns.added().collect();
+    let mut plan = AddPlan {
+        apply: Vec::new(),
+        intended: Vec::new(),
+        rows: Vec::new(),
+        already: Vec::new(),
+    };
+    for pick in picks {
+        block_name(&pick.name)?;
+        let add = Change::Add {
+            name: pick.name.clone(),
+            settings: interface_settings(pick, keep),
+        };
+        plan.intended.push(add.clone());
+        if added.contains(pick.name.as_str()) {
+            plan.already.push(pick.name.clone());
+            continue;
+        }
+        plan.apply.push(add);
+        plan.rows.push(PreviewRow::Add {
+            name: pick.name.clone(),
+            host: pick.host.clone(),
+            port: pick.port,
+            keep,
+        });
+    }
+    for setting in DISCOVERY {
+        plan.intended.push(Change::Set(setting));
+        if rns.has_setting(setting) {
+            continue;
+        }
+        plan.apply.push(Change::Set(setting));
+        plan.rows.push(PreviewRow::Set {
+            setting,
+            now: rns.setting_now(setting),
+        });
+    }
+    Ok(plan)
+}
+
+/// The settings of `c`'s config block, in the order the relay template writes them: the
+/// type, `enabled`, then where to connect.
+pub(crate) fn interface_settings(c: &Candidate, keep: bool) -> Vec<(String, String)> {
+    let mut settings = vec![
+        ("type", c.written_as.interface_type().to_string()),
+        ("enabled", "Yes".to_string()),
+    ];
+    let port = c.port.map(|port| port.to_string()).unwrap_or_default();
+    match c.written_as {
+        Kind::Backbone => {
+            settings.push(("remote", c.host.clone()));
+            settings.push(("target_port", port));
+        }
+        Kind::Tcp => {
+            settings.push(("target_host", c.host.clone()));
+            settings.push(("target_port", port));
+        }
+        Kind::I2p => settings.push(("peers", c.host.clone())),
+    }
+    if let Some(name) = &c.network_name {
+        settings.push(("network_name", name.clone()));
+    }
+    if !keep {
+        settings.push(("bootstrap_only", "Yes".to_string()));
+    }
+    settings
+        .into_iter()
+        .map(|(key, value)| (key.to_string(), value))
+        .collect()
+}
+
+/// Whether the list offers `c`: a hidden entry only when `show_all`, and never one whose
+/// access code is a passphrase the list does not carry.
+pub(crate) fn offerable(c: &Candidate, show_all: bool) -> bool {
+    (show_all || c.hidden_reason.is_none()) && !(c.ifac && c.network_name.is_none())
+}
+
+/// Who most likely runs `host`: an IP address stands for itself, a name for its last two
+/// labels. A name under a two-label public suffix such as `co.uk` therefore shares its
+/// key with every other name there, which can only make two picks look more alike.
+pub(crate) fn operator_key(host: &str) -> String {
+    if host.parse::<IpAddr>().is_ok() {
+        return host.to_string();
+    }
+    let labels: Vec<&str> = host.rsplitn(3, '.').collect();
+    labels
+        .iter()
+        .take(2)
+        .rev()
+        .copied()
+        .collect::<Vec<_>>()
+        .join(".")
+}
+
+/// Up to two offerable entries run by different operators, walking `entries` from
+/// `start` and wrapping around, so a random `start` spreads the load.
+pub(crate) fn pick_for_me(entries: &[Candidate], start: usize) -> Vec<&Candidate> {
+    let mut picked: Vec<&Candidate> = Vec::new();
+    let mut operators = HashSet::new();
+    let len = entries.len();
+    for offset in 0..len {
+        let entry = &entries[(start % len + offset) % len];
+        if offerable(entry, false) && operators.insert(operator_key(&entry.host)) {
+            picked.push(entry);
+            if picked.len() == 2 {
+                break;
+            }
+        }
+    }
+    picked
+}
+
+/// Resolves a host name to its addresses.
+#[async_trait]
+pub(crate) trait HostResolver: Send + Sync {
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>>;
+}
+
+/// Resolves through the system resolver.
+pub(crate) struct SystemResolver;
+
+#[async_trait]
+impl HostResolver for SystemResolver {
+    async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>> {
+        // A test hands in a fake; this keeps one that forgets from resolving names.
+        if cfg!(test) {
+            return Err(io::Error::other("a test never resolves a host name"));
+        }
+        Ok(tokio::net::lookup_host((host, port))
+            .await?
+            .map(|addr| addr.ip())
+            .collect())
+    }
+}
+
+/// The first pick whose host name now resolves to an address off the public internet.
+/// I2P names and IP addresses were checked when the list was cleaned, and a name that
+/// does not resolve is let through: the mesh service fails to connect to it on its own.
+pub(crate) async fn first_private<'a>(
+    resolver: &dyn HostResolver,
+    picks: &[&'a Candidate],
+) -> Option<&'a Candidate> {
+    for pick in picks {
+        if pick.network == Network::I2p || pick.host.parse::<IpAddr>().is_ok() {
+            continue;
+        }
+        let Ok(addresses) = resolver.resolve(&pick.host, pick.port.unwrap_or(0)).await else {
+            continue;
+        };
+        if addresses.iter().any(|ip| !is_public_ip(*ip)) {
+            return Some(pick);
+        }
+    }
+    None
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::mesh_config::MeshRnsd;
+    use crate::config::rns_block;
+    use crate::mesh::RnsdLocator;
+    use crate::mesh::test_support::TempDir;
     use serde_json::{Value, json};
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
@@ -1283,6 +1484,323 @@ mod tests {
     fn the_sources_read_as_plain_words() {
         assert_eq!(ListSource::Live.to_string(), "the live directory");
         assert_eq!(ListSource::Bundled.to_string(), "the bundled list");
+    }
+
+    fn candidate(name: &str, host: &str) -> Candidate {
+        Candidate {
+            name: name.to_string(),
+            kind: Kind::Tcp,
+            written_as: Kind::Tcp,
+            network: Network::Clearnet,
+            host: host.to_string(),
+            port: Some(4242),
+            network_name: None,
+            ifac: false,
+            supported_here: true,
+            hidden_reason: None,
+        }
+    }
+
+    fn settings(pairs: &[(&str, &str)]) -> Vec<(String, String)> {
+        pairs
+            .iter()
+            .map(|(key, value)| (key.to_string(), value.to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn each_kind_is_written_in_the_relay_templates_key_order() {
+        let tcp = candidate("Tcp", "tcp.example.org");
+        assert_eq!(
+            interface_settings(&tcp, false),
+            settings(&[
+                ("type", "TCPClientInterface"),
+                ("enabled", "Yes"),
+                ("target_host", "tcp.example.org"),
+                ("target_port", "4242"),
+                ("bootstrap_only", "Yes"),
+            ])
+        );
+        let backbone = Candidate {
+            kind: Kind::Backbone,
+            written_as: Kind::Backbone,
+            network_name: Some("meshnet".to_string()),
+            ifac: true,
+            ..candidate("Backbone", "rns.example.org")
+        };
+        assert_eq!(
+            interface_settings(&backbone, true),
+            settings(&[
+                ("type", "BackboneInterface"),
+                ("enabled", "Yes"),
+                ("remote", "rns.example.org"),
+                ("target_port", "4242"),
+                ("network_name", "meshnet"),
+            ])
+        );
+        let backbone_as_tcp = Candidate {
+            written_as: Kind::Tcp,
+            ..backbone
+        };
+        assert_eq!(
+            interface_settings(&backbone_as_tcp, true)[..4],
+            settings(&[
+                ("type", "TCPClientInterface"),
+                ("enabled", "Yes"),
+                ("target_host", "rns.example.org"),
+                ("target_port", "4242"),
+            ])
+        );
+        let i2p = Candidate {
+            kind: Kind::I2p,
+            written_as: Kind::I2p,
+            network: Network::I2p,
+            port: None,
+            hidden_reason: Some(Hidden::I2p),
+            ..candidate("I2P", "abcdef.b32.i2p")
+        };
+        assert_eq!(
+            interface_settings(&i2p, false),
+            settings(&[
+                ("type", "I2PInterface"),
+                ("enabled", "Yes"),
+                ("peers", "abcdef.b32.i2p"),
+                ("bootstrap_only", "Yes"),
+            ])
+        );
+    }
+
+    /// The template as the mesh service's config, read through `locate`.
+    fn rns_config(dir: &TempDir, text: &str) -> RnsConfig {
+        std::fs::write(dir.path.join("config"), text).unwrap();
+        let locator = RnsdLocator {
+            dir_override: Some(dir.path.clone()),
+        };
+        rns_block::locate(&locator, &MeshRnsd::default()).unwrap()
+    }
+
+    const TEMPLATE: &str = include_str!("../../scripts/reticulum.config.tmpl");
+
+    #[test]
+    fn a_plan_adds_only_what_the_file_lacks_but_intends_everything() {
+        let dir = TempDir::new("public-nodes-plan");
+        let a = candidate("A", "a.example.org");
+        let b = candidate("B", "b.example.net");
+        let discovery = [
+            Change::Set(Setting::DiscoverInterfaces(true)),
+            Change::Set(Setting::AutoconnectDiscoveredInterfaces(3)),
+        ];
+        let add = |c: &Candidate| Change::Add {
+            name: c.name.clone(),
+            settings: interface_settings(c, false),
+        };
+        let mut intended = vec![add(&a), add(&b)];
+        intended.extend(discovery.clone());
+
+        let rns = rns_config(&dir, TEMPLATE);
+        let plan = plan_add(&rns, &[&a, &b], false).unwrap();
+        assert_eq!(plan.apply, intended);
+        assert_eq!(plan.intended, intended);
+        assert!(plan.already.is_empty());
+        assert_eq!(
+            plan.rows,
+            [
+                PreviewRow::Add {
+                    name: "A".to_string(),
+                    host: "a.example.org".to_string(),
+                    port: Some(4242),
+                    keep: false,
+                },
+                PreviewRow::Add {
+                    name: "B".to_string(),
+                    host: "b.example.net".to_string(),
+                    port: Some(4242),
+                    keep: false,
+                },
+                PreviewRow::Set {
+                    setting: Setting::DiscoverInterfaces(true),
+                    now: None,
+                },
+                PreviewRow::Set {
+                    setting: Setting::AutoconnectDiscoveredInterfaces(3),
+                    now: None,
+                },
+            ]
+        );
+        rns.apply(&plan.apply).unwrap();
+
+        let rns = rns_config(
+            &dir,
+            &std::fs::read_to_string(dir.path.join("config")).unwrap(),
+        );
+        let again = plan_add(&rns, &[&a, &b], false).unwrap();
+        assert!(again.apply.is_empty());
+        assert!(again.rows.is_empty());
+        assert_eq!(again.intended, intended);
+        assert_eq!(again.already, ["A", "B"]);
+
+        let text = TEMPLATE.replace(
+            "instance_name = default\n",
+            "instance_name = default\ndiscover_interfaces = No\n",
+        );
+        let rns = rns_config(&dir, &text);
+        let plan = plan_add(&rns, &[&a], true).unwrap();
+        assert_eq!(
+            plan.rows[1],
+            PreviewRow::Set {
+                setting: Setting::DiscoverInterfaces(true),
+                now: Some("No".to_string()),
+            }
+        );
+        let PreviewRow::Add { keep, .. } = &plan.rows[0] else {
+            panic!("the first row is no add: {:?}", plan.rows);
+        };
+        assert!(*keep);
+    }
+
+    #[test]
+    fn a_plan_refuses_a_name_the_config_cannot_hold() {
+        let dir = TempDir::new("public-nodes-bad-name");
+        let rns = rns_config(&dir, TEMPLATE);
+        let bad = candidate("A, B", "a.example.org");
+        assert!(plan_add(&rns, &[&bad], false).is_err());
+    }
+
+    #[test]
+    fn an_entry_is_offered_unless_hidden_or_behind_a_passphrase() {
+        let open = candidate("Open", "a.example.org");
+        let hidden = Candidate {
+            hidden_reason: Some(Hidden::Yggdrasil),
+            ..candidate("Ygg", "200:cea:10::1")
+        };
+        let passphrase = Candidate {
+            ifac: true,
+            ..candidate("Passphrase", "b.example.org")
+        };
+        let named = Candidate {
+            ifac: true,
+            network_name: Some("meshnet".to_string()),
+            ..candidate("Named", "c.example.org")
+        };
+        let offered = |show_all| {
+            [&open, &hidden, &passphrase, &named]
+                .into_iter()
+                .filter(|c| offerable(c, show_all))
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(offered(false), ["Open", "Named"]);
+        assert_eq!(offered(true), ["Open", "Ygg", "Named"]);
+    }
+
+    #[test]
+    fn an_operator_is_an_address_or_the_last_two_labels() {
+        for (host, key) in [
+            ("rns.example.org", "example.org"),
+            ("a.b.example.org", "example.org"),
+            ("example.org", "example.org"),
+            ("hub.example.co.uk", "co.uk"),
+            ("localhost", "localhost"),
+            ("46.17.104.181", "46.17.104.181"),
+            ("2a01:4f8::1", "2a01:4f8::1"),
+        ] {
+            assert_eq!(operator_key(host), key, "{host}");
+        }
+    }
+
+    #[test]
+    fn pick_for_me_takes_two_operators_from_the_start_wrapping_around() {
+        let entries = vec![
+            candidate("A1", "a1.alpha.org"),
+            candidate("A2", "a2.alpha.org"),
+            Candidate {
+                hidden_reason: Some(Hidden::I2p),
+                ..candidate("Hidden", "abcdef.b32.i2p")
+            },
+            candidate("B1", "b1.beta.net"),
+            candidate("C1", "c1.gamma.io"),
+        ];
+        let names = |start| {
+            pick_for_me(&entries, start)
+                .iter()
+                .map(|c| c.name.as_str())
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(names(0), ["A1", "B1"]);
+        assert_eq!(names(1), ["A2", "B1"]);
+        assert_eq!(names(2), ["B1", "C1"]);
+        assert_eq!(names(4), ["C1", "A1"]);
+        assert_eq!(names(9), ["C1", "A1"]);
+        assert_eq!(names(usize::MAX), names(usize::MAX % entries.len()));
+
+        let one_operator = vec![
+            candidate("A1", "a1.alpha.org"),
+            candidate("A2", "a2.alpha.org"),
+        ];
+        assert_eq!(pick_for_me(&one_operator, 0).len(), 1);
+        assert!(pick_for_me(&[], 3).is_empty());
+    }
+
+    /// Answers each name from `answers` and records the names asked; a name it has no
+    /// answer for fails to resolve.
+    struct FakeResolver {
+        answers: HashMap<&'static str, Vec<IpAddr>>,
+        asked: std::sync::Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl HostResolver for FakeResolver {
+        async fn resolve(&self, host: &str, _port: u16) -> io::Result<Vec<IpAddr>> {
+            self.asked.lock().unwrap().push(host.to_string());
+            self.answers
+                .get(host)
+                .cloned()
+                .ok_or_else(|| io::Error::from(io::ErrorKind::NotFound))
+        }
+    }
+
+    #[tokio::test]
+    async fn a_pick_that_now_resolves_to_a_private_address_is_found() {
+        let resolver = FakeResolver {
+            answers: HashMap::from([
+                ("public.example.org", vec!["8.8.8.8".parse().unwrap()]),
+                (
+                    "private.example.org",
+                    vec!["8.8.4.4".parse().unwrap(), "10.0.0.1".parse().unwrap()],
+                ),
+            ]),
+            asked: std::sync::Mutex::new(Vec::new()),
+        };
+        let public = candidate("Public", "public.example.org");
+        let private = candidate("Private", "private.example.org");
+        let unknown = candidate("Unknown", "unknown.example.org");
+        let address = candidate("Address", "46.17.104.181");
+        let i2p = Candidate {
+            network: Network::I2p,
+            ..candidate("I2P", "abcdef.b32.i2p")
+        };
+
+        assert_eq!(
+            first_private(&resolver, &[&address, &i2p, &unknown, &public]).await,
+            None
+        );
+        let found = first_private(&resolver, &[&public, &private]).await;
+        assert_eq!(found.map(|c| c.name.as_str()), Some("Private"));
+        assert_eq!(
+            *resolver.asked.lock().unwrap(),
+            [
+                "unknown.example.org",
+                "public.example.org",
+                "public.example.org",
+                "private.example.org"
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn the_system_resolver_refuses_in_tests() {
+        let refused = SystemResolver.resolve("localhost", 4242).await.unwrap_err();
+        assert_eq!(refused.to_string(), "a test never resolves a host name");
     }
 
     async fn serve(head: String, body: Vec<u8>) -> String {

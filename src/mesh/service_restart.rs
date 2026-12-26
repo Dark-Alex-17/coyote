@@ -597,12 +597,13 @@ impl Expectation {
     /// Whether `states` already shows every change, each added interface online. An empty
     /// expectation (only `Set` changes) is never met: the list cannot show a setting.
     pub(crate) fn met_by(&self, states: &[InterfaceHosts]) -> bool {
-        let checkable = !self.listed.is_empty() || !self.gone.is_empty();
-        checkable
-            && matches!(self.judge(states), Verified::Loaded { connecting, .. } if connecting.is_empty())
+        matches!(self.judge(states), Verified::Loaded { connecting, .. } if connecting.is_empty())
     }
 
     fn judge(&self, states: &[InterfaceHosts]) -> Verified {
+        if self.listed.is_empty() && self.gone.is_empty() {
+            return Verified::NotCheckable;
+        }
         let missing: Vec<&Named> = self
             .listed
             .iter()
@@ -652,19 +653,25 @@ pub(crate) enum Verified {
         missing: Vec<String>,
         still_there: Vec<String>,
     },
+    /// The service answered, but the change was only settings, which its interface list
+    /// cannot show.
+    NotCheckable,
     NoAnswer,
 }
 
-/// Polls `probe` every `POLL_EVERY` until an answer shows every change online, or
-/// `VERIFY_WAIT` has passed; then the last answer decides. An answer without the change is
-/// polled past, since interfaces come up after the service starts answering.
+/// Polls `probe` every `POLL_EVERY` until an answer shows every change online, or any
+/// answer comes for a change the list cannot show, or `VERIFY_WAIT` has passed; then the
+/// last answer decides. An answer without the change is polled past, since interfaces come
+/// up after the service starts answering.
 pub(crate) async fn verify(probe: &dyn InterfaceProbe, expect: &Expectation) -> Verified {
     let deadline = Instant::now() + VERIFY_WAIT;
     let mut last = Verified::NoAnswer;
     loop {
         if let Some(states) = probe.interface_states().await {
             last = expect.judge(&states);
-            if matches!(&last, Verified::Loaded { connecting, .. } if connecting.is_empty()) {
+            if matches!(&last, Verified::Loaded { connecting, .. } if connecting.is_empty())
+                || last == Verified::NotCheckable
+            {
                 return last;
             }
         }

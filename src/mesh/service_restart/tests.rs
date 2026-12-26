@@ -761,8 +761,39 @@ async fn an_old_answer_is_polled_past_and_removals_and_settings_are_judged() {
         &[Change::Set(Setting::DiscoverInterfaces(true))],
     )
     .await;
-    assert_eq!(settings, loaded(&[], &[], &[]));
+    assert_eq!(settings, Verified::NotCheckable);
     assert_eq!(probe.polls(), 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_change_of_settings_only_is_not_checkable_once_the_service_answers() {
+    let started = Instant::now();
+    let set = [
+        Change::Set(Setting::DiscoverInterfaces(true)),
+        Change::Set(Setting::AutoconnectDiscoveredInterfaces(3)),
+    ];
+    let (verified, probe) = verify_with([Some(vec![interface("Coyote: Hub", true)])], &set).await;
+    assert_eq!(verified, Verified::NotCheckable);
+    assert_eq!(probe.polls(), 1);
+    assert_eq!(started.elapsed(), Duration::ZERO);
+
+    let (silent, probe) = verify_with([None], &set).await;
+    assert_eq!(silent, Verified::NoAnswer);
+    assert_eq!(probe.polls(), 31);
+}
+
+#[test]
+fn a_mixed_change_is_met_only_when_every_added_interface_is_online() {
+    let expect = Expectation::from_changes(&[
+        add("A"),
+        add("B"),
+        Change::Set(Setting::DiscoverInterfaces(true)),
+        Change::Set(Setting::AutoconnectDiscoveredInterfaces(3)),
+    ])
+    .unwrap();
+    assert!(expect.met_by(&[interface("Coyote: A", true), interface("Coyote: B", true)]));
+    assert!(!expect.met_by(&[interface("Coyote: A", true), interface("Coyote: B", false)]));
+    assert!(!expect.met_by(&[interface("Coyote: A", true)]));
 }
 
 #[tokio::test(start_paused = true)]
