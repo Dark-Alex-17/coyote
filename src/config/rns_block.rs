@@ -64,6 +64,26 @@ impl RnsConfig {
         added_names(&self.blocks)
     }
 
+    /// Each block Coyote added, by its name without the `Coyote: ` prefix, with its
+    /// `(key, value)` lines above its first sub-block, in order and unquoted.
+    pub(crate) fn added_blocks(&self) -> Vec<(String, Vec<(String, String)>)> {
+        let Ok(layout) = parse(&self.path, &self.text) else {
+            return Vec::new();
+        };
+        added_names(&layout.blocks)
+            .filter_map(|name| {
+                let settings = block_settings(&self.text, &layout, name)?;
+                Some((
+                    name.to_string(),
+                    settings
+                        .into_iter()
+                        .map(|(key, value)| (key.to_string(), value.to_string()))
+                        .collect(),
+                ))
+            })
+            .collect()
+    }
+
     /// The value `[reticulum]` gives the key `setting` sets, unquoted, `None` when unset.
     pub(crate) fn setting_now(&self, setting: Setting) -> Option<String> {
         let layout = parse(&self.path, &self.text).ok()?;
@@ -279,10 +299,6 @@ pub(crate) enum Change {
         settings: Vec<(String, String)>,
     },
     /// Removes the block Coyote added as `[[Coyote: <name>]]`, its marker line with it.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the network remove verb is the first caller")
-    )]
     Remove {
         name: String,
     },
@@ -737,7 +753,7 @@ fn unquoted(value: &str) -> &str {
 
 /// A ConfigObj boolean, as rnsd reads `share_instance` with `as_bool` (RNS 1.6.2,
 /// RNS/Reticulum.py:593-595, in `__apply_config`).
-fn config_bool(value: &str) -> Option<bool> {
+pub(crate) fn config_bool(value: &str) -> Option<bool> {
     match value.to_ascii_lowercase().as_str() {
         "yes" | "true" | "on" | "1" => Some(true),
         "no" | "false" | "off" | "0" => Some(false),
@@ -1592,6 +1608,27 @@ mod tests {
 
         let template = read_text(TEMPLATE, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
         assert_eq!(template.added().count(), 0);
+    }
+
+    #[test]
+    fn a_marked_block_is_read_back_with_its_settings_and_without_its_sub_blocks() {
+        let text = "[interfaces]\n  # Added by Coyote (managed entry)\n  [[Coyote: Foo]]\n    \
+                    type = TCPClientInterface\n    target_host = 'a.example'\n    \
+                    [[[sub]]]\n      port = 1\n  [[Coyote: Bar]]\n    type = AutoInterface\n";
+        let config = read_text(text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        assert_eq!(
+            config.added_blocks(),
+            [(
+                "Foo".to_string(),
+                vec![
+                    ("type".to_string(), "TCPClientInterface".to_string()),
+                    ("target_host".to_string(), "a.example".to_string()),
+                ]
+            )]
+        );
+
+        let template = read_text(TEMPLATE, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        assert!(template.added_blocks().is_empty());
     }
 
     #[test]

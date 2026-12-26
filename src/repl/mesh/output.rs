@@ -55,7 +55,18 @@ pub(super) fn confirm_preview(
     preview: &str,
     question: &str,
 ) -> Result<bool> {
-    confirm_showing(prompter, question, Some(preview), None, false)
+    confirm_showing(prompter, question, Some(preview), None, false, false)
+}
+
+/// `confirm_or_flag` for a question whose prompt starts on yes; a cancelled or failed
+/// prompt still counts as no.
+pub(super) fn confirm_yes_or_flag(
+    prompter: &dyn Prompter,
+    question: &str,
+    flag: &str,
+    flag_given: bool,
+) -> Result<bool> {
+    confirm_showing(prompter, question, None, Some(flag), flag_given, true)
 }
 
 pub(super) fn confirm_or_flag_showing(
@@ -65,7 +76,7 @@ pub(super) fn confirm_or_flag_showing(
     flag: &str,
     flag_given: bool,
 ) -> Result<bool> {
-    confirm_showing(prompter, question, preview, Some(flag), flag_given)
+    confirm_showing(prompter, question, preview, Some(flag), flag_given, false)
 }
 
 fn confirm_showing(
@@ -74,15 +85,16 @@ fn confirm_showing(
     preview: Option<&str>,
     flag: Option<&str>,
     flag_given: bool,
+    default: bool,
 ) -> Result<bool> {
     #[cfg(test)]
     if prompt_script::forced_tty().is_some() {
-        return confirm_on_terminal(question, flag, flag_given);
+        return confirm_on_terminal(question, flag, flag_given, default);
     }
     if !flag_given && crate::tui::active() {
         let answer = match preview {
-            Some(preview) => crate::prompt::confirm_with_help(prompter, question, false, preview),
-            None => crate::prompt::confirm(prompter, question, false),
+            Some(preview) => crate::prompt::confirm_with_help(prompter, question, default, preview),
+            None => crate::prompt::confirm(prompter, question, default),
         };
         return Ok(answer.unwrap_or_else(|err| {
             // The question can carry a peer's name, which mesh log lines never do.
@@ -93,15 +105,20 @@ fn confirm_showing(
             false
         }));
     }
-    confirm_on_terminal(question, flag, flag_given)
+    confirm_on_terminal(question, flag, flag_given, default)
 }
 
-fn confirm_on_terminal(question: &str, flag: Option<&str>, flag_given: bool) -> Result<bool> {
+fn confirm_on_terminal(
+    question: &str,
+    flag: Option<&str>,
+    flag_given: bool,
+    default: bool,
+) -> Result<bool> {
     // A test never opens a prompt on the terminal it was started from.
     let (stdin_is_tty, prompter) = terminal_prompter(!cfg!(test) && std::io::stdin().is_terminal());
     let ask = |question: &str| {
         let req = PromptRequest {
-            default: Some(serde_json::json!(false)),
+            default: Some(serde_json::json!(default)),
             ..PromptRequest::new(PromptAction::Confirm, question, Origin::detached())
         };
         match ask_on_terminal(prompter.as_ref(), req) {

@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::rns_block::{Applied, Change};
 use crate::mesh::public_nodes::Platform;
+pub(super) use crate::mesh::quoted_names;
 use crate::mesh::service_restart::{
     Detection, Expectation, InterfaceProbe, RestartFailed, Service, ServiceTools, TOOL_TIMEOUT,
     Unidentified, VERIFY_WAIT, Verified, detect, restart, verify,
@@ -248,16 +249,6 @@ fn no_longer_has_text(names: &[String]) -> String {
         "Nothing changed: the mesh service no longer has {}.",
         quoted_names(names)
     )
-}
-
-/// `'a'`, `'a' and 'b'`, `'a', 'b' and 'c'`.
-pub(super) fn quoted_names(names: &[String]) -> String {
-    let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
-    match quoted.split_last() {
-        Some((last, [])) => last.clone(),
-        Some((last, rest)) => format!("{} and {last}", rest.join(", ")),
-        None => String::new(),
-    }
 }
 
 fn is_are(names: &[String]) -> &'static str {

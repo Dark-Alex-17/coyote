@@ -80,7 +80,8 @@ pub(crate) mod wire_path;
 
 pub(crate) use announce::{HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, PATH_REQUEST_TIMEOUT};
 pub(crate) use format::{
-    age_text, decode_hex, hex_lower, human_size, parse_rfc3339, rfc3339_utc, span_text,
+    age_text, decode_hex, hex_lower, human_size, parse_rfc3339, quoted_names, rfc3339_utc,
+    span_text,
 };
 pub(crate) use fsio::{
     canonicalize, mesh_cache_dir, mesh_config_dir, refuse_symlink, write_atomically,

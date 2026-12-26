@@ -1,5 +1,8 @@
 use super::*;
+use crate::mesh::idle::plural;
 use crate::mesh::overview::{Joined, NextStep, Overview, overview};
+use crate::mesh::public_nodes::WiderNetwork;
+use crate::mesh::quoted_names;
 
 pub(crate) const OVERVIEW_SUMMARY: &str =
     "Show where this session stands on the mesh and what to do next";
@@ -7,7 +10,11 @@ pub(crate) const OVERVIEW_SUMMARY: &str =
 const HELP_LINE: &str = "`.mesh help` lists the mesh commands.";
 
 pub(super) async fn show_overview(ctx: &RequestContext) {
-    for line in render_overview(&overview(&ctx.app.mesh).await) {
+    let wider = match ctx.app.mesh.get() {
+        Some(_) => Some(network::wider_network_now(&ctx.app.config.mesh.rnsd).await),
+        None => None,
+    };
+    for line in render_overview(&overview(&ctx.app.mesh, wider).await) {
         out_text(&ctx.render_hints(&line));
     }
 }
@@ -43,6 +50,9 @@ fn render_overview(overview: &Overview) -> Vec<String> {
                 "sessions on this network: {}",
                 count_text(lan_sessions)
             ));
+            if let Some(wider) = &overview.wider {
+                lines.push(format!("wider network: {}", wider_text(wider)));
+            }
             lines.push(format!(
                 "trusted sessions seen online: {}",
                 count_text(overview.trusted_online)
@@ -69,6 +79,18 @@ fn render_overview(overview: &Overview) -> Vec<String> {
 
 fn count_text(count: Option<impl std::fmt::Display>) -> String {
     count.map_or_else(|| "not known".to_string(), |count| count.to_string())
+}
+
+fn wider_text(wider: &WiderNetwork) -> String {
+    match wider {
+        WiderNetwork::Connected(names) => format!("connected through {}", quoted_names(names)),
+        WiderNetwork::NoneConnected { added } => format!(
+            "not connected ({} added)",
+            plural(*added, "public entry", "public entries")
+        ),
+        WiderNetwork::OnlyThis => "only this network".to_string(),
+        WiderNetwork::NotKnown => "not known".to_string(),
+    }
 }
 
 fn next_line(next: Option<NextStep>) -> String {
@@ -121,6 +143,7 @@ mod tests {
             }),
             escalations: Some(5),
             next: Some(NextStep::AnswerQuestions),
+            wider: Some(WiderNetwork::Connected(vec!["A".to_string()])),
         }
     }
 
@@ -135,6 +158,7 @@ mod tests {
                 "name: Ada",
                 "connection: local (127.0.0.1:37428) connected",
                 "sessions on this network: 3",
+                "wider network: connected through 'A'",
                 "trusted sessions seen online: 2",
                 "unread messages: 4",
                 "requests to be trusted: 1",
@@ -169,6 +193,7 @@ mod tests {
         });
         overview.escalations = None;
         overview.next = Some(NextStep::StartMeshService);
+        overview.wider = Some(WiderNetwork::NotKnown);
         assert_eq!(
             render_overview(&overview),
             [
@@ -177,6 +202,7 @@ mod tests {
                 "session address: cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd",
                 "connection: local (127.0.0.1:37428) not running, retrying: nothing answered",
                 "sessions on this network: not known",
+                "wider network: not known",
                 "trusted sessions seen online: 2",
                 "unread messages: 4",
                 "requests to be trusted: not known",
@@ -202,6 +228,36 @@ mod tests {
             lines.contains(&"Nothing is waiting on you.".to_string()),
             "{lines:?}"
         );
+    }
+
+    #[test]
+    fn the_wider_network_line_names_the_connected_entries_or_how_many_were_added() {
+        let line = |wider| {
+            render_overview(&Overview {
+                wider: Some(wider),
+                ..on()
+            })
+            .into_iter()
+            .find(|line| line.starts_with("wider network: "))
+        };
+        for (wider, shown) in [
+            (
+                WiderNetwork::Connected(vec!["A".to_string(), "B".to_string()]),
+                "wider network: connected through 'A' and 'B'",
+            ),
+            (
+                WiderNetwork::NoneConnected { added: 2 },
+                "wider network: not connected (2 public entries added)",
+            ),
+            (
+                WiderNetwork::NoneConnected { added: 1 },
+                "wider network: not connected (1 public entry added)",
+            ),
+            (WiderNetwork::OnlyThis, "wider network: only this network"),
+            (WiderNetwork::NotKnown, "wider network: not known"),
+        ] {
+            assert_eq!(line(wider).as_deref(), Some(shown));
+        }
     }
 
     #[test]

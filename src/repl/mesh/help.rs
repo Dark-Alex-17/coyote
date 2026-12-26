@@ -121,6 +121,10 @@ fn group_concepts(group: &str) -> Vec<(String, String)> {
                 "kept for good",
                 "An entry added with `--keep`; without it, an entry is used only until the mesh service finds others.",
             ),
+            (
+                "connected",
+                "The mesh service has a working connection to the entry right now.",
+            ),
         ],
         "messaging" => &[
             (
@@ -251,7 +255,7 @@ fn group_under_the_hood(group: &str) -> &'static str {
             "Under the hood: only a fingerprint of each code's secret is kept, in mesh/invites.jsonl under your cache dir, which every session of yours shares; the code itself names this session's address, so `.mesh on --fresh` leaves older codes naming the old one."
         }
         "network" => {
-            "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself."
+            "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself; `.mesh network remove` deletes only the blocks Coyote added."
         }
         "messaging" => {
             "Under the hood: a message goes straight to the session's address when it is reachable; when it is not, it waits on a mailbox server. Your session checks in with the nearest one it has seen when it joins and on a timer, and `.mesh messaging sync` asks it now."
@@ -320,7 +324,7 @@ mod help_output_tests {
                 ".mesh people | See the users and sessions you have seen on the mesh, and what one session is doing",
                 ".mesh access | Decide whom you trust, block or forget, and answer requests to be trusted",
                 ".mesh invite | Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
-                ".mesh network | Find public entries that connect this machine to sessions beyond this network",
+                ".mesh network | Find, list and remove public entries that connect this machine to sessions beyond this network",
                 ".mesh messaging | Send to people's sessions, read your inbox and follow up on what you asked",
                 ".mesh envoy | Shape what your envoy tells other sessions and handle what it escalates to you",
                 ".mesh files | Share files, decide requests for them and fetch other sessions' files",
@@ -465,21 +469,32 @@ mod help_output_tests {
         assert_eq!(
             flat(&render_group_help("network")),
             [
-                "network: Find public entries that connect this machine to sessions beyond this network",
+                "network: Find, list and remove public entries that connect this machine to sessions beyond this network",
                 "command | what it does",
                 ".mesh network find | Add 1 to 3 public entries to the mesh service config, then restart it",
+                ".mesh network list | Show the public entries Coyote added and whether each is connected",
+                ".mesh network remove | Remove a public entry Coyote added, then restart the mesh service",
                 "`.mesh network` alone, or followed by flags, runs `.mesh network find`.",
                 "`.mesh network <command> --help` shows a command's usage.",
                 "What the words mean:",
                 "word | meaning",
                 "public entry | A mesh service on the internet that anyone may connect to; it carries this machine's traffic to sessions beyond this network.",
                 "kept for good | An entry added with `--keep`; without it, an entry is used only until the mesh service finds others.",
-                "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself.",
+                "connected | The mesh service has a working connection to the entry right now.",
+                "Under the hood: the list comes from directory.rns.recipes, or from the copy shipped with Coyote when it does not answer; each pick becomes its own block in the mesh service config, and once discovery is on the mesh service finds further entries by itself; `.mesh network remove` deletes only the blocks Coyote added.",
             ]
         );
         assert_eq!(
             render_verb_help("network", "find"),
             "Usage: .mesh network find [--keep] [--yes]\n  Add 1 to 3 public entries to the mesh service config, then restart it\n  `--keep` keeps the entries for good instead of only until the mesh service finds others. `--yes` answers yes to the write and restart questions; the picks are still asked."
+        );
+        assert_eq!(
+            render_verb_help("network", "list"),
+            "Usage: .mesh network list\n  Show the public entries Coyote added and whether each is connected\n  An entry that waits for a restart is loaded when the mesh service restarts."
+        );
+        assert_eq!(
+            render_verb_help("network", "remove"),
+            "Usage: .mesh network remove <name> [--yes]\n  Remove a public entry Coyote added, then restart the mesh service\n  `<name>` is a name `.mesh network list` shows. `--yes` answers yes to every question: removing the last entry turns discovery off too, and the mesh service restarts."
         );
     }
 

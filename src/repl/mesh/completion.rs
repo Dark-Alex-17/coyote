@@ -1,3 +1,4 @@
+use crate::config::rns_block::{self, RnsConfig};
 use crate::config::{RequestContext, map_completion_values, paths};
 use crate::mesh::card::DISPLAY_NAME_MAX_CHARS;
 use crate::mesh::envoy_sessions::EnvoySessions;
@@ -12,8 +13,9 @@ use crate::mesh::trust::{
 };
 use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
 use crate::mesh::{
-    AddressName, MeshPaths, MeshRuntime, NameTarget, PeerRecord, Rfc3339, age_text, canonical_hash,
-    capped_peer_text, display_text, peer_session_name, redact_hashes, rfc3339_utc, short,
+    AddressName, MeshPaths, MeshRuntime, NameTarget, PeerRecord, Rfc3339, RnsdLocator, age_text,
+    canonical_hash, capped_peer_text, display_text, peer_session_name, redact_hashes, rfc3339_utc,
+    short,
 };
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
@@ -48,6 +50,7 @@ mod mesh_path {
     pub(super) const ACCESS_ASK: (&str, &str) = ("access", "ask");
     pub(super) const INVITE_CREATE: (&str, &str) = ("invite", "create");
     pub(super) const NETWORK_FIND: (&str, &str) = ("network", "find");
+    pub(super) const NETWORK_REMOVE: (&str, &str) = ("network", "remove");
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
@@ -84,6 +87,7 @@ mod mesh_path {
         ACCESS_ASK,
         INVITE_CREATE,
         NETWORK_FIND,
+        NETWORK_REMOVE,
         MESSAGING_SEND,
         MESSAGING_BROADCAST,
         MESSAGING_INBOX,
@@ -159,6 +163,15 @@ fn mesh_completion_network_find(rest: &[&str]) -> Vec<(String, Option<String>)> 
         .filter(|flag| !prior.contains(flag))
         .map(|flag| (flag.to_string(), None))
         .collect()
+}
+
+/// The entries Coyote added to `rns`, by name, then `--yes`.
+fn network_remove_values(rns: Option<&RnsConfig>) -> Vec<(String, Option<String>)> {
+    let mut values: Vec<(String, Option<String>)> = rns
+        .map(|rns| rns.added().map(|name| (name.to_string(), None)).collect())
+        .unwrap_or_default();
+    values.push(("--yes".to_string(), None));
+    values
 }
 
 /// Words for `.mesh messaging inbox`, `rest` being everything after the verb: `clear` and
@@ -1011,6 +1024,11 @@ impl RequestContext {
             (mesh_path::MESSAGING_INBOX, [_, ..]) => mesh_completion_inbox(rest),
             (mesh_path::INVITE_CREATE, [_, ..]) => mesh_completion_invite_create(rest),
             (mesh_path::NETWORK_FIND, [_, ..]) => mesh_completion_network_find(rest),
+            (mesh_path::NETWORK_REMOVE, [_]) => network_remove_values(
+                rns_block::locate(&RnsdLocator::default(), &self.app.config.mesh.rnsd)
+                    .ok()
+                    .as_ref(),
+            ),
             (mesh_path::ENVOY_MEMORY, [_]) => map_completion_values(vec!["forget "]),
             (mesh_path::ENVOY_MEMORY, ["forget", forget @ ..]) if !forget.is_empty() => {
                 self.mesh_completion_memory_forget(forget)
@@ -2516,10 +2534,40 @@ mod tests {
                 .map(|(value, _)| value)
                 .collect()
         };
-        assert_eq!(values(&["network", ""]), ["find ", "--keep", "--yes"]);
+        assert_eq!(
+            values(&["network", ""]),
+            ["find ", "list ", "remove ", "--keep", "--yes"]
+        );
         assert_eq!(values(&["network", "find", ""]), ["--keep", "--yes"]);
         assert_eq!(values(&["network", "--yes", ""]), ["--keep"]);
         assert!(values(&["network", "find", "--keep", "--yes", ""]).is_empty());
+        assert!(values(&["network", "list", ""]).is_empty());
+        assert_eq!(
+            values(&["network", "remove", ""]),
+            ["--yes"],
+            "a test names no mesh service config, so no entry name completes"
+        );
+    }
+
+    #[test]
+    fn network_remove_completes_the_names_coyote_added_then_yes() {
+        let dir = crate::mesh::test_support::TempDir::new("completion-network-remove");
+        fs::write(
+            dir.path.join("config"),
+            "[interfaces]\n  # Added by Coyote (managed entry)\n  [[Coyote: Hub One]]\n    \
+             type = TCPClientInterface\n  [[Other]]\n    type = AutoInterface\n",
+        )
+        .unwrap();
+        let locator = RnsdLocator {
+            dir_override: Some(dir.path.clone()),
+        };
+        let rns = rns_block::locate(&locator, &Default::default()).unwrap();
+        let names: Vec<String> = network_remove_values(Some(&rns))
+            .into_iter()
+            .map(|(value, _)| value)
+            .collect();
+        assert_eq!(names, ["Hub One", "--yes"]);
+        assert_eq!(network_remove_values(None), [("--yes".to_string(), None)]);
     }
 
     /// The flat verbs the grouped paths replaced, each of which used to complete flags or
