@@ -510,7 +510,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         usage: ".mesh steering off",
         flags: &[],
         refused_flags: &[],
-        summary: "Refuse every steer in this session, whatever the grants",
+        summary: "Put every proposal in this session to you as an ordinary question, whatever the grants",
         note: Some(
             "It is saved with the session and leaves the grants and exclusions as they are; `.mesh steering on` lifts it.",
         ),
@@ -7579,19 +7579,19 @@ mod tests {
             ),
             (
                 "steering",
-                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
             ),
             (
                 "steering help",
-                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
             ),
             (
                 "steering --help",
-                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
             ),
             (
                 "help steering",
-                "b9d4047d286a17ec68f94007313c77762e4c1f8946f84841a6ef69a457856c16",
+                "bb2a2a4fe6a49cebdd7182ade3016f71a21bf356e6a5fe8f603d1f8b1e4938d8",
             ),
             (
                 "messaging",
@@ -7751,7 +7751,7 @@ mod tests {
             ),
             (
                 "steering off --help",
-                "91f76fb5dd2d0b74e7677c6ea55e199b25b8817a733b0f070b483f891feb6bdb",
+                "498d7bdcc5af00e2e1d382d8d3e8b55ecb989cf81e4102247bec4a96e705b723",
             ),
             (
                 "steering autonomous --help",
@@ -44747,7 +44747,8 @@ mod tests {
 
                 /// The warning comes first and the answer is the consent: a no, or no
                 /// prompt to answer, writes nothing; a yes writes the grant, which the list
-                /// shows and a restart keeps.
+                /// shows and a restart keeps. With steering off in the config the grant
+                /// says how to turn it on.
                 #[test]
                 #[serial]
                 fn grant_warns_then_writes_only_on_a_yes() {
@@ -44794,7 +44795,7 @@ mod tests {
                         .unwrap();
                         assert!(
                             out.ends_with(&format!(
-                                "Granted Tia steering, bound 3 per hour. .mesh steering revoke user {id} takes it back."
+                                "Granted Tia steering, bound 3 per hour. .mesh steering revoke user {id} takes it back. (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml)"
                             )),
                             "{out}"
                         );
@@ -45041,7 +45042,7 @@ mod tests {
                         let out = out_of(&mut ctx, ".mesh steering off").await.unwrap();
                         assert_eq!(
                             out.trim_end(),
-                            "Steering is off in this session: every steer is refused, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on."
+                            "Steering is off in this session: proposals go to you as ordinary questions, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on."
                         );
                         assert!(!switch_on(&ctx));
                         assert!(!ctx.steering_switch());
@@ -45218,6 +45219,7 @@ mod tests {
 
                 /// A second grant names the one it replaces before asking and once
                 /// written; excluding, including and listing leave the grant as it was.
+                /// With steering on in the config the grant carries no hint to turn it on.
                 #[test]
                 #[serial]
                 fn a_grant_is_replaced_only_by_a_grant_that_says_so() {
@@ -45225,7 +45227,9 @@ mod tests {
                     let _capture = capture::install();
                     run_async(async {
                         let started = started_runtime("repl-mesh-steering-replace").await;
-                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        let mut mesh = MeshConfig::default();
+                        mesh.steering.enabled = true;
+                        let mut ctx = test_ctx(CtxMode::Tools, mesh);
                         ctx.app.mesh.install(started.runtime.clone()).unwrap();
                         let trust = started.runtime.trust();
                         let (dest, tia) =

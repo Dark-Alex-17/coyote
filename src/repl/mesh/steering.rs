@@ -147,9 +147,15 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
     } else {
         ""
     };
-    out_text(&format!(
+    let mut line = format!(
         "Granted {user} steering, bound {bound}{replaces}. .mesh steering revoke user {identity} takes it back."
-    ));
+    );
+    if !ctx.app.config.mesh.steering.enabled {
+        line.push_str(
+            " (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml)",
+        );
+    }
+    out_text(&line);
     Ok(())
 }
 
@@ -464,7 +470,7 @@ pub(super) fn steering_set_switch(
     refresh_mesh_snapshot(ctx);
     if !on {
         out_text(
-            "Steering is off in this session: every steer is refused, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on.",
+            "Steering is off in this session: proposals go to you as ordinary questions, whatever the grants, and the setting is saved with the session. .mesh steering on turns it back on.",
         );
         return Ok(());
     }
