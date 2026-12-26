@@ -33,6 +33,8 @@ const FORM_HINTS: HintLadder = &[&["Ctrl+S grant", "Esc cancel"]];
 /// Room for each option's label and the flags at its right end.
 const WIDTH: u16 = 80;
 const LENGTH: &str = "Length";
+/// The length form's hidden field holding the id of the request it grants.
+const REQUEST: &str = "Request";
 const SAME_AS: &str = "Same as ";
 pub(in crate::tui::popups::mesh) const GRANT_LINE: &str = ".mesh files grant";
 pub(in crate::tui::popups::mesh) const REFUSE_LINE: &str = ".mesh files refuse";
@@ -159,16 +161,24 @@ pub(crate) fn actions() -> &'static [ActionSpec] {
 
 /// The ways to answer the highlighted request for files, each with the
 /// flags it adds and, under the options, the command line of the one
-/// highlighted.
+/// highlighted. The answers act on that request whatever is highlighted
+/// by then.
 pub(crate) fn open(target: &Target<'_>) -> OpenModal {
-    let dialog = match file_request(target) {
-        Some(request) => choices(target.view, &request),
-        None => Dialog::new(Modal::Grant.title(), Vec::new(), Vec::new(), HINTS),
+    let (dialog, row) = match file_request(target) {
+        Some(request) => (
+            choices(target.view, &request),
+            target.key.cloned().map(Box::new),
+        ),
+        None => (
+            Dialog::new(Modal::Grant.title(), Vec::new(), Vec::new(), HINTS),
+            None,
+        ),
     };
     OpenModal {
         kind: Modal::Grant,
         body: Body::Choice(dialog),
         on_yes: None,
+        row,
     }
 }
 
@@ -218,15 +228,30 @@ fn names(view: &MeshView, from: &SessionId) -> (String, String) {
     }
 }
 
+/// The id of the request `target` names while it asks for files, or once
+/// it is gone from the view, when the core is left to refuse it.
+fn request_id<'a>(target: &Target<'a>) -> Option<&'a str> {
+    let Some(RowKey::Request(key @ RequestKey::Inbound(id))) = target.key else {
+        return None;
+    };
+    match target.view.request(key).map(|request| &request.kind) {
+        Some(RequestKind::Files { .. }) | None => Some(id.as_str()),
+        Some(_) => None,
+    }
+}
+
 fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>) -> Next {
-    let Some(request) = file_request(target) else {
+    if let Answer::Submitted(form) = answer {
+        return submitted(form);
+    }
+    let Some(id) = request_id(target) else {
         return Next::outcome(PopupOutcome::None);
     };
     let chosen = |index: usize| CHOICES.get(index).map(|&(_, choice)| choice);
     match answer {
         Answer::Chose(index) => match chosen(index) {
-            Some(Choice::OtherLength) => Next::open(length_form(target.view, &request)),
-            Some(choice) => job(request.id, choice).map_or_else(
+            Some(Choice::OtherLength) => Next::open(length_form(target, id)),
+            Some(choice) => job(id, choice).map_or_else(
                 || Next::outcome(PopupOutcome::None),
                 |core| Next::outcome(PopupOutcome::Run(core_job(core))),
             ),
@@ -234,11 +259,10 @@ fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>
         },
         Answer::Command(index) => {
             Next::outcome(chosen(index).map_or(PopupOutcome::None, |choice| {
-                PopupOutcome::ToComposer(choice.line(request.id))
+                PopupOutcome::ToComposer(choice.line(id))
             }))
         }
-        Answer::Submitted(form) => submitted(form, request.id),
-        Answer::Typed(_) | Answer::Picked(_) | Answer::Dismissed => {
+        Answer::Submitted(_) | Answer::Typed(_) | Answer::Picked(_) | Answer::Dismissed => {
             Next::outcome(PopupOutcome::None)
         }
     }
@@ -281,16 +305,19 @@ pub(in crate::tui::popups::mesh) fn refuse(id: String) -> CoreJob {
     })
 }
 
-/// The form that takes the length of a one-off grant.
-fn length_form(view: &MeshView, request: &FileRequest<'_>) -> OpenModal {
-    let (_, user) = names(view, request.from);
+/// The form that takes the length of a one-off grant on the request `id`.
+fn length_form(target: &Target<'_>, id: &str) -> OpenModal {
+    let user = match file_request(target) {
+        Some(request) => names(target.view, request.from).1,
+        None => printable(id),
+    };
     let length = Field::text(LENGTH, "")
         .required()
         .placeholder("such as 90m, 12h or 3d");
     let form = FormDialog::new(
         title(&user),
         format!("once, for up to {}", longest()),
-        FormState::new(vec![length]),
+        FormState::new(vec![Field::hidden(REQUEST, id), length]),
         FORM_HINTS,
     );
     lengthening(Box::new(form))
@@ -301,17 +328,21 @@ fn lengthening(form: Box<FormDialog>) -> OpenModal {
         kind: Modal::Grant,
         body: Body::Form(form),
         on_yes: None,
+        row: None,
     }
 }
 
-/// Grants once for the length the form holds, or keeps the form open
-/// saying why that length will not do.
-fn submitted(mut form: Box<FormDialog>, id: &str) -> Next {
+/// Grants once for the length the form holds, on the request it opened
+/// for, or keeps the form open saying why that length will not do.
+fn submitted(mut form: Box<FormDialog>) -> Next {
+    let Some(Value::Text(id)) = form.state.value(REQUEST) else {
+        return Next::outcome(PopupOutcome::None);
+    };
     let typed = match form.state.value(LENGTH) {
         Some(Value::Text(text)) => text,
         _ => String::new(),
     };
-    match length_grant_args(id, typed.trim()) {
+    match length_grant_args(&id, typed.trim()) {
         Ok(args) => Next::outcome(PopupOutcome::Run(core_job(grant(args)))),
         Err(error) => {
             form.state.set_error(LENGTH, Some(error));
@@ -349,9 +380,10 @@ fn longest() -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::super::super::test_support::{CX, loaded, select};
+    use super::super::super::test_support::{CX, draw_state, loaded, select};
+    use super::super::super::tests::hint_keys;
     use super::super::super::view::MessageId;
-    use super::super::super::{State, Tab, fixtures};
+    use super::super::super::{Data, State, Tab, fixtures};
     use super::*;
     use crate::tui::popups::PopupKey;
     use crate::tui::popups::run::PopupJob;
@@ -362,6 +394,35 @@ mod tests {
 
     fn file_ask() -> RowKey {
         RowKey::Request(RequestKey::Inbound(MessageId::new("fr")))
+    }
+
+    fn question() -> RowKey {
+        RowKey::Request(RequestKey::Inbound(MessageId::new("q3")))
+    }
+
+    /// Moves the list's highlight to `key` under the open dialog.
+    fn highlight(state: &mut State, key: &RowKey) {
+        draw_state(state);
+        state.hub.get_mut().select(key);
+        assert_eq!(state.hub.get_mut().selected(), Some(key));
+    }
+
+    /// The command line `c` sends on the dialog's option `index`.
+    fn line_of(state: &mut State, index: usize) -> String {
+        for _ in 0..index {
+            state.on_key(PopupKey::Down, &CX);
+        }
+        match state.on_key(PopupKey::Act('c'), &CX) {
+            PopupOutcome::ToComposer(line) => line,
+            _ => panic!("c on option {index} sends nothing to the composer"),
+        }
+    }
+
+    fn hidden_request(state: &State) -> Option<Value> {
+        match &state.modal.as_ref()?.body {
+            Body::Form(form) => form.state.value(REQUEST),
+            _ => None,
+        }
     }
 
     /// The grant dialog open over the fixture's file request.
@@ -570,5 +631,90 @@ mod tests {
             assert!(drawn.contains(path.as_str()), "{path} in {drawn}");
         }
         assert!(drawn.contains("laptop") && drawn.contains("Bea"), "{drawn}");
+    }
+
+    #[test]
+    fn the_dialog_answers_the_request_it_opened_on_once_the_highlight_moves() {
+        let mut state = granting();
+        highlight(&mut state, &question());
+        assert_eq!(line_of(&mut state, 1), CHOICES[1].1.line("fr"));
+        assert!(ran_a_core(&state.on_key(PopupKey::Act('2'), &CX)));
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn a_request_gone_from_the_view_is_still_answered_for_the_core_to_refuse() {
+        let mut state = granting();
+        state.set_data(Data {
+            view: Box::new(fixtures::view_with(|view| {
+                view.requests
+                    .retain(|request| request.key != RequestKey::Inbound(MessageId::new("fr")));
+            })),
+            read_at: fixtures::now(),
+        });
+        assert!(state.modal.is_some());
+        assert_eq!(line_of(&mut state, 6), Choice::Refuse.line("fr"));
+        assert!(ran_a_core(&state.on_key(PopupKey::Act('2'), &CX)));
+    }
+
+    #[test]
+    fn the_length_form_grants_the_request_it_opened_on_once_the_highlight_moves() {
+        let mut state = granting();
+        state.on_key(PopupKey::Act('4'), &CX);
+        highlight(&mut state, &question());
+        assert_eq!(hidden_request(&state), Some(Value::Text("fr".to_string())));
+        type_into(&mut state, "90m");
+        assert!(ran_a_core(&submit(&mut state)));
+        assert!(state.modal.is_none());
+    }
+
+    #[test]
+    fn every_key_the_choice_names_does_what_it_says() {
+        for key in hint_keys(HINTS) {
+            let mut state = granting();
+            match key {
+                k if k == CHOOSE.split(' ').next().unwrap() => {
+                    assert_eq!(line_of(&mut state, 1), CHOICES[1].1.line("fr"));
+                    state.on_key(PopupKey::Up, &CX);
+                    assert_eq!(line_of(&mut state, 0), CHOICES[0].1.line("fr"));
+                }
+                "Enter" => {
+                    assert!(ran_a_core(&state.on_key(PopupKey::Enter, &CX)));
+                    assert!(state.modal.is_none());
+                }
+                "c" => {
+                    assert_eq!(line_of(&mut state, 0), CHOICES[0].1.line("fr"));
+                    assert!(state.modal.is_some());
+                }
+                "Esc" => {
+                    let outcome = state.on_key(PopupKey::Esc, &CX);
+                    assert!(matches!(outcome, PopupOutcome::None));
+                    assert!(state.modal.is_none());
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
+    #[test]
+    fn every_key_the_length_form_names_does_what_it_says() {
+        for key in hint_keys(FORM_HINTS) {
+            let mut state = granting();
+            state.on_key(PopupKey::Act('4'), &CX);
+            assert!(in_form(&state));
+            match key {
+                "Ctrl+S" => {
+                    type_into(&mut state, "2h");
+                    assert!(ran_a_core(&submit(&mut state)));
+                    assert!(state.modal.is_none());
+                }
+                "Esc" => {
+                    let outcome = state.on_key(PopupKey::Esc, &CX);
+                    assert!(matches!(outcome, PopupOutcome::None));
+                    assert!(state.modal.is_none());
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
     }
 }

@@ -39,6 +39,7 @@ pub(crate) fn open(command: Option<String>, on_yes: PopupOutcome) -> OpenModal {
             .selected(CANCEL_INDEX),
         ),
         on_yes: Some(on_yes),
+        row: None,
     }
 }
 
@@ -69,6 +70,7 @@ pub(crate) fn ask(req: &PromptRequest, command: Option<&str>) -> Option<(OpenMod
         kind,
         body: Body::Choice(dialog.selected(CANCEL_INDEX)),
         on_yes: None,
+        row: None,
     };
     let token = match req.options.as_slice() {
         [token] if req.closed && !token.trim().is_empty() => Some(token),
@@ -99,6 +101,7 @@ pub(crate) fn ask(req: &PromptRequest, command: Option<&str>) -> Option<(OpenMod
                 kind,
                 body: Body::Typed(Box::new(confirm)),
                 on_yes: None,
+                row: None,
             };
             Some((open, Ask::Typed))
         }

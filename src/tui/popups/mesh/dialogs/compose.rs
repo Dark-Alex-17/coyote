@@ -105,6 +105,7 @@ pub(crate) fn open(_target: &Target<'_>) -> OpenModal {
         kind: Modal::Compose,
         body: Body::Choice(dialog),
         on_yes: None,
+        row: None,
     }
 }
 
@@ -171,6 +172,7 @@ fn writing(form: Box<FormDialog>) -> OpenModal {
         kind: Modal::Compose,
         body: Body::Form(form),
         on_yes: None,
+        row: None,
     }
 }
 
@@ -263,6 +265,7 @@ fn offers(form: Box<FormDialog>, person: &Person, session: &Session) -> Next {
             kind: Modal::Untrusted,
             body: Body::Choice(dialog),
             on_yes: None,
+            row: None,
         }),
         aside: Some(Box::new(writing(form))),
     }

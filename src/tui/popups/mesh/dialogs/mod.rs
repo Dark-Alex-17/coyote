@@ -7,6 +7,7 @@ pub(super) mod grant;
 
 use super::DIALOG_HINTS;
 use super::actions::{ActionSpec, Target};
+use super::tree::RowKey;
 use crate::tui::popups::PopupOutcome;
 use crate::tui::popups::kit::dialog::{Dialog, DialogOption, TypedConfirm};
 use crate::tui::popups::kit::form::FormDialog;
@@ -59,6 +60,10 @@ pub(super) struct OpenModal {
     pub(super) kind: Modal,
     pub(super) body: Body,
     pub(super) on_yes: Option<PopupOutcome>,
+    /// The row the dialog's answers act on, whatever is highlighted by
+    /// then; `None` for one that acts on the highlighted row. Boxed to keep
+    /// `tabs::Enter` within clippy's variant size limit.
+    pub(super) row: Option<Box<RowKey>>,
 }
 
 /// What the dialog asks with: options to choose from, a token to type or
@@ -123,6 +128,7 @@ fn choosing(kind: Modal) -> OpenModal {
         kind,
         body: Body::Choice(Dialog::new(kind.title(), Vec::new(), options, DIALOG_HINTS)),
         on_yes: None,
+        row: None,
     }
 }
 

@@ -254,6 +254,12 @@ impl Dialog {
         Some((lead, text))
     }
 
+    fn has_option_notes(&self) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| menu.option_notes.iter().any(Option::is_some))
+    }
+
     /// The body and any preview section `width` columns wide, then a row
     /// per option, at most `height` rows of them. The body is cut before
     /// the section and the section before any option, and options that do
@@ -508,6 +514,7 @@ impl Widget for DialogView<'_> {
             menu: dialog.menu.is_some(),
             options: &dialog.options,
             asides: dialog.menu.as_ref().map_or(&[], |menu| &menu.asides),
+            option_notes: dialog.has_option_notes(),
             option_note: dialog.highlighted_note(),
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
@@ -533,6 +540,7 @@ impl Widget for TypedConfirmView<'_> {
             menu: false,
             options: &[],
             asides: &[],
+            option_notes: false,
             option_note: None,
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
@@ -551,6 +559,9 @@ struct Framing<'a> {
     /// The options the rows show, which `asides` follows index for index.
     options: &'a [DialogOption],
     asides: &'a [Option<String>],
+    /// Whether any option has a note, which keeps the note's rows under
+    /// the options whichever is highlighted, so the box keeps its height.
+    option_notes: bool,
     /// Drawn under a rule after the rows when there is room for it.
     option_note: Option<(&'a str, &'a str)>,
 }
@@ -584,10 +595,8 @@ fn render_frame<'a>(
     }
     let text_width = width - CHROME;
     let fits = usize::from(room.height - chrome_rows);
-    let note = framing
-        .option_note
-        .filter(|_| fits >= framing.options.len() + OPTION_NOTE_ROWS);
-    let note_rows = if note.is_some() { OPTION_NOTE_ROWS } else { 0 };
+    let noted = framing.option_notes && fits >= framing.options.len() + OPTION_NOTE_ROWS;
+    let note_rows = if noted { OPTION_NOTE_ROWS } else { 0 };
     let rows = rows(text_width, fits - note_rows);
     let height = u16::try_from(rows.len() + note_rows).unwrap_or(u16::MAX) + chrome_rows;
     // A menu sits one row above centre, its hint row clear of the area's foot.
@@ -655,12 +664,14 @@ fn render_frame<'a>(
             }
         }
     }
-    if let Some((lead, text)) = note {
+    if noted {
         let y = area.bottom() - 1 - inset - u16::try_from(OPTION_NOTE_ROWS).unwrap_or(u16::MAX);
         buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
-        let (after, _) = buf.set_stringn(x, y + 1, lead, room, theme.faded);
-        let left = usize::from(text_width.saturating_sub(after - x));
-        buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
+        if let Some((lead, text)) = framing.option_note {
+            let (after, _) = buf.set_stringn(x, y + 1, lead, room, theme.faded);
+            let left = usize::from(text_width.saturating_sub(after - x));
+            buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
+        }
     }
 }
 
@@ -1154,6 +1165,7 @@ mod tests {
         let (lead, _) = found(&buf, "Same as").unwrap();
         assert_eq!(buf[(lead, y)].fg, theme.faded.fg.unwrap());
         assert_eq!(buf[(lead, y - 1)].symbol(), RULE);
+        let noted_box = box_rows(&buf);
 
         menu.on_key(PopupKey::Down);
         let buf = drawn_menu(&menu, &theme);
@@ -1163,6 +1175,15 @@ mod tests {
         menu.on_key(PopupKey::Down);
         let buf = drawn_menu(&menu, &theme);
         assert!(found(&buf, "Same as").is_none());
+        assert_eq!(box_rows(&buf), noted_box);
+        assert_eq!(buf[(lead, y - 1)].symbol(), RULE);
+    }
+
+    /// The rows of the box's top and bottom borders.
+    fn box_rows(buf: &Buffer) -> (usize, usize) {
+        let screen = screen_of(buf);
+        let row_of = |corner: char| screen.lines().position(|row| row.contains(corner));
+        (row_of('┌').unwrap(), row_of('└').unwrap()) // debris-exempt: drawn corners
     }
 
     #[test]

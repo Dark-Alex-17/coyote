@@ -1,7 +1,7 @@
 #![cfg(unix)]
 
-use super::super::RowKey;
 use super::super::test_support::{CX, loaded, select};
+use super::super::{Data, RowKey, State};
 use super::*;
 use crate::mesh::message::PeerKind;
 use crate::mesh::pending::INBOUND_RECORD_VERSION;
@@ -84,9 +84,8 @@ impl Asked {
         }
     }
 
-    /// The job the grant dialog's option at `digit` runs, chosen through
-    /// the keys on the view the area loads.
-    async fn chosen(&self, digit: char) -> PopupJob {
+    /// The grant dialog open over the request, on the view the area loads.
+    async fn granting(&self) -> State {
         let view = load(&self.app).await.unwrap();
         let row = RowKey::Request(RequestKey::Inbound(MessageId::new(REQUEST)));
         assert!(
@@ -104,10 +103,14 @@ impl Asked {
         state.on_key(PopupKey::Tab, &CX);
         select(&mut state, &row);
         state.on_key(PopupKey::Enter, &CX);
-        match state.on_key(PopupKey::Act(digit), &CX) {
-            PopupOutcome::Run(job @ PopupJob::Core(_)) => job,
-            _ => panic!("option {digit} runs no core"),
-        }
+        state
+    }
+
+    /// The job the grant dialog's option at `digit` runs, chosen through
+    /// the keys on the view the area loads.
+    async fn chosen(&self, digit: char) -> PopupJob {
+        let mut state = self.granting().await;
+        chosen_in(&mut state, digit)
     }
 
     async fn run(&self, job: PopupJob) -> anyhow::Result<CoreOutcome> {
@@ -147,6 +150,13 @@ impl Asked {
         assert!(self.app.mesh.stop().await.unwrap());
         self.started.relay_handle.abort();
         self.stub.stop().await;
+    }
+}
+
+fn chosen_in(state: &mut State, digit: char) -> PopupJob {
+    match state.on_key(PopupKey::Act(digit), &CX) {
+        PopupOutcome::Run(job @ PopupJob::Core(_)) => job,
+        _ => panic!("option {digit} runs no core"),
     }
 }
 
@@ -200,5 +210,70 @@ async fn a_two_hour_grant_in_the_dialog_writes_a_grant_ending_then() {
     );
     assert!(!asked.heard().is_empty());
     assert!(!asked.still_asked());
+    asked.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_grant_dialog_grants_the_request_it_opened_on_once_the_highlight_moves() {
+    let _guard = TestConfigDirGuard::new("requests-live-moved");
+    let asked = Asked::start("requests-live-moved").await;
+    let mut state = asked.granting().await;
+    let opened_on = state.hub.get_mut().selected().cloned();
+    let other = state
+        .tree
+        .visible(&state.folds)
+        .map(|row| row.key.clone())
+        .find(|key| Some(key) != opened_on.as_ref())
+        .expect("a row besides the request");
+    state.hub.get_mut().select(&other);
+    assert_eq!(state.hub.get_mut().selected(), Some(&other));
+
+    let job = chosen_in(&mut state, '2');
+    asked.run(job).await.unwrap();
+
+    let grants = asked.started.runtime.serving().grants().list().unwrap();
+    let [grant] = grants.as_slice() else {
+        panic!("one grant was written: {grants:?}");
+    };
+    assert_eq!(grant.id, REQUEST);
+    asked.stop().await;
+}
+
+/// The dialog still grants the request it opened on after a reload drops
+/// it, and the core's own refusal names that request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn a_grant_on_a_request_gone_since_the_dialog_opened_is_refused_by_the_core() {
+    let _guard = TestConfigDirGuard::new("requests-live-gone");
+    let asked = Asked::start("requests-live-gone").await;
+    let mut state = asked.granting().await;
+    assert!(
+        asked
+            .app
+            .mesh
+            .inbound_store()
+            .unwrap()
+            .remove(REQUEST)
+            .unwrap()
+    );
+    let view = load(&asked.app).await.unwrap();
+    assert!(view.requests.is_empty(), "{:?}", view.requests);
+    state.set_data(Data {
+        view: Box::new(view),
+        read_at: SystemTime::now(),
+    });
+
+    let job = chosen_in(&mut state, '2');
+    let Err(error) = asked.run(job).await else {
+        panic!("the core granted a request that is gone");
+    };
+    let error = error.to_string();
+
+    assert!(
+        error.starts_with("No open access request has id "),
+        "{error}"
+    );
+    assert!(error.contains(REQUEST), "{error}");
     asked.stop().await;
 }

@@ -50,7 +50,7 @@ use std::collections::HashSet;
 use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::SystemTime;
-use tabs::{Enter, Filter, MenuSpec, Rows, TabSpec};
+use tabs::{Enter, MenuSpec, TabSpec};
 use tree::{Segment, Tone, Tree};
 
 pub(crate) use dialogs::answer::claims_line;
@@ -432,13 +432,11 @@ impl State {
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
             }),
-            PopupKey::Act(c) => match self.filter_for(c) {
-                Some(at) => {
-                    self.show_filter(at, cx);
-                    PopupOutcome::None
-                }
-                None => self.fire(c, cx),
-            },
+            PopupKey::Act(c) if self.picks_filter(c) => {
+                self.show_filter(c, cx);
+                PopupOutcome::None
+            }
+            PopupKey::Act(c) => self.fire(c, cx),
             key => self.list_key(key, cx),
         }
     }
@@ -543,8 +541,7 @@ impl State {
         };
         let views = self.tab.views();
         let heading = self.spec().header;
-        let filters = self.filters();
-        let headed = views.is_some() || heading.is_some() || !filters.is_empty();
+        let headed = views.is_some() || heading.is_some() || !self.filters().is_empty();
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
@@ -595,11 +592,7 @@ impl State {
             match (views, heading) {
                 (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
                 (None, Some(heading)) => draw_heading(header, buf, heading, theme),
-                (None, None) => {
-                    let counts = filters::counts(&data.view, self.spec(), filters);
-                    let bottom = drawn.body.bottom();
-                    filters::draw(header, bottom, buf, &counts, self.filter, theme);
-                }
+                (None, None) => self.draw_filters(header, drawn.body.bottom(), buf, theme),
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
@@ -697,18 +690,9 @@ impl State {
         let list_columns = self.spec().list_columns;
         self.hub.get_mut().set_list_columns(list_columns);
         if let Some(data) = &self.view {
-            self.tree = match (&self.spec().rows, self.filters().get(self.filter)) {
-                (
-                    Rows::ByPerson {
-                        only_with_items, ..
-                    },
-                    Some(filter),
-                ) => {
-                    let items = filters::kept(&data.view, self.spec(), filter);
-                    tree::people(&data.view, &items, *only_with_items, data.read_at)
-                }
-                _ => tree::build(&data.view, self.spec(), data.read_at),
-            };
+            self.tree = self
+                .filtered_tree(data)
+                .unwrap_or_else(|| tree::build(&data.view, self.spec(), data.read_at));
             if self.shown_tabs.insert(self.tab) {
                 self.folds.extend(self.spec().folded.iter().cloned());
             }
@@ -785,28 +769,6 @@ impl State {
             return spec;
         }
         tabs::spec(self.tab)
-    }
-
-    fn filters(&self) -> &'static [Filter] {
-        tabs::filters(self.tab)
-    }
-
-    /// The filter the digit `c` picks, while the list has the keys and no
-    /// menu is open.
-    fn filter_for(&self, c: char) -> Option<usize> {
-        if self.menu || self.hub.borrow().detail_open() {
-            return None;
-        }
-        let at = usize::try_from(c.to_digit(10)?.checked_sub(1)?).ok()?;
-        (at < self.filters().len()).then_some(at)
-    }
-
-    /// Shows the tab's filter at `at`, the list rebuilt to the items it keeps.
-    fn show_filter(&mut self, at: usize, cx: &PopupCx) {
-        self.filter = at;
-        *self.pane.get_mut() = None;
-        self.rebuild();
-        self.on_context(cx);
     }
 
     /// How the shown tab draws its action menu, while no dialog's actions
@@ -944,6 +906,7 @@ impl State {
             return PopupOutcome::None;
         };
         let kind = open.kind;
+        let row = open.row.as_deref().cloned();
         let answer = match &mut open.body {
             Body::Choice(dialog) => match dialog.on_key(key) {
                 Some(DialogAnswer::Chose(i)) => Answer::Chose(i),
@@ -952,7 +915,7 @@ impl State {
                     let highlighted = dialog.highlighted();
                     return match key {
                         PopupKey::Act('c') if self.asked.is_none() => {
-                            self.answered(kind, Answer::Command(highlighted), cx)
+                            self.answered(kind, row, Answer::Command(highlighted), cx)
                         }
                         PopupKey::Act(c) => self.fire(c, cx),
                         _ => PopupOutcome::None,
@@ -1000,14 +963,21 @@ impl State {
                 }
                 outcome
             }
-            (answer, _) => self.answered(open.kind, answer, cx),
+            (answer, _) => self.answered(open.kind, open.row.map(|row| *row), answer, cx),
         }
     }
 
     /// What the dialog `kind` makes of `answer`: the outcome to hand on,
-    /// the dialog it opens next and the one it sets aside under that.
-    fn answered(&mut self, kind: Modal, answer: Answer, cx: &PopupCx) -> PopupOutcome {
-        let key = self.selected_key();
+    /// the dialog it opens next and the one it sets aside under that. It
+    /// acts on `row`, else on the highlighted row.
+    fn answered(
+        &mut self,
+        kind: Modal,
+        row: Option<RowKey>,
+        answer: Answer,
+        cx: &PopupCx,
+    ) -> PopupOutcome {
+        let key = row.or_else(|| self.selected_key());
         let aside = self.under.take();
         let Some(data) = &self.view else {
             return PopupOutcome::None;
@@ -1962,6 +1932,7 @@ mod tests {
                 kind: Modal::Confirm,
                 body: Body::Typed(Box::new(confirm)),
                 on_yes: Some(PopupOutcome::Leave(".mesh off".to_string())),
+                row: None,
             },
             &CX,
         );
