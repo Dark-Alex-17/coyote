@@ -32,6 +32,8 @@ tui_chart_hint: false            # When true, the TUI tells the model it can dra
                                  # line added to your conversation with the model). The REPL and one-shot runs never send it
 tui_composer_markdown: true      # Colors the markdown in your draft as you type it in the TUI composer: `code`, **bold**,
                                  # *italic*, headings, lists, links and ``` code blocks. The marks stay visible, just dimmed. Off when NO_COLOR is set
+auto_expand_thinking: false      # The reasoning a model writes before its reply is folded behind a `Thinking` row in the TUI;
+                                 # Ctrl+Up/Down and Enter or a click open it like a tool row. When true, it starts open
 
 # ---- Miscellaneous ----
 user_agent: null                 # Set User-Agent HTTP header, use `auto` for coyote/<current-version>
@@ -249,13 +251,29 @@ summarization_prompt: >          # The text prompt used for creating a concise s
 summary_context_prompt: >        # The text prompt used for including the summary of the entire session as context to the model
   'This is a summary of the chat history as a recap: '
 compression_keep_last: 0         # Upper bound on the most-recent messages kept verbatim after compression; the kept tail always starts at a user message and must also fit a derived token budget (0 = keep nothing). Set at runtime with .set compression_keep_last
-max_tool_result_chars: null      # Cap on tool result characters forwarded to the model per call (null = no cap)
+max_tool_result_chars: 25000     # Cap on tool result characters forwarded to the model per call (default: 25000; 0 = no cap). An over-cap result keeps its first and last halves, and the full text is saved under the cache dir for the model to read
+max_tool_result_chars_by_tool: {}  # Per-tool caps that beat max_tool_result_chars, e.g. { execute_command: 60000, fs_read: 0 }; skill__load is never capped
 max_concurrent_jobs: 5           # Max background jobs (`job__*` tools) running at once per context (default: 5; 0 disables background jobs entirely)
 tool_timeout: 1800               # Max seconds a single tool call may run before being killed (default: 1800; 0 = unlimited). COYOTE_TOOL_TIMEOUT env var overrides
-prompt_cache_ttl: null           # Cache TTL for the system prompt + tool declarations on long-lived root session turns (Anthropic models on any client:
+prompt_cache_ttl: null           # Cache TTL for the system prompt + tool declarations on long-lived turns (Anthropic models on any client:
                                  # Claude, Bedrock, Vertex):
-                                 # "1h" (null = 1h, roughly 3x cheaper than 5m when turns are more than 5 min apart) or "5m" (any other value counts as 5m).
-                                 # Spawned children and graph nodes always use 5m.
+                                 # null = 1h for root sessions, 5m for spawned agents and graph llm nodes unless the agent or node sets
+                                 # its own prompt_cache_ttl ("5m" or "1h"; the node's value wins over the agent's).
+                                 # "1h" = every long-lived turn uses 1h unless an agent or node sets "5m". 1h writes cost 2x and pay off
+                                 # when turns are more than 5 min apart.
+                                 # "5m" = always 5m, overriding every agent and node setting (any other value counts as 5m).
+                                 # A graph llm node with prompt_cache_ttl: 1h may set prompt_cache_history_ttl: 5m to keep 1h on tools,
+                                 # system and prompt_prefix while its moving history breakpoints use 5m.
+                                 # Long-lived turns are root and spawned-agent session turns and graph llm node conversations.
+                                 # One-shot calls (titles, summaries, structured-output extraction) always use 5m.
+log_token_usage: false           # Log each request's token-usage line (tokens per bucket, cache hit rate, cost) at info instead of debug
+usage_ledger: true               # Append one JSON line per model call (tokens per bucket, cost, session, agent, graph node) to
+                                 # <cache dir>/usage/YYYY-MM-DD.jsonl, shared by every coyote process; files older than
+                                 # `usage_ledger_retention_days` are pruned. Nothing is written under `dry_run: true`
+usage_ledger_retention_days: 30  # Days to keep usage ledger files (0 = never prune)
+cache_hit_warn_threshold: 0.6    # Warn once per agent when its prompt-cache hit rate over 10 large requests falls below this fraction, 0 to 1 (0 = disabled)
+# An agent's own config.yaml can list `loop_guard_exempt_tools: [tool_name, ...]`: exact tool names (such as long-poll tools)
+# that may repeat a call with identical arguments without tripping the tool-call loop guard.
 
 # ---- Memory ----
 # See the [Memory documentation](https://github.com/Dark-Alex-17/coyote/wiki/Memory) for more information.
@@ -433,6 +451,16 @@ clients:
     auth: null                                          # When set to 'oauth', Coyote will use OAuth instead of an API key
                                                         # Authenticate with `coyote --authenticate` or `.authenticate` in the REPL
     prompt_cache: true                                  # Optional - enable Anthropic prompt caching (default: true)
+    # Optional: let Anthropic clear old tool results server-side (context editing). Off unless this
+    # block is present; supported on the claude client only, not vertexai or bedrock. Each clear
+    # invalidates the prompt cache from the cleared point, so keep `clear_at_least` high.
+    # `skill__load` results are never cleared. Define a second claude client entry to use it selectively.
+    # The numeric values must be above 0, and `clear_at_least` must not exceed `trigger_input_tokens`.
+    # context_management:
+    #   trigger_input_tokens: 100000                    # Start clearing once the prompt reaches this many input tokens
+    #   keep_tool_uses: 3                               # Most recent tool uses kept intact
+    #   clear_at_least: 50000                           # Minimum input tokens a clear must free
+    #   exclude_tools: []                               # Tool names whose results are never cleared
     # Optional: custom OAuth endpoints (e.g. a private gateway). Requires `auth: oauth` above.
     # With `auth: oauth` and no `oauth:` block you get the stock Claude Pro/Max provider; adding
     # `oauth:` switches to generic OAuth against your endpoints (the Claude-Code system-prefix

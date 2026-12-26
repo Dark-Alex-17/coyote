@@ -10,15 +10,10 @@ else
 fi
 
 # `//` treats false as absent; null-check keeps the boolean so findings actually route to implement.
-review_clean=$(echo "$state" | jq -r '.review_clean | if . == null then "true" else (. | tostring) end')
+review_clean=$(echo "$state" | jq -r '.review_clean | if . == null then "true" elif type == "boolean" then tostring else "unreadable" end')
 review_attempts=$(echo "$state" | jq -r '.review_attempts // 0')
 max_review_attempts=$(echo "$state" | jq -r '.max_review_attempts // 1')
 review_notes=$(echo "$state" | jq -r '.review_notes // ""')
-
-if [[ "$review_clean" != "true" && "$review_clean" != "false" ]]; then
-  echo "ERROR: review_clean must be boolean ('true'/'false'); got: $review_clean" >&2
-  exit 1
-fi
 
 if ! [[ "$review_attempts" =~ ^[0-9]+$ ]]; then
   echo "ERROR: review_attempts must be a non-negative integer; got: $review_attempts" >&2
@@ -32,15 +27,37 @@ fi
 
 # end_success renders `Design: {{design_notes}}`; a null from the self-review
 # would print as the literal word, so both end routes re-emit it as a string.
+# It also renders `Review: {{review_verdict}}`, so notes left unresolved when
+# the budget runs out ship in the report rather than vanishing. Each note line
+# is indented so none can pass for a `Design:` line or another report field,
+# and a missing review_clean is reported as no verdict, never as clean. A
+# review_clean that is not a boolean decided nothing either: the gates were
+# green, so the run ends as unreviewed rather than failed or looped back on
+# findings nobody can read.
+if [[ "$review_clean" != "true" && "$review_clean" != "false" ]]; then
+  printf '%s' "$state" | jq -c '{
+    "_next": "end_success",
+    "review_verdict": ("NOT RUN: self-review verdict unreadable (review_clean=" + (.review_clean | @json) + ")"),
+    "design_notes": ((.design_notes // "") | tostring)
+  }'
+  exit 0
+fi
+
 if [[ "$review_clean" == "true" ]]; then
-  printf '%s' "$state" | jq -c '{"_next": "end_success", "design_notes": ((.design_notes // "") | tostring)}'
+  printf '%s' "$state" | jq -c '{
+    "_next": "end_success",
+    "review_verdict": (if .review_clean == null then "NOT RUN: self-review returned no verdict" else "clean" end),
+    "design_notes": ((.design_notes // "") | tostring)
+  }'
   exit 0
 fi
 
 if (( review_attempts >= max_review_attempts )); then
   printf '%s' "$state" | jq -c '{
     "_next": "end_success",
-    "review_notes_unresolved": ("Shipped with unresolved review notes (budget exhausted):\n" + ((.review_notes // "") | tostring)),
+    "review_verdict": ("unresolved notes (review budget exhausted):\n"
+      + ((.review_notes // "") | tostring | if . == "" then "(no notes given)" else . end
+         | split("\n") | map("  " + .) | join("\n"))),
     "design_notes": ((.design_notes // "") | tostring)
   }'
   exit 0

@@ -6,6 +6,8 @@ You are gatekeeping a plan before it is finalized. The standard is the **sealed-
 
 You are NOT reviewing the approach (that is `plan-review`'s job — executability, verifiability, ordering). You are auditing **completeness of context**. A plan with a flawless approach still fails this gate if it leaves the implementer to rediscover the environment.
 
+The one exception is the `## Advised design` section (category 12): it is the one place where the design is the subject, judged only on grounding, repo precedent and speculation.
+
 ## The answer-or-pointer rule
 
 For every question in the manifest below, the plan must contain ONE of:
@@ -32,10 +34,13 @@ Walk EVERY category. For each, ask: "when the implementer hits this, does the pl
 | 9 | **Scope boundaries** | Is Out of scope present and specific? Are "tempting adjacent fixes" explicitly deferred? |
 | 10 | **Settled decisions** | Are choices that were debated recorded WITH their one-line reason ("RDS over in-cluster Postgres because ops owns backups")? An unrecorded decision WILL be re-litigated by the implementer. |
 | 11 | **Quality bar** | Are `rigor` and `surfaces` declared (or the plan explicitly generic)? Is every dropped best practice recorded WITH a one-line reason? Does every `other:<label>` surface carry non-empty long-tail criteria? |
+| 12 | **Advised design** | Is the `## Advised design` section present? Does every cited pattern's file:line exist and actually show that pattern (verify with the read-only tools)? Does every new pattern carry a justification tied to the change? Is anything speculative (an abstraction with one user, a layer for a hypothetical future)? |
 
 Not every category applies to every plan (a docs-only plan has no data layer). Mark inapplicable categories as such — silently skipping one is how leaks survive.
 
 For category 11 specifically: a missing Quality bar declaration is FRICTION when the plan is plausibly `surfaces: []` (a docs-only or pure-refactor plan), BLOCKING when the plan self-evidently builds an enum surface (an HTTP API, a CLI, migrations…) but declares none.
+
+For category 12 specifically: the section belongs to design-session `PLAN-<slug>.md` files; a step plan authored to `plan-authoring` has no such section and gets no finding for it. In a `PLAN-<slug>.md`, an ungrounded or wrong citation, or an unjustified new pattern, is BLOCKING; a missing Advised design section is BLOCKING; a section whose body is `nothing to advise -- <reason>` is fine.
 
 ## Pointer verification (do not trust, verify)
 
@@ -89,4 +94,35 @@ Every missing question must be phrased as the QUESTION the implementer would act
 - Flagging "missing context" without phrasing the actual question the implementer would ask.
 - Recommending a pointer you did not verify exists and covers the topic.
 - Treating an inapplicable category as a leak (demanding a data-layer section from a docs-only plan).
-- Re-reviewing executability/approach — that is `plan-review`'s lane.
+- Re-reviewing executability/approach: that is `plan-review`'s lane, except category 12's grounding and speculation checks, which both plan gates run by design.
+
+## Micro-grain addendum (applies ONLY when the spawner names it)
+
+Inert unless the spawn prompt says "Audit to the Micro-grain addendum". A micro-grain plan
+(the architect's `task_granularity: micro`) tightens the container test: the implementer may be
+a small model that follows pointers poorly and judges nothing. Three extra LEAK classes, each a
+BLOCKING question in the verdict:
+
+1. **Size.** A task that touches more than one seam, or more than 3 files including tests,
+   WITHOUT a stated compile-atomicity reason ("the signature change travels with its N callers")
+   is a leak. The floor beats the cap: a task split below compile-atomicity (tree would not build
+   after it) is the worse leak.
+2. **Executable criteria.** Every acceptance criterion must be a COMMAND with its expected
+   output - a test invocation, a hurl file run, a grep that must match/not match, a build
+   command. Audit each one mechanically: does the referenced test/hurl/file path exist in the
+   plan's file list or the tree (`fs_glob`)? Is the expected output stated? A prose criterion
+   ("works correctly", "handles errors") is a leak, as is a command whose target the plan never
+   creates.
+3. **Nothing left to judgment.** Every new or changed function/type/route is given its exact
+   signature, types and target path in the plan. "Add a helper that..." with no signature is a
+   leak. Every task has a **Context pack** (the snippets it needs, inline - a pointer is
+   acceptable only for a target longer than a screen, and only if verified) and a `Batch`
+   value; a missing pack or batch is a leak. A task on a money path, auth/authz, secrets or
+   a migration must have its `Protected` column set; an unmarked one is a leak, because
+   nothing else routes it to the full review panel (the architect's Phase D mirrors the
+   column into the task's `protected: true` frontmatter, so the plan is the only place to
+   catch it).
+
+Everything else in this skill applies unchanged. Do not demand smaller tasks than
+compile-atomicity allows, and do not re-review batch grouping or dependency order - that is
+`plan-review`'s lane in micro mode too.

@@ -896,6 +896,136 @@ fn shipped_fs_rm_outside_the_working_directory_asks_and_fails_closed() {
     fs::remove_dir_all(&victim_dir).ok();
 }
 
+fn shipped_fs_grep(dir: &Path, path: &str) -> Run {
+    let pre = format!("argc_pattern=needle-q7q argc_path='{path}'");
+    run_helper(dir, None, &shipped("fs_grep.sh", &pre), false)
+}
+
+#[test]
+fn shipped_fs_grep_refuses_every_spelling_of_the_filesystem_root() {
+    require_tools();
+    let dir = scratch_dir("shipped-grep-root");
+    let link = dir.join("root-link");
+    std::os::unix::fs::symlink("/", &link).unwrap();
+    for path in ["/", "/.", "//", link.to_str().unwrap()] {
+        let run = shipped_fs_grep(&dir, path);
+        assert_eq!(run.code, 0, "{path}: {}\n{}", run.stdout, run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!(
+                "Error: refusing to search the whole filesystem ({path} is /). \
+                 Pass --path a project directory instead.\n"
+            ),
+            "{path}"
+        );
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shipped_fs_grep_still_searches_a_directory_and_a_single_file() {
+    require_tools();
+    let dir = scratch_dir("shipped-grep-dir");
+    let file = dir.join("hit.txt");
+    fs::write(&file, "before\nneedle-q7q\n").unwrap();
+    let file = file.to_str().unwrap();
+    for path in [dir.to_str().unwrap(), file] {
+        let run = shipped_fs_grep(&dir, path);
+        assert_eq!(run.code, 0, "{path}: {}\n{}", run.stdout, run.stderr);
+        assert_eq!(run.stdout, format!("{file}:2:needle-q7q\n"), "{path}");
+    }
+    fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn shipped_fs_grep_skips_a_fifo_instead_of_hanging() {
+    require_tools();
+    if which::which("mkfifo").is_err() || which::which("perl").is_err() {
+        eprintln!("skipping: mkfifo or perl not available");
+        return;
+    }
+    let dir = scratch_dir("shipped-grep-fifo");
+    let tree = dir.join("tree");
+    fs::create_dir(&tree).unwrap();
+    let fifo = tree.join("pipe");
+    assert!(
+        Command::new("mkfifo")
+            .arg(&fifo)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let file = tree.join("hit.txt");
+    fs::write(&file, "before\nneedle-q7q\n").unwrap();
+    let pre = format!("argc_pattern=needle-q7q argc_path='{}'", tree.display());
+    fs::write(dir.join("run.sh"), shipped("fs_grep.sh", &pre)).unwrap();
+
+    // A grep blocked opening the fifo outlives the alarm and would hold
+    // the harness stderr pipe open, so its stderr goes nowhere.
+    let body = "perl -e 'alarm shift; exec @ARGV' 10 bash run.sh 2>/dev/null";
+    let run = run_helper(&dir, None, body, false);
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout, format!("{}:2:needle-q7q\n", file.display()));
+    fs::remove_dir_all(&dir).ok();
+}
+
+/// Review grounding runs before the root refusal and does not itself refuse
+/// `/`: it only refuses paths inside another clone of the repository under
+/// review, and `/` is in no checkout. The root refusal therefore still fires
+/// on the grounded path.
+#[test]
+fn shipped_fs_grep_root_refusal_still_fires_with_review_grounding_on() {
+    require_tools();
+    let dir = scratch_dir("shipped-grep-grounded");
+    let project = dir.join("project");
+    fs::create_dir_all(project.join("sub")).unwrap();
+    assert!(
+        Command::new("git")
+            .args(["init", "-q"])
+            .current_dir(&project)
+            .status()
+            .unwrap()
+            .success()
+    );
+    let project = fs::canonicalize(&project).unwrap();
+    let base = project.to_str().unwrap();
+    fs::write(project.join("sub/hit.txt"), "before\nneedle-q7q\n").unwrap();
+    // Same relative path under the working directory: a hit here would mean
+    // `sub` resolved against the cwd instead of the project.
+    fs::create_dir(dir.join("sub")).unwrap();
+    fs::write(dir.join("sub/decoy.txt"), "needle-q7q\n").unwrap();
+
+    let grounded_grep = |path: &str| {
+        let pre = format!(
+            "export LLM_AGENT_VAR_REVIEW_GROUNDING=1 LLM_AGENT_VAR_PROJECT_DIR='{base}'; \
+             argc_pattern=needle-q7q argc_path='{path}'"
+        );
+        run_helper(&dir, None, &shipped("fs_grep.sh", &pre), false)
+    };
+
+    let up_to_root = vec![".."; project.components().count() - 1].join("/");
+    for (path, grounded) in [
+        (up_to_root.clone(), format!("{base}/{up_to_root}")),
+        ("/".to_string(), "/".to_string()),
+    ] {
+        let run = grounded_grep(&path);
+        assert_eq!(run.code, 0, "{path}: {}\n{}", run.stdout, run.stderr);
+        assert_eq!(
+            run.stdout,
+            format!(
+                "Error: refusing to search the whole filesystem ({grounded} is /). \
+                 Pass --path a project directory instead.\n"
+            ),
+            "{path}"
+        );
+    }
+
+    let run = grounded_grep("sub");
+    assert_eq!(run.code, 0, "{}\n{}", run.stdout, run.stderr);
+    assert_eq!(run.stdout, format!("{base}/sub/hit.txt:2:needle-q7q\n"));
+    fs::remove_dir_all(&dir).ok();
+}
+
 /// Installs shipped `tool` under its own name the way the shim runs
 /// it, with the call's JSON arguments read from `LLM_TOOL_RAW_JSON`.
 fn install_shipped(tool: &str) {

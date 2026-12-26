@@ -131,6 +131,7 @@ mod tests {
         anyhow::Error::new(ApiStatusError {
             status,
             message: message.to_string(),
+            retry_after: None,
         })
         .context("Failed to call chat-completions api")
     }

@@ -526,6 +526,11 @@ nodes:
                                 # "{{key}}" (surrounding whitespace allowed,
                                 # nothing else) and resolves to a positive integer,
                                 # e.g. `max_concurrency: "{{research_budget}}"`.
+    warm_start: true            # Optional, default false. Holds the other items
+                                # until the first item's first model call
+                                # returns (or its chain ends without one), so
+                                # they read the prompt cache it wrote, e.g. for
+                                # a shared `prompt_prefix` on the branch node.
     output_key: subject_summary # Optional. State key whose value in the item's
                                 # FINAL fork state becomes the item's result.
                                 # Default "output"; must differ from `as:`. The
@@ -552,6 +557,11 @@ nodes:
     id: research_subject
     type: llm
     instructions: "Research one subject deeply for a {{audience}} audience."
+    # Optional `prompt_prefix`: templated text sent ahead of `prompt` as its
+    # own cached block, so every item of the map reads it from the prompt
+    # cache instead of paying for it again (Anthropic models). Put content
+    # shared by every item here. A blank prefix is ignored.
+    prompt_prefix: "Audience: {{audience}}"
     prompt: "Research {{subject}}: pull the key facts and one citation."
     tools:
       - web_search_coyote
@@ -589,6 +599,12 @@ nodes:
     temperature: 0.3           # Optional per-node sampling override
     reasoning_effort: null     # Optional per-node reasoning effort override (e.g. low, medium, high)
     max_attempts: 2            # Retry count on transient errors only. Default 1.
+                               # A failed model call resends only that turn,
+                               # after the provider's Retry-After (a longer one
+                               # than 120s fails now) or a jittered backoff.
+                               # A context overflow on a turn carrying tool
+                               # results is answered first by shortening the
+                               # largest outputs, at most twice per attempt.
     max_iterations: 10         # Tool-call-loop turn cap. Default 10; 0 = no cap.
     fallback: review           # Route here if all attempts fail
     timeout: 300               # Optional node wall-clock cap, seconds (unset or 0 = no timeout)

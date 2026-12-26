@@ -17,20 +17,6 @@ _instructions() {
   render_instructions "$LLM_AGENT_ROOT_DIR/instructions.md" >> "$LLM_OUTPUT"
 }
 
-# Bare refs are diffed from their merge-base with HEAD (three-dot semantics) so
-# commits that landed on the base after branching never surface as changes.
-# Explicit `..` ranges pass through. Returns nonzero when no merge-base exists.
-_resolve_base() {
-  local project_dir="$1" base="$2" mb
-  case "${base}" in *..*) printf '%s' "${base}"; return ;; esac
-  if mb=$(cd "${project_dir}" && git merge-base "${base}" HEAD 2>/dev/null) && [[ -n "${mb}" ]]; then
-    printf '%s' "${mb}"
-  else
-    printf '%s' "${base}"
-    return 1
-  fi
-}
-
 # @cmd Get the git diff to review for security flaws. Returns staged changes, or unstaged if nothing is staged, or the HEAD~1 diff if the working tree is clean.
 # @option --base Optional base ref to diff against (e.g., "main", "HEAD~3", a commit SHA, or a PR base branch). Bare refs are diffed from their merge-base with HEAD; pass an explicit "a..b" range to override.
 get_diff() {
@@ -41,17 +27,34 @@ get_diff() {
 
   local diff_output=""
   if [[ -n "${base}" ]]; then
-    local resolved
-    resolved=$(_resolve_base "${project_dir}" "${base}") ||
+    local resolved rc=0
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
+    if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
+      return 1
+    elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"
-    diff_output=$(cd "${project_dir}" && git diff "${resolved}" 2>&1) || true
+    fi
+    if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv "${resolved}" --); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   else
-    diff_output=$(cd "${project_dir}" && git diff --cached 2>&1) || true
-    if [[ -z "${diff_output}" ]]; then
-      diff_output=$(cd "${project_dir}" && git diff 2>&1) || true
+    if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv --cached); then
+      echo "${diff_output}" >> "$LLM_OUTPUT"
+      return 1
     fi
     if [[ -z "${diff_output}" ]]; then
-      diff_output=$(cd "${project_dir}" && git diff HEAD~1 2>&1) || true
+      if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv); then
+        echo "${diff_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
+    fi
+    if [[ -z "${diff_output}" ]]; then
+      if ! diff_output=$(_git "${project_dir}" diff --no-ext-diff --no-textconv HEAD~1); then
+        echo "${diff_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
     fi
   fi
 
@@ -78,17 +81,34 @@ get_changed_files() {
 
   local stat_output=""
   if [[ -n "${base}" ]]; then
-    local resolved
-    resolved=$(_resolve_base "${project_dir}" "${base}") ||
+    local resolved rc=0
+    resolved=$(resolve_diff_base "${project_dir}" "${base}" 2>&1) || rc=$?
+    if ((rc == 2)); then
+      echo "${resolved}" >> "$LLM_OUTPUT"
+      return 1
+    elif ((rc)); then
       echo "No merge-base between '${base}' and HEAD; diffing against '${base}' directly." >> "$LLM_OUTPUT"
-    stat_output=$(cd "${project_dir}" && git diff --stat "${resolved}" 2>&1) || true
+    fi
+    if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv "${resolved}" --); then
+      echo "${stat_output}" >> "$LLM_OUTPUT"
+      return 1
+    fi
   else
-    stat_output=$(cd "${project_dir}" && git diff --cached --stat 2>&1) || true
-    if [[ -z "${stat_output}" ]]; then
-      stat_output=$(cd "${project_dir}" && git diff --stat 2>&1) || true
+    if ! stat_output=$(_git "${project_dir}" diff --cached --stat --no-ext-diff --no-textconv); then
+      echo "${stat_output}" >> "$LLM_OUTPUT"
+      return 1
     fi
     if [[ -z "${stat_output}" ]]; then
-      stat_output=$(cd "${project_dir}" && git diff --stat HEAD~1 2>&1) || true
+      if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv); then
+        echo "${stat_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
+    fi
+    if [[ -z "${stat_output}" ]]; then
+      if ! stat_output=$(_git "${project_dir}" diff --stat --no-ext-diff --no-textconv HEAD~1); then
+        echo "${stat_output}" >> "$LLM_OUTPUT"
+        return 1
+      fi
     fi
   fi
 

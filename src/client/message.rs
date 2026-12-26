@@ -304,6 +304,26 @@ pub enum ThinkingBlock {
     },
 }
 
+impl ThinkingBlock {
+    /// The reasoning a reader can see: a thinking block's text or a
+    /// reasoning item's summary. `None` for redacted blocks and for blocks
+    /// whose reasoning was omitted.
+    pub fn readable_text(&self) -> Option<String> {
+        let text = match self {
+            ThinkingBlock::Thinking { thinking, .. } => thinking.clone(),
+            ThinkingBlock::RedactedThinking { .. } => return None,
+            ThinkingBlock::Reasoning { summary, .. } => summary
+                .as_array()?
+                .iter()
+                .filter_map(|part| part["text"].as_str())
+                .filter(|text| !text.trim().is_empty())
+                .collect::<Vec<_>>()
+                .join("\n\n"),
+        };
+        (!text.trim().is_empty()).then_some(text)
+    }
+}
+
 #[derive(Debug, Clone, Deserialize, Serialize)]
 pub struct MessageContentToolCalls {
     pub tool_results: Vec<ToolResult>,
@@ -434,6 +454,8 @@ pub(crate) fn plain_data(stream: bool) -> super::ChatCompletionsData {
         stream,
         prompt_cache_ttl: None,
         structured_output: None,
+        cache_leading_user_block: false,
+        history_uses_default_ttl: false,
     }
 }
 

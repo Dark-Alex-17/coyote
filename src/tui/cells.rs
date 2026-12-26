@@ -3,7 +3,7 @@
 
 use super::child_live::call_summary;
 use super::render::{self, RenderCache, Renderer};
-use super::rich::CopyRegion;
+use super::rich::{CopyRegion, Rendered};
 use super::theme::{SWEEP_HIGHLIGHT, ToolHeaderStyles, notice_style};
 use super::throbber::{self, Tick};
 use super::{
@@ -25,7 +25,7 @@ use unicode_width::{UnicodeWidthChar, UnicodeWidthStr};
 /// lines depend on; the two most recently used keys are kept.
 #[derive(Default)]
 pub(super) struct LineCache<K = u16> {
-    entries: Vec<(K, Vec<Line<'static>>)>,
+    entries: Vec<(K, Rendered)>,
 }
 
 impl<K: Copy + PartialEq> LineCache<K> {
@@ -34,6 +34,12 @@ impl<K: Copy + PartialEq> LineCache<K> {
         key: K,
         render: impl FnOnce() -> Vec<Line<'static>>,
     ) -> &[Line<'static>] {
+        &self.get_rendered(key, || Rendered::plain(render())).lines
+    }
+
+    /// The lines and copy regions laid out for `key`, kept together so a
+    /// copy maps onto the rows a draw took from the same entry.
+    pub(super) fn get_rendered(&mut self, key: K, render: impl FnOnce() -> Rendered) -> &Rendered {
         match self.entries.iter().position(|(k, _)| *k == key) {
             Some(index) => {
                 let entry = self.entries.remove(index);
@@ -46,9 +52,11 @@ impl<K: Copy + PartialEq> LineCache<K> {
                 self.entries.push((key, render()));
             }
         }
-        self.entries
+        let (_, rendered) = self
+            .entries
             .last()
-            .map_or(&[], |(_, lines)| lines.as_slice())
+            .expect("the entry for the key was just pushed");
+        rendered
     }
 
     /// The lines laid out for `key`, if they have been.
@@ -56,7 +64,7 @@ impl<K: Copy + PartialEq> LineCache<K> {
         self.entries
             .iter()
             .find(|(k, _)| *k == key)
-            .map(|(_, lines)| lines.as_slice())
+            .map(|(_, rendered)| rendered.lines.as_slice())
     }
 }
 
@@ -541,7 +549,14 @@ pub(super) enum Cell {
     Assistant {
         source: String,
         done: bool,
+        /// Whether the reasoning the reply opens with is shown under its
+        /// header, as a tool row's output is under its own.
+        thinking_expanded: bool,
         cache: RenderCache,
+        /// The reply as drawn, fold included, for every state but a
+        /// finished reply with no reasoning, which `cache` holds whole.
+        /// Keyed by width, fold, done, source length and rich mode.
+        lines: LineCache<(u16, bool, bool, usize, bool)>,
     },
     Notice {
         kind: NoticeKind,
@@ -845,7 +860,9 @@ impl Cell {
         Self::Assistant {
             source,
             done,
+            thinking_expanded: false,
             cache: RenderCache::default(),
+            lines: LineCache::default(),
         }
     }
 
@@ -965,11 +982,22 @@ impl Cell {
     pub(super) fn collapsible(&self) -> bool {
         match self {
             Cell::Tool { bookkeeping, .. } => !bookkeeping,
+            Cell::Assistant { source, done, .. } => leading_thinking(source, *done).is_some(),
             Cell::Job { .. }
             | Cell::Agent { .. }
             | Cell::Node { .. }
             | Cell::Command { fold: Some(_), .. } => true,
             _ => false,
+        }
+    }
+
+    /// Whether a click on row `row` of the cell opens or closes it: any
+    /// row of a foldable row, but only the header of a reply's reasoning,
+    /// so a click in the reply's own text leaves it as it is.
+    pub(super) fn folds_at(&self, row: usize) -> bool {
+        match self {
+            Cell::Assistant { .. } => row == 0 && self.collapsible(),
+            _ => self.collapsible(),
         }
     }
 
@@ -989,6 +1017,9 @@ impl Cell {
                 *expanded = !*expanded;
                 *cache = LineCache::default();
             }
+            Cell::Assistant {
+                thinking_expanded, ..
+            } => *thinking_expanded = !*thinking_expanded,
             Cell::Job {
                 row:
                     TaskRow {
@@ -1060,6 +1091,9 @@ impl Cell {
                 *expanded = open;
                 *cache = LineCache::default();
             }
+            Cell::Assistant {
+                thinking_expanded, ..
+            } => *thinking_expanded = open,
             _ => {}
         }
     }
@@ -1185,6 +1219,10 @@ impl Cell {
                 fold: Some(expanded),
                 ..
             }
+            | Cell::Assistant {
+                thinking_expanded: expanded,
+                ..
+            }
             | Cell::Job {
                 row: TaskRow { expanded, .. },
                 ..
@@ -1202,7 +1240,8 @@ impl Cell {
     }
 
     /// The whole output of a tool, job, agent, node or `!` row as Alt+C
-    /// copies it; None for every other cell.
+    /// copies it, and the reasoning a reply opens with; None for every
+    /// other cell.
     pub(super) fn copied_output(&self) -> Option<CopiedOutput> {
         match self {
             Cell::Tool { name, tail, .. } => Some(CopiedOutput {
@@ -1210,6 +1249,13 @@ impl Cell {
                 text: render::plain_text(tail.full.text()),
                 dropped: tail.full.dropped(),
             }),
+            Cell::Assistant { source, done, .. } => {
+                leading_thinking(source, *done).map(|thinking| CopiedOutput {
+                    from: "thinking".to_string(),
+                    text: render::plain_text(thinking),
+                    dropped: 0,
+                })
+            }
             Cell::Command {
                 name,
                 output,
@@ -1290,9 +1336,9 @@ impl Cell {
         self.forget_wrapped_lines();
     }
 
-    /// Drops the wrapped lines of every cell but a reply, whose cache
-    /// already follows its source; the transcript calls this on every
-    /// change to a cell.
+    /// Drops the wrapped lines of every cell, a reply's rendered text
+    /// aside, as that cache already follows its source; the transcript
+    /// calls this on every change to a cell.
     pub(super) fn forget_wrapped_lines(&mut self) {
         if let Cell::User { cache, .. }
         | Cell::Notice { cache, .. }
@@ -1310,14 +1356,16 @@ impl Cell {
         if let Cell::Welcome { cache, .. } = self {
             *cache = LineCache::default();
         }
+        if let Cell::Assistant { lines, .. } = self {
+            *lines = LineCache::default();
+        }
     }
 
     pub(super) fn lines(&mut self, width: u16, renderer: &mut Renderer) -> Vec<Line<'static>> {
         self.cached_lines(width, None, renderer).into_owned()
     }
 
-    /// The cell's lines at `width`, borrowed from its cache; only a reply
-    /// still streaming comes back owned, as its tail is rendered anew.
+    /// The cell's lines at `width`, borrowed from its cache.
     /// `height` is the room the cell is shown in, when it is the only one;
     /// only the greeting fits itself to it.
     pub(super) fn cached_lines(
@@ -1329,7 +1377,6 @@ impl Cell {
         let no_color = renderer.no_color;
         let faded = renderer.faded;
         let tick = Some(renderer.tick);
-        let rich = renderer.rich;
         Cow::Borrowed(match self {
             Cell::User {
                 text,
@@ -1356,29 +1403,21 @@ impl Cell {
             }),
             Cell::Assistant {
                 source,
-                done: true,
-                cache,
-            } => {
-                &cache
-                    .finished(without_think_spans(source, true), width, rich, renderer)
-                    .lines
-            }
-            Cell::Assistant {
-                source,
                 done,
+                thinking_expanded,
                 cache,
+                lines,
             } => {
-                return Cow::Owned(
-                    cache
-                        .rendered(
-                            without_think_spans(source, *done),
-                            *done,
-                            width,
-                            rich,
-                            renderer,
-                        )
-                        .lines,
-                );
+                &assistant_rendered(
+                    source,
+                    *done,
+                    *thinking_expanded,
+                    cache,
+                    lines,
+                    width,
+                    renderer,
+                )
+                .lines
             }
             Cell::Notice { kind, text, cache } => {
                 let style = notice_style(*kind, faded, no_color);
@@ -1544,31 +1583,24 @@ impl Cell {
     /// The rows of the cell's lines at `width` that a copy maps back to
     /// source; only a reply's drawn blocks have any.
     pub(super) fn copy_regions(&mut self, width: u16, renderer: &mut Renderer) -> Vec<CopyRegion> {
-        let rich = renderer.rich;
         match self {
             Cell::Assistant {
                 source,
-                done: true,
-                cache,
-            } => cache
-                .finished(without_think_spans(source, true), width, rich, renderer)
-                .regions
-                .clone(),
-            Cell::Assistant {
-                source,
                 done,
+                thinking_expanded,
                 cache,
-            } => {
-                cache
-                    .rendered(
-                        without_think_spans(source, *done),
-                        *done,
-                        width,
-                        rich,
-                        renderer,
-                    )
-                    .regions
-            }
+                lines,
+            } => assistant_rendered(
+                source,
+                *done,
+                *thinking_expanded,
+                cache,
+                lines,
+                width,
+                renderer,
+            )
+            .regions
+            .clone(),
             _ => Vec::new(),
         }
     }
@@ -1583,6 +1615,7 @@ impl Cell {
             source,
             done,
             cache,
+            ..
         } = self
         {
             let source = without_think_spans(source, *done);
@@ -2421,6 +2454,8 @@ pub(super) fn append_output(tail: &mut OutputTail, bytes: &[u8]) -> String {
 
 const THINK_OPEN: &str = "<think>";
 const THINK_CLOSE: &str = "</think>";
+/// What the fold header of a reply's reasoning says.
+const THINKING_HEADER: &str = "Thinking";
 
 /// The reply as the view shows it: the REPL's `strip_think_tag` applied
 /// to text that may still be arriving. Only a span at the start of the
@@ -2430,29 +2465,153 @@ const THINK_CLOSE: &str = "</think>";
 /// never reached this cell. While the reply is streaming, a tag cut by
 /// a delta boundary at the tail is held back until the rest arrives.
 pub(super) fn without_think_spans(source: &str, done: bool) -> &str {
+    split_think_span(source, done).1
+}
+
+/// The reasoning a reply opens with, trimmed, as far as it has arrived;
+/// None when the reply opens with none, or with nothing but whitespace.
+pub(super) fn leading_thinking(source: &str, done: bool) -> Option<&str> {
+    thinking_split(source, done).0
+}
+
+/// [`leading_thinking`] and [`without_think_spans`] from one scan.
+fn thinking_split(source: &str, done: bool) -> (Option<&str>, &str) {
+    let (reasoning, shown) = split_think_span(source, done);
+    let thinking = reasoning
+        .map(str::trim)
+        .filter(|thinking| !thinking.is_empty());
+    (thinking, shown)
+}
+
+/// The reasoning inside a reply's leading think span, if it opens with
+/// one, and the reply as `without_think_spans` shows it.
+fn split_think_span(source: &str, done: bool) -> (Option<&str>, &str) {
     if !source.contains('<') {
-        return source;
+        return (None, source);
     }
     let body = source.trim_start();
-    let after_reasoning = if let Some(span) = body.strip_prefix(THINK_OPEN) {
-        Some(
-            span.find(THINK_CLOSE)
-                .map_or("", |close| &span[close + THINK_CLOSE.len()..]),
-        )
+    let (reasoning, after_reasoning) = if let Some(span) = body.strip_prefix(THINK_OPEN) {
+        match span.find(THINK_CLOSE) {
+            Some(close) => (
+                Some(&span[..close]),
+                Some(&span[close + THINK_CLOSE.len()..]),
+            ),
+            None => (Some(without_partial_tag(span, done)), Some("")),
+        }
     } else if let Some(after) = body.strip_prefix(THINK_CLOSE) {
-        Some(after)
+        (None, Some(after))
     } else if !done && partial_tag_at(body) == Some(0) {
-        Some("")
+        (None, Some(""))
     } else {
-        None
+        (None, None)
     };
     let shown = after_reasoning.map_or(source, str::trim_start);
-    let kept = if done {
-        shown.len()
+    (reasoning, without_partial_tag(shown, done))
+}
+
+/// `text` with a trailing fragment that could still grow into a think
+/// tag held back while the reply is streaming.
+fn without_partial_tag(text: &str, done: bool) -> &str {
+    if done {
+        return text;
+    }
+    &text[..partial_tag_at(text).unwrap_or(text.len())]
+}
+
+/// A reply's lines with the fold header of the reasoning it opens with
+/// in front, and, when open, that reasoning dim and indented under it as
+/// a tool row's output is. A blank line parts the fold from the reply's
+/// own text.
+fn with_thinking(
+    thinking: &str,
+    open: bool,
+    reply: Rendered,
+    width: u16,
+    style: Style,
+) -> Rendered {
+    #[cfg(test)]
+    FOLD_RENDERS.with(|renders| renders.set(renders.get() + 1));
+    let arrow = if open {
+        EXPANDED_ARROW
     } else {
-        partial_tag_at(shown).unwrap_or(shown.len())
+        COLLAPSED_ARROW
     };
-    &shown[..kept]
+    let mut lines = vec![Line::from(vec![
+        Span::styled(arrow, style),
+        Span::styled(THINKING_HEADER, style),
+    ])];
+    if open {
+        let body_width = width.saturating_sub(BODY_INDENT.len() as u16).max(1);
+        lines.extend(
+            render::plain_lines(thinking, body_width, style)
+                .into_iter()
+                .map(|mut line| {
+                    line.spans.insert(0, Span::raw(BODY_INDENT));
+                    line
+                }),
+        );
+    }
+    if !reply.lines.is_empty() {
+        lines.push(Line::default());
+    }
+    let mut rendered = Rendered::plain(lines);
+    rendered.append(reply);
+    rendered
+}
+
+/// A reply's `shown` text rendered, behind the fold of the reasoning it
+/// opens with when there is any.
+fn reply_rendered(
+    thinking: Option<&str>,
+    shown: &str,
+    done: bool,
+    thinking_expanded: bool,
+    cache: &mut RenderCache,
+    width: u16,
+    renderer: &mut Renderer,
+) -> Rendered {
+    let reply = cache.rendered(shown, done, width, renderer.rich, renderer);
+    match thinking {
+        Some(thinking) => with_thinking(thinking, thinking_expanded, reply, width, renderer.faded),
+        None => reply,
+    }
+}
+
+/// A reply as its cell draws it at `width`, which a draw and a copy both
+/// read so the fold is rendered once per state. A finished reply with no
+/// reasoning is borrowed from `cache` as is; every other state is kept in
+/// `lines`.
+fn assistant_rendered<'a>(
+    source: &str,
+    done: bool,
+    thinking_expanded: bool,
+    cache: &'a mut RenderCache,
+    lines: &'a mut LineCache<(u16, bool, bool, usize, bool)>,
+    width: u16,
+    renderer: &mut Renderer,
+) -> &'a Rendered {
+    let (thinking, shown) = thinking_split(source, done);
+    let rich = renderer.rich;
+    if done && thinking.is_none() {
+        return cache.finished(shown, width, rich, renderer);
+    }
+    let key = (width, thinking_expanded, done, source.len(), rich);
+    lines.get_rendered(key, || {
+        reply_rendered(
+            thinking,
+            shown,
+            done,
+            thinking_expanded,
+            cache,
+            width,
+            renderer,
+        )
+    })
+}
+
+#[cfg(test)]
+thread_local! {
+    static FOLD_RENDERS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// What the next part of a reply cut off after `source` starts with so
@@ -3776,7 +3935,7 @@ mod tests {
     /// A streamed reply arrives as the deltas the chat stream emits:
     /// the open tag, the reasoning, the close tag, then the answer. No
     /// frame along the way shows a tag or a word of the reasoning, and
-    /// the finished cell shows the answer alone.
+    /// the finished cell shows the answer under the folded reasoning.
     #[test]
     fn a_streaming_reply_never_shows_its_think_span() {
         let mut renderer = renderer();
@@ -3813,7 +3972,197 @@ mod tests {
         };
         *done = true;
         let lines = cell.lines(80, &mut renderer);
-        assert_eq!(lines[0].to_string().trim_end(), "the answer");
+        assert_eq!(lines[0].to_string(), format!("{COLLAPSED_ARROW}Thinking"));
+        assert_eq!(lines[2].to_string().trim_end(), "the answer");
+    }
+
+    fn trimmed_lines(cell: &mut Cell, renderer: &mut Renderer) -> Vec<String> {
+        cell.lines(80, renderer)
+            .iter()
+            .map(|line| line.to_string().trim_end().to_string())
+            .collect()
+    }
+
+    /// Reasoning a reply opens with folds behind one header row, as a
+    /// tool row's output does: opening it shows the reasoning indented
+    /// under the header and closing it hides it again, while the answer
+    /// stays below either way. A reply still streaming folds the same.
+    #[test]
+    fn a_replys_reasoning_folds_behind_a_thinking_header() {
+        let mut renderer = renderer();
+        for done in [false, true] {
+            let source = "<think>\nweighing the options\n</think>\n\nthe answer".to_string();
+            let mut cell = Cell::assistant(source, done);
+            let folded = [
+                format!("{COLLAPSED_ARROW}Thinking"),
+                String::new(),
+                "the answer".to_string(),
+            ];
+            assert!(cell.collapsible());
+            assert!(!cell.expanded());
+            assert_eq!(trimmed_lines(&mut cell, &mut renderer), folded, "{done}");
+            cell.toggle();
+            assert!(cell.expanded());
+            assert_eq!(
+                trimmed_lines(&mut cell, &mut renderer),
+                [
+                    format!("{EXPANDED_ARROW}Thinking"),
+                    format!("{BODY_INDENT}weighing the options"),
+                    String::new(),
+                    "the answer".to_string(),
+                ],
+                "{done}"
+            );
+            cell.toggle();
+            assert_eq!(trimmed_lines(&mut cell, &mut renderer), folded, "{done}");
+        }
+    }
+
+    /// Reasoning still arriving already has its header, and an open one
+    /// shows what has come so far without a half-arrived close tag.
+    #[test]
+    fn reasoning_mid_stream_shows_under_its_open_header() {
+        let mut renderer = renderer();
+        let mut cell = Cell::assistant("<think>\nweighing</thi".to_string(), false);
+        cell.toggle();
+        assert_eq!(
+            trimmed_lines(&mut cell, &mut renderer),
+            [
+                format!("{EXPANDED_ARROW}Thinking"),
+                format!("{BODY_INDENT}weighing"),
+            ]
+        );
+    }
+
+    /// A reply with no reasoning ahead of it is its text alone and does
+    /// not fold; nor does one whose think span is empty.
+    #[test]
+    fn a_reply_without_reasoning_does_not_fold() {
+        let mut renderer = renderer();
+        for source in ["the answer", "<think>\n</think>the answer"] {
+            let mut cell = Cell::assistant(source.to_string(), true);
+            assert!(!cell.collapsible(), "{source}");
+            assert!(!cell.folds_at(0), "{source}");
+            assert_eq!(trimmed_lines(&mut cell, &mut renderer), ["the answer"]);
+        }
+    }
+
+    /// Only the header row of a reply's reasoning takes a click; the
+    /// reply's own text does not fold it.
+    #[test]
+    fn only_the_thinking_header_folds_on_a_click() {
+        let cell = Cell::assistant("<think>hmm</think>answer".to_string(), true);
+        assert!(cell.folds_at(0));
+        assert!(!cell.folds_at(2));
+    }
+
+    /// A copy of the rows maps the reply's drawn blocks past the rows the
+    /// fold takes, so the block still copies as its source.
+    #[test]
+    fn copy_regions_move_down_past_the_thinking_rows() {
+        use crate::tui::rich::mermaid::FakeMermaid;
+        let mut renderer = renderer();
+        renderer.set_mermaid_backend(std::sync::Arc::new(FakeMermaid::new(|_, _| {
+            Ok("drawn".to_string())
+        })));
+        let source = "<think>hmm</think>\n\n```mermaid\nA-->B\n```\n".to_string();
+        let mut plain = Cell::assistant(without_think_spans(&source, true).to_string(), true);
+        let mut folded = Cell::assistant(source, true);
+        let first_row = |regions: Vec<CopyRegion>| match regions.first() {
+            Some(CopyRegion::Block { rows, .. }) => rows.start,
+            Some(CopyRegion::Inline { row, .. }) => *row,
+            None => panic!("the reply has no copy region"),
+        };
+        let plain_row = first_row(plain.copy_regions(80, &mut renderer));
+        assert_eq!(
+            first_row(folded.copy_regions(80, &mut renderer)),
+            plain_row + 2
+        );
+        folded.toggle();
+        assert_eq!(
+            first_row(folded.copy_regions(80, &mut renderer)),
+            plain_row + 3
+        );
+    }
+
+    /// The rows a copy maps back to source are the rows the cell draws the
+    /// block on, finished or streaming, folded or open, with reasoning or
+    /// without.
+    #[test]
+    fn copy_regions_land_on_the_drawn_rows_in_every_fold_state() {
+        use crate::tui::rich::mermaid::FakeMermaid;
+        let mut renderer = renderer();
+        renderer.set_mermaid_backend(std::sync::Arc::new(FakeMermaid::new(|_, _| {
+            Ok("drawn".to_string())
+        })));
+        let reply = "```mermaid\nA-->B\n```\n\nafter\n";
+        for done in [true, false] {
+            for expanded in [false, true] {
+                for thinking in [false, true] {
+                    let source = if thinking {
+                        format!("<think>hmm</think>\n\n{reply}")
+                    } else {
+                        reply.to_string()
+                    };
+                    let mut cell = Cell::assistant(source, done);
+                    if let Cell::Assistant {
+                        thinking_expanded, ..
+                    } = &mut cell
+                    {
+                        *thinking_expanded = expanded;
+                    }
+                    let case = format!("done={done} expanded={expanded} thinking={thinking}");
+
+                    let lines = trimmed_lines(&mut cell, &mut renderer);
+                    let regions = cell.copy_regions(80, &mut renderer);
+
+                    let Some(CopyRegion::Block { rows, .. }) = regions.first() else {
+                        panic!("{case}: the reply has no block region");
+                    };
+                    assert!(
+                        lines[rows.clone()].iter().any(|line| line == "drawn"),
+                        "{case}: {lines:?} {rows:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A draw and a copy of a reply in the same state share one render of
+    /// its fold, finished or streaming; a new width or opening the fold
+    /// renders it again, and the rows still agree with the regions.
+    #[test]
+    fn a_draw_then_a_copy_render_the_fold_once_per_state() {
+        use crate::tui::rich::mermaid::FakeMermaid;
+        let mut renderer = renderer();
+        renderer.set_mermaid_backend(std::sync::Arc::new(FakeMermaid::new(|_, _| {
+            Ok("drawn".to_string())
+        })));
+        let renders = || FOLD_RENDERS.with(Counter::get);
+        let source = "<think>hmm</think>\n\n```mermaid\nA-->B\n```\n\nafter\n";
+        for done in [true, false] {
+            let mut cell = Cell::assistant(source.to_string(), done);
+            let before = renders();
+            let lines = trimmed_lines(&mut cell, &mut renderer);
+            let regions = cell.copy_regions(80, &mut renderer);
+            assert_eq!(renders() - before, 1, "done={done}");
+            let Some(CopyRegion::Block { rows, .. }) = regions.first() else {
+                panic!("done={done}: the reply has no block region");
+            };
+            assert!(
+                lines[rows.clone()].iter().any(|line| line == "drawn"),
+                "done={done}: {lines:?} {rows:?}"
+            );
+
+            cell.lines(60, &mut renderer);
+            cell.copy_regions(60, &mut renderer);
+            assert_eq!(renders() - before, 2, "done={done}");
+
+            cell.toggle();
+            cell.lines(60, &mut renderer);
+            cell.copy_regions(60, &mut renderer);
+            assert_eq!(renders() - before, 3, "done={done}");
+        }
     }
 
     /// A close tag with nothing visible ahead of it ends reasoning

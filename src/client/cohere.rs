@@ -113,9 +113,10 @@ async fn chat_completions(
 ) -> Result<ChatCompletionsOutput> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
 
     debug!("non-stream-data: {data}");
@@ -139,16 +140,22 @@ async fn chat_completions_streaming(
         if let Some(typ) = data["type"].as_str() {
             match typ {
                 "content-delta" => {
-                    if let Some(text) = data["delta"]["message"]["content"]["text"].as_str() {
+                    let content = &data["delta"]["message"]["content"];
+                    if let Some(thinking) = content["thinking"].as_str() {
+                        handler.thinking_text(thinking);
+                    } else if let Some(text) = content["text"].as_str() {
+                        handler.thinking_stopped();
                         handler.text(text)?;
                     }
                 }
                 "tool-plan-delta" => {
                     if let Some(text) = data["delta"]["message"]["tool_plan"].as_str() {
+                        handler.thinking_stopped();
                         handler.text(text)?;
                     }
                 }
                 "tool-call-start" => {
+                    handler.thinking_stopped();
                     if let (Some(function), Some(id)) = (
                         data["delta"]["message"]["tool_calls"]["function"].as_object(),
                         data["delta"]["message"]["tool_calls"]["id"].as_str(),
@@ -181,6 +188,11 @@ async fn chat_completions_streaming(
                     function_arguments.clear();
                     function_id.clear();
                 }
+                "message-end" => {
+                    if let Some(usage) = cohere_usage(&data["delta"]["usage"]) {
+                        handler.usage(usage);
+                    }
+                }
                 _ => {}
             }
         }
@@ -190,16 +202,30 @@ async fn chat_completions_streaming(
     sse_stream(builder, handle).await
 }
 
-async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsOutput> {
+async fn embeddings(builder: RequestBuilder, _model: &Model) -> Result<EmbeddingsResponse> {
     let res = builder.send().await?;
     let status = res.status();
+    let headers = res.headers().clone();
     let data: Value = res.json().await?;
     if !status.is_success() {
-        catch_error(&data, status.as_u16())?;
+        catch_error_with_headers(&data, status.as_u16(), &headers)?;
     }
+    parse_embeddings(data)
+}
+
+fn parse_embeddings(data: Value) -> Result<EmbeddingsResponse> {
+    let usage = data["meta"]["billed_units"]["input_tokens"]
+        .as_u64()
+        .map(|input| TokenUsage {
+            input_tokens: Some(input),
+            ..Default::default()
+        });
     let res_body: EmbeddingsResBody =
         serde_json::from_value(data).context("Invalid embeddings data")?;
-    Ok(res_body.embeddings.float)
+    Ok(EmbeddingsResponse {
+        vectors: res_body.embeddings.float,
+        usage,
+    })
 }
 
 #[derive(Deserialize)]
@@ -212,11 +238,40 @@ struct EmbeddingsResBodyEmbeddings {
     float: Vec<Vec<f32>>,
 }
 
+/// Cohere charges for `billed_units`; the raw `tokens` count is only the
+/// fallback when billing is absent.
+fn cohere_usage(usage: &Value) -> Option<TokenUsage> {
+    let count = |field: &str| {
+        usage["billed_units"][field]
+            .as_u64()
+            .or_else(|| usage["tokens"][field].as_u64())
+    };
+    let usage = TokenUsage {
+        input_tokens: count("input_tokens"),
+        output_tokens: count("output_tokens"),
+        ..Default::default()
+    };
+    (!usage.is_empty()).then_some(usage)
+}
+
 fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
-    let mut text = data["message"]["content"][0]["text"]
-        .as_str()
-        .unwrap_or_default()
-        .to_string();
+    let mut text = String::new();
+    let mut display_thinking = vec![];
+    for block in data["message"]["content"].as_array().into_iter().flatten() {
+        match block["type"].as_str() {
+            Some("thinking") => {
+                if let Some(thinking) = block["thinking"].as_str() {
+                    display_thinking.push(thinking.to_string());
+                }
+            }
+            _ if text.is_empty() => {
+                if let Some(block_text) = block["text"].as_str() {
+                    text = block_text.to_string();
+                }
+            }
+            _ => {}
+        }
+    }
 
     let mut tool_calls = vec![];
     if let Some(calls) = data["message"]["tool_calls"].as_array() {
@@ -246,7 +301,13 @@ fn extract_chat_completions(data: &Value) -> Result<ChatCompletionsOutput> {
     if text.is_empty() && tool_calls.is_empty() {
         bail!("Invalid response data: {data}");
     }
-    let output = ChatCompletionsOutput { text, tool_calls, ..Default::default() };
+    let output = ChatCompletionsOutput {
+        text,
+        tool_calls,
+        display_thinking,
+        usage: cohere_usage(&data["usage"]),
+        ..Default::default()
+    };
     Ok(output)
 }
 
@@ -255,6 +316,129 @@ mod tests {
     use super::*;
     use crate::config::AppConfig;
     use std::sync::Arc;
+
+    #[test]
+    fn a_thinking_block_is_shown_apart_from_the_reply() {
+        let data = json!({"message": {"content": [
+            {"type": "thinking", "thinking": "pondering"},
+            {"type": "text", "text": "answer"}
+        ]}});
+
+        let output = extract_chat_completions(&data).unwrap();
+
+        assert_eq!(output.text, "answer");
+        assert_eq!(output.display_thinking, ["pondering"]);
+        assert!(output.thinking.is_empty());
+    }
+
+    #[test]
+    fn chat_usage_prefers_billed_units_over_raw_tokens() {
+        let data = json!({
+            "message": {"content": [{"type": "text", "text": "answer"}]},
+            "usage": {
+                "billed_units": {"input_tokens": 5, "output_tokens": 3},
+                "tokens": {"input_tokens": 70, "output_tokens": 4},
+            },
+        });
+
+        let usage = extract_chat_completions(&data).unwrap().usage.unwrap();
+
+        assert_eq!(usage.input_tokens, Some(5));
+        assert_eq!(usage.output_tokens, Some(3));
+    }
+
+    #[test]
+    fn chat_usage_falls_back_to_raw_tokens_and_is_none_when_absent() {
+        let with_tokens = json!({
+            "message": {"content": [{"type": "text", "text": "answer"}]},
+            "usage": {"tokens": {"input_tokens": 70, "output_tokens": 4}},
+        });
+        let usage = extract_chat_completions(&with_tokens).unwrap().usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(70));
+        assert_eq!(usage.output_tokens, Some(4));
+
+        let without = json!({"message": {"content": [{"type": "text", "text": "answer"}]}});
+        assert_eq!(extract_chat_completions(&without).unwrap().usage, None);
+    }
+
+    #[test]
+    fn embeddings_parse_billed_input_tokens() {
+        let resp = parse_embeddings(json!({
+            "embeddings": {"float": [[0.25]]},
+            "meta": {"billed_units": {"input_tokens": 11}},
+        }))
+        .unwrap();
+        assert_eq!(resp.vectors, vec![vec![0.25]]);
+        assert_eq!(resp.usage.unwrap().input_tokens, Some(11));
+
+        let unreported = parse_embeddings(json!({"embeddings": {"float": [[0.25]]}})).unwrap();
+        assert_eq!(unreported.usage, None);
+    }
+
+    #[tokio::test]
+    async fn stream_message_end_reports_usage() {
+        use crate::client::stream::test_support::new_handler;
+
+        let body: String = [
+            json!({"type": "content-delta", "delta": {"message": {"content": {"text": "answer"}}}}),
+            json!({"type": "message-end", "delta": {"finish_reason": "COMPLETE", "usage": {
+                "billed_units": {"input_tokens": 9, "output_tokens": 2},
+                "tokens": {"input_tokens": 80, "output_tokens": 2},
+            }}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let url = test_server::serve_once("text/event-stream", body).await;
+        let (mut handler, _rx) = new_handler();
+
+        chat_completions_streaming(
+            test_server::client().post(url),
+            &mut handler,
+            &Model::new("cohere-test", "command-test"),
+        )
+        .await
+        .unwrap();
+
+        let (text, _, _, usage) = handler.take();
+        assert_eq!(text, "answer");
+        let usage = usage.unwrap();
+        assert_eq!(usage.input_tokens, Some(9));
+        assert_eq!(usage.output_tokens, Some(2));
+    }
+
+    #[tokio::test]
+    #[serial_test::serial]
+    async fn streamed_thinking_is_shown_once_and_kept_out_of_the_text() {
+        use crate::client::stream::test_support::{
+            ThisThreadRecording, detached_pair_with_text, new_handler,
+        };
+
+        let body: String = [
+            json!({"type": "content-delta", "delta": {"message": {"content": {"thinking": "pon"}}}}),
+            json!({"type": "content-delta", "delta": {"message": {"content": {"thinking": "dering"}}}}),
+            json!({"type": "content-delta", "delta": {"message": {"content": {"text": "answer"}}}}),
+        ]
+        .iter()
+        .map(|event| format!("data: {event}\n\n"))
+        .collect();
+        let url = test_server::serve_once("text/event-stream", body).await;
+        let recording = ThisThreadRecording::install();
+        let (mut handler, _rx) = new_handler();
+
+        chat_completions_streaming(
+            test_server::client().post(url),
+            &mut handler,
+            &Model::new("cohere-test", "command-test"),
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(recording.events(), detached_pair_with_text("pondering"));
+        let (text, _, thinking, _) = handler.take();
+        assert_eq!(text, "answer");
+        assert!(thinking.is_empty());
+    }
 
     #[test]
     fn native_structured_output_dialect_is_none() {
