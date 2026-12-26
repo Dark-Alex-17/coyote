@@ -88,6 +88,11 @@ fn fits_whole(answer: &str, listing: &str) -> bool {
     answer.chars().count() + separator + listing.chars().count() <= PEER_CONTENT_MAX_CHARS
 }
 
+/// `answer` cut to fit a reply's content, for a reply that carries no files.
+pub(crate) fn capped_answer(answer: &str) -> String {
+    content(answer, "")
+}
+
 /// `answer`, cut to the room `listing` leaves, then `listing`.
 fn content(answer: &str, listing: &str) -> String {
     if listing.is_empty() {
