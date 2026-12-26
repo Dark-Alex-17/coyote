@@ -386,7 +386,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     /// Ticks every second until `stop` resolves. A tick runs to its end once started;
-    /// the input fetches still running are aborted at the stop.
+    /// the input fetches still running are aborted at the stop. Late publishes are not
+    /// awaited there: their gate is cancelled, so they write nothing.
     pub(crate) async fn run(mut self, stop: impl Future<Output = ()>) {
         let mut ticks = tokio::time::interval(TICK_EVERY);
         ticks.set_missed_tick_behavior(MissedTickBehavior::Delay);

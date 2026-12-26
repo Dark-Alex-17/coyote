@@ -40,7 +40,8 @@ static SEQ: AtomicUsize = AtomicUsize::new(0);
 
 /// Config, home and temp dirs under one short root, so the runs daemon's socket path
 /// stays within the platform's limit. Stops the runs daemon the worker started, then
-/// removes the root, on drop.
+/// removes the root, on drop. The worker and REPLs using a node are declared after it,
+/// so they drop, and are waited for, first.
 struct Node {
     root: PathBuf,
 }
@@ -114,7 +115,15 @@ impl Drop for Node {
             while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
                 thread::sleep(Duration::from_millis(50));
             }
+            // SAFETY: as above.
+            if unsafe { libc::kill(pid, 0) } == 0 {
+                // SAFETY: as above.
+                unsafe { libc::kill(pid, libc::SIGKILL) };
+            }
         }
+        let _ = fs::remove_dir_all(&self.root);
+        // A run's wrapper can still write its record back as the daemon's children go.
+        thread::sleep(Duration::from_millis(500));
         let _ = fs::remove_dir_all(&self.root);
     }
 }
@@ -366,6 +375,53 @@ fn listed_runs(worker: &Node) -> serde_json::Value {
     }
 }
 
+/// A script that stands in for the run's child under `COYOTE_RUNS_CHILD_EXE`: it writes
+/// its argv, one argument a line, to the returned file and then holds until the node's
+/// root is gone.
+fn held_child(node: &Node) -> (PathBuf, PathBuf) {
+    use std::os::unix::fs::PermissionsExt;
+
+    let (script, argv) = (node.root.join("child.sh"), node.root.join("argv"));
+    fs::write(
+        &script,
+        format!(
+            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}.tmp' && mv '{argv}.tmp' '{argv}'\nwhile [ -d '{root}' ]; do sleep 0.1; done\n",
+            argv = argv.display(),
+            root = node.root.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+    (script, argv)
+}
+
+/// Waits up to `WAIT` for the held child to write its argv to `path`.
+fn recorded_argv(path: &Path) -> Vec<String> {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        if let Ok(text) = fs::read_to_string(path) {
+            return text.lines().map(str::to_string).collect();
+        }
+        assert!(Instant::now() < deadline, "the run's child never started");
+        thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// The id in the first column of the one row of a `.mesh task list` table whose state
+/// is `accepted`.
+fn accepted_task_id(listed: &str) -> String {
+    let row = listed
+        .lines()
+        .find(|line| line.contains(" accepted "))
+        .unwrap_or_else(|| panic!("no accepted task: {listed}"));
+    let id = row
+        .split(|c: char| !(c.is_ascii_alphanumeric() || "_.-".contains(c)))
+        .find(|cell| !cell.is_empty())
+        .unwrap();
+    assert!(id.len() >= 8, "no task id in {row:?}");
+    id.to_string()
+}
+
 #[test]
 fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
     let Some(relay) = RnsdRelay::start("worker-task") else {
@@ -393,7 +449,8 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
             "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
         )),
     ));
-    let mut running = Worker::spawn(&mut worker.command());
+    let (child, argv_file) = held_child(&worker);
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child));
     let (worker_destination, worker_identity) = running.hashes();
 
     sender.write_trust(&trust_list(&worker_identity, None));
@@ -417,7 +474,8 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         thread::sleep(Duration::from_secs(1));
     }
     // The footer names every state, so only the state column's cell counts.
-    command_until(&mut session, ".mesh task list", " accepted ");
+    let listed = command_until(&mut session, ".mesh task list", " accepted ");
+    let task_id = accepted_task_id(&listed);
 
     let report = listed_runs(&worker);
     let group = format!("work-{}", &sender_identity[..8]);
@@ -427,6 +485,10 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         "no run in {group}: {report}"
     );
     assert!(!report.to_string().contains(TASK_TEXT), "{report}");
+    assert!(!group.contains(&task_id), "{group}");
+    for run in runs {
+        assert!(!run["label"].to_string().contains(&task_id), "{report}");
+    }
     let plain = worker
         .command()
         .args(["runs", "list", "--all"])
@@ -436,10 +498,19 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         .unwrap();
     let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
     assert!(plain.contains(&group), "{plain}");
+    let started = recorded_argv(&argv_file);
+    let recorded = run_argv(&worker);
+    assert!(started.ends_with(&recorded), "{started:?} vs {recorded:?}");
+    let task_flag = recorded.iter().position(|arg| arg == "--worker-task");
+    assert_eq!(
+        task_flag.and_then(|at| recorded.get(at + 1)),
+        Some(&task_id),
+        "{recorded:?}"
+    );
     assert!(!plain.contains(TASK_TEXT), "{plain}");
-    let argv = run_argv(&worker);
-    assert!(!argv.is_empty());
-    assert!(!argv.iter().any(|arg| arg.contains(TASK_TEXT)), "{argv:?}");
+    for argv in [&started, &recorded] {
+        assert!(!argv.iter().any(|arg| arg.contains(TASK_TEXT)), "{argv:?}");
+    }
 
     exit_repl(&mut session);
     let (code, seen) = running.terminate();
@@ -457,4 +528,82 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         .unwrap()
         .try_lock()
         .expect("the stopped worker left its lock free");
+}
+
+#[test]
+fn a_task_to_a_repl_session_is_refused_even_with_a_work_grant() {
+    let Some(relay) = RnsdRelay::start("repl-task") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let sender = Node::new("rs");
+    let sender_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &sender_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&sender_log);
+    exit_repl(&mut minting);
+
+    let target = Node::new("rt");
+    let target_log = target.root.join("identity.log");
+    let target_dest_log = target.root.join("destination.log");
+    // A worker block in the REPL's config grants nothing: only `--worker` takes work.
+    target.write_config(&format!(
+        "save_session: false\n\
+         hooks:\n\
+         \x20 mesh.started:\n\
+         \x20   - name: mark\n\
+         \x20     command: 'echo \"$COYOTE_MESH_DESTINATION\" > \"{}\"; echo \"$COYOTE_MESH_IDENTITY\" > \"{}\"'\n\
+         mesh:\n\
+         \x20 enabled: true\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+        target_dest_log.display(),
+        target_log.display(),
+        relay.port
+    ));
+    target.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
+        )),
+    ));
+    let mut target_session = sender_repl(&target);
+    let target_identity = hash_in(&target_log);
+    let target_destination = hash_in(&target_dest_log);
+
+    sender.write_trust(&trust_list(&target_identity, None));
+    let mut session = sender_repl(&sender);
+    // The card is fetched first, so the refusal below is about what it lists, not
+    // about having no card.
+    let status = command_until(
+        &mut session,
+        &format!(".mesh people status {target_destination}"),
+        "caps:",
+    );
+    let caps = status
+        .lines()
+        .find(|line| line.trim_start().starts_with("caps:"))
+        .unwrap();
+    assert!(
+        !caps.contains("work"),
+        "a REPL session offers work: {status}"
+    );
+    let sent = command(
+        &mut session,
+        &format!(".mesh task send {target_destination} \"{TASK_TEXT}\" --profile open --yes"),
+    );
+    assert!(
+        !sent.contains("`.mesh task list` follows it"),
+        "a REPL session took the task: {sent}"
+    );
+    assert!(sent.contains("nothing was sent"), "{sent}");
+    let listed = command(&mut session, ".mesh task list");
+    assert!(!listed.contains(" accepted "), "{listed}");
+    let records = target.dirs().cache.join("runs").join("records");
+    let runs = fs::read_dir(&records).map(|dir| dir.count()).unwrap_or(0);
+    assert_eq!(runs, 0, "the REPL target queued a run under {records:?}");
+
+    exit_repl(&mut session);
+    exit_repl(&mut target_session);
 }

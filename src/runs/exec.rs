@@ -24,7 +24,7 @@ const RUN_CHILD_FLAG: &str = "--runs-child-of";
 /// Replaces the run child's executable in debug builds, so a test can run
 /// a script in its place.
 #[cfg(debug_assertions)]
-const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
+pub(crate) const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
 /// How long the output of an exited child may still arrive, for a process
 /// it left behind holding the pipes.
 const OUTPUT_SETTLE: Duration = Duration::from_secs(1);

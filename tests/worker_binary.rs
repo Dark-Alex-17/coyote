@@ -351,6 +351,22 @@ mod sbx {
     }
 
     #[test]
+    fn a_sandboxed_profile_with_an_unreadable_sbx_version_refuses() {
+        let sandbox = Sandbox::new("garbled-sbx");
+        sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
+        let path = path_with(&sandbox, Some("sbx version garbled"));
+
+        let (output, stderr) = refused(sandbox.worker(&[]).env("PATH", path));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(
+            stderr.contains("printed no version Coyote can read"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("needs a current sbx"), "{stderr}");
+    }
+
+    #[test]
     fn sigterm_during_a_stalled_sbx_check_stops_the_worker_before_its_node() {
         let sandbox = Sandbox::new("stalled-sbx");
         sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
@@ -666,6 +682,44 @@ mod signals {
             fs::canonicalize(&cwd).unwrap(),
             fs::canonicalize(&work_root).unwrap()
         );
+    }
+
+    #[test]
+    fn a_missing_configured_work_root_is_created_owner_only_and_worked_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = Sandbox::new("cwd-configured");
+        let work_root = sandbox.root.join("srv").join("jobs");
+        assert!(!work_root.exists());
+        sandbox.write_config(
+            silent_relay(),
+            &format!("{{enabled: true, work_root: '{}'}}", work_root.display()),
+        );
+        let running = Running::spawn(&mut sandbox.worker(&[]));
+
+        let cwd = cwd_of(running.child.id());
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap(),
+            fs::canonicalize(&work_root).unwrap()
+        );
+        let mode = fs::metadata(&work_root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "work_root mode {mode:o}");
+    }
+
+    #[test]
+    fn sigint_leaves_the_lock_free_for_the_next_worker() {
+        let sandbox = Sandbox::new("lock-sigint");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let first = Running::spawn(&mut sandbox.worker(&[]));
+        let (status, seen, _) = first.stop(libc::SIGINT);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+
+        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let (status, seen, _) = again.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
 
     #[test]

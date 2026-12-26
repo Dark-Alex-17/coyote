@@ -95,7 +95,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         },
     )
     .await?;
-    let scheduler = Scheduler::new(SchedulerSetup {
+    let built = Scheduler::new(SchedulerSetup {
         index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
         work_root,
         cache_dir,
@@ -111,8 +111,17 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         worker,
         fetch: config.mesh.fetch.clone(),
         publish_timeout: WORK_PUBLISH_TIMEOUT,
-    })
-    .map_err(queue_refusal)?;
+    });
+    let scheduler = match built {
+        Ok(scheduler) => scheduler,
+        Err(unreadable) => {
+            drop(runtime);
+            if let Err(error) = stop_node(slot).await {
+                warn!("{error:#}");
+            }
+            return Err(queue_refusal(unreadable));
+        }
+    };
     eprintln!(
         "Worker node up as {} (identity {}); {STOP_HINT}.",
         runtime.current_destination_hash(),
@@ -270,6 +279,10 @@ async fn serve_until<F: Future<Output = ()>>(
         );
     }
     drop(scheduler);
+    stop_node(slot).await
+}
+
+async fn stop_node(slot: &MeshSlot) -> Result<()> {
     match tokio::time::timeout(STOP_BUDGET, slot.stop()).await {
         Ok(stopped) => stopped.map(drop),
         Err(_) => bail!(
@@ -694,6 +707,16 @@ mod tests {
             .expect("the stop finishes within its budget")
             .unwrap()
             .unwrap();
+        assert!(slot.get().is_none());
+        relay.abort();
+    }
+
+    #[tokio::test]
+    async fn stopping_the_node_empties_the_slot() {
+        let (slot, _tmp, relay) = started_slot("worker-stop-node").await;
+
+        stop_node(&slot).await.unwrap();
+
         assert!(slot.get().is_none());
         relay.abort();
     }

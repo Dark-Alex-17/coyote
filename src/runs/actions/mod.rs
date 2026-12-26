@@ -351,7 +351,11 @@ async fn queue_run(
     let captured = captured_for(request.env_base).await?;
     let locators = match request.env_base {
         EnvBase::Submitter => BTreeMap::new(),
-        EnvBase::Empty => paths.locator_envs()?,
+        EnvBase::Empty => {
+            let mut locators = paths.locator_envs()?;
+            locators.extend(child_exe_stand_in());
+            locators
+        }
     };
     let (mut engine, _autostart) = Engine::connect_or_start_locked(paths).await?;
     let snapshot = engine.snapshot().await?;
@@ -427,6 +431,17 @@ async fn captured_for(env_base: EnvBase) -> Result<CapturedEnv> {
         EnvBase::Submitter => capture_env(&Config::load_with_interpolation(true, true).await?),
         EnvBase::Empty => CapturedEnv::default(),
     })
+}
+
+/// The run child's stand-in, in a debug build. The wrapper reads it from its own
+/// env, which a run on an empty base gets only from here; the child's env leaves
+/// it out.
+fn child_exe_stand_in() -> Option<(String, String)> {
+    #[cfg(debug_assertions)]
+    if let Ok(exe) = std::env::var(super::exec::CHILD_EXE_ENV) {
+        return Some((super::exec::CHILD_EXE_ENV.to_string(), exe));
+    }
+    None
 }
 
 /// A literal value wins over a captured one of the same name. The cache dir
