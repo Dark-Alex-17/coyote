@@ -32,6 +32,17 @@ pub(crate) struct TaskRecord {
     /// field existed has none.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     reply_claimed_at: Option<u64>,
+    /// The session the task was accepted into, kept past `Accepted` so the states after
+    /// it can still name it. A queue file written before this field existed has none.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "opt_session_flag"
+    )]
+    session: Option<SessionFlag>,
+    /// When the run started, kept past `Running` for the same reason.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    started_at: Option<u64>,
 }
 
 impl TaskRecord {
@@ -55,11 +66,29 @@ impl TaskRecord {
             state: TaskState::Admitted {},
             usage: None,
             reply_claimed_at: None,
+            session: None,
+            started_at: None,
         }
     }
 
     pub(crate) fn state(&self) -> &TaskState {
         &self.state
+    }
+
+    /// Whether the task has not ended yet: queued, running or stopping.
+    pub(crate) fn is_open(&self) -> bool {
+        !matches!(
+            self.state,
+            TaskState::Terminal { .. } | TaskState::Tombstone { .. }
+        )
+    }
+
+    pub(crate) fn session(&self) -> Option<SessionFlag> {
+        self.session
+    }
+
+    pub(crate) fn started_at(&self) -> Option<u64> {
+        self.started_at
     }
 
     /// The reply a restart still owes: `Some` only for `Terminal` with `sent: false`, under
@@ -103,8 +132,21 @@ impl TaskRecord {
     pub(crate) fn apply(&mut self, event: TaskEvent) -> Result<Transition, IllegalTransition> {
         use TaskEvent as E;
         use TaskState as S;
+        let (mut session, mut run_started) = (self.session, self.started_at);
         let to = match (&self.state, event) {
-            (S::Admitted {}, E::Accept { session, position }) => S::Accepted { session, position },
+            (
+                S::Admitted {},
+                E::Accept {
+                    session: flag,
+                    position,
+                },
+            ) => {
+                session = Some(flag);
+                S::Accepted {
+                    session: flag,
+                    position,
+                }
+            }
             (S::Admitted {} | S::Accepted { .. }, E::Cancel { .. }) => S::Terminal {
                 reply: FailureReason::Cancelled.into(),
                 sent: false,
@@ -119,6 +161,7 @@ impl TaskRecord {
             ) => S::Terminal { reply, sent: false },
             (S::Accepted { .. }, E::Submit { run_id }) => S::Submitted { run_id },
             (&S::Submitted { run_id }, E::Start { started_at }) => {
+                run_started = Some(started_at);
                 S::Running { run_id, started_at }
             }
             (&S::Submitted { run_id } | &S::Running { run_id, .. }, E::Cancel { deadline }) => {
@@ -144,6 +187,8 @@ impl TaskRecord {
             _ => None,
         };
         let from = std::mem::replace(&mut self.state, to.clone());
+        self.session = session;
+        self.started_at = run_started;
         Ok(Transition { from, to, reply })
     }
 }
@@ -257,17 +302,33 @@ impl TaskEvent {
 /// What `TaskRecord::apply` changed. `reply` is `Some` exactly when the task entered
 /// `Terminal` from another state.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no observer reads transitions until the worker runs"
-    )
-)]
 pub(crate) struct Transition {
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "no observer reads the state a task left yet")
+    )]
     pub from: TaskState,
     pub to: TaskState,
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "no observer sends the terminal reply it is handed yet"
+        )
+    )]
     pub reply: Option<TerminalReply>,
+}
+
+impl Transition {
+    /// A task entering the queue. Admission is not an `apply`, so this is the one
+    /// transition from and to `Admitted`.
+    pub(crate) fn admitted() -> Self {
+        Self {
+            from: TaskState::Admitted {},
+            to: TaskState::Admitted {},
+            reply: None,
+        }
+    }
 }
 
 /// An event the task's state does not take; the record is unchanged.
@@ -292,10 +353,6 @@ impl std::error::Error for IllegalTransition {}
 
 /// What happened to a task, as observers are told it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "no observer reports work events yet")
-)]
 pub(crate) enum WorkEvent {
     /// `TaskRecord::admit`, not `apply`, puts a task here.
     Admitted,
@@ -549,6 +606,27 @@ mod session_flag {
             SessionFlag::as_str,
             "session",
         )
+    }
+}
+
+mod opt_session_flag {
+    use super::*;
+    use serde::Serializer;
+
+    pub(super) fn serialize<S: Serializer>(
+        session: &Option<SessionFlag>,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        match session {
+            Some(session) => session_flag::serialize(session, serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<Option<SessionFlag>, D::Error> {
+        session_flag::deserialize(deserializer).map(Some)
     }
 }
 
@@ -1160,5 +1238,43 @@ mod tests {
                 .is_none(),
             "a record never claimed is written as before"
         );
+    }
+
+    #[test]
+    fn the_session_and_start_survive_cancelling_and_terminal_and_reload() {
+        let mut task = record();
+        for event in [
+            TaskEvent::Accept {
+                session: SessionFlag::Resumed,
+                position: None,
+            },
+            TaskEvent::Submit { run_id: 3 },
+            TaskEvent::Start { started_at: 10 },
+            TaskEvent::Cancel { deadline: 40 },
+        ] {
+            task.apply(event).unwrap();
+        }
+        assert_eq!(task.session(), Some(SessionFlag::Resumed));
+        assert_eq!(task.started_at(), Some(10));
+
+        task.apply(TaskEvent::Finish(cancelled())).unwrap();
+        assert!(!task.is_open());
+        let value = serde_json::to_value(&task).unwrap();
+        assert_eq!(value["session"], json!("resumed"));
+        assert_eq!(value["started_at"], json!(10));
+        let read: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(read.session(), Some(SessionFlag::Resumed));
+        assert_eq!(read.started_at(), Some(10));
+    }
+
+    #[test]
+    fn a_record_without_session_or_start_still_reads() {
+        let value = serde_json::to_value(record()).unwrap();
+        assert!(value.get("session").is_none(), "{value}");
+        assert!(value.get("started_at").is_none(), "{value}");
+        let read: TaskRecord = serde_json::from_value(value).unwrap();
+        assert_eq!(read.session(), None);
+        assert_eq!(read.started_at(), None);
+        assert!(read.is_open());
     }
 }

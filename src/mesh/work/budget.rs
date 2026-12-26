@@ -7,7 +7,7 @@ use crate::mesh::limits::RefusalReason;
 use crate::mesh::work::constants::{WORK_RETRY_AFTER_CAPACITY, WORK_WINDOW_SECS};
 use crate::mesh::work::grant::{BudgetOverrides, UsdAmount};
 use crate::mesh::work::queue::QueueSnapshot;
-use crate::mesh::work::task::{TaskRecord, TaskState, TaskUsage, TerminalOutcome};
+use crate::mesh::work::task::{TaskRecord, TaskUsage, TerminalOutcome};
 
 /// The node's work limits, 0 being unlimited for each. A grant's overrides replace every
 /// limit but `queue_max`, which bounds the whole node.
@@ -67,29 +67,16 @@ impl WorkBudget {
             retry_after: WORK_RETRY_AFTER_CAPACITY,
         };
         let records = snapshot.records();
-        if reached(
-            records.iter().filter(|r| is_queued(r)).count(),
-            self.queue_max,
-        ) {
+        if reached(snapshot.depth(), self.queue_max) {
             return Err(queue_full);
         }
         let own: Vec<&TaskRecord> = records.iter().filter(|r| r.requester == identity).collect();
         let max_queued = overrides.max_queued.unwrap_or(self.max_queued_per_identity);
-        if reached(own.iter().filter(|r| is_queued(r)).count(), max_queued) {
+        if reached(own.iter().filter(|r| r.is_open()).count(), max_queued) {
             return Err(queue_full);
         }
 
-        // A usage stamped in the future counts as stamped now, so a skewed clock can only
-        // shorten the wait, never hide the usage.
-        let window: Vec<TaskUsage> = own
-            .iter()
-            .filter_map(|r| r.usage())
-            .map(|usage| TaskUsage {
-                at: usage.at.min(now),
-                ..usage
-            })
-            .filter(|usage| now - usage.at < WORK_WINDOW_SECS)
-            .collect();
+        let window = window_usage(own.into_iter(), now);
         let Some(oldest) = window.iter().map(|usage| usage.at).min() else {
             return Ok(());
         };
@@ -98,9 +85,7 @@ impl WorkBudget {
         let max_tokens = overrides
             .max_tokens_per_day
             .unwrap_or(self.max_tokens_per_day);
-        let tokens = window
-            .iter()
-            .fold(0u64, |sum, usage| sum.saturating_add(usage.tokens));
+        let tokens = token_sum(&window);
         if max_tokens > 0 && tokens >= max_tokens {
             return Err(Exhausted {
                 reason: RefusalReason::TokenCeiling,
@@ -122,12 +107,32 @@ impl WorkBudget {
     }
 }
 
-/// Queued includes running: every task that has not yet ended.
-fn is_queued(record: &TaskRecord) -> bool {
-    !matches!(
-        record.state(),
-        TaskState::Terminal { .. } | TaskState::Tombstone { .. }
-    )
+/// The tokens `identity` spent over the work window ending `now`, as the token ceiling
+/// counts them.
+pub(crate) fn tokens_in_window(records: &[TaskRecord], identity: &str, now: u64) -> u64 {
+    token_sum(&window_usage(
+        records.iter().filter(|r| r.requester == identity),
+        now,
+    ))
+}
+
+/// A usage stamped in the future counts as stamped now, so a skewed clock can only
+/// shorten the wait, never hide the usage.
+fn window_usage<'a>(records: impl Iterator<Item = &'a TaskRecord>, now: u64) -> Vec<TaskUsage> {
+    records
+        .filter_map(TaskRecord::usage)
+        .map(|usage| TaskUsage {
+            at: usage.at.min(now),
+            ..usage
+        })
+        .filter(|usage| now - usage.at < WORK_WINDOW_SECS)
+        .collect()
+}
+
+fn token_sum(window: &[TaskUsage]) -> u64 {
+    window
+        .iter()
+        .fold(0u64, |sum, usage| sum.saturating_add(usage.tokens))
 }
 
 fn reached(count: usize, limit: u32) -> bool {
@@ -692,6 +697,31 @@ mod tests {
             })
         );
         assert_eq!(intake(&tokens_at(2_000), &snapshot), Ok(()));
+    }
+
+    #[test]
+    fn tokens_in_window_counts_what_the_token_ceiling_counts() {
+        let records = vec![
+            spent(400, 0.0),
+            spent_at(300, 0.0, NOW + 600),
+            spent_at(5_000, 0.0, NOW - WORK_WINDOW_SECS),
+            owned_by(other(), spent(9_000, 0.0)),
+            task(&identity()),
+        ];
+        let counted = tokens_in_window(&records, &identity(), NOW);
+        assert_eq!(counted, 700);
+        let snapshot = QueueSnapshot::new(records);
+        assert!(matches!(
+            tokens_at(counted).check(&identity(), &none(), &snapshot, NOW),
+            Err(Exhausted {
+                reason: RefusalReason::TokenCeiling,
+                ..
+            })
+        ));
+        assert_eq!(
+            tokens_at(counted + 1).check(&identity(), &none(), &snapshot, NOW),
+            Ok(())
+        );
     }
 
     #[test]
