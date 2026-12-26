@@ -1,8 +1,8 @@
 //! Black-box coverage of `.mesh network find`, through the real `coyote` binary in a pty:
 //!
-//! - Help: `.mesh help` lists the `.mesh network` group; `.mesh network` lists the group's
-//!   commands and words ("`.mesh <group>` lists a group's commands and what its words
-//!   mean"); `--help` prints the usage with `--keep` and `--yes`.
+//! - Help: `.mesh help` lists the `.mesh network` group; `.mesh network help` lists the
+//!   group's commands and words; `.mesh network` alone runs find; `--help` prints the usage
+//!   with `--keep` and `--yes`.
 //! - The list: offline, the directory "did not answer", so the list shipped with Coyote is
 //!   used and the text says so, naming the snapshot's date.
 //! - The pick: "How do you want to choose?", then "Pick public entry {n} of up to 3" with
