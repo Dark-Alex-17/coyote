@@ -41,8 +41,8 @@ pub(crate) struct ReviewRecord {
     pub answered_at: String,
 }
 
-/// Who settled a steer, kept apart from `Closer` so the in-process type carries no
-/// on-disk layout.
+/// Who settled a steer, or answered a turn of a remembered envoy thread, kept apart from
+/// `Closer` so the in-process type carries no on-disk layout.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub(crate) enum AnsweredBy {

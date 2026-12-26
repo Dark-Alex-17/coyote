@@ -27839,10 +27839,12 @@ mod tests {
                     EnvoyTurn {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
+                        answered_by: None,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "the build".into(),
+                        answered_by: None,
                     },
                 ],
                 SystemTime::now(),

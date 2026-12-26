@@ -726,10 +726,12 @@ async fn forget_of_an_identity_leaves_no_record_in_any_store() {
                 EnvoyTurn {
                     role: EnvoyRole::User,
                     text: "where were we?".to_string(),
+                    answered_by: None,
                 },
                 EnvoyTurn {
                     role: EnvoyRole::Assistant,
                     text: "the build".to_string(),
+                    answered_by: None,
                 },
             ],
             SystemTime::now(),

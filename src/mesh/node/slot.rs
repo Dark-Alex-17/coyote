@@ -1592,7 +1592,7 @@ impl MeshSlot {
         };
         note_steer_settled(self, record, closed.by(), text, settled);
         self.record_human_reply(record, text, reply_kind, closed.by());
-        self.remember_human_answer(record, &reply.content);
+        self.remember_human_answer(record, &reply.content, closed.by());
         closed.settle();
         Ok(outcome)
     }
@@ -1609,8 +1609,9 @@ impl MeshSlot {
     /// there is it the wire thread; choosing afresh could pick a thread that became held
     /// after the run. No standing is re-checked here: the send that just succeeded was
     /// authorized, and an append that never creates a thread cannot undo a sweep. A record
-    /// that cannot be read or saved is left as it is.
-    pub(super) fn remember_human_answer(&self, record: &InboundRecord, spoken: &str) {
+    /// that cannot be read or saved is left as it is. The turn keeps `by`, so a later run
+    /// is shown whose answer it was.
+    pub(super) fn remember_human_answer(&self, record: &InboundRecord, spoken: &str, by: Closer) {
         let Some(store) = self.envoy_memory() else {
             return;
         };
@@ -1619,10 +1620,7 @@ impl MeshSlot {
         }
         let now = SystemTime::now();
         let thread = store.filed_thread(record, now);
-        let answer = EnvoyTurn {
-            role: EnvoyRole::Assistant,
-            text: spoken.to_string(),
-        };
+        let answer = EnvoyTurn::settled_by(spoken.to_string(), by);
         if let Err(err) = store.append_once(
             &record.peer_identity,
             &record.peer_destination,

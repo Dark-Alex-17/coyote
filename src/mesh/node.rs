@@ -116,8 +116,8 @@ use crate::mesh::card_refusals::card_refusals_path;
 use crate::mesh::decline::{DeclineKind, PeerDecline};
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::envoy_sessions::{
-    EnvoyMemoryError, EnvoyMemorySink, EnvoyRole, EnvoySessions, EnvoyTurn, Forgotten,
-    RememberedOf, UnusedStores,
+    EnvoyMemoryError, EnvoyMemorySink, EnvoySessions, EnvoyTurn, Forgotten, RememberedOf,
+    UnusedStores,
 };
 use crate::mesh::events::{
     BriefUpdateSource, MeshEvent, MeshHookSink, MeshHooks, NodeFacts, Routed, TrustHookObserver,

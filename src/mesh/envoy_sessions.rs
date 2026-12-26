@@ -15,8 +15,10 @@ use crate::config::mesh_config::EnvoyMemoryConfig;
 use crate::mesh::lock::{
     ExistingInstanceLock, InstanceLock, LockFileFailure, LockWaitKind, open_and_lock,
 };
+use crate::mesh::node::Closer;
 use crate::mesh::pending::InboundRecord;
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded, unversioned_refusal, version_refusal};
+use crate::mesh::steering::review::AnsweredBy;
 use crate::mesh::trust::parse_hash;
 use crate::mesh::{
     canonical_hash, mesh_cache_dir, parse_rfc3339, redact_hashes, rfc3339_utc, short,
@@ -167,6 +169,28 @@ pub(crate) struct EnvoySessionFile {
 pub(crate) struct EnvoyTurn {
     pub role: EnvoyRole,
     pub text: String,
+    /// Who answered an assistant turn the envoy relayed rather than wrote: the owner or
+    /// their working model. `None` on the envoy's own turns, on the peer's, and on every
+    /// turn of a record written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub answered_by: Option<AnsweredBy>,
+}
+
+impl EnvoyTurn {
+    /// The words that settled an escalated question, as the assistant turn that answers
+    /// it. Only an answer `by` the owner or their model is marked; the envoy's own last
+    /// words are its own turn like any other.
+    pub(crate) fn settled_by(text: String, by: Closer) -> Self {
+        let answered_by = match by {
+            Closer::Owner | Closer::Model => Some(AnsweredBy::from(by)),
+            Closer::Envoy => None,
+        };
+        Self {
+            role: EnvoyRole::Assistant,
+            text,
+            answered_by,
+        }
+    }
 }
 
 /// Who spoke a turn: the peer (`User`) or this node's envoy (`Assistant`).
@@ -1735,6 +1759,7 @@ mod tests {
         EnvoyTurn {
             role: EnvoyRole::User,
             text: text.to_string(),
+            answered_by: None,
         }
     }
 
@@ -1742,6 +1767,7 @@ mod tests {
         EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: text.to_string(),
+            answered_by: None,
         }
     }
 
@@ -1799,6 +1825,31 @@ mod tests {
         assert!(!yaml.contains("system"), "{yaml}");
         assert!(yaml.contains("role: user\n"), "{yaml}");
         assert!(yaml.contains("role: assistant\n"), "{yaml}");
+    }
+
+    /// Who answered a turn is written only when the owner or their model did, so a
+    /// record of the envoy's own turns is laid out as before, and a turn written before
+    /// the field existed loads unmarked.
+    #[test]
+    fn who_answered_a_turn_is_kept_only_when_the_envoy_relayed_it() {
+        let turns = vec![
+            user("can we ship?"),
+            assistant("asking"),
+            EnvoyTurn::settled_by("yes".to_string(), Closer::Owner),
+            EnvoyTurn::settled_by("still yes".to_string(), Closer::Model),
+            EnvoyTurn::settled_by("done".to_string(), Closer::Envoy),
+        ];
+
+        let yaml = serde_yaml::to_string(&turns).unwrap();
+        let back: Vec<EnvoyTurn> = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(back, turns);
+        assert_eq!(yaml.matches("answered_by").count(), 2, "{yaml}");
+        assert!(yaml.contains("answered_by: owner\n"), "{yaml}");
+        assert!(yaml.contains("answered_by: model\n"), "{yaml}");
+        assert_eq!(turns[4], assistant("done"));
+        let old: EnvoyTurn = serde_yaml::from_str("role: assistant\ntext: yes\n").unwrap();
+        assert_eq!(old, assistant("yes"));
     }
 
     #[test]
