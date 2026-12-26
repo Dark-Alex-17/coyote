@@ -370,7 +370,7 @@ pub(super) fn split_tokens(rest: &str) -> Vec<String> {
 }
 
 /// `<N>d`, `<N>h` or `<N>m` (minutes), N a whole number above zero.
-fn parse_duration_text(text: &str) -> Result<Duration> {
+pub(crate) fn parse_duration_text(text: &str) -> Result<Duration> {
     let teaching = || {
         anyhow!(
             "'{text}' is not a duration: use a whole number of days, hours or minutes, such as 30d, 12h or 90m."

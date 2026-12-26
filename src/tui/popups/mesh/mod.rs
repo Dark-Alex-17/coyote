@@ -3,6 +3,7 @@
 
 mod actions;
 mod dialogs;
+mod filters;
 #[cfg(test)]
 mod fixtures;
 mod glyphs;
@@ -219,6 +220,8 @@ pub(crate) struct State {
     pending: Option<PopupFocus>,
     tree: Tree,
     folds: HashSet<RowKey>,
+    /// Which of the shown tab's filters the list shows, by index.
+    filter: usize,
     /// The tabs shown so far, whose first folds are in `folds` already.
     shown_tabs: HashSet<Tab>,
     /// Drawing takes `&self` and the hub keeps its selection as it draws.
@@ -269,6 +272,7 @@ impl State {
             pending: None,
             tree: Tree::default(),
             folds: HashSet::new(),
+            filter: 0,
             shown_tabs: HashSet::new(),
             hub: Box::new(RefCell::new(hub)),
             pane: Box::default(),
@@ -418,6 +422,7 @@ impl State {
             },
             PopupKey::Act('v') if self.tab.other_view() != self.tab => {
                 self.tab = self.tab.other_view();
+                self.filter = 0;
                 self.hub.get_mut().set_detail_open(false);
                 *self.pane.get_mut() = None;
                 self.rebuild();
@@ -427,6 +432,10 @@ impl State {
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
             }),
+            PopupKey::Act(c) if self.picks_filter(c) => {
+                self.show_filter(c, cx);
+                PopupOutcome::None
+            }
             PopupKey::Act(c) => self.fire(c, cx),
             key => self.list_key(key, cx),
         }
@@ -532,7 +541,7 @@ impl State {
         };
         let views = self.tab.views();
         let heading = self.spec().header;
-        let headed = views.is_some() || heading.is_some();
+        let headed = views.is_some() || heading.is_some() || !self.filters().is_empty();
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
@@ -583,7 +592,7 @@ impl State {
             match (views, heading) {
                 (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
                 (None, Some(heading)) => draw_heading(header, buf, heading, theme),
-                (None, None) => {}
+                (None, None) => self.draw_filters(header, drawn.body.bottom(), buf, theme),
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
@@ -681,7 +690,9 @@ impl State {
         let list_columns = self.spec().list_columns;
         self.hub.get_mut().set_list_columns(list_columns);
         if let Some(data) = &self.view {
-            self.tree = tree::build(&data.view, self.spec(), data.read_at);
+            self.tree = self
+                .filtered_tree(data)
+                .unwrap_or_else(|| tree::build(&data.view, self.spec(), data.read_at));
             if self.shown_tabs.insert(self.tab) {
                 self.folds.extend(self.spec().folded.iter().cloned());
             }
@@ -691,6 +702,7 @@ impl State {
     fn switch_tab(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
         if self.tabs.on_key(key) {
             self.tab = STRIP[self.tabs.active()].1;
+            self.filter = 0;
             self.menu = false;
             self.hub.get_mut().set_detail_open(false);
             *self.pane.get_mut() = None;
@@ -894,6 +906,7 @@ impl State {
             return PopupOutcome::None;
         };
         let kind = open.kind;
+        let row = open.row.as_deref().cloned();
         let answer = match &mut open.body {
             Body::Choice(dialog) => match dialog.on_key(key) {
                 Some(DialogAnswer::Chose(i)) => Answer::Chose(i),
@@ -902,7 +915,7 @@ impl State {
                     let highlighted = dialog.highlighted();
                     return match key {
                         PopupKey::Act('c') if self.asked.is_none() => {
-                            self.answered(kind, Answer::Command(highlighted), cx)
+                            self.answered(kind, row, Answer::Command(highlighted), cx)
                         }
                         PopupKey::Act(c) => self.fire(c, cx),
                         _ => PopupOutcome::None,
@@ -950,14 +963,21 @@ impl State {
                 }
                 outcome
             }
-            (answer, _) => self.answered(open.kind, answer, cx),
+            (answer, _) => self.answered(open.kind, open.row.map(|row| *row), answer, cx),
         }
     }
 
     /// What the dialog `kind` makes of `answer`: the outcome to hand on,
-    /// the dialog it opens next and the one it sets aside under that.
-    fn answered(&mut self, kind: Modal, answer: Answer, cx: &PopupCx) -> PopupOutcome {
-        let key = self.selected_key();
+    /// the dialog it opens next and the one it sets aside under that. It
+    /// acts on `row`, else on the highlighted row.
+    fn answered(
+        &mut self,
+        kind: Modal,
+        row: Option<RowKey>,
+        answer: Answer,
+        cx: &PopupCx,
+    ) -> PopupOutcome {
+        let key = row.or_else(|| self.selected_key());
         let aside = self.under.take();
         let Some(data) = &self.view else {
             return PopupOutcome::None;
@@ -1912,6 +1932,7 @@ mod tests {
                 kind: Modal::Confirm,
                 body: Body::Typed(Box::new(confirm)),
                 on_yes: Some(PopupOutcome::Leave(".mesh off".to_string())),
+                row: None,
             },
             &CX,
         );
@@ -2164,6 +2185,7 @@ mod tests {
                         | Tab::Downloaded
                         | Tab::Shares
                         | Tab::Me
+                        | Tab::Requests
                 ),
                 "{tab:?}"
             );

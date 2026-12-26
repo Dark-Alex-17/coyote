@@ -9,7 +9,7 @@ pub(super) const LIST_REFUSAL_TAIL: &str = "No listing is asked of a session you
 pub(super) const BROAD_MATCH_LIMIT: usize = 100;
 /// The longest one-off grant `.mesh files grant --for` writes; anything longer is a standing
 /// allow rule, which `.mesh files list` lists and `.mesh files unshare` takes back.
-const GRANT_FOR_MAX: Duration = Duration::from_secs(30 * 24 * 60 * 60);
+pub(crate) const GRANT_FOR_MAX: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 
 /// The rule a request to a session you do not trust is refused by, naming the command
 /// that trusts it. A blocked user outranks a trust record for their session, so they have

@@ -31,6 +31,8 @@ const WIDE_WIDTH: u16 = 78;
 const CHROME: u16 = 4;
 /// Where an option's detail starts, under its label past the number.
 const DETAIL_INDENT: &str = "    ";
+/// The rows the highlighted option's note takes: a rule and the note.
+const OPTION_NOTE_ROWS: usize = 2;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct DialogOption {
@@ -93,6 +95,13 @@ struct Menu {
     details: Vec<Option<String>>,
     /// Faded words after the options.
     note: Vec<String>,
+    /// Words at the right end of each option's row that has them.
+    asides: Vec<Option<String>>,
+    /// The line under a rule after the options while each option that has
+    /// one is highlighted: faded words, then words in the accent.
+    option_notes: Vec<Option<(String, String)>>,
+    /// Framed as any other dialog even with a dangerous option.
+    plain_frame: bool,
 }
 
 impl Dialog {
@@ -153,6 +162,38 @@ impl Dialog {
         self
     }
 
+    /// Faded words at the right end of the option at `index`'s row, such as
+    /// the flags it adds to a command; only a menu shows them.
+    pub(crate) fn aside(mut self, index: usize, aside: impl Into<String>) -> Self {
+        if let Some(slot) = self.drawn_as_menu().asides.get_mut(index) {
+            *slot = Some(aside.into());
+        }
+        self
+    }
+
+    /// A line under a dashed rule after the options, shown while the option
+    /// at `index` is highlighted: `lead` faded, then `text` in the accent,
+    /// such as the command line the option stands for. Only a menu shows
+    /// it, and only with room left once every option is shown.
+    pub(crate) fn option_note(
+        mut self,
+        index: usize,
+        lead: impl Into<String>,
+        text: impl Into<String>,
+    ) -> Self {
+        if let Some(slot) = self.drawn_as_menu().option_notes.get_mut(index) {
+            *slot = Some((lead.into(), text.into()));
+        }
+        self
+    }
+
+    /// The menu framed as any other dialog, its dangerous options still in
+    /// the error colour: for a menu where danger is one choice among many.
+    pub(crate) fn plain_frame(mut self) -> Self {
+        self.drawn_as_menu().plain_frame = true;
+        self
+    }
+
     fn drawn_as_menu(&mut self) -> &mut Menu {
         let options = self.options.len();
         debug_assert!(options <= 9, "a menu's options are keyed by one digit each");
@@ -160,6 +201,9 @@ impl Dialog {
             Box::new(Menu {
                 details: vec![None; options],
                 note: Vec::new(),
+                asides: vec![None; options],
+                option_notes: vec![None; options],
+                plain_frame: false,
             })
         })
     }
@@ -199,7 +243,21 @@ impl Dialog {
     }
 
     fn danger(&self) -> bool {
-        self.options.iter().any(|option| option.danger)
+        let plain = self.menu.as_ref().is_some_and(|menu| menu.plain_frame);
+        !plain && self.options.iter().any(|option| option.danger)
+    }
+
+    /// The note of the highlighted option, when it has one.
+    fn highlighted_note(&self) -> Option<(&str, &str)> {
+        let menu = self.menu.as_ref()?;
+        let (lead, text) = menu.option_notes.get(self.selected)?.as_ref()?;
+        Some((lead, text))
+    }
+
+    fn has_option_notes(&self) -> bool {
+        self.menu
+            .as_ref()
+            .is_some_and(|menu| menu.option_notes.iter().any(Option::is_some))
     }
 
     /// The body and any preview section `width` columns wide, then a row
@@ -454,6 +512,10 @@ impl Widget for DialogView<'_> {
             danger: dialog.danger(),
             width,
             menu: dialog.menu.is_some(),
+            options: &dialog.options,
+            asides: dialog.menu.as_ref().map_or(&[], |menu| &menu.asides),
+            option_notes: dialog.has_option_notes(),
+            option_note: dialog.highlighted_note(),
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             dialog.rows(width, height)
@@ -476,6 +538,10 @@ impl Widget for TypedConfirmView<'_> {
             danger: true,
             width: WIDE_WIDTH,
             menu: false,
+            options: &[],
+            asides: &[],
+            option_notes: false,
+            option_note: None,
         };
         render_frame(upper, buf, self.theme, &framing, |width, height| {
             confirm.rows(width, height)
@@ -490,10 +556,29 @@ struct Framing<'a> {
     width: u16,
     /// No blank rows inside the border, and the options numbered.
     menu: bool,
+    /// The options the rows show, which `asides` follows index for index.
+    options: &'a [DialogOption],
+    asides: &'a [Option<String>],
+    /// Whether any option has a note, which keeps the note's rows under
+    /// the options whichever is highlighted, so the box keeps its height.
+    option_notes: bool,
+    /// Drawn under a rule after the rows when there is room for it.
+    option_note: Option<(&'a str, &'a str)>,
+}
+
+impl Framing<'_> {
+    fn aside(&self, option: &DialogOption) -> Option<&str> {
+        let index = self
+            .options
+            .iter()
+            .position(|shown| std::ptr::eq(shown, option))?;
+        self.asides.get(index)?.as_deref()
+    }
 }
 
 /// Centres a box at most `framing.width` wide in `upper` and draws the
-/// rows `rows` lays out for the text width and the rows that fit.
+/// rows `rows` lays out for the text width and the rows that fit, then the
+/// option note while every option still fits above it.
 fn render_frame<'a>(
     upper: Rect,
     buf: &mut Buffer,
@@ -509,8 +594,11 @@ fn render_frame<'a>(
         return;
     }
     let text_width = width - CHROME;
-    let rows = rows(text_width, usize::from(room.height - chrome_rows));
-    let height = u16::try_from(rows.len()).unwrap_or(u16::MAX) + chrome_rows;
+    let fits = usize::from(room.height - chrome_rows);
+    let noted = framing.option_notes && fits >= framing.options.len() + OPTION_NOTE_ROWS;
+    let note_rows = if noted { OPTION_NOTE_ROWS } else { 0 };
+    let rows = rows(text_width, fits - note_rows);
+    let height = u16::try_from(rows.len() + note_rows).unwrap_or(u16::MAX) + chrome_rows;
     // A menu sits one row above centre, its hint row clear of the area's foot.
     let top = room.y - u16::from(framing.menu);
     let area = Rect {
@@ -562,13 +650,27 @@ fn render_frame<'a>(
             Row::Option(option, selected) if framing.menu => {
                 number += 1;
                 let inner = Rect::new(area.x + 1, y, area.width - 2, 1);
-                draw_menu_option(buf, inner, number, option, *selected, theme);
+                let marks = OptionMarks {
+                    number,
+                    selected: *selected,
+                    aside: framing.aside(option),
+                };
+                draw_menu_option(buf, inner, option, &marks, theme);
             }
             Row::Option(option, selected) => draw_option(buf, line, option, *selected, theme),
             Row::Type { token, input } => draw_typed(buf, line, token, input, theme),
             Row::Note(text) => {
                 buf.set_stringn(x, y, cut(text, room), room, theme.faded);
             }
+        }
+    }
+    if noted {
+        let y = area.bottom() - 1 - inset - u16::try_from(OPTION_NOTE_ROWS).unwrap_or(u16::MAX);
+        buf.set_stringn(x, y, RULE.repeat(room), room, theme.separator);
+        if let Some((lead, text)) = framing.option_note {
+            let (after, _) = buf.set_stringn(x, y + 1, lead, room, theme.faded);
+            let left = usize::from(text_width.saturating_sub(after - x));
+            buf.set_stringn(after, y + 1, cut(text, left), left, theme.your_turn);
         }
     }
 }
@@ -588,16 +690,28 @@ fn draw_option(buf: &mut Buffer, area: Rect, option: &DialogOption, selected: bo
     buf.set_stringn(area.x + 2, area.y, cut(&option.label, room), room, style);
 }
 
+/// What a menu's option row shows besides its label.
+struct OptionMarks<'a> {
+    number: usize,
+    selected: bool,
+    aside: Option<&'a str>,
+}
+
 /// A menu's option across the whole inside of the frame: the mark in the
-/// blank by the border, then its number and its label.
+/// blank by the border, then its number and its label, and its aside
+/// against the text's right edge, the label cut short of it.
 fn draw_menu_option(
     buf: &mut Buffer,
     inner: Rect,
-    number: usize,
     option: &DialogOption,
-    selected: bool,
+    marks: &OptionMarks,
     theme: &Theme,
 ) {
+    let &OptionMarks {
+        number,
+        selected,
+        aside,
+    } = marks;
     let mut style = if option.danger {
         theme.thread_failed
     } else {
@@ -618,8 +732,23 @@ fn draw_menu_option(
         theme.option_highlight,
     );
     let label_x = number_x + 3;
-    let label = cut(&option.label, room(label_x).saturating_sub(1));
-    buf.set_stringn(label_x, inner.y, label, room(label_x), style);
+    let text_end = inner.right().saturating_sub(1);
+    let aside = aside.map(|aside| {
+        let width = u16::try_from(aside.width()).unwrap_or(u16::MAX);
+        (aside, text_end.saturating_sub(width).max(label_x))
+    });
+    let aside = aside.filter(|&(_, aside_x)| aside_x < text_end);
+    let aside_x = aside.map_or(text_end, |(_, aside_x)| aside_x);
+    if let Some((aside, aside_x)) = aside {
+        let left = usize::from(text_end.saturating_sub(aside_x));
+        buf.set_stringn(aside_x, inner.y, aside, left, theme.faded);
+    }
+    let label_room = match aside {
+        Some(_) => usize::from(aside_x.saturating_sub(label_x)).saturating_sub(1),
+        None => room(label_x).saturating_sub(1),
+    };
+    let label = cut(&option.label, label_room);
+    buf.set_stringn(label_x, inner.y, label, label_room, style);
 }
 
 /// `Type <token>`, then the field on its own background to the end of
@@ -980,6 +1109,139 @@ mod tests {
             ["To Ann over the mesh.", "> Send", "> Edit", "> Cancel"]
         );
         assert_eq!(shown(2), ["> Edit", "> Cancel"]);
+    }
+
+    fn noted_menu() -> Dialog {
+        let option = |label: &str| DialogOption {
+            label: label.to_string(),
+            danger: false,
+        };
+        Dialog::new(
+            "Share it?",
+            vec!["With Ann.".to_string()],
+            vec![option("Once"), option("Always"), option("Never")],
+            DIALOG_HINTS,
+        )
+        .menu()
+        .aside(0, "--once")
+        .aside(2, "/share refuse")
+        .option_note(0, "Same as ", "/share grant --once")
+        .option_note(1, "Same as ", "/share grant --always")
+    }
+
+    fn drawn_menu(dialog: &Dialog, theme: &Theme) -> Buffer {
+        let area = Rect::new(0, 0, 80, 20);
+        let mut buf = Buffer::empty(area);
+        DialogView { dialog, theme }.render(area, &mut buf);
+        buf
+    }
+
+    /// The column and row where `text` starts on screen.
+    fn found(buf: &Buffer, text: &str) -> Option<(u16, u16)> {
+        screen_of(buf).lines().zip(0u16..).find_map(|(row, y)| {
+            let at = row.find(text)?;
+            Some((u16::try_from(row[..at].chars().count()).unwrap(), y))
+        })
+    }
+
+    #[test]
+    fn a_menus_asides_end_at_the_text_edge_in_the_faded_colour() {
+        let theme = dark_truecolor_theme();
+        let buf = drawn_menu(&noted_menu(), &theme);
+        for aside in ["--once", "/share refuse"] {
+            let (x, y) = found(&buf, aside).unwrap_or_else(|| panic!("{aside} is not drawn"));
+            let end = x + u16::try_from(aside.len()).unwrap();
+            assert_eq!(buf[(end, y)].symbol(), " ", "{aside}");
+            assert_eq!(buf[(end + 1, y)].symbol(), "│", "{aside}"); // debris-exempt: the border is drawn
+            assert_eq!(buf[(x, y)].fg, theme.faded.fg.unwrap(), "{aside}");
+        }
+    }
+
+    #[test]
+    fn the_note_under_the_options_follows_the_highlight() {
+        let theme = dark_truecolor_theme();
+        let mut menu = noted_menu();
+        let buf = drawn_menu(&menu, &theme);
+        let (x, y) = found(&buf, "/share grant --once").expect("the first option's note");
+        assert_eq!(buf[(x, y)].fg, theme.your_turn.fg.unwrap());
+        let (lead, _) = found(&buf, "Same as").unwrap();
+        assert_eq!(buf[(lead, y)].fg, theme.faded.fg.unwrap());
+        assert_eq!(buf[(lead, y - 1)].symbol(), RULE);
+        let noted_box = box_rows(&buf);
+
+        menu.on_key(PopupKey::Down);
+        let buf = drawn_menu(&menu, &theme);
+        assert!(found(&buf, "/share grant --always").is_some());
+        assert!(found(&buf, "/share grant --once").is_none());
+
+        menu.on_key(PopupKey::Down);
+        let buf = drawn_menu(&menu, &theme);
+        assert!(found(&buf, "Same as").is_none());
+        assert_eq!(box_rows(&buf), noted_box);
+        assert_eq!(buf[(lead, y - 1)].symbol(), RULE);
+    }
+
+    /// The rows of the box's top and bottom borders.
+    fn box_rows(buf: &Buffer) -> (usize, usize) {
+        let screen = screen_of(buf);
+        let row_of = |corner: char| screen.lines().position(|row| row.contains(corner));
+        (row_of('┌').unwrap(), row_of('└').unwrap()) // debris-exempt: drawn corners
+    }
+
+    #[test]
+    fn a_menu_too_short_for_the_note_keeps_every_option() {
+        let menu = noted_menu();
+        let area = Rect::new(0, 0, 80, 8);
+        let mut buf = Buffer::empty(area);
+        DialogView {
+            dialog: &menu,
+            theme: &Theme::fallback(true),
+        }
+        .render(area, &mut buf);
+        for label in ["Once", "Always", "Never"] {
+            assert!(found(&buf, label).is_some(), "{label}");
+        }
+        assert!(found(&buf, "Same as").is_none());
+    }
+
+    #[test]
+    fn a_narrow_menu_with_asides_draws_without_panicking() {
+        let menu = noted_menu();
+        for width in 1..=14 {
+            let area = Rect::new(0, 0, width, 12);
+            let mut buf = Buffer::empty(area);
+            DialogView {
+                dialog: &menu,
+                theme: &Theme::fallback(true),
+            }
+            .render(area, &mut buf);
+        }
+    }
+
+    #[test]
+    fn a_plain_framed_menu_keeps_its_border_calm_and_its_danger_red() {
+        let theme = dark_truecolor_theme();
+        let options = vec![
+            DialogOption {
+                label: "Keep".to_string(),
+                danger: false,
+            },
+            DialogOption {
+                label: "Drop".to_string(),
+                danger: true,
+            },
+        ];
+        let menu = Dialog::new("Sure?", Vec::new(), options, DIALOG_HINTS).menu();
+        let red = theme.thread_failed.fg.unwrap();
+        let corner = |buf: &Buffer| {
+            let (x, y) = found(buf, "Sure?").unwrap();
+            buf[(x - 2, y)].fg
+        };
+        assert_eq!(corner(&drawn_menu(&menu, &theme)), red);
+        let plain = drawn_menu(&menu.plain_frame(), &theme);
+        assert_ne!(corner(&plain), red);
+        let (x, y) = found(&plain, "Drop").unwrap();
+        assert_eq!(plain[(x, y)].fg, red);
     }
 
     #[test]

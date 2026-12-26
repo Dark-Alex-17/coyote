@@ -54,6 +54,13 @@ pub(super) struct MenuSpec {
     pub(super) shown: fn(&Target<'_>, &ActionSpec, &PopupCx) -> bool,
 }
 
+/// One choice of which of a tab's items its list shows, picked by its
+/// digit key, counted and named in the list's heading.
+pub(super) struct Filter {
+    pub(super) label: &'static str,
+    pub(super) keeps: fn(&MeshView, &RowKey) -> bool,
+}
+
 pub(super) enum Enter {
     /// Opens a dialog over the tab.
     Modal(OpenModal),
@@ -104,6 +111,15 @@ pub(super) fn spec(tab: Tab) -> &'static TabSpec {
         Tab::Downloaded => &files::DOWNLOADED,
         Tab::Shares => &shares::SPEC,
         Tab::Me => &me::SPEC,
+    }
+}
+
+/// The filters the tab's list offers, in digit order, the first shown when
+/// the tab is; none for a tab that lists everything.
+pub(super) fn filters(tab: Tab) -> &'static [Filter] {
+    match tab {
+        Tab::Requests => requests::FILTERS,
+        _ => &[],
     }
 }
 

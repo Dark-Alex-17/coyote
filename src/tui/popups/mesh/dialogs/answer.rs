@@ -309,6 +309,7 @@ fn choice(target: &Target<'_>, selected: usize) -> OpenModal {
         kind: Modal::Answer,
         body: Body::Choice(dialog),
         on_yes: None,
+        row: None,
     }
 }
 
@@ -342,6 +343,7 @@ fn write_box(target: &Target<'_>) -> OpenModal {
         kind: Modal::Answer,
         body: Body::Form(Box::new(dialog)),
         on_yes: None,
+        row: None,
     }
 }
 
@@ -903,7 +905,7 @@ mod tests {
         for refused in [
             ".mesh envoy dismiss q-3",
             ".mesh envoy answer",
-            ".mesh envoy answers q-3",
+            ".mesh envoy questions",
             ".mesh messaging send q-3 \"\"",
             "hello",
         ] {
