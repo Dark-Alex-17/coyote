@@ -526,12 +526,11 @@ mod tests {
     use super::super::super::tests::hint_keys;
     use super::super::super::{Detail, Tab, fixtures, view};
     use super::*;
-    use crate::config::{AppState, CommandPrefix, RequestContext, WorkingMode};
+    use crate::config::AppState;
     use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
     use crate::repl::mesh::{COMMANDS, Confirm, ShareMatches};
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
-    use crate::tui::popups::run::result_banner;
     use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
@@ -539,7 +538,7 @@ mod tests {
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
-    use std::sync::{Arc, mpsc};
+    use std::sync::mpsc;
 
     const INJECTED: &str = "\u{1b}[2J\u{1b}]0;owned\u{7}x\u{9b}31m\u{8}\u{0}y";
     /// The keys the frame keeps for itself, and the one that opens the details.
@@ -1286,25 +1285,30 @@ mod tests {
         }
     }
 
-    /// The error a job's run hands the banner, as the run spells it.
-    fn banner_text(err: &anyhow::Error) -> Vec<String> {
-        let result = RunResult {
-            output: String::new(),
-            error: Some(view::command_error_text(err, CommandPrefix::Dot)),
-            cancelled: false,
-        };
-        result_banner(&result)
-            .expect("an error shows a banner")
-            .paragraphs
-    }
-
     #[cfg(unix)]
     mod live {
-        use super::super::super::super::view::{TempDir, snapshot_fixture, started_runtime};
+        use super::super::super::super::view::{
+            TempDir, command_error_text, snapshot_fixture, started_runtime,
+        };
         use super::*;
+        use crate::config::{CommandPrefix, RequestContext, WorkingMode};
         use crate::testing::TestConfigDirGuard;
+        use crate::tui::popups::run::result_banner;
         use serial_test::serial;
         use std::fs;
+        use std::sync::Arc;
+
+        /// The error a job's run hands the banner, as the run spells it.
+        fn banner_text(err: &anyhow::Error) -> Vec<String> {
+            let result = RunResult {
+                output: String::new(),
+                error: Some(command_error_text(err, CommandPrefix::Dot)),
+                cancelled: false,
+            };
+            result_banner(&result)
+                .expect("an error shows a banner")
+                .paragraphs
+        }
 
         const DOCS: &str = "version: 1\nallow:\n- pattern: docs/**\n";
 

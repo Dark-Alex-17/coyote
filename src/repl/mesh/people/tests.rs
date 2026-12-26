@@ -7,7 +7,6 @@ use crate::repl::mesh::tests::{
     render_peers, row_separator, snapshot_namer, table_footer, table_header, table_rows,
 };
 use serial_test::serial;
-use std::future::Future;
 use std::time::Duration;
 
 #[test]
@@ -949,6 +948,7 @@ mod with_a_node {
     use crate::mesh::test_support::{PeerSighting, started_runtime};
     use crate::testing::TestConfigDirGuard;
     use crate::utils::create_abort_signal;
+    use std::future::Future;
 
     fn run_async<F: Future>(f: F) -> F::Output {
         tokio::runtime::Builder::new_multi_thread()

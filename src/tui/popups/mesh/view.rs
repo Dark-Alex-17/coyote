@@ -22,10 +22,12 @@ use crate::repl::mesh::ShareMatches;
 use crate::supervisor::mailbox::EnvelopePayload;
 
 #[cfg(test)]
-pub(crate) use crate::mesh::notify::{MeshVerbError, command_error_text};
+pub(crate) use crate::mesh::notify::MeshVerbError;
+#[cfg(all(test, unix))]
+pub(crate) use crate::mesh::notify::command_error_text;
 #[cfg(test)]
 pub(crate) use crate::mesh::say_progress;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use crate::mesh::test_support::{TempDir, snapshot_fixture, started_runtime};
 use rns_transport::hash::AddressHash;
 use std::collections::{HashMap, HashSet};

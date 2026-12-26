@@ -13,6 +13,7 @@ fn token() -> Consent {
     Consent::Token("yes".to_string())
 }
 
+#[cfg(unix)]
 fn preview_token_of(confirm: Confirm) -> String {
     match confirm {
         Confirm::Preview { token, .. } => token,

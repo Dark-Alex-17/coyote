@@ -2533,7 +2533,7 @@ fn share_set_of(app: &AppState) -> Result<(PathBuf, ShareSet)> {
 }
 
 /// `share_set_of` for a test that holds a request context.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(super) fn share_set(ctx: &RequestContext) -> Result<(PathBuf, ShareSet)> {
     share_set_of(&ctx.app)
 }
