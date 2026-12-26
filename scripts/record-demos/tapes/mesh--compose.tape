@@ -43,7 +43,8 @@ Wait+Screen /is now Ben/
 Shift+Tab
 Shift+Tab
 Wait+Screen /Received/
-Sleep 500ms
+# ben rejoins once more about ten seconds after his first rejoin.
+Sleep 15s
 Show
 
 Sleep 1500ms

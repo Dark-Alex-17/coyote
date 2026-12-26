@@ -330,18 +330,70 @@ fn plant(state: &Path, rel: &str, contents: &[u8]) {
 
 #[cfg(unix)]
 const PLANTED_PEER_ID: &str = "3f9c2a7be14d4c0e9b5a6d8f7e2c1b04";
+#[cfg(unix)]
+const PLANTED_PEER_IDENTITY: &str = "8a2d6f1c0b9e4d7a3c5e2f8b1d6a9c0e";
+#[cfg(unix)]
+const PLANTED_INSTANCE: &str = "c71e0a9d3b4f2e6a8d5c1b7f0e9a2d4c";
+#[cfg(unix)]
+const PLANTED_MESSAGE_ID: &str = "e2b94d7a1f0c6e3b8a5d2c9f4b7e1a06";
+#[cfg(unix)]
+const PLANTED_THREAD: &str = "6d0f3a8c2e1b9d4f7a5c0e2b8d6f1a39";
+/// Held only in places the harvest must not read: a lock file and trust.yaml.
+#[cfg(unix)]
+const PLANTED_LOCK_HEX: &str = "a4c8e2f6b0d3a7c1e5f9b2d6a0c4e8f1";
+#[cfg(unix)]
+const PLANTED_TRUST_HEX: &str = "0b7d3f9a5c1e8b2d6f4a0c9e7b3d5f12";
 
-/// A demo HOME with a mesh peer list naming `PLANTED_PEER_ID` and a doc the
-/// peer shared, whose sha256 is returned alongside it.
+/// The 128 hex chars of the planted peer's public key, which the harvest
+/// must leave out though peers.json holds it.
+#[cfg(unix)]
+fn planted_public_key() -> String {
+    "c4a1".repeat(32)
+}
+
+/// A demo HOME laid out as a mesh run leaves it: a peer table, the peer's
+/// inbox and envoy memory, a lock and a trust list holding hex of their own,
+/// and a doc the peer shared, whose sha256 is returned alongside it.
 #[cfg(unix)]
 fn planted_mesh_state() -> (TempDir, String) {
     use sha2::{Digest, Sha256};
 
     let state = TempDir::new("leak-scan-state");
+    let public_key = planted_public_key();
     plant(
         &state.0,
         ".cache/coyote/mesh/peers.json",
-        format!("{{\"peers\":[{{\"destination\":\"{PLANTED_PEER_ID}\"}}]}}\n").as_bytes(),
+        format!(
+            "{{\"version\":2,\"peers\":[{{\"destination_hash\":\"{PLANTED_PEER_ID}\",\
+             \"identity_hash\":\"{PLANTED_PEER_IDENTITY}\",\"name_hash\":\"6b1f0e9d8c7a5b4e3d2c\",\
+             \"public_key\":\"{public_key}\",\"display_name\":\"peer\"}}]}}\n"
+        )
+        .as_bytes(),
+    );
+    plant(
+        &state.0,
+        ".cache/coyote/mesh/peers.json.lock",
+        format!("{PLANTED_LOCK_HEX}\n").as_bytes(),
+    );
+    plant(
+        &state.0,
+        ".config/coyote/mesh/trust.yaml",
+        format!("trusted:\n- identity: {PLANTED_TRUST_HEX}\n").as_bytes(),
+    );
+    plant(
+        &state.0,
+        &format!(".demo/peer/cache/mesh/inbound-{PLANTED_INSTANCE}.jsonl"),
+        format!(
+            "{{\"version\":3,\"id\":\"{PLANTED_MESSAGE_ID}\",\"peer_destination\":\"{PLANTED_PEER_ID}\",\
+             \"peer_identity\":\"{PLANTED_PEER_IDENTITY}\",\"thread\":\"{PLANTED_MESSAGE_ID}\"}}\n"
+        )
+        .as_bytes(),
+    );
+    plant(
+        &state.0,
+        &format!(".demo/peer/cache/mesh/envoy-sessions/{PLANTED_INSTANCE}/record.yaml"),
+        format!("version: 1\nidentity: {PLANTED_PEER_IDENTITY}\nthread: {PLANTED_THREAD}\n")
+            .as_bytes(),
     );
     let doc = b"# Plan\n\nShip the parser first.\n";
     plant(&state.0, ".demo/peer/work/docs/plan.md", doc);
@@ -353,12 +405,20 @@ fn planted_mesh_state() -> (TempDir, String) {
 #[test]
 fn leak_scan_lets_through_an_id_from_the_runs_mesh_state() {
     let (state, _) = planted_mesh_state();
-    let dump = format!("to {PLANTED_PEER_ID}\n");
-    let found = leak_findings_with_state(&dump, &state.0);
-    assert!(
-        found.is_empty(),
-        "a peer id from the run's own peers.json was refused for: {found:?}"
-    );
+    for id in [
+        PLANTED_PEER_ID,
+        PLANTED_PEER_IDENTITY,
+        PLANTED_INSTANCE,
+        PLANTED_MESSAGE_ID,
+        PLANTED_THREAD,
+    ] {
+        let dump = format!("to {id}\n");
+        let found = leak_findings_with_state(&dump, &state.0);
+        assert!(
+            found.is_empty(),
+            "the id {id} from the run's own mesh stores was refused for: {found:?}"
+        );
+    }
 }
 
 #[cfg(unix)]
@@ -383,6 +443,10 @@ fn leak_scan_refuses_key_shapes_the_runs_state_does_not_list() {
     let cases = [
         "to b7e10d4c9a2f3e5b6c8d1a0f4e7b2c9d\n".to_string(),
         format!("token {}\n", "aB3".repeat(14)),
+        format!("to {}5\n", &PLANTED_PEER_ID[..31]),
+        format!("lock {PLANTED_LOCK_HEX}\n"),
+        format!("trusted {PLANTED_TRUST_HEX}\n"),
+        format!("key {}\n", planted_public_key()),
     ];
     for dump in cases {
         let found = leak_findings_with_state(&dump, &state.0);
@@ -398,16 +462,18 @@ fn leak_scan_refuses_key_shapes_the_runs_state_does_not_list() {
 fn leak_scan_never_harvests_ids_from_a_key_file() {
     let (state, _) = planted_mesh_state();
     let secret = "9d4e2b7a1c6f3e8d0b5a4c7e2f1d9b3a6c8e0f2d4b7a1c3e5f9d2b4a6c8e0f1d";
-    plant(
-        &state.0,
-        ".config/coyote/mesh/identity.key",
-        format!("{secret}\n").as_bytes(),
-    );
+    for name in ["identity.key", "identity.key.new"] {
+        plant(
+            &state.0,
+            &format!(".config/coyote/mesh/{name}"),
+            format!("{secret}\n").as_bytes(),
+        );
+    }
     let dump = format!("key {secret}\n");
     let found = leak_findings_with_state(&dump, &state.0);
     assert!(
         found.lines().any(|line| line == "a long key-like string"),
-        "the leak scan let {dump:?} through on a value only identity.key holds; it found: {found:?}"
+        "the leak scan let {dump:?} through on a value only the identity key files hold; it found: {found:?}"
     );
 }
 
@@ -461,13 +527,45 @@ fn leak_scan_refuses_every_kind_of_planted_leak() {
             "a secret from the environment".to_string(),
         ),
     ];
+    let (state, _) = planted_mesh_state();
     for (dump, finding) in cases {
+        for found in [leak_findings(&dump), leak_findings_with_state(&dump, &state.0)] {
+            assert!(
+                found.lines().any(|line| line == finding),
+                "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
+            );
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_refuses_every_hidden_mesh_entry() {
+    for label in [
+        "Health check",
+        "health check",
+        "setup wizard",
+        "S setup",
+        "p public nodes",
+        "Network",
+        "Invites",
+        "Invite someone",
+        "Connect with a code",
+        "Accept a reply code",
+    ] {
+        let dump = format!("| {label} |\n");
         let found = leak_findings(&dump);
+        let finding = format!("a hidden mesh entry: {label}");
         assert!(
             found.lines().any(|line| line == finding),
             "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
         );
     }
+    let found = leak_findings("Ask anyone on the wider network.\n");
+    assert!(
+        found.is_empty(),
+        "ordinary text naming a network was refused for: {found:?}"
+    );
 }
 
 #[cfg(unix)]
