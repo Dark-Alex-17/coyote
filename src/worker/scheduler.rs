@@ -5,7 +5,7 @@
 //! owes, whoever finished the task.
 
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
-use super::publish::{FinishedRun, answered_with_artifacts};
+use super::publish::{FinishedRun, answered_with_artifacts, capped_answer};
 use super::replies::terminal_reply;
 use super::runs_bridge::{
     self, RunId, RunsPaths, RunsSnapshot, WorkerEnvDirs, WorkerRunChange, WorkerRunEvent,
@@ -51,6 +51,10 @@ const RUNS_CALL_TIMEOUT: Duration = Duration::from_secs(30);
 /// How long one reply send may take before the sweep stops waiting for it. The claim on
 /// the reply stays, so it is tried again once the claim is old.
 const REPLY_SEND_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// How long publishing a finished run's outputs may take before its reply goes out with
+/// the answer alone.
+pub(crate) const WORK_PUBLISH_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// What `plan` reads besides the queue: the runs queue's report and what the scheduler
 /// remembers between ticks.
@@ -309,10 +313,12 @@ pub(crate) struct SchedulerSetup<R: BoxRuntime = SbxRuntime> {
     pub(crate) boxes: Arc<Boxes<R>>,
     pub(crate) replies: Arc<dyn ReplySender>,
     /// Where a finished run's outputs are recorded and granted to its requester.
-    pub(crate) index: ArtifactIndex,
+    pub(crate) index: Arc<ArtifactIndex>,
     pub(crate) grants: Arc<GrantStore>,
     pub(crate) worker: WorkerConfig,
     pub(crate) fetch: MeshFetch,
+    /// `WORK_PUBLISH_TIMEOUT` outside tests.
+    pub(crate) publish_timeout: Duration,
 }
 
 pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
@@ -331,7 +337,7 @@ pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
 struct SettledAnswer {
     text: String,
     /// False when the box stop failed, so a process of the run may still change its
-    /// outputs and none are published.
+    /// outputs and the box is stopped again before any are published.
     box_stopped: bool,
 }
 
@@ -755,7 +761,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         });
         for record in records {
             match record.state() {
-                TaskState::Terminal { sent: false, .. } => self.answer(record, now).await,
+                TaskState::Terminal { sent: false, .. } => self.answer(record, records, now).await,
                 TaskState::Terminal { sent: true, .. } => {
                     if let Err(err) = self.queue.tombstone(&record.id, now) {
                         warn!(
@@ -771,7 +777,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         Ok(())
     }
 
-    async fn answer(&mut self, record: &TaskRecord, now: u64) {
+    async fn answer(&mut self, record: &TaskRecord, records: &[TaskRecord], now: u64) {
         let task = &record.id;
         let token = match self.queue.claim_reply(task, now) {
             Ok(Some(token)) => token,
@@ -782,7 +788,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             }
         };
         let built = match token.outcome() {
-            TerminalOutcome::Answered {} => self.answered_reply(record, now),
+            TerminalOutcome::Answered {} => self.answered_reply(record, records, now).await,
             outcome => terminal_reply(task, &record.thread, outcome, "").map_err(Into::into),
         };
         let reply = match built {
@@ -827,13 +833,21 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
     }
 
-    /// The reply to an answered task, carrying the outputs its run left. A run whose box
-    /// may still be running, or a task whose profile is gone, is answered with the text
-    /// alone. Publishing is idempotent, so a resend after a failed send or a restart
-    /// rebuilds the same reply and grants nothing new.
-    fn answered_reply(&self, record: &TaskRecord, now: u64) -> Result<OutboundPeer> {
+    /// The reply to an answered task, carrying the outputs its run left. A box not known
+    /// to be stopped, as after a failed stop or a restart, is stopped first; a box that
+    /// will not stop, a box a later task of the thread now runs in, or a task whose
+    /// profile is gone, is answered with the text alone. Publishing is idempotent, so a
+    /// resend after a failed send or a restart rebuilds the same reply and grants nothing
+    /// new.
+    async fn answered_reply(
+        &mut self,
+        record: &TaskRecord,
+        records: &[TaskRecord],
+        now: u64,
+    ) -> Result<OutboundPeer> {
         let task = &record.id;
         let held = self.answers.get(task);
+        let box_stopped = held.is_some_and(|answer| answer.box_stopped);
         let text = held
             .map(|answer| answer.text.clone())
             .or_else(|| self.answer_on_disk(record))
@@ -841,34 +855,76 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 warn!("Work task {task} answer text was not found, so its reply is empty");
                 String::new()
             });
-        let text_only =
-            || terminal_reply(task, &record.thread, &TerminalOutcome::Answered {}, &text);
-        if held.is_some_and(|answer| !answer.box_stopped) {
-            return Ok(text_only()?);
-        }
-        let (Some(profile), Some(placement)) = (
-            self.setup.profiles.get(&record.profile),
+        let text_only = || {
+            terminal_reply(
+                task,
+                &record.thread,
+                &TerminalOutcome::Answered {},
+                &capped_answer(&text),
+            )
+        };
+        let (Some(outputs), Some(placement)) = (
+            self.setup
+                .profiles
+                .get(&record.profile)
+                .map(|profile| profile.outputs().to_vec()),
             self.placement_of(record),
         ) else {
             return Ok(text_only()?);
         };
-        let run = FinishedRun {
-            task: record,
-            area: &placement.area,
-            outputs: profile.outputs(),
-            answer: &text,
-        };
+        if !box_stopped && matches!(placement.isolation, Isolation::Box(_)) {
+            // The box is the thread's, so stopping it would stop the later task's run.
+            let successor = records.iter().any(|other| {
+                other.id != *task
+                    && other.state().occupies_thread()
+                    && thread_key(other) == thread_key(record)
+            });
+            if successor {
+                warn!(
+                    "Work task {task} box now runs a later task of its thread, so its reply carries no outputs"
+                );
+                return Ok(text_only()?);
+            }
+            if let Err(err) = self.stop_box(&placement).await {
+                warn!(
+                    "Work task {task} box could not be stopped, so its reply carries no outputs: {err:#}"
+                );
+                return Ok(text_only()?);
+            }
+            self.answers.insert(
+                task.clone(),
+                SettledAnswer {
+                    text: text.clone(),
+                    box_stopped: true,
+                },
+            );
+        }
         let setup = &self.setup;
+        let (index, grants, worker, fetch) = (
+            Arc::clone(&setup.index),
+            Arc::clone(&setup.grants),
+            setup.worker.clone(),
+            setup.fetch.clone(),
+        );
+        let (finished, answer) = (record.clone(), text.clone());
         let at = UNIX_EPOCH + Duration::from_secs(now);
-        answered_with_artifacts(
-            &run,
-            &setup.index,
-            &setup.grants,
-            &setup.worker,
-            &setup.fetch,
-            at,
-        )
-        .or_else(|err| {
+        let publishing = tokio::task::spawn_blocking(move || {
+            let run = FinishedRun {
+                task: &finished,
+                area: &placement.area,
+                outputs: &outputs,
+                answer: &answer,
+            };
+            answered_with_artifacts(&run, &index, &grants, &worker, &fetch, at)
+        });
+        let limit = self.setup.publish_timeout;
+        let published = match tokio::time::timeout(limit, publishing).await {
+            Ok(joined) => joined
+                .context("Publishing the outputs did not finish")
+                .and_then(|published| published),
+            Err(_) => Err(anyhow!("Publishing the outputs took longer than {limit:?}")),
+        };
+        published.or_else(|err| {
             warn!(
                 "Work task {task} outputs were not published, so its reply has none: {}",
                 redact_hashes(&format!("{err:#}"))
@@ -1002,7 +1058,7 @@ mod tests {
     use super::runs_bridge::test_support::{start_tagged, wait_for};
     use super::*;
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
-    use crate::mesh::message::RawPart;
+    use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, RawPart};
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
@@ -1012,10 +1068,12 @@ mod tests {
     use crate::mesh::work::input::work_inputs_dir;
     use crate::mesh::work::queue::{CancelBy, WORK_REPLY_CLAIM_SECS};
     use crate::testing::TestConfigDirGuard;
+    use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock};
     use crate::worker_run::protocol::{PROTOCOL_VERSION, Step, outcome_rel_path};
     use serde_json::{Map, Value, json};
     use serial_test::serial;
     use std::sync::Mutex;
+    use std::time::Instant;
 
     const ALICE: &str = "abababababababababababababababab";
     const BOB: &str = "efefefefefefefefefefefefefefefef";
@@ -1531,7 +1589,7 @@ mod tests {
             let cache_dir = self.fixture.cache_dir();
             let work_root = self.fixture.config().work_root_in(&cache_dir);
             Scheduler::new(SchedulerSetup {
-                index: ArtifactIndex::new(&cache_dir, &work_root),
+                index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
                 work_root,
                 cache_dir,
                 config_dir: self.fixture.tmp.path.join("owner-config"),
@@ -1544,6 +1602,7 @@ mod tests {
                 grants: Arc::clone(&self.grants),
                 worker: self.fixture.config().clone(),
                 fetch: MeshFetch::default(),
+                publish_timeout: WORK_PUBLISH_TIMEOUT,
             })
             .unwrap()
         }
@@ -1634,6 +1693,27 @@ mod tests {
                 .to_path_buf();
             fs::create_dir_all(&dir).unwrap();
             dir
+        }
+
+        /// An answered `id` whose reply is still owed, with the outcome file its run left
+        /// carrying `answer`. Returns its record and session dir.
+        fn owed_answer(
+            &self,
+            scheduler: &Scheduler<Fake>,
+            id: &str,
+            answer: &str,
+        ) -> (TaskRecord, PathBuf) {
+            let record = advanced(
+                self.task(&self.fixture.requester, id, BOXED_PROFILE),
+                vec![TaskEvent::Finish(TerminalOutcome::Answered {})],
+            );
+            let session = self.session_dir(scheduler, &record);
+            let written = session.join(outcome_rel_path(&task_id(id)));
+            fs::create_dir_all(written.parent().unwrap()).unwrap();
+            let mut reported = outcome(RunOutcomeStatus::Answered);
+            reported.content = answer.to_string();
+            fs::write(&written, reported.to_json().unwrap()).unwrap();
+            (record, session)
         }
 
         fn calls(&self) -> Vec<Call> {
@@ -2133,6 +2213,84 @@ mod tests {
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
+    async fn a_run_whose_box_will_not_stop_is_answered_with_its_text_alone_and_no_grant() {
+        let driver = Driver::new("scheduler-stop-fails").await;
+        let mut scheduler = driver.scheduler();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let record = advanced(
+            driver.accepted("t1", BOXED_PROFILE),
+            vec![TaskEvent::Submit { run_id: 1 }],
+        );
+        driver.seed(vec![record.clone()]);
+        let session = driver.session_dir(&scheduler, &record);
+        let written = session.join(outcome_rel_path(&task_id("t1")));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let reported = outcome(RunOutcomeStatus::Answered);
+        fs::write(&written, reported.to_json().unwrap()).unwrap();
+        fs::create_dir_all(session.join("out")).unwrap();
+        let too_big_to_inline = vec![b'l'; DEFAULT_INLINE_MAX_BYTES as usize + 1];
+        fs::write(session.join("out/build.log"), too_big_to_inline).unwrap();
+        *driver.boxes.runtime().fail_stop.lock().unwrap() = 2;
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(driver.paths(), RunId(1), "t1", &identity, &session, "true").await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Success).await;
+
+        scheduler.tick(WORK_NOW + 5).await.unwrap();
+
+        let stop = box_stop(&scheduler, &record);
+        assert_eq!(driver.calls(), [stop.clone(), stop].concat());
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", TerminalOutcome::Answered {}, "Done.")]
+        );
+        assert!(driver.grants.list().unwrap().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn after_a_restart_an_owed_reply_stops_the_box_before_publishing_its_outputs() {
+        let driver = Driver::new("scheduler-restart-stop").await;
+        let record = advanced(
+            driver.task(&driver.fixture.requester, "t1", BOXED_PROFILE),
+            vec![TaskEvent::Finish(TerminalOutcome::Answered {})],
+        );
+        driver.seed(vec![record.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &record);
+        let written = session.join(outcome_rel_path(&task_id("t1")));
+        fs::create_dir_all(written.parent().unwrap()).unwrap();
+        let reported = outcome(RunOutcomeStatus::Answered);
+        fs::write(&written, reported.to_json().unwrap()).unwrap();
+        let out = session.join("out");
+        fs::create_dir_all(&out).unwrap();
+        fs::write(out.join("before-stop.txt"), "early").unwrap();
+        *driver.boxes.runtime().on_stop.lock().unwrap() = Some(Box::new(move || {
+            fs::write(out.join("during-stop.txt"), "late").unwrap();
+        }));
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+        let replies = driver.replies();
+        let [reply] = replies.as_slice() else {
+            panic!("{replies:?}");
+        };
+        assert_eq!(reply.content, "Done.");
+        let mut published = files(reply);
+        published.sort();
+        assert_eq!(
+            published,
+            [
+                ("out/before-stop.txt", true, None),
+                ("out/during-stop.txt", true, None)
+            ]
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
     async fn a_finished_run_whose_task_could_not_be_finished_is_settled_on_the_next_tick() {
         let driver = Driver::new("scheduler-settle-again").await;
         let mut scheduler = driver.scheduler();
@@ -2345,6 +2503,113 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn an_answer_too_long_for_a_reply_with_no_outputs_is_sent_cut_and_closes_its_task() {
+        let driver = Driver::new("scheduler-long-text-only").await;
+        let mut scheduler = driver.scheduler();
+        let answer = "x".repeat(PEER_CONTENT_MAX_CHARS + 1_000);
+        let (record, _) = driver.owed_answer(&scheduler, "t1", &answer);
+        driver.seed(vec![record]);
+        *driver.boxes.runtime().fail_stop.lock().unwrap() = 1;
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        let head: String = answer.chars().take(PEER_CONTENT_MAX_CHARS).collect();
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", TerminalOutcome::Answered {}, &head)]
+        );
+        assert!(is_tombstone(&driver.record("t1")));
+        assert!(driver.grants.list().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_answer_too_long_for_a_reply_goes_out_cut_with_the_whole_as_summary_md() {
+        let driver = Driver::new("scheduler-long-summary").await;
+        let mut scheduler = driver.scheduler();
+        let answer = "x".repeat(PEER_CONTENT_MAX_CHARS + 1_000);
+        let (record, _) = driver.owed_answer(&scheduler, "t1", &answer);
+        driver.seed(vec![record]);
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        let replies = driver.replies();
+        let [reply] = replies.as_slice() else {
+            panic!("{replies:?}");
+        };
+        let head: String = answer.chars().take(PEER_CONTENT_MAX_CHARS).collect();
+        assert_eq!(reply.content, head);
+        assert_eq!(files(reply), [("summary.md", true, None)]);
+        assert!(is_tombstone(&driver.record("t1")));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_owed_reply_whose_box_a_later_task_of_its_thread_runs_in_leaves_the_box_alone() {
+        let driver = Driver::new("scheduler-successor").await;
+        let mut scheduler = driver.scheduler();
+        let (record, session) = driver.owed_answer(&scheduler, "t1", "Done.");
+        fs::create_dir_all(session.join("out")).unwrap();
+        fs::write(session.join("out/report.txt"), "all green").unwrap();
+        let mut successor = driver.task(&driver.fixture.requester, "t2", BOXED_PROFILE);
+        successor.thread = record.thread.clone();
+        let successor = advanced(
+            successor,
+            vec![
+                accept(),
+                TaskEvent::Submit { run_id: 7 },
+                TaskEvent::Start {
+                    started_at: WORK_NOW,
+                },
+            ],
+        );
+        driver.seed(vec![record, successor.clone()]);
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        assert!(driver.calls().is_empty());
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", TerminalOutcome::Answered {}, "Done.")]
+        );
+        assert!(driver.grants.list().unwrap().is_empty());
+        assert!(is_tombstone(&driver.record("t1")));
+        assert_eq!(driver.record("t2").state(), successor.state());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_publish_that_hangs_past_its_bound_sends_the_answer_alone() {
+        let driver = Driver::new("scheduler-publish-hangs").await;
+        let mut scheduler = driver.scheduler();
+        scheduler.setup.publish_timeout = Duration::from_millis(50);
+        let (record, session) = driver.owed_answer(&scheduler, "t1", "Done.");
+        fs::create_dir_all(session.join("out")).unwrap();
+        fs::write(session.join("out/report.txt"), "all green").unwrap();
+        driver.seed(vec![record]);
+        let index_lock = scheduler
+            .setup
+            .index
+            .path()
+            .with_file_name("artifacts.lock");
+        fs::create_dir_all(index_lock.parent().unwrap()).unwrap();
+        let held = ExclusiveLock::acquire(&index_lock, "artifact index", Duration::ZERO).unwrap();
+
+        let started = Instant::now();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let took = started.elapsed();
+        drop(held);
+
+        assert!(took < EXCLUSIVE_LOCK_WAIT, "{took:?}");
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", TerminalOutcome::Answered {}, "Done.")]
+        );
+        assert!(is_tombstone(&driver.record("t1")));
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn a_path_param_outside_the_work_area_is_refused_invalid_params_with_no_run() {
         let driver = Driver::with("scheduler-path-param", |worker| {
             let coding = worker
@@ -2356,9 +2621,22 @@ mod tests {
         })
         .await;
         driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        // A reserved dir passes the spelling check and is refused only when rendering.
+        let params = json!({"repo": "inputs/escape"})
+            .as_object()
+            .unwrap()
+            .clone();
+        let profiles = driver.fixture.profiles();
+        assert!(
+            profiles
+                .get(BOXED_PROFILE)
+                .unwrap()
+                .validate(&params)
+                .is_ok()
+        );
         let input = TaskInput {
             content: "Fix the failing build".to_string(),
-            params: json!({"repo": "../escape"}).as_object().unwrap().clone(),
+            params,
             parts: Vec::new(),
         };
         input

@@ -210,6 +210,8 @@ pub(crate) mod fake {
         /// The next prepare reports a box it created rather than one it reused.
         pub(crate) create_next: Mutex<bool>,
         pub(crate) fail_remove: Mutex<bool>,
+        /// How many of the next stops fail.
+        pub(crate) fail_stop: Mutex<usize>,
         /// Runs inside the next stop, before it returns.
         pub(crate) on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     }
@@ -259,6 +261,12 @@ pub(crate) mod fake {
 
         fn stop(&self, name: &WorkerBoxName) -> Result<()> {
             self.record(Call::Stop(name.as_str().into()));
+            let mut fail_stop = self.fail_stop.lock().unwrap();
+            if *fail_stop > 0 {
+                *fail_stop -= 1;
+                anyhow::bail!("sbx stop failed");
+            }
+            drop(fail_stop);
             if let Some(during) = self.on_stop.lock().unwrap().take() {
                 during();
             }
