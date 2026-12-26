@@ -2585,6 +2585,35 @@ mod tests {
     }
 
     #[test]
+    fn a_steer_is_taken_elsewhere_once_delivered_or_while_its_claimed_opening_has_not_failed() {
+        let fresh = InboundRecord::steer_fixture(&"cd".repeat(16), &"ab".repeat(16), "s1")
+            .steer
+            .unwrap();
+        for (turn_begun, delivered, opening_failed, taken) in [
+            (false, false, false, false),
+            (false, false, true, false),
+            (true, false, false, true),
+            (true, false, true, false),
+            (false, true, false, true),
+            (false, true, true, true),
+            (true, true, false, true),
+            (true, true, true, true),
+        ] {
+            let mark = SteerMark {
+                turn_begun,
+                delivered,
+                opening_failed,
+                ..fresh.clone()
+            };
+            assert_eq!(
+                mark.taken_elsewhere(),
+                taken,
+                "turn_begun {turn_begun}, delivered {delivered}, opening_failed {opening_failed}"
+            );
+        }
+    }
+
+    #[test]
     fn a_saved_steer_line_with_every_flag_loads_and_round_trips_unchanged() {
         let tmp = TempDir::new("inbound-steer-flags-legacy");
         let now = t_epoch(1_000);

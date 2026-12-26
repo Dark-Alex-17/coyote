@@ -129,6 +129,7 @@ mod tests {
     #[cfg(unix)]
     mod live {
         use super::*;
+        use crate::config::reserved_agents::ENVOY_AGENT_NAME;
         use crate::config::{Agent, AgentConfig, RoleLike, WorkingMode, create_test_ctx};
         use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
@@ -345,6 +346,40 @@ mod tests {
             assert!(stub.seen().is_empty());
             assert!(store.get("s1").unwrap().is_some());
             assert!(steers_answered(&hooks).is_empty());
+            stop(&slot, stub, started).await;
+        }
+
+        /// The built-in envoy agent run at the prompt, and an envoy run, are not offered a
+        /// steer their requests never declare the answer tool for, so a call to it is
+        /// refused as an unknown tool while a steer is open, and nothing is sent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_built_in_agent_or_envoy_run_cannot_answer_an_open_steer() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-builtin").await;
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+
+            let mut agent = Agent::test_new(AgentConfig {
+                name: ENVOY_AGENT_NAME.to_string(),
+                ..AgentConfig::default()
+            });
+            agent.set_model(function_calling_model());
+            assert!(agent.is_builtin());
+            let mut built_in = repl_ctx!(&app);
+            built_in.agent = Some(agent);
+            let mut envoy_run = steering_ctx!(&app);
+            envoy_run.current_depth = 1;
+            envoy_run.self_agent_id = Some("envoy-1".to_string());
+            for ctx in [&mut built_in, &mut envoy_run] {
+                assert!(!ctx.steer_answer_open(SystemTime::now()));
+                let err = answer_call(&stub, "s1").eval(ctx).await.unwrap_err();
+                assert!(format!("{err:#}").contains("Unexpected call"), "{err:#}");
+            }
+
+            assert!(stub.seen().is_empty());
+            assert!(store.get("s1").unwrap().is_some());
             stop(&slot, stub, started).await;
         }
 

@@ -645,6 +645,176 @@ fn record_script_and_mock_agree_on_the_log_markers() {
     }
 }
 
+/// Runs the Python `script` with the demo scripts importable and `args` as
+/// `sys.argv[1:]`, and returns what it printed.
+#[cfg(unix)]
+fn run_python(script: &str, args: &[&Path]) -> String {
+    let out = process::Command::new("python3")
+        .arg("-c")
+        .arg(script)
+        .args(args)
+        .env("PYTHONPATH", demos())
+        .env("PYTHONDONTWRITEBYTECODE", "1")
+        .output()
+        .expect("run python3");
+    assert!(out.status.success(), "python3 failed: {out:?}");
+    String::from_utf8(out.stdout).unwrap()
+}
+
+/// Runs the record.sh function `name` with `prelude` before it and `call` after,
+/// `$1` onwards being `args`.
+#[cfg(unix)]
+fn run_record_function(name: &str, prelude: &str, call: &str, args: &[&Path]) -> process::Output {
+    let body = shell_function(&read(demos().join("record.sh")), name);
+    process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(format!("set -euo pipefail\n{prelude}\n{body}\n{call}\n"))
+        .arg(name)
+        .args(args)
+        .output()
+        .expect("run bash")
+}
+
+#[cfg(unix)]
+#[test]
+fn screen_text_spaces_a_move_along_the_same_row_and_breaks_a_move_to_another() {
+    let dir = TempDir::new("screen-text");
+    let raw = dir.0.join("raw");
+    fs::write(
+        &raw,
+        "\x1b[3;1H\x1b[1mJoined\x1b[0m\x1b[3;8Hthe\x1b[3;12Hmesh\x1b[4;1Hnext",
+    )
+    .unwrap();
+    let out = process::Command::new("/bin/bash")
+        .args(["-c", r#"source "$1/leak_scan.sh" && screen_text "$2""#])
+        .arg("screen-text")
+        .arg(demos())
+        .arg(&raw)
+        .output()
+        .expect("run screen_text");
+    assert!(out.status.success(), "screen_text failed: {out:?}");
+    assert_eq!(
+        String::from_utf8_lossy(&out.stdout),
+        "\nJoined the mesh\nnext"
+    );
+}
+
+/// A `capture` reply fits only once its regex is found in some message, not
+/// only the last, and its tool call carries what the regex matched.
+#[cfg(unix)]
+#[test]
+fn mock_capture_fits_once_found_in_any_message_and_fills_the_tool_call() {
+    let dir = TempDir::new("mock-capture");
+    let scenario = dir.0.join("scenario.json");
+    fs::write(
+        &scenario,
+        r#"{"replies": [{"match": "answer it", "capture": "steer:[0-9a-f]+",
+            "tool_calls": [{"name": "mesh__answer_steer", "arguments": {"steer": "{captured}"}}]}]}"#,
+    )
+    .unwrap();
+    let printed = run_python(
+        r#"import json, sys, mock_llm
+scenario = mock_llm.Scenario(sys.argv[1])
+print(json.dumps(scenario.pick([{"role": "user", "content": "answer it"}])))
+reply, captured = scenario.pick([
+    {"role": "assistant", "content": "handed steer:ab12"},
+    {"role": "user", "content": "answer it"},
+])
+print(captured)
+print(scenario.tool_calls(reply, captured)[0]["function"]["arguments"])
+"#,
+        &[&scenario],
+    );
+    assert_eq!(
+        printed,
+        "[null, null]\nsteer:ab12\n{\"steer\": \"steer:ab12\"}\n"
+    );
+}
+
+/// The steering tape's peer starts after the one word `Joined`, since the TUI
+/// draws each word apart and the peer reads the screen log with every escape
+/// dropped; a scenario without `start_after` falls back to the whole phrase.
+#[cfg(unix)]
+#[test]
+fn the_peer_starts_after_the_scenario_s_start_after_text() {
+    let dir = TempDir::new("peer-start-after");
+    let bare = dir.0.join("bare.json");
+    fs::write(&bare, r#"{"peer": {"session": "reviewer"}}"#).unwrap();
+    let steering = demos().join("scenarios").join("mesh--steering.json");
+    let start_after = |scenario: &Path| {
+        let out = run_record_function(
+            "peer_setting",
+            r#"die() { echo "$*" >&2; exit 1; }"#,
+            r#"peer_setting "$1" start_after "Joined the mesh as ""#,
+            &[scenario],
+        );
+        assert!(out.status.success(), "peer_setting failed: {out:?}");
+        String::from_utf8(out.stdout).unwrap()
+    };
+    assert_eq!(start_after(&steering), "Joined\n");
+    assert_eq!(start_after(&bare), "Joined the mesh as \n");
+
+    let screen = dir.0.join("screen.log");
+    fs::write(
+        &screen,
+        "\x1b[2;1HJoined\x1b[2;8Hthe\x1b[2;12Hmesh\x1b[2;17Has",
+    )
+    .unwrap();
+    let shows = run_python(
+        r#"import sys, mesh_peer
+print(mesh_peer.file_shows(sys.argv[1], "Joined"), mesh_peer.file_shows(sys.argv[1], "Joined the mesh as "))
+"#,
+        &[&screen],
+    );
+    assert_eq!(shows, "True False\n");
+}
+
+/// The scenario's `mesh` string goes into the demo config's mesh block, each line
+/// under it, and one that is not a string is refused.
+#[cfg(unix)]
+#[test]
+fn the_scenario_s_mesh_string_joins_the_demo_config_s_mesh_block() {
+    let dir = TempDir::new("mesh-config");
+    let config = dir.0.join("config.yaml");
+    let write = |scenario: &Path| {
+        fs::write(
+            &config,
+            "model: demo\nclients:\n  - type: openai-compatible\n",
+        )
+        .unwrap();
+        run_record_function(
+            "write_mesh_config",
+            "demo=\"$1\" rnsd_port=4242",
+            r#"write_mesh_config "$1" 5555 "$2""#,
+            &[&dir.0, scenario],
+        )
+    };
+
+    let out = write(&demos().join("scenarios").join("mesh--steering.json"));
+    assert!(out.status.success(), "write_mesh_config failed: {out:?}");
+    let written = fs::read_to_string(&config).unwrap();
+    assert!(
+        written.ends_with(
+            "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n  steering:\n    enabled: true\n"
+        ),
+        "{written}"
+    );
+    assert!(written.contains("    name: peer\n"), "{written}");
+
+    let not_a_string = dir.0.join("not-a-string.json");
+    fs::write(
+        &not_a_string,
+        r#"{"mesh": {"steering": {"enabled": true}}}"#,
+    )
+    .unwrap();
+    let out = write(&not_a_string);
+    assert!(!out.status.success(), "{out:?}");
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("\"mesh\" must be a string of YAML lines"),
+        "{out:?}"
+    );
+}
+
 #[test]
 fn every_tape_has_a_scenario_and_every_scenario_a_tape() {
     let tapes = stems(&demos().join("tapes"), "tape");

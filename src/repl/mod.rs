@@ -16297,7 +16297,9 @@ mod steer_turn_tests {
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
     use crate::mesh::MeshSlot;
     use crate::mesh::Rfc3339;
-    use crate::mesh::pending::{EscalationClass, InboundRecord, SteerMark, SteerProposal};
+    use crate::mesh::pending::{
+        EscalationClass, InboundRecord, SteerMark, SteerProposal, SteerStep,
+    };
     use crate::mesh::steering::SteerHandle;
     use crate::mesh::steering::handoff::STEER_OPENING_PREAMBLE;
     use crate::mesh::test_support::{
@@ -16360,19 +16362,10 @@ mod steer_turn_tests {
         }
 
         fn file_steer(&self, id: &str, content: &str) -> SteerHandle {
-            self.file_steer_marked(id, content, |_| {})
-        }
-
-        fn file_steer_marked(
-            &self,
-            id: &str,
-            content: &str,
-            adjust: impl FnOnce(&mut SteerMark),
-        ) -> SteerHandle {
             let now = SystemTime::now();
             let (identity, destination) = (&self.identity, &self.destination);
             let handle = SteerHandle::mint(identity, destination, id).unwrap();
-            let mut mark = SteerMark::new(
+            let mark = SteerMark::new(
                 handle.clone(),
                 SteerProposal {
                     title: None,
@@ -16382,7 +16375,6 @@ mod steer_turn_tests {
                     files_withheld: 0,
                 },
             );
-            adjust(&mut mark);
             let record = InboundRecord {
                 id: id.to_string(),
                 peer_identity: identity.clone(),
@@ -16625,10 +16617,10 @@ mod steer_turn_tests {
         steering.file_steer("s1", "held-probe");
         let deferred = DeferredSteers::default();
         assert!(steer_turn_at_break(&ctx, "half a line", &deferred).is_none());
-        steering.file_steer_marked("s2", "failed-probe", |mark| {
-            mark.turn_begun = true;
-            mark.opening_failed = true;
-        });
+        steering.file_steer("s2", "failed-probe");
+        let store = steering.mesh.inbound_store().unwrap();
+        assert!(store.advance_steer("s2", SteerStep::ClaimTurn).unwrap());
+        assert!(store.advance_steer("s2", SteerStep::OpeningFailed).unwrap());
         let now = SystemTime::now();
         assert_eq!(
             ctx.unhanded_steers(now).len(),

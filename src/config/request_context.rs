@@ -11412,6 +11412,8 @@ mod steer_delivery_tests {
         .expect("the turn did not finish within 10s")
     }
 
+    /// The steer a failed request carried is not committed, and the next turn's request,
+    /// which the runner accepts, hands it over and commits it once.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_request_hands_over_no_steer_from_its_preamble() {
         let mut session = SteeringSession::start("rc-steer-fail-preamble").await;
@@ -11435,9 +11437,25 @@ mod steer_delivery_tests {
         assert!(request.contains("fail-preamble-probe"), "{request}");
         session.assert_unhanded(&idle, "s1", &handle);
         assert!(handed_fires(&hooks).is_empty(), "{:?}", hooks.snapshot());
-        let mut next = Input::from_str(&session.ctx, "again", None).unwrap();
-        session.ctx.apply_steering(&mut next);
-        assert!(sent(&next).contains("fail-preamble-probe"), "offered again");
+
+        let retried = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&retried);
+        let mut runner = completion_runner(move |input, _ctx, _abort| {
+            seen.lock().push(sent(input));
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let next = Input::from_str(&session.ctx, "again", None).unwrap();
+        drive(&mut session.ctx, next, &mut runner).await.unwrap();
+
+        let retried = retried.lock().clone();
+        let [request] = &retried[..] else {
+            panic!("{retried:?}");
+        };
+        assert!(request.contains("fail-preamble-probe"), "offered again");
+        assert!(session.ctx.steers_handed.lock().contains(&handle));
+        assert!(session.delivered("s1"));
+        assert_eq!(steered_lines(&idle).len(), 1);
+        assert_eq!(handed_fires(&hooks).len(), 1, "{:?}", hooks.snapshot());
         session.stop().await;
     }
 

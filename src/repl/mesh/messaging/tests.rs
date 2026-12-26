@@ -843,14 +843,19 @@ fn pending_lists_both_directions_or_says_none() {
 /// a question that is no steer reads as it always has.
 #[test]
 fn pending_marks_a_steer_and_whether_its_turn_began() {
-    use crate::mesh::pending::{EscalationClass, SteerMark, SteerProposal};
+    use crate::mesh::pending::{
+        EscalationClass, InboundStore, SteerMark, SteerProposal, SteerStep,
+    };
     use crate::mesh::steering::SteerHandle;
+    use crate::mesh::test_support::TempDir;
     let now = pending_now();
+    let tmp = TempDir::new("repl-pending-steer");
+    let store = InboundStore::new(&tmp.path, "instance");
     let steer_row = |id: &str, turn_begun: bool| {
         let record = inbound(id, "");
         let handle =
             SteerHandle::mint(&record.peer_identity, &record.peer_destination, id).unwrap();
-        let mut mark = SteerMark::new(
+        let mark = SteerMark::new(
             handle,
             SteerProposal {
                 title: None,
@@ -860,13 +865,16 @@ fn pending_marks_a_steer_and_whether_its_turn_began() {
                 files_withheld: 0,
             },
         );
-        mark.turn_begun = turn_begun;
         let record = InboundRecord {
             class: EscalationClass::Proposal,
             steer: Some(mark),
             ..record
         };
-        QuestionRow::inbound(&record, "alice".to_string(), now)
+        store.upsert(record, now).unwrap();
+        if turn_begun {
+            assert!(store.advance_steer(id, SteerStep::ClaimTurn).unwrap());
+        }
+        QuestionRow::inbound(&store.get(id).unwrap().unwrap(), "alice".to_string(), now)
     };
     let escalated = [
         steer_row("p1", false),

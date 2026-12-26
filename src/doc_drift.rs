@@ -2753,8 +2753,11 @@ fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
         COMMANDS
             .iter()
             .filter(|spec| spec.group == "steering")
-            .filter_map(|spec| spec.note)
-            .map(str::to_string),
+            .map(|spec| {
+                spec.note
+                    .unwrap_or_else(|| panic!("`steering {}` has no note", spec.verb))
+                    .to_string()
+            }),
     );
     assert_phrase_fixture(&needles);
 

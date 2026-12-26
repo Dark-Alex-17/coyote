@@ -4,16 +4,18 @@
 use crate::client::{ClientConfig, Model, ModelData};
 use crate::config::{AppConfig, AppState};
 
-use serde_json::json;
+use serde_json::{Value, json};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::Arc;
+use std::time::Duration;
 
 /// The question the envoy model puts to the owner for every proposal.
 pub(crate) const ENVOY_QUESTION: &str = "The peer proposes a change; may it go ahead?";
 
-/// Answers a request carrying no tool result by escalating through `user__input`, and
-/// one that carries one by a short closing line, so every peer message is escalated.
+/// Answers a request whose last message is not a tool result by escalating through
+/// `user__input`, and one whose last message is by a short closing line, so every peer
+/// message is escalated.
 pub(crate) struct EnvoyModel {
     port: u16,
 }
@@ -28,7 +30,7 @@ impl EnvoyModel {
                 let Some(body) = request_body(&mut stream) else {
                     continue;
                 };
-                let reply = if body.contains("\"role\":\"tool\"") {
+                let reply = if ends_with_tool_result(&body) {
                     text_completion("The question has gone to the owner.")
                 } else {
                     escalating_completion()
@@ -71,7 +73,17 @@ impl EnvoyModel {
     }
 }
 
+fn ends_with_tool_result(body: &str) -> bool {
+    serde_json::from_str::<Value>(body).is_ok_and(|request| {
+        request["messages"]
+            .as_array()
+            .and_then(|messages| messages.last())
+            .is_some_and(|last| last["role"] == "tool")
+    })
+}
+
 fn request_body(stream: &mut TcpStream) -> Option<String> {
+    stream.set_read_timeout(Some(Duration::from_secs(5))).ok()?;
     let mut raw = Vec::new();
     let mut chunk = [0u8; 4096];
     let (header_end, length) = loop {

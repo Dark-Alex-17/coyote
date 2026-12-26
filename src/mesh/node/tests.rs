@@ -21503,6 +21503,44 @@ async fn the_slot_offers_steer_and_open_steers_only_while_the_sender_may_steer()
     relay_handle.abort();
 }
 
+/// A granted sender whose peer row names a hash that does not decode, or one that does
+/// not derive its destination, fails the origin proof, so its steer is not offered.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn open_steers_holds_back_a_steer_whose_sender_s_origin_does_not_prove() {
+    use crate::mesh::test_support::{derived_sighting, heard_by, steer_record, steering_node};
+
+    let sender = derived_sighting("node-steer-origin", None);
+    let (node, slot, relay_handle) = steering_node("node-steer-origin", &sender).await;
+    let now = SystemTime::now();
+    slot.inbound_store()
+        .unwrap()
+        .upsert(steer_record(&sender, "s1", now), now)
+        .unwrap();
+
+    let other_name = derived_sighting("node-steer-origin-other", None).name_hash;
+    for name_hash in ["zz".to_string(), other_name] {
+        heard_by(
+            &node,
+            &PeerSighting {
+                destination_hash: sender.destination_hash.clone(),
+                identity_hash: sender.identity_hash.clone(),
+                name_hash: name_hash.clone(),
+                public_key: None,
+                display_name: None,
+                protocol_version: 1,
+            },
+        );
+        assert!(slot.open_steers(now).is_empty(), "name hash {name_hash}");
+    }
+
+    heard_by(&node, &sender);
+    assert_eq!(open_steer_ids(&slot, now), ["s1"]);
+
+    assert!(slot.stop().await.unwrap());
+    relay_handle.abort();
+}
+
 /// A filed steer stays out of `open_steers` until its sender has been told, and the
 /// epoch moves with the filing, the announce, each close and each re-filing.
 #[cfg(unix)]
