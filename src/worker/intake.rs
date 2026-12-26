@@ -4,6 +4,7 @@
 //! comes through here too.
 
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
+use super::notices::TaskReports;
 use super::replies::{accepted_reply, terminal_reply};
 use crate::config::mesh_config::WorkerConfig;
 use crate::mesh::message::{
@@ -121,6 +122,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
         queue: WorkQueue,
         cache_dir: PathBuf,
         boxes: Arc<Boxes<R>>,
+        reports: TaskReports,
     ) -> Self {
         Self {
             trust,
@@ -130,7 +132,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             work_root: config.work_root_in(&cache_dir),
             cache_dir,
             session_ttl: Duration::from_secs(config.session_ttl_days.saturating_mul(SECS_PER_DAY)),
-            queue: Mutex::new(queue),
+            queue: Mutex::new(queue.with_observer(reports.observer())),
             sessions: Mutex::new(()),
             boxes,
         }
@@ -541,6 +543,7 @@ fn unix_secs(time: SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::mesh::events::MeshHooks;
     use crate::mesh::idle::IdleSink;
     use crate::mesh::limits::{RefusalReason, RefusalWindow};
     use crate::mesh::message::{
@@ -638,6 +641,7 @@ mod tests {
             fixture.queue(),
             fixture.cache_dir(),
             Arc::new(Boxes::with_runtime(runtime)),
+            TaskReports::hooks_only(MeshHooks::default()),
         )
     }
 

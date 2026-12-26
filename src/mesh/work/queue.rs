@@ -16,8 +16,10 @@ use crate::mesh::work::task::{
 use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock, create_private_dir_all};
 
 use anyhow::Context;
+use log::{debug, warn};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
 const NOUN: &str = "work queue";
@@ -200,9 +202,19 @@ pub(crate) enum CancelBy {
     Owner,
 }
 
-/// Told every committed transition, after the file holds it. It gets the `Transition`
-/// by value, so the `TerminalReply` inside is handed out once.
-pub(crate) type TransitionObserver = Box<dyn FnMut(Transition) + Send>;
+/// One committed change as the observer is told it: the task and the queue as the file
+/// now holds them, and the moment the commit was stamped with. The `Transition` comes by
+/// value, so the `TerminalReply` inside is handed out once.
+pub(crate) struct Committed<'a> {
+    pub record: &'a TaskRecord,
+    pub queue: &'a QueueSnapshot,
+    pub transition: Transition,
+    pub now: u64,
+}
+
+/// Told every committed transition, once each, after the file holds it and the lock is
+/// released. A panic inside it is caught and logged, so the commit stands.
+pub(crate) type TransitionObserver = Box<dyn for<'a> FnMut(Committed<'a>) + Send>;
 
 pub(crate) fn work_queue_dir(cache_dir: &Path) -> PathBuf {
     mesh_cache_dir(cache_dir).join("work")
@@ -228,10 +240,6 @@ impl WorkQueue {
         Ok(queue)
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no observer reports work events yet")
-    )]
     pub(crate) fn with_observer(mut self, observer: TransitionObserver) -> Self {
         self.observer = Some(observer);
         self
@@ -268,7 +276,8 @@ impl WorkQueue {
     /// admitted already finished with that outcome, which is returned in place of what
     /// `verdict` passes with. When it passes, `stage` runs with the lock still held and
     /// before the file is written; when `stage` fails nothing is admitted and its error
-    /// comes back as `Io`.
+    /// comes back as `Io`. The observer is told the admission, then the finish of a task
+    /// admitted already finished.
     pub(crate) fn admit_checked<T>(
         &mut self,
         mut task: TaskRecord,
@@ -276,25 +285,28 @@ impl WorkQueue {
         verdict: impl FnOnce(&QueueSnapshot) -> Result<T, TerminalOutcome>,
         stage: impl FnOnce(&T) -> anyhow::Result<()>,
     ) -> Result<Result<T, TerminalOutcome>, QueueError> {
-        let (verdict, transition) = self.commit(now, |doc| {
+        let observed = self.observer.is_some();
+        let id = task.id.clone();
+        let (verdict, transitions, queue) = self.commit(now, |doc| {
             doc.refuse_held_id(&task)?;
             doc.refuse_past_held_bounds(&task.requester)?;
             let verdict = verdict(&QueueSnapshot::new(doc.tasks.clone()));
-            let transition = match &verdict {
+            let mut transitions = vec![Transition::admitted()];
+            match &verdict {
                 Ok(passed) => {
                     stage(passed).map_err(QueueError::Io)?;
-                    None
                 }
-                Err(outcome) => Some(
+                Err(outcome) => transitions.push(
                     task.apply(TaskEvent::Finish(outcome.clone()))
                         .map_err(QueueError::Illegal)?,
                 ),
-            };
+            }
             doc.tasks.push(task);
-            Ok((verdict, transition))
+            let queue = observed.then(|| QueueSnapshot::new(doc.tasks.clone()));
+            Ok((verdict, transitions, queue))
         })?;
-        if let (Some(observer), Some(transition)) = (&mut self.observer, transition) {
-            observer(transition);
+        if let Some(queue) = queue {
+            self.tell(&queue, &id, transitions, now);
         }
         Ok(verdict)
     }
@@ -359,7 +371,7 @@ impl WorkQueue {
         usage: Option<TaskUsage>,
         now: u64,
     ) -> Result<(), QueueError> {
-        let transition = self.commit(now, |doc| {
+        self.commit_and_tell(task, now, |doc| {
             let record = doc.task_mut(task)?;
             if let Some(usage) = usage {
                 record.record_usage(usage);
@@ -367,11 +379,7 @@ impl WorkQueue {
             record
                 .apply(TaskEvent::Finish(outcome))
                 .map_err(QueueError::Illegal)
-        })?;
-        if let Some(observer) = &mut self.observer {
-            observer(transition);
-        }
-        Ok(())
+        })
     }
 
     /// The unsent terminal reply of `task`, claimed in one commit for the caller to send
@@ -404,15 +412,56 @@ impl WorkQueue {
         now: u64,
         allowed: impl FnOnce(&TaskRecord) -> Result<(), QueueError>,
     ) -> Result<(), QueueError> {
-        let transition = self.commit(now, |doc| {
+        self.commit_and_tell(task, now, |doc| {
             let record = doc.task_mut(task)?;
             allowed(record)?;
             record.apply(event).map_err(QueueError::Illegal)
+        })
+    }
+
+    /// `commit` for a change to one task, telling the observer once the file holds it.
+    /// The queue is copied for the observer only when there is one.
+    fn commit_and_tell(
+        &mut self,
+        task: &str,
+        now: u64,
+        change: impl FnOnce(&mut QueueDoc) -> Result<Transition, QueueError>,
+    ) -> Result<(), QueueError> {
+        let observed = self.observer.is_some();
+        let (transition, queue) = self.commit(now, |doc| {
+            let transition = change(doc)?;
+            Ok((
+                transition,
+                observed.then(|| QueueSnapshot::new(doc.tasks.clone())),
+            ))
         })?;
-        if let Some(observer) = &mut self.observer {
-            observer(transition);
+        if let Some(queue) = queue {
+            self.tell(&queue, task, vec![transition], now);
         }
         Ok(())
+    }
+
+    fn tell(&mut self, queue: &QueueSnapshot, task: &str, transitions: Vec<Transition>, now: u64) {
+        let Some(observer) = &mut self.observer else {
+            return;
+        };
+        let Some(record) = queue.find(task) else {
+            debug!("A committed task was missing from the queue the observer was handed");
+            return;
+        };
+        for transition in transitions {
+            let told = catch_unwind(AssertUnwindSafe(|| {
+                observer(Committed {
+                    record,
+                    queue,
+                    transition,
+                    now,
+                });
+            }));
+            if told.is_err() {
+                warn!("A work queue observer panicked after a commit; the commit stands");
+            }
+        }
     }
 
     /// Re-reads the file under the lock, drops expired tombstones, applies `change` and
@@ -461,6 +510,18 @@ impl QueueSnapshot {
         &self.records
     }
 
+    pub(crate) fn find(&self, id: &str) -> Option<&TaskRecord> {
+        self.records.iter().find(|record| record.id == id)
+    }
+
+    /// The tasks that have not ended yet, running ones included.
+    pub(crate) fn depth(&self) -> usize {
+        self.records
+            .iter()
+            .filter(|record| record.is_open())
+            .count()
+    }
+
     /// `(queued, running)` per requester identity hash. Queued is admitted or accepted and
     /// not yet handed to the runs group; running is every state that holds its thread,
     /// cancelling included. An identity with neither is absent.
@@ -487,9 +548,10 @@ impl QueueSnapshot {
 mod tests {
     use super::*;
     use crate::mesh::limits::RefusalReason;
+    use crate::mesh::message::Disposition;
     use crate::mesh::test_support::TempDir;
     use crate::mesh::work::fields::{FailureReason, SessionFlag};
-    use crate::mesh::work::task::TerminalOutcome;
+    use crate::mesh::work::task::{TerminalOutcome, WorkEvent};
     use std::fs;
     use std::sync::{Arc, Mutex};
 
@@ -553,8 +615,8 @@ mod tests {
     fn recording(queue: WorkQueue) -> (WorkQueue, Arc<Mutex<Vec<Transition>>>) {
         let seen = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&seen);
-        let queue = queue.with_observer(Box::new(move |transition: Transition| {
-            sink.lock().unwrap().push(transition);
+        let queue = queue.with_observer(Box::new(move |committed: Committed<'_>| {
+            sink.lock().unwrap().push(committed.transition);
         }));
         (queue, seen)
     }
@@ -720,11 +782,13 @@ mod tests {
         let sink = Arc::clone(&persisted);
         let mut queue = WorkQueue::open_in(&tmp.path)
             .unwrap()
-            .with_observer(Box::new(move |transition: Transition| {
+            .with_observer(Box::new(move |committed: Committed<'_>| {
                 let on_disk = WorkQueue::open_in(&dir).unwrap().snapshot().unwrap();
-                sink.lock()
-                    .unwrap()
-                    .push((transition.to.clone(), on_disk.records()[0].state().clone()));
+                sink.lock().unwrap().push((
+                    committed.transition.to.clone(),
+                    on_disk.records()[0].state().clone(),
+                    &on_disk == committed.queue,
+                ));
             }));
         queue.admit(task("t1", &alice()), NOW).unwrap();
 
@@ -735,8 +799,9 @@ mod tests {
 
         let persisted = persisted.lock().unwrap();
         assert_eq!(persisted.len(), 2);
-        for (told, on_disk) in persisted.iter() {
+        for (told, on_disk, same_queue) in persisted.iter() {
             assert_eq!(told, on_disk);
+            assert!(same_queue);
         }
     }
 
@@ -1136,5 +1201,56 @@ mod tests {
             .unwrap();
         assert_eq!(refused, Err(FailureReason::Expired.into()));
         assert_eq!(ids(&queue), ["t2"]);
+    }
+
+    #[test]
+    fn an_admission_is_told_once_and_a_refused_one_then_its_finish() {
+        let tmp = TempDir::new("work-queue-admit-told");
+        let (mut queue, seen) = recording(WorkQueue::open_in(&tmp.path).unwrap());
+        queue
+            .admit_checked(task("t1", &alice()), NOW, |_| Ok(()), |_| Ok(()))
+            .unwrap()
+            .unwrap();
+        queue
+            .admit_checked(
+                task("t2", &alice()),
+                NOW,
+                |_| Err::<(), _>(FailureReason::Expired.into()),
+                |_| Ok(()),
+            )
+            .unwrap()
+            .unwrap_err();
+
+        let events: Vec<WorkEvent> = seen.lock().unwrap().iter().map(WorkEvent::from).collect();
+        assert_eq!(
+            events,
+            [
+                WorkEvent::Admitted,
+                WorkEvent::Admitted,
+                WorkEvent::Finished(Disposition::Failed),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_panicking_observer_leaves_the_commit_standing_and_hears_the_next() {
+        let tmp = TempDir::new("work-queue-observer-panic");
+        let calls = Arc::new(Mutex::new(0));
+        let counted = Arc::clone(&calls);
+        let mut queue = WorkQueue::open_in(&tmp.path)
+            .unwrap()
+            .with_observer(Box::new(move |_: Committed<'_>| {
+                *counted.lock().unwrap() += 1;
+                panic!("observer failure");
+            }));
+        queue.admit(task("t1", &alice()), NOW).unwrap();
+
+        queue.transition("t1", accept(), NOW).unwrap();
+        queue
+            .request_cancel("t1", CancelBy::Owner, NOW)
+            .expect("a commit stands after its observer panicked");
+
+        assert_eq!(state_of(&queue, "t1"), cancelled());
+        assert_eq!(*calls.lock().unwrap(), 2);
     }
 }

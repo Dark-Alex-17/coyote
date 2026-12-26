@@ -6,6 +6,7 @@
 
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
 use super::fetch_inputs::{FetchedInput, fetch_inputs, has_references, write_inputs};
+use super::notices::TaskReports;
 use super::publish::{FinishedRun, answered_with_artifacts, capped_answer};
 use super::replies::{started_notice, terminal_reply};
 use super::runs_bridge::{
@@ -330,6 +331,7 @@ pub(crate) struct SchedulerSetup<R: BoxRuntime = SbxRuntime> {
     pub(crate) fetch: MeshFetch,
     /// `WORK_PUBLISH_TIMEOUT` outside tests.
     pub(crate) publish_timeout: Duration,
+    pub(crate) reports: TaskReports,
 }
 
 pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
@@ -374,7 +376,7 @@ struct Placement {
 impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     pub(crate) fn new(setup: SchedulerSetup<R>) -> Result<Self, QueueUnreadable> {
         Ok(Self {
-            queue: WorkQueue::open(&setup.cache_dir)?,
+            queue: WorkQueue::open(&setup.cache_dir)?.with_observer(setup.reports.observer()),
             setup,
             prev_runs: None,
             replay: Vec::new(),
@@ -1203,6 +1205,7 @@ mod tests {
     use super::runs_bridge::test_support::{start_tagged, wait_for};
     use super::*;
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
+    use crate::mesh::events::MeshHooks;
     use crate::mesh::file_share::FetchReply;
     use crate::mesh::hex_lower;
     use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, RawPart};
@@ -1769,6 +1772,7 @@ mod tests {
                 worker: self.fixture.config().clone(),
                 fetch: MeshFetch::default(),
                 publish_timeout: WORK_PUBLISH_TIMEOUT,
+                reports: TaskReports::hooks_only(MeshHooks::default()),
             })
             .unwrap()
         }

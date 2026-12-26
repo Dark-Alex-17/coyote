@@ -64,6 +64,7 @@ use crate::utils::{
     resolve_home_dir, resync_cursor_queries, run_command, run_shell_captured, set_text,
     sniff_supported_image, strip_image_slots, temp_file,
 };
+use crate::worker::notices::WorkWatch;
 
 use crate::sandbox::SANDBOX_ENV_FLAG;
 use crate::{config, graph, mcp, resolve_oauth_client};
@@ -637,6 +638,8 @@ pub struct Repl {
     prompt: ReplPrompt,
     abort_signal: AbortSignal,
     idle: Option<IdleDriver>,
+    /// Shows the worker's task notices when this config runs one in another process.
+    _work_watch: Option<WorkWatch>,
     digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
     envoy: Arc<EnvoyRunner>,
     mesh_hooks: Arc<MeshHookBridge>,
@@ -674,6 +677,7 @@ impl Repl {
         let abort_signal = create_abort_signal();
         // Last, so a failed editor set-up leaves no loop task behind.
         let idle = IdleDriver::start(Arc::clone(&ctx), Arc::clone(&app_state));
+        let work_watch = WorkWatch::for_session(&app.mesh, Arc::clone(&app_state.mesh));
         let envoy = EnvoyRunner::start(app_state);
         envoy.attach();
 
@@ -683,6 +687,7 @@ impl Repl {
             prompt,
             abort_signal,
             idle: Some(idle),
+            _work_watch: work_watch,
             digest,
             envoy,
             mesh_hooks,

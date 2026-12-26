@@ -188,7 +188,6 @@ pub(crate) enum MeshEvent {
         access_id: String,
         decision: AccessDecision,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
     TaskReceived {
         id: String,
         identity: String,
@@ -198,7 +197,6 @@ pub(crate) enum MeshEvent {
     },
     /// `profile` is always the owner-configured profile name the task matched, never the
     /// string the peer asked for.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
     TaskAccepted {
         id: String,
         identity: String,
@@ -208,7 +206,6 @@ pub(crate) enum MeshEvent {
         queue_depth: usize,
     },
     /// `profile` is `None` when no configured profile matched.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
     TaskRefused {
         id: String,
         identity: String,
@@ -216,16 +213,15 @@ pub(crate) enum MeshEvent {
         profile: Option<String>,
         reason: RefusalReason,
     },
-    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
+    /// `session` is `None` when the record names no session it was accepted into.
     TaskStarted {
         id: String,
         identity: String,
         destination: String,
         profile: String,
-        session: SessionFlag,
+        session: Option<SessionFlag>,
     },
     /// `failure` is `None` when the task answered.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
     TaskFinished {
         id: String,
         identity: String,
@@ -236,7 +232,6 @@ pub(crate) enum MeshEvent {
         tokens: u64,
     },
     /// `duration_ms` is `None` when the task was cancelled before it started.
-    #[cfg_attr(not(test), expect(dead_code, reason = "task events do not fire yet"))]
     TaskCancelled {
         id: String,
         identity: String,
@@ -777,7 +772,11 @@ impl MeshEvent {
             } => {
                 push_task(&mut envs, id, identity, destination);
                 envs.push((TASK_PROFILE, profile.clone()));
-                envs.push((TASK_SESSION, session.as_str().to_string()));
+                push_opt(
+                    &mut envs,
+                    TASK_SESSION,
+                    session.map(|session| session.as_str().to_string()),
+                );
             }
             Self::TaskFinished {
                 id,
@@ -1045,7 +1044,7 @@ mod tests {
                 identity: fingerprint.clone(),
                 destination: destination.clone(),
                 profile: "review".to_string(),
-                session: SessionFlag::Fresh,
+                session: Some(SessionFlag::Fresh),
             },
             MeshEvent::TaskFinished {
                 id: "t-1".to_string(),
@@ -1271,6 +1270,17 @@ mod tests {
         }
         .envs();
         assert_eq!(env_value(&envs, TASK_DURATION_MS), None);
+        assert_eq!(env_value(&envs, TASK_PROFILE), Some("review"));
+
+        let envs = MeshEvent::TaskStarted {
+            id: "t-1".to_string(),
+            identity: "id".to_string(),
+            destination: "dest".to_string(),
+            profile: "review".to_string(),
+            session: None,
+        }
+        .envs();
+        assert_eq!(env_value(&envs, TASK_SESSION), None);
         assert_eq!(env_value(&envs, TASK_PROFILE), Some("review"));
     }
 

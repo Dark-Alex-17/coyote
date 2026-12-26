@@ -20,6 +20,7 @@ use crate::mesh::snapshot::TurnState;
 use crate::mesh::{MeshSlot, POST_STOP_GRACE, SHUTDOWN_GRACE};
 use crate::render::{MeshVerbError, command_error_text, render_command_error};
 use crate::repl::mesh::{self, MESH_NEEDS_SESSION};
+use crate::worker::notices::WorkWatch;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
@@ -51,11 +52,14 @@ pub(super) struct MeshHost {
     digest: Arc<parking_lot::Mutex<MeshDigestDriver>>,
     envoy: Arc<EnvoyRunner>,
     session_note: AtomicBool,
+    /// Shows the worker's task notices when this config runs one in another process.
+    _work_watch: Option<WorkWatch>,
 }
 
 impl MeshHost {
     /// The live prefix, the hook bridge, the digest driver as the slot's progress hook,
-    /// and the envoy, attached last.
+    /// the worker's notices when the config enables a worker, and the envoy, attached
+    /// last.
     pub(super) fn start(ctx: &RequestContext) -> Arc<Self> {
         install_live_prefix(ctx.app.mesh.command_prefix());
         let hooks = MeshHookBridge::new(Arc::clone(&ctx.app));
@@ -66,6 +70,7 @@ impl MeshHost {
         ctx.app
             .mesh
             .set_digest_hook(Arc::clone(&digest) as Arc<dyn MeshDigestHook>);
+        let work_watch = WorkWatch::for_session(&ctx.app.config.mesh, Arc::clone(&ctx.app.mesh));
         let envoy = EnvoyRunner::start(Arc::clone(&ctx.app));
         envoy.attach();
         Arc::new(Self {
@@ -74,6 +79,7 @@ impl MeshHost {
             digest,
             envoy,
             session_note: AtomicBool::new(false),
+            _work_watch: work_watch,
         })
     }
 
@@ -232,5 +238,10 @@ impl MeshHost {
     #[cfg(test)]
     pub(super) fn digest_driver(&self) -> &parking_lot::Mutex<MeshDigestDriver> {
         &self.digest
+    }
+
+    #[cfg(test)]
+    pub(super) fn watches_work(&self) -> bool {
+        self._work_watch.is_some()
     }
 }

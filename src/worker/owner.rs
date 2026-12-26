@@ -3,8 +3,10 @@
 //! the REPL renders the results, and the full-screen UI is meant to call the same
 //! functions.
 
+use super::notices::TaskReports;
 use super::runs_bridge::{self, RunsPaths};
 use crate::config::mesh_config::WorkerConfig;
+use crate::mesh::events::MeshHooks;
 use crate::mesh::trust::{TrustStore, parse_hash, same_hash};
 use crate::mesh::work::card::{WorkOffer, card_preview};
 use crate::mesh::work::fields::ParamDescriptor;
@@ -85,9 +87,11 @@ pub(crate) fn revoke(store: &TrustStore, identity: &str) -> Result<()> {
     store.remove_work_grant(identity)
 }
 
-/// Records the cancel in the queue file, where the worker process picks it up.
-pub(crate) fn cancel(cache_dir: &Path, task: &str, now: u64) -> Result<()> {
-    let mut queue = WorkQueue::open(cache_dir)?;
+/// Records the cancel in the queue file, where the worker process picks it up. A task
+/// the cancel ends at once fires its hook here, in the process that committed it.
+pub(crate) fn cancel(cache_dir: &Path, task: &str, now: u64, hooks: MeshHooks) -> Result<()> {
+    let mut queue =
+        WorkQueue::open(cache_dir)?.with_observer(TaskReports::hooks_only(hooks).observer());
     queue
         .request_cancel(task, CancelBy::Owner, now)
         .map_err(|err| anyhow!("Task {task} was not cancelled: {err}."))
@@ -800,8 +804,8 @@ mod tests {
         queue.admit(admitted("t0002abc", &alice), NOW).unwrap();
         submit(&mut queue, "t0002abc", 7);
 
-        cancel(&tmp.path, "t0001abc", NOW).unwrap();
-        cancel(&tmp.path, "t0002abc", NOW).unwrap();
+        cancel(&tmp.path, "t0001abc", NOW, MeshHooks::default()).unwrap();
+        cancel(&tmp.path, "t0002abc", NOW, MeshHooks::default()).unwrap();
 
         assert!(matches!(
             state_of(&tmp.path, "t0001abc"),
@@ -811,7 +815,9 @@ mod tests {
             state_of(&tmp.path, "t0002abc"),
             TaskState::Cancelling { run_id: 7, .. }
         ));
-        let err = cancel(&tmp.path, "t0009abc", NOW).unwrap_err().to_string();
+        let err = cancel(&tmp.path, "t0009abc", NOW, MeshHooks::default())
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("t0009abc"), "{err}");
     }
 
@@ -824,7 +830,7 @@ mod tests {
         queue.admit(admitted("t0002abc", &alice), NOW).unwrap();
         submit(&mut queue, "t0002abc", 7);
         queue.admit(admitted("t0003abc", &alice), NOW).unwrap();
-        cancel(&tmp.path, "t0003abc", NOW).unwrap();
+        cancel(&tmp.path, "t0003abc", NOW, MeshHooks::default()).unwrap();
 
         assert!(open_task(&tmp.path, "t0001abc").unwrap());
         assert!(open_task(&tmp.path, "t0002abc").unwrap());

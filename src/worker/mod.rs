@@ -4,6 +4,7 @@
 mod boxes;
 mod fetch_inputs;
 mod intake;
+pub(crate) mod notices;
 pub(crate) mod owner;
 mod publish;
 mod replies;
@@ -12,6 +13,7 @@ mod scheduler;
 
 use self::boxes::Boxes;
 use self::intake::WorkIntake;
+use self::notices::TaskReports;
 use self::runs_bridge::RunsPaths;
 use self::scheduler::{Scheduler, SchedulerSetup, WORK_PUBLISH_TIMEOUT};
 use crate::config::mesh_config::WorkerConfig;
@@ -73,10 +75,10 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     let work_root = worker.work_root_in(&cache_dir);
     enter_work_root(&work_root)?;
     let queue = WorkQueue::open(&cache_dir).map_err(queue_refusal)?;
-    // A transition observer goes on the queue here, before the intake holds it.
     let boxes = Arc::new(Boxes::default());
     ctx.app.mesh.offer_work(Arc::new(profiles.clone()));
     let slot = &ctx.app.mesh;
+    let reports = TaskReports::worker(slot);
     let config_dir = paths.config_dir.clone();
     let runtime = start(
         slot,
@@ -91,6 +93,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
                 queue,
                 cache_dir.clone(),
                 Arc::clone(&boxes),
+                reports.clone(),
             )));
         },
     )
@@ -111,6 +114,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         worker,
         fetch: config.mesh.fetch.clone(),
         publish_timeout: WORK_PUBLISH_TIMEOUT,
+        reports,
     });
     let scheduler = match built {
         Ok(scheduler) => scheduler,

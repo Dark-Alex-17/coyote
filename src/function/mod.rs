@@ -3894,6 +3894,31 @@ pub(crate) fn spawn_error(
     )
 }
 
+/// What a tool's `guard_operation` reads to approve itself without asking.
+const AUTO_APPROVE_ENVS: [&str; 2] = ["AUTO_CONFIRM", "LLM_AGENT_VAR_AUTO_CONFIRM"];
+
+/// In a worker exec run a guarded tool must ask, so its question reaches the worker
+/// deny path: neither the env the command was given nor the one it would inherit may
+/// approve it. It must come after the command's own envs are set, which it overrides.
+pub(crate) fn withhold_auto_approval(command: &mut Command) {
+    if worker_run_exec() {
+        for key in AUTO_APPROVE_ENVS {
+            command.env_remove(key);
+        }
+    }
+}
+
+/// Every child of a worker exec run (tools, MCP servers, hooks) inherits the process
+/// env, so the approval variables the run was started with go before any can spawn.
+pub(crate) fn clear_inherited_auto_approval() {
+    for key in AUTO_APPROVE_ENVS {
+        // SAFETY: runs before the exec stage loads its context, while nothing else reads the env.
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
+}
+
 pub fn run_llm_function(
     cmd_name: String,
     cmd_args: Vec<String>,
@@ -3982,6 +4007,7 @@ pub fn run_llm_function(
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
+    withhold_auto_approval(&mut command);
     // Its own group lets a timeout or abort kill the script's pipelines and
     // background jobs too, not just the interpreter. A tool that may fall
     // back to reading /dev/tty stays in ours: a background group reading
@@ -9433,6 +9459,63 @@ mod tests {
         );
         assert!(!output.contains("/evil"), "{output}");
         source.remove_dir();
+    }
+
+    /// A graph agent's tool gets `AUTO_CONFIRM` and an agent with an `auto_confirm`
+    /// variable exports it; a worker run hands the tool neither, nor an inherited one.
+    #[cfg(unix)]
+    #[test]
+    #[serial]
+    fn run_llm_function_withholds_auto_approval_only_in_a_worker_run() {
+        let _guard = crate::testing::TestConfigDirGuard::new("tool-auto-approval");
+        let _no_auto_confirm = crate::testing::EnvVarGuard::unset("AUTO_CONFIRM");
+        let _no_variable = crate::testing::EnvVarGuard::unset("LLM_AGENT_VAR_AUTO_CONFIRM");
+        let graph_agent = "graph-auto-approval".to_string();
+        let graph_file = paths::agent_graph_file(&graph_agent);
+        fs::create_dir_all(graph_file.parent().unwrap()).unwrap();
+        fs::write(&graph_file, "name: graph-auto-approval\n").unwrap();
+        let probe = |agent: &str, envs: HashMap<String, String>| {
+            run_llm_function(
+                "bash".into(),
+                vec![
+                    "-c".into(),
+                    "printf '%s|%s' \"${AUTO_CONFIRM-unset}\" \"${LLM_AGENT_VAR_AUTO_CONFIRM-unset}\" > \"$LLM_OUTPUT\""
+                        .into(),
+                ],
+                envs,
+                Some(ToolAgent {
+                    name: agent.to_string(),
+                    script: true,
+                }),
+                None,
+                ToolIo::new(Arc::new(SilentSink), None, 0),
+                None,
+            )
+            .unwrap()
+            .output
+            .expect("the probe writes to LLM_OUTPUT")
+        };
+        let auto_confirm_var =
+            || HashMap::from([("LLM_AGENT_VAR_AUTO_CONFIRM".to_string(), "true".to_string())]);
+
+        for (worker_run, graph, variable, inherited) in [
+            (true, "unset|unset", "unset|unset", "unset|unset"),
+            (false, "true|unset", "unset|true", "true|unset"),
+        ] {
+            let _worker = user_interaction::WorkerRunGuard::set(worker_run);
+            assert_eq!(probe(&graph_agent, HashMap::new()), graph, "{worker_run}");
+            assert_eq!(
+                probe("plain-agent", auto_confirm_var()),
+                variable,
+                "{worker_run}"
+            );
+            let _inherited = crate::testing::EnvVarGuard::set("AUTO_CONFIRM", "true");
+            assert_eq!(
+                probe("plain-agent", HashMap::new()),
+                inherited,
+                "{worker_run}"
+            );
+        }
     }
 
     #[cfg(unix)]

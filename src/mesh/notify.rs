@@ -624,7 +624,6 @@ pub(crate) fn work_requester_refused(peer: &str, task_id: &str, reason: &str) ->
 }
 
 /// A requesting peer sent this node a task, before it is accepted or refused.
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_worker_arrived(peer: &str, task_id: &str) -> Notification {
     let text = NoticeText::default()
         .peer(peer)
@@ -633,7 +632,6 @@ pub(crate) fn work_worker_arrived(peer: &str, task_id: &str) -> Notification {
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_worker_accepted(
     peer: &str,
     task_id: &str,
@@ -649,7 +647,6 @@ pub(crate) fn work_worker_accepted(
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_worker_refused(
     peer: &str,
     task_id: &str,
@@ -664,7 +661,6 @@ pub(crate) fn work_worker_refused(
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_worker_started(peer: &str, task_id: &str, profile: &str) -> Notification {
     let text = NoticeText::default()
         .frame("started task ")
@@ -677,7 +673,6 @@ pub(crate) fn work_worker_started(peer: &str, task_id: &str, profile: &str) -> N
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_worker_finished(peer: &str, task_id: &str) -> Notification {
     let text = NoticeText::default()
         .frame("finished task ")
@@ -687,7 +682,6 @@ pub(crate) fn work_worker_finished(peer: &str, task_id: &str) -> Notification {
     Notification::new(Source::Work, text)
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "work events do not fire yet"))]
 pub(crate) fn work_worker_budget_hit(peer: &str, task_id: &str, tokens: u64) -> Notification {
     let text = NoticeText::default()
         .frame("task ")
