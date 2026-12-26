@@ -34,10 +34,6 @@ pub(crate) struct FinishedRun<'a> {
 /// paths of granted files the reply has no part for, and a cut answer also goes out whole
 /// as a summary file. Publishing the same task again, as a resend after a crash does,
 /// rebuilds the same reply and grants nothing new.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the scheduler does not publish finished runs yet")
-)]
 pub(crate) fn answered_with_artifacts(
     run: &FinishedRun<'_>,
     index: &ArtifactIndex,
