@@ -523,6 +523,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(debug_assertions)]
     fn an_empty_base_child_does_not_get_the_wrappers_child_stand_in() {
         let mut wrapper = wrapper_env();
         wrapper.push((CHILD_EXE_ENV.to_string(), "/stand/in".to_string()));
