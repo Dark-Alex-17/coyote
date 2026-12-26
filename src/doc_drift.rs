@@ -76,6 +76,7 @@ use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
     PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
 };
+use crate::mesh::work::fields::FailureReason;
 use crate::mesh::work::grant::GrantWarning;
 use crate::mesh::work::profile::PROFILE_VERBS;
 use crate::mesh::{
@@ -14066,4 +14067,57 @@ fn the_workers_page_lists_the_profile_verb_allowlist() {
         Some(_) => Vec::new(),
     };
     report("profile verb lists that differ from PROFILE_VERBS", &hits);
+}
+
+const FAILURE_REASON_LEAD: &str = "A `failed` reply names one reason:";
+
+/// The `Reason` column, in page order, of the first table after `FAILURE_REASON_LEAD`.
+/// `None` when the page has no such lead or the table after it has no `Reason` column.
+fn failure_reason_column(label: &str, page: &str) -> Option<Vec<String>> {
+    let at = page.find(FAILURE_REASON_LEAD)?;
+    let table = markdown_tables(label, &page[at + FAILURE_REASON_LEAD.len()..])
+        .into_iter()
+        .next()?;
+    let (header, rows) = table.split_first()?;
+    let column = header.iter().position(|cell| cell == "Reason")?;
+    Some(rows.iter().map(|row| row[column].clone()).collect())
+}
+
+#[test]
+fn the_workers_page_lists_every_failure_reason() {
+    let fixture = "| Reason | Meaning |\n|---|---|\n| `x` | before the lead |\n\nA `failed` reply names one reason:\n\n| Reason | Meaning |\n|--------|---------|\n| `run_timeout` | Too slow |\n| `error` | Anything else |\n\n| Reason | Meaning |\n|---|---|\n| `later` | a later table |\n";
+    assert_eq!(
+        failure_reason_column("fixture", fixture),
+        Some(vec!["run_timeout".to_string(), "error".to_string()])
+    );
+    assert_eq!(
+        failure_reason_column("fixture", "| Reason |\n|---|\n| `error` |\n"),
+        None
+    );
+    assert_eq!(
+        failure_reason_column(
+            "fixture",
+            "A `failed` reply names one reason:\n\n| Why | Meaning |\n|---|---|\n| `error` | x |\n"
+        ),
+        None
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    let expected: Vec<String> = FailureReason::ALL
+        .map(|reason| reason.as_str().to_string())
+        .to_vec();
+    let hits = match failure_reason_column(label, &wiki_page(&wiki, label)) {
+        None => vec![format!(
+            "{label}: no table with a `Reason` column after {FAILURE_REASON_LEAD:?}"
+        )],
+        Some(found) if found != expected => vec![format!(
+            "{label}: the failure reasons are {found:?}, FailureReason::ALL is {expected:?}"
+        )],
+        Some(_) => Vec::new(),
+    };
+    report(
+        "failure reason lists that differ from FailureReason::ALL",
+        &hits,
+    );
 }
