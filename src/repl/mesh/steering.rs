@@ -1,3 +1,4 @@
+use super::steering_command::{AUTONOMOUS, EXCLUDE, GRANT, GROUP, INCLUDE, LIST, LOG, REVOKE};
 use super::*;
 use crate::config::{SteeringSource, refresh_mesh_snapshot};
 use crate::mesh::capped_peer_text;
@@ -37,20 +38,20 @@ fn parse_steering_args(
         return Ok(None);
     };
     if first != reach {
-        return Err(unexpected(&first, "steering", verb));
+        return Err(unexpected(&first, GROUP, verb));
     }
     let mut target = None;
     let mut args = SteeringArgs::default();
     while let Some(token) = tokens.next() {
         if !token.starts_with("--") {
             if target.is_some() {
-                return Err(unexpected(&token, "steering", verb));
+                return Err(unexpected(&token, GROUP, verb));
             }
             target = Some(token);
             continue;
         }
         if !flags.contains(&token.as_str()) {
-            return Err(unexpected(&token, "steering", verb));
+            return Err(unexpected(&token, GROUP, verb));
         }
         if token == THIS_SESSION {
             args.this_session = true;
@@ -62,7 +63,7 @@ fn parse_steering_args(
             .ok_or_else(|| {
                 anyhow!(
                     "'{MAX_PER_HOUR}' needs a value. {}",
-                    render_verb_help("steering", verb)
+                    render_verb_help(GROUP, verb)
                 )
             })?;
         let bound = value.parse().map_err(|_| {
@@ -91,8 +92,8 @@ fn bound_text(grant: &SteeringGrant, default: u32) -> String {
 /// Shows what a steering grant lets the user do and asks; the answer is the only consent,
 /// so there is no flag that stands in for it and no prompt means no grant.
 pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(args) = parse_steering_args(rest, "grant", "user", &[MAX_PER_HOUR])? else {
-        MeshOutput.usage("steering", "grant");
+    let Some(args) = parse_steering_args(rest, GRANT, "user", &[MAX_PER_HOUR])? else {
+        MeshOutput.usage(GROUP, GRANT);
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -154,8 +155,8 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
 
 /// Takes back the grant alone and says so; the user's exclusions stay for a later grant.
 pub(super) fn steering_revoke(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(args) = parse_steering_args(rest, "revoke", "user", &[])? else {
-        MeshOutput.usage("steering", "revoke");
+    let Some(args) = parse_steering_args(rest, REVOKE, "user", &[])? else {
+        MeshOutput.usage(GROUP, REVOKE);
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -208,8 +209,8 @@ fn user_of_session(ctx: &RequestContext, store: &TrustStore, destination: &str) 
 /// Refuses steering from one session of a user you know: in every session of yours
 /// through the trust list, or with `--this-session` in this session only, saved with it.
 pub(super) fn steering_exclude(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(args) = parse_steering_args(rest, "exclude", "session", &[THIS_SESSION])? else {
-        MeshOutput.usage("steering", "exclude");
+    let Some(args) = parse_steering_args(rest, EXCLUDE, "session", &[THIS_SESSION])? else {
+        MeshOutput.usage(GROUP, EXCLUDE);
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -260,8 +261,8 @@ pub(super) fn steering_exclude(ctx: &mut RequestContext, rest: Option<&str>) -> 
 /// Lifts the exclusion of a session address from both scopes, whichever user's list
 /// holds it, and says which it lifted.
 pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
-    let Some(args) = parse_steering_args(rest, "include", "session", &[])? else {
-        MeshOutput.usage("steering", "include");
+    let Some(args) = parse_steering_args(rest, INCLUDE, "session", &[])? else {
+        MeshOutput.usage(GROUP, INCLUDE);
         return Ok(());
     };
     let store = trust_store(ctx)?;
@@ -303,7 +304,7 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
 /// ones kept out in this session only, each section saying `none` when it is empty, and
 /// last the steering in effect for this session.
 pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    parse_args(rest, &[], "steering", "list")?;
+    parse_args(rest, &[], GROUP, LIST)?;
     let store = trust_store(ctx)?;
     let namer = trust_namer(ctx, &store);
     let records = store.steering_records();
@@ -355,7 +356,7 @@ pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<
 
 /// The steers this instance settled that the review store still keeps, oldest first.
 pub(super) fn steering_log(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
-    parse_args(rest, &[], "steering", "log")?;
+    parse_args(rest, &[], GROUP, LOG)?;
     let runtime = live(ctx)?;
     let now = SystemTime::now();
     let records =
@@ -443,7 +444,7 @@ pub(super) fn steering_set_switch(
     on: bool,
 ) -> Result<()> {
     live(ctx)?;
-    parse_args(rest, &[], "steering", on_off(on))?;
+    parse_args(rest, &[], GROUP, on_off(on))?;
     let changed = ctx.steering_switch() != on;
     let saved = ctx.update_session_steering(|steering| {
         if changed {
@@ -484,15 +485,15 @@ pub(super) fn steering_autonomous(ctx: &mut RequestContext, rest: Option<&str>) 
     let mut tokens = split_tokens(rest.unwrap_or("")).into_iter();
     let on = match tokens.next().as_deref() {
         None => {
-            MeshOutput.usage("steering", "autonomous");
+            MeshOutput.usage(GROUP, AUTONOMOUS);
             return Ok(());
         }
         Some("on") => true,
         Some("off") => false,
-        Some(other) => return Err(unexpected(other, "steering", "autonomous")),
+        Some(other) => return Err(unexpected(other, GROUP, AUTONOMOUS)),
     };
     if let Some(extra) = tokens.next() {
-        return Err(unexpected(&extra, "steering", "autonomous"));
+        return Err(unexpected(&extra, GROUP, AUTONOMOUS));
     }
     let unchanged = ctx.autonomous_turns() == (on, SteeringSource::Session);
     let saved = ctx.update_session_steering(|steering| steering.autonomous = Some(on))?;

@@ -183,6 +183,21 @@ enum Verb {
     ConfigRotateIdentity,
 }
 
+/// The `.mesh steering` group and verb names, which the command table, the steering
+/// parser's usage and refusals, and the completer all spell through these.
+mod steering_command {
+    pub(super) const GROUP: &str = "steering";
+    pub(super) const GRANT: &str = "grant";
+    pub(super) const REVOKE: &str = "revoke";
+    pub(super) const EXCLUDE: &str = "exclude";
+    pub(super) const INCLUDE: &str = "include";
+    pub(super) const LIST: &str = "list";
+    pub(super) const LOG: &str = "log";
+    pub(super) const ON: &str = "on";
+    pub(super) const OFF: &str = "off";
+    pub(super) const AUTONOMOUS: &str = "autonomous";
+}
+
 /// The groups, in `.mesh help` order.
 pub(crate) const GROUPS: &[GroupSpec] = &[
     GroupSpec {
@@ -194,7 +209,7 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
         summary: "Decide whom you trust, block or forget, and answer requests to be trusted",
     },
     GroupSpec {
-        name: "steering",
+        name: steering_command::GROUP,
         summary: "Let a user you trust steer your working model, and keep chosen sessions of theirs out",
     },
     GroupSpec {
@@ -409,8 +424,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "grant",
+        group: steering_command::GROUP,
+        verb: steering_command::GRANT,
         id: Verb::SteeringGrant,
         usage: ".mesh steering grant user <who> [--max-per-hour N]",
         flags: &[],
@@ -421,8 +436,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "revoke",
+        group: steering_command::GROUP,
+        verb: steering_command::REVOKE,
         id: Verb::SteeringRevoke,
         usage: ".mesh steering revoke user <who>",
         flags: &[],
@@ -431,8 +446,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         note: Some("Their session-address exclusions stay, so a later grant starts from them."),
     },
     VerbSpec {
-        group: "steering",
-        verb: "exclude",
+        group: steering_command::GROUP,
+        verb: steering_command::EXCLUDE,
         id: Verb::SteeringExclude,
         usage: ".mesh steering exclude session <address> [--this-session]",
         flags: &[],
@@ -443,8 +458,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "include",
+        group: steering_command::GROUP,
+        verb: steering_command::INCLUDE,
         id: Verb::SteeringInclude,
         usage: ".mesh steering include session <address>",
         flags: &[],
@@ -453,8 +468,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         note: Some("It says which exclusions it lifted, or that there was none to lift."),
     },
     VerbSpec {
-        group: "steering",
-        verb: "list",
+        group: steering_command::GROUP,
+        verb: steering_command::LIST,
         id: Verb::SteeringList,
         usage: ".mesh steering list",
         flags: &[],
@@ -465,8 +480,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "log",
+        group: steering_command::GROUP,
+        verb: steering_command::LOG,
         id: Verb::SteeringLog,
         usage: ".mesh steering log",
         flags: &[],
@@ -477,8 +492,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "on",
+        group: steering_command::GROUP,
+        verb: steering_command::ON,
         id: Verb::SteeringOn,
         usage: ".mesh steering on",
         flags: &[],
@@ -489,8 +504,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "off",
+        group: steering_command::GROUP,
+        verb: steering_command::OFF,
         id: Verb::SteeringOff,
         usage: ".mesh steering off",
         flags: &[],
@@ -501,8 +516,8 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         ),
     },
     VerbSpec {
-        group: "steering",
-        verb: "autonomous",
+        group: steering_command::GROUP,
+        verb: steering_command::AUTONOMOUS,
         id: Verb::SteeringAutonomous,
         usage: ".mesh steering autonomous on|off",
         flags: &[],

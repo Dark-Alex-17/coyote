@@ -32,6 +32,8 @@ fn push_missing(values: &mut Vec<(String, Option<String>)>, extra: Vec<(String, 
 /// rather than on literals, so a test can hold each one against the command table and a
 /// renamed row cannot silently lose its completion.
 mod mesh_path {
+    use super::super::steering_command::{AUTONOMOUS, EXCLUDE, GRANT, GROUP, INCLUDE, REVOKE};
+
     pub(super) const ON: (&str, &str) = ("", "on");
     pub(super) const OFF: (&str, &str) = ("", "off");
     pub(super) const STATUS: (&str, &str) = ("", "status");
@@ -45,11 +47,11 @@ mod mesh_path {
     pub(super) const ACCESS_UNBLOCK: (&str, &str) = ("access", "unblock");
     pub(super) const ACCESS_FORGET: (&str, &str) = ("access", "forget");
     pub(super) const ACCESS_ASK: (&str, &str) = ("access", "ask");
-    pub(super) const STEERING_GRANT: (&str, &str) = ("steering", "grant");
-    pub(super) const STEERING_REVOKE: (&str, &str) = ("steering", "revoke");
-    pub(super) const STEERING_EXCLUDE: (&str, &str) = ("steering", "exclude");
-    pub(super) const STEERING_INCLUDE: (&str, &str) = ("steering", "include");
-    pub(super) const STEERING_AUTONOMOUS: (&str, &str) = ("steering", "autonomous");
+    pub(super) const STEERING_GRANT: (&str, &str) = (GROUP, GRANT);
+    pub(super) const STEERING_REVOKE: (&str, &str) = (GROUP, REVOKE);
+    pub(super) const STEERING_EXCLUDE: (&str, &str) = (GROUP, EXCLUDE);
+    pub(super) const STEERING_INCLUDE: (&str, &str) = (GROUP, INCLUDE);
+    pub(super) const STEERING_AUTONOMOUS: (&str, &str) = (GROUP, AUTONOMOUS);
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
