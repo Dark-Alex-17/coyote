@@ -255,13 +255,19 @@ const PLANTED_HOME: &str = "/opt/quokka-home";
 const PLANTED_SECRET: (&str, &str) = ("DEMO_ACCESS_TOKEN", "Zp9vQ2mXr7Lw");
 
 /// Sources leak_scan.sh the way record.sh does and scans the dump in `$2`
-/// and its whitespace-free copy, printing one finding per line.
+/// and its whitespace-free copy, printing one finding per line. When `$3`
+/// names a demo HOME, the ids harvested from it are passed as allowed.
 #[cfg(unix)]
 const LEAK_SCAN: &str = r#"set -euo pipefail
 here="$1" demo=/tmp/demo run=/tmp/coyote-demo.planted
 source "$here/leak_scan.sh"
 LC_ALL=C tr -d '[:space:]' < "$2" > "$2.squashed"
-dump_leaks "$2" "$2.squashed"
+if [[ -n ${3:-} ]]; then
+  harvest_ids "$3" > "$2.allowed"
+  dump_leaks "$2" "$2.squashed" "$2.allowed"
+else
+  dump_leaks "$2" "$2.squashed"
+fi
 "#;
 
 /// A clean environment with only the planted values and a PATH of `bin`,
@@ -285,15 +291,22 @@ fn planted_bash(bin: &Path, user: &str) -> process::Command {
 
 #[cfg(unix)]
 fn run_leak_scan(dump: &str, user: &str) -> process::Output {
+    run_leak_scan_in(dump, user, None)
+}
+
+#[cfg(unix)]
+fn run_leak_scan_in(dump: &str, user: &str, state: Option<&Path>) -> process::Output {
     let dir = TempDir::new("leak-scan");
     let file = dir.0.join("dump.txt");
     fs::write(&file, dump).unwrap();
-    let out = planted_bash(&dir.0, user)
-        .args(["-c", LEAK_SCAN, "leak-scan"])
+    let mut bash = planted_bash(&dir.0, user);
+    bash.args(["-c", LEAK_SCAN, "leak-scan"])
         .arg(demos())
-        .arg(&file)
-        .output()
-        .expect("run the leak scan");
+        .arg(&file);
+    if let Some(state) = state {
+        bash.arg(state);
+    }
+    let out = bash.output().expect("run the leak scan");
     assert!(out.status.success(), "the leak scan failed: {out:?}");
     out
 }
@@ -301,6 +314,101 @@ fn run_leak_scan(dump: &str, user: &str) -> process::Output {
 #[cfg(unix)]
 fn leak_findings(dump: &str) -> String {
     String::from_utf8(run_leak_scan(dump, PLANTED_USER).stdout).unwrap()
+}
+
+#[cfg(unix)]
+fn leak_findings_with_state(dump: &str, state: &Path) -> String {
+    String::from_utf8(run_leak_scan_in(dump, PLANTED_USER, Some(state)).stdout).unwrap()
+}
+
+#[cfg(unix)]
+fn plant(state: &Path, rel: &str, contents: &[u8]) {
+    let path = state.join(rel);
+    fs::create_dir_all(path.parent().unwrap()).unwrap();
+    fs::write(path, contents).unwrap();
+}
+
+#[cfg(unix)]
+const PLANTED_PEER_ID: &str = "3f9c2a7be14d4c0e9b5a6d8f7e2c1b04";
+
+/// A demo HOME with a mesh peer list naming `PLANTED_PEER_ID` and a doc the
+/// peer shared, whose sha256 is returned alongside it.
+#[cfg(unix)]
+fn planted_mesh_state() -> (TempDir, String) {
+    use sha2::{Digest, Sha256};
+
+    let state = TempDir::new("leak-scan-state");
+    plant(
+        &state.0,
+        ".cache/coyote/mesh/peers.json",
+        format!("{{\"peers\":[{{\"destination\":\"{PLANTED_PEER_ID}\"}}]}}\n").as_bytes(),
+    );
+    let doc = b"# Plan\n\nShip the parser first.\n";
+    plant(&state.0, ".demo/peer/work/docs/plan.md", doc);
+    let digest = format!("{:x}", Sha256::digest(doc));
+    (state, digest)
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_lets_through_an_id_from_the_runs_mesh_state() {
+    let (state, _) = planted_mesh_state();
+    let dump = format!("to {PLANTED_PEER_ID}\n");
+    let found = leak_findings_with_state(&dump, &state.0);
+    assert!(
+        found.is_empty(),
+        "a peer id from the run's own peers.json was refused for: {found:?}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_lets_through_a_shared_docs_digest_whole_and_wrapped() {
+    let (state, digest) = planted_mesh_state();
+    let whole = format!("sha256 {digest}\n");
+    let wrapped = format!("sha256 {}\n{}\n", &digest[..54], &digest[54..]);
+    for dump in [whole, wrapped] {
+        let found = leak_findings_with_state(&dump, &state.0);
+        assert!(
+            found.is_empty(),
+            "the digest of the run's own plan.md in {dump:?} was refused for: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_refuses_key_shapes_the_runs_state_does_not_list() {
+    let (state, _) = planted_mesh_state();
+    let cases = [
+        "to b7e10d4c9a2f3e5b6c8d1a0f4e7b2c9d\n".to_string(),
+        format!("token {}\n", "aB3".repeat(14)),
+    ];
+    for dump in cases {
+        let found = leak_findings_with_state(&dump, &state.0);
+        assert!(
+            found.lines().any(|line| line == "a long key-like string"),
+            "the leak scan let {dump:?} through as an id of the run; it found: {found:?}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn leak_scan_never_harvests_ids_from_a_key_file() {
+    let (state, _) = planted_mesh_state();
+    let secret = "9d4e2b7a1c6f3e8d0b5a4c7e2f1d9b3a6c8e0f2d4b7a1c3e5f9d2b4a6c8e0f1d";
+    plant(
+        &state.0,
+        ".config/coyote/mesh/identity.key",
+        format!("{secret}\n").as_bytes(),
+    );
+    let dump = format!("key {secret}\n");
+    let found = leak_findings_with_state(&dump, &state.0);
+    assert!(
+        found.lines().any(|line| line == "a long key-like string"),
+        "the leak scan let {dump:?} through on a value only identity.key holds; it found: {found:?}"
+    );
 }
 
 /// The string between the first `"` after `prefix` and the next `"`.

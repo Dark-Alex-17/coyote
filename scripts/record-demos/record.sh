@@ -1037,7 +1037,7 @@ optimise() {
 }
 
 check_leaks() {
-  local name dump found=0 leaks log squashed dumps
+  local name dump found=0 leaks log squashed dumps allowed
   for name in "${names[@]}"; do
     compgen -G "$stage/$name/*.txt" > /dev/null || die "tape $name wrote no text dump to check"
     log="$run/$name/.demo/screen.log"
@@ -1050,10 +1050,12 @@ check_leaks() {
       screen_text "$run/$name/.demo/peer.log" > "$run/$name/.demo/peer.txt"
       dumps+=("$run/$name/.demo/peer.txt")
     fi
+    allowed="$run/$name/.demo/allowed-ids"
+    harvest_ids "$run/$name" > "$allowed"
     for dump in "${dumps[@]}"; do
       squashed="$run/$name/.demo/$(basename "$dump").squashed"
       LC_ALL=C tr -d '[:space:]' < "$dump" > "$squashed"
-      leaks="$(dump_leaks "$dump" "$squashed")"
+      leaks="$(dump_leaks "$dump" "$squashed" "$allowed")"
       if [[ -n "$leaks" ]]; then
         echo "record.sh: $name/$(basename "$dump") shows: ${leaks//$'\n'/, }" >&2
         found=1

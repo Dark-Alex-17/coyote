@@ -4,7 +4,8 @@
 # tests/tui_docs_media.rs sources it to feed the checks planted dumps.
 #
 # The caller sets $here (scripts/record-demos, for the tape names), $demo (the
-# demo HOME) and $run (the run dir) before calling dump_leaks.
+# demo HOME) and $run (the run dir) before calling dump_leaks, and may pass it
+# a file of allowed ids printed by harvest_ids for the tape's own HOME.
 
 # The text mock_llm.py answers with when no scripted reply fits.
 fallback_text="mock llm: no reply scripted"
@@ -35,6 +36,55 @@ sys.stdout.write(data)
 EOF
 }
 
+# Prints, one per line, the ids and digests a demo run made for itself under
+# the demo HOME $1: every whole 32 or 64 char lowercase hex token in the names
+# and contents of the mesh state files, and the sha256 of every file the
+# scenario wrote under work. The mesh screens show these values in full, and
+# they are fresh each run. Key and lock files are never read: identity.key is
+# a raw private key.
+harvest_ids() {
+  python3 - "$1" << 'EOF'
+import hashlib, os, re, sys
+state = sys.argv[1]
+hex_token = re.compile(rb"(?<![0-9A-Za-z])(?:[0-9a-f]{64}|[0-9a-f]{32})(?![0-9A-Za-z])")
+found = set()
+
+def files(top):
+    for root, _, names in os.walk(top):
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                yield path
+
+for mesh in (".cache/coyote/mesh", ".config/coyote/mesh",
+             ".demo/peer/cache/mesh", ".demo/peer/config/mesh"):
+    top = os.path.join(state, mesh)
+    for path in files(top):
+        if path.endswith((".key", ".lock")):
+            continue
+        found.update(hex_token.findall(os.path.relpath(path, top).encode()))
+        with open(path, "rb") as f:
+            found.update(hex_token.findall(f.read()))
+for work in ("work", ".demo/peer/work"):
+    for path in files(os.path.join(state, work)):
+        with open(path, "rb") as f:
+            found.add(hashlib.sha256(f.read()).hexdigest().encode())
+for token in sorted(found):
+    sys.stdout.write(token.decode() + "\n")
+EOF
+}
+
+# Prints the key-shaped runs in dump $1 that are not part of a value in the
+# allowed file $2. A digest that wrapped shows as pieces, so a piece passes
+# when it is part of an allowed value; every run here is at least 32 chars,
+# and a shorter piece is never key-shaped in the first place.
+unlisted_key_runs() {
+  local token
+  while IFS= read -r token; do
+    grep -qF -e "$token" "$2" || printf '%s\n' "$token"
+  done < <(grep -oE '[A-Za-z0-9_-]{32,}' "$1" | grep -vE '^[-_]+$')
+}
+
 # Tapes whose names are ordinary words the screen shows anyway.
 plain_word_tapes=" help hero todo palette sessions diagrams multiline "
 
@@ -59,9 +109,10 @@ skip_fixture_word() {
 # with all whitespace removed, so a path that wrapped or was redrawn in pieces
 # is still found. The sk- and key-shape tests read only $1: squashing joins
 # words into long runs that would look like keys and drops the boundary sk-
-# is anchored on.
+# is anchored on. The optional $3 is a file of allowed ids from harvest_ids,
+# which the key-shape test lets through.
 dump_leaks() {
-  local dump="$1" squashed="$2" user host secret tape hits=()
+  local dump="$1" squashed="$2" allowed="${3:-}" user host secret tape hits=()
   user="${USER:-$(id -un 2> /dev/null || true)}"
   host="$(hostname -s 2> /dev/null || true)"
   shows "$dump" "$squashed" '/Users/' && hits+=("/Users/")
@@ -92,7 +143,11 @@ dump_leaks() {
   done < <(secret_values)
   # No -q on the second grep: it would exit at the first hit and the first
   # grep would die of SIGPIPE, which pipefail turns into a miss.
-  if grep -oE '[A-Za-z0-9_-]{32,}' "$dump" | grep -vE '^[-_]+$' > /dev/null; then
+  if [[ -s $allowed ]]; then
+    if [[ -n $(unlisted_key_runs "$dump" "$allowed") ]]; then
+      hits+=("a long key-like string")
+    fi
+  elif grep -oE '[A-Za-z0-9_-]{32,}' "$dump" | grep -vE '^[-_]+$' > /dev/null; then
     hits+=("a long key-like string")
   fi
   [[ ${#hits[@]} -eq 0 ]] || printf '%s\n' "${hits[@]}"

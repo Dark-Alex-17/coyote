@@ -1,0 +1,22 @@
+{
+  "note": "ben sets the objective his status card shows, trusts ada and rejoins so ada hears him; the tape trusts, names and pins him from the Contacts tab.",
+  "replies": [],
+  "peer": {
+    "name": "ben",
+    "session": "ben",
+    "steps": [
+      {"send": ".mesh status \"Ship the release notes\""},
+      {"expect": "Objective set"},
+      {"until": ".mesh people list", "expect": "│ (?P<adauser>[0-9a-f]{8}) ┆ (?P<ada>[0-9a-f]{8}) ┆", "timeout_s": 60},
+      {"send": ".mesh access trust session {ada} --yes"},
+      {"expect": "Trusted"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("},
+      {"send": "!sleep 10"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("}
+    ]
+  }
+}

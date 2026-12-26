@@ -1,0 +1,48 @@
+{
+  "note": "ben writes two docs and a share list that lets the sessions he trusts fetch docs/** (written directly: the allow command names the working dir, which on macOS is under /private/tmp), trusts ada and rejoins so ada hears him. The tape trusts and names him off camera and fetches one doc, then walks the three views of the Files tab.",
+  "replies": [],
+  "peer": {
+    "name": "ben",
+    "session": "ben",
+    "steps": [
+      {
+        "send": "!mkdir -p docs && printf '%s\\n' '# Release plan' '' 'Tag on Friday once the parser fix lands.' > docs/plan.md && printf '%s\\n' '# Rollout' '' 'Beta on Friday, stable the week after.' > docs/rollout.md"
+      },
+      {
+        "send": "!printf 'version: 1\\nallow:\\n- pattern: docs/**\\ndeny: []\\noverride: []\\n' > \"$COYOTE_CONFIG_DIR/mesh/shares.yaml\""
+      },
+      {
+        "until": ".mesh people list",
+        "expect": "│ (?P<adauser>[0-9a-f]{8}) ┆ (?P<ada>[0-9a-f]{8}) ┆",
+        "timeout_s": 60
+      },
+      {
+        "send": ".mesh access trust session {ada} --yes"
+      },
+      {
+        "expect": "Trusted"
+      },
+      {
+        "send": ".mesh off --yes"
+      },
+      {
+        "send": ".mesh on --yes"
+      },
+      {
+        "expect": "Joined the mesh as you / ben \\("
+      },
+      {
+        "send": "!sleep 10"
+      },
+      {
+        "send": ".mesh off --yes"
+      },
+      {
+        "send": ".mesh on --yes"
+      },
+      {
+        "expect": "Joined the mesh as you / ben \\("
+      }
+    ]
+  }
+}
