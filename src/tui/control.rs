@@ -140,17 +140,23 @@ fn spawn_turn_work(
         let result = match work {
             TurnWork::Line { line, prefix } => {
                 let prefix = prefix.unwrap_or_else(|| ctx.command_prefix());
-                Box::pin(run_repl_command_with_prefix(&mut ctx, abort, &line, prefix)).await
+                let run = run_repl_command_with_prefix(&mut ctx, abort, &line, prefix);
+                let result = Box::pin(run).await;
+                publish_mesh_snapshot(&ctx, TurnState::idle_now());
+                result
             }
-            TurnWork::Steer(turn) => match turn.into_input(&ctx) {
-                // No query the user typed to retrieve RAG context against.
-                Ok(input) => Box::pin(ask(&mut ctx, abort, input, false))
-                    .await
-                    .map(|()| false),
-                Err(err) => Err(err),
-            },
+            TurnWork::Steer(turn) => {
+                let result = match turn.into_input(&ctx) {
+                    // No query the user typed to retrieve RAG context against.
+                    Ok(input) => Box::pin(ask(&mut ctx, abort, input, false))
+                        .await
+                        .map(|()| false),
+                    Err(err) => Err(err),
+                };
+                publish_mesh_snapshot(&ctx, TurnState::idle_now());
+                result
+            }
         };
-        publish_mesh_snapshot(&ctx, TurnState::idle_now());
         let captured = guard.map(FdRedirect::finish).unwrap_or_default();
         #[cfg(debug_assertions)]
         if std::env::var(STUBBORN_TURN_ENV).as_deref() == Ok("1") {
