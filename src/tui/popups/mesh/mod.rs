@@ -423,13 +423,7 @@ impl State {
                 }
             },
             PopupKey::Act('v') if self.tab.other_view() != self.tab => {
-                self.tab = self.tab.other_view();
-                self.filter = 0;
-                self.hub.get_mut().set_detail_open(false);
-                *self.pane.get_mut() = None;
-                self.rebuild();
-                self.on_context(cx);
-                self.detail_to_load()
+                self.show_tab(self.tab.other_view(), cx)
             }
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
@@ -475,14 +469,14 @@ impl State {
     }
 
     /// A result that printed nothing and failed with nothing shows no banner.
-    /// One of a job run on My shares drops the match counts, so its panes
-    /// count afresh.
+    /// The shown tab drops what the job may have made stale, and its panes
+    /// count afresh when it says so.
     pub(crate) fn on_result(&mut self, result: RunResult) {
         self.run_line = None;
-        if self.tab == Tab::Shares
-            && let Some(data) = &mut self.view
+        let after_result = self.spec().after_result;
+        if let Some(data) = &mut self.view
+            && after_result(&mut data.view)
         {
-            data.view.share_matches.clear();
             self.recount = true;
         }
         self.show_banner(result_banner(&result));
@@ -702,16 +696,24 @@ impl State {
     }
 
     fn switch_tab(&mut self, key: PopupKey, cx: &PopupCx) -> PopupOutcome {
-        if self.tabs.on_key(key) {
-            self.tab = STRIP[self.tabs.active()].1;
-            self.filter = 0;
-            self.menu = false;
-            self.hub.get_mut().set_detail_open(false);
-            *self.pane.get_mut() = None;
-            self.rebuild();
-            self.on_context(cx);
+        if !self.tabs.on_key(key) {
+            return PopupOutcome::None;
         }
-        PopupOutcome::None
+        self.menu = false;
+        self.show_tab(STRIP[self.tabs.active()].1, cx)
+    }
+
+    /// Shows `tab` from its first filter with the reading pane closed, and
+    /// asks for the detail its highlighted row's pane waits on. The action
+    /// menu stays as it was: `v` switches view under an open menu.
+    fn show_tab(&mut self, tab: Tab, cx: &PopupCx) -> PopupOutcome {
+        self.tab = tab;
+        self.filter = 0;
+        self.hub.get_mut().set_detail_open(false);
+        *self.pane.get_mut() = None;
+        self.rebuild();
+        self.on_context(cx);
+        self.detail_to_load()
     }
 
     /// The highlighted row's place in the tree.
@@ -1034,14 +1036,7 @@ fn taken(form: &mut FormDialog) -> Box<FormDialog> {
 
 /// The strip's tabs with their badges: what is new or waits on the user.
 fn strip(view: &MeshView) -> [(&'static str, usize); 5] {
-    STRIP.map(|(label, tab)| {
-        let count = match tab {
-            Tab::Inbox => view.received.iter().filter(|row| row.new).count() + view.requests.len(),
-            Tab::Requests => view.requests.len(),
-            _ => 0,
-        };
-        (label, count)
-    })
+    STRIP.map(|(label, tab)| (label, (tabs::spec(tab).badge)(view)))
 }
 
 /// Whether this session is on the mesh, and as which session, for the
@@ -1805,6 +1800,7 @@ mod tests {
         header: None,
         folded: &[],
         list_columns: LIST_COLUMNS,
+        ..TabSpec::EMPTY
     };
 
     #[test]

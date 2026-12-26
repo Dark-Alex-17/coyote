@@ -44,6 +44,15 @@ pub(super) struct TabSpec {
     pub(super) folded: &'static [RowKey],
     /// The list's width beside the reading pane while the tab is shown.
     pub(super) list_columns: u16,
+    /// The filters the tab's list offers, in digit order, the first shown when
+    /// the tab is; none for a tab that lists everything.
+    pub(super) filters: &'static [Filter],
+    /// The count the strip shows beside the tab: what is new or waits on the
+    /// user.
+    pub(super) badge: fn(&MeshView) -> usize,
+    /// Drops what a finished job may have made stale in the view; true when
+    /// the panes must count afresh.
+    pub(super) after_result: fn(&mut MeshView) -> bool,
 }
 
 /// How a tab's action menu is drawn for the highlighted row.
@@ -98,6 +107,9 @@ impl TabSpec {
         header: None,
         folded: &[],
         list_columns: LIST_COLUMNS,
+        filters: &[],
+        badge: |_| 0,
+        after_result: |_| false,
     };
 }
 
@@ -111,15 +123,6 @@ pub(super) fn spec(tab: Tab) -> &'static TabSpec {
         Tab::Downloaded => &files::DOWNLOADED,
         Tab::Shares => &shares::SPEC,
         Tab::Me => &me::SPEC,
-    }
-}
-
-/// The filters the tab's list offers, in digit order, the first shown when
-/// the tab is; none for a tab that lists everything.
-pub(super) fn filters(tab: Tab) -> &'static [Filter] {
-    match tab {
-        Tab::Requests => requests::FILTERS,
-        _ => &[],
     }
 }
 

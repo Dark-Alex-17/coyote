@@ -15,7 +15,8 @@ use crate::mesh::pending::{
 use crate::mesh::people::Namer;
 pub(crate) use crate::mesh::shares::WriteScope;
 use crate::mesh::shares::{Layer, RawEntry, RawKind, ShareSet, builtin_deny_list};
-use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, TrustStore, trust_label};
+pub(crate) use crate::mesh::trust::TrustStore;
+use crate::mesh::trust::{IdentityStanding, TRUST_LABELS, Tier, trust_label};
 use crate::mesh::{MeshRuntime, MeshSlot, PeerRecord, listed_destination, short};
 use crate::repl::mesh::ShareMatches;
 use crate::supervisor::mailbox::EnvelopePayload;

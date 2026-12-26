@@ -362,6 +362,16 @@ pub(crate) struct CoreOutcome {
     pub(crate) warnings: Vec<NoticeText>,
 }
 
+impl CoreOutcome {
+    /// An outcome that reports nothing.
+    pub(crate) fn empty() -> Self {
+        Self {
+            text: Default::default(),
+            warnings: Vec::new(),
+        }
+    }
+}
+
 /// What the human is asked before a core's change: a yes or no, a dry-run preview to
 /// accept, or a token to type.
 pub(crate) enum Confirm {
@@ -443,11 +453,21 @@ where
     core(confirm.consent_for(typed)).await
 }
 
-fn nothing_changed() -> CoreOutcome {
+pub(crate) fn nothing_changed() -> CoreOutcome {
     CoreOutcome {
         text: NOTHING_CHANGED.into(),
-        warnings: Vec::new(),
+        ..CoreOutcome::empty()
     }
+}
+
+/// Asks `question` through `cx.prompter` for a line of text, trimmed; a blank
+/// answer or a cancel is `None`.
+pub(crate) fn asked_text(cx: &CoreCx<'_>, question: &str) -> Result<Option<String>> {
+    let req = PromptRequest::new(PromptAction::Input, question, Origin::detached());
+    Ok(match crate::prompt::ask(cx.prompter, req)? {
+        PromptAnswer::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
+        _ => None,
+    })
 }
 
 #[cfg(test)]

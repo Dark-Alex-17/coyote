@@ -1,7 +1,7 @@
 //! A tab's filters over its list: the items each keeps, and the row over
 //! the list naming each with its count.
 
-use super::tabs::{self, Filter, Rows, TabSpec};
+use super::tabs::{Filter, Rows, TabSpec};
 use super::tree::{self, Item, Tree};
 use super::view::MeshView;
 use super::{Data, State};
@@ -15,7 +15,7 @@ const NOTHING_KEPT: &str = "Nothing to show";
 
 impl State {
     pub(super) fn filters(&self) -> &'static [Filter] {
-        tabs::filters(self.tab)
+        self.spec().filters
     }
 
     /// The people the shown filter keeps items for; none for a tab with no

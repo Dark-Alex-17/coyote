@@ -9,12 +9,10 @@ use super::super::view::{
 };
 use super::inbox::{SEPARATOR, Sender, note};
 use super::{Rows, TabSpec};
-use crate::events::Origin;
-use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
 use crate::repl::mesh::{
     Consent, CoreCx, CoreOutcome, FilesAllowArgs, FilesDenyArgs, FilesListArgs, FilesUnshareArgs,
-    MatchBound, ShareMatches, UnsharePartlyDone, Verb, allow_confirm, allow_core, confirmed,
-    deny_confirm, deny_core, list_core, quoted_pattern, unshare_confirm, unshare_core,
+    MatchBound, ShareMatches, UnsharePartlyDone, Verb, allow_confirm, allow_core, asked_text,
+    confirmed, deny_confirm, deny_core, list_core, quoted_pattern, unshare_confirm, unshare_core,
 };
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::detail::{DetailPane, Section};
@@ -31,6 +29,10 @@ pub(super) static SPEC: TabSpec = TabSpec {
     hints: HINTS,
     detail,
     detail_key,
+    after_result: |view| {
+        view.share_matches.clear();
+        true
+    },
     ..TabSpec::EMPTY
 };
 
@@ -214,30 +216,11 @@ fn fetcher(target: &Target<'_>) -> Option<String> {
     }
 }
 
-/// The pattern asked for, trimmed; `None` when the answer is blank or the
-/// question was cancelled.
-fn asked_pattern(cx: &CoreCx<'_>, question: &str) -> Result<Option<String>> {
-    let req = PromptRequest::new(PromptAction::Input, question, Origin::detached());
-    Ok(match crate::prompt::ask(cx.prompter, req)? {
-        PromptAnswer::Text(pattern) if !pattern.trim().is_empty() => {
-            Some(pattern.trim().to_string())
-        }
-        _ => None,
-    })
-}
-
-fn said_nothing() -> CoreOutcome {
-    CoreOutcome {
-        text: Default::default(),
-        warnings: Vec::new(),
-    }
-}
-
 /// `.mesh files allow` with no flag: the preview it prints is the question,
 /// and the core writes to the file that preview named.
 async fn allow(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
-    let Some(pattern) = asked_pattern(cx, ALLOW_QUESTION)? else {
-        return Ok(said_nothing());
+    let Some(pattern) = asked_text(cx, ALLOW_QUESTION)? else {
+        return Ok(CoreOutcome::empty());
     };
     let args = FilesAllowArgs {
         pattern,
@@ -255,8 +238,8 @@ async fn allow(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
 
 /// `.mesh files deny` with no flag, asked as `allow` is.
 async fn deny(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
-    let Some(pattern) = asked_pattern(cx, DENY_QUESTION)? else {
-        return Ok(said_nothing());
+    let Some(pattern) = asked_text(cx, DENY_QUESTION)? else {
+        return Ok(CoreOutcome::empty());
     };
     let args = FilesDenyArgs {
         pattern,
@@ -544,7 +527,7 @@ mod tests {
     use super::super::super::{Detail, Tab, fixtures, view};
     use super::*;
     use crate::config::{AppState, CommandPrefix, RequestContext, WorkingMode};
-    use crate::prompt::ScriptedPrompter;
+    use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
     use crate::repl::mesh::{COMMANDS, Confirm, ShareMatches};
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};

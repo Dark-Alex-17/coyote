@@ -5,7 +5,7 @@
 use super::super::actions::{ActionSpec, Target};
 use super::super::glyphs;
 use super::super::tree::{RowKey, Segment, Tone, printable};
-use super::super::view::{MeshView, Person, Presence, Session, SessionId, Standing};
+use super::super::view::{MeshView, Person, Presence, Session, SessionId, Standing, TrustStore};
 use super::super::{styled, tone_style};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal};
 use crate::repl::mesh::{
@@ -22,6 +22,7 @@ use crate::tui::popups::run::{CoreJob, core_job};
 use crate::tui::theme::Theme;
 use anyhow::{Result, anyhow};
 use ratatui::text::{Line, Span};
+use std::sync::Arc;
 
 pub(super) static SPEC: DialogSpec = DialogSpec { actions, on_answer };
 
@@ -180,10 +181,7 @@ fn writing(form: Box<FormDialog>) -> OpenModal {
 /// until a yes to it; to a session the user does not trust, offers the
 /// ways forward instead.
 fn submitted(mut form: Box<FormDialog>, view: &MeshView) -> Next {
-    let text = match form.state.value(MESSAGE) {
-        Some(Value::Text(text)) => text,
-        _ => String::new(),
-    };
+    let text = form.state.text(MESSAGE);
     let core = match form.state.value(TO) {
         None => broadcast(text),
         Some(_) => match recipient(&form.state, view) {
@@ -367,15 +365,15 @@ pub(in crate::tui::popups::mesh) fn broadcast(text: String) -> CoreJob {
     })
 }
 
+/// The running mesh's trust store, refused with no mesh running.
+pub(in crate::tui::popups::mesh) fn trust_store(cx: &CoreCx<'_>) -> Result<Arc<TrustStore>> {
+    Ok(cx.app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))?.trust())
+}
+
 pub(in crate::tui::popups::mesh) fn trust_session(destination: String) -> CoreJob {
     Box::new(move |cx| {
         Box::pin(async move {
-            let store = cx
-                .app
-                .mesh
-                .get()
-                .map(|runtime| runtime.trust())
-                .ok_or_else(|| anyhow!(MESH_OFF))?;
+            let store = trust_store(&cx)?;
             let Ask { confirm, .. } = trust_session_confirm(cx.app, &store, &destination);
             confirmed(&cx, confirm, |consent| {
                 trust_session_core(&cx, &destination, consent)
@@ -390,12 +388,7 @@ pub(in crate::tui::popups::mesh) fn trust_session(destination: String) -> CoreJo
 pub(in crate::tui::popups::mesh) fn trust_user(identity: String) -> CoreJob {
     Box::new(move |cx| {
         Box::pin(async move {
-            let store = cx
-                .app
-                .mesh
-                .get()
-                .map(|runtime| runtime.trust())
-                .ok_or_else(|| anyhow!(MESH_OFF))?;
+            let store = trust_store(&cx)?;
             match trust_user_confirm(cx.app, &store, &identity, None)? {
                 Confirmation::Settled(lines) => Ok(CoreOutcome {
                     text: lines

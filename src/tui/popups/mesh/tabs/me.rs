@@ -7,10 +7,8 @@ use super::super::view::{Activity, Card, EnvoyMemory, MeshView, Presence, ThisSe
 use super::super::{MOVE, glyphs};
 use super::{Enter, MenuSpec, Rows, TabSpec};
 use crate::config::mesh_config::MeshBrief;
-use crate::events::Origin;
-use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
 use crate::repl::mesh::{
-    Consent, CoreCx, CoreOutcome, ForgetReach, ForgetScope, Verb, brief_core, brief_note_core,
+    Consent, CoreOutcome, ForgetReach, ForgetScope, Verb, asked_text, brief_core, brief_note_core,
     confirmed, memory_forget_confirm, memory_forget_core, rotate_identity_confirm,
     rotate_identity_core, show_config_core, status_objective_core,
 };
@@ -99,11 +97,11 @@ static ACTIONS: &[ActionSpec] = &[
             card(target).ok()?;
             Some(Box::new(|cx| {
                 Box::pin(async move {
-                    match asked(&cx, "Objective for this session:")? {
+                    match asked_text(&cx, "Objective for this session:")? {
                         Some(objective) => {
                             status_objective_core(&cx, Some(&objective), Consent::Yes).await
                         }
-                        None => Ok(said_nothing()),
+                        None => Ok(CoreOutcome::empty()),
                     }
                 })
             }))
@@ -161,9 +159,9 @@ static ACTIONS: &[ActionSpec] = &[
             envoy(target).ok()?;
             Some(Box::new(|cx| {
                 Box::pin(async move {
-                    match asked(&cx, "Note for your envoy:")? {
+                    match asked_text(&cx, "Note for your envoy:")? {
                         Some(note) => brief_note_core(&cx, Some(&note), Consent::Yes).await,
-                        None => Ok(said_nothing()),
+                        None => Ok(CoreOutcome::empty()),
                     }
                 })
             }))
@@ -301,26 +299,6 @@ fn next_mode(mode: MeshBrief) -> MeshBrief {
         MeshBrief::Auto => MeshBrief::Manual,
         MeshBrief::Manual => MeshBrief::Off,
         MeshBrief::Off => MeshBrief::Auto,
-    }
-}
-
-/// Asks the user for a line of text; a blank answer is `None`.
-fn asked(cx: &CoreCx<'_>, question: &str) -> Result<Option<String>> {
-    let req = PromptRequest::new(
-        PromptAction::Input,
-        question.to_string(),
-        Origin::detached(),
-    );
-    Ok(match crate::prompt::ask(cx.prompter, req)? {
-        PromptAnswer::Text(text) if !text.trim().is_empty() => Some(text.trim().to_string()),
-        _ => None,
-    })
-}
-
-fn said_nothing() -> CoreOutcome {
-    CoreOutcome {
-        text: Default::default(),
-        warnings: Vec::new(),
     }
 }
 
@@ -763,8 +741,8 @@ mod tests {
     use super::*;
     use crate::config::mesh_config::{MeshConfig, MeshFetch};
     use crate::config::{AppState, CommandPrefix};
-    use crate::prompt::ScriptedPrompter;
-    use crate::repl::mesh::{COMMANDS, capture_core};
+    use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
+    use crate::repl::mesh::{COMMANDS, CoreCx, capture_core};
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::run::PopupJob;

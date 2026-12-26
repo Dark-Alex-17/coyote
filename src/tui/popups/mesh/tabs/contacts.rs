@@ -3,25 +3,23 @@
 
 use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
+use super::super::dialogs::compose::{trust_session, trust_store, trust_user};
 use super::super::tree::{self, PeopleOptions, RowKey, Segment, Tone, Tree, printable};
 use super::super::view::{
     Activity, Card, MeshView, Person, Presence, Session, SessionId, Standing,
 };
 use super::{MenuSpec, Rows, TabSpec};
 use crate::config::mesh_pins::MeshPinStore;
-use crate::events::Origin;
-use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
 use crate::repl::mesh::{
-    Confirmation, Consent, CoreCx, CoreOutcome, FilesListArgs, InfoSubject, MESH_OFF, Verb,
-    capture_core, confirmed, forget_confirm, forget_core, list_core, people_info_core,
-    people_name_core, people_status_core, trust_session_confirm, trust_session_core,
-    trust_user_confirm, trust_user_core, untrust_user_confirm, untrust_user_core,
+    Consent, CoreCx, CoreOutcome, FilesListArgs, InfoSubject, Verb, asked_text, capture_core,
+    confirmed, forget_confirm, forget_core, list_core, people_info_core, people_name_core,
+    people_status_core, untrust_user_confirm, untrust_user_core,
 };
 use crate::tui::popups::kit::detail::{DetailPane, Section};
 use crate::tui::popups::kit::frame::HintLadder;
 use crate::tui::popups::run::core_job;
 use crate::tui::popups::{PopupCx, PopupOutcome};
-use anyhow::{Result, anyhow};
+use anyhow::Result;
 #[cfg(not(test))]
 use chrono::Local;
 use chrono::{DateTime, FixedOffset, Utc};
@@ -236,11 +234,9 @@ static ACTIONS: &[ActionSpec] = &[
             }
         },
         opens: None,
-        job: |target| {
-            let grant = trusted_next(target).ok()?;
-            Some(Box::new(move |cx| {
-                Box::pin(async move { trust(&cx, grant).await })
-            }))
+        job: |target| match trusted_next(target).ok()? {
+            Grant::User(identity) => Some(trust_user(identity)),
+            Grant::Session(destination) => Some(trust_session(destination)),
         },
         danger: false,
         core_confirms: true,
@@ -265,7 +261,7 @@ static ACTIONS: &[ActionSpec] = &[
             let identity = person(target).ok()?.0.id.as_str().to_string();
             Some(Box::new(move |cx| {
                 Box::pin(async move {
-                    let store = cx.app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))?.trust();
+                    let store = trust_store(&cx)?;
                     let confirm = untrust_user_confirm(cx.app, &store, &identity, None)?;
                     confirmed(&cx, confirm, |consent| {
                         untrust_user_core(&cx, &identity, consent)
@@ -314,7 +310,7 @@ static ACTIONS: &[ActionSpec] = &[
             let identity = person(target).ok()?.0.id.as_str().to_string();
             Some(Box::new(move |cx| {
                 Box::pin(async move {
-                    let store = cx.app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))?.trust();
+                    let store = trust_store(&cx)?;
                     let confirm = forget_confirm(cx.app, &store, &identity, None)?;
                     confirmed(&cx, confirm, |consent| forget_core(&cx, &identity, consent)).await
                 })
@@ -473,51 +469,12 @@ fn trustable(standing: Standing) -> Result<(), &'static str> {
     }
 }
 
-async fn trust(cx: &CoreCx<'_>, grant: Grant) -> Result<CoreOutcome> {
-    let store = cx.app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))?.trust();
-    match grant {
-        Grant::User(identity) => match trust_user_confirm(cx.app, &store, &identity, None)? {
-            Confirmation::Needed(ask) => {
-                confirmed(cx, ask.confirm, |consent| {
-                    trust_user_core(cx, &identity, consent)
-                })
-                .await
-            }
-            Confirmation::Settled(lines) => Ok(CoreOutcome {
-                text: lines
-                    .into_iter()
-                    .reduce(|text, line| text.frame("\n").then(line))
-                    .unwrap_or_default(),
-                warnings: Vec::new(),
-            }),
-        },
-        Grant::Session(destination) => {
-            let ask = trust_session_confirm(cx.app, &store, &destination);
-            confirmed(cx, ask.confirm, |consent| {
-                trust_session_core(cx, &destination, consent)
-            })
-            .await
-        }
-    }
-}
-
 /// Asks the user for the name they call `identity` by and gives it; an
 /// empty answer changes nothing.
 async fn rename(cx: &CoreCx<'_>, identity: &str, name: &str) -> Result<CoreOutcome> {
-    let question = format!("Your name for {name}:");
-    let req = PromptRequest::new(PromptAction::Input, question, Origin::detached());
-    match crate::prompt::ask(cx.prompter, req)? {
-        PromptAnswer::Text(alias) if !alias.trim().is_empty() => {
-            people_name_core(cx, identity, Some(alias.trim())).await
-        }
-        _ => Ok(said_nothing()),
-    }
-}
-
-fn said_nothing() -> CoreOutcome {
-    CoreOutcome {
-        text: Default::default(),
-        warnings: Vec::new(),
+    match asked_text(cx, &format!("Your name for {name}:"))? {
+        Some(alias) => people_name_core(cx, identity, Some(&alias)).await,
+        None => Ok(CoreOutcome::empty()),
     }
 }
 
@@ -542,7 +499,7 @@ fn toggle_pin(
     store.toggle(destination);
     store.retain(|pinned| known.contains(pinned));
     store.save()?;
-    Ok(said_nothing())
+    Ok(CoreOutcome::empty())
 }
 
 fn rows(view: &MeshView, now: SystemTime) -> Tree {
@@ -621,7 +578,7 @@ where
             debug!("a pinned session's card was not refreshed: {err:#}");
         }
     }
-    Ok(said_nothing())
+    Ok(CoreOutcome::empty())
 }
 
 fn detail(target: &Target<'_>, tone: &dyn Fn(Tone) -> Style) -> Option<DetailPane> {
@@ -828,7 +785,7 @@ mod tests {
     use super::super::super::{State, Tab};
     use super::*;
     use crate::config::AppState;
-    use crate::prompt::ScriptedPrompter;
+    use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
     use crate::testing::TestConfigDirGuard;
     use crate::tui::control::TurnOutcome;
     use crate::tui::popups::kit::actions::{Action, command_line};
@@ -1076,7 +1033,7 @@ mod tests {
             .unwrap()
             .block_on(refresh_each(due(&view), |destination| {
                 fetched.lock().unwrap().push(destination);
-                async { Ok(said_nothing()) }
+                async { Ok(CoreOutcome::empty()) }
             }));
         assert!(outcome.is_ok());
         assert_eq!(

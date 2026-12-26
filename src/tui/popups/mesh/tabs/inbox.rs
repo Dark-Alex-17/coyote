@@ -31,6 +31,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     hints: HINTS,
     detail,
     on_enter,
+    badge: |view| view.received.iter().filter(|row| row.new).count() + view.requests.len(),
     ..TabSpec::EMPTY
 };
 

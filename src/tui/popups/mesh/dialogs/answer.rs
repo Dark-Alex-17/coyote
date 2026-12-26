@@ -357,10 +357,7 @@ fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>
         let Some(Value::Text(id)) = form.state.value(QUESTION) else {
             return Next::outcome(PopupOutcome::None);
         };
-        let text = match form.state.value(YOUR_ANSWER) {
-            Some(Value::Text(text)) => text,
-            _ => String::new(),
-        };
+        let text = form.state.text(YOUR_ANSWER);
         return Next::outcome(PopupOutcome::Run(core_job(send_answer(id, text))));
     }
     if Question::of(target).is_none() {

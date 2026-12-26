@@ -119,7 +119,7 @@ async fn purge(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
     let Some(question) = purge_inbox_files_question(cx)? else {
         return Ok(CoreOutcome {
             text: "Nothing is downloaded; nothing to remove.".into(),
-            warnings: Vec::new(),
+            ..CoreOutcome::empty()
         });
     };
     confirmed(cx, question, |consent| purge_inbox_files_core(cx, consent)).await

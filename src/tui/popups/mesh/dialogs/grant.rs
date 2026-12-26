@@ -338,10 +338,7 @@ fn submitted(mut form: Box<FormDialog>) -> Next {
     let Some(Value::Text(id)) = form.state.value(REQUEST) else {
         return Next::outcome(PopupOutcome::None);
     };
-    let typed = match form.state.value(LENGTH) {
-        Some(Value::Text(text)) => text,
-        _ => String::new(),
-    };
+    let typed = form.state.text(LENGTH);
     match length_grant_args(&id, typed.trim()) {
         Ok(args) => Next::outcome(PopupOutcome::Run(core_job(grant(args)))),
         Err(error) => {

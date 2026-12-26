@@ -773,6 +773,15 @@ impl FormState {
         }
     }
 
+    /// The text the input or hidden value labelled `label` holds; empty for
+    /// one missing, masked or holding items.
+    pub(crate) fn text(&self, label: &str) -> String {
+        match self.value(label) {
+            Some(Value::Text(text)) => text,
+            _ => String::new(),
+        }
+    }
+
     /// The rows shown out of all of them, as `1-22/25`, when the form
     /// does not fit `area`, the area `FormView` is rendered into; the
     /// caller puts it in the frame's title.

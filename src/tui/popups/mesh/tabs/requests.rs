@@ -25,6 +25,8 @@ pub(super) static SPEC: TabSpec = TabSpec {
     hints: HINTS,
     detail,
     on_enter,
+    filters: FILTERS,
+    badge: |view| view.requests.len(),
     ..TabSpec::EMPTY
 };
 
@@ -43,7 +45,7 @@ const HINTS: HintLadder = &[
 ];
 
 /// Every request, then each kind of request alone.
-pub(super) static FILTERS: &[Filter] = &[
+static FILTERS: &[Filter] = &[
     Filter {
         label: "All",
         keeps: |_, _| true,
