@@ -343,7 +343,12 @@ mod tests {
             "{}",
             first.header
         );
-        assert_eq!(first.notice.title, "(untitled steer)");
+        assert_eq!(first.notice.title, "tidy the docs for s2");
+        assert!(
+            first.header.ends_with(&format!(": {}", first.notice.title)),
+            "{}",
+            first.header
+        );
         assert_eq!(
             first.notice.peer,
             slot.who(&sender.identity_hash, &sender.destination_hash)
@@ -482,7 +487,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn an_untitled_steer_taken_as_a_turn_is_named_untitled_to_the_owner() {
+    async fn an_untitled_steer_taken_as_a_turn_is_named_by_its_first_line_to_the_owner() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-untitled").await;
         heard_by(&node, &sender);
         let idle = RecordingIdleSink::new(true);
@@ -520,10 +525,10 @@ mod tests {
             panic!("{lines:?}");
         };
         assert!(
-            line.ends_with(" steered this session: (untitled steer)"),
+            line.ends_with(" steered this session: tidy the docs for s1"),
             "{line}"
         );
-        assert!(!line.contains("tidy the docs"), "{line}");
+        assert!(!line.contains("and the rest"), "{line}");
 
         assert!(slot.stop().await.unwrap());
         relay_handle.abort();

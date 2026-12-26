@@ -120,24 +120,6 @@ impl HandOff {
         }
     }
 
-    /// The title, else the first line of the content or of a text part that is not
-    /// blank, cleaned and capped to one line.
-    fn subject(proposal: &SteerProposal) -> String {
-        let texts = proposal.parts.iter().filter_map(|part| match part {
-            SteerPart::Text { text } => Some(text.as_str()),
-            SteerPart::Data { .. } => None,
-        });
-        proposal
-            .title
-            .as_deref()
-            .into_iter()
-            .chain([proposal.content.as_str()])
-            .chain(texts)
-            .flat_map(str::lines)
-            .find_map(|line| capped_peer_text(&strip_image_slots(line), PEER_LINE_MAX_CHARS))
-            .map_or_else(|| "(no text)".to_string(), |capped| capped.text)
-    }
-
     /// The header the first fence in `text` carries: the label on its begin line and
     /// the subject on the line after it.
     fn header_of(text: &str) -> Option<String> {
@@ -151,6 +133,25 @@ impl HandOff {
         let subject = lines.next()?.strip_prefix(SUBJECT_LEAD)?;
         Some(format!("Steer from {label}: {subject}"))
     }
+}
+
+/// The title, else the first line of the content or of a text part that is not blank,
+/// cleaned and capped to one line. The transcript header and the owner's notice both
+/// name a steer by it.
+pub(crate) fn steer_subject(proposal: &SteerProposal) -> String {
+    let texts = proposal.parts.iter().filter_map(|part| match part {
+        SteerPart::Text { text } => Some(text.as_str()),
+        SteerPart::Data { .. } => None,
+    });
+    proposal
+        .title
+        .as_deref()
+        .into_iter()
+        .chain([proposal.content.as_str()])
+        .chain(texts)
+        .flat_map(str::lines)
+        .find_map(|line| capped_peer_text(&strip_image_slots(line), PEER_LINE_MAX_CHARS))
+        .map_or_else(|| "(no text)".to_string(), |capped| capped.text)
 }
 
 /// `record`'s steer as the model reads it, `turns` being what the node retained of its
@@ -167,7 +168,7 @@ pub(crate) fn render(
     let one_line =
         |text: &str| display_text(&strip_image_slots(text), usize::MAX).unwrap_or_default();
     let mut pieces = vec![
-        format!("{SUBJECT_LEAD}{}", HandOff::subject(proposal)),
+        format!("{SUBJECT_LEAD}{}", steer_subject(proposal)),
         format!("message id: {}", one_line(&record.id)),
         format!("thread: {}", one_line(&record.thread)),
     ];
