@@ -197,7 +197,9 @@ mod tests {
     use super::*;
     use crate::mesh::test_support::TempDir;
     use crate::mesh::trust::parse_hash;
-    use crate::mesh::work::area::{INPUTS_DIR, RUN_STATE_DIR, WorkArea};
+    #[cfg(unix)]
+    use crate::mesh::work::area::INPUTS_DIR;
+    use crate::mesh::work::area::{RUN_STATE_DIR, WorkArea};
     use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
     use crate::worker_run::protocol::WorkerTaskId;
     use std::fs;
