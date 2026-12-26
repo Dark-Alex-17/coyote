@@ -279,7 +279,7 @@ pub(crate) enum Change {
         settings: Vec<(String, String)>,
     },
     /// Removes the block Coyote added as `[[Coyote: <name>]]`, its marker line with it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "network remove calls it"))] // TASK-1426
+    #[cfg_attr(not(test), expect(dead_code, reason = "network remove, TASK-1426"))]
     Remove {
         name: String,
     },
