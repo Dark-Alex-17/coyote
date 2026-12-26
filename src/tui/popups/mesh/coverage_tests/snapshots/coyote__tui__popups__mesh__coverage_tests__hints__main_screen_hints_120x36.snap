@@ -37,4 +37,4 @@ expression: screen
 "                                                                                                                        "
 "                                                                                                                        "
 "────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────"
-"openai:gpt-4o . parser-fix . agents 0 . jobs 1 . mesh 4 online                                                          "
+"openai:gpt-4o . parser-fix . agents 0 . jobs 1                                                                          "
