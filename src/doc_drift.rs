@@ -76,6 +76,7 @@ use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
     PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
 };
+use crate::mesh::work::grant::GrantWarning;
 use crate::mesh::work::profile::PROFILE_VERBS;
 use crate::mesh::{
     CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
@@ -3162,20 +3163,88 @@ fn the_docs_state_the_worker_profile_limits_the_config_enforces() {
     hits.extend(phrase_hits(label, &page, &configuration));
     hits.extend(phrase_hits(label, &page, &yaml));
     let label = "Mesh-Workers.md";
-    if wiki.join(label).is_file() {
-        let workers = [
-            name_row,
-            format!("At most {profiles}, each name used once"),
-            format!("The values a requester may pass; at most {params}"),
-            format!("1 to {values} strings of 1 to {value} characters"),
-            format!("A param name is 1 to {param_name} characters"),
-            format!("`{prompt}` and `{work_dir}` cannot be param names"),
-        ];
-        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &workers));
-    } else {
-        eprintln!("skipping: {} has no {label} yet", wiki.display());
-    }
+    let workers = [
+        name_row,
+        format!("At most {profiles}, each name used once"),
+        format!("The values a requester may pass; at most {params}"),
+        format!("1 to {values} strings of 1 to {value} characters"),
+        format!("A param name is 1 to {param_name} characters"),
+        format!("`{prompt}` and `{work_dir}` cannot be param names"),
+    ];
+    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &workers));
     report("wiki pages that misstate the worker profile limits", &hits);
+}
+
+/// The worker wiki pages quote both grant warnings as `GrantWarning::lines` prints them
+/// for a grant covering an unsandboxed profile.
+#[test]
+fn the_worker_pages_quote_the_grant_warnings_the_code_prints() {
+    let warning = GrantWarning {
+        unsandboxed: vec!["shell".to_string()],
+    };
+    let needles: Vec<String> = warning.lines().into_iter().map(String::from).collect();
+    assert_eq!(needles.len(), 2, "an unsandboxed grant shows two warnings");
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for label in ["Mesh-Trust-Model.md", "Mesh-Workers.md", "Mesh-Commands.md"] {
+        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
+    }
+    report("wiki pages that misquote the grant warnings", &hits);
+}
+
+/// The first word of each row's first cell in the first `Flag` table under `heading`;
+/// `None` when the section or the table is missing.
+fn flag_column(page: &str, heading: &str) -> Option<Vec<String>> {
+    let section = section(page, heading)?;
+    let table = tables(&section)
+        .into_iter()
+        .find(|table| table.header.first().is_some_and(|cell| cell == "Flag"))?;
+    Some(
+        table
+            .rows
+            .iter()
+            .map(|(_, cells)| {
+                let cell = cells.first().and_then(|cell| unbacktick(cell));
+                let flag = cell.and_then(|cell| cell.split_whitespace().next());
+                flag.unwrap_or_default().to_string()
+            })
+            .collect(),
+    )
+}
+
+/// The `.mesh work grant` flag tables on the wiki list exactly the `flags` of the
+/// `work grant` row of `COMMANDS`, in its order.
+#[test]
+fn the_work_grant_flag_tables_list_the_flags_the_verb_reads() {
+    let fixture = "## Other\n\n### `x`\n\n| Flag | Meaning |\n| --- | --- |\n| `--a N` | a |\n| `--b \"text\"` | b |\n\n### `y`\n";
+    assert_eq!(
+        flag_column(fixture, "### `x`"),
+        Some(vec!["--a".to_string(), "--b".to_string()])
+    );
+    assert_eq!(flag_column(fixture, "### `y`"), None);
+
+    let grant = COMMANDS
+        .iter()
+        .find(|row| (row.group, row.verb) == ("work", "grant"))
+        .expect("COMMANDS has a `work grant` row");
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for (label, heading) in [
+        ("Mesh-Commands.md", "### `.mesh work grant`"),
+        ("Mesh-Trust-Model.md", "### Scope and limits"),
+    ] {
+        match flag_column(&wiki_page(&wiki, label), heading) {
+            Some(flags) if flags == grant.flags => {}
+            Some(flags) => hits.push(format!(
+                "{label}: the flag table under `{heading}` lists {flags:?}, COMMANDS has {:?}",
+                grant.flags
+            )),
+            None => hits.push(format!("{label}: no `Flag` table under `{heading}`")),
+        }
+    }
+    report("wiki grant flag tables that differ from COMMANDS", &hits);
 }
 
 #[test]
