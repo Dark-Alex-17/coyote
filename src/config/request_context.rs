@@ -2171,7 +2171,7 @@ impl RequestContext {
         let (hashes, rejected) = canonical_exclusions(&steering.excluded);
         if let Some(entry) = rejected.first() {
             bail!(
-                "The steering exclusion {entry:?} is not a 32-hex identity hash; nothing was changed."
+                "The steering exclusion {entry:?} is not a 32-hex destination hash; nothing was changed."
             );
         }
         steering.excluded = hashes;
@@ -2389,13 +2389,14 @@ impl RequestContext {
     pub(crate) fn apply_steering(&self, input: &mut Input) {
         let now = SystemTime::now();
         let epoch = self.app.mesh.steer_epoch();
-        let open = self.steer_answer_open(now);
+        let deliverable = self.deliverable_steers(now);
+        let open = !deliverable.is_empty();
         input.set_declared(answer::declaration(), open);
         if !open || input.tool_calls().is_some() {
             return;
         }
         let candidates = self
-            .unhanded_steers(now)
+            .unhanded(deliverable)
             .into_iter()
             .filter(|steer| {
                 !input
@@ -13342,6 +13343,7 @@ mod tests {
             .unwrap_err();
 
         assert!(err.to_string().contains(r#""not\na-hash""#), "{err}");
+        assert!(err.to_string().contains("destination hash"), "{err}");
         let session = ctx.session.as_ref().unwrap();
         assert_eq!(session.steering().cloned(), before);
         assert_eq!(serde_yaml::to_string(session).unwrap(), yaml_before);

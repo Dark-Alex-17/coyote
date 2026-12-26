@@ -266,17 +266,18 @@ pub(super) fn steering_include(ctx: &mut RequestContext, rest: Option<&str>) -> 
     };
     let store = trust_store(ctx)?;
     let destination = destination_hash(ctx, &args.target)?;
+    let is_destination = |excluded: &String| excluded.eq_ignore_ascii_case(&destination);
     let mut everywhere = false;
     for (identity, excluded) in store.steering_records().exclusions {
-        if excluded.contains(&destination) {
+        if excluded.iter().any(is_destination) {
             everywhere |= store.include_destination(&identity, &destination)?;
         }
     }
-    let here = ctx.session_exclusions().contains(&destination)
+    let here = ctx.session_exclusions().iter().any(is_destination)
         && ctx.update_session_steering(|steering| {
             steering
                 .excluded
-                .retain(|excluded| !excluded.eq_ignore_ascii_case(&destination));
+                .retain(|excluded| !is_destination(excluded));
         })?;
     let who = session_who(ctx, &store, &destination);
     let lifted = match (everywhere, here) {

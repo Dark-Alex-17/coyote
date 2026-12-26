@@ -44954,6 +44954,41 @@ mod tests {
                     });
                 }
 
+                /// A session exclusion hand-edited in upper case is lifted by the
+                /// address as the mesh spells it.
+                #[test]
+                #[serial]
+                fn include_lifts_a_session_exclusion_saved_in_upper_case() {
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-include-upper");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-include-upper").await;
+                        let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let (dest, _) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Uma");
+                        ctx.session = Some(
+                            serde_yaml::from_str(&format!(
+                                "model: provider:test\nmessages: []\nsteering:\n  excluded:\n  - {}\n",
+                                dest.to_uppercase()
+                            ))
+                            .unwrap(),
+                        );
+
+                        let out =
+                            out_of(&mut ctx, &format!(".mesh steering include session {dest}"))
+                                .await
+                                .unwrap();
+                        assert!(
+                            out.ends_with(": the exclusion for this session is lifted."),
+                            "{out}"
+                        );
+                        assert_eq!(ctx.session.as_ref().unwrap().steering(), None);
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
                 /// The switch is saved with the session alone and the next published
                 /// snapshot carries it; with no session, or a session whose steering the
                 /// setter refuses, nothing changes and the user is told why.
