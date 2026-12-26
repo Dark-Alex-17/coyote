@@ -77,6 +77,8 @@ enum Kind {
     Lines(Box<TextArea<'static>>),
     /// One of a list of rows, found by typing what it says.
     Pick(Box<Pick>),
+    /// A value the form carries for its caller and never draws.
+    Hidden(String),
 }
 
 struct Item {
@@ -247,6 +249,12 @@ impl Field {
         Self::new(text, Kind::Note)
     }
 
+    /// A value read back with `FormState::value` that takes no row and no
+    /// focus, for what the caller needs when the form is submitted.
+    pub(crate) fn hidden(label: &str, value: &str) -> Self {
+        Self::new(label, Kind::Hidden(value.to_string()))
+    }
+
     pub(crate) fn text(label: &str, value: &str) -> Self {
         Self::text_kind(label, value, false)
     }
@@ -351,7 +359,7 @@ impl Field {
     }
 
     fn is_input(&self) -> bool {
-        !matches!(self.kind, Kind::Section | Kind::Note)
+        !matches!(self.kind, Kind::Section | Kind::Note | Kind::Hidden(_))
     }
 
     /// How many places in it the focus can be: one per list item plus
@@ -359,7 +367,7 @@ impl Field {
     fn stops(&self) -> usize {
         match &self.kind {
             _ if self.locked => 0,
-            Kind::Section | Kind::Note => 0,
+            Kind::Section | Kind::Note | Kind::Hidden(_) => 0,
             Kind::List(items) => items.len() + 1,
             Kind::Text { .. } | Kind::Select { .. } | Kind::Lines(_) | Kind::Pick(_) => 1,
         }
@@ -370,7 +378,7 @@ impl Field {
             Kind::Text { input, .. } | Kind::Lines(input) => input.is_empty(),
             Kind::List(items) => items.iter().all(|item| item.input.is_empty()),
             Kind::Pick(pick) => pick.picked.is_none(),
-            Kind::Section | Kind::Note | Kind::Select { .. } => false,
+            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => false,
         }
     }
 }
@@ -643,7 +651,7 @@ impl FormState {
                 pick.query = input(false, "");
                 pick.retarget();
             }
-            Kind::Section | Kind::Note | Kind::Select { .. } => {}
+            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => {}
         }
         self.focus_field(field);
     }
@@ -729,14 +737,14 @@ impl FormState {
         true
     }
 
-    /// What the input labelled `label` holds.
+    /// What the input or hidden value labelled `label` holds.
     pub(crate) fn value(&self, label: &str) -> Option<Value> {
-        let field = self
-            .fields
-            .iter()
-            .find(|field| field.is_input() && field.label == label)?;
+        let field = self.fields.iter().find(|field| {
+            (field.is_input() || matches!(field.kind, Kind::Hidden(_))) && field.label == label
+        })?;
         match &field.kind {
             Kind::Section | Kind::Note => None,
+            Kind::Hidden(value) => Some(Value::Text(value.clone())),
             Kind::Text { input, masked } => {
                 let text = input.lines().join("\n");
                 Some(if *masked {
@@ -893,7 +901,7 @@ impl FormState {
                 }
                 &mut items[stop.slot].input
             }
-            Kind::Section | Kind::Note | Kind::Select { .. } => return false,
+            Kind::Section | Kind::Note | Kind::Select { .. } | Kind::Hidden(_) => return false,
         };
         if input.input(key) {
             *error = None;
@@ -925,6 +933,7 @@ impl FormState {
                     rows.push(Row::Section(field));
                 }
                 Kind::Note => rows.extend(wrapped(&entry.label, width).into_iter().map(Row::Note)),
+                Kind::Hidden(_) => {}
                 kind => {
                     if rows
                         .last()
@@ -1076,7 +1085,7 @@ impl FormView<'_> {
             Style::new()
         };
         match &field.kind {
-            Kind::Section | Kind::Note => {}
+            Kind::Section | Kind::Note | Kind::Hidden(_) => {}
             Kind::Text { input, .. } | Kind::Lines(input) => {
                 let placeholder = field.placeholder.as_deref();
                 self.draw_input(input, placeholder, focused, style, (x, line.y, room), buf);
@@ -1326,7 +1335,7 @@ impl FormView<'_> {
                     placeholder
                 }
             },
-            Kind::Section | Kind::Note => None,
+            Kind::Section | Kind::Note | Kind::Hidden(_) => None,
         };
         if let Some(right) = right {
             let width = u16::try_from(right.width()).unwrap_or(u16::MAX);
@@ -1503,6 +1512,7 @@ impl FormState {
             let focused = self.focus.is_some_and(|stop| stop.field == field);
             match &entry.kind {
                 Kind::Section => rows.push(WellRow::Section(field)),
+                Kind::Hidden(_) => {}
                 Kind::Note => rows.extend(
                     wrapped(&entry.label, usize::from(width))
                         .into_iter()
@@ -2155,6 +2165,21 @@ mod tests {
         assert!(matches!(rows[0], Row::Banner { .. }));
         assert!(matches!(rows[1], Row::Blank));
         assert!(matches!(rows[2], Row::Section(0)));
+    }
+
+    #[test]
+    fn a_hidden_value_is_read_back_but_takes_no_row_and_no_focus() {
+        let state = FormState::new(vec![Field::hidden("Id", "q3"), Field::text("Name", "Ada")]);
+        assert_eq!(state.value("Id"), Some(Value::Text("q3".to_string())));
+        assert_eq!(focused(&state), ("Name", 0));
+        assert!(matches!(
+            state.rows(60)[..],
+            [Row::Value(Stop { field: 1, .. })]
+        ));
+        assert!(matches!(
+            state.well_rows(60, 10)[..],
+            [WellRow::Value(1), WellRow::Blank]
+        ));
     }
 
     #[test]

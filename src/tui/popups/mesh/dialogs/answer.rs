@@ -324,6 +324,7 @@ fn write_box(target: &Target<'_>) -> OpenModal {
     );
     let asker = cut(&question.asker(), VALUE_WIDTH);
     let fields = vec![
+        Field::hidden(QUESTION, question.id),
         Field::note(&format!("{TO:<HEADER_LABEL_WIDTH$}{asker}")),
         Field::note(&format!("{ANSWERING:<HEADER_LABEL_WIDTH$}{answering}")),
         Field::note(""),
@@ -344,40 +345,14 @@ fn write_box(target: &Target<'_>) -> OpenModal {
     }
 }
 
-/// The question `id`, as the record the write box sets aside under itself:
-/// the frame hands a dialog's answer only the dialog set aside, and the box
-/// answers the question it opened on whatever row is highlighted when it
-/// is sent.
-fn captured(id: &str) -> Box<OpenModal> {
-    let state = FormState::new(vec![Field::text(QUESTION, id).locked()]);
-    Box::new(OpenModal {
-        kind: Modal::Answer,
-        body: Body::Form(Box::new(FormDialog::new("", "", state, FORM_HINTS))),
-        on_yes: None,
-    })
-}
-
-/// The question id `captured` set aside, if `aside` is its record.
-fn captured_id(aside: Option<Box<OpenModal>>) -> Option<String> {
-    let Body::Form(form) = aside?.body else {
-        return None;
-    };
-    match form.state.value(QUESTION) {
-        Some(Value::Text(id)) => Some(id),
-        _ => None,
-    }
-}
-
 /// An option runs its job, opens its dialog or, with neither, puts its
 /// command line in the composer, and on a question with no command line
 /// the choice says why. The written answer is sent as is, since
-/// `.mesh envoy answer` asks nothing before it sends either.
-fn on_answer(answer: Answer, target: &Target<'_>, aside: Option<Box<OpenModal>>) -> Next {
+/// `.mesh envoy answer` asks nothing before it sends either, to the
+/// question the box opened on whatever row is highlighted by then.
+fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>) -> Next {
     if let Answer::Submitted(form) = answer {
-        // A box whose record a core's question displaced answers the
-        // highlighted question, as it did before it kept one.
-        let id = captured_id(aside).or_else(|| Question::of(target).map(|q| q.id.to_string()));
-        let Some(id) = id else {
+        let Some(Value::Text(id)) = form.state.value(QUESTION) else {
             return Next::outcome(PopupOutcome::None);
         };
         let text = match form.state.value(YOUR_ANSWER) {
@@ -386,18 +361,15 @@ fn on_answer(answer: Answer, target: &Target<'_>, aside: Option<Box<OpenModal>>)
         };
         return Next::outcome(PopupOutcome::Run(core_job(send_answer(id, text))));
     }
-    let Some(question) = Question::of(target) else {
+    if Question::of(target).is_none() {
         return Next::outcome(PopupOutcome::None);
-    };
+    }
     let to_composer = |line: String| PopupOutcome::ToComposer(command_line(&line));
     match answer {
         Answer::Chose(index) => match OPTIONS.get(index) {
             Some(ActionSpec {
                 opens: Some(open), ..
-            }) => Next {
-                aside: Some(captured(question.id)),
-                ..Next::open(open(target))
-            },
+            }) => Next::open(open(target)),
             Some(spec) => match ((spec.job)(target), (spec.command)(target)) {
                 (Some(core), _) => Next::outcome(PopupOutcome::Run(core_job(core))),
                 (None, Some(line)) => Next::outcome(to_composer(line)),
@@ -581,12 +553,16 @@ mod tests {
         harness
     }
 
-    /// The question id the open write box set aside to answer.
+    /// The question id the write box answers, open or set aside under a
+    /// core's question.
     fn captured_by(state: &State) -> Option<Value> {
-        match state.under.as_deref().map(|open| &open.body) {
-            Some(Body::Form(form)) => form.state.value(QUESTION),
-            _ => None,
-        }
+        [state.modal.as_deref(), state.under.as_deref()]
+            .into_iter()
+            .flatten()
+            .find_map(|open| match &open.body {
+                Body::Form(form) => form.state.value(QUESTION),
+                _ => None,
+            })
     }
 
     /// The notice centre open on an answer notice for q3, its body read.
@@ -1137,6 +1113,29 @@ mod tests {
         assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))));
         assert!(state.modal.is_none());
         assert!(state.under.is_none());
+    }
+
+    #[test]
+    fn the_write_box_keeps_its_question_under_a_core_question() {
+        let other = inbound("fr");
+        let mut harness = write_box_open(120, 36);
+        press_text(&mut harness, "soon");
+        let state = state_of(&mut harness);
+        let (reply, _answers) = std::sync::mpsc::channel();
+        let confirm = crate::repl::mesh::off_confirm();
+        assert!(
+            state
+                .take_question(Box::new(confirm.prompt_request()), reply)
+                .is_ok()
+        );
+        assert_eq!(captured_by(state), Some(Value::Text("q3".to_string())));
+        state.on_key(PopupKey::Esc, &CX);
+        state.hub.get_mut().select(&other);
+        assert_eq!(written_text(state), Some(Value::Text("soon".to_string())));
+        assert_eq!(captured_by(state), Some(Value::Text("q3".to_string())));
+
+        let outcome = state.on_key(PopupKey::Text(ctrl_s()), &CX);
+        assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))));
     }
 
     #[test]
