@@ -123,7 +123,7 @@ impl InboxStaging {
     fn staged_files_within(&self, bound: usize) -> io::Result<StagedFiles> {
         match fs::symlink_metadata(&self.root) {
             Ok(meta) if meta.file_type().is_symlink() => {
-                return Err(io::Error::other("the inbox root is a link"));
+                return Err(io::Error::other("the inbox root is a symlink"));
             }
             Ok(_) => {}
             Err(err) if err.kind() == io::ErrorKind::NotFound => {
