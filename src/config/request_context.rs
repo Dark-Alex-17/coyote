@@ -2536,7 +2536,7 @@ impl RequestContext {
             self.graph_chat_fc_warned = false;
             self.edit_todos(TodoState::reset);
             self.notices = NoticeStore::default();
-            if self.owns_mesh_session() {
+            if self.owns_mesh_session() && !self.forked_branch {
                 self.app.mesh.set_session_note(None);
             }
             if let Some(delegate) = self.delegate_agent_mut() {
@@ -18331,6 +18331,26 @@ mod tests {
         assert_eq!(
             ctx.app.mesh.user_brief().unwrap().as_str(),
             "Ask before merging"
+        );
+    }
+
+    #[test]
+    fn a_forked_branch_ending_its_session_leaves_the_roots_session_note() {
+        let mut ctx = create_test_ctx();
+        ctx.session = Some(Session::default());
+        ctx.app
+            .mesh
+            .set_session_note(Some("Chose the streaming parser".into()));
+
+        let mut branch = create_test_ctx();
+        branch.app = Arc::clone(&ctx.app);
+        branch.forked_branch = true;
+        branch.session = Some(Session::default());
+        branch.exit_session().unwrap();
+
+        assert_eq!(
+            ctx.app.mesh.session_note().unwrap().as_str(),
+            "Chose the streaming parser"
         );
     }
 

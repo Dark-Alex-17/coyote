@@ -4,6 +4,8 @@ use super::MESH_FUNCTION_PREFIX;
 use crate::function::{FunctionDeclaration, JsonSchema};
 use crate::mesh::MeshSlot;
 use crate::mesh::brief::SESSION_NOTE_MAX_CHARS;
+use crate::mesh::idle::IdleNotify;
+use crate::mesh::notify::Source;
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -70,13 +72,17 @@ pub(crate) fn handle(slot: &MeshSlot, args: &Value) -> Value {
         (Some(_), true) => refusal(BOTH_GIVEN),
         (None, false) => refusal(NO_NOTE),
         (None, true) => {
-            slot.set_session_note(None);
+            if slot.set_session_note(None) {
+                tell_owner(slot, "envoy note cleared".to_string());
+            }
             json!({"status": "ok", "message": NOTE_CLEARED})
         }
         (Some(text), false) => {
-            slot.set_session_note(Some(text.to_string()));
-            let mut result = json!({"status": "ok", "message": NOTE_SET});
             let chars = text.chars().count();
+            if slot.set_session_note(Some(text.to_string())) {
+                tell_owner(slot, format!("envoy note updated ({chars} chars)"));
+            }
+            let mut result = json!({"status": "ok", "message": NOTE_SET});
             if chars > SESSION_NOTE_MAX_CHARS {
                 result["warning"] = json!(format!(
                     "The note is {chars} characters long; only the first \
@@ -90,6 +96,12 @@ pub(crate) fn handle(slot: &MeshSlot, args: &Value) -> Value {
 
 fn refusal(message: &str) -> Value {
     json!({"status": "error", "message": message})
+}
+
+/// The owner hears that the note changed but never its words, which the model wrote for
+/// the peers the envoy answers.
+fn tell_owner(slot: &MeshSlot, line: String) {
+    slot.push_idle(IdleNotify::local(Source::Mesh, line.into()));
 }
 
 /// A REPL root context with a session, whose model calls functions, on a slot that
@@ -135,7 +147,9 @@ mod tests {
     use crate::function::{ToolCall, eval_tool_calls};
     use crate::hooks::HookEvent;
     use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
+    use crate::mesh::notify::NotificationSink;
     use crate::mesh::snapshot::TurnState;
+    use crate::mesh::test_support::RecordingSink;
     use std::sync::Arc;
 
     const NOTE: &str = "Chose the streaming parser; blocked on the schema review";
@@ -229,6 +243,64 @@ mod tests {
             .unwrap();
         assert_eq!(cleared["status"], "ok", "{cleared}");
         assert!(!served(&ctx).contains("## Notes from the session"));
+    }
+
+    #[tokio::test]
+    async fn the_owner_hears_one_line_per_change_and_never_the_note() {
+        let mut ctx = note_taking_ctx();
+        let sink = Arc::new(RecordingSink::default());
+        ctx.app
+            .mesh
+            .set_notifier(Arc::clone(&sink) as Arc<dyn NotificationSink>);
+        let changed = "Dropped the streaming parser; the schema review passed";
+        let steps: [(Value, Option<String>); 7] = [
+            (
+                json!({"text": NOTE}),
+                Some(format!(
+                    "[mesh] envoy note updated ({} chars)",
+                    NOTE.chars().count()
+                )),
+            ),
+            (json!({"text": format!("  {NOTE}  ")}), None),
+            (
+                json!({"text": changed}),
+                Some(format!(
+                    "[mesh] envoy note updated ({} chars)",
+                    changed.chars().count()
+                )),
+            ),
+            (json!({"text": NOTE, "clear": true}), None),
+            (json!({}), None),
+            (
+                json!({"clear": true}),
+                Some("[mesh] envoy note cleared".to_string()),
+            ),
+            (json!({"clear": true}), None),
+        ];
+        for (args, expected) in steps {
+            let case = args.to_string();
+            note_call(args).eval(&mut ctx).await.unwrap();
+            let lines: Vec<String> = sink
+                .received()
+                .drain(..)
+                .flat_map(|rendered| rendered.lines())
+                .filter(|line| line.contains("envoy note"))
+                .collect();
+            assert_eq!(lines, Vec::from_iter(expected), "{case}");
+        }
+
+        ctx.set_mesh_brief_for_session(MeshBrief::Manual);
+        publish_mesh_snapshot(&ctx, TurnState::working_now());
+        assert_refused(&mut ctx, "manual").await;
+        let all: Vec<String> = sink
+            .received()
+            .iter()
+            .flat_map(|rendered| rendered.lines())
+            .collect();
+        assert!(
+            all.iter().all(|line| !line.contains("envoy note")),
+            "{all:?}"
+        );
     }
 
     #[tokio::test]

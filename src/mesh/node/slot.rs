@@ -472,8 +472,9 @@ impl MeshSlot {
         self.brief_board.user_brief()
     }
 
-    pub(crate) fn set_session_note(&self, text: Option<String>) {
-        self.brief_board.set_session_note(text, self, &self.hooks);
+    /// True when the stored note changed.
+    pub(crate) fn set_session_note(&self, text: Option<String>) -> bool {
+        self.brief_board.set_session_note(text, self, &self.hooks)
     }
 
     #[cfg(test)]

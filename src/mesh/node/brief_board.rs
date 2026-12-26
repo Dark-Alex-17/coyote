@@ -205,18 +205,20 @@ impl BriefBoard {
     }
 
     /// Stores or clears the note the session's model writes for its envoy, beside the
-    /// user's own note, which it never touches.
+    /// user's own note, which it never touches. True when the stored note changed.
     pub(super) fn set_session_note(
         &self,
         text: Option<String>,
         card: &dyn CardSource,
         hooks: &MeshHooks,
-    ) {
+    ) -> bool {
         let rebuilding = self.reassembly.lock();
-        self.session_note.store(non_blank(text));
+        let note = non_blank(text);
+        let previous = self.session_note.swap(note.clone());
         if self.reassemble_locked(&rebuilding, card) {
             self.fire_brief_updated(hooks, BriefUpdateSource::Session);
         }
+        previous != note
     }
 
     pub(super) fn session_note(&self) -> Option<Arc<String>> {
