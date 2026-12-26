@@ -1,7 +1,7 @@
-//! Black-box coverage of `coyote --worker`: the flag refuses every other mode with a
-//! usage error before anything starts, a worker that must not run refuses before its
-//! node starts, and on unix a running worker leaves on SIGTERM or SIGINT, saying so,
-//! with exit code 0.
+//! Black-box coverage of `coyote --worker`: the flag refuses every other mode and every
+//! flag it would ignore with a usage error before anything starts, a worker that must
+//! not run refuses before its node starts, and on unix a running worker leaves on
+//! SIGTERM or SIGINT, saying so, with exit code 0.
 //!
 //! The worker joins a `mesh.rnsd.port` loopback listener this test owns, accepted and
 //! held silent, so nothing leaves the machine. Every wait is bounded.
@@ -180,6 +180,12 @@ fn worker_beside_another_mode_is_a_usage_error_naming_both_flags() {
             &["--dangerously-skip-permissions"],
             "'--dangerously-skip-permissions'",
         ),
+        (&["--model", "x"], "'--model <MODEL>'"),
+        (&["--execute"], "'--execute'"),
+        (&["--code"], "'--code'"),
+        (&["--file", "f"], "'--file <FILE|URL>'"),
+        (&["--rag", "r"], "'--rag <RAG>'"),
+        (&["--empty-session"], "'--empty-session'"),
     ] {
         let sandbox = Sandbox::new("conflict");
         let output = sandbox.worker(other).output().unwrap();

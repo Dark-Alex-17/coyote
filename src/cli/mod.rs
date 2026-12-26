@@ -672,6 +672,23 @@ pub struct Cli {
         long,
         conflicts_with_all = [
             "text", "json", "agent", "role", "session", "dry_run", "dangerously_skip_permissions",
+            "model", "temp_role", "execute", "code", "file", "no_stream", "raw_markdown",
+            "no_memory", "no_workspace_instructions", "workspace_instructions_file",
+            "empty_session", "save_session", "init_memory", "apply", "init_instructions", "skill",
+            "agent_variable", "rag", "rebuild_rag", "macro_name", "list_models", "list_roles",
+            "list_sessions", "list_agents", "list_rags", "list_macros", "list_skills",
+            "list_bundles", "list_runs", "list_run_groups", "run_group", "run_label", "run_after",
+            "run_delay", "run_stashed", "run_immediate", "run_env", "run_cwd", "run_priority",
+            "run_all", "run_show", "run_log", "run_lines", "run_follow", "run_wait", "run_start",
+            "run_pause", "run_kill", "run_rerun", "run_remove", "run_stash", "run_enqueue",
+            "run_clean", "run_group_add", "run_group_remove", "run_parallel", "install_daemon",
+            "uninstall_daemon", "install", "git_host", "install_builtins", "filter",
+            "install_force", "update_bundle", "uninstall", "yes", "sync_models",
+            "generate_models", "runs_daemon", "runs_exec", "runs_child_of", "update", "force",
+            "mcp_add", "mcp_remove", "mcp_list", "mcp_get", "transport", "url", "scope", "env",
+            "header", "cwd", "client_id", "client_secret", "callback_port", "redirect_host",
+            "mcp_force", "sandbox", "sandbox_name", "fresh", "headless", "acp_server", "info",
+            "build_tools", "tail_logs", "disable_log_colors", "completions", "mcp_command",
         ],
         help_heading = "Mesh"
     )]
@@ -1841,6 +1858,109 @@ mod tests {
                 &["--dangerously-skip-permissions"],
                 "--dangerously-skip-permissions",
             ),
+            (&["--model", "x"], "--model"),
+            (&["--temp-role", "x"], "--temp-role"),
+            (&["--execute"], "--execute"),
+            (&["--code"], "--code"),
+            (&["--file", "f"], "--file"),
+            (&["--no-stream"], "--no-stream"),
+            (&["--raw-markdown"], "--raw-markdown"),
+            (&["--no-memory"], "--no-memory"),
+            (
+                &["--no-workspace-instructions"],
+                "--no-workspace-instructions",
+            ),
+            (
+                &["--workspace-instructions-file", "x"],
+                "--workspace-instructions-file",
+            ),
+            (&["--empty-session"], "--empty-session"),
+            (&["--save-session"], "--save-session"),
+            (&["--init-memory", "global"], "--init-memory"),
+            (&["--memory-migrate", "global"], "--memory-migrate"),
+            (&["--apply"], "--apply"),
+            (&["--init-instructions"], "--init-instructions"),
+            (&["--skill", "x"], "--skill"),
+            (&["--agent-variable", "k", "v"], "--agent-variable"),
+            (&["--rag", "r"], "--rag"),
+            (&["--rebuild-rag"], "--rebuild-rag"),
+            (&["--list-models"], "--list-models"),
+            (&["--list-roles"], "--list-roles"),
+            (&["--list-sessions"], "--list-sessions"),
+            (&["--list-agents"], "--list-agents"),
+            (&["--list-rags"], "--list-rags"),
+            (&["--list-macros"], "--list-macros"),
+            (&["--list-skills"], "--list-skills"),
+            (&["--list-bundles"], "--list-bundles"),
+            (&["--list-runs"], "--list-runs"),
+            (&["--list-run-groups"], "--list-run-groups"),
+            (&["--run-group", "g"], "--run-group"),
+            (&["--run-label", "x"], "--run-label"),
+            (&["--run-after", "1"], "--run-after"),
+            (&["--run-delay", "10m"], "--run-delay"),
+            (&["--run-stashed"], "--run-stashed"),
+            (&["--run-immediate"], "--run-immediate"),
+            (&["--run-env", "K=V"], "--run-env"),
+            (&["--run-cwd", "d"], "--run-cwd"),
+            (&["--run-priority", "1"], "--run-priority"),
+            (&["--run-all"], "--run-all"),
+            (&["--run-show", "1"], "--run-show"),
+            (&["--run-log", "1"], "--run-log"),
+            (&["--run-lines", "1"], "--run-lines"),
+            (&["--run-follow", "1"], "--run-follow"),
+            (&["--run-wait"], "--run-wait"),
+            (&["--run-start"], "--run-start"),
+            (&["--run-pause"], "--run-pause"),
+            (&["--run-kill"], "--run-kill"),
+            (&["--run-rerun", "1"], "--run-rerun"),
+            (&["--run-remove", "1"], "--run-remove"),
+            (&["--run-stash", "1"], "--run-stash"),
+            (&["--run-enqueue", "1"], "--run-enqueue"),
+            (&["--run-clean"], "--run-clean"),
+            (&["--run-group-add", "g"], "--run-group-add"),
+            (&["--run-group-remove", "g"], "--run-group-remove"),
+            (&["--run-parallel", "1"], "--run-parallel"),
+            (&["--install-daemon"], "--install-daemon"),
+            (&["--uninstall-daemon"], "--uninstall-daemon"),
+            (&["--install", "x"], "--install"),
+            (&["--git-host", "x"], "--git-host"),
+            (&["--install-builtins", "agents"], "--install-builtins"),
+            (&["--filter", "agents"], "--filter"),
+            (&["--install-force"], "--install-force"),
+            (&["--update-bundle", "x"], "--update-bundle"),
+            (&["--uninstall", "x"], "--uninstall"),
+            (&["--yes"], "--yes"),
+            (&["--sync-models"], "--sync-models"),
+            (&["--generate-models", "x"], "--generate-models"),
+            (&["--runs-daemon"], "--runs-daemon"),
+            (&["--runs-exec"], "--runs-exec"),
+            (&["--runs-child-of", "1"], "--runs-child-of"),
+            (&["--update"], "--update"),
+            (&["--force"], "--force"),
+            (&["--mcp-add", "x"], "--mcp-add"),
+            (&["--mcp-remove", "x"], "--mcp-remove"),
+            (&["--mcp-list"], "--mcp-list"),
+            (&["--mcp-get", "x"], "--mcp-get"),
+            (&["--transport", "stdio"], "--transport"),
+            (&["--url", "x"], "--url"),
+            (&["--scope", "user"], "--scope"),
+            (&["--env", "K=V"], "--env"),
+            (&["--header", "x"], "--header"),
+            (&["--cwd", "x"], "--cwd"),
+            (&["--client-id", "x"], "--client-id"),
+            (&["--client-secret", "x"], "--client-secret"),
+            (&["--callback-port", "1"], "--callback-port"),
+            (&["--redirect-host", "x"], "--redirect-host"),
+            (&["--mcp-force"], "--mcp-force"),
+            (&["--sandbox"], "--sandbox"),
+            (&["--sandbox-name", "x"], "--sandbox-name"),
+            (&["--fresh"], "--fresh"),
+            (&["--info"], "--info"),
+            (&["--build-tools"], "--build-tools"),
+            (&["--tail-logs"], "--tail-logs"),
+            (&["--disable-log-colors"], "--disable-log-colors"),
+            (&["--completions", "bash"], "--completions"),
+            (&["--", "cmd"], "[CMD]"),
         ] {
             let mut args = vec!["coyote", "--worker"];
             args.extend_from_slice(other);
@@ -1859,11 +1979,63 @@ mod tests {
         }
     }
 
+    /// A top-level flag the worker path never reads would be silently ignored beside
+    /// `--worker`, so each one must be refused by clap or be on this list.
+    #[test]
+    fn every_top_level_flag_is_refused_beside_worker_or_read_by_it() {
+        // help and version print and exit before the worker starts; main reads both
+        // workspace switches into the AppConfig the worker is bootstrapped from.
+        const READ_BY_WORKER: &[&str] = &[
+            "worker",
+            "help",
+            "version",
+            "no_workspace_mcp",
+            "no_workspace_macros",
+        ];
+        let mut cmd = Cli::command();
+        cmd.build();
+        let worker = cmd
+            .get_arguments()
+            .find(|arg| arg.get_id() == "worker")
+            .unwrap();
+        let refused_by_worker = cmd.get_arg_conflicts_with(worker);
+        let in_a_group_with_worker = |arg: &clap::Arg| {
+            cmd.get_groups().any(|group| {
+                !group.clone().is_multiple()
+                    && group.get_args().any(|id| id == "worker")
+                    && group.get_args().any(|id| id == arg.get_id())
+            })
+        };
+
+        let ignored: Vec<_> = cmd
+            .get_arguments()
+            .filter(|arg| !READ_BY_WORKER.contains(&arg.get_id().as_str()))
+            .filter(|arg| !arg.is_exclusive_set())
+            .filter(|arg| {
+                !refused_by_worker
+                    .iter()
+                    .any(|other| other.get_id() == arg.get_id())
+            })
+            .filter(|arg| {
+                !cmd.get_arg_conflicts_with(arg)
+                    .iter()
+                    .any(|other| other.get_id() == "worker")
+            })
+            .filter(|arg| !in_a_group_with_worker(arg))
+            .map(|arg| arg.get_id().as_str())
+            .collect();
+
+        assert!(ignored.is_empty(), "{ignored:?}");
+    }
+
     #[test]
     fn help_lists_worker_with_an_example() {
         let help = Cli::command().render_help().to_string();
         let words = help.split_whitespace().collect::<Vec<_>>().join(" ");
-        assert!(words.contains("--worker Run a headless mesh node"), "{help}");
+        assert!(
+            words.contains("--worker Run a headless mesh node"),
+            "{help}"
+        );
         assert!(words.contains("Example: `coyote --worker`"), "{help}");
     }
 }
