@@ -2181,13 +2181,15 @@ impl RequestContext {
     }
 
     /// Records that `handle` was put before the model, saves its steer delivered so no
-    /// route hands it over again after a restart, and tells the owner, once per handle
-    /// however many routes hand it over. True only the first time.
+    /// route hands it over again after a restart, and tells the owner. True, and the
+    /// owner told, only when this call newly saved the steer delivered, so however many
+    /// routes or contexts sharing the mesh hand it over, the delivery is reported once.
     pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) -> bool {
-        if !self.steers_handed.lock().insert(handle.clone()) {
+        if !self.steers_handed.lock().insert(handle.clone())
+            || !self.app.mesh.note_steer(handle, SteerStep::Delivered)
+        {
             return false;
         }
-        self.app.mesh.note_steer(handle, SteerStep::Delivered);
         self.app.mesh.push_idle(IdleNotify::from_peer(
             Source::Message,
             short(handle.identity()).to_string(),
@@ -11758,6 +11760,32 @@ mod steer_delivery_tests {
         session.stop().await;
     }
 
+    /// Two sessions on one node that both hand over the same steer tell the owner, and
+    /// fire `mesh.steer.handed`, once between them: only the context that saved the
+    /// steer delivered reports it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn two_contexts_handing_the_same_steer_tell_the_owner_once() {
+        let session = SteeringSession::start("rc-steer-handed-twice").await;
+        let idle = session.record_owner_notices();
+        let hooks = session.record_hooks();
+        session.file_steer("s1", "shared-probe");
+        let other = session.other_context();
+        let mut first = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut first);
+        let mut second = Input::from_str(&other, "hi", None).unwrap();
+        other.apply_steering(&mut second);
+        assert!(sent(&first).contains("shared-probe"));
+        assert!(sent(&second).contains("shared-probe"));
+
+        session.ctx.commit_steer_handoffs(&first);
+        other.commit_steer_handoffs(&second);
+
+        assert!(session.delivered("s1"));
+        assert_eq!(steered_lines(&idle).len(), 1, "{:?}", idle.texts());
+        assert_eq!(handed_fires(&hooks).len(), 1);
+        session.stop().await;
+    }
+
     /// A steer handed at the start of a turn is stored with the user's message, so the
     /// next turn's request still carries it, while the stored text the user sees stays
     /// what they typed.
@@ -13350,13 +13378,31 @@ mod tests {
 
     #[test]
     fn mark_steer_handed_twice_records_the_handle_and_tells_the_owner_once() {
+        use crate::mesh::Rfc3339;
+        use crate::mesh::pending::{InboundRecord, InboundStore};
+        use crate::mesh::test_support::TempDir;
+
         let ctx = RequestContext::new(default_app_state(), WorkingMode::Repl);
         let idle = RecordingIdleSink::new(true);
         ctx.app
             .mesh
             .set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+        let tmp = TempDir::new("rc-mark-steer-handed");
+        let store = Arc::new(InboundStore::new(&tmp.path, "inst"));
+        ctx.app.mesh.set_inbound_store_for_tests(Arc::clone(&store));
         let identity = "ab".repeat(16);
-        let handle = SteerHandle::mint(&identity, &"cd".repeat(16), "m-1").unwrap();
+        let destination = "cd".repeat(16);
+        let now = SystemTime::now();
+        store
+            .upsert(
+                InboundRecord {
+                    received_at: Rfc3339::at(now),
+                    ..InboundRecord::steer_fixture(&identity, &destination, "m-1")
+                },
+                now,
+            )
+            .unwrap();
+        let handle = SteerHandle::mint(&identity, &destination, "m-1").unwrap();
         let notice = || SteerNotice {
             peer: "Alex".into(),
             title: "Review the parser".into(),
