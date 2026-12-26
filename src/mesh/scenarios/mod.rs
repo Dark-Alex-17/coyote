@@ -5,6 +5,8 @@ mod broadcast;
 #[cfg(all(test, unix))]
 mod fetch;
 #[cfg(all(test, unix))]
+mod invite;
+#[cfg(all(test, unix))]
 mod message;
 #[cfg(all(test, unix))]
 mod status;

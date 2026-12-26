@@ -11,6 +11,10 @@ use crate::mesh::card::{
 use crate::mesh::envoy::{EnvoyJob, EnvoySink};
 use crate::mesh::events::{MeshHookSink, MeshHooks, RecordingHookSink};
 use crate::mesh::idle::{IdleNotify, IdleSink, Origin};
+use crate::mesh::invite::{
+    self, AcceptOutcome, ConnectOutcome, ConnectTrust, InviteCode, ReplyCode, accept_reply,
+};
+use crate::mesh::invites::{InviteScope, InviteStore, NewInvite};
 use crate::mesh::knock::{
     ChannelKnockSink, KNOCK_QUEUE_CAPACITY, KnockGate, KnockMessage, KnockSurface,
     decode_knock_message, drain_knocks,
@@ -23,7 +27,7 @@ use crate::mesh::message::{
 };
 use crate::mesh::node::{KnockOptions, MeshRuntime, MeshSlot, SHUTDOWN_GRACE};
 use crate::mesh::notify::Source;
-use crate::mesh::peers::PeerTable;
+use crate::mesh::peers::{PeerSighting, PeerTable};
 use crate::mesh::propagation::test_support::{FakeNode, stored_message};
 use crate::mesh::propagation::{PropagationOptions, pn_announce_app_data};
 use crate::mesh::propagation_fetch::InboundMessage;
@@ -45,13 +49,15 @@ use crate::mesh::request::{RefusalCode, RequestError};
 use crate::mesh::session_destination_name;
 use crate::mesh::snapshot::{MeshSnapshot, RepoInfo, TurnState};
 use crate::mesh::test_support::{
-    Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, POLL, TempDir, TestNode, TransportRelay,
-    TrustList, map, mesh_paths, rnsd_config, snapshot_fixture, wait_until,
+    Connector, INTEROP_TIMEOUT, LEGACY_LINK_MTU, Listener, MeshOn, POLL, TempDir, TestNode,
+    TransportRelay, TrustList, map, mesh_paths, rnsd_config, snapshot_fixture, wait_for_peer,
+    wait_until,
 };
-use crate::mesh::trust::TrustRecord;
-use crate::mesh::{destination_address, mesh_config_dir};
+use crate::mesh::trust::{TrustChange, TrustRecord, TrustStore};
+use crate::mesh::{decode_hex, destination_address, hex_lower, mesh_config_dir};
 use crate::testing::{debug_snapshot, warn_snapshot};
 
+use anyhow::Result;
 use async_trait::async_trait;
 use parking_lot::Mutex;
 use rmpv::Value;
@@ -1096,6 +1102,157 @@ impl NodePair {
     }
 }
 
+/// A `NodePair` with each side holding what the invite verbs work on: node A its slot
+/// and invite store, node B the real dispatcher over its own trust list in front of
+/// `recorder_b`, a peer table holding node A's announce and a bare slot for messages
+/// fetched off a propagation node.
+pub(crate) struct InvitePair {
+    pub(crate) pair: NodePair,
+    pub(crate) slot_a: Arc<MeshSlot>,
+    pub(crate) invites_a: InviteStore,
+    pub(crate) trust_b: Arc<TrustStore>,
+    pub(crate) mesh_b: MeshOn,
+    pub(crate) slot_b: Arc<MeshSlot>,
+    _b_tmp: TempDir,
+}
+
+impl InvitePair {
+    /// `pair` before any invite: node B trusts nobody and node A has filed B.
+    pub(crate) async fn over(pair: NodePair, tag: &str) -> Self {
+        let (trust_b, b_tmp) = TrustList::default().open(&format!("{tag}-b"));
+        let dispatcher = Dispatcher::new(trust_b.clone(), Arc::new(SpySink::default()));
+        dispatcher
+            .register(MESSAGE_PATH, pair.recorder_b.clone())
+            .unwrap();
+        pair.responder.adapter.set_handler(Arc::new(dispatcher));
+        let peers_b = PeerTable::load(b_tmp.path.join("peers.json"), SystemTime::now()).unwrap();
+        peers_b.observe(
+            PeerSighting {
+                destination_hash: pair.a_desc.address_hash.to_hex_string(),
+                identity_hash: pair.a_desc.identity.address_hash.to_hex_string(),
+                name_hash: hex_lower(pair.a_desc.name.as_name_hash_slice()),
+                public_key: None,
+                display_name: Some("Ada".to_string()),
+                protocol_version: 1,
+            },
+            SystemTime::now(),
+        );
+        pair.introduce_b_to_a().await;
+        let (slot_a, _idle) = installed_slot(&pair);
+        let invites_a = InviteStore::new(pair.node_a.cache_dir());
+        Self {
+            pair,
+            slot_a,
+            invites_a,
+            trust_b,
+            mesh_b: MeshOn(Arc::new(peers_b), Mutex::new(Vec::new())),
+            slot_b: Arc::new(MeshSlot::default()),
+            _b_tmp: b_tmp,
+        }
+    }
+
+    pub(crate) fn own_a(&self) -> [u8; 16] {
+        decode_hex(&self.pair.node_a.current_destination_hash())
+            .unwrap()
+            .try_into()
+            .unwrap()
+    }
+
+    pub(crate) fn own_b(&self) -> [u8; 16] {
+        self.pair
+            .responder
+            .desc
+            .address_hash
+            .as_slice()
+            .try_into()
+            .unwrap()
+    }
+
+    /// Node A makes a session invite, as `.mesh invite` does.
+    pub(crate) fn mint(&self, uses: u32, lifetime: Duration, now: SystemTime) -> InviteCode {
+        let invite = NewInvite {
+            scope: InviteScope::Session,
+            lifetime,
+            uses,
+            label: None,
+        };
+        self.invites_a.create(self.own_a(), invite, now).unwrap()
+    }
+
+    /// Node B answers `invite` with the session scope.
+    pub(crate) fn connect(&self, invite: &InviteCode, now: SystemTime) -> Result<ConnectOutcome> {
+        invite::connect(
+            &self.trust_b,
+            &self.mesh_b,
+            &self.own_b(),
+            invite,
+            InviteScope::Session,
+            now,
+        )
+    }
+
+    /// Node A enters `reply`, as `.mesh invite accept` does.
+    pub(crate) fn accept(&self, reply: &ReplyCode, now: SystemTime) -> Result<AcceptOutcome> {
+        accept_reply(
+            &self.invites_a,
+            &self.pair.node_a.trust(),
+            self.slot_a.as_ref(),
+            &self.own_a(),
+            reply,
+            now,
+        )
+    }
+
+    /// Node A mints a one-use invite, node B connects to it and A accepts B's reply,
+    /// each trusting the other's session; returns once A can link to B.
+    async fn meet(&self) {
+        let now = SystemTime::now();
+        let invite = self.mint(1, Duration::from_secs(3600), now);
+        let connected = self.connect(&invite, now).unwrap();
+        let ConnectTrust::Session(trusted) = &connected.trusted else {
+            panic!("not a session trust: {:?}", connected.trusted);
+        };
+        assert_eq!(
+            trusted.destination_hash,
+            self.pair.a_desc.address_hash.to_hex_string()
+        );
+        assert_eq!(trusted.change, TrustChange::Added);
+        let b_instance = self.pair.responder.desc.address_hash.to_hex_string();
+        assert_eq!(
+            self.accept(&connected.reply, now).unwrap(),
+            AcceptOutcome::Trusted {
+                scope: InviteScope::Session,
+                destination_hash: b_instance.clone(),
+                identity_hash: self
+                    .pair
+                    .responder
+                    .desc
+                    .identity
+                    .address_hash
+                    .to_hex_string(),
+                change: TrustChange::Added,
+                label: None,
+            }
+        );
+        wait_for_peer(&self.pair.node_a, &b_instance).await;
+    }
+}
+
+/// Two sessions that have met through an invite over a direct link.
+pub(crate) async fn invite_pair(tag: &str) -> InvitePair {
+    let rig = InvitePair::over(NodePair::start_as_started(tag).await, tag).await;
+    rig.meet().await;
+    rig
+}
+
+/// `invite_pair` on `pair_with_propagation_node`.
+pub(crate) async fn invite_pair_via_propagation(tag: &str) -> (InvitePair, FakeNode) {
+    let (pair, node) = pair_with_propagation_node(tag).await;
+    let rig = InvitePair::over(pair, tag).await;
+    rig.meet().await;
+    (rig, node)
+}
+
 /// The library's warning that it refused a request advertisement on `link_id`, if it
 /// has. The link id renders the way `AddressHash`'s `Display` does, between slashes.
 pub(crate) fn library_request_refusal_on(link_id: LinkId) -> Option<String> {
@@ -1444,9 +1601,19 @@ pub(crate) fn stored_peer(
     recipient: &TransportIdentity,
     sender: &Identity,
 ) -> PeerLxmf {
+    decode_peer_lxmf(&stored_inbound(bytes, recipient, sender))
+}
+
+/// The message the fake node was handed, as `recipient`'s fetch hands it to its sinks:
+/// decrypted with its key and checked against `sender`'s signature.
+pub(crate) fn stored_inbound(
+    bytes: &[u8],
+    recipient: &TransportIdentity,
+    sender: &Identity,
+) -> InboundMessage {
     let wire = stored_message(bytes, &to_core_private_identity(recipient));
     assert_eq!(wire.verify(&to_core_identity(sender)), Ok(true));
-    decode_peer_lxmf(&InboundMessage {
+    InboundMessage {
         transient_id: [0u8; 32],
         message_id: [0u8; 32],
         source_identity_hash: sender.address_hash.to_hex_string(),
@@ -1457,7 +1624,7 @@ pub(crate) fn stored_peer(
         fields: wire.payload.fields,
         raw_fields: None,
         stamp_value: None,
-    })
+    }
 }
 
 /// An envoy that takes everything and counts what it was offered.
