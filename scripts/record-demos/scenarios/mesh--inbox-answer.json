@@ -1,0 +1,34 @@
+{
+  "note": "ben trusts ada, rejoins so ada hears him, and waits while ada trusts him back (hidden in the tape). His question goes to ada's envoy, which passes it on to her; she answers it from the Inbox.",
+  "replies": [
+    {
+      "match": "rebase parser-fix",
+      "tool_calls": [
+        {
+          "name": "user__input",
+          "arguments": {"question": "ben asks whether to rebase parser-fix onto main now or wait for your merge. That is your call, not mine."}
+        }
+      ]
+    }
+  ],
+  "peer": {
+    "name": "ben",
+    "session": "ben",
+    "steps": [
+      {"until": ".mesh people list", "expect": "│ (?P<adauser>[0-9a-f]{8}) ┆ (?P<ada>[0-9a-f]{8}) ┆", "timeout_s": 60},
+      {"send": ".mesh access trust session {ada} --yes"},
+      {"expect": "Trusted"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("},
+      {"send": "!sleep 10"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("},
+      {"send": "!sleep 25"},
+      {"send": ".mesh messaging send {ada} --yes \"Should I rebase parser-fix onto main first, or wait for your merge? I don't want to step on your branch.\""},
+      {"expect": "Sent", "timeout_s": 60},
+      {"expect": "Wait for my merge", "timeout_s": 120}
+    ]
+  }
+}

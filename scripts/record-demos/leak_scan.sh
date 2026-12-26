@@ -4,7 +4,8 @@
 # tests/tui_docs_media.rs sources it to feed the checks planted dumps.
 #
 # The caller sets $here (scripts/record-demos, for the tape names), $demo (the
-# demo HOME) and $run (the run dir) before calling dump_leaks.
+# demo HOME) and $run (the run dir) before calling dump_leaks, and may pass it
+# a file of allowed ids printed by harvest_ids for the tape's own HOME.
 
 # The text mock_llm.py answers with when no scripted reply fits.
 fallback_text="mock llm: no reply scripted"
@@ -35,6 +36,120 @@ sys.stdout.write(data)
 EOF
 }
 
+# Prints, one per line, the ids and digests a demo run made for itself under
+# the demo HOME $1, which the mesh screens show in full and which are fresh
+# each run. From the peer and instance tables and the inbox, outbox and access
+# stores it takes only the message, request, thread, instance, destination and
+# identity ids, never a public key or name hash; from the work dirs, the sha256
+# of every file the scenario wrote. Only the stores named here are opened, so
+# trust.yaml, shares.yaml, lock files and identity.key, a raw private key, are
+# never read.
+harvest_ids() {
+  python3 - "$1" << 'EOF'
+import hashlib, json, os, re, sys
+state = sys.argv[1]
+hex_id = re.compile(r"(?:[0-9a-f]{32}|[0-9a-f]{64})\Z")
+inst = r"([0-9a-f]{32})"
+per_instance = re.compile(r"(?:(?:inbound|pending|grants)-%s\.jsonl|sent-threads-%s\.json)\Z" % (inst, inst))
+yaml_id = re.compile(r"^(?:identity|destination|thread):[ \t]*['\"]?([0-9a-f]{32}|[0-9a-f]{64})['\"]?[ \t]*$", re.M)
+id_keys = {
+    "id", "message_id", "in_reply_to", "thread", "session_thread", "sent", "received",
+    "peer", "peer_destination", "peer_identity", "source_destination", "source_identity",
+    "destination", "identity", "destination_hash", "identity_hash",
+}
+found = set()
+
+def take(value):
+    for item in value if isinstance(value, list) else [value]:
+        if isinstance(item, str) and hex_id.match(item):
+            found.add(item)
+
+# A message's fields are whatever the peer sent, so they are not searched.
+def walk(node):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            if key in id_keys:
+                take(value)
+            if key != "fields":
+                walk(value)
+    elif isinstance(node, list):
+        for item in node:
+            walk(item)
+
+def read(path):
+    if ".key" in os.path.basename(path) or path.endswith(".lock"):
+        return None
+    if not os.path.isfile(path) or os.path.islink(path):
+        return None
+    with open(path, encoding="utf-8", errors="replace") as f:
+        return f.read()
+
+def take_json(path, lines=False):
+    text = read(path)
+    if text is None:
+        return
+    docs = text.splitlines() if lines else [text]
+    for doc in docs:
+        try:
+            node = json.loads(doc)
+        except ValueError:
+            continue
+        walk(node)
+        if os.path.basename(path) == "instances.json" and isinstance(node, dict):
+            take(list(node.get("instances") or {}))
+
+def files(top):
+    for root, _, names in os.walk(top):
+        for name in names:
+            path = os.path.join(root, name)
+            if os.path.isfile(path) and not os.path.islink(path):
+                yield path
+
+for mesh in (".cache/coyote/mesh", ".config/coyote/mesh",
+             ".demo/peer/cache/mesh", ".demo/peer/config/mesh"):
+    top = os.path.join(state, mesh)
+    take_json(os.path.join(top, "peers.json"))
+    take_json(os.path.join(top, "instances.json"))
+    take_json(os.path.join(top, "knocks.jsonl"), lines=True)
+    names = sorted(os.listdir(top)) if os.path.isdir(top) else []
+    for name in names:
+        match = per_instance.match(name)
+        if match:
+            take([group for group in match.groups() if group])
+            take_json(os.path.join(top, name), lines=name.endswith(".jsonl"))
+    sessions = os.path.join(top, "envoy-sessions")
+    names = sorted(os.listdir(sessions)) if os.path.isdir(sessions) else []
+    for name in names:
+        store = os.path.join(sessions, name)
+        if not re.fullmatch(inst, name) or not os.path.isdir(store):
+            continue
+        take(name)
+        take_json(os.path.join(store, "index.json"))
+        for record in sorted(os.listdir(store)):
+            if record.endswith(".yaml"):
+                text = read(os.path.join(store, record))
+                if text is not None:
+                    found.update(yaml_id.findall(text))
+for work in ("work", ".demo/peer/work"):
+    for path in files(os.path.join(state, work)):
+        with open(path, "rb") as f:
+            found.add(hashlib.sha256(f.read()).hexdigest())
+for token in sorted(found):
+    sys.stdout.write(token + "\n")
+EOF
+}
+
+# Prints the key-shaped runs in dump $1 that are not part of a value in the
+# allowed file $2. A digest that wrapped shows as pieces, so a piece passes
+# when it is part of an allowed value; every run here is at least 32 chars,
+# and a shorter piece is never key-shaped in the first place.
+unlisted_key_runs() {
+  local token
+  while IFS= read -r token; do
+    grep -qF -e "$token" "$2" || printf '%s\n' "$token"
+  done < <(grep -oE '[A-Za-z0-9_-]{32,}' "$1" | grep -vE '^[-_]+$')
+}
+
 # Tapes whose names are ordinary words the screen shows anyway.
 plain_word_tapes=" help hero todo palette sessions diagrams multiline "
 
@@ -44,6 +159,13 @@ plain_word_tapes=" help hero todo palette sessions diagrams multiline "
 # of these names would fail every tape that shows it, so that check is skipped
 # with a warning instead.
 fixture_words=" demo coyote root test ada park ben okafor chloe martin dev rao eva lind lisbon leeds lyon pune malmo "
+
+# Labels of mesh screens and keys the demos must not show. The second list is
+# matched only as whole words: "Network" would otherwise trip on "Networks",
+# and the key hints on longer words that end in the key letter.
+hidden_mesh_labels=("Health check" "health check" "setup wizard" "Invites" "Invite someone"
+  "Connect with a code" "Accept a reply code")
+hidden_mesh_words=("Network" "S setup" "p public nodes")
 
 # True, with a warning on stderr that the $1 check is skipped, when $2 is one
 # of the fixture words, ignoring case. The warning keeps a weaker scan from
@@ -59,9 +181,11 @@ skip_fixture_word() {
 # with all whitespace removed, so a path that wrapped or was redrawn in pieces
 # is still found. The sk- and key-shape tests read only $1: squashing joins
 # words into long runs that would look like keys and drops the boundary sk-
-# is anchored on.
+# is anchored on. The optional $3 is a file of allowed ids from harvest_ids,
+# which the key-shape test lets through. Hidden mesh labels are looked for in
+# $1 only, since squashing would glue them out of unrelated words.
 dump_leaks() {
-  local dump="$1" squashed="$2" user host secret tape hits=()
+  local dump="$1" squashed="$2" allowed="${3:-}" user host secret tape label hits=()
   user="${USER:-$(id -un 2> /dev/null || true)}"
   host="$(hostname -s 2> /dev/null || true)"
   shows "$dump" "$squashed" '/Users/' && hits+=("/Users/")
@@ -90,9 +214,19 @@ dump_leaks() {
   while IFS= read -r secret; do
     shows "$dump" "$squashed" "$secret" && hits+=("a secret from the environment")
   done < <(secret_values)
+  for label in "${hidden_mesh_labels[@]}"; do
+    grep -qF -e "$label" "$dump" && hits+=("a hidden mesh entry: $label")
+  done
+  for label in "${hidden_mesh_words[@]}"; do
+    grep -qwF -e "$label" "$dump" && hits+=("a hidden mesh entry: $label")
+  done
   # No -q on the second grep: it would exit at the first hit and the first
   # grep would die of SIGPIPE, which pipefail turns into a miss.
-  if grep -oE '[A-Za-z0-9_-]{32,}' "$dump" | grep -vE '^[-_]+$' > /dev/null; then
+  if [[ -s $allowed ]]; then
+    if [[ -n $(unlisted_key_runs "$dump" "$allowed") ]]; then
+      hits+=("a long key-like string")
+    fi
+  elif grep -oE '[A-Za-z0-9_-]{32,}' "$dump" | grep -vE '^[-_]+$' > /dev/null; then
     hits+=("a long key-like string")
   fi
   [[ ${#hits[@]} -eq 0 ]] || printf '%s\n' "${hits[@]}"

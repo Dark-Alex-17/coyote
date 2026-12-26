@@ -1,0 +1,18 @@
+{
+  "note": "ben waits until he hears ada, then rejoins (twice, ten seconds apart) so she hears him and her Me tab counts someone online.",
+  "replies": [],
+  "peer": {
+    "name": "ben",
+    "session": "ben",
+    "steps": [
+      {"until": ".mesh people list", "expect": "│ [0-9a-f]{8} ┆ [0-9a-f]{8} ┆", "timeout_s": 60},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("},
+      {"send": "!sleep 10"},
+      {"send": ".mesh off --yes"},
+      {"send": ".mesh on --yes"},
+      {"expect": "Joined the mesh as you / ben \\("}
+    ]
+  }
+}
