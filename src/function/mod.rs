@@ -3908,6 +3908,17 @@ pub(crate) fn withhold_auto_approval(command: &mut Command) {
     }
 }
 
+/// Every child of a worker exec run (tools, MCP servers, hooks) inherits the process
+/// env, so the approval variables the run was started with go before any can spawn.
+pub(crate) fn clear_inherited_auto_approval() {
+    for key in AUTO_APPROVE_ENVS {
+        // SAFETY: runs before the exec stage loads its context, while nothing else reads the env.
+        unsafe {
+            std::env::remove_var(key);
+        }
+    }
+}
+
 pub fn run_llm_function(
     cmd_name: String,
     cmd_args: Vec<String>,

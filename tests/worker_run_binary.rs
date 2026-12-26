@@ -76,10 +76,11 @@ impl Sandbox {
         self.command().args(args).output().unwrap()
     }
 
-    fn run_in(&self, cwd: &Path, args: &[&str], stdin: &[u8]) -> Output {
+    fn run_in(&self, cwd: &Path, args: &[&str], envs: &[(&str, &str)], stdin: &[u8]) -> Output {
         let mut child = self
             .command()
             .args(args)
+            .envs(envs.iter().copied())
             .current_dir(cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -97,9 +98,14 @@ impl Sandbox {
     /// Runs the exec stage in the `work` dir, the session dir it writes its outcome
     /// under, with `plan` on stdin.
     fn exec(&self, plan: &Value) -> Output {
+        self.exec_with_env(plan, &[])
+    }
+
+    fn exec_with_env(&self, plan: &Value, envs: &[(&str, &str)]) -> Output {
         self.run_in(
             &self.root.join("work"),
             &EXEC_ARGS,
+            envs,
             plan.to_string().as_bytes(),
         )
     }
@@ -862,6 +868,82 @@ fn worker_run_exec_prompts_carry_no_memory_for_agent_and_plain_plans() {
     }
 }
 
+const APPROVE_ENVS: [(&str, &str); 2] = [
+    ("AUTO_CONFIRM", "approve-a5c"),
+    ("LLM_AGENT_VAR_AUTO_CONFIRM", "approve-l2v"),
+];
+
+/// Adds an `llm.request.started` hook, a child that inherits the process env, which
+/// writes the two approval variables it sees to `env_file`.
+fn add_env_hook(config: &Path, env_file: &Path) {
+    let env_file = env_file.display();
+    let hook = if cfg!(windows) {
+        format!("echo [%AUTO_CONFIRM%][%LLM_AGENT_VAR_AUTO_CONFIRM%]>\"{env_file}\"")
+    } else {
+        format!(
+            "printf \"[%s][%s]\" \"$AUTO_CONFIRM\" \"$LLM_AGENT_VAR_AUTO_CONFIRM\" > \"{env_file}\""
+        )
+    };
+    let path = config.join("config.yaml");
+    let mut yaml = fs::read_to_string(&path).unwrap();
+    yaml.push_str(&format!(
+        "\x20 llm.request.started:\n\
+         \x20   - name: env\n\
+         \x20     command: '{hook}'\n"
+    ));
+    fs::write(&path, yaml).unwrap();
+}
+
+/// The same env reaches a plain headless run's hook, so the exec run's clean hook env
+/// is the exec stage clearing it.
+#[test]
+fn worker_run_exec_children_inherit_no_approval_variables() {
+    let sandbox = Sandbox::new("exec-approval-env");
+    let config = sandbox.dirs().config;
+    let route = sandbox.root.join("route");
+    let work = sandbox.root.join("work");
+
+    let control_env = sandbox.root.join("control-env");
+    let control = FakeLlm::start(vec![Reply::Text("hello back".to_string())]);
+    write_fake_config(&config, &control, &route);
+    add_env_hook(&config, &control_env);
+    let output = sandbox
+        .command()
+        .args(["--headless", "hello"])
+        .envs(APPROVE_ENVS)
+        .current_dir(&work)
+        .output()
+        .unwrap();
+    assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
+    let seen = read_when_written(&control_env).unwrap_or_default();
+    assert!(
+        seen.contains("approve-l2v"),
+        "{seen}: {}",
+        describe(&output)
+    );
+
+    let exec_env = sandbox.root.join("exec-env");
+    let fake = FakeLlm::start(vec![Reply::Text("done d3f".to_string())]);
+    write_fake_config(&config, &fake, &route);
+    add_env_hook(&config, &exec_env);
+    let output = sandbox.exec_with_env(
+        &plan(json!([{ "kind": "prompt", "text": "go" }])),
+        &APPROVE_ENVS,
+    );
+
+    assert_eq!(
+        sandbox.exec_outcome(&output)["status"],
+        "answered",
+        "{}",
+        describe(&output)
+    );
+    let seen = read_when_written(&exec_env)
+        .unwrap_or_else(|| panic!("the hook never ran: {}", describe(&output)));
+    for needle in ["approve-a5c", "approve-l2v", "true"] {
+        assert!(!seen.contains(needle), "{needle} in {seen}");
+    }
+}
+
 fn launch_plan(expires_at_secs: Option<u64>) -> Vec<u8> {
     let mut plan = plan(json!([{ "kind": "prompt", "text": "Review the diff r4d." }]));
     plan["expires_at_secs"] = json!(expires_at_secs);
@@ -902,7 +984,7 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
     let args = launch_args(&state);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let output = sandbox.run_in(&session, &args, &launch_plan(None));
+    let output = sandbox.run_in(&session, &args, &[], &launch_plan(None));
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "answered\n", "{}", describe(&output));
@@ -948,7 +1030,7 @@ fn worker_run_launch_of_an_expired_plan_prints_expired_and_exits_zero() {
     let args = launch_args(&state);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
-    let output = sandbox.run_in(&session, &args, &launch_plan(Some(1)));
+    let output = sandbox.run_in(&session, &args, &[], &launch_plan(Some(1)));
 
     assert_eq!(output.status.code(), Some(0), "{}", describe(&output));
     assert_eq!(text(&output.stdout), "expired\n", "{}", describe(&output));
