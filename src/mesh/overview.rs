@@ -4,6 +4,7 @@
 
 use crate::mesh::peers::PeerRecord;
 use crate::mesh::pending::InboundKind;
+use crate::mesh::public_nodes::WiderNetwork;
 use crate::mesh::trust::{Decision, TrustStore};
 use crate::mesh::{
     DialAdvice, DialFailure, InterfaceState, InterfaceStatus, MeshSlot, ReadEffort, redact_hashes,
@@ -24,6 +25,8 @@ pub(crate) struct Overview {
     pub(crate) pending_requests: Option<PendingRequests>,
     pub(crate) escalations: Option<usize>,
     pub(crate) next: Option<NextStep>,
+    /// `None` when the mesh is off.
+    pub(crate) wider: Option<WiderNetwork>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -104,15 +107,21 @@ pub(crate) struct Live {
     pub(crate) lan_sessions: Option<u64>,
     pub(crate) trust_requests: Option<usize>,
     pub(crate) trusted_online: usize,
+    pub(crate) wider: Option<WiderNetwork>,
 }
 
-pub(crate) async fn overview(slot: &MeshSlot) -> Overview {
-    build(gather(slot, SystemTime::now()).await)
+/// `wider` is read by the caller, which skips the read when the mesh is off.
+pub(crate) async fn overview(slot: &MeshSlot, wider: Option<WiderNetwork>) -> Overview {
+    build(gather(slot, SystemTime::now(), wider).await)
 }
 
 /// Reads only; nothing is swept or written. With the mesh off no store is opened. A store
 /// that cannot be read leaves its counts unknown, with a warning, and the rest stands.
-pub(crate) async fn gather(slot: &MeshSlot, now: SystemTime) -> Gathered {
+pub(crate) async fn gather(
+    slot: &MeshSlot,
+    now: SystemTime,
+    wider: Option<WiderNetwork>,
+) -> Gathered {
     let unread = slot.peer_inbox().human_view().unseen;
     let Some(runtime) = slot.get() else {
         return Gathered {
@@ -156,6 +165,7 @@ pub(crate) async fn gather(slot: &MeshSlot, now: SystemTime) -> Gathered {
             lan_sessions,
             trust_requests,
             trusted_online,
+            wider,
         }),
         unread,
         questions,
@@ -187,6 +197,7 @@ pub(crate) fn build(gathered: Gathered) -> Overview {
             pending_requests: None,
             escalations: None,
             next: Some(NextStep::JoinMesh),
+            wider: None,
         };
     };
     let service_down = live.interface.as_ref().is_some_and(|status| {
@@ -232,6 +243,7 @@ pub(crate) fn build(gathered: Gathered) -> Overview {
         }),
         escalations: questions,
         next,
+        wider: live.wider,
     }
 }
 
@@ -282,6 +294,7 @@ mod tests {
             lan_sessions: Some(3),
             trust_requests: Some(0),
             trusted_online: 0,
+            wider: Some(WiderNetwork::OnlyThis),
         }
     }
 
@@ -322,6 +335,7 @@ mod tests {
                 pending_requests: None,
                 escalations: None,
                 next: Some(NextStep::JoinMesh),
+                wider: None,
             }
         );
     }
@@ -348,6 +362,7 @@ mod tests {
                 }),
                 escalations: Some(0),
                 next: None,
+                wider: Some(WiderNetwork::OnlyThis),
             }
         );
     }
@@ -572,7 +587,7 @@ mod tests {
     #[tokio::test]
     async fn gathering_with_the_mesh_off_reads_nothing_live() {
         let slot = MeshSlot::default();
-        let gathered = gather(&slot, SystemTime::now()).await;
+        let gathered = gather(&slot, SystemTime::now(), None).await;
         assert_eq!(
             gathered,
             Gathered {
@@ -592,8 +607,10 @@ mod tests {
 
         let pair = NodePair::start("overview-on").await;
         let (slot, _idle) = installed_slot(&pair);
-        let overview = overview(&slot).await;
+        let wider = WiderNetwork::NoneConnected { added: 2 };
+        let overview = overview(&slot, Some(wider.clone())).await;
         assert_eq!(overview.joined, Joined::On);
+        assert_eq!(overview.wider, Some(wider));
         assert_eq!(
             overview.you.as_ref().map(|you| you.user_id.as_str()),
             Some(pair.node_a.fingerprint())
@@ -668,7 +685,7 @@ mod tests {
             knocks.cache().append(record, now).unwrap();
         }
 
-        let overview = overview(&slot).await;
+        let overview = overview(&slot, None).await;
         assert_eq!(overview.escalations, Some(2));
         assert_eq!(
             overview.pending_requests,
@@ -696,7 +713,7 @@ mod tests {
         };
 
         corrupt(slot.inbound_store().unwrap().path());
-        let shown = overview(&slot).await;
+        let shown = overview(&slot, None).await;
         assert_eq!(shown.joined, Joined::On);
         assert_eq!(shown.escalations, None);
         assert_eq!(
@@ -708,7 +725,7 @@ mod tests {
         );
 
         corrupt(pair.node_a.knock_gate().cache().path());
-        let shown = overview(&slot).await;
+        let shown = overview(&slot, None).await;
         assert_eq!(
             shown.pending_requests,
             Some(PendingRequests {

@@ -322,7 +322,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 89]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".mesh network",
-            "Find public entries that connect this machine to sessions beyond this network",
+            "Find, list and remove public entries that connect this machine to sessions beyond this network",
             AssertState::pass(),
         ),
         ReplCommand::new(

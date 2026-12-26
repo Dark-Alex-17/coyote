@@ -281,6 +281,8 @@ fn mesh_verbs_run_now_unless_they_switch_the_node_the_brief_mode_or_the_identity
         ".mesh config show",
         ".mesh network",
         ".mesh network find --keep --yes",
+        ".mesh network list",
+        ".mesh network remove Hub --yes",
     ] {
         assert_eq!(timing(line), Some(Timing::Now), "{line}");
     }
@@ -336,6 +338,8 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("invite", "cancel"),
     ("invite", "accept"),
     ("network", "find"),
+    ("network", "list"),
+    ("network", "remove"),
     ("messaging", "send"),
     ("messaging", "broadcast"),
     ("messaging", "inbox"),

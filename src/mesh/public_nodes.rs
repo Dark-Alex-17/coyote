@@ -9,8 +9,9 @@
 //! Refresh the bundled list from the live directory with
 //! `COYOTE_MESH_PUBLIC_NODES_WRITE=1 cargo test --bin coyote -- --ignored mesh::public_nodes`.
 
-use crate::config::rns_block::{Change, RnsConfig, Setting, block_name};
+use crate::config::rns_block::{Change, RnsConfig, Setting, block_name, config_bool};
 use crate::mesh::parse_rfc3339;
+use crate::mesh::service_restart::{InterfaceHosts, InterfaceProbe};
 
 use anyhow::{Context, Result, anyhow, bail};
 use async_trait::async_trait;
@@ -205,6 +206,13 @@ pub(crate) fn bundled(platform: Platform) -> CandidateList {
         live_error: None,
         entries: for_platform(clean(raw), platform),
     }
+}
+
+/// When the bundled list was fetched from the directory.
+pub(crate) fn bundled_fetched_at() -> Option<SystemTime> {
+    parse_snapshot(BUNDLED)
+        .ok()
+        .and_then(|(fetched_at, _)| fetched_at)
 }
 
 async fn fetch_live(client: &reqwest::Client, url: &str) -> Result<Vec<Node>> {
@@ -739,6 +747,11 @@ pub(crate) enum PreviewRow {
         setting: Setting,
         now: Option<String>,
     },
+    Remove {
+        name: String,
+        host: String,
+        port: Option<u16>,
+    },
 }
 
 /// Interface discovery on, and as many discovered interfaces connected as the
@@ -820,6 +833,188 @@ pub(crate) fn interface_settings(c: &Candidate, keep: bool) -> Vec<(String, Stri
         .into_iter()
         .map(|(key, value)| (key.to_string(), value))
         .collect()
+}
+
+/// A public entry Coyote added to the mesh service config, read back from its block.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct AddedEntry {
+    pub name: String,
+    pub host: String,
+    /// `None` for an I2P entry.
+    pub port: Option<u16>,
+    /// Written without `bootstrap_only`, so the mesh service never drops it.
+    pub keep: bool,
+}
+
+/// The public entries Coyote added to `rns`, in file order: what `interface_settings`
+/// wrote, read back.
+pub(crate) fn added_entries(rns: &RnsConfig) -> Vec<AddedEntry> {
+    rns.added_blocks()
+        .into_iter()
+        .map(|(name, settings)| {
+            let value = |key: &str| {
+                settings
+                    .iter()
+                    .find(|(found, _)| found == key)
+                    .map(|(_, value)| value.as_str())
+            };
+            AddedEntry {
+                host: ["remote", "target_host", "peers"]
+                    .into_iter()
+                    .find_map(value)
+                    .unwrap_or_default()
+                    .to_string(),
+                port: value("target_port").and_then(|port| port.parse().ok()),
+                keep: value("bootstrap_only").and_then(config_bool) != Some(true),
+                name,
+            }
+        })
+        .collect()
+}
+
+/// How the running mesh service holds one added entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EntryState {
+    Connected,
+    NotConnected,
+    /// The file has it but the running mesh service does not list it.
+    WaitsForRestart,
+    /// The mesh service did not answer.
+    NotKnown,
+}
+
+/// The state of each of `entries` in `list`, the running mesh service's interfaces, or
+/// `None` when it did not answer. An entry is matched by its block's name, which rnsd
+/// reports as the interface's `short_name`.
+pub(crate) fn entry_states(
+    entries: &[AddedEntry],
+    list: Option<&[InterfaceHosts]>,
+) -> Vec<EntryState> {
+    entries
+        .iter()
+        .map(|entry| {
+            let Some(list) = list else {
+                return EntryState::NotKnown;
+            };
+            let block = block_name(&entry.name).ok();
+            let listed: Vec<&InterfaceHosts> = list
+                .iter()
+                .filter(|state| block.as_ref() == Some(&state.short_name))
+                .collect();
+            if listed.is_empty() {
+                EntryState::WaitsForRestart
+            } else if listed.iter().any(|state| state.online) {
+                EntryState::Connected
+            } else {
+                EntryState::NotConnected
+            }
+        })
+        .collect()
+}
+
+/// Whether this machine reaches beyond its own network through the entries Coyote added.
+/// Entries the mesh service discovered by itself are not counted.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum WiderNetwork {
+    /// Coyote added no public entry.
+    OnlyThis,
+    /// The added entries online now, by name.
+    Connected(Vec<String>),
+    NoneConnected {
+        added: usize,
+    },
+    /// The mesh service did not answer.
+    NotKnown,
+}
+
+/// `states` being `entry_states` of `entries`.
+pub(crate) fn wider_network(entries: &[AddedEntry], states: &[EntryState]) -> WiderNetwork {
+    if entries.is_empty() {
+        return WiderNetwork::OnlyThis;
+    }
+    let connected: Vec<String> = entries
+        .iter()
+        .zip(states)
+        .filter(|(_, state)| **state == EntryState::Connected)
+        .map(|(entry, _)| entry.name.clone())
+        .collect();
+    if !connected.is_empty() {
+        WiderNetwork::Connected(connected)
+    } else if states.contains(&EntryState::NotKnown) {
+        WiderNetwork::NotKnown
+    } else {
+        WiderNetwork::NoneConnected {
+            added: entries.len(),
+        }
+    }
+}
+
+/// The wider network of the config `rns`, or of none when it could not be read. The mesh
+/// service is asked only when Coyote added an entry.
+pub(crate) async fn read_wider(
+    rns: Option<&RnsConfig>,
+    probe: &dyn InterfaceProbe,
+) -> WiderNetwork {
+    let entries = rns.map(added_entries).unwrap_or_default();
+    if entries.is_empty() {
+        return WiderNetwork::OnlyThis;
+    }
+    let list = probe.interface_states().await;
+    wider_network(&entries, &entry_states(&entries, list.as_deref()))
+}
+
+/// The entry Coyote added that `name` names: the exact name, else the one name that
+/// matches it ignoring case.
+pub(crate) fn added_entry(rns: &RnsConfig, name: &str) -> Option<AddedEntry> {
+    let entries = added_entries(rns);
+    if let Some(exact) = entries.iter().find(|entry| entry.name == name) {
+        return Some(exact.clone());
+    }
+    let wanted = name.to_lowercase();
+    let mut matches = entries
+        .into_iter()
+        .filter(|entry| entry.name.to_lowercase() == wanted);
+    match (matches.next(), matches.next()) {
+        (Some(entry), None) => Some(entry),
+        _ => None,
+    }
+}
+
+/// Whether `entry` is the only entry Coyote added while discovery is on, so removing it
+/// leaves the mesh service finding entries nobody picked.
+pub(crate) fn is_last_with_discovery(rns: &RnsConfig, entry: &AddedEntry) -> bool {
+    rns.added().eq([entry.name.as_str()]) && rns.has_setting(Setting::DiscoverInterfaces(true))
+}
+
+/// What removing an added entry changes in the mesh service config.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct RemovePlan {
+    pub apply: Vec<Change>,
+    /// The preview rows, in `apply` order.
+    pub rows: Vec<PreviewRow>,
+}
+
+/// The plan for removing `entry` from `rns`; `discovery_off` also turns discovery off.
+pub(crate) fn plan_remove(rns: &RnsConfig, entry: &AddedEntry, discovery_off: bool) -> RemovePlan {
+    let mut plan = RemovePlan {
+        apply: vec![Change::Remove {
+            name: entry.name.clone(),
+        }],
+        rows: vec![PreviewRow::Remove {
+            name: entry.name.clone(),
+            host: entry.host.clone(),
+            port: entry.port,
+        }],
+    };
+    if discovery_off {
+        let setting = Setting::DiscoverInterfaces(false);
+        plan.apply.push(Change::Set(setting));
+        plan.rows.push(PreviewRow::Set {
+            setting,
+            now: rns.setting_now(setting),
+        });
+    }
+    plan
 }
 
 /// Whether the list offers `c`: a hidden entry only when `show_all`, and never one whose
@@ -1663,6 +1858,253 @@ mod tests {
         let rns = rns_config(&dir, TEMPLATE);
         let bad = candidate("A, B", "a.example.org");
         assert!(plan_add(&rns, &[&bad], false).is_err());
+    }
+
+    /// `rns` with `picks` added by `plan_add`, read back from the written file.
+    fn added(dir: &TempDir, text: &str, picks: &[&Candidate], keep: bool) -> RnsConfig {
+        let rns = rns_config(dir, text);
+        rns.apply(&plan_add(&rns, picks, keep).unwrap().apply)
+            .unwrap();
+        rns_config(
+            dir,
+            &std::fs::read_to_string(dir.path.join("config")).unwrap(),
+        )
+    }
+
+    fn added_entry_of(name: &str, host: &str, port: Option<u16>, keep: bool) -> AddedEntry {
+        AddedEntry {
+            name: name.to_string(),
+            host: host.to_string(),
+            port,
+            keep,
+        }
+    }
+
+    #[test]
+    fn every_kind_of_written_entry_reads_back_with_its_address_and_how_long_it_is_kept() {
+        let dir = TempDir::new("public-nodes-added");
+        let backbone = Candidate {
+            written_as: Kind::Backbone,
+            ..candidate("Back", "b.example.net")
+        };
+        let i2p = Candidate {
+            written_as: Kind::I2p,
+            port: None,
+            ..candidate("Hidden", "abc.b32.i2p")
+        };
+        let tcp = candidate("Tcp", "t.example.org");
+        let rns = added(&dir, TEMPLATE, &[&backbone, &i2p], false);
+        let text = std::fs::read_to_string(dir.path.join("config")).unwrap();
+        let rns_kept = added(&dir, &text, &[&tcp], true);
+
+        assert_eq!(
+            added_entries(&rns),
+            [
+                added_entry_of("Back", "b.example.net", Some(4242), false),
+                added_entry_of("Hidden", "abc.b32.i2p", None, false),
+            ]
+        );
+        assert_eq!(
+            added_entries(&rns_kept)[2],
+            added_entry_of("Tcp", "t.example.org", Some(4242), true)
+        );
+        assert!(added_entries(&rns_config(&dir, TEMPLATE)).is_empty());
+    }
+
+    fn listed(short_name: &str, online: bool) -> InterfaceHosts {
+        InterfaceHosts {
+            name: format!("TCPInterface[{short_name}]"),
+            short_name: short_name.to_string(),
+            kind: "TCPClientInterface".to_string(),
+            hosts: None,
+            online,
+            spawned: false,
+        }
+    }
+
+    #[test]
+    fn an_entry_is_connected_when_any_of_its_listings_is_online() {
+        let entries = [
+            added_entry_of("A", "a.example.org", Some(4242), false),
+            added_entry_of("B", "b.example.org", Some(4242), false),
+            added_entry_of("C", "c.example.org", Some(4242), true),
+        ];
+        let list = [
+            listed("Coyote: A", false),
+            listed("Coyote: A", true),
+            listed("Coyote: B", false),
+            listed("C", true),
+        ];
+        assert_eq!(
+            entry_states(&entries, Some(&list)),
+            [
+                EntryState::Connected,
+                EntryState::NotConnected,
+                EntryState::WaitsForRestart,
+            ]
+        );
+        assert_eq!(
+            entry_states(&entries, None),
+            [EntryState::NotKnown; 3],
+            "no answer leaves every state unknown"
+        );
+    }
+
+    #[test]
+    fn the_wider_network_counts_only_the_entries_coyote_added() {
+        let a = added_entry_of("A", "a.example.org", Some(4242), false);
+        let b = added_entry_of("B", "b.example.org", Some(4242), false);
+        let both = [a.clone(), b.clone()];
+        assert_eq!(wider_network(&[], &[]), WiderNetwork::OnlyThis);
+        assert_eq!(
+            wider_network(&both, &[EntryState::Connected, EntryState::Connected]),
+            WiderNetwork::Connected(vec!["A".to_string(), "B".to_string()])
+        );
+        assert_eq!(
+            wider_network(&both, &[EntryState::NotConnected, EntryState::Connected]),
+            WiderNetwork::Connected(vec!["B".to_string()])
+        );
+        assert_eq!(
+            wider_network(
+                &both,
+                &[EntryState::NotConnected, EntryState::WaitsForRestart]
+            ),
+            WiderNetwork::NoneConnected { added: 2 }
+        );
+        assert_eq!(
+            wider_network(&both, &[EntryState::NotKnown, EntryState::NotKnown]),
+            WiderNetwork::NotKnown
+        );
+    }
+
+    /// Answers with `answer` and counts the questions.
+    struct Probe {
+        answer: Option<Vec<InterfaceHosts>>,
+        asked: std::sync::atomic::AtomicUsize,
+    }
+
+    #[async_trait]
+    impl InterfaceProbe for Probe {
+        async fn interface_states(&self) -> Option<Vec<InterfaceHosts>> {
+            self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            self.answer.clone()
+        }
+    }
+
+    fn probe(answer: Option<Vec<InterfaceHosts>>) -> Probe {
+        Probe {
+            answer,
+            asked: Default::default(),
+        }
+    }
+
+    #[tokio::test]
+    async fn the_mesh_service_is_asked_only_when_coyote_added_an_entry() {
+        let dir = TempDir::new("public-nodes-wider");
+        let never = probe(Some(vec![listed("Coyote: A", true)]));
+        assert_eq!(read_wider(None, &never).await, WiderNetwork::OnlyThis);
+        let template = rns_config(&dir, TEMPLATE);
+        assert_eq!(
+            read_wider(Some(&template), &never).await,
+            WiderNetwork::OnlyThis
+        );
+        assert_eq!(never.asked.into_inner(), 0);
+
+        let rns = added(&dir, TEMPLATE, &[&candidate("A", "a.example.org")], false);
+        let online = probe(Some(vec![listed("Coyote: A", true)]));
+        assert_eq!(
+            read_wider(Some(&rns), &online).await,
+            WiderNetwork::Connected(vec!["A".to_string()])
+        );
+        assert_eq!(online.asked.into_inner(), 1);
+        assert_eq!(
+            read_wider(Some(&rns), &probe(None)).await,
+            WiderNetwork::NotKnown
+        );
+    }
+
+    #[test]
+    fn an_exact_name_wins_and_otherwise_one_name_must_match_ignoring_case() {
+        let dir = TempDir::new("public-nodes-lookup");
+        let rns = added(
+            &dir,
+            TEMPLATE,
+            &[
+                &candidate("Hub", "a.example.org"),
+                &candidate("hub", "b.example.org"),
+                &candidate("Relay", "c.example.org"),
+            ],
+            false,
+        );
+        let host = |name: &str| added_entry(&rns, name).map(|entry| entry.host);
+        assert_eq!(host("Hub").as_deref(), Some("a.example.org"));
+        assert_eq!(host("hub").as_deref(), Some("b.example.org"));
+        assert_eq!(host("HUB"), None, "two names match ignoring case");
+        assert_eq!(host("relay").as_deref(), Some("c.example.org"));
+        assert_eq!(host("Nope"), None);
+    }
+
+    #[test]
+    fn removing_the_last_entry_with_discovery_on_can_turn_discovery_off_too() {
+        let dir = TempDir::new("public-nodes-remove");
+        let a = candidate("A", "a.example.org");
+        let b = candidate("B", "b.example.org");
+        let rns = added(&dir, TEMPLATE, &[&a], false);
+        let entry = added_entry(&rns, "A").unwrap();
+        assert!(is_last_with_discovery(&rns, &entry));
+        let remove = Change::Remove {
+            name: "A".to_string(),
+        };
+        let row = PreviewRow::Remove {
+            name: "A".to_string(),
+            host: "a.example.org".to_string(),
+            port: Some(4242),
+        };
+        assert_eq!(
+            plan_remove(&rns, &entry, true),
+            RemovePlan {
+                apply: vec![
+                    remove.clone(),
+                    Change::Set(Setting::DiscoverInterfaces(false))
+                ],
+                rows: vec![
+                    row.clone(),
+                    PreviewRow::Set {
+                        setting: Setting::DiscoverInterfaces(false),
+                        now: Some("Yes".to_string()),
+                    },
+                ],
+            }
+        );
+        assert_eq!(
+            plan_remove(&rns, &entry, false),
+            RemovePlan {
+                apply: vec![remove],
+                rows: vec![row],
+            }
+        );
+
+        let two = added(&dir, TEMPLATE, &[&a, &b], false);
+        assert!(!is_last_with_discovery(&two, &entry));
+        let text = std::fs::read_to_string(dir.path.join("config"))
+            .unwrap()
+            .replace("discover_interfaces = Yes", "discover_interfaces = No");
+        let rns = rns_config(&dir, &text);
+        let only_b_gone = rns_config(
+            &dir,
+            &rns.edited(&[Change::Remove {
+                name: "B".to_string(),
+            }])
+            .unwrap(),
+        );
+        assert!(!is_last_with_discovery(&only_b_gone, &entry));
+    }
+
+    #[test]
+    fn the_bundled_list_says_when_it_was_fetched() {
+        let (fetched, _) = parse_snapshot(BUNDLED).unwrap();
+        assert!(fetched.is_some());
+        assert_eq!(bundled_fetched_at(), fetched);
     }
 
     #[test]

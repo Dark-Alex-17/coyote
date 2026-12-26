@@ -168,6 +168,8 @@ enum Verb {
     InviteCancel,
     InviteAccept,
     NetworkFind,
+    NetworkList,
+    NetworkRemove,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -211,7 +213,7 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     },
     GroupSpec {
         name: "network",
-        summary: "Find public entries that connect this machine to sessions beyond this network",
+        summary: "Find, list and remove public entries that connect this machine to sessions beyond this network",
         default: Some("find"),
     },
     GroupSpec {
@@ -523,6 +525,28 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Add 1 to 3 public entries to the mesh service config, then restart it",
         note: Some(
             "`--keep` keeps the entries for good instead of only until the mesh service finds others. `--yes` answers yes to the write and restart questions; the picks are still asked.",
+        ),
+    },
+    VerbSpec {
+        group: "network",
+        verb: "list",
+        id: Verb::NetworkList,
+        usage: ".mesh network list",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Show the public entries Coyote added and whether each is connected",
+        note: Some("An entry that waits for a restart is loaded when the mesh service restarts."),
+    },
+    VerbSpec {
+        group: "network",
+        verb: "remove",
+        id: Verb::NetworkRemove,
+        usage: ".mesh network remove <name> [--yes]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Remove a public entry Coyote added, then restart the mesh service",
+        note: Some(
+            "`<name>` is a name `.mesh network list` shows. `--yes` answers yes to every question: removing the last entry turns discovery off too, and the mesh service restarts.",
         ),
     },
     VerbSpec {
@@ -913,6 +937,8 @@ async fn run_verb(
         Verb::InviteCancel => invite_cancel(ctx, rest),
         Verb::InviteAccept => invite_accept(ctx, &abort_signal, rest).await,
         Verb::NetworkFind => network::network_find(ctx, rest).await,
+        Verb::NetworkList => network::network_list(ctx, rest).await,
+        Verb::NetworkRemove => network::network_remove(ctx, rest).await,
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -7677,11 +7703,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "833642e1085f34f4a407e72c7d473f99a015e974e5a3483f39268d768fc3831b",
+                "dc1bd80b7815bdd159f17f8ad6d260dc1295dd231447446f300d9b54300e7ec8",
             ),
             (
                 "help",
-                "833642e1085f34f4a407e72c7d473f99a015e974e5a3483f39268d768fc3831b",
+                "dc1bd80b7815bdd159f17f8ad6d260dc1295dd231447446f300d9b54300e7ec8",
             ),
             (
                 "people",
@@ -7729,15 +7755,15 @@ mod tests {
             ),
             (
                 "network help",
-                "32f2dd8c5d6a4c9aa18136ddfe0ccd8d51bc92a317865c6b62d431bc5ce04c78",
+                "35d96f020a09749dd9dcb4ed7f6fb7b582eeabb6a1e8fb7a8b2baba222dbb535",
             ),
             (
                 "network --help",
-                "32f2dd8c5d6a4c9aa18136ddfe0ccd8d51bc92a317865c6b62d431bc5ce04c78",
+                "35d96f020a09749dd9dcb4ed7f6fb7b582eeabb6a1e8fb7a8b2baba222dbb535",
             ),
             (
                 "help network",
-                "32f2dd8c5d6a4c9aa18136ddfe0ccd8d51bc92a317865c6b62d431bc5ce04c78",
+                "35d96f020a09749dd9dcb4ed7f6fb7b582eeabb6a1e8fb7a8b2baba222dbb535",
             ),
             (
                 "messaging",
@@ -7898,6 +7924,14 @@ mod tests {
             (
                 "network find --help",
                 "e5cb8be8bc31ede55d0d9d43551217111ec071d7bd3763d186bc85dfa4001396",
+            ),
+            (
+                "network list --help",
+                "10a7046611ddba8e951fc765b760b127ecc099b43142f65a17a3bfa67cd94017",
+            ),
+            (
+                "network remove --help",
+                "1762c33fbe1131e39668a0ad311782c06ac4a19fd11248134b4e77a51ba6e9d1",
             ),
             (
                 "messaging send --help",

@@ -552,7 +552,7 @@ fn help_lists_network_find_and_its_flags() {
         .to_string();
     assert!(
         row.contains(
-            "Find public entries that connect this machine to sessions beyond this network"
+            "Find, list and remove public entries that connect this machine to sessions beyond this network"
         ),
         "the `.mesh network` row: {row:?}\n{help}"
     );
