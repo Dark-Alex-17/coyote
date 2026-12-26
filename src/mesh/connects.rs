@@ -158,7 +158,8 @@ type Cached = (Option<DiskStamp>, HashMap<String, ConnectRecord>);
 /// The pending connections as this process last read them, by session. Every look costs
 /// one `fs::metadata`; the file is read again only when its stamp moved or was taken too
 /// close to its mtime to be trusted, so a row another session wrote or removed shows up
-/// on the next look.
+/// on the next look. A read that fails keeps the rows read last and leaves the stamp
+/// where it was, so the next look reads again.
 pub(crate) struct PendingConnects {
     cache_dir: PathBuf,
     store: ConnectStore,
@@ -195,13 +196,13 @@ impl PendingConnects {
                     .into_iter()
                     .map(|record| (record.destination.clone(), record))
                     .collect();
+                cache.0 = stamp;
             }
             Err(err) => warn!(
                 "Failed to read the mesh list of pending connections: {}",
                 redact_hashes(&format!("{err:#}"))
             ),
         }
-        cache.0 = stamp;
         cache
     }
 
@@ -253,6 +254,16 @@ mod tests {
             .collect();
         found.sort();
         found
+    }
+
+    /// Dates the file far enough back that a stamp taken afterwards is settled.
+    fn set_mtime(path: &Path, modified: SystemTime) {
+        fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_modified(modified)
+            .unwrap();
     }
 
     #[test]
@@ -307,6 +318,58 @@ mod tests {
 
         assert!(forget_connect(&tmp.path, &destination).unwrap());
         assert_eq!(pending.get(&destination), None);
+    }
+
+    #[test]
+    fn a_settled_stamp_skips_the_read_until_the_mtime_moves() {
+        let tmp = TempDir::new("connects-settled");
+        let path = connects_path(&tmp.path);
+        let (old, new) = ("aa".repeat(16), "bb".repeat(16));
+        ConnectStore::new(&tmp.path)
+            .record(row(&old, None))
+            .unwrap();
+        set_mtime(&path, t_epoch(1_000_000));
+        let pending = PendingConnects::load(&tmp.path);
+        assert!(pending.get(&old).is_some());
+
+        let text = fs::read_to_string(&path).unwrap();
+        fs::write(&path, text.replace(&old, &new)).unwrap();
+        set_mtime(&path, t_epoch(1_000_000));
+        assert!(pending.get(&old).is_some());
+        assert_eq!(pending.get(&new), None);
+
+        set_mtime(&path, t_epoch(2_000_000));
+        assert_eq!(pending.get(&old), None);
+        assert_eq!(pending.get(&new), Some(row(&new, None)));
+    }
+
+    #[test]
+    fn a_failed_read_keeps_the_rows_and_the_next_look_reads_again() {
+        let tmp = TempDir::new("connects-failed-read");
+        let path = connects_path(&tmp.path);
+        let store = ConnectStore::new(&tmp.path);
+        let (old, new) = ("aa".repeat(16), "bb".repeat(16));
+        store.record(row(&old, None)).unwrap();
+        set_mtime(&path, t_epoch(1_000_000));
+        let pending = PendingConnects::load(&tmp.path);
+        assert!(pending.get(&old).is_some());
+
+        assert!(store.forget(&old).unwrap());
+        store.record(row(&new, None)).unwrap();
+        let fixed = fs::read_to_string(&path).unwrap();
+        let corrupt = fixed.replace("\"version\":1", "\"version\":9");
+        assert_ne!(corrupt, fixed);
+        fs::write(&path, &corrupt).unwrap();
+        set_mtime(&path, t_epoch(2_000_000));
+        for _ in 0..2 {
+            assert!(pending.get(&old).is_some());
+            assert_eq!(pending.get(&new), None);
+        }
+
+        fs::write(&path, &fixed).unwrap();
+        set_mtime(&path, t_epoch(2_000_000));
+        assert_eq!(pending.get(&old), None);
+        assert_eq!(pending.get(&new), Some(row(&new, None)));
     }
 
     #[test]
