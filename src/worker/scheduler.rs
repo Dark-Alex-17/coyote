@@ -364,6 +364,14 @@ struct InputsFetch {
     job: JoinHandle<Result<Vec<FetchedInput>>>,
 }
 
+/// A dropped `JoinHandle` detaches its job, so a fetch is aborted here instead: the
+/// scheduler may be dropped mid-tick at the stop, past the point `run` can abort it.
+impl Drop for InputsFetch {
+    fn drop(&mut self) {
+        self.job.abort();
+    }
+}
+
 /// Where a task's run lives.
 struct Placement {
     task: WorkerTaskId,
@@ -397,12 +405,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         loop {
             tokio::select! {
                 biased;
-                () = &mut stop => {
-                    for fetch in self.fetching.values() {
-                        fetch.job.abort();
-                    }
-                    return;
-                }
+                () = &mut stop => return,
                 _ = ticks.tick() => {}
             }
             if let Err(err) = self.tick(unix_now()).await {
@@ -874,11 +877,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                         TaskState::Admitted {} | TaskState::Accepted { .. }
                     )
             });
-            let keep = waiting && trust.work_grant(&fetch.requester).is_some();
-            if !keep {
-                fetch.job.abort();
-            }
-            keep
+            waiting && trust.work_grant(&fetch.requester).is_some()
         });
         self.late_publishes.retain(|publish| !publish.is_finished());
         for record in records {
@@ -1113,8 +1112,10 @@ async fn fetched_inputs(
         if !fetch.job.is_finished() {
             return None;
         }
-        let fetch = fetching.remove(&record.id)?;
-        let joined = fetch.job.await.context("The input fetch did not finish");
+        let mut fetch = fetching.remove(&record.id)?;
+        let joined = (&mut fetch.job)
+            .await
+            .context("The input fetch did not finish");
         return Some(joined.and_then(|fetched| fetched));
     }
     let busy = fetching
@@ -1225,6 +1226,7 @@ mod tests {
     use sha2::{Digest, Sha256};
     use std::path::Path;
     use std::sync::Mutex;
+    use std::sync::atomic::Ordering;
     use std::time::Instant;
 
     const ALICE: &str = "abababababababababababababababab";
@@ -2389,6 +2391,59 @@ mod tests {
             driver.replies(),
             [closing("t1", FailureReason::Cancelled.into(), "")]
         );
+    }
+
+    /// A driver whose one accepted task's input fetch never answers.
+    async fn stalled_fetch(tag: &str) -> Driver {
+        let driver = Driver::new(tag).await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
+        driver
+            .fetcher
+            .stalled
+            .lock()
+            .unwrap()
+            .push("shared/in.txt".to_string());
+        driver
+    }
+
+    async fn fetch_started(driver: &Driver) {
+        while driver.fetcher.calls().is_empty() {
+            tokio::task::yield_now().await;
+        }
+    }
+
+    async fn assert_stall_dropped(driver: &Driver) {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while driver.fetcher.stalls_dropped.load(Ordering::SeqCst) == 0 {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("the stalled fetch's job was aborted");
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_stopped_run_aborts_the_input_fetch_in_flight() {
+        let driver = stalled_fetch("scheduler-fetch-stop").await;
+
+        driver.scheduler().run(fetch_started(&driver)).await;
+
+        assert_stall_dropped(&driver).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_dropped_scheduler_aborts_the_input_fetch_in_flight() {
+        let driver = stalled_fetch("scheduler-fetch-drop").await;
+        let mut scheduler = driver.scheduler();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        fetch_started(&driver).await;
+
+        drop(scheduler);
+
+        assert_stall_dropped(&driver).await;
     }
 
     #[tokio::test]

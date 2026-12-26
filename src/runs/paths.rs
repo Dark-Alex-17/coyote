@@ -28,6 +28,7 @@ pub(crate) fn cache_dir_locator_name() -> String {
 #[derive(Debug, Clone)]
 pub(crate) struct RunsPaths {
     dir: PathBuf,
+    config_dir: Option<PathBuf>,
 }
 
 impl RunsPaths {
@@ -38,6 +39,16 @@ impl RunsPaths {
     pub(crate) fn under(cache_dir: &Path) -> Self {
         Self {
             dir: cache_dir.join("runs"),
+            config_dir: None,
+        }
+    }
+
+    /// Pins the config dir `locator_envs` names, in place of reading it from the
+    /// environment, for a caller that has since changed its cwd.
+    pub(crate) fn with_config_dir(self, config_dir: &Path) -> Self {
+        Self {
+            config_dir: Some(config_dir.to_path_buf()),
+            ..self
         }
     }
 
@@ -51,9 +62,10 @@ impl RunsPaths {
     /// `vault:` spec its vault, only through these.
     pub(crate) fn locator_envs(&self) -> Result<BTreeMap<String, String>> {
         let cache = self.dir.parent().context("The runs dir has no parent")?;
+        let config = self.config_dir.clone().unwrap_or_else(config_dir);
         locator_names()
             .into_iter()
-            .zip([cache.to_path_buf(), config_dir()])
+            .zip([cache.to_path_buf(), config])
             .map(|(name, dir)| {
                 let dir = std::path::absolute(&dir)
                     .with_context(|| format!("Failed to make '{}' absolute", dir.display()))?;
@@ -346,6 +358,16 @@ mod tests {
                 ),
             ])
         );
+    }
+
+    #[test]
+    fn a_pinned_config_dir_is_named_in_place_of_the_environment_one() {
+        let paths =
+            RunsPaths::under(Path::new("/tmp/cache")).with_config_dir(Path::new("/srv/config"));
+
+        let envs = paths.locator_envs().unwrap();
+
+        assert_eq!(envs["COYOTE_CONFIG_DIR"], "/srv/config");
     }
 
     #[test]

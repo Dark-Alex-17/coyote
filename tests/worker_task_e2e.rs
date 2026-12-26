@@ -631,3 +631,76 @@ fn a_task_to_a_repl_session_is_refused_even_with_a_work_grant() {
     exit_repl(&mut session);
     exit_repl(&mut target_session);
 }
+
+#[test]
+fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
+    let Some(relay) = RnsdRelay::start("ungranted-task") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let sender = Node::new("us");
+    let identity_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &identity_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&identity_log);
+    exit_repl(&mut minting);
+
+    let worker = Node::new("uw");
+    worker.write_config(&format!(
+        "mesh:\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+        relay.port
+    ));
+    // Trusted, but holding no work delegation.
+    worker.write_trust(&trust_list(&sender_identity, None));
+    let child = held_child(&worker);
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let (worker_destination, worker_identity) = running.hashes();
+
+    sender.write_trust(&trust_list(&worker_identity, None));
+    let mut session = sender_repl(&sender);
+    // Whether the sender refuses locally (no work on the card it is shown) or the worker
+    // refuses the task, it must never be accepted nor queue a run.
+    let deadline = Instant::now() + Duration::from_secs(30);
+    while Instant::now() < deadline {
+        command(
+            &mut session,
+            &format!(".mesh people status {worker_destination}"),
+        );
+        let sent = command(
+            &mut session,
+            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+        );
+        if sent.contains("`.mesh task list` follows it") {
+            break;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+    let settle = Instant::now() + Duration::from_secs(15);
+    while Instant::now() < settle {
+        let listed = command(&mut session, ".mesh task list");
+        assert!(
+            !listed.contains(" accepted "),
+            "ungranted task accepted: {listed}"
+        );
+        thread::sleep(Duration::from_secs(1));
+    }
+    let records = worker.dirs().cache.join("runs").join("records");
+    let runs = fs::read_dir(&records).map(|dir| dir.count()).unwrap_or(0);
+    assert_eq!(runs, 0, "an ungranted task queued a run under {records:?}");
+    assert!(
+        !child.argv.exists(),
+        "an ungranted task started a run's child"
+    );
+    assert!(
+        running.child.try_wait().unwrap().is_none(),
+        "the worker died"
+    );
+
+    exit_repl(&mut session);
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+}

@@ -34,7 +34,7 @@ use crate::utils::worker_run_exec;
 use anyhow::{Context, Result, anyhow, bail};
 use log::warn;
 use std::future::Future;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::oneshot;
@@ -61,8 +61,8 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     // sent during the checks ends the worker there, and a later one waits for the serve.
     let mut signals = StopSignals::install()?;
     let config = &ctx.app.config;
-    let paths = MeshPaths::from_env();
     let worker = config.mesh.worker.clone();
+    let (paths, work_root) = absolute_dirs(MeshPaths::from_env(), &worker)?;
     let cache_dir = paths.cache_dir.clone();
     let checks = {
         let (worker, cache_dir) = (worker.clone(), cache_dir.clone());
@@ -72,7 +72,6 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         eprintln!("Worker stopped before its node started.");
         return Ok(());
     };
-    let work_root = worker.work_root_in(&cache_dir);
     enter_work_root(&work_root)?;
     let queue = WorkQueue::open(&cache_dir).map_err(queue_refusal)?;
     let boxes = Arc::new(Boxes::default());
@@ -98,13 +97,14 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         },
     )
     .await?;
+    let runs = RunsPaths::under(&cache_dir).with_config_dir(&config_dir);
     let built = Scheduler::new(SchedulerSetup {
         index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
         work_root,
         cache_dir,
         config_dir,
         run_timeout_secs: worker.run_timeout_secs,
-        runs: RunsPaths::resolve(),
+        runs,
         trust: runtime.trust(),
         profiles,
         boxes,
@@ -146,6 +146,22 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
 /// Runs once before the scheduler's first tick: the place to pick up runs a previous
 /// worker process left in flight.
 fn reattach_on_start() {}
+
+/// `paths` and the work root made absolute against the launch dir, so every user after
+/// `enter_work_root` moves the cwd sees the same dirs.
+fn absolute_dirs(paths: MeshPaths, worker: &WorkerConfig) -> Result<(MeshPaths, PathBuf)> {
+    let absolute = |path: PathBuf| {
+        std::path::absolute(&path)
+            .with_context(|| format!("Failed to resolve the path '{}'", path.display()))
+    };
+    let paths = MeshPaths {
+        identity_path: absolute(paths.identity_path)?,
+        cache_dir: absolute(paths.cache_dir)?,
+        config_dir: absolute(paths.config_dir)?,
+    };
+    let work_root = absolute(worker.work_root_in(&paths.cache_dir))?;
+    Ok((paths, work_root))
+}
 
 /// The worker runs in `work_root`, so nothing it resolves against its cwd lands
 /// anywhere else.
@@ -505,6 +521,30 @@ mod tests {
         check_startup(&worker, &tmp.path, passes, never_runs).unwrap();
     }
 
+    #[test]
+    fn relative_dirs_and_work_root_resolve_once_against_the_launch_dir() {
+        let launch = std::env::current_dir().unwrap();
+        let paths = MeshPaths {
+            identity_path: PathBuf::from("config/mesh/identity.key"),
+            cache_dir: PathBuf::from("cache"),
+            config_dir: PathBuf::from("config"),
+        };
+        let configured = WorkerConfig {
+            work_root: Some(PathBuf::from("srv/jobs")),
+            ..enabled(Vec::new())
+        };
+
+        let (paths, work_root) = absolute_dirs(paths, &configured).unwrap();
+
+        assert_eq!(paths.identity_path, launch.join("config/mesh/identity.key"));
+        assert_eq!(paths.cache_dir, launch.join("cache"));
+        assert_eq!(paths.config_dir, launch.join("config"));
+        assert_eq!(work_root, launch.join("srv/jobs"));
+        let (paths, defaulted) = absolute_dirs(paths, &enabled(Vec::new())).unwrap();
+        assert_eq!(defaulted, mesh_cache_dir(&paths.cache_dir).join("work"));
+        assert!(defaulted.is_absolute());
+    }
+
     #[tokio::test]
     async fn a_shutdown_during_a_stalled_sbx_check_ends_the_startup_and_frees_the_late_lock() {
         let tmp = TempDir::new("worker-stalled-sbx");
@@ -578,6 +618,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn a_stop_signal_raised_before_serving_begins_ends_the_serve_promptly() {
         for signal in [libc::SIGTERM, libc::SIGINT] {
             let mut signals = StopSignals::install().unwrap();
@@ -615,6 +656,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn the_before_install_hook_runs_on_the_started_node_before_the_slot_holds_it() {
         let (addr, relay, _) = loopback_relay().await;
         let tmp = TempDir::new("worker-before-install");
@@ -662,6 +704,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn the_worker_node_attaches_no_envoy_and_keeps_messages_and_asks_in_its_inbox() {
         let (slot, _tmp, relay) = started_slot("worker-inbox").await;
         assert!(slot.get().is_some());
@@ -684,6 +727,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn serving_waits_for_the_shutdown_and_then_stops_the_node() {
         let (slot, _tmp, relay) = started_slot("worker-serve").await;
         let (stop, stopped) = oneshot::channel::<()>();
@@ -716,6 +760,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn stopping_the_node_empties_the_slot() {
         let (slot, _tmp, relay) = started_slot("worker-stop-node").await;
 
@@ -726,6 +771,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[serial]
     async fn the_schedulers_tick_in_progress_ends_before_the_node_stops() {
         let (slot, _tmp, relay) = started_slot("worker-scheduler-first").await;
         let ticks = Arc::new(Mutex::new(Vec::new()));

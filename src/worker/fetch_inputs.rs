@@ -146,6 +146,7 @@ pub(crate) mod fake {
     use async_trait::async_trait;
     use std::collections::BTreeMap;
     use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[derive(Default)]
     pub(crate) struct FakeFetcher {
@@ -157,6 +158,8 @@ pub(crate) mod fake {
         pub(crate) delay: Mutex<Option<Duration>>,
         /// Paths whose fetch never answers.
         pub(crate) stalled: Mutex<Vec<String>>,
+        /// How many stalled fetches were dropped, as an aborted job drops them.
+        pub(crate) stalls_dropped: AtomicUsize,
         /// Each fetch as its destination and path.
         pub(crate) calls: Mutex<Vec<(String, String)>>,
     }
@@ -186,6 +189,14 @@ pub(crate) mod fake {
         }
     }
 
+    struct CountsDrop<'a>(&'a AtomicUsize);
+
+    impl Drop for CountsDrop<'_> {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
     #[async_trait]
     impl InputFetcher for FakeFetcher {
         async fn fetch(&self, destination: &str, path: &str) -> Result<FetchReply> {
@@ -194,6 +205,7 @@ pub(crate) mod fake {
                 .unwrap()
                 .push((destination.to_string(), path.to_string()));
             if self.stalled.lock().unwrap().iter().any(|held| held == path) {
+                let _dropped = CountsDrop(&self.stalls_dropped);
                 std::future::pending::<()>().await;
             }
             let delay = *self.delay.lock().unwrap();
