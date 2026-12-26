@@ -1638,11 +1638,12 @@ impl MeshSlot {
     }
 
     /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record`, or the model's
-    /// answer to a steer, went to the peer with no live run. The person at the keyboard
-    /// gets one line saying what was done. Only an answer `by` the model lands in the
-    /// inbox, minted like the envoy's, carrying the disposition of `reply_kind` and marked
-    /// as this node's own, so the model reads what the peer heard; a reply by the owner or
-    /// an envoy is not filed, so its cut line points at no inbox entry.
+    /// answer to a steer, went to the peer with no live run. The reply lands in the inbox,
+    /// minted like the envoy's, carrying the disposition of `reply_kind` and marked as this
+    /// node's own, and the person at the keyboard gets one line saying what was done. Only
+    /// an answer `by` the model is filed for the model, so it reads what the peer heard; a
+    /// reply by the owner or an envoy is filed owner-only, so the model neither reads it
+    /// nor gets a note about it.
     pub(super) fn record_human_reply(
         &self,
         record: &InboundRecord,
@@ -1659,7 +1660,10 @@ impl MeshSlot {
         );
         let who = self.who(&record.peer_identity, &record.peer_destination);
         let hash = hash_after(&who, &record.peer_destination);
-        let filed = by == Closer::Model;
+        let filing = match by {
+            Closer::Model => Filing::Model,
+            Closer::Owner | Closer::Envoy => Filing::OwnerOnly,
+        };
         let text = match reply_kind {
             HumanReply::Declined => NoticeText::default()
                 .frame("you declined the question from ")
@@ -1680,17 +1684,14 @@ impl MeshSlot {
                 let words = reply.capped_words(PEER_LINE_MAX_CHARS);
                 let mut text = line(words.text);
                 if words.cut {
-                    if filed {
-                        text = text.frame(format!(" {INBOX_FULL_TEXT_POINTER}"));
-                    }
-                    text = text.with_full(line(reply.capped_words(usize::MAX).text));
+                    text = text
+                        .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
+                        .with_full(line(reply.capped_words(usize::MAX).text));
                 }
                 text
             }
         };
-        if filed {
-            self.file_own_reply(reply, None, Filing::Model);
-        }
+        self.file_own_reply(reply, None, filing);
         self.push_idle(IdleNotify::from_peer(
             Source::Message,
             short(&record.peer_identity).to_string(),

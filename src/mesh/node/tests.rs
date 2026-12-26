@@ -3467,9 +3467,9 @@ fn is_from_self_still_marks_every_own_entry_the_inbox_kept_past_the_bound() {
     }
 }
 
-/// Both producers of this node's own inbox entries, the envoy's reply and the model's
-/// answer to a steer, mint the reply from the running instance's destination, and mark
-/// it as they file it; the original they answer stays a peer's.
+/// Both producers of this node's own inbox entries, the envoy's reply and the
+/// human's `.mesh envoy answer`, mint the reply from the running instance's destination,
+/// and mark it as they file it; the original they answer stays a peer's.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn is_from_self_marks_the_replies_both_producers_mint_on_a_started_slot() {
@@ -3484,7 +3484,7 @@ async fn is_from_self_marks_the_replies_both_producers_mint_on_a_started_slot() 
         &inbound_record("a-2"),
         "yes, merge it",
         HumanReply::Answered,
-        Closer::Model,
+        Closer::Owner,
     );
 
     let (envelopes, _) = slot.peer_inbox().drain();
@@ -4295,10 +4295,16 @@ async fn answer_inbound_sends_the_reply_to_the_peer_when_no_run_holds_it() {
     assert_eq!(seen[0].content, "the human says yes");
     assert_eq!(seen[0].in_reply_to.as_deref(), Some("a-1"));
     assert!(store.get("a-1").unwrap().is_none());
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert!(
-        envelopes.is_empty(),
-        "the owner's answer is not filed for the model: {envelopes:?}"
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 1);
+    let recorded = peer_payload(&human_reads[0].envelope);
+    assert_eq!(recorded.kind, PeerKind::Reply);
+    assert_eq!(recorded.in_reply_to.as_deref(), Some("a-1"));
+    assert_eq!(
+        recorded.source_destination,
+        runtime.current_destination_hash()
     );
     assert!(slot.take_model_notes().is_empty());
     assert!(slot.stop().await.unwrap());
@@ -4361,10 +4367,21 @@ async fn dismiss_inbound_sends_a_refused_reply_and_removes_the_record() {
     assert_eq!(seen[0].thread.as_deref(), Some("t-root"));
     assert!(store.get("a-1").unwrap().is_none());
     assert!(slot.correlations().list().is_empty());
-    let (envelopes, _) = slot.peer_inbox().drain();
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert!(model_reads.is_empty(), "{model_reads:?}");
+    let (human_reads, _) = slot.peer_inbox().read_for_human();
+    assert_eq!(human_reads.len(), 1);
+    let recorded = peer_payload(&human_reads[0].envelope);
+    assert_eq!(recorded.in_reply_to.as_deref(), Some("a-1"));
+    assert_eq!(recorded.content, HUMAN_DECLINED);
+    assert_eq!(
+        recorded.disposition,
+        Some(Disposition::Refused),
+        "the inbox copy is filed as the refusal it was"
+    );
     assert!(
-        envelopes.is_empty(),
-        "the owner's refusal is not filed for the model: {envelopes:?}"
+        slot.is_from_self(recorded),
+        "the filed copy reads as this node's own, like an answer"
     );
     let who = slot.who(&stub.identity_hex(), &to);
     assert!(slot.take_model_notes().is_empty());
@@ -5577,10 +5594,11 @@ async fn a_slotless_store_and_forward_sender_is_told_budget_exhausted_for_every_
     stub.stop().await;
 }
 
-/// The owner's answer and an envoy's are not filed for the model and carry no note;
-/// the person at the keyboard still gets the line.
+/// The owner's answer and an envoy's are filed for the person at the keyboard alone:
+/// the human's inbox holds the reply and the line is raised, while the model reads
+/// nothing and gets no note.
 #[test]
-fn record_human_reply_files_nothing_for_an_owner_or_envoy_answer_but_raises_the_line() {
+fn record_human_reply_files_an_owner_or_envoy_answer_owner_only_with_no_note() {
     for by in [Closer::Owner, Closer::Envoy] {
         let slot = MeshSlot::default();
         let idle = RecordingIdleSink::new(true);
@@ -5593,9 +5611,18 @@ fn record_human_reply_files_nothing_for_an_owner_or_envoy_answer_but_raises_the_
             by,
         );
 
-        let (envelopes, _) = slot.peer_inbox().drain();
-        assert!(envelopes.is_empty(), "{by:?}: {envelopes:?}");
+        let (model_reads, model_dropped) = slot.peer_inbox().read_for_model();
+        assert!(model_reads.is_empty(), "{by:?}: {model_reads:?}");
+        assert_eq!(model_dropped, 0, "{by:?}");
         assert!(slot.take_model_notes().is_empty(), "{by:?}");
+        let (human_reads, _) = slot.peer_inbox().read_for_human();
+        assert_eq!(human_reads.len(), 1, "{by:?}");
+        let reply = peer_payload(&human_reads[0].envelope);
+        assert_eq!(reply.kind, PeerKind::Reply);
+        assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
+        assert_eq!(reply.content, "yes, merge it");
+        assert_eq!(reply.destination, hex_lower(&PEER_INSTANCE));
+        assert!(slot.is_from_self(reply), "{by:?}: {reply:?}");
         let pushed = idle.notes();
         assert_eq!(pushed.len(), 1, "{by:?}");
         let record = inbound_record("a-1");
@@ -5606,37 +5633,6 @@ fn record_human_reply_files_nothing_for_an_owner_or_envoy_answer_but_raises_the_
             "{by:?}"
         );
     }
-}
-
-/// The owner's dismissal is not filed for the model either; only the line is raised.
-#[test]
-fn record_human_reply_files_nothing_for_an_owner_decline_but_raises_the_line() {
-    let slot = MeshSlot::default();
-    let idle = RecordingIdleSink::new(true);
-    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
-
-    slot.record_human_reply(
-        &inbound_record("a-1"),
-        "refused",
-        HumanReply::Declined,
-        Closer::Owner,
-    );
-
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert!(envelopes.is_empty(), "{envelopes:?}");
-    assert!(slot.take_model_notes().is_empty());
-    let pushed = idle.notes();
-    assert_eq!(pushed.len(), 1);
-    let record = inbound_record("a-1");
-    let who = slot.who(&record.peer_identity, &record.peer_destination);
-    assert!(
-        pushed[0]
-            .text
-            .plain()
-            .starts_with(&format!("you declined the question from {who}")),
-        "{}",
-        pushed[0].text.plain()
-    );
 }
 
 /// The model's answer to a steer is filed for the model, so it reads what the peer
@@ -5654,13 +5650,9 @@ fn record_human_reply_words_a_model_answer_as_the_models_with_no_note() {
         Closer::Model,
     );
 
-    let (envelopes, _) = slot.peer_inbox().drain();
-    assert_eq!(envelopes.len(), 1, "{envelopes:?}");
-    let reply = peer_payload(&envelopes[0]);
-    assert_eq!(reply.kind, PeerKind::Reply);
-    assert_eq!(reply.in_reply_to.as_deref(), Some("a-1"));
-    assert_eq!(reply.content, "yes, merge it");
-    assert_eq!(reply.destination, hex_lower(&PEER_INSTANCE));
+    let (model_reads, _) = slot.peer_inbox().read_for_model();
+    assert_eq!(model_reads.len(), 1, "{model_reads:?}");
+    assert_eq!(peer_payload(&model_reads[0]).content, "yes, merge it");
     assert!(slot.take_model_notes().is_empty());
     let pushed = idle.notes();
     assert_eq!(pushed.len(), 1);
@@ -5672,48 +5664,42 @@ fn record_human_reply_words_a_model_answer_as_the_models_with_no_note() {
     );
 }
 
-/// A long answer's line is cut; only the model's answer, which is filed, points at the
-/// inbox for the rest.
 #[test]
 fn record_human_reply_cuts_a_long_answer_and_points_at_the_inbox() {
+    let slot = MeshSlot::default();
+    let idle = RecordingIdleSink::new(true);
+    slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
     let answer = (0..60)
         .map(|i| format!("w{i:03}"))
         .collect::<Vec<_>>()
         .join(" ");
     assert_eq!(answer.chars().count(), 299);
+
+    slot.record_human_reply(
+        &inbound_record("a-1"),
+        &answer,
+        HumanReply::Answered,
+        Closer::Owner,
+    );
+
+    let pushed = idle.notes();
     let kept = (0..32)
         .map(|i| format!("w{i:03}"))
         .collect::<Vec<_>>()
         .join(" ");
     assert_eq!(kept.chars().count(), PEER_LINE_MAX_CHARS - 1);
-    for (by, lead, pointer) in [
-        (
-            Closer::Model,
-            "your model answered",
-            " (full text: .mesh messaging inbox)",
-        ),
-        (Closer::Owner, "you answered", ""),
-    ] {
-        let slot = MeshSlot::default();
-        let idle = RecordingIdleSink::new(true);
-        slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
-
-        slot.record_human_reply(&inbound_record("a-1"), &answer, HumanReply::Answered, by);
-
-        let pushed = idle.notes();
-        let record = inbound_record("a-1");
-        let who = slot.who(&record.peer_identity, &record.peer_destination);
-        assert_eq!(
-            pushed[0].text.plain(),
-            format!("{lead} {who}: {kept}...{pointer}")
-        );
-        assert_eq!(
-            Notification::new(Source::Message, pushed[0].text.clone())
-                .render()
-                .render_full_lines(CommandPrefix::Dot),
-            [format!("[mesh:message] {lead} {who}: {answer}")]
-        );
-    }
+    let record = inbound_record("a-1");
+    let who = slot.who(&record.peer_identity, &record.peer_destination);
+    assert_eq!(
+        pushed[0].text.plain(),
+        format!("you answered {who}: {kept}... (full text: .mesh messaging inbox)")
+    );
+    assert_eq!(
+        Notification::new(Source::Message, pushed[0].text.clone())
+            .render()
+            .render_full_lines(CommandPrefix::Dot),
+        [format!("[mesh:message] you answered {who}: {answer}")]
+    );
 }
 
 #[test]

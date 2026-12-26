@@ -38221,13 +38221,17 @@ mod tests {
                     });
                 }
 
-                /// The default dismissal: the stub hears the refused reply and the person at
-                /// the keyboard gets the one idle line `you declined the question from <who>
-                /// (<dest8>)`, but no copy is filed in `.mesh messaging inbox`, since the
-                /// model has nothing to read in what the owner did.
+                /// The default dismissal's own copy: `.mesh messaging inbox` heads it `you ->`,
+                /// answering the question, carries the refused body and a
+                /// `disposition: refused` row read from this node's side; the person at the
+                /// keyboard gets the one idle line `you declined the question from <who>
+                /// (<dest8>)`; the
+                /// stub heard the same refused reply. A second `.mesh messaging inbox` still shows
+                /// the copy, no longer new.
                 #[test]
                 #[serial]
-                fn a_dismissal_is_heard_by_the_peer_and_raises_one_idle_line_with_no_inbox_copy() {
+                fn the_nodes_own_copy_of_a_dismissal_reads_refused_in_the_inbox_and_as_one_idle_line()
+                 {
                     let _guard = TestConfigDirGuard::new("repl-mesh-dismiss-own-copy");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
@@ -38236,6 +38240,7 @@ mod tests {
                         let idle = Arc::new(RecordingIdleSink::default());
                         fx.ctx.app.mesh.set_idle(idle.clone());
                         fx.file("p1", InboundKind::Question, &[]);
+                        let dest8 = fx.dest();
                         let who = fx.who();
 
                         out_of(&mut fx.ctx, ".mesh envoy dismiss p1").await.unwrap();
@@ -38252,32 +38257,84 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh messaging inbox").await.unwrap();
 
-                        assert!(!out.contains("answering p1"), "{out}");
-                        assert!(!out.contains(HUMAN_DECLINED), "{out}");
+                        let blocks: Vec<&str> = out.split("\n\n").collect();
+                        assert_eq!(blocks.len(), 1, "the own copy is the only entry: {out}");
+                        let lines: Vec<&str> = blocks[0].lines().collect();
+                        assert!(
+                            lines[0].starts_with(&format!(
+                                "you -> Stub / {dest8} ({dest8}) . direct . "
+                            )),
+                            "{out}"
+                        );
+                        assert!(lines[0].ends_with(" UTC . answering p1 . new"), "{out}");
+                        assert_eq!(lines[1], format!("  {HUMAN_DECLINED}"), "{out}");
+                        let disposition_row = lines
+                            .iter()
+                            .find(|line| line.starts_with("  disposition: "))
+                            .unwrap_or_else(|| {
+                                panic!("the own copy carries its disposition: {out}")
+                            });
+                        assert_eq!(
+                            *disposition_row, "  disposition: refused (you declined to answer)",
+                            "{out}"
+                        );
+                        assert!(
+                            !out.contains("answered, awaiting the model"),
+                            "a reply this node sent waits for nothing: {out}"
+                        );
+                        let again = out_of(&mut fx.ctx, ".mesh messaging inbox").await.unwrap();
+                        assert_eq!(
+                            again,
+                            out.replacen(" . answering p1 . new", " . answering p1", 1),
+                            "the copy stays once read, no longer new"
+                        );
+                        let (model_reads, _) = fx.ctx.app.mesh.peer_inbox().read_for_model();
+                        assert!(model_reads.is_empty(), "{model_reads:?}");
+                        assert!(fx.ctx.app.mesh.take_model_notes().is_empty());
                         assert!(fx.pending_ids().is_empty());
                         fx.stop().await;
                     });
                 }
 
-                /// The answer's twin: the stub hears a `.mesh envoy answer` and no copy is
-                /// filed in `.mesh messaging inbox`.
+                /// The answer's twin: the own copy of a `.mesh envoy answer` carries the answer's
+                /// text and a `disposition: answered` row read from this node's side.
                 #[test]
                 #[serial]
-                fn an_answer_is_heard_by_the_peer_with_no_inbox_copy() {
+                fn the_nodes_own_copy_of_an_answer_reads_answered_from_this_nodes_side() {
                     let _guard = TestConfigDirGuard::new("repl-mesh-answer-own-copy");
                     let _capture = capture::install();
                     let _script = prompt_script::install(&[]);
                     run_async(async {
                         let mut fx = PeerFixture::new("repl-mesh-answer-own-copy").await;
                         fx.file("p1", InboundKind::Question, &[]);
+                        let dest8 = fx.dest();
 
                         out_of(&mut fx.ctx, ".mesh envoy answer p1 \"the left one\"")
                             .await
                             .unwrap();
                         let out = out_of(&mut fx.ctx, ".mesh messaging inbox").await.unwrap();
 
-                        assert!(!out.contains("answering p1"), "{out}");
-                        assert!(!out.contains("the left one"), "{out}");
+                        let blocks: Vec<&str> = out.split("\n\n").collect();
+                        assert_eq!(blocks.len(), 1, "the own copy is the only entry: {out}");
+                        let lines: Vec<&str> = blocks[0].lines().collect();
+                        assert!(
+                            lines[0].starts_with(&format!(
+                                "you -> Stub / {dest8} ({dest8}) . direct . "
+                            )),
+                            "{out}"
+                        );
+                        assert!(lines[0].ends_with(" UTC . answering p1 . new"), "{out}");
+                        assert_eq!(
+                            &lines[1..],
+                            [
+                                "  the left one",
+                                "  disposition: answered (you answered; the question is closed)",
+                            ],
+                            "{out}"
+                        );
+                        let (model_reads, _) = fx.ctx.app.mesh.peer_inbox().read_for_model();
+                        assert!(model_reads.is_empty(), "{model_reads:?}");
+                        assert!(fx.ctx.app.mesh.take_model_notes().is_empty());
                         assert_eq!(fx.heard(), "the left one");
                         assert!(fx.pending_ids().is_empty());
                         fx.stop().await;
@@ -38983,11 +39040,14 @@ mod tests {
                 /// The disposition clause is read from the sender's side end to end: a
                 /// peer's `refused` and `answered` replies to two questions this node asked
                 /// (a reply answering nothing of ours is downgraded to a message and sheds
-                /// its disposition) keep the peer-side clauses, and a dismissal made in the
-                /// same session files no copy of its own beside them in `.mesh messaging inbox`.
+                /// its disposition) keep the peer-side clauses, while this node's own copy
+                /// of a dismissal made in the same session reads `you declined to answer`;
+                /// the three sit in one `.mesh messaging inbox` and only the own copy is headed
+                /// `you ->`.
                 #[test]
                 #[serial]
-                fn a_peers_refused_reply_keeps_the_peer_side_clause_and_a_dismissal_adds_no_copy() {
+                fn a_peers_refused_reply_keeps_the_peer_side_clause_beside_this_nodes_own_dismissal()
+                 {
                     use crate::mesh::pending::{
                         PENDING_RECORD_VERSION, PendingRecord, PendingState,
                     };
@@ -39051,7 +39111,7 @@ mod tests {
 
                         let out = out_of(&mut fx.ctx, ".mesh messaging inbox").await.unwrap();
                         let blocks: Vec<&str> = out.split("\n\n").collect();
-                        assert_eq!(blocks.len(), 2, "{out}");
+                        assert_eq!(blocks.len(), 3, "{out}");
                         let disposition_row = |block: &str| -> String {
                             block
                                 .lines()
@@ -39059,15 +39119,21 @@ mod tests {
                                 .unwrap_or_else(|| panic!("no disposition row in {block:?}\n{out}"))
                                 .to_string()
                         };
+                        let own_head = format!("you -> Stub / {dest8} ({dest8}) . direct . ");
                         let mut peer_rows: Vec<String> = Vec::new();
+                        let mut own_rows: Vec<String> = Vec::new();
                         for block in &blocks {
-                            assert!(
-                                block.lines().next().unwrap_or_default().contains(&format!(
-                                    "from Stub / {dest8} ({dest8}) . direct . "
-                                )),
-                                "{block:?}\n{out}"
-                            );
-                            peer_rows.push(disposition_row(block));
+                            if block.starts_with(&own_head) {
+                                own_rows.push(disposition_row(block));
+                            } else {
+                                assert!(
+                                    block.lines().next().unwrap_or_default().contains(&format!(
+                                        "from Stub / {dest8} ({dest8}) . direct . "
+                                    )),
+                                    "{block:?}\n{out}"
+                                );
+                                peer_rows.push(disposition_row(block));
+                            }
                         }
                         peer_rows.sort();
                         assert_eq!(
@@ -39078,7 +39144,16 @@ mod tests {
                             ],
                             "a peer's replies keep the peer-side clauses: {out}"
                         );
-                        assert!(!out.contains("you declined"), "{out}");
+                        assert_eq!(
+                            own_rows,
+                            ["  disposition: refused (you declined to answer)"],
+                            "this node's own copy is read from this node's side: {out}"
+                        );
+                        assert_eq!(
+                            out.matches("you declined").count(),
+                            1,
+                            "the second person names this node's copy alone: {out}"
+                        );
                         fx.stop().await;
                     });
                 }
