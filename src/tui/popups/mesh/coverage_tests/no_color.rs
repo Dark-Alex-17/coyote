@@ -8,7 +8,7 @@ use crate::tui::tests::Harness;
 use crossterm::event::KeyCode;
 use ratatui::Terminal;
 use ratatui::backend::TestBackend;
-use ratatui::style::Color;
+use ratatui::buffer::Cell;
 
 /// The screen's text with colour off, after checking no cell of the same
 /// frame carries a foreground or background colour.
@@ -17,12 +17,13 @@ fn colourless(harness: &mut Harness, width: u16, height: u16) -> String {
     let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
     terminal.draw(|frame| harness.app.render(frame)).unwrap();
     let buffer = terminal.backend().buffer();
+    let blank = Cell::default();
     for y in 0..height {
         for x in 0..width {
             let cell = &buffer[(x, y)];
             assert_eq!(
                 (cell.fg, cell.bg),
-                (Color::Reset, Color::Reset),
+                (blank.fg, blank.bg),
                 "row {y} column {x} ({:?}) is coloured",
                 cell.symbol()
             );

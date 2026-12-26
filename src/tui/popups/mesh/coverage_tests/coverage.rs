@@ -3,8 +3,12 @@
 use super::super::actions::{ActionSpec, Target};
 use super::super::dialogs::Modal;
 use super::super::tabs::{self, Enter};
-use super::super::{STRIP, Tab, VIEWS, fixtures, tree};
+use super::super::test_support::{open_on, press, select, state_of};
+use super::super::view::MessageId;
+use super::super::{RowKey, STRIP, Tab, VIEWS, fixtures, tree};
 use crate::repl::mesh::{COMMANDS, Verb};
+use crate::tui::Command;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashSet;
 
 /// Why no action of the area's tables runs a verb.
@@ -252,4 +256,56 @@ fn a_verb_run_by_enter_has_a_row_whose_enter_runs_a_core() {
         });
         assert!(runs, "{verb:?}: Enter runs nothing on {tab:?}");
     }
+}
+
+/// The command's words as typed with a `.`, read from its entry in `COMMANDS`.
+fn typed_head(group: &str, verb: &str) -> String {
+    let spec = COMMANDS
+        .iter()
+        .find(|spec| spec.group == group && spec.verb == verb)
+        .unwrap_or_else(|| panic!("no .mesh {group} {verb}"));
+    [".mesh", spec.group, spec.verb]
+        .into_iter()
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+#[test]
+fn the_off_page_join_key_runs_the_on_verb() {
+    assert_eq!(exclusion(Verb::On), Some(Excluded::OffPage));
+    let mut harness = open_on(120, 36, fixtures::off());
+    let join = harness
+        .app
+        .handle_key(KeyEvent::new(KeyCode::Char('j'), KeyModifiers::NONE));
+    assert_eq!(join, Some(Command::RunLine(typed_head("", "on"))));
+}
+
+#[test]
+fn the_untrusted_dialog_hands_the_ask_verb_to_the_composer() {
+    assert_eq!(
+        exclusion(Verb::AccessAsk),
+        Some(Excluded::AnsweredIn(Modal::Untrusted))
+    );
+    let untrusted = fixtures::session_id("2d6c88e1");
+    let mut harness = open_on(120, 36, fixtures::view());
+    select(
+        state_of(&mut harness),
+        &RowKey::Received(MessageId::new("m-ci")),
+    );
+    press(&mut harness, KeyCode::Char('n'));
+    press(&mut harness, KeyCode::Enter);
+    press(&mut harness, KeyCode::BackTab);
+    for c in untrusted.as_str().chars() {
+        press(&mut harness, KeyCode::Char(c));
+    }
+    harness.draw();
+    press(&mut harness, KeyCode::Enter);
+    let opened = state_of(&mut harness).modal.as_ref().map(|open| open.kind);
+    assert_eq!(opened, Some(Modal::Untrusted));
+    press(&mut harness, KeyCode::Char('3'));
+    assert_eq!(
+        harness.app.composer_text(),
+        format!("{} {}", typed_head("access", "ask"), untrusted.as_str())
+    );
 }
