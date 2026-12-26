@@ -6377,7 +6377,7 @@ impl RequestContext {
                 Self::delete_one(kind, &name)?;
             }
         }
-        writeln!(std::io::stdout(), "✓ Successfully deleted {kind}.")?;
+        println!("✓ Successfully deleted {kind}.");
         Ok(())
     }
 
