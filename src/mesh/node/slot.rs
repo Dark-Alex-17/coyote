@@ -1557,8 +1557,8 @@ impl MeshSlot {
 
     /// The tail the human's answers and dismissals share: in the question's thread,
     /// worded with `reply_kind`, sent under the close `closed` won with any reference
-    /// lent, and filed for the leader. A send that fails puts the question back as
-    /// pending.
+    /// lent, and recorded by `record_human_reply`. A send that fails puts the question
+    /// back as pending.
     pub(super) async fn send_human_reply(
         &self,
         runtime: &MeshRuntime,
@@ -1636,12 +1636,11 @@ impl MeshSlot {
     }
 
     /// The human's `.mesh envoy answer` or `.mesh envoy dismiss` of `record`, or the model's
-    /// answer to a steer, went to the peer with no live run. The reply lands in the inbox,
-    /// minted like the envoy's and carrying the disposition of `reply_kind`, so the model
-    /// reads what the peer heard, and marked as this node's own like the envoy's; one note
-    /// tells the model about the reply and the person at the keyboard gets one line
-    /// saying what they did. An answer `by` the model gets no note, since
-    /// the model wrote it, and its line says the model answered.
+    /// answer to a steer, went to the peer with no live run. The person at the keyboard
+    /// gets one line saying what was done. Only an answer `by` the model lands in the
+    /// inbox, minted like the envoy's, carrying the disposition of `reply_kind` and marked
+    /// as this node's own, so the model reads what the peer heard; a reply by the owner or
+    /// an envoy is not filed, so its cut line points at no inbox entry.
     pub(super) fn record_human_reply(
         &self,
         record: &InboundRecord,
@@ -1658,21 +1657,16 @@ impl MeshSlot {
         );
         let who = self.who(&record.peer_identity, &record.peer_destination);
         let hash = hash_after(&who, &record.peer_destination);
-        let (text, note) = match reply_kind {
-            HumanReply::Declined => (
-                NoticeText::default()
-                    .frame("you declined the question from ")
-                    .peer(who.as_str())
-                    .frame(hash),
-                Some("the human declined via `.mesh envoy dismiss`; nothing to do"),
-            ),
+        let filed = by == Closer::Model;
+        let text = match reply_kind {
+            HumanReply::Declined => NoticeText::default()
+                .frame("you declined the question from ")
+                .peer(who.as_str())
+                .frame(hash),
             HumanReply::Answered => {
-                let (lead, note) = match by {
-                    Closer::Model => ("your model answered ", None),
-                    Closer::Owner | Closer::Envoy => (
-                        "you answered ",
-                        Some("the human answered via `.mesh envoy answer`; nothing to do"),
-                    ),
+                let lead = match by {
+                    Closer::Model => "your model answered ",
+                    Closer::Owner | Closer::Envoy => "you answered ",
                 };
                 let line = |words: String| {
                     NoticeText::default()
@@ -1684,22 +1678,16 @@ impl MeshSlot {
                 let words = reply.capped_words(PEER_LINE_MAX_CHARS);
                 let mut text = line(words.text);
                 if words.cut {
-                    text = text
-                        .frame(format!(" {INBOX_FULL_TEXT_POINTER}"))
-                        .with_full(line(reply.capped_words(usize::MAX).text));
+                    if filed {
+                        text = text.frame(format!(" {INBOX_FULL_TEXT_POINTER}"));
+                    }
+                    text = text.with_full(line(reply.capped_words(usize::MAX).text));
                 }
-                (text, note)
+                text
             }
         };
-        self.file_own_reply(reply, None, Filing::Model);
-        if let Some(note) = note {
-            self.model_notes.push(mesh_notification(
-                MeshNoteEvent::Message.as_str(),
-                &format!("peer:{}", short(&record.peer_destination)),
-                "mesh",
-                true,
-                note.to_string(),
-            ));
+        if filed {
+            self.file_own_reply(reply, None, Filing::Model);
         }
         self.push_idle(IdleNotify::from_peer(
             Source::Message,
