@@ -135,9 +135,7 @@ pub(crate) enum Undecoded {
 }
 
 impl Store {
-    /// Reads the version alone first, so a document from another layout is refused by its
-    /// version rather than by whatever field that layout added or dropped, then the whole
-    /// document.
+    /// Probes the version, as `VersionProbe` explains, before reading the whole document.
     pub(crate) fn decode_versioned<T: DeserializeOwned>(
         &self,
         bytes: &[u8],

@@ -82,7 +82,7 @@ const MESH_OFF_PATTERN: &str = r"Mesh is off\. Run `\.mesh on` first\.";
 /// What `.mesh people list` says on a node that is on but has heard nobody. The stand-in
 /// rnsd answers no stats read, which the node takes as a LAN with no relay, so the empty
 /// list carries the silent-LAN note.
-const NO_PEERS_PATTERN: &str = r"No one heard yet\.";
+const NO_PEERS_PATTERN: &str = r"No one seen yet\.";
 
 /// Whether `line` is the one line a join prints for your session `session`:
 /// `Joined the mesh as you / <session> (<dest8>); .mesh help shows the commands
@@ -712,8 +712,8 @@ fn repl_with_mesh_enabled_but_no_session_prints_the_mesh_on_refusal_and_stays_of
     assert_eq!(started, 0, "no node was started");
 }
 
-/// Unchanged: `mesh.enabled: false` with a session held never mentions
-/// joining and the mesh is off at the first prompt.
+/// `mesh.enabled: false` with a session held never mentions joining and the mesh is
+/// off at the first prompt.
 #[test]
 fn repl_with_mesh_disabled_never_mentions_joining() {
     let relay = SilentRelay::start();
@@ -1454,7 +1454,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     assert!(row.contains("blocked (session)"), "{row:?}");
     assert!(row.contains("never"), "{row:?}");
     assert!(
-        !peers.contains("No users or sessions heard yet"),
+        !peers.contains("No users or sessions seen yet"),
         "{peers:?}"
     );
 
@@ -1486,7 +1486,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     // row for the hash, nothing binds it to a user, so what trusts it is known only
     // once it is heard or asks to be trusted.
     let standing = format!(
-        "its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
+        "its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
     );
     let expected = format!("Unblocked unnamed / cdcdcdcd; {standing}");
     let out = trust_verb(
@@ -1505,7 +1505,7 @@ fn trust_verbs_at_a_cold_prompt_write_only_what_they_name_and_forget_is_no_alias
     // The verb that line names asks the mesh for the unheard hash first; nothing on the
     // relay answers for it, so it is refused and writes nothing.
     let expected = format!(
-        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
         &dest[..8]
     );
     let out = trust_verb(
@@ -2001,8 +2001,8 @@ fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() 
         "{cancelled:?}"
     );
 
-    // Typed text goes out after the Sending notice; the untrusted peer refuses it and
-    // the question is filed again.
+    // Typed text goes out after the Sending notice; the untrusted, unheard peer refuses
+    // it and the question is filed again.
     session.send(format!(".mesh envoy answer {id}\r")).unwrap();
     wait_for(&mut session, "Your answer:");
     session.send("no\r").unwrap();
@@ -2016,7 +2016,7 @@ fn answer_at_a_cold_prompt_prints_the_question_block_and_prompts_for_the_text() 
     sent.push_str(&strip_escapes(&wait_for(&mut session, SESSION_PROMPT)));
     assert!(
         sent.contains(&format!(
-            "Session {asker} is not trusted for messaging. Trust it first with `.mesh access trust session {asker}`"
+            "Session {asker} is not trusted for messaging and has not been heard on the mesh yet; once it shows in `.mesh people list`, trust it with `.mesh access trust session {asker}`."
         )),
         "{sent:?}"
     );
@@ -2186,10 +2186,9 @@ fn question_blocks_are_bare_under_no_color_and_enter_or_ctrl_c_sends_nothing() {
 /// the text ON THE LINE prints its question block, opens no `Your answer:` prompt, then
 /// `Sending your answer to <user> / <session> (<dest8>) over the mesh...`, one empty
 /// line, and the result (refused: the peer is untrusted). After a typed `.mesh off --yes`
-/// the bare
-/// `.mesh envoy answer <id>` and the one-line form are both refused by the `.mesh on` teaching
-/// line before any block or prompt, nothing is sent, and the store file is
-/// byte-identical afterwards.
+/// the bare `.mesh envoy answer <id>` and the one-line form are both refused by the
+/// `.mesh on` teaching line before any block or prompt, nothing is sent, and the store
+/// file is byte-identical afterwards.
 #[test]
 fn answer_with_text_on_the_line_shows_the_block_then_sends_and_the_mesh_off_gate_precedes_the_prompt()
  {
@@ -2594,7 +2593,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         .unwrap_or_else(|| panic!("{info}"));
     let identity = keys
         .iter()
-        .position(|key| *key == "user hash")
+        .position(|key| *key == "user ID")
         .unwrap_or_else(|| panic!("{info}"));
     assert!(
         reach < identity,
@@ -2603,7 +2602,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     assert_eq!(
         table.value("reach"),
         format!(
-            "via rnsd at 127.0.0.1:{} - rnstatus shows what it reaches",
+            "via the mesh service at 127.0.0.1:{} - rnstatus shows what it reaches",
             relay.port
         ),
         "{info}"
@@ -2619,8 +2618,8 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     );
     assert!(table.value("joined").ends_with(" ago"), "{info}");
     assert_eq!(
-        table.value("last announce"),
-        "never (announce is off)",
+        table.value("last seen"),
+        "never (`announce` is off)",
         "the probe's config has announce: false: {info}"
     );
     assert_eq!(table.value("propagation_nodes"), "none heard yet", "{info}");
@@ -2764,14 +2763,14 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
     let sync = command_text(
         &mut session,
         ".mesh messaging sync",
-        "No LXMF propagation node has announced itself",
+        "No mailbox server has been seen",
         SESSION_PROMPT,
     );
     let lines = transcript_lines(&sync);
     let asking = lines
         .iter()
         .position(|line| {
-            *line == "Asking the nearest propagation node for held messages; Ctrl-C cancels..."
+            *line == "Asking the nearest mailbox server for held messages; Ctrl-C cancels..."
         })
         .unwrap_or_else(|| panic!("no sync progress line: {sync}"));
     assert_eq!(
@@ -2780,7 +2779,7 @@ fn mesh_listings_at_a_cold_prompt_are_one_bordered_table_each_and_a_progress_lin
         "an empty line parts the progress line from the result: {lines:?}"
     );
     assert!(
-        lines[asking + 2].contains("No LXMF propagation node has announced itself"),
+        lines[asking + 2].contains("No mailbox server has been seen"),
         "the result follows the empty line at once: {lines:?}"
     );
 
@@ -2961,7 +2960,7 @@ fn untrust_of_an_instance_under_an_identity_grant_refuses_at_a_cold_prompt_and_b
     // and with the record gone and the peer unheard nothing binds the hash to the user,
     // so the line says the grant covers it once it is heard or asks to be trusted.
     let expected = format!(
-        "Unblocked unnamed / abababab; its user is not known yet; once it is heard or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
+        "Unblocked unnamed / abababab; its user is not known yet; once it is seen or asks to be trusted, trusting every session of that user covers it, otherwise .mesh access trust session {dest} does."
     );
     let out = trust_verb(
         &mut session,
@@ -2979,7 +2978,7 @@ fn untrust_of_an_instance_under_an_identity_grant_refuses_at_a_cold_prompt_and_b
     // The verb that line names asks the mesh for the unheard hash first; nothing answers,
     // so the grant stands and no record is written.
     let expected = format!(
-        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have announced itself yet (after a relay restart nothing can reach it until it does). Check the hash, or wait until it shows in `.mesh people list`.",
+        "Session {} did not answer within 5 s: it may not be running, it may be on a network you have not joined, or it may not have been seen online yet (after a relay restart nothing can reach it until it is). Check the address, or wait until it shows in `.mesh people list`.",
         &dest[..8]
     );
     let out = trust_verb(
@@ -3400,11 +3399,11 @@ fn the_trust_file_header_survives_a_cold_restart_and_the_block_is_read_back() {
     assert!(header.len() >= 5, "{written}");
     assert!(header.iter().all(|line| line.is_ascii()), "{written}");
     for section in [
-        "version:",
-        "identities:",
-        "destinations:",
-        "denied_destinations:",
-        "blocked_identities:",
+        "`version`:",
+        "`identities`:",
+        "`destinations`:",
+        "`denied_destinations`:",
+        "`blocked_identities`:",
     ] {
         assert!(
             header.iter().any(|line| line.contains(section)),
@@ -3586,11 +3585,11 @@ fn seconds_of(text: &str) -> Option<u64> {
 }
 
 /// Cold start with `announce: true` and the node on, through the real binary and a pty:
-/// the bare `.mesh config show` table reads `joined` as an age and `last announce` as the start
+/// the bare `.mesh config show` table reads `joined` as an age and `last seen` as the start
 /// announce's age with the heartbeat's first tick one period (61 minutes) away, so a fresh
 /// node reads `<n>s ago (next in 1h)`; a fresh identity with nothing marked shows no
-/// `earlier user hashes` and no `key changes` row, and no `node` or `selection` row either,
-/// the node facts running in the fixed order from `user hash` to `propagation_nodes`. After a
+/// `earlier user IDs` and no `key changes` row, and no `node` or `selection` row either,
+/// the node facts running in the fixed order from `user ID` to `propagation_nodes`. After a
 /// typed `.mesh off --yes` the same command prints the `mesh: off - .mesh on joins` line
 /// before a table that keeps the configured `rnsd.port` row, ends on `reach` keyed on the
 /// config (the loopback relay reads as the local rnsd), and holds no node fact.
@@ -3617,17 +3616,17 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     let keys = table.keys();
     let identity = keys
         .iter()
-        .position(|key| *key == "user hash")
+        .position(|key| *key == "user ID")
         .unwrap_or_else(|| panic!("{info}"));
     assert_eq!(
         &keys[identity..],
         [
-            "user hash",
-            "session hash",
+            "user ID",
+            "session address",
             "session id",
             "rnsd",
             "joined",
-            "last announce",
+            "last seen",
             "envoy memory",
             "propagation_nodes",
         ],
@@ -3641,7 +3640,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     let joined =
         seconds_of(table.value("joined")).unwrap_or_else(|| panic!("`joined` is an age: {info}"));
     assert!(joined < 3600, "a node that just joined: {info}");
-    let last_announce = table.value("last announce");
+    let last_announce = table.value("last seen");
     let (age, next) = last_announce
         .split_once(" (next in ")
         .and_then(|(age, rest)| Some((age, rest.strip_suffix(')')?)))
@@ -3688,7 +3687,7 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     assert_eq!(
         table_off.value("reach"),
         format!(
-            "via rnsd at 127.0.0.1:{} - rnstatus shows what it reaches",
+            "via the mesh service at 127.0.0.1:{} - rnstatus shows what it reaches",
             relay.port
         ),
         "{info_off}"
@@ -3701,11 +3700,11 @@ fn an_announcing_node_reads_its_start_announce_with_the_first_tick_a_period_away
     assert!(!keys_off.contains(&"rnsd"), "{info_off}");
     for fact in [
         "node",
-        "user hash",
-        "session hash",
+        "user ID",
+        "session address",
         "session id",
         "joined",
-        "last announce",
+        "last seen",
         "envoy memory",
         "propagation_nodes",
         "selection",
@@ -4288,8 +4287,8 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
 
     // `.mesh on` previews the two surfaces on two rows of their own: the card is served
     // to trusted peers, and the brief row follows the mode just set (off here, so it
-    // says no brief is assembled and names the commands that turn it on); the old
-    // single `status card and brief` row is gone.
+    // says no brief is assembled and names the commands that turn it on); no row folds
+    // the two into `status card and brief`.
     const CARD_ROW: &str = "  status card: this session's objective, state, repo and todo, served to trusted sessions on request";
     const BRIEF_ROW: &str = "  brief: none (brief mode is off): your envoy answers other sessions with nothing about this session behind it; sessions that ask still get the status card; .mesh envoy brief auto or .mesh envoy brief manual turns it on";
     let prompt = session_prompt("work");
@@ -4320,8 +4319,8 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
     );
 }
 
-/// Under `command_prefix: slash` every brief confirmation this release reworded names its
-/// next command under the configured sigil: the note confirmation, the mode lines, the
+/// Under `command_prefix: slash` every brief confirmation names its next command under
+/// the configured sigil: the note confirmation, the mode lines, the
 /// off-mode bare brief and the retired-spelling refusal all read `/mesh envoy brief ...` and none
 /// of them keeps a `.mesh` the user cannot type.
 #[test]
@@ -4413,7 +4412,7 @@ impl LocalRnsd {
 fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     let mut rnsd = LocalRnsd::absent();
     let endpoint = rnsd.endpoint();
-    let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
+    let reach = format!("via the mesh service at {endpoint} - rnstatus shows what it reaches");
     let probe = Probe::new("local-only", false, rnsd.port());
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -4446,7 +4445,7 @@ fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
     );
     assert!(
         refused.contains(&format!(
-            "Error: Local rnsd at {endpoint} is not reachable: "
+            "Error: The mesh service at {endpoint} is not reachable: "
         )),
         "{refused:?}"
     );
@@ -4457,7 +4456,7 @@ fn a_node_is_refused_until_rnsd_listens_then_joins_through_it() {
         "the refusal names the refused dial: {refused:?}"
     );
     assert!(
-        refused.contains("start rnsd or fix mesh.rnsd."),
+        refused.contains("start the mesh service (`rnsd`) or fix `mesh.rnsd`."),
         "{refused:?}"
     );
     assert!(!refused.contains("Nothing is listening on"), "{refused:?}");
@@ -4543,7 +4542,7 @@ fn a_cold_start_refuses_a_blank_rnsd_instance_and_port_zero_and_trims_the_instan
         (
             "rnsd-blank-instance-refused",
             "instance: '   '",
-            "mesh.rnsd.instance is blank; name the rnsd instance or leave it unset for the default",
+            "mesh.rnsd.instance is blank; name the mesh service instance or leave it unset for the default",
         ),
         (
             "rnsd-port-zero-refused",
@@ -4701,9 +4700,9 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     let mut rnsd = LocalDaemon::new();
     rnsd.start();
     let endpoint = rnsd.endpoint();
-    let reach = format!("via rnsd at {endpoint} - rnstatus shows what it reaches");
+    let reach = format!("via the mesh service at {endpoint} - rnstatus shows what it reaches");
     const NOTHING_REACHABLE: &str =
-        "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)";
+        "nothing reachable yet (the mesh service is not connected; the `rnsd` row below says why)";
     let probe = Probe::new("local-lifecycle", false, rnsd.port);
     let mut command = probe.command();
     command.args(["--session", "probe"]);
@@ -4735,7 +4734,7 @@ fn the_local_row_reports_rnsd_going_away_and_coming_back_through_the_real_binary
     // rnsd exits, taking its sockets with it: the attached client reports the drop with
     // the one reason a drop has, and the row holds it while the redials are refused.
     rnsd.stop();
-    let lost = format!("{endpoint}  lost, retrying: rnsd closed the socket");
+    let lost = format!("{endpoint}  lost, retrying: the mesh service closed the connection");
     let info = wait_for_local_row(
         &mut session,
         &lost,
@@ -4908,7 +4907,7 @@ fn people_names_at_a_cold_prompt_show_everywhere_and_the_naming_rules_refuse_wha
     // No name: the user reads as their short hash, each session as `<user8> / <dest8>`.
     let info = people_command(&mut session, ".mesh people info a1b2c3d4");
     assert!(info.contains("user: a1b2c3d4 (no name; "), "{info:?}");
-    assert!(info.contains(&format!("user hash: {MAKI_ID}")), "{info:?}");
+    assert!(info.contains(&format!("user ID: {MAKI_ID}")), "{info:?}");
     assert!(
         info.contains(&format!("a1b2c3d4 / 1111aaaa . {MAKI_ONE} . trusted"))
             && info.contains(&format!("a1b2c3d4 / 2222bbbb . {MAKI_TWO} . trusted")),
@@ -5177,7 +5176,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
     ] {
         let out = people_command(&mut mine, line);
         check(
-            out.contains("Error: `Maki` is a user with 2 sessions you have heard:")
+            out.contains("Error: `Maki` is a user with 2 sessions you have seen:")
                 && out.contains(&format!("`Maki/{one}`"))
                 && out.contains(&format!("`Maki/{two}`")),
             "a named user with two heard sessions is refused listing both paths",
@@ -5207,7 +5206,7 @@ fn people_addressing_against_heard_sessions_refuses_a_user_with_two_and_reaches_
     ] {
         let out = people_command(&mut mine, &line);
         check(
-            out.contains("who: Maki / laptop") && out.contains(&format!("session hash: {one}")),
+            out.contains("who: Maki / laptop") && out.contains(&format!("session address: {one}")),
             &format!("{line} reaches the named session"),
             &out,
         );
@@ -5293,7 +5292,7 @@ fn the_binary_reads_its_rnsd_config_from_the_harness_dir() {
     );
     probe.wait_for_marker("MESH_STARTED");
     let expected = format!(
-        "no rnsd config directory at {}",
+        "no mesh service config directory at {}",
         probe.rnsd_config_dir().display()
     );
     let deadline = Instant::now() + Duration::from_secs(20);
@@ -5376,14 +5375,14 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     let out = people_command(&mut session, ".mesh people info sam");
     check(
         out.contains("user: sam (the name you gave)")
-            && out.contains(&format!("user hash: {SAM_OWN_ID}")),
+            && out.contains(&format!("user ID: {SAM_OWN_ID}")),
         "the owner's name addresses the owner-named user",
         &out,
     );
     // The card user's colliding `sam` is not shown: it reads as its short hash.
     let out = people_command(&mut session, &format!(".mesh people info {card8}"));
     check(
-        out.contains(&format!("user hash: {SAM_CARD_ID}"))
+        out.contains(&format!("user ID: {SAM_CARD_ID}"))
             && !out.contains("user: sam")
             && out.contains(&format!("{card8} / den")),
         "a colliding advertised user name is dropped; its session reads <hash8> / den",
@@ -5393,7 +5392,7 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     // session's info asks the mesh for it, naming its short hash).
     let out = people_command(&mut session, ".mesh people info den");
     check(
-        out.contains("Asking the mesh for 5555eeee"),
+        out.contains("Looking for 5555eeee"),
         "an advertised session name of a user whose name is hidden still addresses it",
         &out,
     );
@@ -5409,7 +5408,7 @@ fn a_colliding_advertised_name_is_dropped_and_hash_prefixes_must_be_unique() {
     );
     let out = people_command(&mut session, ".mesh people info 4444dddd0");
     check(
-        !out.contains("matches 2 known sessions") && out.contains("Asking the mesh for 4444dddd"),
+        !out.contains("matches 2 known sessions") && out.contains("Looking for 4444dddd"),
         "a unique 9-char prefix resolves to its session",
         &out,
     );
@@ -5839,7 +5838,7 @@ fn access_help_opens_with_the_guide_and_the_retired_access_spellings_are_refused
     );
     let out = people_command(&mut session, ".mesh access revoke --stale");
     check(
-        out.contains("No trusted session has gone unheard for 30d; nothing to drop."),
+        out.contains("No trusted session has gone unseen for 30d; nothing to drop."),
         "`revoke --stale` with nothing stale",
         &out,
     );
@@ -6319,7 +6318,7 @@ fn a_peer_that_restarts_is_named_from_its_new_card_with_nothing_typed() {
 
 /// Result lines speak of users and sessions: the refusal a session-less `.mesh on`
 /// prints and the line a set objective prints say neither "this node" nor
-/// "destination" nor "instance"; only a group help's "Under the hood" paragraph does.
+/// "destination" nor "instance".
 #[test]
 fn result_lines_at_a_cold_prompt_say_session_not_this_node_or_destination() {
     const BANNED: [&str; 5] = ["this node", "identity", "destination", "instance", "knock"];
@@ -6367,7 +6366,7 @@ fn result_lines_at_a_cold_prompt_say_session_not_this_node_or_destination() {
     assert!(failures.is_empty(), "{}", failures.join("\n"));
 }
 
-/// The words only a group's one "Under the hood" paragraph may say.
+/// The words no help says, its "Under the hood" paragraphs included.
 const HELP_BANNED_WORDS: [&str; 5] = ["this node", "identity", "destination", "instance", "knock"];
 
 /// The groups and the verbs each lists, as the Mesh-Commands wiki table names them.
@@ -6467,27 +6466,12 @@ fn command_word(cell: &str, group: &str) -> String {
         .to_string()
 }
 
-/// `text` with its "Under the hood" paragraph (the line naming it through the next
-/// blank line) cut out, and how many such paragraphs it held.
-fn without_under_the_hood(text: &str) -> (String, usize) {
-    let mut kept = String::new();
-    let mut paragraphs = 0;
-    let mut inside = false;
-    for line in transcript_lines(text) {
-        if line.to_ascii_lowercase().contains("under the hood") {
-            paragraphs += 1;
-            inside = true;
-            continue;
-        }
-        if inside && line.trim().is_empty() {
-            inside = false;
-        }
-        if !inside {
-            kept.push_str(line);
-            kept.push('\n');
-        }
-    }
-    (kept, paragraphs)
+/// How many "Under the hood" paragraphs `text` holds.
+fn under_the_hood_paragraphs(text: &str) -> usize {
+    transcript_lines(text)
+        .iter()
+        .filter(|line| line.to_ascii_lowercase().contains("under the hood"))
+        .count()
 }
 
 /// The banned words `text` says, ignoring `allowed` (a verb's own name).
@@ -6500,8 +6484,8 @@ fn banned_words_in(text: &str, allowed: &str) -> Vec<&'static str> {
 }
 
 /// `.mesh help` at a cold prompt is a table of the groups, one line each,
-/// and a short table of the concepts (users, sessions, envoys, trust, the propagation
-/// node as where messages wait while a session is away), in user and session words.
+/// and a short table of the concepts (users, sessions, envoys, trust, the mailbox
+/// server as where messages wait while a session is away), in user and session words.
 #[test]
 fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
     let relay = SilentRelay::start();
@@ -6535,23 +6519,22 @@ fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
         }
     }
     let lower = out.to_ascii_lowercase();
-    for concept in ["user", "session", "envoy", "trust", "propagation node"] {
+    for concept in ["user", "session", "envoy", "trust", "mailbox server"] {
         if !lower.contains(concept) {
             failures.push(format!("the concepts do not mention {concept:?}"));
         }
     }
-    let propagation = rows
+    let mailbox = rows
         .iter()
         .map(|row| row.join(" ").to_ascii_lowercase())
-        .find(|row| row.contains("propagation node"));
-    match propagation {
+        .find(|row| row.contains("mailbox server"));
+    match mailbox {
         Some(row) if row.contains("wait") => {}
         other => failures.push(format!(
-            "the propagation node row says where messages wait: {other:?}"
+            "the mailbox server row says where messages wait: {other:?}"
         )),
     }
-    let (plain, _) = without_under_the_hood(&out);
-    let banned = banned_words_in(&plain, "rotate-identity");
+    let banned = banned_words_in(&out, "rotate-identity");
     if !banned.is_empty() {
         failures.push(format!("`.mesh help` says {banned:?}"));
     }
@@ -6563,8 +6546,8 @@ fn mesh_help_at_a_cold_prompt_is_a_group_table_and_a_concepts_table() {
 
 /// `.mesh <group>`, `.mesh <group> help`, `.mesh <group> --help` and
 /// `.mesh help <group>` print the same thing: the group's commands as a table, its
-/// concepts, and exactly one "Under the hood" paragraph, the only place the protocol
-/// words appear; `people help` carries the people-list states.
+/// concepts, and exactly one "Under the hood" paragraph, all in user and session
+/// words; `people help` carries the people-list states.
 #[test]
 fn every_group_help_is_one_table_of_its_commands_with_one_under_the_hood_paragraph() {
     let relay = SilentRelay::start();
@@ -6604,17 +6587,15 @@ fn every_group_help_is_one_table_of_its_commands_with_one_under_the_hood_paragra
                 failures.push(format!("`.mesh {group}` lists no {verb} row:\n{base}"));
             }
         }
-        let (plain, paragraphs) = without_under_the_hood(base);
+        let paragraphs = under_the_hood_paragraphs(base);
         if paragraphs != 1 {
             failures.push(format!(
                 "`.mesh {group}` has {paragraphs} Under the hood paragraph(s):\n{base}"
             ));
         }
-        let banned = banned_words_in(&plain, "rotate-identity");
+        let banned = banned_words_in(base, "rotate-identity");
         if !banned.is_empty() {
-            failures.push(format!(
-                "`.mesh {group}` says {banned:?} outside Under the hood:\n{plain}"
-            ));
+            failures.push(format!("`.mesh {group}` says {banned:?}:\n{base}"));
         }
         if group == "people" {
             for state in ["trusted", "known", "blocked (session)", "blocked (user)"] {
@@ -6729,8 +6710,8 @@ fn verb_help_is_usage_and_two_or_three_sentences_and_the_brief_help_says_what_it
     assert!(failures.is_empty(), "{}", failures.join("\n\n"));
 }
 
-/// A typed `.mesh on` keeps the privacy preview and its warnings but ends
-/// with the one joined line in place of the old summary block.
+/// A typed `.mesh on` keeps the privacy preview and its warnings, and after them prints
+/// only the one joined line.
 #[test]
 fn a_typed_mesh_on_ends_its_preview_with_the_one_joined_line_and_no_summary_block() {
     let relay = SilentRelay::start();

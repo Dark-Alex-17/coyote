@@ -68,7 +68,6 @@ impl PeerDecline {
         self
     }
 
-    /// Whether the peer refused or stayed silent.
     pub(crate) fn kind(&self) -> DeclineKind {
         self.kind
     }

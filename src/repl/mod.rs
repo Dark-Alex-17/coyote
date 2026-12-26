@@ -293,7 +293,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".mesh people",
-            "See the users and sessions you have heard from, and what one session is doing",
+            "See the users and sessions you have seen on the mesh, and what one session is doing",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -318,7 +318,7 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 84]> = LazyLock::new(|| {
         ),
         ReplCommand::new(
             ".mesh config",
-            "Show your mesh settings and replace your mesh key",
+            "Show your mesh settings and replace your user ID",
             AssertState::pass(),
         ),
         ReplCommand::new(

@@ -199,8 +199,7 @@ pub(crate) enum Part {
 /// consumer may show or store any field as it is. Serde serves two readers: the pending
 /// store, where a reply waits on disk inside a `PendingRecord` (a layout change bumps
 /// `PENDING_RECORD_VERSION`), and `EnvelopePayload::Peer`, whose JSON `agent__check_inbox`
-/// hands the model. Neither is the mesh wire. Like every on-disk shape it rejects unknown
-/// fields.
+/// hands the model. Neither is the mesh wire.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct PeerMessage {

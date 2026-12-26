@@ -405,10 +405,10 @@ fn a_tui_broadcast_asks_in_a_dialog_unless_yes_follows_the_quoted_text() {
     wait_for_marker(&mut pty, &dir, "MESH_STARTED");
     pty.read_until_quiet(SETTLE_QUIET, Duration::from_secs(1));
     let command = "/mesh messaging broadcast \"hi\"";
-    let sent_nothing = "No trusted session has a known path right now";
+    let sent_nothing = "No trusted session is reachable right now";
     let dialog = [
         "Send the bulletin?",
-        "every session you trust that has a known path",
+        "every session you trust that is reachable",
         "y = yes",
     ];
     let assert_closed = |frame: &str, what: &str| {
@@ -727,7 +727,7 @@ fn during_a_turn_a_bulletin_asks_over_the_turn_and_answers_before_it_ends() {
     let command = "/mesh messaging broadcast \"hi\"";
     let dialog = [
         "Send the bulletin?",
-        "every session you trust that has a known path",
+        "every session you trust that is reachable",
         "y = yes",
     ];
     let assert_turn_runs = |pty: &mut Pty, what: &str| {
@@ -743,7 +743,7 @@ fn during_a_turn_a_bulletin_asks_over_the_turn_and_answers_before_it_ends() {
         (b"n", "Nothing was sent.", "the declined bulletin"),
         (
             b"y",
-            "No trusted session has a known path right now",
+            "No trusted session is reachable right now",
             "the confirmed bulletin",
         ),
     ] {

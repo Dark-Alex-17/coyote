@@ -1003,7 +1003,7 @@ mod shipped_kits {
     use super::tests::{TempRoot, kit_dir};
     use super::*;
     use crate::sandbox::mcp_credentials::{
-        CredentialSource, CredentialSpec, render_mixin_yaml, secret_service_id,
+        CredentialSource, CredentialSpec, MixinExtras, render_mixin_yaml, secret_service_id,
     };
     use crate::sandbox::mixins::DiscoveredKit;
     use crate::sandbox::preflight;
@@ -1440,7 +1440,7 @@ mod shipped_kits {
             custom_allow_entries: vec![],
             servers: vec!["s".to_string()],
         };
-        let yaml = render_mixin_yaml(&[spec], &[]).unwrap();
+        let yaml = render_mixin_yaml(&[spec], &[], &MixinExtras::default()).unwrap();
         let generated = load(&kit_dir(root.path(), MCP_MIXIN_NAME, &yaml)).unwrap();
         let secret_names =
             BTreeMap::from([(secret_service_id(secret_name), secret_name.to_string())]);

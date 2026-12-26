@@ -322,10 +322,6 @@ fn interface_lines(config: &str) -> Vec<String> {
         .collect()
 }
 
-// ---------------------------------------------------------------------------
-// Hermetic: the script under a throwaway HOME with stand-in rnsd/setsid.
-// ---------------------------------------------------------------------------
-
 /// First start renders the template: the `[logging]` section rnsd needs for `-vv`, the
 /// loopback listener with `ingress_control = No`, transport on, no opt-in stanza, no
 /// marker line, no unexpanded placeholder, the shared-instance keys Coyote attaches
@@ -1327,9 +1323,8 @@ fn a_crlf_template_renders_byte_identically_to_the_lf_one_with_every_stanza() {
 /// rnsd) neither kills the wrapper nor leaks to the main command: the main command runs
 /// to its own end, its status is the script's, and rnsd is still TERMed afterwards.
 ///
-/// The parent's few builtins between the `&` and the old trap site always beat the
-/// child's exec chain, so this checks that the trap is armed by then rather than the
-/// order of the two lines: it fails only when the trap is missing altogether.
+/// The parent's few builtins after the `&` always beat the child's exec chain, so this
+/// fails only when the trap is missing altogether, not when it is armed a line late.
 /// The main command ends once the stub reports ready, so the TERM that follows reaches
 /// a stub that can record it.
 #[test]

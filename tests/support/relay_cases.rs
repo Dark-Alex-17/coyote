@@ -100,14 +100,14 @@ pub const SERVES_COYOTE: &str = "[reticulum]\nenable_transport = True\n\n[interf
 pub const STALE_CONFIG: &str = "[reticulum]\n  enable_transport = no\n  share_instance = Yes\n\n[logging]\n  loglevel = 4\n\n[interfaces]\n  [[Default Interface]]\n    type = AutoInterface\n    enabled = Yes\n\n  [[RNS Testnet Dublin]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = dublin.connect.reticulum.network\n    target_port = 4965\n\n  [[Routable]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 203.0.113.7\n    target_port = 4242\n\n  [[Past RFC1918]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 172.32.0.5\n    target_port = 4242\n\n  [[Switched Off]]\n    type = TCPClientInterface\n    enabled = no\n    target_host = 198.51.100.1\n    target_port = 4242\n\n  [[Never Switched On]]\n    type = TCPClientInterface\n    target_host = 198.51.100.2\n    target_port = 4242\n\n  [[Home]]\n    type = TCPClientInterface\n    interface_enabled = True\n    target_host = 192.168.1.20\n    target_port = 4242\n\n  [[Office]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 10.1.2.3\n    target_port = 4242\n\n  [[Docker]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 172.20.0.5\n    target_port = 4242\n\n  [[Here]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = localhost\n    target_port = 4242\n\n  [[Loopback]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 127.0.0.1\n    target_port = 4243\n\n  [[Carrier NAT]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 100.64.0.1\n    target_port = 4242\n\n  [[Carrier NAT Top]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 100.127.255.254\n    target_port = 4242\n\n  [[IPv4 Link Local]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = 169.254.10.20\n    target_port = 4242\n\n  [[IPv6 ULA]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = fd00:1234::5\n    target_port = 4242\n\n  [[IPv6 Link Local]]\n    type = TCPClientInterface\n    enabled = yes\n    target_host = fe80::1\n    target_port = 4242\n";
 
 /// The note a run prints for the three public hosts `STALE_CONFIG` dials.
-pub const PUBLIC_DIALS_NOTE: &str = "Note: this config also dials 3 public Reticulum nodes; your announces reach them, with mesh.display_name when it is set.";
+pub const PUBLIC_DIALS_NOTE: &str = "Note: this config also connects to 3 public relays; they see your sessions online, with mesh.display_name when it is set.";
 
 /// The line a `--relay` run ends with, pointing at the config key that pins a team's
 /// optional propagation node.
-pub const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] A propagation node is optional. If your team uses one (any lxmd or public store-and-forward node), add its destination hash (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the propagation nodes heard, with their hashes.\n";
+pub const PROPAGATION_NODE_POINTER: &str = "[coyote-mesh] A mailbox server is optional. If your team uses one, add its session address (not the relay host:port) to mesh.propagation_nodes in config.yaml; .mesh config show lists the mailbox servers seen, with their addresses.\n";
 
 /// The line a macOS run prints after bootstrapping the agent.
-pub const FIREWALL_POINTER: &str = "If macOS asks whether Python may accept incoming connections, allow it, or the LAN interface stays silent (AutoInterface: 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected.";
+pub const FIREWALL_POINTER: &str = "If macOS asks whether Python may accept incoming connections, allow it, or sessions on the local network cannot find each other (the mesh service logs 'No multicast echoes received'); System Settings > Network > Firewall > Options. Nodes using only the loopback relay are unaffected.";
 
 /// A `launchctl` that behaves like launchd: `print` answers 0 while the agent is loaded,
 /// `bootstrap` fails with an I/O error while it is, and `bootout` only starts an unload
@@ -160,12 +160,12 @@ const LAUNCHCTL_NEVER_UNLOADS: &str =
 const STALE_HEAD: &str = "[reticulum]\n  enable_transport = no\n  share_instance = Yes\n\n[logging]\n  loglevel = 4\n\n[interfaces]\n";
 
 const NO_LISTENER: &str = concat!(
-    "Your Reticulum config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
+    "Your mesh service config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242,",
     would_not_serve_tail!()
 );
 
 const TRANSPORT_OFF: &str = concat!(
-    "Your Reticulum config at {config} has enable_transport off,",
+    "Your mesh service config at {config} has enable_transport off,",
     would_not_serve_tail!()
 );
 
@@ -638,7 +638,7 @@ const STALE_CONFIG_ROW: RelayCase = RelayCase {
     flags_ps1: NOT_ON_WINDOWS,
     exit: 2,
     stderr_equals: Some(concat!(
-        "[coyote-mesh] Error: Your Reticulum config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off,",
+        "[coyote-mesh] Error: Your mesh service config at {config} has no [[Coyote Sessions]] stanza on 127.0.0.1:4242 and enable_transport is off,",
         would_not_serve_tail!(),
         "\n"
     )),
@@ -649,8 +649,8 @@ const STALE_CONFIG_ROW: RelayCase = RelayCase {
     ],
     stdout_counts: &[(PUBLIC_DIALS_NOTE, 1)],
     stdout_absent: &[
-        "Waiting for rnsd",
-        "rnsd did not open",
+        "Waiting for the mesh service",
+        "the mesh service did not open",
         "does not name the config file",
         "does not set enable_transport",
         "Would write",
@@ -668,7 +668,7 @@ const ONE_GAP_ROW: RelayCase = RelayCase {
     flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
     exit: 2,
     stderr_absent: &[" and enable_transport is off"],
-    stdout_absent: &["Note: this config also dials"],
+    stdout_absent: &["Note: this config also connects to"],
     unchanged_files: &[".reticulum/config"],
     ..BLANK
 };
@@ -944,7 +944,7 @@ pub const CASES: &[RelayCase] = &[
             "ingress_control = No",
             "Service: skipped (--no-service)",
             "Firewall:",
-            "Matching coyote config: nothing to add; Coyote attaches to this rnsd's shared instance by default (set mesh.rnsd only for a non-default instance or port).",
+            "Matching coyote config: nothing to add; Coyote uses this mesh service by default (set mesh.rnsd only for a non-default mesh service or port).",
             ".mesh on",
         ],
         stdout_absent: &["[[Team Relay]]"],
@@ -1198,7 +1198,7 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
         stdout_substrings: &[
-            "Note: this config also dials 1 public Reticulum node; your announces reach them, with mesh.display_name when it is set.",
+            "Note: this config also connects to 1 public relay; they see your sessions online, with mesh.display_name when it is set.",
         ],
         ..BLANK
     },
@@ -1209,7 +1209,7 @@ pub const CASES: &[RelayCase] = &[
         seed_config: Some(SERVES),
         flags_sh: &["--no-service"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
-        stdout_absent: &["Note: this config also dials"],
+        stdout_absent: &["Note: this config also connects to"],
         ..BLANK
     },
     RelayCase {
@@ -1347,7 +1347,7 @@ pub const CASES: &[RelayCase] = &[
         seed_rnsd: true,
         flags_sh: &["--no-service"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
-        stdout_substrings: &["rnsd already installed", "Wrote {config}"],
+        stdout_substrings: &["Mesh service already installed", "Wrote {config}"],
         stdout_absent: &["Installing"],
         ..BLANK
     },
@@ -1595,7 +1595,7 @@ pub const CASES: &[RelayCase] = &[
         stderr_substrings: &[
             "launchd did not unload com.coyote.rnsd within 5 s; run: launchctl bootout gui/{uid}/com.coyote.rnsd, wait a moment, then launchctl bootstrap gui/{uid} \"{home}/Library/LaunchAgents/com.coyote.rnsd.plist\"",
         ],
-        stdout_substrings: &["Restarting the rnsd agent so the new plist takes effect"],
+        stdout_substrings: &["Restarting the mesh service agent so the new plist takes effect"],
         stdout_absent: &["Bootstrapped"],
         ..BLANK
     },
@@ -1614,11 +1614,11 @@ pub const CASES: &[RelayCase] = &[
         flags_ps1: NOT_ON_WINDOWS,
         exit: 3,
         stderr_substrings: &[
-            "launchctl bootstrap failed and the rnsd agent is not loaded; run: launchctl bootstrap gui/{uid} \"{home}/Library/LaunchAgents/com.coyote.rnsd.plist\"",
+            "launchctl bootstrap failed and the mesh service agent is not loaded; run: launchctl bootstrap gui/{uid} \"{home}/Library/LaunchAgents/com.coyote.rnsd.plist\"",
         ],
         stderr_absent: &["did not unload"],
-        stdout_substrings: &["Restarting the rnsd agent so the new plist takes effect"],
-        stdout_absent: &["Bootstrapped", "rnsd is listening"],
+        stdout_substrings: &["Restarting the mesh service agent so the new plist takes effect"],
+        stdout_absent: &["Bootstrapped", "The mesh service is listening"],
         absent_paths: &["launchd.loaded"],
         ..BLANK
     },
@@ -1689,7 +1689,7 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service"],
         flags_ps1: Ps1Flags::Mapped(&["-NoService"]),
         stdout_substrings: &[
-            "Config dir: rnsd reads {home}/.config/reticulum because it already holds a config",
+            "Config dir: the mesh service reads {home}/.config/reticulum because it already holds a config",
             "{config} already exists, not touched",
             "[[Coyote Sessions]]",
             "[[Coyote Local]]",
@@ -1739,12 +1739,12 @@ pub const CASES: &[RelayCase] = &[
         env: &[("COYOTE_MESH_ETC_RETICULUM", "{home}/etc-reticulum")],
         flags_ps1: NOT_ON_WINDOWS,
         stdout_substrings: &[
-            "Config dir: rnsd reads {home}/etc-reticulum because it holds a config",
+            "Config dir: the mesh service reads {home}/etc-reticulum because it holds a config",
             "{config} already exists, not touched",
-            "Service: skipped; rnsd reads the system config",
+            "Service: skipped; the mesh service reads the system config",
             "Next: start coyote",
         ],
-        stdout_absent: &["Waiting for rnsd", "Wrote"],
+        stdout_absent: &["Waiting for the mesh service", "Wrote"],
         absent_paths: &[".config/systemd", ".reticulum"],
         unchanged_files: &["etc-reticulum/config"],
         ..BLANK
@@ -1803,8 +1803,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[VENV_DRY_RUN],
         flags_sh: VENV_INSTALL,
         stdout_substrings: &[
-            "rnsd ready:",
-            "(rnsd 9.9.9)",
+            "Mesh service ready:",
+            "rnsd 9.9.9 at",
             "Note: {bin_dir} is not in PATH",
             "export PATH=\"{bin_dir}:$PATH\"",
         ],
@@ -1814,7 +1814,7 @@ pub const CASES: &[RelayCase] = &[
         name: "venv-again",
         before: &[VENV_DRY_RUN, VENV_INSTALL],
         flags_sh: NO_SERVICE,
-        stdout_substrings: &["rnsd already installed"],
+        stdout_substrings: &["Mesh service already installed"],
         unchanged_files: &["bin/rnsd"],
         ..VENV_ROW
     },
@@ -1828,7 +1828,7 @@ pub const CASES: &[RelayCase] = &[
         name: "pipx",
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
-        stdout_substrings: &["'pipx ensurepath'", "rnsd ready:"],
+        stdout_substrings: &["'pipx ensurepath'", "Mesh service ready:"],
         absent_paths: RC_FILES,
         ..PIPX_ROW
     },
@@ -1858,7 +1858,7 @@ pub const CASES: &[RelayCase] = &[
             "journalctl --user -u coyote-rnsd",
             "Firewall:",
         ],
-        stdout_absent: &["Waiting for rnsd"],
+        stdout_absent: &["Waiting for the mesh service"],
         ..NO_BUS_ROW
     },
     RelayCase {
@@ -1895,7 +1895,7 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         stdout_substrings: &[
             "Linked {bin_dir}/rnsd -> {tools}/rnsd",
-            "Firewall: AutoInterface listens for LAN peers",
+            "Firewall: the mesh service listens for sessions on the local network",
         ],
         stdout_absent: &["Installing"],
         ..RNSD_ON_PATH_ROW
@@ -1920,7 +1920,7 @@ pub const CASES: &[RelayCase] = &[
             ..SERVES
         }),
         before: &[NO_SERVICE],
-        stdout_substrings: &["Firewall: AutoInterface listens for LAN peers"],
+        stdout_substrings: &["Firewall: the mesh service listens for sessions"],
         unchanged_files: &[".reticulum/config"],
         ..RNSD_ON_PATH_ROW
     },
@@ -1981,7 +1981,7 @@ pub const CASES: &[RelayCase] = &[
             "systemctl --user restart coyote-rnsd failed and the service may be stopped; check: systemctl --user status coyote-rnsd, then run: systemctl --user restart coyote-rnsd",
         ],
         stdout_substrings: &["Restarting coyote-rnsd so the new unit takes effect..."],
-        stdout_absent: &["rnsd is listening", "Enabled and started"],
+        stdout_absent: &["The mesh service is listening", "Enabled and started"],
         ..STALE_UNIT_ROW
     },
     RelayCase {
@@ -2001,7 +2001,7 @@ pub const CASES: &[RelayCase] = &[
             "Bootstrapped com.coyote.rnsd",
             FIREWALL_POINTER,
         ],
-        stdout_absent: &["Restarting the rnsd agent", "Would "],
+        stdout_absent: &["Restarting the mesh service agent", "Would "],
         stderr_absent: &["Bootstrap failed"],
         ..BLANK
     },
@@ -2026,7 +2026,7 @@ pub const CASES: &[RelayCase] = &[
         flags_ps1: NOT_ON_WINDOWS,
         readiness_may_time_out: true,
         stdout_substrings: &[
-            "Restarting the rnsd agent so the new plist takes effect (launchctl bootout, then bootstrap)...",
+            "Restarting the mesh service agent so the new plist takes effect (launchctl bootout, then bootstrap)...",
             "Bootstrapped com.coyote.rnsd",
         ],
         stderr_substrings: &["Boot-out failed: 36: Operation now in progress"],
@@ -2056,7 +2056,7 @@ pub const CASES: &[RelayCase] = &[
             "Would wait for launchd to unload",
             "Would run: launchctl bootstrap",
             "Would write {home}/Library/LaunchAgents/com.coyote.rnsd.plist",
-            "Restarting the rnsd agent",
+            "Restarting the mesh service agent",
         ],
         unchanged_files: &[PLIST],
         entries: Entries::Unchanged,
@@ -2077,7 +2077,7 @@ pub const CASES: &[RelayCase] = &[
         env: READY_WITHIN_1S,
         readiness_may_time_out: true,
         stdout_substrings: &[
-            "Restarting the rnsd agent so the new plist takes effect",
+            "Restarting the mesh service agent so the new plist takes effect",
             "Bootstrapped com.coyote.rnsd",
         ],
         stderr_absent: &["Bootstrap failed"],
@@ -2102,7 +2102,7 @@ pub const CASES: &[RelayCase] = &[
         name: "uv-upgrade-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: upgrade rnsd 1.3.5 -> 1.6.2 via uv tool install --force --python 3.12 \"rns==1.6.2\"",
+            "Install: upgrade the mesh service 1.3.5 -> 1.6.2 via uv tool install --force --python 3.12 \"rns==1.6.2\"",
         ],
         ..UV_OWNED
     },
@@ -2111,8 +2111,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Upgrading rnsd 1.3.5 -> 1.6.2 with uv",
-            "rnsd ready: {bin_dir}/rnsd (rnsd 1.6.2)",
+            "Upgrading the mesh service 1.3.5 -> 1.6.2 with uv",
+            "Mesh service ready: rnsd 1.6.2 at {bin_dir}/rnsd",
         ],
         stdout_absent: &["WARNING"],
         ..UV_OWNED
@@ -2122,9 +2122,9 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--keep-rnsd"],
         stderr_empty: true,
         stdout_substrings: &[
-            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
-            "rnsd ready:",
-            "(rnsd 1.3.5)",
+            "Install: reuse {home}/.local/bin/rnsd (already works; mesh service 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
+            "Mesh service ready:",
+            "rnsd 1.3.5 at",
         ],
         ..UV_OWNED
     },
@@ -2132,7 +2132,7 @@ pub const CASES: &[RelayCase] = &[
         name: "pipx-upgrade-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: upgrade rnsd 1.3.5 -> 1.6.2 via pipx install --force \"rns==1.6.2\"",
+            "Install: upgrade the mesh service 1.3.5 -> 1.6.2 via pipx install --force \"rns==1.6.2\"",
         ],
         ..PIPX_OWNED
     },
@@ -2141,8 +2141,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Upgrading rnsd 1.3.5 -> 1.6.2 with pipx",
-            "rnsd ready: {bin_dir}/rnsd (rnsd 1.6.2)",
+            "Upgrading the mesh service 1.3.5 -> 1.6.2 with pipx",
+            "Mesh service ready: rnsd 1.6.2 at {bin_dir}/rnsd",
         ],
         stdout_absent: &["WARNING"],
         ..PIPX_OWNED
@@ -2152,9 +2152,9 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--keep-rnsd"],
         stderr_empty: true,
         stdout_substrings: &[
-            "Install: reuse {home}/.local/bin/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
-            "rnsd ready:",
-            "(rnsd 1.3.5)",
+            "Install: reuse {home}/.local/bin/rnsd (already works; mesh service 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
+            "Mesh service ready:",
+            "rnsd 1.3.5 at",
         ],
         ..PIPX_OWNED
     },
@@ -2162,7 +2162,7 @@ pub const CASES: &[RelayCase] = &[
         name: "venv-upgrade-dry",
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: upgrade rnsd 1.3.5 -> 1.6.2 via \"{home}/.config/coyote/mesh/rns-venv/bin/python\" -m pip install --quiet \"rns==1.6.2\"",
+            "Install: upgrade the mesh service 1.3.5 -> 1.6.2 via \"{home}/.config/coyote/mesh/rns-venv/bin/python\" -m pip install --quiet \"rns==1.6.2\"",
         ],
         ..VENV_OWNED
     },
@@ -2171,8 +2171,8 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE_DRY_RUN],
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Upgrading rnsd 1.3.5 -> 1.6.2 with venv",
-            "rnsd ready: {bin_dir}/rnsd (rnsd 1.6.2)",
+            "Upgrading the mesh service 1.3.5 -> 1.6.2 with venv",
+            "Mesh service ready: rnsd 1.6.2 at {bin_dir}/rnsd",
         ],
         stdout_absent: &["WARNING"],
         ..VENV_OWNED
@@ -2182,9 +2182,9 @@ pub const CASES: &[RelayCase] = &[
         flags_sh: &["--no-service", "--keep-rnsd"],
         stderr_empty: true,
         stdout_substrings: &[
-            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
-            "rnsd ready:",
-            "(rnsd 1.3.5)",
+            "Install: reuse {bin_dir}/rnsd (already works; mesh service 1.3.5 kept by --keep-rnsd, the pin is 1.6.2)",
+            "Mesh service ready:",
+            "rnsd 1.3.5 at",
         ],
         ..VENV_OWNED
     },
@@ -2205,8 +2205,8 @@ pub const CASES: &[RelayCase] = &[
         },
         flags_sh: NO_SERVICE,
         stdout_substrings: &[
-            "Install: reuse {tools}/rnsd (already works; rnsd 1.3.5 is older than the pin 1.6.2 and its installer is unknown; upgrade it yourself or pass --keep-rnsd)",
-            "WARNING: rnsd 1.3.5 at {tools}/rnsd is older than the pinned 1.6.2 and this script cannot tell what installed it",
+            "Install: reuse {tools}/rnsd (already works; mesh service 1.3.5 is older than the pin 1.6.2 and its installer is unknown; upgrade it yourself or pass --keep-rnsd)",
+            "WARNING: the mesh service 1.3.5 at {tools}/rnsd is older than the pinned 1.6.2 and this script cannot tell what installed it",
             "uv tool install --force --python 3.12 \"rns==1.6.2\" or pipx install --force \"rns==1.6.2\"",
             "or pass --keep-rnsd",
         ],
@@ -2221,7 +2221,7 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE],
         flags_sh: NO_SERVICE,
         stdout_counts: &[(
-            "WARNING: rnsd 1.7.0 is newer than the version this script was tested with (1.6.2); continuing",
+            "WARNING: the mesh service 1.7.0 is newer than the version this script was tested with (1.6.2); continuing",
             1,
         )],
         stdout_absent: &["Upgrading"],
@@ -2236,7 +2236,7 @@ pub const CASES: &[RelayCase] = &[
         before: &[NO_SERVICE],
         flags_sh: NO_SERVICE_DRY_RUN,
         stdout_substrings: &[
-            "Install: reuse {bin_dir}/rnsd (already works; rnsd 1.7.0 is newer than the version this script was tested with, 1.6.2)",
+            "Install: reuse {bin_dir}/rnsd (already works; mesh service 1.7.0 is newer than the version this script was tested with, 1.6.2)",
         ],
         stdout_absent: &["WARNING"],
         ..UNKNOWN_OWNER_ROW

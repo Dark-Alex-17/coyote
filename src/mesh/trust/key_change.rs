@@ -577,7 +577,7 @@ mod key_change_prefix_tests {
         };
         assert_eq!(
             line(KeyChangeOutcome::Served),
-            "warning: session cdcdcdcd / abababab was heard under the key of user \
+            "warning: session cdcdcdcd / abababab was seen under the key of user \
              cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd, whom you trust for every session, and is now \
              presented under the key of user efefefefefefefefefefefefefefefef, also trusted for \
              every session, and is served while it asks because collision_protection is off; no \
@@ -587,7 +587,7 @@ mod key_change_prefix_tests {
         );
         assert_eq!(
             line(KeyChangeOutcome::Refused),
-            "error: session cdcdcdcd / abababab was heard under the key of user \
+            "error: session cdcdcdcd / abababab was seen under the key of user \
              cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd, whom you trust for every session, and is now \
              presented under the key of user efefefefefefefefefefefefefefefef, which is refused \
              when it asks; no record carries the session, so nothing is marked. Confirm with the \
@@ -639,7 +639,7 @@ mod key_change_prefix_tests {
 }
 
 /// Both presence-collision lines: the session's old key.
-pub(crate) const PRESENCE_HEARD_UNDER: &str = "was heard under the key of user";
+pub(crate) const PRESENCE_HEARD_UNDER: &str = "was seen under the key of user";
 /// Both presence-collision lines: the key the session now presents.
 pub(crate) const PRESENCE_NOW_PRESENTED: &str = "is now presented under the key of user";
 /// Both presence-collision lines: why no record changes.

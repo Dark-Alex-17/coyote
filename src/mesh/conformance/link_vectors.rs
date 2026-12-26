@@ -1148,7 +1148,7 @@ mod loopback {
         let RequestError::LinkNotOpened(reason) = err else {
             panic!("expected LinkNotOpened for a destination without a path, got {err:?}");
         };
-        assert!(reason.contains("no known path"), "{reason}");
+        assert!(reason.contains("is not reachable"), "{reason}");
         let wait = SHORT_LINK_TIMEOUT.min(PATH_REQUEST_TIMEOUT);
         assert!(
             waited >= wait.saturating_sub(Duration::from_millis(100))

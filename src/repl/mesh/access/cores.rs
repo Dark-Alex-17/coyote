@@ -173,7 +173,7 @@ pub(crate) fn trust_user_confirm(
     }
     let mut preview = via_session_clause(&namer, identity, via);
     preview.push_str(&format!(
-        "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is heard under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
+        "This trusts {user}, covering {every_session}, now and later: each can message you, ask your envoy and fetch the files you share. Should {user} ever change keys, you are told when a session is seen under the new one, but nothing is marked; .mesh access trust session <who> is the grant that keeps a mark."
     ));
     let refused = store.denied_destinations_of(mesh, identity)?.len();
     if refused > 0 {
@@ -379,7 +379,7 @@ pub(crate) async fn untrust_user_core(
 }
 
 fn nothing_stale(threshold_text: &str) -> String {
-    format!("No trusted session has gone unheard for {threshold_text}; nothing to drop.")
+    format!("No trusted session has gone unseen for {threshold_text}; nothing to drop.")
 }
 
 /// The dry run of `.mesh access revoke --stale`: what would go, and the token that removes
@@ -402,7 +402,7 @@ pub(crate) fn prune_confirm(
     let namer = trust_namer(app, store);
     let records = store.records();
     let mut lines = vec![format!(
-        "Trusted sessions not heard from in the last {threshold_text}:"
+        "Trusted sessions not seen in the last {threshold_text}:"
     )];
     let mut key_changed = 0;
     for hash in &stale {
@@ -418,7 +418,7 @@ pub(crate) fn prune_confirm(
                 if let Some(change) = &record.key_changed {
                     key_changed += 1;
                     who.push_str(&format!(
-                        " key changed: heard under user {} {}",
+                        " key changed: seen under user {} {}",
                         short(&change.seen_identity),
                         age_text(now, change.at)
                     ));

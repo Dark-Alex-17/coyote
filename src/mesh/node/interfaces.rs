@@ -7,7 +7,7 @@ use super::*;
 const LOCAL_EVENT_CAPACITY: usize = 64;
 
 fn local_label(endpoint: &LocalEndpoint) -> String {
-    format!("local rnsd at {endpoint}")
+    format!("mesh service at {endpoint}")
 }
 
 /// Where the node dials rnsd's shared instance. rnsd binds it to an abstract socket on
@@ -124,7 +124,6 @@ impl fmt::Display for InterfaceState {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceStatus {
     pub label: String,
-    /// The rnsd endpoint the node dials.
     pub endpoint: String,
     pub state: InterfaceState,
 }
@@ -194,14 +193,16 @@ pub(super) async fn join_local(
         LocalStart::NotConnected { dial_failure: None } => not_reached(&format!(
             "the client did not connect within {connect_timeout:?}"
         )),
-        LocalStart::StoppedReporting => not_reached("the shared-instance client stopped reporting"),
+        LocalStart::StoppedReporting => {
+            not_reached("the connection to the mesh service stopped reporting")
+        }
     }
 }
 
 /// The text `join_local` puts around the endpoint and the reason rnsd did not answer.
-pub(crate) const LOCAL_JOIN_FAILURE_LEAD: &str = "Local rnsd at ";
+pub(crate) const LOCAL_JOIN_FAILURE_LEAD: &str = "The mesh service at ";
 pub(crate) const LOCAL_JOIN_FAILURE_REASON: &str = " is not reachable: ";
-pub(crate) const LOCAL_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until rnsd's shared instance answers there; start rnsd or fix mesh.rnsd.";
+pub(crate) const LOCAL_JOIN_FAILURE_TAIL: &str = ". This session cannot join the mesh until the mesh service answers there; start the mesh service (`rnsd`) or fix `mesh.rnsd`.";
 
 /// How a `local` client's start wait ended.
 #[derive(Debug, PartialEq, Eq)]
@@ -266,13 +267,13 @@ async fn attach_local(
         .attach_shared_instance(shared, options)
         .await
         .map(|_| receiver)
-        .map_err(|err| redact_hashes(&format!("attach to the shared instance failed: {err}")))
+        .map_err(|err| redact_hashes(&format!("connecting to the mesh service failed: {err}")))
 }
 
 /// The row's reason for a `local` rnsd whose established stream ended with `reason`.
 pub(super) fn disconnect_sentence(reason: DisconnectReason) -> String {
     match reason {
-        DisconnectReason::PeerClosed => "rnsd closed the socket".to_string(),
+        DisconnectReason::PeerClosed => "the mesh service closed the connection".to_string(),
         DisconnectReason::Reset => "the connection was reset".to_string(),
         DisconnectReason::Timeout => "the connection timed out".to_string(),
         DisconnectReason::Io(kind) => kind.to_string(),
@@ -289,8 +290,8 @@ pub(super) const CONNECTION_ENDED: &str = "the connection ended";
 pub(super) fn dial_failure_sentence(kind: DialFailureKind, endpoint: &LocalEndpoint) -> String {
     match kind {
         DialFailureKind::Refused => format!("nothing is listening at {endpoint}"),
-        DialFailureKind::NotFound => format!("no rnsd socket at {endpoint}"),
-        DialFailureKind::Timeout => "rnsd did not answer".to_string(),
+        DialFailureKind::NotFound => format!("no mesh service socket at {endpoint}"),
+        DialFailureKind::Timeout => "the mesh service did not answer".to_string(),
         DialFailureKind::Io(kind) => kind.to_string(),
         _ => "the dial failed".to_string(),
     }
@@ -382,7 +383,7 @@ mod tests {
     fn disconnect_sentence_names_each_reason() {
         assert_eq!(
             disconnect_sentence(DisconnectReason::PeerClosed),
-            "rnsd closed the socket"
+            "the mesh service closed the connection"
         );
         assert_eq!(
             disconnect_sentence(DisconnectReason::Reset),
@@ -410,11 +411,11 @@ mod tests {
                 DialFailureKind::NotFound,
                 &LocalEndpoint::Abstract("@rns/default".to_string())
             ),
-            "no rnsd socket at @rns/default"
+            "no mesh service socket at @rns/default"
         );
         assert_eq!(
             dial_failure_sentence(DialFailureKind::Timeout, &endpoint),
-            "rnsd did not answer"
+            "the mesh service did not answer"
         );
         assert_eq!(
             dial_failure_sentence(
@@ -491,7 +492,7 @@ mod tests {
             outcome,
             LocalStart::NotConnected {
                 dial_failure: Some(DialFailure {
-                    reason: "no rnsd socket at 127.0.0.1:37428".to_string(),
+                    reason: "no mesh service socket at 127.0.0.1:37428".to_string(),
                     advice: DialAdvice::StartRnsd,
                 }),
             }
@@ -547,7 +548,7 @@ mod tests {
         };
         assert!(
             message.starts_with(
-                "Local rnsd at 127.0.0.1:2 is not reachable: attach to the shared instance failed: "
+                "The mesh service at 127.0.0.1:2 is not reachable: connecting to the mesh service failed: "
             ),
             "{message}"
         );

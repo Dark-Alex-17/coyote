@@ -19,13 +19,13 @@ struct Member {
 }
 
 /// Checks the kits composed into one sandbox against each other: the base
-/// kit, every discovered kit and, last, the generated `coyote-mcp` kit. Each
-/// kit already passed its own validation; this catches what only the full
-/// set reveals and returns the first failure. For a duplicated credential
-/// `(service, phase)` or lifecycle file path the earliest member owns it, so
-/// a collision caused by the generated kit is reported against the kit that
-/// declared the entry first, naming the vault secret behind the colliding
-/// service id (`generated_secret_names`).
+/// kit, every discovered kit and, last, the generated launch mixin (handle
+/// `coyote-mcp`). Each kit already passed its own validation; this catches
+/// what only the full set reveals and returns the first failure. For a
+/// duplicated credential `(service, phase)` or lifecycle file path the
+/// earliest member owns it, so a collision caused by the generated kit is
+/// reported against the kit that declared the entry first, naming the vault
+/// secret behind the colliding service id (`generated_secret_names`).
 ///
 /// Not checked, by design: Dockerfile `ENV` conflicts between kits (sbx
 /// refuses those itself when it merges the composition, and a mixin kit
@@ -192,7 +192,8 @@ mod tests {
     use crate::config::BASE_KIT_HANDLE;
     use crate::sandbox::kit::{KitSummary, SYNTAX_LINE};
     use crate::sandbox::mcp_credentials::{
-        CredentialSource, CredentialSpec, MCP_MIXIN_NAME, render_mixin_yaml, secret_service_id,
+        CredentialSource, CredentialSpec, MCP_MIXIN_NAME, MixinExtras, render_mixin_yaml,
+        secret_service_id,
     };
     use std::env;
     use std::fs;
@@ -289,7 +290,7 @@ mod tests {
             custom_allow_entries: vec![],
             servers: vec!["srv".to_string()],
         };
-        let yaml = render_mixin_yaml(&[spec], &[]).unwrap();
+        let yaml = render_mixin_yaml(&[spec], &[], &MixinExtras::default()).unwrap();
         kit::load(&kit_dir(root, MCP_MIXIN_NAME, &yaml)).unwrap()
     }
 

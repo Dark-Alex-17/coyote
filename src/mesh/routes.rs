@@ -81,7 +81,6 @@ pub(crate) fn stale_route_sentence(who: &str) -> String {
 /// What is known of the path held for one destination.
 #[derive(Debug, Clone, PartialEq)]
 pub(crate) enum RouteFacts {
-    /// No path is held.
     NoPath,
     /// A path is held, but not which interface it rests on or that interface's state.
     Unknown,
@@ -136,7 +135,6 @@ pub(crate) enum Recovery {
     DropAndAsk,
     /// Try the link once more over the same path: a first contact that may only be far.
     RetryOnce,
-    /// Report the failure as it is.
     Report,
 }
 
@@ -278,7 +276,6 @@ impl RouteBook {
         self.marked.lock().extend(destinations);
     }
 
-    /// Takes the mark off `destination`: `true` when it had one.
     pub(crate) fn take_mark(&self, destination: &str) -> bool {
         self.marked.lock().remove(destination)
     }
@@ -562,7 +559,6 @@ impl Routes<'_> {
         }
     }
 
-    /// The link timeout for the one retry to `destination`.
     pub(crate) async fn retry_timeout(
         &self,
         destination: &AddressHash,
@@ -867,7 +863,6 @@ mod rnsd_tests {
         rnsd_with_row_learned(destination, SystemTime::now() - age, online).await
     }
 
-    /// `rnsd_with_row` for a row learned at `learned`.
     async fn rnsd_with_row_learned(
         destination: AddressHash,
         learned: SystemTime,
@@ -1164,7 +1159,6 @@ mod rnsd_tests {
         recover_learned(tag, learned, online, marked, asked, first, second).await
     }
 
-    /// `recover` over rnsd's row learned at `learned`.
     async fn recover_learned(
         tag: &str,
         learned: SystemTime,
@@ -1315,7 +1309,7 @@ mod rnsd_tests {
         let text = format!("{err}. {}.", crate::mesh::request::request_remedy(&err));
         assert_eq!(
             text,
-            "No mesh link to Ann / laptop came up within 10 s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last heard."
+            "No mesh connection to Ann / laptop came up within 10 s. Far sessions (several hops, a public gateway) can take longer; try once more. `.mesh people list` shows when it was last seen."
         );
         assert!(!text.contains("may have left"), "{text}");
     }
@@ -1353,7 +1347,7 @@ mod rnsd_tests {
         assert!(!err.falls_back_to_store(), "never stored as well");
         assert_eq!(
             err.to_string(),
-            "The request went out on a mesh link that came up late, and no answer came within 30 s; it may have arrived"
+            "The request went out on a mesh connection that came up late, and no answer came within 30 s; it may have arrived"
         );
 
         let status_timeout = RequestError::Timeout {
@@ -1736,7 +1730,6 @@ mod rnsd_tests {
         assert!(text.contains("Far sessions"), "{text}");
     }
 
-    /// Once the cooldown has passed, a failed link drops and asks again.
     #[tokio::test]
     async fn a_failure_after_the_cooldown_drops_and_asks_again() {
         let book = RouteBook::default();
@@ -1883,7 +1876,6 @@ mod rnsd_tests {
 mod tests {
     use super::*;
 
-    /// A loop retrying a peer that is down drops the shared path at most once a minute.
     #[test]
     fn a_drop_and_ask_cools_down_for_a_minute() {
         assert_eq!(DROP_ASK_COOLDOWN, Duration::from_secs(60));
@@ -1953,8 +1945,6 @@ mod tests {
         }
     }
 
-    /// A path over an interface that is down, came back since, or cannot be told is
-    /// suspect; one over an interface up all along is sound.
     #[test]
     fn a_path_is_suspect_over_a_down_returned_or_unknown_interface() {
         assert!(known(Some(false), false).suspect());

@@ -45,7 +45,6 @@ probe_namespaces() {
   ip netns list | awk '$1 ~ /^coyote-probe-/ { print $1 }'
 }
 
-# SIGTERM, up to five seconds for the processes to leave, then SIGKILL.
 stop_processes_in() {
   local ns="$1" pids waited=0
   pids="$(ip netns pids "$ns" || true)"

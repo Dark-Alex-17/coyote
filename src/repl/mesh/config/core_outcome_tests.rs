@@ -142,7 +142,7 @@ async fn a_trust_list_the_rotation_cannot_update_is_a_warning_beside_the_rotatio
     let new = fingerprint(&identity::current_identity(&path).unwrap());
     assert_ne!(new, old);
     let text = outcome.text.plain();
-    assert!(text.starts_with("Rotated your mesh key: "), "{text}");
+    assert!(text.starts_with("Rotated your user ID: "), "{text}");
     assert!(text.contains(&format!(" -> {new}.")), "{text}");
     let [warning] = outcome.warnings.as_slice() else {
         panic!("expected one warning: {:?}", outcome.warnings);
@@ -150,7 +150,7 @@ async fn a_trust_list_the_rotation_cannot_update_is_a_warning_beside_the_rotatio
     let warning = warning.plain();
     assert!(
         warning.starts_with(&format!(
-            "Your trust list at {trust_path} was not updated for the new key ("
+            "Your trust list at {trust_path} was not updated for the new user ID ("
         )),
         "{warning}"
     );

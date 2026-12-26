@@ -70,9 +70,9 @@ impl TrustStore {
         alias: Option<&str>,
         own_sessions: &[&str],
     ) -> Result<()> {
-        let identity = valid_hash("identity", identity_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
         let destination = destination_hash
-            .map(|hash| valid_hash("destination", hash))
+            .map(|hash| valid_hash("session address", hash))
             .transpose()?;
         let alias = alias.map(people::owner_alias).transpose()?;
         let mut state = self.writing()?;
@@ -143,8 +143,8 @@ impl TrustStore {
         session: Option<&str>,
         only_if_trusted: bool,
     ) -> Result<bool> {
-        let identity = valid_hash("identity", identity_hash)?;
-        let destination = valid_hash("destination", destination_hash)?;
+        let identity = valid_hash("user ID", identity_hash)?;
+        let destination = valid_hash("session address", destination_hash)?;
         let mut state = self.writing()?;
         if only_if_trusted && state.authorize(&identity, &destination).decision != Decision::Allow {
             return Ok(false);

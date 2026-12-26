@@ -12,15 +12,15 @@ use std::time::Duration;
 fn the_status_lan_line_counts_hosts_and_is_left_out_without_a_count() {
     assert_eq!(
         render_lan_line(Some(0)).as_deref(),
-        Some("LAN: 0 hosts reachable")
+        Some("sessions on this network: 0")
     );
     assert_eq!(
         render_lan_line(Some(1)).as_deref(),
-        Some("LAN: 1 host reachable")
+        Some("sessions on this network: 1")
     );
     assert_eq!(
         render_lan_line(Some(12)).as_deref(),
-        Some("LAN: 12 hosts reachable")
+        Some("sessions on this network: 12")
     );
     assert_eq!(render_lan_line(None), None);
 }
@@ -119,7 +119,7 @@ fn the_confirmation_names_the_local_rnsd_it_joins_through() {
     };
     assert_eq!(
         on_question(&config),
-        "Join the mesh through the local rnsd at 127.0.0.1:37429, visible to everyone it reaches?"
+        "Join the mesh through the mesh service at 127.0.0.1:37429, visible to everyone it reaches?"
     );
 }
 
@@ -132,20 +132,20 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
     let text = render_on_preview(&config, "work", false, None);
     assert!(text.contains("session 'work'"), "{text}");
     assert!(text.contains("config.yaml is not changed"), "{text}");
-    assert!(text.contains("announce:"), "{text}");
+    assert!(text.contains("online notice:"), "{text}");
     assert!(
         text.contains(
-            "\n  propagation sync: your session identifies itself to the nearest propagation node heard, at join and every 300 s; .mesh messaging sync runs one now\n"
+            "\n  mailbox sync: your session identifies itself to the nearest mailbox server seen, at join and every 300 s; .mesh messaging sync runs one now\n"
         ),
         "{text}"
     );
     assert!(
-        text.contains("\n  display name: 'Ann', in every announce\n"),
+        text.contains("\n  display name: 'Ann', in every online notice\n"),
         "{text}"
     );
     assert!(
         text.contains(&format!(
-            "\n  local rnsd at {}: {LOCAL_RNSD_AUDIENCE}\n",
+            "\n  the mesh service on this machine at {}: {LOCAL_RNSD_AUDIENCE}\n",
             config.rnsd.endpoint()
         )),
         "{text}"
@@ -167,10 +167,10 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
         ..MeshConfig::default()
     };
     let text = render_on_preview(&quiet, "work", true, None);
-    assert!(text.contains("announce: nothing until"), "{text}");
+    assert!(text.contains("online notice: nothing until"), "{text}");
     assert!(
         text.contains(
-            "\n  propagation sync: off (announce: false); .mesh messaging sync runs one\n"
+            "\n  mailbox sync: off (`announce` is false); .mesh messaging sync runs one\n"
         ),
         "{text}"
     );
@@ -187,7 +187,7 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
     let text = render_on_preview(&manual, "work", false, None);
     assert!(
         text.contains(
-            "\n  propagation sync: off (propagation_sync_interval_secs: 0); .mesh messaging sync runs one\n"
+            "\n  mailbox sync: off (propagation_sync_interval_secs: 0); .mesh messaging sync runs one\n"
         ),
         "{text}"
     );
@@ -197,8 +197,8 @@ fn on_preview_names_what_leaves_to_whom_and_the_off_command() {
     };
     let text = render_on_preview(&quiet_and_manual, "work", false, None);
     assert!(
-        text.contains("propagation sync: off (announce: false)"),
-        "announce: false is the reason given when both are off: {text}"
+        text.contains("mailbox sync: off (`announce` is false)"),
+        "`announce` is false is the reason given when both are off: {text}"
     );
 }
 
@@ -238,7 +238,7 @@ fn reach_line_names_the_local_rnsd_endpoint() {
     let default_endpoint = MeshConfig::default().rnsd.endpoint();
     assert_eq!(
         reach_line(&reach_facts_of_config(&MeshConfig::default())),
-        format!("via rnsd at {default_endpoint} - rnstatus shows what it reaches")
+        format!("via the mesh service at {default_endpoint} - rnstatus shows what it reaches")
     );
     for endpoint in ["@rns/default", "127.0.0.1:37428"] {
         let local = InterfaceStatus {
@@ -248,7 +248,7 @@ fn reach_line_names_the_local_rnsd_endpoint() {
         };
         assert_eq!(
             reach_line(&reach_facts_of_states(&[local])),
-            format!("via rnsd at {endpoint} - rnstatus shows what it reaches")
+            format!("via the mesh service at {endpoint} - rnstatus shows what it reaches")
         );
     }
     let lab = MeshConfig {
@@ -275,7 +275,7 @@ fn reach_row_of_states_reads_connected_interfaces_only_and_says_nothing_reachabl
     };
     assert_eq!(
         reach_row_of_states(&[local(InterfaceState::Connected)]),
-        "via rnsd at 127.0.0.1:4242 - rnstatus shows what it reaches"
+        "via the mesh service at 127.0.0.1:4242 - rnstatus shows what it reaches"
     );
     assert_eq!(
         reach_row_of_states(&[local(InterfaceState::Connecting { dial_failure: None })]),
@@ -283,7 +283,7 @@ fn reach_row_of_states_reads_connected_interfaces_only_and_says_nothing_reachabl
     );
     assert_eq!(
         NOTHING_REACHABLE_YET_LINE,
-        "nothing reachable yet (the local rnsd is not connected; the rnsd row below says why)"
+        "nothing reachable yet (the mesh service is not connected; the `rnsd` row below says why)"
     );
 }
 
@@ -344,7 +344,7 @@ fn interface_warnings_name_the_tail_for_each_rnsd_state() {
     assert_eq!(
         interface_warnings(&states),
         vec![
-            "WARNING: local rnsd at 127.0.0.1:37428 is not reachable yet: nothing is listening at 127.0.0.1:37428; start the local rnsd (`rnsd`), and `.mesh config show` shows when it connects".to_string(),
+            "WARNING: local rnsd at 127.0.0.1:37428 is not reachable yet: nothing is listening at 127.0.0.1:37428; start the mesh service (`rnsd`), and `.mesh config show` shows when it connects".to_string(),
             "WARNING: local rnsd at 127.0.0.1:37428 is not reachable yet: rnsd did not answer; the transport keeps redialing it, and `.mesh config show` shows when it connects".to_string(),
             "WARNING: local rnsd at @rns/default has not finished connecting; mesh traffic through it waits until it does".to_string(),
             "WARNING: local rnsd at @rns/default lost its connection: rnsd closed the socket; the transport is redialing it, and `.mesh config show` shows when it reconnects".to_string(),
@@ -418,12 +418,12 @@ fn cwd_warning_sees_through_a_symlinked_home() {
 #[test]
 fn info_table_snapshot() {
     let rows = [
-        ("user hash", "<user hash>"),
-        ("session hash", "<session hash>"),
+        ("user ID", "<user ID>"),
+        ("session address", "<session address>"),
         ("session id", "<session id>"),
         ("rnsd", "127.0.0.1:37428  connected"),
         ("joined", "<age>"),
-        ("last announce", "<age> (next in <span>)"),
+        ("last seen", "<age> (next in <span>)"),
         ("envoy memory", "0 conversations, 0 users"),
         ("propagation_nodes", "none heard yet"),
     ]
@@ -431,9 +431,9 @@ fn info_table_snapshot() {
     assert_eq!(render_info_table(rows.to_vec()), INFO_SNAPSHOT);
 }
 
-/// `joined` is the node's age; `last announce` is the age of its last announce of
+/// `joined` is the node's age; `last seen` is the age of its last announce of
 /// any kind and how long until the heartbeat's next tick, which counts from the join
-/// in whole periods, or `never (announce is off)` for a node configured silent.
+/// in whole periods, or `ANNOUNCE_OFF_ROW` for a node configured silent.
 #[test]
 fn liveness_rows_count_the_next_tick_from_the_join() {
     let now = SystemTime::now();
@@ -443,16 +443,13 @@ fn liveness_rows_count_the_next_tick_from_the_join() {
         liveness_rows(joined, Some(announced), true, now),
         vec![
             ("joined".to_string(), "12m ago".to_string()),
-            (
-                "last announce".to_string(),
-                "3m ago (next in 49m)".to_string()
-            ),
+            ("last seen".to_string(), "3m ago (next in 49m)".to_string()),
         ]
     );
     let silent = liveness_rows(joined, None, false, now);
-    assert_eq!(silent[1].1, "never (announce is off)", "{silent:?}");
+    assert_eq!(silent[1].1, "never (`announce` is off)", "{silent:?}");
     let silent = liveness_rows(joined, Some(announced), false, now);
-    assert_eq!(silent[1].1, "never (announce is off)", "{silent:?}");
+    assert_eq!(silent[1].1, "never (`announce` is off)", "{silent:?}");
     assert_eq!(
         liveness_rows(joined, None, true, now)[1].1,
         "none yet (next in 49m)"
@@ -462,10 +459,7 @@ fn liveness_rows_count_the_next_tick_from_the_join() {
         liveness_rows(old, Some(announced), true, now),
         vec![
             ("joined".to_string(), "2h ago".to_string()),
-            (
-                "last announce".to_string(),
-                "3m ago (next in 2m)".to_string()
-            ),
+            ("last seen".to_string(), "3m ago (next in 2m)".to_string()),
         ],
         "the ticker wraps every period"
     );
@@ -555,7 +549,7 @@ fn propagation_node_rows_list_nearest_first_or_say_none() {
         rows,
         vec![(
             "propagation_nodes".to_string(),
-            "none heard in the last 24 h (2 aged out); .mesh messaging sync finds one once it announces again"
+            "none seen in the last 24 h (2 aged out); .mesh messaging sync finds one once it comes online again"
                 .to_string()
         )],
         "nodes that all aged out are counted, not reported as never heard"

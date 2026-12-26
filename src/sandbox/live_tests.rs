@@ -3,22 +3,27 @@
 //! observed but too environment-dependent to assert on is printed under a
 //! `record:` prefix for the person running the suite.
 
+use std::collections::BTreeMap;
 use std::env;
 use std::fs;
 use std::io;
+use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, bail};
 
 use super::kit::{self, KitSummary};
 use super::mcp_credentials::{
     self, ApiKey, CredentialEntry, CredentialSource, CredentialSpec, InjectRule, MCP_MIXIN_NAME,
+    MixinExtras,
 };
+use super::mesh::{self, MeshForward};
 use super::mixins::DiscoveredKit;
+use crate::config::mesh_config::DEFAULT_LOCAL_RNSD_PORT;
 
 const SHIPPED_KITS: [&str; 4] = [
     "assets/sbx-kit/coyote",
@@ -233,7 +238,7 @@ fn shipped_kit(relative: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join(relative)
 }
 
-/// Renders the shape `plan_mcp_mixin` produces for one remote MCP server
+/// Renders the shape `plan_generated_mixin` produces for one remote MCP server
 /// whose bearer token the proxy injects: a proxy-managed credential with an
 /// inject rule, and that rule's domain on the runtime allow list.
 fn render_mcp_kit(root: &Path) -> Result<(PathBuf, String)> {
@@ -253,10 +258,22 @@ fn render_mcp_kit(root: &Path) -> Result<(PathBuf, String)> {
         custom_allow_entries: Vec::new(),
         servers: vec!["live".to_string()],
     };
-    let yaml = mcp_credentials::render_mixin_yaml(&[spec], &[])?;
+    let yaml = mcp_credentials::render_mixin_yaml(&[spec], &[], &MixinExtras::default())?;
     let dir = root.join("kits").join(MCP_MIXIN_NAME);
     kit::install_kit_yaml(&dir, MCP_MIXIN_NAME, &yaml)?;
     Ok((dir, service_id))
+}
+
+/// The generated mixin a launch renders when the sandbox joins the mesh and
+/// the config names no remote MCP servers: only the forward to the host rnsd.
+fn render_mesh_kit(root: &Path) -> Result<PathBuf> {
+    let forward = MeshForward {
+        port: DEFAULT_LOCAL_RNSD_PORT,
+    };
+    let yaml = mcp_credentials::render_mixin_yaml(&[], &[], &forward.mixin_extras())?;
+    let dir = root.join("kits").join(MCP_MIXIN_NAME);
+    kit::install_kit_yaml(&dir, MCP_MIXIN_NAME, &yaml)?;
+    Ok(dir)
 }
 
 /// A rag-shaped mixin: the description `rag::generate_rag_kit` writes and
@@ -328,14 +345,49 @@ fn inspect_accepts_every_shipped_and_generated_kit() -> Result<()> {
     }
 
     let root = TempRoot::new("inspect");
+    // A second root because the mesh kit shares the `coyote-mcp` handle, and
+    // with it the dir name, with the MCP kit.
+    let mesh_root = TempRoot::new("inspect-mesh");
     let mut dirs: Vec<PathBuf> = SHIPPED_KITS.iter().map(|rel| shipped_kit(rel)).collect();
     dirs.push(render_mcp_kit(root.path())?.0);
     dirs.push(render_rag_kit(root.path())?);
+    dirs.push(render_mesh_kit(mesh_root.path())?);
 
     for dir in &dirs {
         inspect(dir)?;
     }
     Ok(())
+}
+
+/// Creates the sandbox `{prefix}-{pid}` from `base_kit`, `mixins` and the
+/// `generated` kit, guarded so it is removed when the returned guard drops.
+/// The same gates the launcher runs between discovery and `sbx create` run
+/// first, so a disagreement between Coyote's own checks and sbx shows up here.
+fn create_live_sandbox(
+    prefix: &str,
+    workspace: &Path,
+    base_kit: &Path,
+    mixins: &[DiscoveredKit],
+    generated: &Path,
+    secret_names: &BTreeMap<String, String>,
+) -> Result<(String, SandboxGuard)> {
+    let base = kit::load(base_kit)?;
+    base.check_workload()?;
+    let generated_kit = kit::load(generated)?;
+    super::preflight::check(&base, mixins, Some(&generated_kit), secret_names)?;
+
+    let name = format!("{prefix}-{}", std::process::id());
+    let args = super::build_create_args(&name, base_kit, mixins, Some(generated))?;
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+
+    let guard = SandboxGuard::new(which::which(super::SBX_BINARY)?, &name);
+    let create = sbx("create", &args, Some(workspace))?;
+    assert!(
+        create.status.success(),
+        "sbx create exited with {}",
+        create.status
+    );
+    Ok((name, guard))
 }
 
 #[test]
@@ -360,28 +412,15 @@ fn create_exec_run_round_trip() -> Result<()> {
         doc: tools.doc,
     }];
     let base_kit = shipped_kit("assets/sbx-kit/coyote");
-
-    // The same gates the launcher runs between discovery and `sbx create`,
-    // so a disagreement between Coyote's own checks and sbx shows up here.
-    let base = kit::load(&base_kit)?;
-    base.check_workload()?;
-    let generated = kit::load(&mcp_dir)?;
-    let secret_names =
-        std::collections::BTreeMap::from([(mcp_service, MCP_SECRET_NAME.to_string())]);
-    super::preflight::check(&base, &mixins, Some(&generated), &secret_names)?;
-
-    let name = format!("coyote-live-{}", std::process::id());
-    let args = super::build_create_args(&name, &base_kit, &mixins, Some(&mcp_dir))?;
-    let args: Vec<&str> = args.iter().map(String::as_str).collect();
-
-    let sbx_path = which::which(super::SBX_BINARY)?;
-    let _guard = SandboxGuard::new(sbx_path, &name);
-    let create = sbx("create", &args, Some(&workspace))?;
-    assert!(
-        create.status.success(),
-        "sbx create exited with {}",
-        create.status
-    );
+    let secret_names = BTreeMap::from([(mcp_service, MCP_SECRET_NAME.to_string())]);
+    let (name, _guard) = create_live_sandbox(
+        "coyote-live",
+        &workspace,
+        &base_kit,
+        &mixins,
+        &mcp_dir,
+        &secret_names,
+    )?;
 
     let env_line = sbx_exec(
         "env",
@@ -467,6 +506,74 @@ fn create_exec_run_round_trip() -> Result<()> {
         &name,
         r#"bash -lc "echo BASH_ENV=[$BASH_ENV]; echo PATH=$PATH; command -v coyote""#,
     )?;
+
+    Ok(())
+}
+
+/// The startup hook runs in the background, so the forward can come up a
+/// moment after `sbx create` or a restart returns.
+fn assert_forward_answers(label: &str, name: &str) -> Result<()> {
+    let script = format!("exec 3<>/dev/tcp/127.0.0.1/{DEFAULT_LOCAL_RNSD_PORT}");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let out = sbx(label, &["exec", name, "bash", "-c", &script], None)?;
+        if out.status.success() {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            bail!(
+                "the forward in {name} never accepted a connection on 127.0.0.1:{DEFAULT_LOCAL_RNSD_PORT}; last exec exited with {}:\n{}",
+                out.status,
+                combined(&out)
+            );
+        }
+        thread::sleep(Duration::from_millis(500));
+    }
+}
+
+/// The forward test's host-side gate: the sandbox forward has nothing to
+/// reach unless something on the host accepts TCP at `addr`.
+fn host_rnsd_skip_reason(addr: SocketAddr) -> Option<String> {
+    (!mesh::tcp_accepts(addr)).then(|| format!("nothing accepts TCP on host {addr}"))
+}
+
+#[test]
+#[ignore = "needs sbx and Docker on the host; run with --ignored"]
+fn mesh_forward_reaches_host_rnsd() -> Result<()> {
+    if let Err(reason) = live_prereqs() {
+        println!("skipping: {reason}");
+        return Ok(());
+    }
+    let host_rnsd = SocketAddr::from((Ipv4Addr::LOCALHOST, DEFAULT_LOCAL_RNSD_PORT));
+    if let Some(reason) = host_rnsd_skip_reason(host_rnsd) {
+        println!("skipping: {reason}");
+        return Ok(());
+    }
+
+    let root = TempRoot::new("mesh-forward");
+    let workspace = root.path().join("workspace");
+    fs::create_dir_all(&workspace)?;
+    let mesh_dir = render_mesh_kit(root.path())?;
+    let base_kit = shipped_kit("assets/sbx-kit/coyote");
+    let (name, _guard) = create_live_sandbox(
+        "coyote-live-mesh",
+        &workspace,
+        &base_kit,
+        &[],
+        &mesh_dir,
+        &BTreeMap::new(),
+    )?;
+    assert_forward_answers("connect", &name)?;
+
+    let stop = sbx("stop", &["stop", &name], None)?;
+    assert!(
+        stop.status.success(),
+        "sbx stop exited with {}",
+        stop.status
+    );
+    // `sbx exec` starts a stopped sandbox first, and the startup hooks run
+    // again on that container start.
+    assert_forward_answers("connect after restart", &name)?;
 
     Ok(())
 }
@@ -568,6 +675,25 @@ mod skip_gate {
         assert_eq!(live_prereqs_in(&path).unwrap_err(), "docker not on PATH");
     }
 
+    #[test]
+    fn a_closed_host_port_turns_into_a_skip_reason() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+
+        assert_eq!(
+            host_rnsd_skip_reason(addr).unwrap(),
+            format!("nothing accepts TCP on host {addr}")
+        );
+    }
+
+    #[test]
+    fn an_open_host_port_passes_the_host_gate() {
+        let listener = std::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+
+        assert_eq!(host_rnsd_skip_reason(listener.local_addr().unwrap()), None);
+    }
+
     /// The guard removes the sandbox on the unwind path too: a panic inside
     /// the scope that holds it still reaches `sbx rm -f <name>`.
     #[test]
@@ -592,17 +718,33 @@ mod skip_gate {
     }
 }
 
-/// Both live tests stay opt-in: the attribute that keeps them out of a plain
-/// `cargo test` is pinned on the source text, beside each live `fn`.
+/// Every live test stays opt-in: each `fn` that calls the prereq gate carries
+/// the attribute that keeps it out of a plain `cargo test`, pinned on the
+/// source text.
 #[test]
 fn every_live_test_is_marked_ignore() {
     let source = include_str!("live_tests.rs");
     let attribute = "#[ignore = \"needs sbx and Docker on the host; run with --ignored\"]";
-    for live_test in [
-        "fn inspect_accepts_every_shipped_and_generated_kit()",
-        "fn create_exec_run_round_trip()",
-    ] {
-        let at = source.find(live_test).unwrap();
+    // Split so this test's own body does not read as a call to the gate.
+    let gate_call = concat!("live_prereqs", "()");
+    let mut current_fn = None;
+    let mut live_tests = std::collections::BTreeSet::new();
+    for line in source.lines() {
+        if let Some(rest) = line.trim_start().strip_prefix("fn ") {
+            current_fn = rest.split(['(', '<']).next();
+        }
+        if let Some(name) = current_fn
+            && !matches!(name, "live_prereqs" | "live_prereqs_in")
+            && line.contains(gate_call)
+        {
+            live_tests.insert(name);
+        }
+    }
+    assert!(!live_tests.is_empty(), "no fn calls {gate_call}");
+
+    for name in live_tests {
+        let live_test = format!("fn {name}()");
+        let at = source.find(&live_test).unwrap();
         let preceding = &source[..at];
         let last_attribute = preceding.rfind("#[").unwrap();
         assert!(
