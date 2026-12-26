@@ -75,7 +75,8 @@ impl Env {
     fn command(&self, args: &[&str], extra_env: &[(&str, &str)]) -> Command {
         let home = self.root.join("home");
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_coyote"));
-        cmd.args(args)
+        scrub_coyote_env(&mut cmd)
+            .args(args)
             .env("COYOTE_CONFIG_DIR", self.root.join("config"))
             .env("COYOTE_CACHE_DIR", self.cache())
             .env_remove("COYOTE_LOG_PATH")
@@ -124,6 +125,18 @@ impl Drop for Env {
     fn drop(&mut self) {
         let _ = fs::remove_dir_all(&self.root);
     }
+}
+
+/// Drops every inherited `COYOTE_*` variable from `cmd`, so a value set in the
+/// shell running the tests never reaches the child; the harness then sets the
+/// ones it needs.
+fn scrub_coyote_env(cmd: &mut Command) -> &mut Command {
+    for (key, _) in env::vars_os() {
+        if key.to_str().is_some_and(|k| k.starts_with("COYOTE_")) {
+            cmd.env_remove(key);
+        }
+    }
+    cmd
 }
 
 fn text(bytes: &[u8]) -> String {
