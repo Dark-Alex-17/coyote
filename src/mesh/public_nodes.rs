@@ -863,13 +863,11 @@ pub(crate) fn pick_for_me(entries: &[Candidate], start: usize) -> Vec<&Candidate
     picked
 }
 
-/// Resolves a host name to its addresses.
 #[async_trait]
 pub(crate) trait HostResolver: Send + Sync {
     async fn resolve(&self, host: &str, port: u16) -> io::Result<Vec<IpAddr>>;
 }
 
-/// Resolves through the system resolver.
 pub(crate) struct SystemResolver;
 
 #[async_trait]

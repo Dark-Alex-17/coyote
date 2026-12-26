@@ -153,7 +153,6 @@ pub(crate) enum NextStep {
 }
 
 impl NextStep {
-    /// The step as one message.
     pub(crate) fn text(&self) -> String {
         match self {
             Self::InstallService { command } => format!("{SERVICE_NOT_RUNNING}\n  {command}"),
