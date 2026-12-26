@@ -53,7 +53,7 @@ use indexmap::IndexMap;
 use indoc::formatdoc;
 use jobs::JOB_FUNCTION_PREFIX;
 use memory::MEMORY_FUNCTION_PREFIX;
-use mesh::{MeshTool, is_mesh_tool};
+use mesh::{MeshTool, envoy_note, is_mesh_tool};
 use rag_query::RAG_FUNCTION_PREFIX;
 use rust_embed::Embed;
 use serde::{Deserialize, Serialize};
@@ -770,6 +770,21 @@ fn steer_notifications(ctx: &RequestContext) -> Vec<Value> {
         .iter()
         .map(|handoff| json!({"event": STEER_EVENT, "text": handoff.as_notification()}))
         .collect()
+}
+
+type ToolGate = fn(&RequestContext) -> bool;
+
+/// The tools declared per request rather than listed in a catalogue, each beside the
+/// gate its declaration uses, so a call is admitted exactly while the declaration holds.
+const PER_REQUEST_TOOLS: [(fn() -> String, ToolGate); 2] = [
+    (answer::name, |ctx| ctx.steer_answer_open(SystemTime::now())),
+    (envoy_note::name, RequestContext::envoy_note_open),
+];
+
+fn per_request_tool_open(ctx: &RequestContext, name: &str) -> bool {
+    PER_REQUEST_TOOLS
+        .iter()
+        .any(|(tool, open)| tool() == name && open(ctx))
 }
 
 /// Drains this context's own notification queue: mesh events first and
@@ -2749,10 +2764,8 @@ impl ToolCall {
                 .find(&self.name)
                 .is_some_and(|function| function.agent),
         });
-        // The steer answer tool is declared per request rather than listed in the
-        // catalogue, so it is admitted exactly while the declaration would hold.
         let (call_name, cmd_name, mut cmd_args, mut envs) =
-            if self.name == answer::name() && ctx.steer_answer_open(SystemTime::now()) {
+            if per_request_tool_open(ctx, &self.name) {
                 (
                     self.name.clone(),
                     self.name.clone(),

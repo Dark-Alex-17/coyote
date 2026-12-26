@@ -4215,9 +4215,19 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
     let startup = strip_escapes(&wait_for(&mut session, BARE_PROMPT));
     assert!(!startup.contains("joining the mesh"), "{startup:?}");
 
-    for (mode, line, digest_label) in [
-        ("auto", AUTO, "digest (none yet)"),
-        ("manual", MANUAL, "digest (not used in manual mode)"),
+    for (mode, line, digest_label, session_label) in [
+        (
+            "auto",
+            AUTO,
+            "digest (none yet)",
+            "session notes (none; the model writes them with mesh__envoy_note)",
+        ),
+        (
+            "manual",
+            MANUAL,
+            "digest (not used in manual mode)",
+            "session notes (not served in manual mode, which keeps model-written text out)",
+        ),
     ] {
         let (row, transcript) = command_row_and_transcript(
             &mut session,
@@ -4234,8 +4244,9 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
         // The match covers the whole row (`row_of` ends where the match does), so the
         // card label is left open to its two spellings in the pattern itself.
         let sections = format!(
-            r"sections: card( \(empty\))? \. {} \. {} \. todo \(empty\)",
+            r"sections: card( \(empty\))? \. {} \. {} \. {} \. todo \(empty\)",
             literally(digest_label),
+            literally(session_label),
             literally(NOTE_LABEL)
         );
         let (row, transcript) =
@@ -4243,7 +4254,9 @@ fn brief_modes_and_the_bare_brief_before_a_turn_answer_at_a_cold_prompt() {
         // The card source is present even at a cold prompt (the session's state and caps).
         assert_eq!(
             row.trim(),
-            format!("sections: card . {digest_label} . {NOTE_LABEL} . todo (empty)"),
+            format!(
+                "sections: card . {digest_label} . {session_label} . {NOTE_LABEL} . todo (empty)"
+            ),
             "{mode}: {transcript:?}"
         );
         let flat = transcript.replace("\r\n", "\n");

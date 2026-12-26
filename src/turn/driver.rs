@@ -177,6 +177,7 @@ impl TurnDriver<'_> {
             // Every request of the turn passes here: its first, each tool round's, and
             // the inputs a checkpoint, the guardrail or an auto-continue make afresh.
             ctx.apply_steering(&mut input);
+            ctx.apply_envoy_note(&mut input);
             let (output, mut tool_results) = {
                 let result = (self.runner)(&input, ctx, abort_signal.clone()).await;
                 match result {
@@ -1289,6 +1290,55 @@ mod tests {
         )
         .await
         .expect("the two-round turn did not finish within 5s");
+
+        assert_eq!(outcome, TurnOutcome::Completed);
+        assert_eq!(calls.load(Ordering::SeqCst), 2);
+    }
+
+    /// The turn's request declares `mesh__envoy_note` and the model's call to it runs,
+    /// so the brief peers are served carries the note while the turn is still going.
+    #[tokio::test]
+    #[serial]
+    async fn a_turn_declares_the_envoy_note_tool_and_serves_the_note_before_it_ends() {
+        use crate::function::mesh::envoy_note::{self, note_taking_ctx};
+
+        const NOTE: &str = "Chose the streaming parser";
+        let mut ctx = note_taking_ctx();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let declared = input
+                .declared_function_names()
+                .contains(&envoy_note::name());
+            match seen.fetch_add(1, Ordering::SeqCst) + 1 {
+                1 => boxed_completion(async move {
+                    assert!(declared, "the first request declares the tool");
+                    let call = ToolCall::new(
+                        envoy_note::name(),
+                        json!({"text": NOTE}),
+                        Some("id-1".to_string()),
+                    );
+                    let results = eval_tool_calls(ctx, vec![call]).await?;
+                    assert_eq!(results[0].output["status"], "ok", "{:?}", results[0]);
+                    Ok((String::new(), results))
+                }),
+                _ => {
+                    let served = ctx
+                        .app
+                        .mesh
+                        .brief()
+                        .map(|brief| brief.text.clone())
+                        .unwrap_or_default();
+                    assert!(
+                        served.contains(&format!("## Notes from the session\n{NOTE}")),
+                        "{served}"
+                    );
+                    boxed_completion(async { Ok(("done".to_string(), vec![])) })
+                }
+            }
+        });
+
+        let outcome = drive_scripted(&mut ctx, &mut runner).await;
 
         assert_eq!(outcome, TurnOutcome::Completed);
         assert_eq!(calls.load(Ordering::SeqCst), 2);

@@ -11,6 +11,7 @@ pub(crate) mod conflict;
 mod conflict_choices;
 mod cost_report;
 pub(crate) mod envoy;
+mod envoy_note;
 #[cfg(test)]
 mod envoy_tools_tests;
 mod input;

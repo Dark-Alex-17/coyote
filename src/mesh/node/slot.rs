@@ -275,12 +275,14 @@ impl MeshSlot {
     /// stays open on disk, which is the price of never writing a stopped node's file. An
     /// envoy run in flight is cut short, since its reply would go out through the node
     /// being stopped. `Ok(false)` when nothing was running. The caller refreshes the
-    /// session's tool catalog afterwards so the `mesh__*` tools go with the node.
+    /// session's tool catalog afterwards so the `mesh__*` tools go with the node. The
+    /// session note goes too, since it was written for the node being stopped.
     pub(crate) async fn stop(&self) -> Result<bool> {
         if let Some(runtime) = self.get() {
             runtime.send_farewell().await;
         }
         let taken = self.inner.write().take();
+        self.set_session_note(None);
         match taken {
             Some(runtime) => {
                 if let Some(envoy) = self.envoy_delivery.envoy() {
@@ -468,6 +470,16 @@ impl MeshSlot {
     #[cfg(test)]
     pub(crate) fn user_brief(&self) -> Option<Arc<String>> {
         self.brief_board.user_brief()
+    }
+
+    /// True when the stored note changed.
+    pub(crate) fn set_session_note(&self, text: Option<String>) -> bool {
+        self.brief_board.set_session_note(text, self, &self.hooks)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn session_note(&self) -> Option<Arc<String>> {
+        self.brief_board.session_note()
     }
 
     pub(crate) fn brief(&self) -> Option<Arc<Brief>> {

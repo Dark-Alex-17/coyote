@@ -29,6 +29,15 @@ pub async fn handle_mesh_tool(
         }));
     }
 
+    // The note lives on the slot, not the node; dispatch admits the call only while the
+    // mesh takes progress points, which is while a node runs.
+    if cmd_name == envoy_note::name() {
+        return Ok(refusal_hints(
+            envoy_note::handle(&ctx.app.mesh, args),
+            prefix,
+        ));
+    }
+
     let Some(runtime) = ctx.app.mesh.get() else {
         return Ok(with_prose_hints(
             json!({

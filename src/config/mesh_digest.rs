@@ -450,8 +450,9 @@ impl MeshDigestDriver {
 
     /// Fences the digest at a session boundary: when the agent or session differs from
     /// the one last seen, the generation in flight is aborted and the digest cleared
-    /// under a new epoch. Takes the context by reference so the caller can hold whatever
-    /// guard it already has. Spawns nothing.
+    /// under a new epoch, and the session note, written for the session left behind, goes
+    /// with it. Takes the context by reference so the caller can hold whatever guard it
+    /// already has. Spawns nothing.
     pub(crate) fn observe_session(&mut self, ctx: &RequestContext) {
         let fingerprint = SessionFingerprint::of(ctx);
         if self.last_session.as_ref() == Some(&fingerprint) {
@@ -459,6 +460,7 @@ impl MeshDigestDriver {
         }
         self.abort_in_flight();
         ctx.app.mesh.clear_digest_for_new_epoch();
+        ctx.app.mesh.set_session_note(None);
         self.last_session = Some(fingerprint);
     }
 
@@ -2074,6 +2076,67 @@ mod tests {
                 requests[1]
             );
         }
+
+        /// `FakeModelHook` with the driver's clock read off the tokio clock: the driver
+        /// measures its interval on `std::time::Instant`, which paused time does not move.
+        struct PausedClockHook {
+            driver: parking_lot::Mutex<MeshDigestDriver>,
+            model: Arc<FakeModel>,
+            std_start: Instant,
+            tokio_start: tokio::time::Instant,
+        }
+
+        impl MeshDigestHook for PausedClockHook {
+            fn on_progress(&self, ctx: &RequestContext) {
+                let now = self.std_start + self.tokio_start.elapsed();
+                self.driver
+                    .lock()
+                    .maybe_refresh_in_turn(ctx, now, self.model.fetch(FIXED_DIGEST));
+            }
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn a_long_turn_regenerates_the_digest_at_progress_points_a_minute_apart() {
+            let mut ctx = test_ctx(MeshBrief::Auto);
+            Arc::get_mut(&mut ctx.app).unwrap().mesh = Arc::new(MeshSlot::without_node_gate());
+            add_n_turns(&mut ctx, 4);
+            let model = Arc::new(FakeModel::default());
+            let mut driver = MeshDigestDriver::without_node_gate();
+            driver.observe_session(&ctx);
+            let hook = Arc::new(PausedClockHook {
+                driver: parking_lot::Mutex::new(driver),
+                model: Arc::clone(&model),
+                std_start: Instant::now(),
+                tokio_start: tokio::time::Instant::now(),
+            });
+            ctx.app.mesh.set_digest_hook(hook.clone());
+            publish_mesh_snapshot(&ctx, TurnState::working_now());
+            let generation = |hook: &PausedClockHook| {
+                hook.driver
+                    .lock()
+                    .task
+                    .take()
+                    .expect("the progress point spawned a generation")
+            };
+
+            mesh_progress_point(&ctx);
+            generation(&hook).await.unwrap();
+            assert_eq!(model.calls(), 1);
+
+            ctx.edit_todos(|t| t.add("write the seam", None)).unwrap();
+            tokio::time::advance(MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1)).await;
+            mesh_progress_point(&ctx);
+            generation(&hook).await.unwrap();
+
+            assert_eq!(model.calls(), 2, "the second point regenerated the digest");
+            let requests = model.requests();
+            assert!(
+                requests[1].contains("[ ] 1. write the seam"),
+                "{}",
+                requests[1]
+            );
+            assert!(ctx.app.mesh.digest().is_some());
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2724,6 +2787,40 @@ mod tests {
             ctx.read().app.mesh.digest().is_none(),
             "a digest of one session must not be served for another"
         );
+    }
+
+    #[test]
+    fn a_session_switch_clears_the_session_note_and_keeps_the_user_note() {
+        let mut ctx = test_ctx(MeshBrief::Auto);
+        add_n_turns(&mut ctx, 1);
+        let ctx = shared(ctx);
+        let mut driver = MeshDigestDriver::without_node_gate();
+        driver.observe_session(&ctx.read());
+        {
+            let guard = ctx.read();
+            publish_mesh_snapshot(&guard, TurnState::idle_now());
+            guard
+                .app
+                .mesh
+                .set_user_brief(Some("Ask before merging".into()));
+            guard
+                .app
+                .mesh
+                .set_session_note(Some("Chose the streaming parser".into()));
+        }
+        driver.observe_session(&ctx.read());
+        assert!(
+            ctx.read().app.mesh.session_note().is_some(),
+            "the same session keeps its note"
+        );
+
+        switch_session(&ctx);
+        driver.observe_session(&ctx.read());
+
+        let mesh = Arc::clone(&ctx.read().app.mesh);
+        assert!(mesh.session_note().is_none());
+        assert_eq!(mesh.user_brief().unwrap().as_str(), "Ask before merging");
+        assert!(!mesh.brief().unwrap().text.contains("streaming"));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
