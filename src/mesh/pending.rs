@@ -598,6 +598,17 @@ pub(crate) enum SteerStep {
     OpeningFailed,
 }
 
+/// What became of one attempt to take a `SteerStep`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum StepOutcome {
+    /// This attempt took the step and saved it.
+    Taken,
+    /// The step was taken already, or may not be taken yet.
+    Refused,
+    /// Nothing was saved: no steer is filed under the id, or the write failed.
+    Unsaved,
+}
+
 impl SteerMark {
     /// A steer just filed, with no step taken.
     pub(crate) fn new(handle: SteerHandle, proposal: SteerProposal) -> Self {
@@ -972,18 +983,26 @@ impl InboundStore {
     /// saved once. `false` when the step was already taken or may not be taken yet,
     /// the record carries no steer, or it is gone.
     pub(crate) fn advance_steer(&self, id: &str, step: SteerStep) -> Result<bool> {
-        let advanced = self.file.with_locked_if_exists(|mut records| {
-            let advanced = records
+        Ok(self.take_steer_step(id, step)? == StepOutcome::Taken)
+    }
+
+    /// `advance_steer`, telling a step taken before apart from a steer that is gone.
+    pub(crate) fn take_steer_step(&self, id: &str, step: SteerStep) -> Result<StepOutcome> {
+        let outcome = self.file.with_locked_if_exists(|mut records| {
+            let Some(mark) = records
                 .iter_mut()
                 .find(|record| record.id == id)
                 .and_then(|record| record.steer.as_mut())
-                .is_some_and(|mark| mark.advance(step));
-            if advanced {
-                self.file.write_all(&records)?;
+            else {
+                return Ok(StepOutcome::Unsaved);
+            };
+            if !mark.advance(step) {
+                return Ok(StepOutcome::Refused);
             }
-            Ok(advanced)
+            self.file.write_all(&records)?;
+            Ok(StepOutcome::Taken)
         })?;
-        Ok(advanced.unwrap_or(false))
+        Ok(outcome.unwrap_or(StepOutcome::Unsaved))
     }
 
     /// `true` when a record with `id` was there to remove.

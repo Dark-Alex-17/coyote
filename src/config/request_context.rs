@@ -61,7 +61,7 @@ use crate::mcp::{
 use crate::mesh::events::MeshEvent;
 use crate::mesh::idle::IdleNotify;
 use crate::mesh::notify::{NoticeText, Source};
-use crate::mesh::pending::SteerMark;
+use crate::mesh::pending::{SteerMark, StepOutcome};
 use crate::mesh::request::short;
 use crate::mesh::steering::answer;
 use crate::mesh::steering::handoff::HandOff;
@@ -2181,11 +2181,13 @@ impl RequestContext {
 
     /// Records that `handle` was put before the model, saves its steer delivered so no
     /// route hands it over again after a restart, and tells the owner. True, and the
-    /// owner told, only when this call newly saved the steer delivered, so however many
-    /// routes or contexts sharing the mesh hand it over, the delivery is reported once.
+    /// owner told, once per context, unless the steer was already saved delivered, so
+    /// however many contexts sharing the mesh hand it over, the delivery is reported
+    /// once. A steer settled before this runs, as one the model answers in the turn it
+    /// was handed in, cannot be saved delivered and is still reported.
     pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) -> bool {
         if !self.steers_handed.lock().insert(handle.clone())
-            || !self.app.mesh.note_steer(handle, NotedStep::Delivered)
+            || self.app.mesh.note_steer(handle, NotedStep::Delivered) == StepOutcome::Refused
         {
             return false;
         }
@@ -11854,6 +11856,28 @@ mod steer_delivery_tests {
         other.commit_steer_handoffs(&second);
 
         assert!(session.delivered("s1"));
+        assert_eq!(steered_lines(&idle).len(), 1, "{:?}", idle.texts());
+        assert_eq!(handed_fires(&hooks).len(), 1);
+        session.stop().await;
+    }
+
+    /// A steer the model answers in the turn it was handed in is settled, and its record
+    /// gone, by the time the request is committed; the owner is still told it was
+    /// handed, once, with one `mesh.steer.handed`.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_steer_answered_in_its_own_turn_still_tells_the_owner_once() {
+        let session = SteeringSession::start("rc-steer-answered-in-turn").await;
+        let idle = session.record_owner_notices();
+        let hooks = session.record_hooks();
+        session.file_steer("s1", "answered-probe");
+        let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut input);
+        assert!(sent(&input).contains("answered-probe"));
+
+        session.close_steer("s1");
+        session.ctx.commit_steer_handoffs(&input);
+        session.ctx.commit_steer_handoffs(&input);
+
         assert_eq!(steered_lines(&idle).len(), 1, "{:?}", idle.texts());
         assert_eq!(handed_fires(&hooks).len(), 1);
         session.stop().await;

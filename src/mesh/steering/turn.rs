@@ -4,7 +4,7 @@ use super::handoff::HandOff;
 use super::{SteerHandle, SteerNotice, SteerRef};
 use crate::config::SteerTurn;
 use crate::mesh::MeshSlot;
-use crate::mesh::pending::SteerStep;
+use crate::mesh::pending::{SteerStep, StepOutcome};
 use crate::mesh::redact_hashes;
 
 use log::warn;
@@ -50,28 +50,28 @@ impl MeshSlot {
         None
     }
 
-    /// Saves `step` for the steer `handle` names, after a restart included; `true` only
-    /// when this call took it. `Delivered` keeps every route from handing the steer
+    /// Saves `step` for the steer `handle` names, after a restart included, and says
+    /// whether this call took it. `Delivered` keeps every route from handing the steer
     /// over again. `OpeningFailed` lets the turn-start and tool-round routes hand over
     /// a steer whose autonomous turn was let go before its opening reached the model;
     /// the claim stays, so no second autonomous turn is begun. A failed write is only
-    /// logged: the steer stays as this process already treats it.
-    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: NotedStep) -> bool {
+    /// logged and reported `Unsaved`: the steer stays as this process already treats it.
+    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: NotedStep) -> StepOutcome {
         let Some(store) = self.inbound_store() else {
-            return false;
+            return StepOutcome::Unsaved;
         };
         let (step, what) = match step {
             NotedStep::Delivered => (SteerStep::Delivered, "mark a steer delivered"),
             NotedStep::OpeningFailed => (SteerStep::OpeningFailed, "mark a steer turn failed"),
         };
-        match store.advance_steer(handle.correlation_id(), step) {
-            Ok(advanced) => advanced,
+        match store.take_steer_step(handle.correlation_id(), step) {
+            Ok(outcome) => outcome,
             Err(err) => {
                 warn!(
                     "Mesh inbound store could not {what}: {}",
                     redact_hashes(&format!("{err:#}"))
                 );
-                false
+                StepOutcome::Unsaved
             }
         }
     }
@@ -410,7 +410,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn noting_a_steer_step_reports_true_only_for_the_call_that_saved_it() {
+    async fn noting_a_steer_step_tells_taken_from_refused_and_unsaved() {
         let (_node, slot, sender, relay_handle) = steering_node_for("steer-turn-note").await;
         let now = SystemTime::now();
         let store = slot.inbound_store().unwrap();
@@ -418,25 +418,35 @@ mod tests {
         let handle =
             SteerHandle::mint(&sender.identity_hash, &sender.destination_hash, "s1").unwrap();
 
-        assert!(!slot.note_steer(&handle, NotedStep::OpeningFailed));
+        let note = |handle: &SteerHandle, step| slot.note_steer(handle, step);
+        assert_eq!(
+            note(&handle, NotedStep::OpeningFailed),
+            StepOutcome::Refused
+        );
         assert!(!steer_mark(&slot, "s1").opening_failed);
 
-        assert!(slot.note_steer(&handle, NotedStep::Delivered));
+        assert_eq!(note(&handle, NotedStep::Delivered), StepOutcome::Taken);
         assert!(steer_mark(&slot, "s1").delivered);
-        assert!(!slot.note_steer(&handle, NotedStep::Delivered));
+        assert_eq!(note(&handle, NotedStep::Delivered), StepOutcome::Refused);
 
         assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
         assert!(claimed(&slot, "s1"));
         assert!(!store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
 
-        assert!(slot.note_steer(&handle, NotedStep::OpeningFailed));
+        assert_eq!(note(&handle, NotedStep::OpeningFailed), StepOutcome::Taken);
         assert!(steer_mark(&slot, "s1").opening_failed);
-        assert!(!slot.note_steer(&handle, NotedStep::OpeningFailed));
+        assert_eq!(
+            note(&handle, NotedStep::OpeningFailed),
+            StepOutcome::Refused
+        );
 
         let gone =
             SteerHandle::mint(&sender.identity_hash, &sender.destination_hash, "gone").unwrap();
-        assert!(!slot.note_steer(&gone, NotedStep::Delivered));
-        assert!(!MeshSlot::default().note_steer(&handle, NotedStep::Delivered));
+        assert_eq!(note(&gone, NotedStep::Delivered), StepOutcome::Unsaved);
+        assert_eq!(
+            MeshSlot::default().note_steer(&handle, NotedStep::Delivered),
+            StepOutcome::Unsaved
+        );
 
         assert!(slot.stop().await.unwrap());
         relay_handle.abort();
