@@ -39,7 +39,7 @@ mod peer_facts;
 mod peers;
 pub(crate) mod pending;
 pub(crate) mod people;
-mod periodic;
+pub(crate) mod periodic;
 #[cfg(test)]
 mod pins;
 mod propagation;

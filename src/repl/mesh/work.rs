@@ -468,7 +468,7 @@ pub(super) fn work_cancel(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         .duration_since(UNIX_EPOCH)
         .unwrap_or_default()
         .as_secs();
-    owner::cancel(&cache_dir, task, now)?;
+    owner::cancel(&cache_dir, task, now, ctx.app.mesh.hooks())?;
     out_text(&format!(
         "Cancelled task {task}; the worker stops it and tells the session that sent it."
     ));

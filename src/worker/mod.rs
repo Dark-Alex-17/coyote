@@ -4,6 +4,7 @@
 mod boxes;
 mod fetch_inputs;
 mod intake;
+pub(crate) mod notices;
 pub(crate) mod owner;
 mod publish;
 mod replies;
