@@ -1,7 +1,8 @@
 //! Black-box coverage of `.mesh setup`, through the real `coyote` binary in a pty:
 //!
 //! - The wizard asks, in order: the display name, the person name, the mesh service,
-//!   whether to join at startup, the brief, and the mailbox server.
+//!   whether to join at startup, the brief, the mailbox server, and whether to reach
+//!   sessions beyond this network.
 //! - "One with its own name" asks for "The name the mesh service runs under:".
 //! - The confirm defaults to No. Yes writes the `mesh:` block of config.yaml, keeps
 //!   every other key, and keeps the old file as config.yaml.bak.
@@ -57,6 +58,7 @@ const Q_SERVICE_NAME: &str = r"The name the mesh service runs under:";
 const Q_JOIN: &str = r"Join the mesh whenever Coyote starts\?";
 const Q_BRIEF: &str = r"What should your envoy tell trusted people who ask about this session\?";
 const Q_MAILBOX: &str = r"Add a mailbox server, where messages wait while you are away\?";
+const Q_WIDER: &str = r"Reach sessions beyond this network\?";
 const Q_CONFIRM: &str = r"Write these settings to config\.yaml\?";
 const CONFIRM_READY: &str = r"y/N";
 
@@ -182,8 +184,8 @@ fn pick(session: &mut Target, filter: &str) {
 
 /// Sends `.mesh setup` and walks every question, answering a fresh config the way the
 /// first-run test does: display "Alpha", person "Pat", a named mesh service "work",
-/// join at startup, brief manual, the mailbox list kept. Returns the text shown at the
-/// confirm (the before/after table).
+/// join at startup, brief manual, the mailbox list kept, this network only. Returns the
+/// text shown at the confirm (the before/after table).
 fn walk_fresh_answers(session: &mut Target) -> String {
     keys(session, ".mesh setup\r");
     ask(session, Q_DISPLAY, TEXT_READY);
@@ -217,6 +219,8 @@ fn walk_fresh_answers(session: &mut Target) -> String {
     pick(session, "manual");
     ask(session, Q_MAILBOX, MENU_READY);
     pick(session, "Keep the list");
+    ask(session, Q_WIDER, MENU_READY);
+    pick(session, "only this network");
     ask(session, Q_CONFIRM, CONFIRM_READY)
 }
 
@@ -329,6 +333,8 @@ fn yes_writes_the_mesh_block_with_a_backup_and_the_same_answers_again_change_not
     pick(&mut session, "manual");
     ask(&mut session, Q_MAILBOX, MENU_READY);
     pick(&mut session, "Keep the list");
+    ask(&mut session, Q_WIDER, MENU_READY);
+    pick(&mut session, "only this network");
     let again = wait_for_text(&mut session, ALREADY_MATCH);
     wait_for(&mut session, SESSION_PROMPT);
     settle(&mut session);
@@ -438,6 +444,8 @@ fn type_a_new_one_replaces_and_none_takes_the_key_out() {
     pick(&mut session, "manual");
     ask(&mut session, Q_MAILBOX, MENU_READY);
     pick(&mut session, "Keep the list");
+    ask(&mut session, Q_WIDER, MENU_READY);
+    pick(&mut session, "only this network");
     let table = ask(&mut session, Q_CONFIRM, CONFIRM_READY);
     assert!(table.contains("Beta"), "{table}");
     keys(&mut session, "y");
