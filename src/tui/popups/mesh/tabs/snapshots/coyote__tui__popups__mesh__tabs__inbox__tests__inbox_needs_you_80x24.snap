@@ -15,7 +15,7 @@ expression: harness.draw()
 "R│ ▌ Should I rebase parser-fix onto main first, or wait for your merge? I   ││ "
 " │ ▌ don't want to step on your branch.                                      ││ "
 " │ ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
-" │ c command to composer                                                      │ "
+" │ a answer…   x dismiss…   c command to composer                             │ "
 " └ ↑↓ scroll  d details  Esc back to the list ────────────────────────────────┘ "
 "                                                                                "
 "────────────────────────────────────────────────────────────────────────────────"

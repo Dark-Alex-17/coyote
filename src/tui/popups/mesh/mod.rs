@@ -29,7 +29,7 @@ use super::kit::hub::{Hub, HubItem};
 use super::kit::list::{Column, StyledRow};
 use super::kit::tabs::{Tabs, tab_strip};
 use super::run::{core_job, result_banner};
-use super::{OpenOpts, PopupCx, PopupKey, PopupOutcome, RunResult};
+use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAnswer, PromptRequest};
 use crate::repl::mesh::{ShareMatches, share_matches};
@@ -53,6 +53,7 @@ use std::time::SystemTime;
 use tabs::{Enter, Filter, MenuSpec, Rows, TabSpec};
 use tree::{Segment, Tone, Tree};
 
+pub(crate) use dialogs::answer::claims_line;
 pub(crate) use tree::RowKey;
 pub(crate) use view::{MeshView, Presence, Standing};
 
@@ -214,6 +215,9 @@ pub(crate) struct State {
     /// confirmation its core asks names as doing the same. Kept only until
     /// that confirmation is asked or the action's result returns.
     run_line: Option<String>,
+    /// The question the area was opened to answer, until the view it is
+    /// looked up in is loaded.
+    pending: Option<PopupFocus>,
     tree: Tree,
     folds: HashSet<RowKey>,
     /// Which of the shown tab's filters the list shows, by index.
@@ -265,6 +269,7 @@ impl State {
             under: None,
             asked: None,
             run_line: None,
+            pending: None,
             tree: Tree::default(),
             folds: HashSet::new(),
             filter: 0,
@@ -292,6 +297,7 @@ impl State {
         }
         self.view = Some(data);
         self.rebuild();
+        self.answer_pending();
     }
 
     /// Keeps what the share pattern `key` reaches, which the panes of its rules
@@ -443,9 +449,11 @@ impl State {
             Some(data) => {
                 let target = data.target(key.as_ref());
                 let menu = self.menu_spec();
-                self.action_specs()
+                let specs = self.action_specs();
+                specs
                     .iter()
                     .filter(|spec| menu.is_none_or(|menu| (menu.shown)(&target, spec, cx)))
+                    .filter(|spec| !shadowed(specs, spec, &target, cx))
                     .map(|spec| spec.to_action(&target, cx))
                     .collect()
             }
@@ -871,9 +879,18 @@ impl State {
         self.run_key(key, cx)
     }
 
-    /// Runs the action shown under `key`.
+    /// Runs the action shown under `key`: of the actions sharing it, the
+    /// first that applies to the highlighted row.
     fn run_key(&mut self, key: &'static str, cx: &PopupCx) -> PopupOutcome {
-        match self.action_specs().iter().find(|spec| spec.key == key) {
+        let row = self.selected_key();
+        let applies = |spec: &&ActionSpec| {
+            self.view
+                .as_ref()
+                .is_some_and(|data| (spec.applies)(&data.target(row.as_ref()), cx).is_ok())
+        };
+        let keyed = || self.action_specs().iter().filter(|spec| spec.key == key);
+        let spec = keyed().find(applies).or_else(|| keyed().next());
+        match spec {
             Some(spec) => self.run(spec, cx),
             None => PopupOutcome::None,
         }
@@ -1018,6 +1035,17 @@ impl State {
         }
         self.banner = banner;
     }
+}
+
+/// Whether `spec` gives way to another of `specs` under the same key that
+/// applies to the row when `spec` does not: one key may stand for different
+/// actions on different rows, and the row is offered the one it takes.
+fn shadowed(specs: &[ActionSpec], spec: &ActionSpec, target: &Target<'_>, cx: &PopupCx) -> bool {
+    let applies = |spec: &ActionSpec| (spec.applies)(target, cx).is_ok();
+    !applies(spec)
+        && specs
+            .iter()
+            .any(|other| other.key == spec.key && applies(other))
 }
 
 /// The form `form` held, an empty one left in its place until the dialog
