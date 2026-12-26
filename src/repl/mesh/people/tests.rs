@@ -982,3 +982,117 @@ fn info_offers_the_sessions_seen_then_the_users_known() {
         ]
     );
 }
+
+/// A row waiting on your reply code ends its `state` cell on the waiting line, under
+/// any other state it has; a session no other row lists gets a row of its own; a row
+/// with nothing waiting is left as it was.
+#[test]
+fn a_row_waiting_on_your_reply_code_says_so_last_in_its_state() {
+    let now = SystemTime::now();
+    let mut stale = peer(Some("Ann"), PEER_STALE_AFTER.as_secs(), now);
+    stale.destination_hash = "11".repeat(16);
+    let waiting = |row: PeerRow| PeopleRow {
+        row,
+        awaiting_reply: Some(now - Duration::from_secs(60)),
+    };
+    let rows = [
+        waiting(PeerRow::Heard(
+            stale,
+            "trusted",
+            None,
+            HeardFacts::default(),
+        )),
+        waiting(PeerRow::AwaitingOnly {
+            destination: "22".repeat(16),
+            identity: Some("33".repeat(16)),
+            trust: "trusted",
+        }),
+        PeopleRow {
+            row: PeerRow::Heard(
+                PeerRecord {
+                    identity_hash: "ef".repeat(16),
+                    ..peer(None, 5, now)
+                },
+                "trusted",
+                None,
+                HeardFacts::default(),
+            ),
+            awaiting_reply: None,
+        },
+    ];
+
+    let text = render_people(&rows, &Namer::default(), now, CommandPrefix::Dot).plain();
+
+    let cells = table_rows(&text);
+    let stale_state = &cells[0][5];
+    assert!(stale_state.starts_with("(stale: "), "{text}");
+    assert!(
+        stale_state.ends_with(")\n(waiting for them to accept your reply code)"),
+        "{text}"
+    );
+    assert_eq!(
+        cells[1][2..],
+        [
+            "trusted",
+            "-",
+            "-",
+            "(not seen)\n(waiting for them to accept your reply code)",
+            "33333333 / 22222222",
+        ],
+        "{text}"
+    );
+    assert_eq!(cells[2][5], "", "{text}");
+    assert!(
+        !text.contains(KEY_CHANGED_LEAD),
+        "an awaiting row has no footer: {text}"
+    );
+}
+
+/// `.mesh people info <session>` puts the waiting line right after `trust:`.
+#[test]
+fn the_session_detail_says_it_is_waiting_right_after_its_trust() {
+    let now = SystemTime::now();
+    let lines = peer_detail_lines(
+        &"ab".repeat(16),
+        Some(&peer(Some("Ann"), 5, now)),
+        None,
+        None,
+        &KnockLookup::NotKnocked,
+        "trusted",
+        now,
+    );
+
+    let text = joined_text(with_awaiting_reply(lines), "\n").plain();
+
+    assert!(
+        text.contains("\ntrust: trusted\nwaiting for them to accept your reply code\nprotocol: "),
+        "{text}"
+    );
+}
+
+/// `.mesh people info <user>` ends a waiting session's line on the wait.
+#[test]
+fn the_user_detail_ends_a_waiting_sessions_line_on_the_wait() {
+    let destination = "ab".repeat(16);
+    let line = |awaiting| {
+        user_session_line(
+            "Ann / laptop".to_string(),
+            &destination,
+            "trusted",
+            "last seen 5s ago",
+            awaiting,
+        )
+        .plain()
+    };
+
+    assert_eq!(
+        line(true),
+        format!(
+            "  Ann / laptop . {destination} . trusted . last seen 5s ago . waiting for them to accept your reply code"
+        )
+    );
+    assert_eq!(
+        line(false),
+        format!("  Ann / laptop . {destination} . trusted . last seen 5s ago")
+    );
+}

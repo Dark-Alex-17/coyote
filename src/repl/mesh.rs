@@ -78,23 +78,25 @@ use crate::mesh::shares::{
     WriteScope, case_folding_hint, is_broad_pattern, is_canonical_peer, protected_segment,
     quoted_share_write, refused_at_load, shown_refusal, validate_override, validate_pattern,
 };
+#[cfg(test)]
+use crate::mesh::trust::KeyChange;
 use crate::mesh::trust::{
-    BindingConflict, Decision, Forgotten, IdentityStanding, KeyChange, LiveMesh, Rule,
-    SELF_TRUST_LABEL, SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions,
-    TrustOutcome, TrustRecord, TrustStore, Verdict, decode_name_hash, parse_hash, same_hash,
-    trust_label,
+    BindingConflict, Decision, Forgotten, IdentityStanding, LiveMesh, Rule, SELF_TRUST_LABEL,
+    SelfTrustRotation, ServedBy, TRUST_LABELS, Tier, TrustChange, TrustOptions, TrustOutcome,
+    TrustRecord, TrustStore, Verdict, same_hash, trust_label,
 };
+#[cfg(all(test, unix))]
+use crate::mesh::trust::{decode_name_hash, parse_hash};
 use crate::mesh::wire_path::{WIRE_PATH_MAX_BYTES, WirePath};
 use crate::mesh::{
     AddressName, AlreadyClosed, AskPolicy, AskRefusal, DialAdvice, DialFailure, FetchReport,
     ForegroundLending, HEARTBEAT_PERIOD_SECS, HEARTBEAT_SECS, HUMAN_DECLINED, InstanceSession,
     InterfaceState, InterfaceStatus, LoggingInboundSink, MAX_WANTS_PER_FETCH, MESH_ALREADY_ON,
     MeshPaths, MeshRuntime, NameTarget, NodeOptions, PATH_REQUEST_TIMEOUT, PEER_STALE_AFTER,
-    PEER_TTL, PROPAGATION_NODE_TTL, PeerFacts, PeerRecord, PropagationNodeRecord, ReadEffort,
-    Rfc3339, RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text,
-    canonical_hash, canonicalize, decode_hex, destination_address, display_text, hex_lower,
-    human_size, listed_destination, parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc,
-    session_tail, short, span_text,
+    PEER_TTL, PROPAGATION_NODE_TTL, PeerRecord, PropagationNodeRecord, ReadEffort, Rfc3339,
+    RowRefusal, SyncError, TrackedOpen, TrackedSend, TrustedContact, age_text, canonical_hash,
+    canonicalize, decode_hex, display_text, hex_lower, human_size, listed_destination,
+    parse_rfc3339, redact_hashes, refuse_symlink, rfc3339_utc, session_tail, short, span_text,
 };
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
 use crate::render::{QuotingError, error_notice};
@@ -947,22 +949,6 @@ fn unknown_command_error(group: &str, verb: &str) -> String {
 
 pub(crate) const UNKNOWN_COMMAND_LEAD: &str = "Unknown .mesh command '";
 pub(crate) const UNKNOWN_COMMAND_TAIL: &str = "'. Type `.mesh help` for the list.";
-
-/// Whether the list grants `identity` every destination, which makes `.mesh access revoke
-/// <destination>` of one of its instances a refusal; the lines that name what to do with
-/// an old key name `access block` instead then.
-fn grants_all(store: &TrustStore, identity: &str) -> bool {
-    standing_grants_all(store.identity_standing(identity))
-}
-
-fn standing_grants_all(standing: IdentityStanding) -> bool {
-    matches!(
-        standing,
-        IdentityStanding::Trusted {
-            all_destinations: true
-        }
-    )
-}
 
 /// A peer-side refusal shown as `shown`, the refusal with the peer's name as its only peer
 /// run, followed by whatever `err` adds after `remedy`. Every command in it follows the

@@ -21,6 +21,15 @@
 //! - With the mesh off the command is refused and prints no reply code.
 //! - A menu pick with no flag trusts and prints the reply code; connecting twice with
 //!   the same code is harmless (no error, no duplicate trust rows).
+//! - Connect records an owner-only waiting row (no reply code, no token) and prints a
+//!   line saying how to see a lost reply code again.
+//! - The inviter is then tagged "waiting for them to accept your reply code" in the
+//!   people list, its session detail and `.mesh doctor <who>`; doctor only reads.
+//! - Connecting again with the same code reprints the same reply code and keeps one
+//!   row.
+//! - Revoking or blocking the inviting session, or blocking its user, clears the tag
+//!   and the row.
+//! - A trusted inviter not seen on a later start is still listed with the tag.
 //!
 //! The invite codes are built here from the invite code layout in `src/mesh/invite.rs`
 //! (version, 16-byte session address, 10-byte token, base32 in groups of four, two
@@ -444,6 +453,277 @@ fn malformed_codes_are_refused_without_a_reply_code() {
         !trust_file(&probe).contains(&inviter.session),
         "{}",
         trust_file(&probe)
+    );
+    exit_clean(&mut session);
+}
+
+// --- the pending reply code ----------------------------------------------------------
+
+const LOST_CODE: &str =
+    "Lost the reply code? Run `.mesh connect` with the same invite code again to see it.";
+const WAITING_TAG: &str = "waiting for them to accept your reply code";
+const DOCTOR_CLEARS: &str = "it clears once you message or check on them";
+const DOCTOR_FIX: &str = "Send them the reply code again";
+
+/// Runs a command that prints a report and returns the escape-stripped text from the
+/// end of the typed line through the next prompt.
+fn report(session: &mut Target, line: &str) -> String {
+    session.send(format!("{line}\r")).unwrap();
+    let (_, typed) = wait_for_match(session, r"\r\n");
+    let (rest, _) = wait_for_match(session, SESSION_PROMPT);
+    strip_escapes(&[typed, rest].concat())
+}
+
+fn connects_file(probe: &Probe) -> PathBuf {
+    probe.dirs().cache.join("mesh").join("connects.jsonl")
+}
+
+/// The table records of `text` that name `session` by its short id: each record is
+/// the row's first line plus its wrapped continuation lines, up to the next rule.
+fn rows_naming(text: &str, session: &str) -> Vec<String> {
+    let lines: Vec<&str> = text.lines().collect();
+    // A rule is drawn in box characters alone (no space, no letter or digit); the
+    // pty text helpers may not decode those as UTF-8, so the rule is told by shape.
+    let rule = |l: &str| {
+        let t = l.trim();
+        !t.is_empty() && !t.contains(' ') && !t.chars().any(|c| c.is_ascii_alphanumeric())
+    };
+    let mut records = Vec::new();
+    for (i, line) in lines.iter().enumerate() {
+        if line.contains(&session[..8]) {
+            let record: Vec<&str> = lines[i..]
+                .iter()
+                .take_while(|l| !rule(l))
+                .copied()
+                .collect();
+            records.push(record.join("\n"));
+        }
+    }
+    records
+}
+
+fn reply_code_of(out: &str) -> String {
+    let line = out
+        .lines()
+        .find(|l| l.contains(REPLY_LINE))
+        .unwrap_or_else(|| panic!("no reply code line: {out}"));
+    line[line.find("mesh-").unwrap()..]
+        .split_whitespace()
+        .next()
+        .unwrap()
+        .to_string()
+}
+
+/// Connect prints the recovery line for a lost reply code, records an owner-only row
+/// that holds no code, and the inviter then carries the waiting tag in the people list,
+/// its session detail and `.mesh doctor <who>`, which also names the fix. Another
+/// trusted session that was never connected to carries no tag.
+#[test]
+fn connect_tags_the_inviter_as_waiting_everywhere_it_is_shown() {
+    let probe = new_probe("pending-tag", true);
+    let inviter = Inviter::new();
+    let other = Inviter::new();
+    plant_heard(&probe, &[&inviter, &other]);
+    let mut session = start(&probe);
+
+    report(
+        &mut session,
+        &format!(".mesh access trust session {} --yes", other.session),
+    );
+    let before = report(&mut session, ".mesh people list");
+    assert!(
+        !before.contains(WAITING_TAG),
+        "tag before any connect: {before}"
+    );
+
+    let out = run(
+        &mut session,
+        &format!(".mesh connect {} --session", inviter.code()),
+    );
+    let code = reply_code_of(&out);
+    assert!(out.contains(LOST_CODE), "no lost-code line: {out}");
+
+    let path = connects_file(&probe);
+    let stored = fs::read_to_string(&path)
+        .unwrap_or_else(|e| panic!("no connects.jsonl at {}: {e}", path.display()));
+    assert!(stored.contains(&inviter.session), "{stored}");
+    assert!(
+        !stored.contains(&code),
+        "the row holds the reply code: {stored}"
+    );
+    assert!(
+        !stored.contains("probetoken"),
+        "the row holds the token: {stored}"
+    );
+    let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+    assert_eq!(mode, 0o600, "connects.jsonl is {mode:o}");
+
+    let list = report(&mut session, ".mesh people list");
+    let rows = rows_naming(&list, &inviter.session);
+    assert!(
+        rows.iter().any(|r| r.contains(WAITING_TAG)),
+        "the inviter's list row has no tag: {list}"
+    );
+    assert!(
+        rows_naming(&list, &other.session)
+            .iter()
+            .all(|r| !r.contains(WAITING_TAG)),
+        "a session never connected to is tagged: {list}"
+    );
+    assert_eq!(list.matches(WAITING_TAG).count(), 1, "{list}");
+
+    let detail = report(
+        &mut session,
+        &format!(".mesh people info {}", &inviter.session[..8]),
+    );
+    assert!(detail.contains(WAITING_TAG), "session detail: {detail}");
+    let other_detail = report(
+        &mut session,
+        &format!(".mesh people info {}", &other.session[..8]),
+    );
+    assert!(!other_detail.contains(WAITING_TAG), "{other_detail}");
+
+    let doctor = report(
+        &mut session,
+        &format!(".mesh doctor {}", &inviter.session[..8]),
+    );
+    assert!(doctor.contains(WAITING_TAG), "doctor <who>: {doctor}");
+    assert!(doctor.contains(DOCTOR_CLEARS), "doctor <who>: {doctor}");
+    assert!(doctor.contains(DOCTOR_FIX), "doctor <who>: {doctor}");
+    let other_doctor = report(
+        &mut session,
+        &format!(".mesh doctor {}", &other.session[..8]),
+    );
+    assert!(!other_doctor.contains("reply code"), "{other_doctor}");
+
+    // Doctor only reads: the row is still there and still tagged.
+    let again = report(&mut session, ".mesh people list");
+    assert!(
+        again.contains(WAITING_TAG),
+        "doctor cleared the tag: {again}"
+    );
+    exit_clean(&mut session);
+}
+
+/// A second connect with the same code prints the same reply code and replaces the row.
+#[test]
+fn reconnecting_reprints_the_same_reply_code_and_keeps_one_row() {
+    let probe = new_probe("pending-again", true);
+    let inviter = Inviter::new();
+    plant_heard(&probe, &[&inviter]);
+    let mut session = start(&probe);
+    let line = format!(".mesh connect {} --session", inviter.code());
+    let first = reply_code_of(&run(&mut session, &line));
+    let second_out = run(&mut session, &line);
+    assert_eq!(reply_code_of(&second_out), first, "{second_out}");
+    assert!(second_out.contains(LOST_CODE), "{second_out}");
+    let stored = fs::read_to_string(connects_file(&probe)).unwrap();
+    assert_eq!(
+        stored.matches(&inviter.session).count(),
+        1,
+        "the reconnect added a row: {stored}"
+    );
+    let list = report(&mut session, ".mesh people list");
+    assert_eq!(list.matches(WAITING_TAG).count(), 1, "{list}");
+    exit_clean(&mut session);
+}
+
+fn assert_cleared(session: &mut Target, probe: &Probe, inviter: &Inviter, how: &str) {
+    let list = report(session, ".mesh people list");
+    assert!(!list.contains(WAITING_TAG), "{how} left the tag: {list}");
+    let doctor = report(session, &format!(".mesh doctor {}", &inviter.session[..8]));
+    assert!(
+        !doctor.contains(WAITING_TAG),
+        "{how}: doctor <who>: {doctor}"
+    );
+    let stored = fs::read_to_string(connects_file(probe)).unwrap_or_default();
+    assert!(
+        !stored.contains(&inviter.session),
+        "{how} left the row: {stored}"
+    );
+}
+
+/// Revoking (untrusting) the inviting session clears the waiting tag and the row.
+#[test]
+fn revoking_the_inviter_clears_the_tag() {
+    let probe = new_probe("pending-revoke", true);
+    let inviter = Inviter::new();
+    plant_heard(&probe, &[&inviter]);
+    let mut session = start(&probe);
+    run(
+        &mut session,
+        &format!(".mesh connect {} --session", inviter.code()),
+    );
+    assert!(report(&mut session, ".mesh people list").contains(WAITING_TAG));
+    let out = report(
+        &mut session,
+        &format!(".mesh access revoke session {} --yes", inviter.session),
+    );
+    assert!(!out.contains("Error"), "{out}");
+    assert_cleared(&mut session, &probe, &inviter, "revoke session");
+    exit_clean(&mut session);
+}
+
+/// Blocking the inviting session, or the inviter's user, clears the waiting tag.
+#[test]
+fn blocking_the_inviter_clears_the_tag() {
+    for (label, scope, target) in [
+        ("pending-block-s", "--session", "session"),
+        ("pending-block-u", "--user", "user"),
+    ] {
+        let probe = new_probe(label, true);
+        let inviter = Inviter::new();
+        plant_heard(&probe, &[&inviter]);
+        let mut session = start(&probe);
+        run(
+            &mut session,
+            &format!(".mesh connect {} {scope}", inviter.code()),
+        );
+        assert!(report(&mut session, ".mesh people list").contains(WAITING_TAG));
+        let user_detail = report(
+            &mut session,
+            &format!(".mesh people info {}", &inviter.user[..8]),
+        );
+        assert!(
+            user_detail.contains(WAITING_TAG),
+            "{scope}: user detail: {user_detail}"
+        );
+        run_until(
+            &mut session,
+            &format!(".mesh access block {target} {} --yes", inviter.session),
+            r"Blocked [^\r\n]*lifts it\.",
+        );
+        assert_cleared(&mut session, &probe, &inviter, &format!("block {target}"));
+        exit_clean(&mut session);
+    }
+}
+
+/// A trusted inviter not heard (the peer table gone on a later start) still shows in
+/// the people list with the tag, and the row survives a restart.
+#[test]
+fn an_unheard_trusted_inviter_is_listed_with_the_tag() {
+    let probe = new_probe("pending-unheard", true);
+    let inviter = Inviter::new();
+    plant_heard(&probe, &[&inviter]);
+    let mut session = start(&probe);
+    run(
+        &mut session,
+        &format!(".mesh connect {} --session", inviter.code()),
+    );
+    exit_clean(&mut session);
+
+    let peers = probe.dirs().cache.join("mesh").join("peers.json");
+    let _ = fs::remove_file(&peers);
+    let mut session = start(&probe);
+    let list = report(&mut session, ".mesh people list");
+    let rows = rows_naming(&list, &inviter.session);
+    assert!(
+        !rows.is_empty(),
+        "the trusted inviter is not listed: {list}"
+    );
+    assert!(
+        rows.iter().any(|r| r.contains(WAITING_TAG)),
+        "the unheard inviter's row has no tag: {list}"
     );
     exit_clean(&mut session);
 }

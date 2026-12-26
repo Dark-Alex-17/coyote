@@ -10,6 +10,7 @@ mod card_memory;
 pub(crate) mod card_refusals;
 #[cfg(test)]
 pub(crate) mod conformance;
+pub(crate) mod connects;
 pub(crate) mod decline;
 pub(crate) mod doctor;
 pub(crate) mod envoy;
