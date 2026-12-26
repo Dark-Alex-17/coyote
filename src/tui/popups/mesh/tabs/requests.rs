@@ -1,5 +1,6 @@
 //! The Requests tab: the contact and access requests waiting on the user.
 
+use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
 use super::super::dialogs::answer;
 use super::super::dialogs::compose::{trust_session, trust_user};
@@ -11,6 +12,7 @@ use super::inbox::{self, Sender, ago, barred, note};
 use super::{Enter, Filter, Rows, TabSpec};
 use crate::repl::mesh::{InfoSubject, Verb, people_info_core};
 use crate::tui::popups::kit::detail::{DetailPane, Section};
+use crate::tui::popups::kit::frame::HintLadder;
 use ratatui::style::Style;
 use ratatui::text::{Line, Span};
 
@@ -20,10 +22,25 @@ pub(super) static SPEC: TabSpec = TabSpec {
         items: rows,
         only_with_items: true,
     },
+    hints: HINTS,
     detail,
     on_enter,
     ..TabSpec::EMPTY
 };
+
+const HINTS: HintLadder = &[
+    &[
+        "Tab next tab",
+        MOVE,
+        "1-4 filter",
+        "Enter open",
+        "Space actions",
+        "/ search",
+        "? keys",
+        "Esc close",
+    ],
+    &["Tab next tab", "1-4 filter", "Space actions", "Esc close"],
+];
 
 /// Every request, then each kind of request alone.
 pub(super) static FILTERS: &[Filter] = &[
@@ -407,6 +424,7 @@ mod tests {
     use super::super::super::dialogs::Modal;
     use super::super::super::fixtures::{self, session_id};
     use super::super::super::test_support::{CX, loaded, open_on, press, select, state_of};
+    use super::super::super::tests::hint_keys;
     use super::super::super::view::{MessageId, RequestKey};
     use super::super::super::{State, Tab, tone_style};
     use super::*;
@@ -678,6 +696,62 @@ mod tests {
         }
     }
 
+    /// Each key the Requests hints name, pressed on the file request.
+    #[test]
+    fn every_key_the_requests_hints_name_does_what_it_says() {
+        for key in hint_keys(SPEC.hints) {
+            let mut harness = open_on(120, 36, fixtures::view());
+            press(&mut harness, KeyCode::Tab);
+            select(state_of(&mut harness), &file_ask());
+            harness.draw();
+            match key {
+                "Tab" => {
+                    press(&mut harness, KeyCode::Tab);
+                    assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
+                }
+                "1-4" => {
+                    assert_eq!(FILTERS.len(), 4, "the hint names every filter");
+                    for (at, digit) in ['1', '2', '3', '4'].into_iter().enumerate() {
+                        press(&mut harness, KeyCode::Char(digit));
+                        assert_eq!(state_of(&mut harness).filter, at, "{digit}");
+                    }
+                }
+                "Enter" => {
+                    press(&mut harness, KeyCode::Enter);
+                    assert_eq!(modal_kind(state_of(&mut harness)), Some(Modal::Grant));
+                }
+                "Space" => {
+                    press(&mut harness, KeyCode::Char(' '));
+                    assert!(state_of(&mut harness).menu);
+                }
+                "/" => {
+                    press(&mut harness, KeyCode::Char('/'));
+                    assert_eq!(state_of(&mut harness).pane(), PopupPane::Filter);
+                }
+                "?" => {
+                    press(&mut harness, KeyCode::Char('?'));
+                    assert!(matches!(
+                        harness.app.overlay_kind(),
+                        Some(OverlayKind::Help)
+                    ));
+                }
+                "Esc" => {
+                    press(&mut harness, KeyCode::Esc);
+                    assert_eq!(harness.app.top_popup(), None);
+                }
+                _ if MOVE.starts_with(key) => {
+                    press(&mut harness, KeyCode::Down);
+                    harness.draw();
+                    assert_ne!(
+                        state_of(&mut harness).hub.get_mut().selected(),
+                        Some(&file_ask())
+                    );
+                }
+                key => panic!("no test presses {key}"),
+            }
+        }
+    }
+
     #[test]
     fn each_command_is_spelled_as_its_verbs_usage() {
         let view = fixtures::view();
@@ -834,6 +908,37 @@ mod tests {
             assert!(!screen.contains('\u{7}'), "{screen}");
             assert!(screen.contains("owned"), "{screen}");
         }
+    }
+
+    #[test]
+    fn a_file_requests_pane_shows_each_path_and_the_reason_printable() {
+        let path = "docs/\u{1b}[2Jevil.md";
+        let reason = "Before\u{7} Thursday";
+        let view = fixtures::view_with(|view| {
+            for request in &mut view.requests {
+                if let RequestKind::Files { paths, reason: why } = &mut request.kind {
+                    paths[0] = path.to_string();
+                    *why = reason.to_string();
+                }
+            }
+        });
+        let mut harness = open_on(120, 36, view);
+        press(&mut harness, KeyCode::Tab);
+        select(state_of(&mut harness), &file_ask());
+        press(&mut harness, KeyCode::Right);
+        let state = state_of(&mut harness);
+        assert_eq!(state.pane(), PopupPane::Detail);
+        assert!(state.modal.is_none());
+        let screen = harness.draw();
+        for shown in [
+            printable(path).as_str(),
+            "docs/rollout.md",
+            "Before Thursday",
+        ] {
+            assert!(screen.contains(shown), "{shown} in:\n{screen}");
+        }
+        assert!(!screen.contains('\u{1b}'), "{screen}");
+        assert!(!screen.contains('\u{7}'), "{screen}");
     }
 
     /// Every chord the pop-up rows of `?` name and every action key,
@@ -1002,6 +1107,15 @@ mod tests {
             press(harness, KeyCode::Enter);
             press(harness, KeyCode::Down);
             assert_eq!(modal_kind(state_of(harness)), Some(Modal::Grant));
+        });
+    }
+
+    #[test]
+    fn a_file_requests_pane_snapshots() {
+        snapshot("requests_files_pane", &file_ask(), |harness| {
+            let state = state_of(harness);
+            assert_eq!(state.pane(), PopupPane::Detail);
+            assert!(state.modal.is_none());
         });
     }
 }

@@ -2186,6 +2186,7 @@ mod tests {
                         | Tab::Downloaded
                         | Tab::Shares
                         | Tab::Me
+                        | Tab::Requests
                 ),
                 "{tab:?}"
             );
