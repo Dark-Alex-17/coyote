@@ -20,7 +20,7 @@ mod view;
 pub(crate) use view::online_count;
 
 #[cfg(test)]
-pub(crate) use view::say_progress;
+pub(crate) use view::{MeshVerbError, say_progress};
 
 use super::kit::actions::{Action, ActionList, ActionListView, BoxedActionsView, command_line};
 use super::kit::detail::{Banner, BannerKind, DetailPane};

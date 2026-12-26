@@ -60,7 +60,7 @@ pub(super) async fn request(
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(request_core(&cx, pending, Consent::Yes).await?);
+    warn_then_say_outcome(request_core(&cx, pending, Consent::Yes).await?);
     Ok(())
 }
 
@@ -355,7 +355,7 @@ pub(super) async fn fetch(
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome_lines(fetch_core(&cx, args, Consent::Yes).await?);
+    warn_then_say_outcome_lines(fetch_core(&cx, args, Consent::Yes).await?);
     Ok(())
 }
 
@@ -631,7 +631,7 @@ pub(super) fn allow(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         scope: preview.scope,
         ..args
     };
-    say_outcome_lines(allow_apply(
+    warn_then_say_outcome_lines(allow_apply(
         &ctx.app,
         args,
         preview.confirm.consent_for(None),
@@ -934,7 +934,7 @@ pub(super) fn deny(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         scope: preview.scope,
         ..args
     };
-    say_outcome(deny_apply(
+    warn_then_say_outcome(deny_apply(
         &ctx.app,
         args,
         preview.confirm.consent_for(None),
@@ -1120,7 +1120,7 @@ pub(super) fn unshare(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
     }
     match unshare_apply(&ctx.app, args, preview.confirm.consent_for(None)) {
         Ok(outcome) => {
-            say_outcome_lines(outcome);
+            warn_then_say_outcome_lines(outcome);
             Ok(())
         }
         Err(err) => match err.downcast::<UnsharePartlyDone>() {
@@ -1498,7 +1498,7 @@ pub(super) async fn files_list(
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(list_core(&cx, listing, Consent::Yes).await?);
+    warn_then_say_outcome(list_core(&cx, listing, Consent::Yes).await?);
     Ok(())
 }
 
@@ -1797,7 +1797,7 @@ pub(super) async fn grant(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(grant_core(&cx, args, Consent::Yes).await?);
+    warn_then_say_outcome(grant_core(&cx, args, Consent::Yes).await?);
     Ok(())
 }
 
@@ -1893,7 +1893,7 @@ pub(super) async fn refuse(ctx: &RequestContext, rest: Option<&str>) -> Result<(
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(refuse_core(&cx, args, Consent::Yes).await?);
+    warn_then_say_outcome(refuse_core(&cx, args, Consent::Yes).await?);
     Ok(())
 }
 
@@ -2559,14 +2559,6 @@ fn loaded_for_writing(app: &AppState) -> Result<(PathBuf, ShareSet)> {
     Ok((root, set))
 }
 
-/// `live` read from the app's state, for a core.
-fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
-    match app.mesh.get() {
-        Some(runtime) => Ok(runtime),
-        None => bail!(MESH_OFF),
-    }
-}
-
 /// `root_case` read from the app's state, for a core: the node's memoised probe while
 /// the mesh is on, the read-only hint while it is off.
 fn root_case_of(app: &AppState, root: &Path) -> Result<Option<bool>> {
@@ -2698,30 +2690,6 @@ fn path_outcome(line: String) -> CoreOutcome {
 /// during the announce wait is.
 fn nothing_more() -> CoreOutcome {
     text_outcome(NoticeText::default())
-}
-
-/// Prints a core's outcome the way the verb printed it: its warnings, then its text as
-/// one print.
-fn say_outcome(outcome: CoreOutcome) {
-    for warning in outcome.warnings {
-        MeshOutput.warn(warning);
-    }
-    if outcome.text != NoticeText::default() {
-        MeshOutput.say(outcome.text);
-    }
-}
-
-/// `say_outcome` for a verb that printed each line of its result on its own.
-fn say_outcome_lines(outcome: CoreOutcome) {
-    for warning in outcome.warnings {
-        MeshOutput.warn(warning);
-    }
-    let text = outcome.text.render(live_prefix());
-    if !text.is_empty() {
-        for line in text.split('\n') {
-            out_path_text(line);
-        }
-    }
 }
 
 /// Where a mutation lands, taken before it is applied so `created` is truthful.

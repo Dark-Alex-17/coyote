@@ -1,6 +1,7 @@
 use super::*;
 use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
 use crate::mesh::test_support::Compatibility;
+use crate::repl::mesh::test_support::fits_a_screen_job;
 use crate::repl::mesh::tests::{
     PEERS_SNAPSHOT, deny_record, fixed_now, key_change_line_of, key_change_lines, knock, peer,
     render_peers, row_separator, snapshot_namer, table_footer, table_header, table_rows,
@@ -930,19 +931,6 @@ fn peer_detail_covers_a_peer_a_knocker_and_both() {
     );
 }
 
-/// Accepts exactly what a screen job runs a core as: a boxed future that is `Send` and
-/// borrows only its `CoreCx`.
-fn fits_a_screen_job<F>(_core: F)
-where
-    F: for<'a> FnOnce(
-            CoreCx<'a>,
-        )
-            -> std::pin::Pin<Box<dyn Future<Output = Result<CoreOutcome>> + Send + 'a>>
-        + Send
-        + 'static,
-{
-}
-
 #[test]
 fn the_async_people_cores_fit_a_screen_job() {
     fits_a_screen_job(|cx| Box::pin(async move { people_list_core(&cx).await }));
@@ -951,9 +939,6 @@ fn the_async_people_cores_fit_a_screen_job() {
     });
     fits_a_screen_job(|cx| Box::pin(async move { people_status_core(&cx, "", "").await }));
     fits_a_screen_job(|cx| Box::pin(async move { people_name_core(&cx, "", None).await }));
-    fits_a_screen_job(|cx| {
-        Box::pin(async move { session_name_core(&cx, "", "", Some("label")).await })
-    });
 }
 
 #[cfg(unix)]
@@ -1005,7 +990,7 @@ mod with_a_node {
 
     #[test]
     #[serial]
-    fn session_name_core_labels_a_session_and_refuses_a_label_another_own_session_has() {
+    fn session_name_apply_labels_a_session_and_refuses_a_label_another_own_session_has() {
         let _guard = TestConfigDirGuard::new("repl-mesh-session-name-core");
         let _capture = capture::install();
         run_async(async {
@@ -1035,14 +1020,12 @@ mod with_a_node {
                     .map(|alias| alias.text.clone())
             };
 
-            let labelled = session_name_core(&cx, &me, &other, Some("build"))
-                .await
-                .unwrap();
+            let labelled = session_name_apply(&cx, &me, &other, Some("build")).unwrap();
             assert!(capture::lines().is_empty(), "{:?}", capture::lines());
             assert!(labelled.warnings.is_empty());
             assert_eq!(label(&runtime).as_deref(), Some("build"));
 
-            let Err(err) = session_name_core(&cx, &me, &other, Some(" PROBE ")).await else {
+            let Err(err) = session_name_apply(&cx, &me, &other, Some(" PROBE ")) else {
                 panic!("a label another own session has is refused");
             };
             assert_eq!(err.to_string(), NAME_TAKEN);

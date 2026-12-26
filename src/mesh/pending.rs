@@ -8,13 +8,12 @@
 use crate::mesh::access::{ACCESS_MAX_PATHS, ACCESS_REASON_MAX_CHARS};
 use crate::mesh::jsonl::{JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::message::{Disposition, PEER_ID_MAX_CHARS, PeerMessage};
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError};
 use crate::mesh::request::{redact_hashes, short};
 use crate::mesh::schema::{Remedy, Store};
 use crate::mesh::sent_threads::instances_holding_thread;
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::{Rfc3339, canonical_hash, mesh_cache_dir};
-use crate::render::QuotingError;
 
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;

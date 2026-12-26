@@ -149,7 +149,8 @@ use crate::mesh::message::{
     is_wire_id, unix_now,
 };
 use crate::mesh::notify::{
-    NoticeText, Notification, NotificationSink, Source, StderrNotifier, mesh_notification,
+    NoticeText, Notification, NotificationSink, QuotingError, Source, StderrNotifier, error_notice,
+    mesh_notification,
 };
 use crate::mesh::peers::{
     AnnounceStamp, FarewellTime, LeftMark, PEER_STALE_AFTER, PEER_TABLE_MAX_ENTRIES, PEER_TTL,
@@ -197,7 +198,6 @@ use crate::mesh::{
     PATH_REQUEST_TIMEOUT, Rfc3339, age_text, canonical_hash, display_text, hex_lower, identity,
     mesh_cache_dir,
 };
-use crate::render::{QuotingError, error_notice};
 use crate::supervisor::notification::SystemNotification;
 
 use anyhow::{Context, Result, anyhow, bail};

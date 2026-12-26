@@ -40,26 +40,10 @@ fn snapshot_token<'a>(parts: impl IntoIterator<Item = &'a str>) -> String {
     hex_lower(&digest.finalize())
 }
 
-/// `live` for a core, which has the app's state but no request context.
-fn running(cx: &CoreCx<'_>) -> Result<Arc<MeshRuntime>> {
-    cx.app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))
-}
-
 fn core_text(text: impl Into<NoticeText>) -> CoreOutcome {
     CoreOutcome {
         text: text.into(),
         warnings: Vec::new(),
-    }
-}
-
-/// Prints a core's outcome: the text on stdout, then each warning on stderr. A core whose
-/// lines all went out while it ran leaves its text empty, and nothing more is printed.
-fn say_outcome(outcome: CoreOutcome) {
-    if !outcome.text.plain().is_empty() {
-        MeshOutput.say(outcome.text);
-    }
-    for warning in outcome.warnings {
-        MeshOutput.warn(warning);
     }
 }
 
@@ -107,7 +91,7 @@ pub(super) fn inbox(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
 }
 
 fn show_inbox(ctx: &RequestContext) -> Result<()> {
-    say_outcome(with_core_cx(ctx, |cx| {
+    say_outcome_skipping_empty_plain(with_core_cx(ctx, |cx| {
         run_now(show_inbox_core(cx, Consent::Yes))
     })?);
     Ok(())
@@ -166,7 +150,7 @@ fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
             return Ok(());
         }
     }
-    say_outcome(with_core_cx(ctx, |cx| {
+    say_outcome_skipping_empty_plain(with_core_cx(ctx, |cx| {
         run_now(clear_inbox_core(cx, view, Consent::Yes))
     })?);
     Ok(())
@@ -255,7 +239,7 @@ fn purge_inbox_files(ctx: &RequestContext, yes: bool, dry_run: bool) -> Result<(
         return Ok(());
     }
     let consent = confirm.consent_for(None);
-    say_outcome(with_core_cx(ctx, |cx| {
+    say_outcome_skipping_empty_plain(with_core_cx(ctx, |cx| {
         run_now(purge_inbox_files_core(cx, consent))
     })?);
     Ok(())
@@ -268,7 +252,7 @@ fn nothing_staged(inbox_root: &Path) -> String {
 /// The question a purge of the running node's inbox asks, as the pop-up asks it; `None`
 /// while nothing is staged.
 pub(crate) fn purge_inbox_files_question(cx: &CoreCx<'_>) -> Result<Option<Confirm>> {
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let staging = runtime.inbox_staging();
     let inbox_root = staging.root();
     let staged = staged_for_purge(inbox_root, &runtime.current_instance_id())?;
@@ -329,7 +313,7 @@ pub(crate) async fn purge_inbox_files_core(
     consent: Consent,
 ) -> Result<CoreOutcome> {
     let token = preview_token(consent)?;
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let staging = runtime.inbox_staging();
     let inbox_root = staging.root();
     let staged = staged_for_purge(inbox_root, &runtime.current_instance_id())?;
@@ -472,7 +456,7 @@ fn walk_staged(root: &Path, bound: usize) -> std::io::Result<StagedWalk> {
 }
 
 pub(super) fn pending(ctx: &RequestContext, list: PendingList) -> Result<()> {
-    say_outcome(with_core_cx(ctx, |cx| {
+    say_outcome_skipping_empty_plain(with_core_cx(ctx, |cx| {
         run_now(pending_core(cx, list, Consent::Yes))
     })?);
     Ok(())
@@ -486,7 +470,7 @@ pub(super) async fn pending_core(
     consent: Consent,
 ) -> Result<CoreOutcome> {
     yes_only(consent)?;
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let now = SystemTime::now();
     cx.app.mesh.sweep_expired_pending(now);
     let namer = runtime.namer();
@@ -676,7 +660,9 @@ pub(super) async fn answer(
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(answer_core(&cx, id, answering, &who, &text, attachment, Consent::Yes).await?);
+    say_outcome_skipping_empty_plain(
+        answer_core(&cx, id, answering, &who, &text, attachment, Consent::Yes).await?,
+    );
     Ok(())
 }
 
@@ -693,7 +679,7 @@ pub(crate) async fn answer_core(
     consent: Consent,
 ) -> Result<CoreOutcome> {
     yes_only(consent)?;
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     // A reply to a swept session is asked for by the send but not retried as a first
     // contact; only a verb that asked for the session first does that.
     let first_contact = false;
@@ -1051,7 +1037,7 @@ async fn dismiss_one(ctx: &RequestContext, id: &str, silent: bool) -> Result<()>
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(dismiss_one_core(&cx, record, silent, Consent::Yes).await?);
+    say_outcome_skipping_empty_plain(dismiss_one_core(&cx, record, silent, Consent::Yes).await?);
     Ok(())
 }
 
@@ -1144,7 +1130,7 @@ async fn dismiss_all(ctx: &RequestContext, silent: bool, yes: bool, dry_run: boo
         prompter: ctx.prompter.as_ref(),
     };
     let consent = confirm.consent_for(None);
-    say_outcome(dismiss_all_core(&cx, questions, silent, consent).await?);
+    say_outcome_skipping_empty_plain(dismiss_all_core(&cx, questions, silent, consent).await?);
     Ok(())
 }
 
@@ -1426,7 +1412,7 @@ pub(super) async fn message(
         MeshOutput.say("Nothing was sent.");
         return Ok(());
     }
-    say_outcome(message_core(&cx, message.take_send(), Consent::Yes).await?);
+    say_outcome_skipping_empty_plain(message_core(&cx, message.take_send(), Consent::Yes).await?);
     Ok(())
 }
 
@@ -1499,7 +1485,7 @@ pub(crate) async fn prepare_message(
     text: &str,
     attachment: impl FnOnce(&MeshRuntime) -> Result<Option<Attachment>>,
 ) -> Result<Option<(Confirm, PreparedMessage)>> {
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let Some(Contact { peer, asked }) =
         peer_for_contact(&runtime, destination, MESSAGE_REFUSAL_TAIL, cx.abort).await?
     else {
@@ -1536,7 +1522,7 @@ pub(crate) async fn message_core(
     consent: Consent,
 ) -> Result<CoreOutcome> {
     yes_only(consent)?;
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let MessageToSend {
         target,
         destination,
@@ -1984,7 +1970,7 @@ pub(super) async fn broadcast(ctx: &RequestContext, rest: Option<&str>) -> Resul
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(broadcast_core(&cx, outgoing.text, Consent::Yes).await?);
+    say_outcome_skipping_empty_plain(broadcast_core(&cx, outgoing.text, Consent::Yes).await?);
     Ok(())
 }
 
@@ -1998,7 +1984,7 @@ pub(crate) async fn broadcast_core(
     consent: Consent,
 ) -> Result<CoreOutcome> {
     yes_only(consent)?;
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let out = OutboundPeer::new(PeerKind::Bulletin, text, None, None, None)?;
     let outcome = runtime.broadcast(&out).await?;
     let namer = runtime.namer();
@@ -2021,7 +2007,7 @@ pub(super) async fn sync(
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(sync_core(&cx, Consent::Yes).await?);
+    say_outcome_skipping_empty_plain(sync_core(&cx, Consent::Yes).await?);
     Ok(())
 }
 
@@ -2033,7 +2019,7 @@ pub(super) async fn sync(
 /// comes back empty unless the sync was interrupted.
 pub(crate) async fn sync_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
     yes_only(consent)?;
-    let runtime = running(cx)?;
+    let runtime = live_runtime(cx.app)?;
     // Each pinned node is asked by name, so none is asked twice whatever the automatic
     // rotation does meanwhile; with fewer than two, the usual pick.
     let pinned = runtime.propagation_nodes().pinned_nodes();

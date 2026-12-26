@@ -718,11 +718,6 @@ fn trust_store(app: &AppState) -> Result<Arc<TrustStore>> {
         .ok_or_else(|| anyhow!(crate::mesh::trust::MESH_OFF))
 }
 
-/// `live` for a core, which has the app's state but no request context.
-fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
-    app.mesh.get().ok_or_else(|| anyhow!(MESH_OFF))
-}
-
 fn change_text(change: TrustChange) -> &'static str {
     match change {
         TrustChange::Added => "added",

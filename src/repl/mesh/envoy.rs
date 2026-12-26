@@ -25,7 +25,7 @@ pub(super) fn brief(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> 
             return Ok(());
         }
     };
-    print_core_outcome(outcome);
+    say_outcome_always(outcome);
     Ok(())
 }
 
@@ -71,18 +71,6 @@ fn brief_note_apply(cx: &CoreCx<'_>, note: Option<&str>) -> CoreOutcome {
 
 /// The brief mode lives in the session's in-memory config, which only the context can
 /// rewrite.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1833: CoreCx variant or removal")
-)]
-async fn brief_mode_core(
-    ctx: &mut RequestContext,
-    mode: MeshBrief,
-    _consent: Consent,
-) -> Result<CoreOutcome> {
-    Ok(brief_mode_apply(ctx, mode))
-}
-
 fn brief_mode_apply(ctx: &mut RequestContext, mode: MeshBrief) -> CoreOutcome {
     ctx.set_mesh_brief_for_session(mode);
     CoreOutcome {
@@ -235,7 +223,7 @@ pub(super) fn memory(ctx: &RequestContext, rest: Option<&str>) -> Result<()> {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    print_core_outcome(memory_forget_apply(&cx, &args.scope, &reach)?);
+    say_outcome_always(memory_forget_apply(&cx, &args.scope, &reach)?);
     Ok(())
 }
 
@@ -567,7 +555,7 @@ pub(crate) fn envoy_memory_text(runtime: &MeshRuntime) -> String {
 #[cfg(test)]
 mod core_fit_tests {
     use super::*;
-    use crate::repl::mesh::config::core_fit_tests::fits_a_screen_job;
+    use crate::repl::mesh::test_support::fits_a_screen_job;
 
     #[test]
     fn the_envoy_cores_fit_a_screen_job() {

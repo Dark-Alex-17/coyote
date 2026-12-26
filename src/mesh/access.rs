@@ -29,7 +29,7 @@ use crate::mesh::message::{
     is_wire_id, own_session_refusal, propagation_remedy, unreachable_cause,
 };
 use crate::mesh::node::{AskPolicy, ContactRefusal, MeshRuntime, MeshSlot, TrustedContact};
-use crate::mesh::notify::{NoticeText, Source};
+use crate::mesh::notify::{NoticeText, QuotingError, Source, error_notice};
 use crate::mesh::parse_rfc3339;
 use crate::mesh::pending::{
     CorrelationKind, DEFAULT_COLLECT_TIMEOUT, INBOUND_RECORD_VERSION, InboundKind, InboundRecord,
@@ -53,7 +53,6 @@ use crate::mesh::{
     Rfc3339, already_closed, canonicalize, capped_peer_text, display_text, hex_lower, human_size,
     redact_hashes, rfc3339_utc, short,
 };
-use crate::render::{QuotingError, error_notice};
 
 use anyhow::{Context, Result, bail};
 use async_trait::async_trait;
@@ -3748,7 +3747,7 @@ mod tests {
     mod mesh_off_quoting_tests {
         use super::*;
         use crate::config::CommandPrefix;
-        use crate::render::{MeshVerbError, command_error_text};
+        use crate::mesh::notify::{MeshVerbError, command_error_text};
 
         /// The refusals `grant` and `refuse` give with the mesh off, for a request a peer
         /// filed under the id `.vault`: one with no store at all, one with the request
@@ -3808,8 +3807,8 @@ mod tests {
     mod grant_error_quoting_tests {
         use super::*;
         use crate::config::CommandPrefix;
+        use crate::mesh::notify::{MeshVerbError, command_error_text};
         use crate::mesh::shares::ShareWriteError;
-        use crate::render::{MeshVerbError, command_error_text};
 
         const SHARE_FILE_WORDS: &str = "`.vault` is not a pattern; run .mesh access trust x";
 

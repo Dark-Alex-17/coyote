@@ -345,3 +345,65 @@ fn a_yes_to_a_preview_runs_the_core_with_its_own_token_and_a_no_runs_nothing() {
     assert!(ran.is_none());
     assert_eq!(outcome.text, nothing_changed().text);
 }
+
+/// What `say` prints for an outcome of `text` and one warning, `w`.
+fn printed(say: fn(CoreOutcome), text: NoticeText) -> Vec<(capture::Stream, String)> {
+    let _capture = capture::install();
+    say(CoreOutcome {
+        text,
+        warnings: vec!["w".into()],
+    });
+    capture::lines()
+}
+
+fn out(text: &str) -> (capture::Stream, String) {
+    (capture::Stream::Out, text.to_string())
+}
+
+fn err(text: &str) -> (capture::Stream, String) {
+    (capture::Stream::Err, text.to_string())
+}
+
+#[test]
+#[serial_test::serial]
+fn say_outcome_always_prints_even_a_default_text_before_the_warnings() {
+    let say = say_outcome_always;
+    assert_eq!(printed(say, "hi".into()), [out("hi"), err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [out(""), err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn say_outcome_skipping_empty_plain_drops_any_text_with_no_plain_form() {
+    let say = say_outcome_skipping_empty_plain;
+    assert_eq!(printed(say, "hi".into()), [out("hi"), err("w")]);
+    assert_eq!(printed(say, "".into()), [err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn say_outcome_skipping_default_still_prints_an_empty_run() {
+    let say = say_outcome_skipping_default;
+    assert_eq!(printed(say, "hi".into()), [out("hi"), err("w")]);
+    assert_eq!(printed(say, "".into()), [out(""), err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn warn_then_say_outcome_prints_the_warnings_first() {
+    let say = warn_then_say_outcome;
+    assert_eq!(printed(say, "a\nb".into()), [err("w"), out("a\nb")]);
+    assert_eq!(printed(say, "".into()), [err("w"), out("")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}
+
+#[test]
+#[serial_test::serial]
+fn warn_then_say_outcome_lines_prints_each_line_on_its_own() {
+    let say = warn_then_say_outcome_lines;
+    assert_eq!(printed(say, "a\nb".into()), [err("w"), out("a"), out("b")]);
+    assert_eq!(printed(say, "".into()), [err("w")]);
+    assert_eq!(printed(say, NoticeText::default()), [err("w")]);
+}

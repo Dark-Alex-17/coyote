@@ -11,14 +11,14 @@ pub(super) async fn peers(ctx: &RequestContext) -> Result<()> {
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(people_list_core(&cx).await?);
+    say_outcome_skipping_default(people_list_core(&cx).await?);
     Ok(())
 }
 
 /// `.mesh people list`: every heard session and marked trust record as a table, or, when
 /// there is none and nothing can be heard, the note that says why.
 async fn people_list_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
-    let runtime = core_live(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let mut records = runtime.listed_peers();
     records.sort_by_key(|peer| std::cmp::Reverse(peer.last_seen));
     let sessions = runtime.registered_sessions();
@@ -81,29 +81,10 @@ async fn people_list_core(cx: &CoreCx<'_>) -> Result<CoreOutcome> {
     Ok(outcome_of(render_peers(&rows, &namer, now, prefix)))
 }
 
-/// Prints what a core reports: its text, then each warning on stderr. An empty text is
-/// a core that has nothing to add to what it printed on the way, so no blank line shows.
-fn say_outcome(outcome: CoreOutcome) {
-    if outcome.text != NoticeText::default() {
-        MeshOutput.say(outcome.text);
-    }
-    for warning in outcome.warnings {
-        MeshOutput.warn(warning);
-    }
-}
-
 fn outcome_of(text: impl Into<NoticeText>) -> CoreOutcome {
     CoreOutcome {
         text: text.into(),
         warnings: Vec::new(),
-    }
-}
-
-/// The running node a core acts on, refused with `MESH_OFF` as `live` refuses it.
-fn core_live(cx: &CoreCx<'_>) -> Result<Arc<MeshRuntime>> {
-    match cx.app.mesh.get() {
-        Some(runtime) => Ok(runtime),
-        None => bail!(MESH_OFF),
     }
 }
 
@@ -249,7 +230,7 @@ pub(super) fn people_name(ctx: &RequestContext, rest: Option<&str>) -> Result<()
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(people_name_apply(&cx, &identity, alias.as_deref())?);
+    say_outcome_skipping_default(people_name_apply(&cx, &identity, alias.as_deref())?);
     Ok(())
 }
 
@@ -265,7 +246,7 @@ pub(crate) async fn people_name_core(
 }
 
 fn people_name_apply(cx: &CoreCx<'_>, identity: &str, alias: Option<&str>) -> Result<CoreOutcome> {
-    let runtime = core_live(cx)?;
+    let runtime = live_runtime(cx.app)?;
     if same_hash(identity, runtime.fingerprint()) {
         bail!(
             "That is you: you are always `you`, and `.mesh session name <session> \"label\"` labels one of your sessions; nothing was changed."
@@ -308,7 +289,7 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(session_name_apply(
+    say_outcome_skipping_default(session_name_apply(
         &cx,
         &identity,
         &destination,
@@ -319,28 +300,14 @@ pub(super) fn session_name(ctx: &RequestContext, rest: Option<&str>) -> Result<(
 
 /// Labels the session `destination` of the user `identity`, or with `None` clears its
 /// label, and says what it reads as now. One of your own sessions may not take a label
-/// another of yours has. A screen awaits this; the sync REPL arm calls
-/// `session_name_apply`, the same body.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "TASK-1833: CoreCx variant or removal")
-)]
-async fn session_name_core(
-    cx: &CoreCx<'_>,
-    identity: &str,
-    destination: &str,
-    alias: Option<&str>,
-) -> Result<CoreOutcome> {
-    session_name_apply(cx, identity, destination, alias)
-}
-
+/// another of yours has.
 fn session_name_apply(
     cx: &CoreCx<'_>,
     identity: &str,
     destination: &str,
     alias: Option<&str>,
 ) -> Result<CoreOutcome> {
-    let runtime = core_live(cx)?;
+    let runtime = live_runtime(cx.app)?;
     if same_hash(identity, runtime.fingerprint())
         && let Some(alias) = alias
         && runtime.own_sessions().iter().any(|(at, session)| {
@@ -484,7 +451,7 @@ pub(super) async fn info(
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(people_info_core(&cx, &subject).await?);
+    say_outcome_skipping_default(people_info_core(&cx, &subject).await?);
     Ok(())
 }
 
@@ -504,7 +471,7 @@ pub(crate) async fn people_info_core(
     cx: &CoreCx<'_>,
     subject: &InfoSubject,
 ) -> Result<CoreOutcome> {
-    let runtime = core_live(cx)?;
+    let runtime = live_runtime(cx.app)?;
     let destination = match subject {
         InfoSubject::User(identity) => {
             return Ok(outcome_of(render_user_detail(
@@ -611,7 +578,7 @@ pub(super) async fn peer_status(
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_outcome(people_status_core(&cx, token, &destination).await?);
+    say_outcome_skipping_default(people_status_core(&cx, token, &destination).await?);
     Ok(())
 }
 
@@ -624,7 +591,7 @@ pub(crate) async fn people_status_core(
     token: &str,
     destination: &str,
 ) -> Result<CoreOutcome> {
-    let runtime = core_live(cx)?;
+    let runtime = live_runtime(cx.app)?;
     if runtime.own_session_ended(destination) {
         return Err(QuotingError::wrap(
             NoticeText::default()

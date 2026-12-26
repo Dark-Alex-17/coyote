@@ -1,5 +1,5 @@
 use crate::config::RequestContext;
-use crate::render::MeshVerbError;
+use crate::mesh::notify::MeshVerbError;
 use crate::repl::{
     REASONING_USAGE, SET_USAGE, edit_skill_output, info_output, list_output, mesh, parse_command,
     repl_help_text, unfence,

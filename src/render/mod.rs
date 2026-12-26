@@ -12,9 +12,7 @@ pub use self::markdown::{MarkdownRender, RenderOptions};
 pub(crate) use self::markdown::{SOFT_BREAK_SPACE, SOFT_BREAK_WORD, broke_at_space};
 use self::stream::{markdown_stream, raw_stream};
 
-pub(crate) use crate::mesh::notify::{
-    MeshVerbError, QuotingError, command_error_text, error_notice,
-};
+use crate::mesh::notify::command_error_text;
 use crate::utils::{AbortSignal, IS_STDOUT_TERMINAL, pretty_error, stderr_error_text};
 use crate::{
     client::SseEvent,

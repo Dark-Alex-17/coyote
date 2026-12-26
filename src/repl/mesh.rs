@@ -8,6 +8,8 @@ mod help;
 mod messaging;
 mod output;
 mod people;
+#[cfg(test)]
+mod test_support;
 
 pub(crate) use access::*;
 pub(crate) use config::*;
@@ -23,7 +25,7 @@ pub(crate) use args::parse_duration_text;
 use args::*;
 
 use crate::config::mesh_config::{MeshBrief, mesh_settings_rows};
-use crate::config::{CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
+use crate::config::{AppState, CommandPrefix, MeshConfig, RequestContext, live_prefix, paths};
 use crate::events::Origin;
 use crate::mesh::access::{
     ACCESS_MAX_PATHS, AccessError, AccessOutcome, AccessRefusal, AccessRequestOutcome, GrantKind,
@@ -55,7 +57,7 @@ use crate::mesh::message::{
     PartLimits, PeerKind, PeerMessage, PeerVia, RawPart, RecipientOutcome, Route, SendError,
     SendOutcome, held_sentence, is_wire_id, left_mesh_hint, own_session_refusal, unreachable_head,
 };
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError, error_notice};
 use crate::mesh::pending::{
     Correlation, CorrelationKind, INBOUND_ENVOY_QUESTION_MAX_CHARS, InboundKind, InboundRecord,
     PENDING_QUESTION_MAX_CHARS, PENDING_TTL, PendingRecord, PendingState, SentBy,
@@ -88,7 +90,6 @@ use crate::mesh::{
     session_tail, short, span_text,
 };
 use crate::prompt::{PromptAction, PromptAnswer, PromptRequest, Prompter};
-use crate::render::{QuotingError, error_notice};
 use crate::repl::printer::terminal_width;
 use crate::supervisor::mailbox::EnvelopePayload;
 use crate::utils::{
@@ -3446,7 +3447,12 @@ fn pending_id_among(
 }
 
 fn live(ctx: &RequestContext) -> Result<Arc<MeshRuntime>> {
-    match ctx.app.mesh.get() {
+    live_runtime(&ctx.app)
+}
+
+/// `live` for a core, which has the app's state but no request context.
+fn live_runtime(app: &AppState) -> Result<Arc<MeshRuntime>> {
+    match app.mesh.get() {
         Some(runtime) => Ok(runtime),
         None => bail!(MESH_OFF),
     }
@@ -3515,7 +3521,7 @@ fn result_follows() {
 #[cfg(test)]
 mod verb_error_text {
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
 
     pub(crate) const ENVOY_ANSWER_FAILED: &str = "`.mesh envoy answer` failed";
 
@@ -5563,8 +5569,7 @@ mod tests {
         mod command_prefix_sinks {
             use super::*;
             use crate::config::{CommandPrefix, LivePrefix, live_prefix_override};
-            use crate::mesh::notify::{Notification, NotificationSink, Source};
-            use crate::render::command_error_text;
+            use crate::mesh::notify::{Notification, NotificationSink, Source, command_error_text};
             use crate::repl::printer::{PROMPT_PRINTER_CAPACITY, PromptPrinter};
 
             /// Each prefix with the sigil a `.set command_prefix` line takes under it and
@@ -25632,7 +25637,7 @@ mod tests {
             mod command_prefix_refusals {
                 use super::*;
                 use crate::config::{CommandPrefix, live_prefix_override};
-                use crate::render::command_error_text;
+                use crate::mesh::notify::command_error_text;
 
                 const PREFIXES: [(CommandPrefix, char, &str); 3] = [
                     (CommandPrefix::Dot, '.', ".mesh"),
@@ -25744,7 +25749,7 @@ mod tests {
             mod typed_token_refusals {
                 use super::*;
                 use crate::config::{CommandPrefix, live_prefix_override};
-                use crate::render::command_error_text;
+                use crate::mesh::notify::command_error_text;
 
                 /// `.mesh people info .vault` and `.mesh access ask .vault` refuse the token as the
                 /// human typed it under either prefix, while the listing hint after it
@@ -28403,7 +28408,7 @@ mod tests {
                                 .unwrap_err();
 
                             assert_eq!(
-                                crate::render::command_error_text(&err, live.load()),
+                                crate::mesh::notify::command_error_text(&err, live.load()),
                                 "Error: `.vault/server.key` is under the built-in deny, so an allow alone would share nothing; `/mesh files allow .vault/server.key --force --global` lifts it for this one file."
                             );
                             fx.stop().await;

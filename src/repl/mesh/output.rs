@@ -363,11 +363,65 @@ pub(crate) struct CoreOutcome {
 }
 
 impl CoreOutcome {
-    /// An outcome that reports nothing.
     pub(crate) fn empty() -> Self {
         Self {
             text: Default::default(),
             warnings: Vec::new(),
+        }
+    }
+}
+
+/// Prints a core's text on stdout, even an empty one, then each warning on stderr.
+pub(super) fn say_outcome_always(outcome: CoreOutcome) {
+    MeshOutput.say(outcome.text);
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// Prints a core's text, then each warning on stderr. A core whose lines all went out
+/// while it ran leaves its text's plain form empty, and nothing more is printed.
+pub(super) fn say_outcome_skipping_empty_plain(outcome: CoreOutcome) {
+    if !outcome.text.plain().is_empty() {
+        MeshOutput.say(outcome.text);
+    }
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// Prints a core's text, then each warning on stderr. A default text is a core that has
+/// nothing to add to what it printed on the way, so no blank line shows.
+pub(super) fn say_outcome_skipping_default(outcome: CoreOutcome) {
+    if outcome.text != NoticeText::default() {
+        MeshOutput.say(outcome.text);
+    }
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+}
+
+/// Prints a core's warnings on stderr, then its text as one print unless it is the
+/// default text.
+pub(super) fn warn_then_say_outcome(outcome: CoreOutcome) {
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+    if outcome.text != NoticeText::default() {
+        MeshOutput.say(outcome.text);
+    }
+}
+
+/// `warn_then_say_outcome` for a verb that printed each line of its result on its own,
+/// byte for byte.
+pub(super) fn warn_then_say_outcome_lines(outcome: CoreOutcome) {
+    for warning in outcome.warnings {
+        MeshOutput.warn(warning);
+    }
+    let text = outcome.text.render(live_prefix());
+    if !text.is_empty() {
+        for line in text.split('\n') {
+            out_path_text(line);
         }
     }
 }

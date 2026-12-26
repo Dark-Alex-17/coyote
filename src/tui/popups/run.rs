@@ -378,7 +378,6 @@ mod tests {
     use crate::config::{AppConfig, CommandPrefix, WorkingMode};
     use crate::events::NoticeKind;
     use crate::prompt::{PromptMemory, ScriptedPrompter};
-    use crate::render::MeshVerbError;
     use crate::repl::mesh::{self, Confirm, VerbOutcome, capture, out_text};
     use crate::repl::run_repl_command_with_prefix;
     use crate::testing::TestConfigDirGuard;
@@ -387,6 +386,7 @@ mod tests {
         TurnOutcome, spawn_core_run, spawn_popup_run, spawn_turn, spawn_work,
     };
     use crate::tui::events::{Clock, ManualClock};
+    use crate::tui::popups::mesh::MeshVerbError;
     use crate::tui::popups::{PopupId, PopupOutcome};
     use crate::tui::run_loop::{DetachedDeps, start_core_run};
     use crate::tui::run_now::{CommandOutput, run_now};

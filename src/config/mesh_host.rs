@@ -10,7 +10,8 @@ use super::mesh_digest::MeshDigestHook;
 use super::{AppState, EnvoyRunner, MeshDigestDriver, MeshHookBridge, install_live_prefix};
 use crate::mesh::MeshSlot;
 use crate::mesh::events::MeshHookSink;
-use crate::render::{MeshVerbError, render_command_error};
+use crate::mesh::notify::MeshVerbError;
+use crate::render::render_command_error;
 use crate::repl::idle::{IdleDriver, ModelNoteTarget};
 
 use std::sync::Arc;

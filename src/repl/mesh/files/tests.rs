@@ -1148,7 +1148,7 @@ mod staged_fetch_lines {
             "The file is that session's; move it into the tree yourself if you want it there.",
         );
         let before = capture::stdout_lines();
-        say_outcome_lines(text_outcome(staged_text(shown, named, 3, &sha256, staged)));
+        warn_then_say_outcome_lines(text_outcome(staged_text(shown, named, 3, &sha256, staged)));
         let lines = capture::stdout_lines();
 
         assert_eq!(before.len(), 2);

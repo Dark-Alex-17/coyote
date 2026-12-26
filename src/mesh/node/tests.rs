@@ -3683,7 +3683,7 @@ async fn answer_inbound_refuses_an_unknown_id_and_a_slot_with_no_store() {
 mod answer_refusal_quoting_tests {
     use super::*;
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
 
     /// The refusals an answer to a question a peer filed under the id `.vault` meets:
     /// no store, an id that names an access request, a closed id, and a filed

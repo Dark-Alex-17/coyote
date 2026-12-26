@@ -1290,7 +1290,7 @@ mod tests {
     fn banner_text(err: &anyhow::Error) -> Vec<String> {
         let result = RunResult {
             output: String::new(),
-            error: Some(crate::render::command_error_text(err, CommandPrefix::Dot)),
+            error: Some(view::command_error_text(err, CommandPrefix::Dot)),
             cancelled: false,
         };
         result_banner(&result)

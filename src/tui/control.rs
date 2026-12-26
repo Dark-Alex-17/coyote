@@ -250,7 +250,7 @@ async fn run_core(
         }
         Err(err) => TurnOutcome {
             captured,
-            error: Some(crate::render::command_error_text(&err, prefix)),
+            error: Some(crate::mesh::notify::command_error_text(&err, prefix)),
             ..TurnOutcome::default()
         },
     }

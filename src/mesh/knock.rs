@@ -305,7 +305,7 @@ impl KnockError {
 mod knock_error_quoting_tests {
     use super::*;
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, QuotingError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, QuotingError, command_error_text};
 
     fn shown_as(err: &KnockError, prefix: CommandPrefix) -> String {
         command_error_text(

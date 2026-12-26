@@ -8,15 +8,11 @@ use std::time::SystemTime;
 
 const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
 
-fn assert_send<T: Send>(_: &T) {}
-
-#[tokio::test]
-async fn the_brief_mode_core_future_is_send_and_sets_the_mode_for_the_session() {
+#[test]
+fn brief_mode_apply_sets_the_mode_for_the_session() {
     let mut ctx = RequestContext::new(AppState::test_with(|_| {}), WorkingMode::Repl);
 
-    let future = brief_mode_core(&mut ctx, MeshBrief::Manual, Consent::Yes);
-    assert_send(&future);
-    let outcome = future.await.unwrap();
+    let outcome = brief_mode_apply(&mut ctx, MeshBrief::Manual);
 
     assert_eq!(ctx.app.config.mesh.brief, MeshBrief::Manual);
     assert_eq!(outcome.text.plain(), BRIEF_MODE_MANUAL_LINE);

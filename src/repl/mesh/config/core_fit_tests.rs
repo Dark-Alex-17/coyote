@@ -1,15 +1,5 @@
 use super::*;
-use std::pin::Pin;
-
-/// Accepts exactly what a screen job runs a core as: a boxed future that is `Send` and
-/// borrows only its `CoreCx`.
-pub(in crate::repl::mesh) fn fits_a_screen_job<F>(_core: F)
-where
-    F: for<'a> FnOnce(CoreCx<'a>) -> Pin<Box<dyn Future<Output = Result<CoreOutcome>> + Send + 'a>>
-        + Send
-        + 'static,
-{
-}
+use crate::repl::mesh::test_support::fits_a_screen_job;
 
 #[test]
 fn the_config_and_status_cores_fit_a_screen_job() {

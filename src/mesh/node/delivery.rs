@@ -501,7 +501,7 @@ pub(crate) fn dismiss_held_by_envoy(id: &str) -> anyhow::Error {
 mod held_and_declined_quoting_tests {
     use super::*;
     use crate::config::CommandPrefix;
-    use crate::render::{MeshVerbError, command_error_text};
+    use crate::mesh::notify::{MeshVerbError, command_error_text};
 
     fn shown(err: anyhow::Error, prefix: CommandPrefix) -> String {
         command_error_text(&MeshVerbError::wrap(err), prefix)

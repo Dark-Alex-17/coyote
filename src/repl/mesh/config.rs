@@ -3,14 +3,6 @@ use super::*;
 pub(crate) const MESH_NEEDS_SESSION: &str = "Mesh needs a session: your address on the mesh comes from an id kept in the session file. Run `.session <name>` first.";
 pub(super) const ROTATE_NEEDS_OFF: &str = "Mesh is on. Run `.mesh off` first; the key is replaced only while no session on this config dir is on the mesh, then `.mesh on` announces the new one.";
 
-/// Prints what a core reports: its text on stdout, then each warning on stderr.
-pub(super) fn print_core_outcome(outcome: CoreOutcome) {
-    MeshOutput.say(outcome.text);
-    for warning in outcome.warnings {
-        MeshOutput.warn(warning);
-    }
-}
-
 pub(super) async fn turn_on(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
     let args = parse_args(rest, &["--yes", "--fresh"], "", "on")?;
     join(
@@ -66,7 +58,7 @@ pub(crate) async fn after_session_entered(ctx: &mut RequestContext) {
         // The REPL's own error rendering, so the refusal looks the same as a typed
         // `.mesh on` that failed, followed by the blank line the REPL leaves after one.
         crate::render::render_command_error(
-            crate::render::MeshVerbError::wrap(err),
+            crate::mesh::notify::MeshVerbError::wrap(err),
             ctx.command_prefix(),
         );
         out_text("");
@@ -124,7 +116,7 @@ async fn join(ctx: &mut RequestContext, options: JoinOptions) -> Result<()> {
         out_text("Mesh stays off.");
         return Ok(());
     }
-    print_core_outcome(turn_on_core(ctx, &session_name, fresh, Consent::Yes).await?);
+    say_outcome_always(turn_on_core(ctx, &session_name, fresh, Consent::Yes).await?);
     Ok(())
 }
 
@@ -199,7 +191,7 @@ pub(super) async fn turn_off(ctx: &mut RequestContext, rest: Option<&str>) -> Re
         out_text("Mesh stays on.");
         return Ok(());
     }
-    print_core_outcome(turn_off_core(ctx, Consent::Yes).await?);
+    say_outcome_always(turn_off_core(ctx, Consent::Yes).await?);
     Ok(())
 }
 
@@ -288,7 +280,7 @@ const NODE_OFF_LINE: &str = "mesh: off - .mesh on joins";
 
 pub(super) fn show_config(ctx: &RequestContext) {
     let abort = crate::utils::create_abort_signal();
-    print_core_outcome(show_config_apply(&CoreCx {
+    say_outcome_always(show_config_apply(&CoreCx {
         app: &ctx.app,
         abort: &abort,
         prompter: ctx.prompter.as_ref(),
@@ -345,7 +337,7 @@ pub(super) async fn status(ctx: &RequestContext, rest: Option<&str>) -> Result<(
             return Ok(());
         }
     };
-    print_core_outcome(outcome);
+    say_outcome_always(outcome);
     Ok(())
 }
 
@@ -1102,7 +1094,7 @@ mod tests;
 mod rotate_core_tests;
 
 #[cfg(test)]
-pub(super) mod core_fit_tests;
+mod core_fit_tests;
 
 #[cfg(test)]
 mod core_outcome_tests;

@@ -23,7 +23,7 @@
 use crate::config::paths;
 use crate::mesh::grants::GrantStore;
 use crate::mesh::lock::acquire_mesh_lock;
-use crate::mesh::notify::NoticeText;
+use crate::mesh::notify::{NoticeText, QuotingError};
 use crate::mesh::schema::{Format, Remedy, Store, Undecoded};
 use crate::mesh::trust::same_hash;
 use crate::mesh::wire_path::WirePath;
@@ -32,7 +32,6 @@ use crate::mesh::{
     canonical_hash, canonicalize, display_text, hex_lower, mesh_cache_dir, mesh_config_dir,
     redact_hashes, short,
 };
-use crate::render::QuotingError;
 use crate::utils::fs::EXCLUSIVE_LOCK_WAIT;
 
 use anyhow::{Context, Result, anyhow, bail};
