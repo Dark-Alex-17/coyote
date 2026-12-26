@@ -1,7 +1,8 @@
 //! A task end to end on a real rnsd: a REPL session sends it to a running
 //! `coyote --worker` that has granted the sender work, the worker answers `accepted`,
 //! and the run it queues lands in the sender's work group with no task text in the
-//! run's argv or the runs list. SIGTERM then stops the worker and frees its lock.
+//! run's argv or the runs list. The run's child has no terminal to prompt on. SIGTERM
+//! then stops the worker and frees its lock.
 //!
 //! Skipped when no `rnsd` is on the PATH.
 
@@ -375,24 +376,42 @@ fn listed_runs(worker: &Node) -> serde_json::Value {
     }
 }
 
-/// A script that stands in for the run's child under `COYOTE_RUNS_CHILD_EXE`: it writes
-/// its argv, one argument a line, to the returned file and then holds until the node's
-/// root is gone.
-fn held_child(node: &Node) -> (PathBuf, PathBuf) {
+/// A stand-in for the run's child under `COYOTE_RUNS_CHILD_EXE`, and the files it writes.
+struct HeldChild {
+    script: PathBuf,
+    /// Its argv, one argument a line, written last.
+    argv: PathBuf,
+    /// What it found of a terminal: whether stdin is one, whether `/dev/tty` opens and
+    /// whether stdin reaches its end, one answer a line.
+    terminal: PathBuf,
+}
+
+/// The script holds until the node's root is gone.
+fn held_child(node: &Node) -> HeldChild {
     use std::os::unix::fs::PermissionsExt;
 
-    let (script, argv) = (node.root.join("child.sh"), node.root.join("argv"));
+    let child = HeldChild {
+        script: node.root.join("child.sh"),
+        argv: node.root.join("argv"),
+        terminal: node.root.join("terminal"),
+    };
     fs::write(
-        &script,
+        &child.script,
         format!(
-            "#!/bin/sh\nprintf '%s\\n' \"$@\" > '{argv}.tmp' && mv '{argv}.tmp' '{argv}'\nwhile [ -d '{root}' ]; do sleep 0.1; done\n",
-            argv = argv.display(),
+            "#!/bin/sh\n\
+             {{ [ -t 0 ] && echo stdin-tty || echo stdin-not-tty\n\
+             (: < /dev/tty) 2>/dev/null && echo tty-opens || echo no-tty\n\
+             cat > /dev/null && echo stdin-ends; }} > '{terminal}'\n\
+             printf '%s\\n' \"$@\" > '{argv}.tmp' && mv '{argv}.tmp' '{argv}'\n\
+             while [ -d '{root}' ]; do sleep 0.1; done\n",
+            terminal = child.terminal.display(),
+            argv = child.argv.display(),
             root = node.root.display()
         ),
     )
     .unwrap();
-    fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
-    (script, argv)
+    fs::set_permissions(&child.script, fs::Permissions::from_mode(0o755)).unwrap();
+    child
 }
 
 /// Waits up to `WAIT` for the held child to write its argv to `path`.
@@ -449,8 +468,8 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
             "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
         )),
     ));
-    let (child, argv_file) = held_child(&worker);
-    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child));
+    let child = held_child(&worker);
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
     let (worker_destination, worker_identity) = running.hashes();
 
     sender.write_trust(&trust_list(&worker_identity, None));
@@ -498,7 +517,7 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
         .unwrap();
     let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
     assert!(plain.contains(&group), "{plain}");
-    let started = recorded_argv(&argv_file);
+    let started = recorded_argv(&child.argv);
     let recorded = run_argv(&worker);
     assert!(started.ends_with(&recorded), "{started:?} vs {recorded:?}");
     let task_flag = recorded.iter().position(|arg| arg == "--worker-task");
@@ -511,6 +530,11 @@ fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
     for argv in [&started, &recorded] {
         assert!(!argv.iter().any(|arg| arg.contains(TASK_TEXT)), "{argv:?}");
     }
+    // With no terminal to fall back on, a script's guard_operation prompt fails closed.
+    assert_eq!(
+        fs::read_to_string(&child.terminal).unwrap(),
+        "stdin-not-tty\nno-tty\nstdin-ends\n"
+    );
 
     exit_repl(&mut session);
     let (code, seen) = running.terminate();
