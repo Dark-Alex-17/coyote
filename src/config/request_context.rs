@@ -11539,6 +11539,71 @@ mod steer_delivery_tests {
         session.stop().await;
     }
 
+    /// Ctrl-C lands after a tool round the runner accepted: the stored turn keeps the
+    /// handed steer and leaves out the one the round filed, and once the turn has let go
+    /// of it the next turn's accepted request hands it over and commits it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn an_interrupted_tool_round_carries_the_handed_steer_and_the_next_turn_hands_the_unhanded_one()
+     {
+        let mut session = SteeringSession::start("rc-steer-interrupt-carry").await;
+        session.ctx.update_app_config(|app| app.dry_run = true);
+        let idle = session.record_owner_notices();
+        let hooks = session.record_hooks();
+        let preamble = session.file_steer("s1", "carried-probe");
+        let sender = session.sender.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        let mut runner = completion_runner(move |_input, ctx, abort| {
+            counted.fetch_add(1, Ordering::SeqCst);
+            file_steer(&ctx.app.mesh, &sender, "s2", "interrupted-probe");
+            boxed_completion(async move {
+                let call = ToolCall::new("unknown_tool".into(), json!({}), Some("id".into()));
+                let results = eval_tool_calls(ctx, vec![call]).await?;
+                abort.set_ctrlc();
+                Ok((String::new(), results))
+            })
+        });
+
+        let input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        drive(&mut session.ctx, input, &mut runner).await.unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 1);
+        assert!(session.ctx.steers_handed.lock().contains(&preamble));
+        assert!(session.delivered("s1"));
+        assert!(!session.delivered("s2"));
+        assert_eq!(handed_fires(&hooks).len(), 1, "{:?}", hooks.snapshot());
+        let stored = &session.ctx.last_message.as_ref().unwrap().input;
+        assert_eq!(sent(stored).matches("carried-probe").count(), 1);
+        let (round_steers, _) = delivered_steers(stored);
+        assert!(round_steers.is_empty(), "{round_steers:?}");
+
+        let requests = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let seen = Arc::clone(&requests);
+        let mut runner = completion_runner(move |input, _ctx, _abort| {
+            seen.lock().push(sent(input));
+            boxed_completion(async { Ok(("done".to_string(), vec![])) })
+        });
+        let next = Input::from_str(&session.ctx, "again", None).unwrap();
+        drive(&mut session.ctx, next, &mut runner).await.unwrap();
+
+        let requests = requests.lock().clone();
+        let [request] = &requests[..] else {
+            panic!("{requests:?}");
+        };
+        assert!(!request.contains("carried-probe"), "handed once: {request}");
+        assert!(
+            request.contains("interrupted-probe"),
+            "offered again: {request}"
+        );
+        let withheld =
+            SteerHandle::mint(&session.sender.identity, &session.sender.destination, "s2").unwrap();
+        assert!(session.ctx.steers_handed.lock().contains(&withheld));
+        assert!(session.delivered("s2"));
+        assert_eq!(steered_lines(&idle).len(), 2);
+        assert_eq!(handed_fires(&hooks).len(), 2, "{:?}", hooks.snapshot());
+        session.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_failed_autonomous_opening_hands_over_nothing_and_leaves_the_steer_to_the_next_turn()
     {
