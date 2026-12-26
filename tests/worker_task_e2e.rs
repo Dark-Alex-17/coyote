@@ -441,6 +441,68 @@ fn accepted_task_id(listed: &str) -> String {
     id.to_string()
 }
 
+/// How many messages in a `.mesh messaging inbox` listing carry `disposition`.
+fn replies_with(inbox: &str, disposition: &str) -> usize {
+    let label = format!("disposition: {disposition} (");
+    inbox.lines().filter(|line| line.contains(&label)).count()
+}
+
+/// Lists the sender's inbox for `settle`, failing as soon as it holds anything but
+/// one `failed` reply. A reply to a task already answered lands there as an ordinary
+/// message, so a second reply of any kind would show.
+fn hold_one_failed_reply(session: &mut Target, settle: Duration) {
+    let deadline = Instant::now() + settle;
+    loop {
+        let inbox = command(session, ".mesh messaging inbox");
+        assert_eq!(replies_with(&inbox, "failed"), 1, "{inbox}");
+        assert_eq!(replies_with(&inbox, "answered"), 0, "{inbox}");
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The state task `id` is in on the worker's queue file.
+fn queued_state(worker: &Node, id: &str) -> serde_json::Value {
+    let path = worker
+        .dirs()
+        .cache
+        .join("mesh")
+        .join("work")
+        .join("queue.json");
+    let queue: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    queue["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == id)
+        .unwrap_or_else(|| panic!("no task {id} in {queue}"))["state"]
+        .clone()
+}
+
+/// Waits up to `WAIT` for task `id` to hold its cancelled reply as sent, or to have
+/// gone on to a tombstone, which only a sent reply does.
+fn wait_for_sent_reply(worker: &Node, id: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = queued_state(worker, id);
+        match state["kind"].as_str() {
+            Some("tombstone") => return,
+            Some("terminal") => {
+                assert_eq!(state["reply"], serde_json::json!({"failed": "cancelled"}));
+                if state["sent"] == true {
+                    return;
+                }
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "reply never sent: {state}");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
 #[test]
 fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
     let Some(relay) = RnsdRelay::start("worker-task") else {
@@ -698,6 +760,123 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
         running.child.try_wait().unwrap().is_none(),
         "the worker died"
     );
+
+    exit_repl(&mut session);
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+}
+
+#[test]
+fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply() {
+    let Some(relay) = RnsdRelay::start("killed-task") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let sender = Node::new("ks");
+    let identity_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &identity_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&identity_log);
+    exit_repl(&mut minting);
+
+    let worker = Node::new("kw");
+    worker.write_config(&format!(
+        "mesh:\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+        relay.port
+    ));
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    label: ledger-desk\n    granted_at: {STAMP}\n"
+        )),
+    ));
+    let child = held_child(&worker);
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let (worker_destination, worker_identity) = running.hashes();
+
+    sender.write_trust(&trust_list(&worker_identity, None));
+    let mut session = sender_repl(&sender);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        command(
+            &mut session,
+            &format!(".mesh people status {worker_destination}"),
+        );
+        let sent = command(
+            &mut session,
+            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+        );
+        if sent.contains("`.mesh task list` follows it") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never sent: {sent}");
+        thread::sleep(Duration::from_secs(1));
+    }
+    let listed = command_until(&mut session, ".mesh task list", " accepted ");
+    let task_id = accepted_task_id(&listed);
+
+    let group = format!("work-{}", &sender_identity[..8]);
+    let report = listed_runs(&worker);
+    let run_id = report["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["group"] == group.as_str())
+        .and_then(|run| run["id"].as_u64())
+        .unwrap_or_else(|| panic!("no run in {group}: {report}"));
+    let killed = worker
+        .command()
+        .args(["runs", "kill", &run_id.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(killed.status.success(), "{killed:?}");
+
+    command_until(&mut session, ".mesh task list", "failed: cancelled");
+    command_until(
+        &mut session,
+        ".mesh messaging inbox",
+        "disposition: failed (",
+    );
+    hold_one_failed_reply(&mut session, Duration::from_secs(10));
+    wait_for_sent_reply(&worker, &task_id);
+
+    let report = listed_runs(&worker);
+    let run = report["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == run_id)
+        .unwrap_or_else(|| panic!("run {run_id} gone: {report}"));
+    assert_eq!(run["status"], "killed", "{report}");
+    assert_eq!(run["group"], group.as_str(), "{report}");
+    let plain = worker
+        .command()
+        .args(["runs", "list", "--all"])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
+    let row = plain
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{run_id} ")))
+        .unwrap_or_else(|| panic!("no row for run {run_id}: {plain}"));
+    assert!(row.contains("killed"), "{row}");
+    assert!(row.contains("ledger-desk"), "{row}");
+    assert!(row.contains(&format!("task {task_id}")), "{row}");
+
+    // A restarted worker resends only a reply it never marked sent, so this one stays
+    // the only reply the sender ever gets.
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    hold_one_failed_reply(&mut session, Duration::from_secs(12));
+    wait_for_sent_reply(&worker, &task_id);
 
     exit_repl(&mut session);
     let (code, seen) = running.terminate();
