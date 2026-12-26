@@ -534,3 +534,67 @@ fn no_mesh_service_prints_the_install_command_after_the_write() {
         "the block was not written:\n{written}"
     );
 }
+
+/// "Reach sessions beyond this network?" defaults to No; Yes ends the wizard with a
+/// next-step line naming `.mesh network find` and does not run it.
+#[test]
+fn reaching_beyond_this_network_names_network_find_and_does_not_run_it() {
+    let install = fresh_install("wider");
+    let mut session = start(&install);
+
+    keys(&mut session, ".mesh setup\r");
+    ask(&mut session, Q_DISPLAY, TEXT_READY);
+    keys(&mut session, "Alpha");
+    enter(&mut session);
+    ask(&mut session, Q_PERSON, TEXT_READY);
+    enter(&mut session);
+    ask(&mut session, Q_SERVICE, MENU_READY);
+    pick(&mut session, "Keep");
+    ask(&mut session, Q_JOIN, MENU_READY);
+    pick(&mut session, "No");
+    ask(&mut session, Q_BRIEF, MENU_READY);
+    pick(&mut session, "manual");
+    ask(&mut session, Q_MAILBOX, MENU_READY);
+    pick(&mut session, "Keep the list");
+    let wider = ask(&mut session, Q_WIDER, MENU_READY);
+    let options: Vec<&str> = wider
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("only this network") || l.contains("through a public entry"))
+        .collect();
+    assert!(
+        options
+            .first()
+            .is_some_and(|l| l.starts_with('>') && l.contains("No, only this network")),
+        "the wider-network question does not default to No:\n{wider}"
+    );
+    assert!(
+        wider.contains("Yes, through a public entry"),
+        "the wider-network question lacks Yes:\n{wider}"
+    );
+    assert!(
+        !wider.contains("Now:"),
+        "the wider-network question shows a Now: line:\n{wider}"
+    );
+    pick(&mut session, "through a public entry");
+    ask(&mut session, Q_CONFIRM, CONFIRM_READY);
+    keys(&mut session, "y");
+    enter(&mut session);
+    let after = strip_escapes(&wait_for(&mut session, SESSION_PROMPT));
+    let tail = settle(&mut session);
+    let shown = format!("{after}{tail}");
+    exit_clean(&mut session);
+
+    let at = shown
+        .find("To reach sessions beyond this network, run:")
+        .unwrap_or_else(|| panic!("no next-step line for the wider network:\n{shown}"));
+    assert!(
+        shown[at..].contains(".mesh network find"),
+        "the next step does not name `.mesh network find`:\n{shown}"
+    );
+    assert!(
+        !shown.contains("How do you want to choose")
+            && !shown.contains("Looking up public entries"),
+        "the wizard ran the find flow inline:\n{shown}"
+    );
+}
