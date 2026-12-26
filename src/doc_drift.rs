@@ -2442,22 +2442,22 @@ fn text_samples(section: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `label: ...` unless the `last announce` sentence of `section` names the start
+/// `label: ...` unless the `last seen` sentence of `section` names the start
 /// announce, a reconnect and the heartbeat and no `.mesh` path the REPL refuses, and the
 /// section quotes the row a node with announce off shows.
-fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
+fn last_seen_hits(label: &str, section: &str) -> Vec<String> {
     let flattened = flat(section);
     let Some(sentence) = flattened
         .split(". ")
-        .find(|sentence| sentence.contains("`last announce` is how long ago"))
+        .find(|sentence| sentence.contains("`last seen` is how long ago"))
     else {
-        return vec![format!("{label}: does not explain `last announce`")];
+        return vec![format!("{label}: does not explain `last seen`")];
     };
     let mut hits = Vec::new();
     for cause in ["start announce", "reconnect", "heartbeat"] {
         if !sentence.contains(cause) {
             hits.push(format!(
-                "{label}: the `last announce` sentence does not name the {cause}"
+                "{label}: the `last seen` sentence does not name the {cause}"
             ));
         }
     }
@@ -2466,7 +2466,7 @@ fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
             && !mesh_dispatches(&path)
         {
             hits.push(format!(
-                "{label}: the `last announce` sentence names `{code}`, a command the REPL refuses"
+                "{label}: the `last seen` sentence names `{code}`, a command the REPL refuses"
             ));
         }
     }
@@ -4080,27 +4080,24 @@ fn the_configuration_page_quotes_the_rnsd_refusals_as_the_code_bails() {
     );
 }
 
-/// The `.mesh config show` section explains `last announce` by the announces the node
+/// The `.mesh config show` section explains `last seen` by the announces the node
 /// sends, names no `.mesh` path the REPL refuses there, and quotes the announce-off row.
 #[test]
-fn the_config_show_section_explains_last_announce_by_the_announces_the_node_sends() {
+fn the_config_show_section_explains_last_seen_by_the_announces_the_node_sends() {
     let dot = ".mesh";
     let fixture = format!(
-        "`last announce` is how long ago this node announced: the start announce, a reconnect or the heartbeat, `{dot} off` then `{dot} on` sends a new one. A node with announce off shows {ANNOUNCE_OFF_ROW}.\n"
+        "`last seen` is how long ago this node announced: the start announce, a reconnect or the heartbeat, `{dot} off` then `{dot} on` sends a new one. A node with announce off shows {ANNOUNCE_OFF_ROW}.\n"
     );
+    assert_eq!(last_seen_hits("fixture", &fixture), Vec::<String>::new());
     assert_eq!(
-        last_announce_hits("fixture", &fixture),
-        Vec::<String>::new()
-    );
-    assert_eq!(
-        last_announce_hits(
+        last_seen_hits(
             "fixture",
             &fixture.replace("a reconnect", &format!("`{dot} announce`"))
         ),
         [
-            "fixture: the `last announce` sentence does not name the reconnect".to_string(),
+            "fixture: the `last seen` sentence does not name the reconnect".to_string(),
             format!(
-                "fixture: the `last announce` sentence names `{dot} announce`, a command the REPL refuses"
+                "fixture: the `last seen` sentence names `{dot} announce`, a command the REPL refuses"
             ),
         ]
     );
@@ -4110,8 +4107,8 @@ fn the_config_show_section_explains_last_announce_by_the_announces_the_node_send
     let show = section(&wiki_page(&wiki, label), "### `.mesh config show`")
         .expect("Mesh-Commands.md has a `.mesh config show` section");
     report(
-        "`last announce` statements that differ from the code",
-        &last_announce_hits(label, &show),
+        "`last seen` statements that differ from the code",
+        &last_seen_hits(label, &show),
     );
 }
 
@@ -4513,15 +4510,26 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
         ],
         "the sample is the node facts of a fresh node, in the order the code draws them: {rows:?}"
     );
-    let shown = rows
-        .iter()
-        .find(|row| row[0] == RNSD_KEY)
-        .map(|row| row[1].as_str());
+    let value_of = |key: &str| {
+        rows.iter()
+            .find(|row| row[0] == key)
+            .map(|row| row[1].as_str())
+    };
     assert_eq!(
-        shown,
+        value_of(RNSD_KEY),
         Some(rnsd.as_str()),
         "the {RNSD_KEY} row is not the default rnsd's endpoint and state: {rows:?}"
     );
+    for (key, placeholder) in [
+        (USER_HASH_KEY, "<user ID>"),
+        (SESSION_HASH_KEY, "<session address>"),
+    ] {
+        assert_eq!(
+            value_of(key),
+            Some(placeholder),
+            "the {key} row's sample value is not named for its key: {rows:?}"
+        );
+    }
     let deployment = "Mesh-Deployment.md";
     let host = section(
         &wiki_page(&wiki, deployment),
@@ -6938,7 +6946,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
     let reach = format!("{LOOPBACK_REACH_LEAD}127.0.0.1:37428{LOOPBACK_REACH_TAIL}");
     let rung_needles = [
         "Coyote joins the mesh as a shared-instance client of the host's own `rnsd`".to_string(),
-        "the shipped `local rnsd at 127.0.0.1:37428` (on Linux and Android the abstract socket, `local rnsd at @rns/default`) is that daemon.".to_string(),
+        "the shipped `mesh service at 127.0.0.1:37428` (on Linux and Android the abstract socket, `mesh service at @rns/default`) is that daemon.".to_string(),
         format!("the `reach` row of `.mesh config show` reads `{reach}`"),
         format!("reads `{reach}` (`@rns/default` in place of the address on Linux and Android)."),
         "The daemon keeps its 4242 listener on loopback; sessions on this host do not need it.".to_string(),
@@ -6948,7 +6956,7 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
         "This walkthrough is stage 1 of the mesh test plan; re-run it after changing `mesh.rnsd`.",
         "Both sessions attach to their host's rnsd over its shared instance, so neither dials the daemon's 4242 listener.",
         "With `enabled: true` the REPL joins by itself and prints one line:",
-        "`.mesh config show` lists your whole user hash, session hash and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
+        "`.mesh config show` lists your whole user ID, session address and session id and the local rnsd's `rnsd` row (`127.0.0.1:37428 connected`; on Linux and Android `@rns/default`, the abstract socket, in place of the address).",
         "`The mesh service at 127.0.0.1:37428 is not reachable`",
     ]
     .map(String::from);
@@ -9762,7 +9770,7 @@ mod mesh_docs {
             "the Mesh Deployment bullet does not name rnsd: {deployment_row}"
         );
         let how = section("Mesh.md", &page, "## How it works");
-        let join = "Coyote joins the mesh only as a shared-instance client of the host's rnsd: `local rnsd at 127.0.0.1:37428` by default (the abstract socket `@rns/default` on Linux and Android).";
+        let join = "Coyote joins the mesh only as a shared-instance client of the host's rnsd: `mesh service at 127.0.0.1:37428` by default (the abstract socket `@rns/default` on Linux and Android).";
         assert!(
             flat(&how).contains(join),
             "Mesh.md's How it works does not say {join:?}:\n{how}"
@@ -10398,7 +10406,7 @@ mod mesh_docs {
 
         let intro = flat(&lead(&page));
         for needle in [
-            "local rnsd at 127.0.0.1:37428",
+            "mesh service at 127.0.0.1:37428",
             "rnsd",
             "scripts/mesh-relay.sh | bash",
         ] {
@@ -13351,7 +13359,7 @@ mod mesh_docs {
 
         let configuration = read(wiki.join("Mesh-Configuration.md"));
         for needle in [
-            "\n  propagation_nodes: []          # Destination hashes (32 hex characters each)",
+            "\n  propagation_nodes: []          # Addresses (32 hex characters each) of mailbox servers",
             "| `propagation_nodes` ",
             "## `propagation_nodes`",
             "`(configured, 2 hop(s), 3m ago)`",
@@ -13496,7 +13504,7 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let page = flat(&read(wiki.join("Mesh.md")));
         for needle in [
-            "a `to` or `peer` that is a name or a short prefix is refused with `kind: not_a_session_hash`, asking for the full session hash, and nothing is sent, listed, fetched or requested",
+            "a `to` or `peer` that is a name or a short prefix is refused with `kind: not_a_session_hash`, asking for the full session address, and nothing is sent, listed, fetched or requested",
             "a full hash the trust list rules out is `not_trusted`, whichever rule ruled it out",
             "one of these kinds: `not_a_session_hash`, `unknown_thread`, `not_trusted`",
             "one this session sent returns `status: message` with the `thread` its reply lands in",
@@ -13611,7 +13619,7 @@ mod mesh_docs {
     /// quotes the LAN line in the words `.mesh status` prints.
     #[test]
     fn the_silent_lan_section_and_the_status_page_describe_the_lan_host_count() {
-        let repl = production_source("src/repl/mesh.rs");
+        let repl = production_source("src/repl/mesh/config.rs");
         let lan_count = production_source("src/mesh/lan_count.rs");
         for literal in [
             "\"sessions on this network: 1\"",
@@ -13619,7 +13627,7 @@ mod mesh_docs {
         ] {
             assert!(
                 repl.contains(literal),
-                "src/repl/mesh.rs no longer prints {literal}"
+                "src/repl/mesh/config.rs no longer prints {literal}"
             );
         }
         for literal in [
@@ -13653,7 +13661,7 @@ mod mesh_docs {
         for needle in [
             "`/etc/reticulum`, then `~/.config/reticulum`, then `~/.reticulum`",
             "its `rpc_key` or the key rnsd derives from its transport identity",
-            "`.mesh status` shows it as `LAN: N hosts reachable`",
+            "`.mesh status` shows it as `sessions on this network: N`",
             "Coyote never raises this on its own: a session doing its own work alone sees nothing.",
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
             "when it knows peers, that is any row in its peer table heard within the last three hourly announces",
@@ -13670,7 +13678,7 @@ mod mesh_docs {
             );
         }
         let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
-        let needle = "`LAN: N hosts reachable` (`LAN: 1 host reachable`)";
+        let needle = "`sessions on this network: N`";
         assert!(
             status.contains(needle),
             "Mesh-Commands.md's `.mesh status` section does not say {needle:?}"
