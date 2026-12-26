@@ -309,7 +309,7 @@ fn choice(target: &Target<'_>, selected: usize) -> OpenModal {
         kind: Modal::Answer,
         body: Body::Choice(dialog),
         on_yes: None,
-        row: None,
+        row: target.key.cloned().map(Box::new),
     }
 }
 
@@ -552,6 +552,29 @@ mod tests {
         let mut harness = open_on(120, 36, view_asking(id));
         state_of(&mut harness).focus(PopupFocus(id.to_string()));
         harness.draw();
+        harness
+    }
+
+    /// The fixtures with a second question, q4, asked as q3 is.
+    fn two_questions() -> MeshView {
+        fixtures::view_with(|view| {
+            let mut second = view.requests[0].clone();
+            second.key = RequestKey::Inbound(MessageId::new("q4"));
+            view.requests.push(second);
+        })
+    }
+
+    /// The choice opened with `opener` on q3, the highlight moved to q4.
+    fn choice_moved_off(opener: KeyCode) -> Harness {
+        let other = inbound("q4");
+        let mut harness = open_on(120, 36, two_questions());
+        select(state_of(&mut harness), &question());
+        press(&mut harness, opener);
+        harness.draw();
+        let state = state_of(&mut harness);
+        assert!(state.modal.is_some());
+        state.hub.get_mut().select(&other);
+        assert_eq!(state.selected_key(), Some(other));
         harness
     }
 
@@ -1115,6 +1138,26 @@ mod tests {
         assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))));
         assert!(state.modal.is_none());
         assert!(state.under.is_none());
+    }
+
+    #[test]
+    fn the_choice_answers_the_question_it_opened_on_once_the_highlight_moves() {
+        let mut harness = choice_moved_off(KeyCode::Char('a'));
+        press(&mut harness, KeyCode::Enter);
+        let state = state_of(&mut harness);
+        assert!(written_text(state).is_some(), "the write box is not open");
+        assert_eq!(captured_by(state), Some(Value::Text("q3".to_string())));
+    }
+
+    #[test]
+    fn the_choice_dismisses_the_question_it_opened_on_once_the_highlight_moves() {
+        let mut harness = choice_moved_off(KeyCode::Char('x'));
+        assert_eq!(highlighted(state_of(&mut harness)), Some(DISMISS));
+        press(&mut harness, KeyCode::Char('c'));
+        assert_eq!(
+            harness.app.composer_text(),
+            command_line(&option_line(DISMISS))
+        );
     }
 
     #[test]
