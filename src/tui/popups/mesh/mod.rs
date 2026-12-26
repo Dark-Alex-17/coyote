@@ -2,6 +2,8 @@
 //! each offers. This module owns the dispatch to the tab or dialog open.
 
 mod actions;
+#[cfg(test)]
+mod coverage_tests;
 mod dialogs;
 mod filters;
 #[cfg(test)]
