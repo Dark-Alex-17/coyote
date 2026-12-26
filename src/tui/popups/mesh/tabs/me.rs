@@ -778,7 +778,6 @@ mod tests {
         state
     }
 
-    /// The area open on `view` with the Me tab shown.
     fn on_me(width: u16, height: u16, view: MeshView) -> Harness {
         let mut harness = open_on(width, height, view);
         for _ in 0..4 {
@@ -789,7 +788,6 @@ mod tests {
         harness
     }
 
-    /// `on_me` with `row` highlighted.
     fn me_on(width: u16, height: u16, view: MeshView, row: MeRow) -> Harness {
         let mut harness = on_me(width, height, view);
         select(state_of(&mut harness), &me_key(row));

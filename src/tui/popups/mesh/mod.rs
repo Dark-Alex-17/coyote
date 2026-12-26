@@ -1847,7 +1847,6 @@ mod tests {
         ..TabSpec::EMPTY
     };
 
-    /// Opens the highlighted row's reading pane and draws it.
     fn open_pane(state: &mut State) {
         state.on_key(PopupKey::Right, &CX);
         draw_state(state);
@@ -2408,17 +2407,17 @@ mod tests {
     /// The setup, public nodes and health check keys run nothing and no
     /// hint or action names them, on the mesh or off it.
     #[test]
-    fn the_keys_left_for_later_are_inert_on_and_off() {
-        let later = ['S', 'p', 'h'];
+    fn the_setup_nodes_and_health_keys_are_inert_on_and_off() {
+        let inert = ['S', 'p', 'h'];
         for ladder in [ON_HINTS, OFF_HINTS] {
             for key in hint_keys(ladder) {
-                assert!(!later.iter().any(|c| key == c.to_string()), "{key}");
+                assert!(!inert.iter().any(|c| key == c.to_string()), "{key}");
             }
         }
         for view in [fixtures::off(), fixtures::view()] {
             let mut state = loaded(view);
             draw_state(&state);
-            for c in later {
+            for c in inert {
                 assert!(
                     state
                         .action_specs()

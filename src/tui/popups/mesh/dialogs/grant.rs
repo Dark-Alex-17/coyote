@@ -397,7 +397,6 @@ mod tests {
         RowKey::Request(RequestKey::Inbound(MessageId::new("q3")))
     }
 
-    /// Moves the list's highlight to `key` under the open dialog.
     fn highlight(state: &mut State, key: &RowKey) {
         draw_state(state);
         state.hub.get_mut().select(key);

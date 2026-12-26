@@ -447,7 +447,7 @@ fn with_line(view: &MeshView, with: &ShareWith, tone: &dyn Fn(Tone) -> Style) ->
 }
 
 /// How many files the pattern reaches and the first of them, as the detail
-/// load counted them; until it lands, that it is counting.
+/// load counted them, or that it is still counting.
 fn matches_line(view: &MeshView, pattern: &str, tone: &dyn Fn(Tone) -> Style) -> Line<'static> {
     match view.share_matches.get(pattern) {
         None => Line::from(Span::styled(COUNTING, tone(Tone::Faded))),

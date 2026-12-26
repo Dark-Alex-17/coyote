@@ -291,7 +291,6 @@ impl Field {
         Self::new(label, Kind::Lines(Box::new(input(false, value))))
     }
 
-    /// One of `rows`, the one keyed `picked` already picked, if any.
     pub(crate) fn pick(label: &str, rows: Box<dyn PickRows>, picked: Option<&str>) -> Self {
         let picked =
             picked.and_then(|key| (0..rows.count()).find(|&row| rows.key(row) == Some(key)));
@@ -1424,7 +1423,6 @@ pub(crate) struct FormDialog {
     note: String,
     /// The keys named while the focused field names none of its own.
     hints: HintLadder<'static>,
-    /// A dashed rule over the notes that end the form.
     rule_above_notes: bool,
     /// A note after the form's own, made from what the form holds each
     /// time the box is drawn.

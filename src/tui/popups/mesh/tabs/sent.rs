@@ -370,7 +370,6 @@ mod tests {
         })
     }
 
-    /// The area open on the Sent view of `view`, `key` highlighted.
     fn sent_on(width: u16, height: u16, view: MeshView, key: &RowKey) -> Harness {
         let mut harness = open_on(width, height, view);
         press(&mut harness, KeyCode::Char('v'));

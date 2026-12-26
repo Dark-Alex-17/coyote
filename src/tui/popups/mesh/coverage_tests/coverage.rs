@@ -25,7 +25,7 @@ enum Excluded {
     OffPage,
     /// The verb belongs to the REPL alone, for the reason given.
     ReplOnly(&'static str),
-    /// Not on the screen in this release.
+    /// The verb has no key on the screen.
     NotOnScreen,
 }
 

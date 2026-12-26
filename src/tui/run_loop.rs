@@ -572,7 +572,6 @@ enum Step {
     Input(Option<std::io::Result<crossterm::event::Event>>),
     Msg(Option<UiMsg>),
     Frame,
-    /// The top pop-up's refresh tick is due.
     Tick,
     /// Boxed: the context rides back inside the join result.
     Work(Box<Done>),

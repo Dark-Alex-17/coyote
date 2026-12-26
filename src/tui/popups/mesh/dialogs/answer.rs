@@ -36,7 +36,7 @@ const CHOICE_HINTS: HintLadder = &[
     &["1-4 pick", "Enter select", "Esc cancel"],
 ];
 const FORM_HINTS: HintLadder = &[&["Ctrl+S send", "Tab next field", "Esc cancel"]];
-/// The choice's options, in the order `OPTIONS` lists them.
+/// Indexes into `OPTIONS`.
 const ANSWER: usize = 0;
 const DISMISS: usize = 2;
 /// The choice is as wide as the question's lines it leads with.
@@ -459,8 +459,7 @@ impl super::super::State {
         self.hub.get_mut().set_detail_open(false);
         *self.pane.get_mut() = None;
         self.rebuild();
-        // The hub learns the rows' keys as it draws; these rows, drawn in
-        // full on the next draw, let the question be selected before it.
+        // Select the question first so the choice opens on it.
         let rows = self
             .tree
             .visible(&self.folds)
@@ -483,8 +482,6 @@ impl super::super::State {
             return;
         };
         self.modal = Some(Box::new(open(&data.target(Some(&key)))));
-        // The answer dialog offers no actions of the frame's, and with no
-        // context to hand `on_context` this is the list it would build.
         self.actions = ActionList::default();
     }
 }
@@ -625,7 +622,6 @@ mod tests {
         }
     }
 
-    /// The option the open choice highlights.
     fn highlighted(state: &State) -> Option<usize> {
         match state.modal.as_deref().map(|open| &open.body) {
             Some(Body::Choice(dialog)) => Some(dialog.highlighted()),

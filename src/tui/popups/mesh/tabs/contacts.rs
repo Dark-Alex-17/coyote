@@ -478,7 +478,6 @@ async fn rename(cx: &CoreCx<'_>, identity: &str, name: &str) -> Result<CoreOutco
     }
 }
 
-/// Every session the view lists, by destination hash.
 fn known_sessions(view: &MeshView) -> HashSet<String> {
     view.people
         .iter()

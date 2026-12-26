@@ -641,7 +641,6 @@ mod tests {
         state_of(harness).modal.as_ref().map(|open| open.kind)
     }
 
-    /// The address the To field holds, if it holds one.
     fn to(state: &State) -> Option<String> {
         match form(state).value(TO) {
             Some(Value::Text(key)) if !key.is_empty() => Some(key),

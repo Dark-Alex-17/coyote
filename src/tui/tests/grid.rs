@@ -28,9 +28,8 @@ fn letter(token: Token) -> char {
 
 /// One row of `buf` per line: a blank cell is a space, any other the
 /// letter of the token whose colour its foreground is, or `?` for none.
-/// The letter comes from the cell's foreground only, as the mockup grids
-/// record it, so a background colour never shows (text on a raised or
-/// selected row reads `t`).
+/// The letter comes from the cell's foreground only, so a background
+/// colour never shows (text on a raised or selected row reads `t`).
 pub(crate) fn token_grid(buf: &Buffer, theme: &Theme) -> String {
     let tokens = theme.tokens();
     let area = buf.area;

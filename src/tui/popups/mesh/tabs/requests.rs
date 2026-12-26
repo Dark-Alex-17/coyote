@@ -454,7 +454,6 @@ mod tests {
         RowKey::Request(RequestKey::Knock(session_id("build-bot")))
     }
 
-    /// The area loaded on `view` with the Requests tab shown.
     fn requests(view: MeshView) -> State {
         let mut state = loaded(view);
         state.on_key(PopupKey::Tab, &CX);
@@ -1121,7 +1120,6 @@ mod tests {
         });
     }
 
-    /// The Requests tab open on `row` in the list, drawn at `width` x `height`.
     fn listed_on(width: u16, height: u16, row: &RowKey) -> Harness {
         let mut harness = open_on(width, height, fixtures::view());
         press(&mut harness, KeyCode::Tab);

@@ -13,8 +13,8 @@ use crate::tui::tests::Harness;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use serial_test::serial;
 
-/// Words that belong only to the entries a later phase restores.
-const LATER: [&str; 6] = [
+/// Words of the entries the screen does not offer.
+const UNOFFERED: [&str; 6] = [
     "setup",
     "Setup",
     "public nodes",
@@ -86,12 +86,12 @@ fn the_off_page_names_only_join_and_close_at_both_sizes() {
         assert!(screen.contains("You're not on the mesh"), "{screen}");
         assert!(screen.contains(".mesh on"), "{screen}");
         assert!(screen.contains(STATUS_HINT), "{screen}");
-        for word in LATER {
+        for word in UNOFFERED {
             assert!(!screen.contains(word), "{word}:\n{screen}");
         }
         key(&mut harness, KeyCode::Char(' '), KeyModifiers::NONE);
         let screen = harness.draw();
-        for word in LATER {
+        for word in UNOFFERED {
             assert!(!screen.contains(word), "after Space, {word}:\n{screen}");
         }
     }
@@ -144,7 +144,7 @@ fn on_the_mesh_j_moves_and_never_joins() {
     );
 }
 
-/// The narrow screen keeps the main status hint in full (screen 21).
+/// The narrow screen keeps the main status hint in full.
 #[test]
 fn the_narrow_screen_shows_the_whole_status_hint() {
     let mut harness = open_on(80, 24, fixtures::view());

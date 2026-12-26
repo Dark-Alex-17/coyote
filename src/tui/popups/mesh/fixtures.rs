@@ -91,7 +91,6 @@ pub(crate) fn view_with(edit: impl FnOnce(&mut MeshView)) -> MeshView {
     view
 }
 
-/// The mesh while it is off.
 pub(crate) fn off() -> MeshView {
     MeshView {
         on: false,

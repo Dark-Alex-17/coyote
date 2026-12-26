@@ -92,7 +92,6 @@ impl NoticeSource {
         }
     }
 
-    /// Whether a notice of this kind comes from the mesh.
     pub fn is_mesh(self) -> bool {
         match self {
             NoticeSource::Escalation

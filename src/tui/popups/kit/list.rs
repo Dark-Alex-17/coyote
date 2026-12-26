@@ -139,7 +139,6 @@ pub(crate) struct FilterList {
     filtering: bool,
     /// Whether a filter lists its matches best first, without the groups.
     ranked: bool,
-    /// Whether the list draws in its compact form: see `compact`.
     compact: bool,
     selected: Option<String>,
     /// Rows of the last frame drawn, what a page step moves by.

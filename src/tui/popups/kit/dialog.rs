@@ -214,7 +214,6 @@ impl Dialog {
         self
     }
 
-    /// The index of the option the highlight is on.
     pub(crate) fn highlighted(&self) -> usize {
         self.selected
     }
@@ -247,7 +246,6 @@ impl Dialog {
         !plain && self.options.iter().any(|option| option.danger)
     }
 
-    /// The note of the highlighted option, when it has one.
     fn highlighted_note(&self) -> Option<(&str, &str)> {
         let menu = self.menu.as_ref()?;
         let (lead, text) = menu.option_notes.get(self.selected)?.as_ref()?;
@@ -482,7 +480,6 @@ enum Row<'a> {
     Text(String),
     Rule,
     Heading(String),
-    /// An option and whether it is the selected one.
     Option(&'a DialogOption, bool),
     Type {
         token: &'a str,
@@ -1181,7 +1178,6 @@ mod tests {
         assert_eq!(buf[(lead, y - 1)].symbol(), RULE);
     }
 
-    /// The rows of the box's top and bottom borders.
     fn box_rows(buf: &Buffer) -> (usize, usize) {
         let screen = screen_of(buf);
         let row_of = |corner: char| screen.lines().position(|row| row.contains(corner));

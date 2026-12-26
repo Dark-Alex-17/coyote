@@ -125,7 +125,7 @@ impl ActionList {
             .filter(|action| action.disabled.is_none())
     }
 
-    /// The highlighted action, unless it is disabled.
+    /// The highlighted action, or None when it is disabled.
     pub(crate) fn highlighted(&self) -> Option<&Action> {
         self.actions
             .get(self.highlighted)
@@ -153,7 +153,6 @@ impl ActionList {
         true
     }
 
-    /// Highlights the first enabled action again.
     pub(crate) fn reset_highlight(&mut self) {
         self.highlighted = self.actions.iter().position(Action::enabled).unwrap_or(0);
     }
@@ -256,7 +255,6 @@ impl Widget for ActionListView<'_> {
     }
 }
 
-/// How `action`'s key and label are drawn.
 fn styles(action: &Action, theme: &Theme) -> (Style, Style) {
     match (&action.disabled, action.danger) {
         (Some(_), _) => (theme.faded, theme.faded),
