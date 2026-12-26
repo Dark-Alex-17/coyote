@@ -8,7 +8,9 @@ use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{OutboundPeer, PEER_CONTENT_MAX_CHARS, PartLimits};
 use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::area::WorkArea;
-use crate::mesh::work::artifacts::{ArtifactIndex, Offered, Publication, listing, plan};
+use crate::mesh::work::artifacts::{
+    ArtifactIndex, Offered, Publication, PublishGate, listing, plan,
+};
 use crate::mesh::work::task::TaskRecord;
 use crate::mesh::{display_text, read_capped_nofollow, write_atomically};
 use crate::worker_run::protocol::WorkerTaskId;
@@ -28,6 +30,9 @@ pub(crate) struct FinishedRun<'a> {
     /// The profile's `outputs` globs.
     pub outputs: &'a [String],
     pub answer: &'a str,
+    /// Cancelled by a caller that stopped waiting, so a publish that ends late
+    /// grants and records nothing.
+    pub gate: &'a PublishGate,
 }
 
 /// The `Answered` reply for `run`. Its content is the answer, cut to leave room for the
@@ -71,6 +76,7 @@ pub(crate) fn answered_with_artifacts(
         retention: Duration::from_secs(worker.artifact_retention_days.saturating_mul(SECS_PER_DAY)),
         listing_budget: PEER_CONTENT_MAX_CHARS,
         now,
+        gate: run.gate,
     };
     let published = index.publish(&publication, &offered, grants)?;
     let content = content(&answer, &listing(&published.listed));
@@ -235,6 +241,7 @@ mod tests {
                 area: &self.area,
                 outputs: &self.outputs,
                 answer,
+                gate: &PublishGate::default(),
             };
             answered_with_artifacts(
                 &run,

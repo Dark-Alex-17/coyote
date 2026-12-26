@@ -32,6 +32,7 @@ use tokio_util::sync::CancellationToken;
 const WORK_WATCH_EVERY: Duration = Duration::from_secs(2);
 
 /// Where a committing process reports its task changes: the hooks, the notices, or both.
+#[derive(Clone)]
 pub(crate) struct TaskReports {
     hooks: Option<MeshHooks>,
     notices: Option<Arc<MeshSlot>>,
@@ -39,13 +40,6 @@ pub(crate) struct TaskReports {
 
 impl TaskReports {
     /// The worker's own reports: the slot's hooks and its notices.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the worker does not build its intake and scheduler yet"
-        )
-    )]
     pub(crate) fn worker(slot: &Arc<MeshSlot>) -> Self {
         Self {
             hooks: Some(slot.hooks()),

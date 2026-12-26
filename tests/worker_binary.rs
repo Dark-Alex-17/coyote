@@ -357,6 +357,22 @@ mod sbx {
     }
 
     #[test]
+    fn a_sandboxed_profile_with_an_unreadable_sbx_version_refuses() {
+        let sandbox = Sandbox::new("garbled-sbx");
+        sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
+        let path = path_with(&sandbox, Some("sbx version garbled"));
+
+        let (output, stderr) = refused(sandbox.worker(&[]).env("PATH", path));
+
+        assert_refused_before_the_node(&sandbox, &output, &stderr);
+        assert!(
+            stderr.contains("printed no version Coyote can read"),
+            "{stderr}"
+        );
+        assert!(stderr.contains("needs a current sbx"), "{stderr}");
+    }
+
+    #[test]
     fn sigterm_during_a_stalled_sbx_check_stops_the_worker_before_its_node() {
         let sandbox = Sandbox::new("stalled-sbx");
         sandbox.write_config(UNUSED_RNSD_PORT, SANDBOXED);
@@ -434,6 +450,7 @@ mod signals {
 
     use std::io::{BufRead, BufReader, Read};
     use std::net::TcpListener;
+    use std::os::unix::process::CommandExt;
     use std::process::{Child, ExitStatus};
     use std::sync::mpsc;
 
@@ -640,6 +657,105 @@ mod signals {
         assert_eq!(status.code(), Some(0), "{seen:#?}");
     }
 
+    /// The working directory of the live process `pid`.
+    fn cwd_of(pid: u32) -> PathBuf {
+        if cfg!(target_os = "linux") {
+            return fs::read_link(format!("/proc/{pid}/cwd")).unwrap();
+        }
+        let output = Command::new("lsof")
+            .args(["-a", "-p", &pid.to_string(), "-d", "cwd", "-Fn"])
+            .output()
+            .unwrap();
+        let listed = String::from_utf8_lossy(&output.stdout);
+        let path = listed
+            .lines()
+            .find_map(|line| line.strip_prefix('n'))
+            .unwrap_or_else(|| panic!("lsof named no cwd: {listed:?}"));
+        PathBuf::from(path)
+    }
+
+    #[test]
+    fn the_running_worker_works_in_its_work_root() {
+        let sandbox = Sandbox::new("cwd");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let running = Running::spawn(&mut sandbox.worker(&[]));
+
+        let cwd = cwd_of(running.child.id());
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+        let work_root = sandbox.dirs().cache.join("mesh").join("work");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap(),
+            fs::canonicalize(&work_root).unwrap()
+        );
+    }
+
+    #[test]
+    fn a_missing_configured_work_root_is_created_owner_only_and_worked_in() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let sandbox = Sandbox::new("cwd-configured");
+        let work_root = sandbox.root.join("srv").join("jobs");
+        assert!(!work_root.exists());
+        sandbox.write_config(
+            silent_relay(),
+            &format!("{{enabled: true, work_root: '{}'}}", work_root.display()),
+        );
+        let running = Running::spawn(&mut sandbox.worker(&[]));
+
+        let cwd = cwd_of(running.child.id());
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap(),
+            fs::canonicalize(&work_root).unwrap()
+        );
+        let mode = fs::metadata(&work_root).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o700, "work_root mode {mode:o}");
+    }
+
+    #[test]
+    fn relative_dirs_from_env_resolve_against_the_launch_dir_not_the_work_root() {
+        let sandbox = Sandbox::new("cwd-relative");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let running = Running::spawn(
+            sandbox
+                .worker(&[])
+                .env("COYOTE_CONFIG_DIR", "../config")
+                .env("COYOTE_CACHE_DIR", "../tmp/coyote"),
+        );
+
+        let cwd = cwd_of(running.child.id());
+
+        let (status, seen, _) = running.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+        let work_root = sandbox.dirs().cache.join("mesh").join("work");
+        assert_eq!(
+            fs::canonicalize(&cwd).unwrap(),
+            fs::canonicalize(&work_root).unwrap()
+        );
+        assert!(sandbox.identity_minted(), "{seen:#?}");
+        let below_work_root = work_root.parent().unwrap();
+        for stray in ["config", "tmp"] {
+            assert!(!below_work_root.join(stray).exists(), "{stray}");
+        }
+    }
+
+    #[test]
+    fn sigint_leaves_the_lock_free_for_the_next_worker() {
+        let sandbox = Sandbox::new("lock-sigint");
+        sandbox.write_config(silent_relay(), ENABLED);
+        let first = Running::spawn(&mut sandbox.worker(&[]));
+        let (status, seen, _) = first.stop(libc::SIGINT);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+
+        let again = Running::spawn(&mut sandbox.worker(&[]));
+        let (status, seen, _) = again.stop(libc::SIGTERM);
+        assert_eq!(status.code(), Some(0), "{seen:#?}");
+    }
+
     #[test]
     fn a_signal_during_startup_stops_the_worker_without_hanging() {
         // Startup takes a fraction of a second, so the delays land in its different
@@ -650,7 +766,21 @@ mod signals {
                 let label = label.as_str();
                 let sandbox = Sandbox::new(label);
                 sandbox.write_config(silent_relay(), ENABLED);
-                let mut child = sandbox.worker(&[]).spawn().unwrap();
+                let mut command = sandbox.worker(&[]);
+                // A launcher that runs the tests as a background job ignores SIGINT, and the
+                // child inherits that until the worker installs its own handler, so a signal
+                // landing before then would be lost rather than end the process.
+                // SAFETY: the closure runs between fork and exec and only calls signal(2),
+                // which is async-signal-safe.
+                unsafe {
+                    command.pre_exec(|| {
+                        if libc::signal(libc::SIGINT, libc::SIG_DFL) == libc::SIG_ERR {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+                let mut child = command.spawn().unwrap();
                 thread::sleep(Duration::from_millis(delay_ms));
 
                 let pid = libc::pid_t::try_from(child.id()).unwrap();

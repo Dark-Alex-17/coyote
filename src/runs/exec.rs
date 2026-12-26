@@ -24,7 +24,7 @@ const RUN_CHILD_FLAG: &str = "--runs-child-of";
 /// Replaces the run child's executable in debug builds, so a test can run
 /// a script in its place.
 #[cfg(debug_assertions)]
-const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
+pub(crate) const CHILD_EXE_ENV: &str = "COYOTE_RUNS_CHILD_EXE";
 /// How long the output of an exited child may still arrive, for a process
 /// it left behind holding the pipes.
 const OUTPUT_SETTLE: Duration = Duration::from_secs(1);
@@ -519,6 +519,21 @@ mod tests {
                 clear: false,
                 vars: deferred,
             }
+        );
+    }
+
+    #[test]
+    #[cfg(debug_assertions)]
+    fn an_empty_base_child_does_not_get_the_wrappers_child_stand_in() {
+        let mut wrapper = wrapper_env();
+        wrapper.push((CHILD_EXE_ENV.to_string(), "/stand/in".to_string()));
+
+        let child = child_env(&meta_with(EnvBase::Empty), wrapper, Vec::new());
+
+        assert!(child.clear);
+        assert!(
+            !child.vars.iter().any(|(name, _)| name == CHILD_EXE_ENV),
+            "{child:?}"
         );
     }
 }

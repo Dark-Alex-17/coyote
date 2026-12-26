@@ -14,4 +14,7 @@ pub mod pty;
 pub mod relay_cases;
 
 #[allow(dead_code)] // each test crate uses a subset
+pub mod rnsd;
+
+#[allow(dead_code)] // each test crate uses a subset
 pub mod script;

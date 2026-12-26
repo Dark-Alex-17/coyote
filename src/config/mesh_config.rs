@@ -510,16 +510,7 @@ impl fmt::Display for WorkerConfigError {
 impl Error for WorkerConfigError {}
 
 impl WorkerConfig {
-    /// `work_root` as configured, or `work` under the mesh cache dir when unset.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the worker entry runs in work_root")
-    )]
-    pub fn work_root(&self) -> PathBuf {
-        self.work_root_in(&paths::cache_dir())
-    }
-
-    /// `work_root` with `cache_dir` standing in for the user's cache dir.
+    /// `work_root` as configured, or `work` under the mesh dir of `cache_dir` when unset.
     pub fn work_root_in(&self, cache_dir: &Path) -> PathBuf {
         self.work_root
             .clone()
@@ -1145,17 +1136,6 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(set.work_root_in(cache), PathBuf::from("/srv/work"));
-    }
-
-    #[test]
-    #[serial]
-    fn work_root_resolves_under_the_configured_cache_dir() {
-        let cache = TempDir::new("coyote-work-root");
-        let _cache_dir = EnvVarGuard::set(crate::utils::get_env_name("cache_dir"), &cache.path);
-        assert_eq!(
-            WorkerConfig::default().work_root(),
-            cache.path.join("mesh").join("work")
-        );
     }
 
     #[test]

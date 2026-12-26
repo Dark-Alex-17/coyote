@@ -1940,6 +1940,24 @@ mod tests {
         );
     }
 
+    /// Only the worker entry installs a work inbox, so a REPL, TUI, headless or ACP
+    /// session never takes work and answers a task as a v1 node does.
+    #[test]
+    fn only_the_worker_entry_installs_a_work_inbox() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+        let mut callers = Vec::new();
+        for path in source_scan::rust_files(&[&root.join("src")]) {
+            let shown = source_scan::crate_relative(&path);
+            for (index, line) in source_scan::production_code(&path).iter().enumerate() {
+                if line.contains(".set_work_inbox(") {
+                    callers.push(format!("{shown}:{}", index + 1));
+                }
+            }
+        }
+        assert_eq!(callers.len(), 1, "{callers:?}");
+        assert!(callers[0].starts_with("src/worker/mod.rs:"), "{callers:?}");
+    }
+
     /// The fetch response bound is the largest file plus framing, and a reply carrying
     /// exactly the largest file fits under it.
     #[test]
