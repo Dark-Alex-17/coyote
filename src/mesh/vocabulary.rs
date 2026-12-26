@@ -76,6 +76,16 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "the envoy prompt's Via value, a model-facing machine value",
     ),
     (
+        "src/mesh/service_install.rs",
+        "reticulum",
+        "the steps by hand link the upstream install guide, which the user opens by that name",
+    ),
+    (
+        "src/mesh/service_install.rs",
+        "rnsd",
+        "the steps by hand name the program the user starts, as typed at a shell",
+    ),
+    (
         "src/mesh/service_restart.rs",
         "rnsd",
         "the scheduled task name the relay script registers, which a restart must name exactly",

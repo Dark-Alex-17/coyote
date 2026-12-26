@@ -14,6 +14,9 @@
 //!   None; None takes the key out, Type a new one replaces it.
 //! - `.mesh help` lists the verb; `--help` and a stray argument print the usage.
 //! - The configured local port is offered as Keep "port <port>".
+//! - With no mesh service running, the default one gets the offer to install it, which
+//!   defaults to No; a named one gets the steps by hand and no offer. No test here ever
+//!   answers yes to the offer, so the relay script never runs.
 //!
 //! Not covered here: with no terminal the wizard prints the usage only. No black-box
 //! path reaches that: `--repl` refuses a non-terminal stdin and macros refuse literal
@@ -30,7 +33,7 @@
 mod support;
 
 use std::fs;
-use std::io::Read;
+use std::io::{ErrorKind, Read};
 use std::net::TcpListener;
 use std::path::PathBuf;
 use std::process::Command;
@@ -60,6 +63,7 @@ const Q_BRIEF: &str = r"What should your envoy tell trusted people who ask about
 const Q_MAILBOX: &str = r"Add a mailbox server, where messages wait while you are away\?";
 const Q_WIDER: &str = r"Reach sessions beyond this network\?";
 const Q_CONFIRM: &str = r"Write these settings to config\.yaml\?";
+const Q_INSTALL: &str = r"Install the mesh service now\?";
 const CONFIRM_READY: &str = r"y/N";
 
 const NOTHING_CHANGED: &str = r"Nothing was changed\.";
@@ -506,10 +510,10 @@ fn help_lists_setup_and_a_stray_argument_asks_nothing() {
     assert_eq!(read_config(&install), original);
 }
 
-/// With no mesh service running on this machine, the wizard still writes the block and
-/// then prints the one command that installs the relay script; it does not run it.
+/// With the named mesh service not running, the wizard still writes the block and then
+/// prints the steps to install a mesh service by hand, with no offer to install one.
 #[test]
-fn no_mesh_service_prints_the_install_command_after_the_write() {
+fn a_named_mesh_service_not_running_gets_the_steps_by_hand_after_the_write() {
     let install = fresh_install_on_port("no-service", closed_port());
     let mut session = start(&install);
     walk_fresh_answers(&mut session);
@@ -520,13 +524,106 @@ fn no_mesh_service_prints_the_install_command_after_the_write() {
     let shown = format!("{after}{tail}");
     exit_clean(&mut session);
 
+    for want in [
+        "The mesh service Coyote is set to use (work) is not running.",
+        "uv tool install rns==1.6.2",
+    ] {
+        assert!(
+            shown.contains(want),
+            "{want:?} was not shown with the named mesh service not running:\n{shown}"
+        );
+    }
     assert!(
-        shown.contains("scripts/mesh-relay.sh"),
-        "no install command was shown with no mesh service running:\n{shown}"
+        !shown.contains("Install the mesh service now?"),
+        "a named mesh service got the offer to install the default one:\n{shown}"
     );
     assert!(
         !shown.contains("Nothing was changed"),
         "Yes at the confirm still printed `Nothing was changed.`:\n{shown}"
+    );
+    let written = read_config(&install);
+    assert!(
+        mesh_block(&written).contains("display_name: Alpha"),
+        "the block was not written:\n{written}"
+    );
+}
+
+/// Whether something may answer where the default mesh service listens: anything but a
+/// refused or missing endpoint, which is what makes the wizard offer the install.
+fn default_service_may_answer() -> bool {
+    #[cfg(target_os = "linux")]
+    let dialed = {
+        use std::os::linux::net::SocketAddrExt;
+        use std::os::unix::net::{SocketAddr, UnixStream};
+        SocketAddr::from_abstract_name(b"rns/default")
+            .and_then(|addr| UnixStream::connect_addr(&addr))
+            .map(drop)
+    };
+    #[cfg(not(target_os = "linux"))]
+    let dialed = std::net::TcpStream::connect_timeout(
+        &"127.0.0.1:37428".parse().unwrap(),
+        Duration::from_secs(2),
+    )
+    .map(drop);
+    !matches!(dialed, Err(err) if matches!(err.kind(), ErrorKind::ConnectionRefused | ErrorKind::NotFound))
+}
+
+/// With the default mesh service not running, the wizard writes the block, then offers to
+/// install it; Enter answers No, and the decline prints the one-line install and the steps
+/// by hand. Skipped where a mesh service already answers, since there is no offer then.
+#[test]
+fn the_default_mesh_service_not_running_gets_the_offer_and_enter_declines_it() {
+    if default_service_may_answer() {
+        eprintln!("skipped: something answers where the default mesh service listens");
+        return;
+    }
+    let install = fresh_install_on_port("offer-decline", closed_port());
+    let mut session = start(&install);
+
+    keys(&mut session, ".mesh setup\r");
+    ask(&mut session, Q_DISPLAY, TEXT_READY);
+    keys(&mut session, "Alpha");
+    enter(&mut session);
+    ask(&mut session, Q_PERSON, TEXT_READY);
+    enter(&mut session);
+    ask(&mut session, Q_SERVICE, MENU_READY);
+    pick(&mut session, "The default one");
+    ask(&mut session, Q_JOIN, MENU_READY);
+    pick(&mut session, "No");
+    ask(&mut session, Q_BRIEF, MENU_READY);
+    pick(&mut session, "manual");
+    ask(&mut session, Q_MAILBOX, MENU_READY);
+    pick(&mut session, "Keep the list");
+    ask(&mut session, Q_WIDER, MENU_READY);
+    pick(&mut session, "only this network");
+    ask(&mut session, Q_CONFIRM, CONFIRM_READY);
+    keys(&mut session, "y");
+    enter(&mut session);
+    let offer = ask(&mut session, Q_INSTALL, CONFIRM_READY);
+    assert!(
+        offer.contains("Coyote can install it now with the relay script"),
+        "the install question came without the offer:\n{offer}"
+    );
+    enter(&mut session);
+    let after = strip_escapes(&wait_for(&mut session, SESSION_PROMPT));
+    let tail = settle(&mut session);
+    let shown = format!("{after}{tail}");
+    exit_clean(&mut session);
+
+    for want in [
+        "The mesh service was not installed.",
+        "scripts/mesh-relay.sh | bash",
+        "To install the mesh service yourself:",
+        "uv tool install rns==1.6.2",
+    ] {
+        assert!(
+            shown.contains(want),
+            "Enter at the install question did not print {want:?}:\n{shown}"
+        );
+    }
+    assert!(
+        !shown.contains("Installing the mesh service"),
+        "Enter at the install question ran the relay script:\n{shown}"
     );
     let written = read_config(&install);
     assert!(

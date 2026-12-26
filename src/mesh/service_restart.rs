@@ -28,10 +28,10 @@ pub(crate) const LAUNCHD_LABEL: &str = "com.coyote.rnsd";
 pub(crate) const SCHEDULED_TASK: &str = "Coyote rnsd";
 
 pub(crate) const VERIFY_WAIT: Duration = Duration::from_secs(30);
-const POLL_EVERY: Duration = Duration::from_secs(1);
+pub(crate) const POLL_EVERY: Duration = Duration::from_secs(1);
 pub(crate) const TOOL_TIMEOUT: Duration = Duration::from_secs(45);
 
-const POWERSHELL: &str = "powershell.exe";
+pub(crate) const POWERSHELL: &str = "powershell.exe";
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolOutput {
