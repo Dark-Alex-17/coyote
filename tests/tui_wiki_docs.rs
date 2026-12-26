@@ -2,7 +2,8 @@
 //! prompt helper sections of `Custom-Tools.md` and `Bash-Prompt-Helpers.md`,
 //! the UI rows of `Environment-Variables.md`, `Getting-Started.md` and
 //! `Hooks.md`, and the headless prompt section of `Unattended-Mode.md`
-//! against the code they describe, plus the matching `README.md` rows.
+//! against the code they describe, plus the matching `README.md` rows and
+//! the pointers to the mesh screen on the mesh pages.
 //!
 //! The wiki is a separate clone, so the wiki half of each test runs only when
 //! `COYOTE_WIKI_DIR` points at it; a relative value is resolved against the
@@ -41,6 +42,18 @@ const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test --test tui_wiki
 const PAGE: &str = "TUI.md";
 const CHARTS_HEADING: &str = "## Charts";
 const MATH_HEADING: &str = "## Math";
+const MESH_HEADING: &str = "# Mesh screen";
+/// The recordings of the mesh screen, each with the part of the section
+/// that shows it; `None` lets it sit anywhere in the section.
+const MESH_IMAGES: [(Option<&str>, &str); 7] = [
+    (None, "tui-main-screen-hints.png"),
+    (Some("## Inbox"), "tui-inbox-answer.gif"),
+    (Some("## Inbox"), "tui-compose.gif"),
+    (Some("## Requests"), "tui-requests.gif"),
+    (Some("## Contacts"), "tui-contacts.gif"),
+    (Some("## Files"), "tui-files.gif"),
+    (Some("## Me"), "tui-me.gif"),
+];
 const KEYS_HEADING: &str = "# Keys";
 const COMPOSER_HEADING: &str = "# Composer";
 const PROTOCOL_HEADING: &str = "## Prompting the user from a tool";
@@ -775,7 +788,7 @@ fn tui_page_documents_every_chart_spec_name() {
     let needles = names.iter().map(|name| format!("`{name}`")).chain([
         "`tui_chart_height`".to_string(),
         "`tui_chart_hint: true`".to_string(),
-        "`Alt+M`".to_string(),
+        "`Alt+U`".to_string(),
     ]);
     for needle in needles {
         assert!(
@@ -799,12 +812,92 @@ fn tui_page_documents_every_math_delimiter() {
     let needles = delimiters
         .iter()
         .map(|delimiter| format!("`{delimiter}`"))
-        .chain(["`Alt+M`".to_string()]);
+        .chain(["`Alt+U`".to_string()]);
     for needle in needles {
         assert!(
             section.contains(&needle),
             "{PAGE} `{MATH_HEADING}` names {needle}"
         );
+    }
+}
+
+/// The mesh screen section of the TUI page has a part for each tab of the
+/// strip, names the views `v` steps through in their tab's part and the
+/// ways the screen opens; the page quotes the screen's status row and the
+/// tip a mesh command ends with, and each mesh page points at the screen.
+#[test]
+fn tui_page_documents_the_mesh_screen() {
+    let mesh = src(&["tui", "popups", "mesh", "mod.rs"]);
+    let tabs = string_literals(&const_expr(&mesh, "STRIP"));
+    assert_eq!(tabs, ["Inbox", "Requests", "Contacts", "Files", "Me"]);
+    let views = string_literals(&const_expr(&mesh, "VIEWS"));
+    assert_eq!(
+        views,
+        ["Received", "Sent", "Their files", "Downloaded", "My shares"]
+    );
+    let status = flat(&const_str(&mesh, "STATUS_HINT"));
+    let join = const_str(&src(&["tui", "popups", "mesh", "off.rs"]), "JOIN");
+    let keys_source = src(&["tui", "keys.rs"]);
+    let keys = production(&keys_source);
+    let leader = "row(Leader, \"e\", \"Open the mesh screen\")";
+    assert!(keys.contains(leader), "keys.rs lost {leader}");
+    let hints_source = src(&["tui", "command_hints.rs"]);
+    let hints = production(&hints_source);
+    assert!(hints.contains("\"Tip: {keys} opens {}.\""));
+    let screen = literal_with(hints, "the mesh screen");
+    let tip = format!("`Tip: Alt+M opens {screen}.`");
+
+    let Some(wiki) = wiki_dir() else { return };
+    let page = read(wiki.join(PAGE));
+    for needle in [format!("`{status}`"), tip] {
+        assert!(flat(&page).contains(&needle), "{PAGE} says {needle}");
+    }
+    let part = section(PAGE, &page, MESH_HEADING);
+    for needle in [
+        "`Alt+M`".to_string(),
+        "`Alt+O` then `e`".to_string(),
+        "`.mesh` on its own".to_string(),
+        format!("`{join}`"),
+        "`v`".to_string(),
+        "`Space`".to_string(),
+        "`c`".to_string(),
+    ] {
+        assert!(
+            flat(&part).contains(&needle),
+            "{PAGE} `{MESH_HEADING}` names {needle}"
+        );
+    }
+    for tab in &tabs {
+        section(PAGE, &part, &format!("## {tab}"));
+    }
+    for (sub, image) in MESH_IMAGES {
+        let shown = sub.map_or_else(|| part.clone(), |sub| section(PAGE, &part, sub));
+        let target = format!("](./images/mesh/{image})");
+        assert!(
+            shown.contains(&target),
+            "{PAGE} `{MESH_HEADING}` shows images/mesh/{image} under {sub:?}"
+        );
+    }
+    for (tab, shown) in [("Inbox", &views[..2]), ("Files", &views[2..])] {
+        let tab_part = flat(&section(PAGE, &part, &format!("## {tab}")));
+        for view in shown {
+            assert!(
+                tab_part.contains(&format!("**{view}")),
+                "{PAGE} `## {tab}` names the {view} view"
+            );
+        }
+    }
+
+    for pointed in [
+        "Mesh.md",
+        "Mesh-Commands.md",
+        "Mesh-File-Sharing.md",
+        "Mesh-Trust-Model.md",
+    ] {
+        let text = flat(&read(wiki.join(pointed)));
+        for needle in ["Or use the mesh screen", "](TUI#mesh-screen)"] {
+            assert!(text.contains(needle), "{pointed} says {needle}");
+        }
     }
 }
 
