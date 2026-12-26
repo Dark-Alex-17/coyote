@@ -18,7 +18,7 @@ use crate::mesh::redact_hashes;
 use crate::mesh::request::short;
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::work::area::WorkArea;
+use crate::mesh::work::area::{TaskInputs, WorkArea};
 use crate::mesh::work::artifacts::ArtifactIndex;
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
 use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired};
@@ -35,10 +35,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, warn};
 use rns_transport::hash::AddressHash;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::MissedTickBehavior;
@@ -1026,11 +1026,11 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 /// A task that cannot start, the outcome it ends with and why.
 struct Ended(TerminalOutcome, anyhow::Error);
 
-/// Writes each part into `dir`, which `WorkArea::create_inputs_dir` just made, as its own
-/// new file: text as `NN.txt`, data as `NN.json` and a staged file as `NN-<name>`, `NN`
-/// its place in the task. A name that is not one path segment, and a file the node never
-/// staged, are left out.
-fn stage_parts(dir: &Path, parts: &[Part]) -> Result<()> {
+/// Writes each part into `inputs`, which `WorkArea::create_inputs_dir` just made, as its
+/// own new file: text as `NN.txt`, data as `NN.json` and a staged file as `NN-<name>`,
+/// `NN` its place in the task. A name that is not one path segment, and a file the node
+/// never staged, are left out.
+fn stage_parts(inputs: &TaskInputs, parts: &[Part]) -> Result<()> {
     for (n, part) in parts.iter().enumerate() {
         let (name, mut source): (String, Box<dyn io::Read>) = match part {
             Part::Text { text } => (format!("{n:02}.txt"), Box::new(text.as_bytes())),
@@ -1060,14 +1060,11 @@ fn stage_parts(dir: &Path, parts: &[Part]) -> Result<()> {
             );
             continue;
         }
-        let path = dir.join(&name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("Failed to create '{}'", path.display()))?;
+        let mut file = inputs
+            .create_file(&name)
+            .with_context(|| format!("Failed to create staged part {n}"))?;
         io::copy(&mut source, &mut file)
-            .with_context(|| format!("Failed to write '{}'", path.display()))?;
+            .with_context(|| format!("Failed to write staged part {n}"))?;
     }
     Ok(())
 }

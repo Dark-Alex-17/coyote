@@ -7,14 +7,20 @@ use crate::mesh::fsio::read_capped_nofollow;
 use crate::mesh::redact_hashes;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_SEGMENTS, WirePath};
 use crate::mesh::work::isolation::WorkSessionKey;
+#[cfg(unix)]
+use crate::utils::dir_fd;
 use crate::worker_run::protocol::WorkerTaskId;
 
-use anyhow::{Context, Result, bail};
+#[cfg(not(unix))]
+use anyhow::bail;
+use anyhow::{Context, Result};
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
 use rns_transport::hash::AddressHash;
 use std::fmt;
-use std::fs::{self, DirBuilder};
+use std::fs::{self, File};
 use std::io;
+#[cfg(unix)]
+use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
 use std::path::{Component, Path, PathBuf};
 
 /// Session-level directories the node writes: run state, and the task inputs it
@@ -85,6 +91,32 @@ impl fmt::Display for InvalidParams {
 
 impl std::error::Error for InvalidParams {}
 
+/// A task's `inputs/<task>` dir, made by `WorkArea::create_inputs_dir`. On unix it holds
+/// the directory open, so files land in it even if its path is swapped for a link later.
+pub(crate) struct TaskInputs {
+    #[cfg(unix)]
+    dir: OwnedFd,
+    #[cfg(not(unix))]
+    dir: PathBuf,
+}
+
+impl TaskInputs {
+    /// A new file `name` in the dir, open for writing; anything already named `name`,
+    /// a link included, fails it.
+    #[cfg(unix)]
+    pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+        dir_fd::create_file_at(self.dir.as_fd(), name)
+    }
+
+    #[cfg(not(unix))]
+    pub(crate) fn create_file(&self, name: &str) -> io::Result<File> {
+        fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(self.dir.join(name))
+    }
+}
+
 /// A file a run left in its session directory that matched the profile's outputs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Artifact {
@@ -141,47 +173,79 @@ impl WorkArea {
     }
 
     /// Makes `inputs/<task>` under the session dir, which an earlier run of the session
-    /// could have planted links in. `inputs` is made or reused only as a real directory,
-    /// and the task's dir must not exist in any form, so nothing is created through a link.
-    pub(crate) fn create_inputs_dir(&self, task: &WorkerTaskId) -> Result<PathBuf> {
-        let inputs = self.session_dir.join(INPUTS_DIR);
-        match fs::symlink_metadata(&inputs) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => bail!("'{}' is not a directory", inputs.display()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => create_private_dir(&inputs)
-                .with_context(|| format!("Failed to create '{}'", inputs.display()))?,
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("Failed to inspect '{}'", inputs.display()));
-            }
-        }
+    /// could have planted links in, or a process still in the session's box can swap.
+    /// `inputs` is made or reused only as a real directory, and the task's dir must not
+    /// exist in any form, so nothing is created through a link.
+    pub(crate) fn create_inputs_dir(&self, task: &WorkerTaskId) -> Result<TaskInputs> {
         let dir = self.inputs_dir(task);
-        create_private_dir(&dir)
-            .with_context(|| format!("Failed to create '{}'", dir.display()))?;
-        Ok(dir)
+        #[cfg(unix)]
+        let handle = {
+            let session = dir_fd::open_dir(&self.session_dir).with_context(|| {
+                format!("Failed to open '{}'", self.session_dir.display())
+            })?;
+            let inputs = open_or_make_dir_at(session.as_fd(), INPUTS_DIR).with_context(|| {
+                format!("Failed to open '{}'", self.session_dir.join(INPUTS_DIR).display())
+            })?;
+            dir_fd::make_dir_at(inputs.as_fd(), task.as_str())
+                .and_then(|()| dir_fd::open_dir_at(inputs.as_fd(), task.as_str()))
+                .with_context(|| format!("Failed to create '{}'", dir.display()))?
+        };
+        // Outside unix there is no openat, so here and in `remove_inputs_dir` each step
+        // resolves the path again after the check; a link swapped in between is followed.
+        #[cfg(not(unix))]
+        let handle = {
+            let inputs = self.session_dir.join(INPUTS_DIR);
+            match fs::symlink_metadata(&inputs) {
+                Ok(metadata) if metadata.is_dir() => {}
+                Ok(_) => bail!("'{}' is not a directory", inputs.display()),
+                Err(err) if err.kind() == io::ErrorKind::NotFound => {
+                    fs::create_dir(&inputs)
+                        .with_context(|| format!("Failed to create '{}'", inputs.display()))?
+                }
+                Err(err) => {
+                    return Err(err)
+                        .with_context(|| format!("Failed to inspect '{}'", inputs.display()));
+                }
+            }
+            fs::create_dir(&dir)
+                .with_context(|| format!("Failed to create '{}'", dir.display()))?;
+            dir
+        };
+        Ok(TaskInputs { dir: handle })
     }
 
     /// Removes `inputs/<task>` without following a link: a link in its place is removed
     /// itself, and nothing is removed when `inputs` is not a real directory.
     pub(crate) fn remove_inputs_dir(&self, task: &WorkerTaskId) -> Result<()> {
-        let inputs = self.session_dir.join(INPUTS_DIR);
-        match fs::symlink_metadata(&inputs) {
-            Ok(metadata) if metadata.is_dir() => {}
-            Ok(_) => bail!("'{}' is not a directory", inputs.display()),
-            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(()),
-            Err(err) => {
-                return Err(err)
-                    .with_context(|| format!("Failed to inspect '{}'", inputs.display()));
-            }
-        }
         let dir = self.inputs_dir(task);
-        match fs::symlink_metadata(&dir) {
-            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&dir),
-            Ok(_) => fs::remove_file(&dir),
+        #[cfg(unix)]
+        let removed = dir_fd::open_dir(&self.session_dir)
+            .and_then(|session| dir_fd::open_dir_at(session.as_fd(), INPUTS_DIR))
+            .and_then(|inputs| {
+                dir_fd::remove_entry_at(
+                    inputs.as_fd(),
+                    task.as_str(),
+                    WIRE_PATH_MAX_SEGMENTS,
+                    WALK_MAX_ENTRIES,
+                )
+            });
+        #[cfg(not(unix))]
+        let removed = {
+            let inputs = self.session_dir.join(INPUTS_DIR);
+            match fs::symlink_metadata(&inputs) {
+                Ok(metadata) if metadata.is_dir() => match fs::symlink_metadata(&dir) {
+                    Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&dir),
+                    Ok(_) => fs::remove_file(&dir),
+                    Err(err) => Err(err),
+                },
+                Ok(_) => bail!("'{}' is not a directory", inputs.display()),
+                Err(err) => Err(err),
+            }
+        };
+        match removed {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(err) => Err(err),
+            removed => removed.with_context(|| format!("Failed to remove '{}'", dir.display())),
         }
-        .with_context(|| format!("Failed to remove '{}'", dir.display()))
     }
 
     /// A directory only: callers join the outcome file name onto it.
@@ -331,16 +395,15 @@ pub(crate) fn confine_in(session_dir: &Path, param: &str) -> Result<WirePath, In
     Ok(wire)
 }
 
-/// One directory, private to the owner, failing when anything already has its name.
-fn create_private_dir(path: &Path) -> io::Result<()> {
-    let mut builder = DirBuilder::new();
-    builder.recursive(false);
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::DirBuilderExt;
-        builder.mode(0o700);
+/// The directory `name` in `dir`, made private if missing; a link or a file in its place
+/// is refused.
+#[cfg(unix)]
+fn open_or_make_dir_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<OwnedFd> {
+    match dir_fd::make_dir_at(dir, name) {
+        Err(err) if err.kind() != io::ErrorKind::AlreadyExists => return Err(err),
+        _ => {}
     }
-    builder.create(path)
+    dir_fd::open_dir_at(dir, name)
 }
 
 fn compile<'a>(globs: impl IntoIterator<Item = &'a str>) -> Result<GlobSet> {
@@ -572,9 +635,12 @@ mod tests {
     fn the_inputs_dir_is_made_new_and_removed_whole() {
         let tmp = TempDir::new("work-area-inputs");
         let area = area(&tmp);
-        let made = area.create_inputs_dir(&task("t1")).unwrap();
-        assert_eq!(made, area.inputs_dir(&task("t1")));
-        write(&made.join("00.txt"), b"notes");
+        let made = area.inputs_dir(&task("t1"));
+        let inputs = area.create_inputs_dir(&task("t1")).unwrap();
+        inputs.create_file("00.txt").unwrap();
+        write(&made.join("sub").join("01.txt"), b"notes");
+        assert!(made.join("00.txt").is_file());
+        assert!(inputs.create_file("00.txt").is_err());
         area.create_inputs_dir(&task("t2")).unwrap();
 
         assert!(area.create_inputs_dir(&task("t1")).is_err());
@@ -607,6 +673,38 @@ mod tests {
         area.remove_inputs_dir(&task("t1")).unwrap();
         assert!(fs::symlink_metadata(area.inputs_dir(&task("t1"))).is_err());
         assert!(outside.join("t1").join("kept.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn staging_and_removal_stay_in_the_inputs_dir_after_it_is_swapped_for_a_symlink() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("work-area-inputs-swap");
+        let area = area(&tmp);
+        let outside = tmp.path.join("outside");
+        write(&outside.join("t1").join("kept.txt"), b"kept");
+        let staged = area.create_inputs_dir(&task("t1")).unwrap();
+        let inputs = area.session_dir().join("inputs");
+        let moved = area.session_dir().join("moved");
+        fs::rename(&inputs, &moved).unwrap();
+        symlink(&outside, &inputs).unwrap();
+
+        staged.create_file("00.txt").unwrap();
+        assert!(moved.join("t1").join("00.txt").is_file());
+        assert!(area.remove_inputs_dir(&task("t1")).is_err());
+        assert!(area.create_inputs_dir(&task("t2")).is_err());
+
+        let entries = |dir: &Path| {
+            let mut names: Vec<String> = fs::read_dir(dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            names
+        };
+        assert_eq!(entries(&outside), ["t1"]);
+        assert_eq!(entries(&outside.join("t1")), ["kept.txt"]);
     }
 
     #[test]
