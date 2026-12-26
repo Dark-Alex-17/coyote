@@ -364,6 +364,13 @@ impl Install {
     /// Starts the stand-in rnsd RPC listener on this install's control port. `None` when
     /// no python3 is installed.
     fn start_rnsd(&mut self) -> Option<()> {
+        let config = self.rns_config();
+        self.start_rnsd_reading(&config)
+    }
+
+    /// Like `start_rnsd`, but the stand-in lists the `[[...]]` blocks of `config` as its
+    /// online interfaces, so a test can have the file and the running service disagree.
+    fn start_rnsd_reading(&mut self, config: &Path) -> Option<()> {
         Command::new("python3")
             .arg("--version")
             .stdout(Stdio::null())
@@ -375,7 +382,7 @@ impl Install {
             .args(["-c", FAKE_RNSD])
             .arg(self.control_port.to_string())
             .arg(RPC_KEY_HEX)
-            .arg(self.rns_config())
+            .arg(config)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -907,7 +914,9 @@ fn set_only_change_does_not_claim_the_settings_were_loaded() {
         "a Set-only change claims `loaded the change` unchecked:\n{shown}"
     );
     assert!(
-        shown.contains("Coyote cannot check the discovery settings from here"),
+        shown.contains(
+            "The mesh service restarted. Coyote cannot check the discovery settings from here."
+        ),
         "a Set-only change lacks the not-checkable line:\n{shown}"
     );
 }
@@ -1004,4 +1013,162 @@ fn an_unwritable_config_prints_the_change_to_make_by_hand() {
             "the manual text lacks {want:?}:\n{shown}"
         );
     }
+}
+
+const Q_RESTART: &str = r"Restart the mesh service now\?";
+const RESTART_READY: &str = r"y/N|Y/n";
+
+/// Writes `ENTRY` and the discovery settings with `--yes` while no service is set up, so
+/// a later find with the same pick finds the file Unchanged.
+fn write_entry_once(install: &Install) {
+    let mut session = install.start();
+    open_find(&mut session, ".mesh network find --yes");
+    pick_entry_then_done(&mut session);
+    the_prompt(&mut session);
+    exit_clean(&mut session);
+    assert!(block_of(&install.read_rns(), ENTRY).is_some());
+}
+
+/// When the file already has everything and every entry is already online, the line
+/// is "Nothing changed: the mesh service already has {names}."
+/// and no restart is offered or run.
+#[test]
+fn unchanged_and_every_entry_online_offers_no_restart() {
+    let mut install = Install::new("all-online", Service::Absent);
+    write_entry_once(&install);
+    let written = install.read_rns();
+    install.set_service(Service::Running(install.rns_dir()));
+    if install.start_rnsd().is_none() {
+        eprintln!("skipped: no python3 for the stand-in rnsd");
+        return;
+    }
+
+    let mut session = install.start();
+    open_find(&mut session, ".mesh network find");
+    let mut shown = pick_entry_then_done(&mut session);
+    shown.push_str(&the_prompt(&mut session));
+    exit_clean(&mut session);
+
+    assert_eq!(
+        install.read_rns(),
+        written,
+        "the file was rewritten:\n{shown}"
+    );
+    assert!(
+        shown.contains("Nothing changed: the mesh service already has") && {
+            let at = shown
+                .find("Nothing changed: the mesh service already has")
+                .unwrap();
+            shown[at..].contains(ENTRY)
+        },
+        "no `Nothing changed: the mesh service already has {{names}}.` line:\n{shown}"
+    );
+    assert!(
+        !shown.contains("Write this change?"),
+        "asked to write an Unchanged file:\n{shown}"
+    );
+    assert!(
+        !shown.contains("Restart the mesh service now?"),
+        "offered a restart although every entry is online:\n{shown}"
+    );
+    assert!(
+        !restarted(&install.tools_run()),
+        "restarted although every entry is online:\n{}",
+        install.tools_run()
+    );
+}
+
+/// The file already has the entry and the settings, but the running service has not
+/// loaded them, so the restart is still offered, as its
+/// own question (no `--yes`). No at that question restarts nothing and changes nothing.
+#[test]
+fn unchanged_but_not_loaded_still_offers_a_separate_restart_question() {
+    let mut install = Install::new("not-loaded", Service::Absent);
+    let snapshot = install.probe.temp_root.join("running-config");
+    fs::write(&snapshot, install.read_rns()).unwrap();
+    write_entry_once(&install);
+    let written = install.read_rns();
+    install.set_service(Service::Running(install.rns_dir()));
+    if install.start_rnsd_reading(&snapshot).is_none() {
+        eprintln!("skipped: no python3 for the stand-in rnsd");
+        return;
+    }
+
+    let mut session = install.start();
+    open_find(&mut session, ".mesh network find");
+    let mut shown = pick_entry_then_done(&mut session);
+    shown.push_str(&ask(&mut session, Q_RESTART, RESTART_READY));
+    keys(&mut session, "n");
+    enter(&mut session);
+    shown.push_str(&the_prompt(&mut session));
+    exit_clean(&mut session);
+
+    assert_eq!(
+        install.read_rns(),
+        written,
+        "the file was rewritten:\n{shown}"
+    );
+    assert!(
+        shown.contains("already has") && shown.contains("and the discovery settings."),
+        "no `{{path}} already has {{names}} and the discovery settings.` line:\n{shown}"
+    );
+    assert!(
+        !shown.contains("Nothing changed: the mesh service already has"),
+        "claims the service already has an entry it does not list online:\n{shown}"
+    );
+    assert!(
+        !restarted(&install.tools_run()),
+        "No at the restart question still restarted:\n{}",
+        install.tools_run()
+    );
+}
+
+/// Without `--yes`, the write and the restart are two questions; Yes to both writes,
+/// restarts the identified service, and the check finds the entry online.
+#[test]
+fn without_yes_the_write_and_the_restart_are_separate_questions() {
+    let mut install = Install::new("two-questions", Service::Absent);
+    install.set_service(Service::Running(install.rns_dir()));
+    if install.start_rnsd().is_none() {
+        eprintln!("skipped: no python3 for the stand-in rnsd");
+        return;
+    }
+
+    let mut session = install.start();
+    open_find(&mut session, ".mesh network find");
+    let mut shown = pick_entry_then_done(&mut session);
+    shown.push_str(&ask(&mut session, Q_WRITE, CONFIRM_READY));
+    assert!(
+        !shown.contains("Restart the mesh service now?"),
+        "the restart was asked before the write:\n{shown}"
+    );
+    keys(&mut session, "y");
+    enter(&mut session);
+    shown.push_str(&ask(&mut session, Q_RESTART, RESTART_READY));
+    assert!(
+        !restarted(&install.tools_run()),
+        "restarted before the restart question was answered"
+    );
+    keys(&mut session, "y");
+    enter(&mut session);
+    shown.push_str(&the_prompt(&mut session));
+    exit_clean(&mut session);
+
+    assert!(
+        shown.contains(&format!(
+            "Wrote the change to {}",
+            install.rns_config().display()
+        )),
+        "{shown}"
+    );
+    assert!(
+        restarted(&install.tools_run()),
+        "Yes at the restart question did not restart:\n{}\n{shown}",
+        install.tools_run()
+    );
+    assert!(
+        shown.contains("The mesh service restarted and loaded the change:")
+            && shown.contains("online"),
+        "no `loaded the change: ... online` after the restart:\n{shown}"
+    );
 }
