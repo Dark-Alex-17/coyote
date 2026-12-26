@@ -1017,6 +1017,9 @@ mod me_live_tests;
 mod requests_live_tests;
 
 #[cfg(test)]
+mod two_session_live_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::mesh::PEER_STALE_AFTER;

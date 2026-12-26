@@ -1,0 +1,40 @@
+---
+source: src/tui/popups/mesh/coverage_tests/hints.rs
+expression: "token_grid(terminal.backend().buffer(), &theme)"
+---
+f fffff ffffff ffff                                                                                                     
+                                                                                                                        
+ttttttt                                                                                                                 
+  tttt      ttttttttt  tttttt   tttttt  ttttt tt                                                                        
+  ttt       tttttt     tttt tt                                                                                          
+ttttt                                                                                                                   
+  tt        ttttttttt  tttttt   tttt ttt tt ttttt tt                                                                    
+ffff fffff fffff fff ffff fffffff                                                                                       
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+                                                                                                                        
+uuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuuu
+? f ffff  ????? f fffff  ????? f fffffff  ????? f ffff  ????? f ffff  ????? f ffff  ????? f ffffff                      
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa aaaa aaaa 
+ ffff f ffffff ff f fffffffff fffff fffff                                                                               
+                                                                                                                        
+                                                                                                                        
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa
+????????????? ? ?????????? ? ?????? ? ? ???? ?
