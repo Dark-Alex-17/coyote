@@ -19,8 +19,6 @@ impl RequestContext {
             && self.app.config.mesh.brief == MeshBrief::Auto
     }
 
-    /// Declares `mesh__envoy_note` on `input` while `envoy_note_open` holds, and
-    /// withdraws it otherwise.
     pub(crate) fn apply_envoy_note(&self, input: &mut Input) {
         input.set_declared(envoy_note::declaration(), self.envoy_note_open());
     }
