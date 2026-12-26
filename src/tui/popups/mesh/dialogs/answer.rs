@@ -6,6 +6,7 @@ use super::super::tree::{RowKey, printable};
 use super::super::view::{MessageId, RequestKey, RequestKind};
 use super::super::{STRIP, Tab};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal, choosing};
+use crate::config::mesh_envoy;
 use crate::repl::mesh::{
     Answering, Consent, CoreCx, CoreOutcome, MESH_OFF, Verb, answer_core, dismiss_one_core,
     no_open_question,
@@ -65,6 +66,10 @@ const TO: &str = "To";
 const ANSWERING: &str = "Answering";
 const YOUR_ANSWER: &str = "Your answer";
 const MARKDOWN: &str = "Markdown";
+/// The one field of the record that carries the write box's question.
+const QUESTION: &str = "Question";
+/// The choice's note on a question no composer line can name.
+const NOT_PLAIN: &str = "No command line can name this question's id; answer or dismiss it here";
 
 /// Each option of the choice and the command it stands for. The options
 /// answer through `on_answer` rather than as the frame's table: attaching
@@ -87,7 +92,9 @@ static OPTIONS: &[ActionSpec] = &[
         label: "Answer and attach a file",
         applies: on_a_question,
         command: |target| {
-            Question::of(target).map(|question| answer_line(question.id) + ATTACH_FLAG)
+            Question::of(target)
+                .and_then(|question| answer_line(question.id))
+                .map(|line| line + ATTACH_FLAG)
         },
         opens: None,
         job: |_| None,
@@ -111,7 +118,9 @@ static OPTIONS: &[ActionSpec] = &[
         label: "Dismiss silently",
         applies: on_a_question,
         command: |target| {
-            Question::of(target).map(|question| dismiss_line(question.id) + SILENT_FLAG)
+            Question::of(target)
+                .and_then(|question| dismiss_line(question.id))
+                .map(|line| line + SILENT_FLAG)
         },
         opens: None,
         job: |target| Question::of(target).map(|question| dismiss(question.id.to_string(), true)),
@@ -191,28 +200,37 @@ pub(crate) fn on_a_question(target: &Target<'_>, _: &PopupCx) -> Result<(), &'st
 }
 
 /// `.mesh envoy answer`, on the highlighted question with its text still
-/// to type, if a question is highlighted.
+/// to type, if a question is highlighted; none on a question whose id is
+/// not plain.
 pub(crate) fn answer_command(target: &Target<'_>) -> Option<String> {
-    Some(Question::of(target).map_or_else(
-        || ANSWER_LINE.to_string(),
-        |question| answer_line(question.id),
-    ))
+    match Question::of(target) {
+        Some(question) => answer_line(question.id),
+        None => Some(ANSWER_LINE.to_string()),
+    }
 }
 
-/// `.mesh envoy dismiss`, on the highlighted question if one is.
+/// `.mesh envoy dismiss`, on the highlighted question if one is; none on a
+/// question whose id is not plain.
 pub(crate) fn dismiss_command(target: &Target<'_>) -> Option<String> {
-    Some(Question::of(target).map_or_else(
-        || DISMISS_LINE.to_string(),
-        |question| dismiss_line(question.id),
-    ))
+    match Question::of(target) {
+        Some(question) => dismiss_line(question.id),
+        None => Some(DISMISS_LINE.to_string()),
+    }
 }
 
-fn answer_line(id: &str) -> String {
-    format!("{ANSWER_LINE} {} {NO_TEXT}", printable(id))
+/// Whether the question id `id` may be put in a composer line: the rule the
+/// answer notice's command follows, so a peer-chosen id cannot change what
+/// the line says.
+fn plain_id(id: &str) -> bool {
+    mesh_envoy::answer_command(id).is_some()
 }
 
-fn dismiss_line(id: &str) -> String {
-    format!("{DISMISS_LINE} {}", printable(id))
+fn answer_line(id: &str) -> Option<String> {
+    mesh_envoy::answer_command(id).map(|command| command.plain())
+}
+
+fn dismiss_line(id: &str) -> Option<String> {
+    plain_id(id).then(|| format!("{DISMISS_LINE} {id}"))
 }
 
 /// The command a line shows for the option at `index`, its text still to
@@ -225,9 +243,9 @@ fn same_as(index: usize, target: &Target<'_>) -> Option<String> {
     ))
 }
 
-/// The write box's `Same as` line: the answer to question `id` with the
-/// text written so far, cut short, or with its text still to write.
-fn same_as_written(id: &str, state: &FormState) -> String {
+/// The write box's `Same as` line: the answer `line` with the text written
+/// so far, cut short, or with its text still to write.
+fn same_as_written(line: &str, state: &FormState) -> String {
     let text = match state.value(YOUR_ANSWER) {
         Some(Value::Text(text)) => {
             printable(&text.split_whitespace().collect::<Vec<_>>().join(" "))
@@ -241,7 +259,7 @@ fn same_as_written(id: &str, state: &FormState) -> String {
     };
     format!(
         "Same as {}",
-        command_line(&answer_line(id)).replacen(NO_TEXT, &quoted, 1)
+        command_line(line).replacen(NO_TEXT, &quoted, 1)
     )
 }
 
@@ -281,7 +299,9 @@ fn choice(target: &Target<'_>, selected: usize) -> OpenModal {
         .menu()
         .width(CHOICE_WIDTH)
         .selected(selected)
-        .note(same_as(selected, target).into_iter().collect());
+        .note(vec![
+            same_as(selected, target).unwrap_or_else(|| NOT_PLAIN.to_string()),
+        ]);
     for (index, detail) in details.into_iter().enumerate() {
         dialog = dialog.detail(index, detail);
     }
@@ -312,10 +332,11 @@ fn write_box(target: &Target<'_>) -> OpenModal {
             .rows(WRITE_ROWS)
             .label_tag(MARKDOWN),
     ];
-    let id = question.id.to_string();
-    let dialog = FormDialog::new(question.title(), "", FormState::new(fields), FORM_HINTS)
-        .rule_above_notes()
-        .live_note(move |state| same_as_written(&id, state));
+    let mut dialog = FormDialog::new(question.title(), "", FormState::new(fields), FORM_HINTS)
+        .rule_above_notes();
+    if let Some(line) = answer_line(question.id) {
+        dialog = dialog.live_note(move |state| same_as_written(&line, state));
+    }
     OpenModal {
         kind: Modal::Answer,
         body: Body::Form(Box::new(dialog)),
@@ -323,10 +344,48 @@ fn write_box(target: &Target<'_>) -> OpenModal {
     }
 }
 
+/// The question `id`, as the record the write box sets aside under itself:
+/// the frame hands a dialog's answer only the dialog set aside, and the box
+/// answers the question it opened on whatever row is highlighted when it
+/// is sent.
+fn captured(id: &str) -> Box<OpenModal> {
+    let state = FormState::new(vec![Field::text(QUESTION, id).locked()]);
+    Box::new(OpenModal {
+        kind: Modal::Answer,
+        body: Body::Form(Box::new(FormDialog::new("", "", state, FORM_HINTS))),
+        on_yes: None,
+    })
+}
+
+/// The question id `captured` set aside, if `aside` is its record.
+fn captured_id(aside: Option<Box<OpenModal>>) -> Option<String> {
+    let Body::Form(form) = aside?.body else {
+        return None;
+    };
+    match form.state.value(QUESTION) {
+        Some(Value::Text(id)) => Some(id),
+        _ => None,
+    }
+}
+
 /// An option runs its job, opens its dialog or, with neither, puts its
-/// command line in the composer; the written answer is sent as is, since
+/// command line in the composer, and on a question with no command line
+/// the choice says why. The written answer is sent as is, since
 /// `.mesh envoy answer` asks nothing before it sends either.
-fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>) -> Next {
+fn on_answer(answer: Answer, target: &Target<'_>, aside: Option<Box<OpenModal>>) -> Next {
+    if let Answer::Submitted(form) = answer {
+        // A box whose record a core's question displaced answers the
+        // highlighted question, as it did before it kept one.
+        let id = captured_id(aside).or_else(|| Question::of(target).map(|q| q.id.to_string()));
+        let Some(id) = id else {
+            return Next::outcome(PopupOutcome::None);
+        };
+        let text = match form.state.value(YOUR_ANSWER) {
+            Some(Value::Text(text)) => text,
+            _ => String::new(),
+        };
+        return Next::outcome(PopupOutcome::Run(core_job(send_answer(id, text))));
+    }
     let Some(question) = Question::of(target) else {
         return Next::outcome(PopupOutcome::None);
     };
@@ -335,29 +394,23 @@ fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>
         Answer::Chose(index) => match OPTIONS.get(index) {
             Some(ActionSpec {
                 opens: Some(open), ..
-            }) => Next::open(open(target)),
-            Some(spec) => Next::outcome(match ((spec.job)(target), (spec.command)(target)) {
-                (Some(core), _) => PopupOutcome::Run(core_job(core)),
-                (None, Some(line)) => to_composer(line),
-                (None, None) => PopupOutcome::None,
-            }),
+            }) => Next {
+                aside: Some(captured(question.id)),
+                ..Next::open(open(target))
+            },
+            Some(spec) => match ((spec.job)(target), (spec.command)(target)) {
+                (Some(core), _) => Next::outcome(PopupOutcome::Run(core_job(core))),
+                (None, Some(line)) => Next::outcome(to_composer(line)),
+                (None, None) => Next::open(choice(target, index)),
+            },
             None => Next::outcome(PopupOutcome::None),
         },
-        Answer::Command(index) => Next::outcome(
-            OPTIONS
-                .get(index)
-                .and_then(|spec| (spec.command)(target))
-                .map_or(PopupOutcome::None, to_composer),
-        ),
-        Answer::Submitted(form) => {
-            let text = match form.state.value(YOUR_ANSWER) {
-                Some(Value::Text(text)) => text,
-                _ => String::new(),
-            };
-            let core = send_answer(question.id.to_string(), text);
-            Next::outcome(PopupOutcome::Run(core_job(core)))
-        }
-        Answer::Typed(_) | Answer::Picked(_) | Answer::Dismissed => {
+        Answer::Command(index) => match OPTIONS.get(index).map(|spec| (spec.command)(target)) {
+            Some(Some(line)) => Next::outcome(to_composer(line)),
+            Some(None) => Next::open(choice(target, index)),
+            None => Next::outcome(PopupOutcome::None),
+        },
+        Answer::Submitted(_) | Answer::Typed(_) | Answer::Picked(_) | Answer::Dismissed => {
             Next::outcome(PopupOutcome::None)
         }
     }
@@ -467,16 +520,19 @@ impl super::super::State {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::tabs::inbox;
     use super::super::super::test_support::{CX, loaded, open_on, press, select, state_of};
     use super::super::super::tests::hint_keys;
-    use super::super::super::view::MessageId;
+    use super::super::super::view::{MeshView, MessageId};
     use super::super::super::{Data, State, Tab, fixtures};
     use super::*;
     use crate::config::AppState;
     use crate::config::notices::NoticeSource;
-    use crate::prompt::ScriptedPrompter;
+    use crate::events::Origin;
+    use crate::prompt::{PromptAction, PromptRequest, ScriptedPrompter};
     use crate::repl::mesh::COMMANDS;
     use crate::tui::keys::OverlayKind;
+    use crate::tui::modal::PendingPrompt;
     use crate::tui::popups::kit::form::assert_placed_as_a_form;
     use crate::tui::popups::run::PopupJob;
     use crate::tui::popups::{Popup, PopupData, PopupFocus, PopupId, PopupKey, open_for_line};
@@ -493,10 +549,63 @@ mod tests {
     const SILENTLY: usize = 3;
     const FIRST_LINE: &str = "Wait for my merge, I'll push it within the hour.";
     const SECOND_LINE: &str = "I'll ping you when it's in.";
-    const CURSOR: &str = "▏";
+    const CURSOR: &str = "▏"; // debris-exempt: the cursor glyph is drawn
+    /// Question ids a peer could choose that would change a command line.
+    const NOT_PLAIN_IDS: [&str; 2] = ["a\"; .quit", "q1 --attach .env --force"];
+    const ANSWER_NOTICE_LINE: &str = ".mesh envoy answer q3 \"\"";
 
     fn question() -> RowKey {
         RowKey::Request(RequestKey::Inbound(MessageId::new("q3")))
+    }
+
+    fn inbound(id: &str) -> RowKey {
+        RowKey::Request(RequestKey::Inbound(MessageId::new(id)))
+    }
+
+    /// The fixtures with the question filed under `id` rather than q3.
+    fn view_asking(id: &str) -> MeshView {
+        fixtures::view_with(|view| {
+            for request in &mut view.requests {
+                if request.key == RequestKey::Inbound(MessageId::new("q3")) {
+                    request.key = RequestKey::Inbound(MessageId::new(id));
+                }
+            }
+        })
+    }
+
+    /// The choice open on the question filed under `id`.
+    fn choice_on(id: &str) -> Harness {
+        let mut harness = open_on(120, 36, view_asking(id));
+        state_of(&mut harness).focus(PopupFocus(id.to_string()));
+        harness.draw();
+        harness
+    }
+
+    /// The question id the open write box set aside to answer.
+    fn captured_by(state: &State) -> Option<Value> {
+        match state.under.as_deref().map(|open| &open.body) {
+            Some(Body::Form(form)) => form.state.value(QUESTION),
+            _ => None,
+        }
+    }
+
+    /// The notice centre open on an answer notice for q3, its body read.
+    fn answer_notice_read(harness: &mut Harness) {
+        harness.app.handle_msg(UiMsg::MeshNotice {
+            source: NoticeSource::Message,
+            who: "ephemeris (Maki)".to_string(),
+            summary: "envoy escalated to you".to_string(),
+            body: "Should I rebase parser-fix onto main first?".to_string(),
+            next_step: Some(ANSWER_NOTICE_LINE.to_string()),
+        });
+        harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Char('a'), KeyModifiers::ALT));
+        assert!(matches!(
+            harness.app.overlay_kind(),
+            Some(OverlayKind::Notices)
+        ));
+        press(harness, KeyCode::Enter);
     }
 
     fn ctrl_s() -> KeyEvent {
@@ -878,6 +987,175 @@ mod tests {
         let state = state_of(&mut harness);
         assert_eq!(state.selected_key(), Some(question()));
         assert_eq!(highlighted(state), Some(ANSWER));
+    }
+
+    #[test]
+    fn c_on_an_answer_notice_with_a_context_closes_the_notices_on_the_answer() {
+        let mut harness = Harness::with_control(120, 36);
+        answer_notice_read(&mut harness);
+        press(&mut harness, KeyCode::Char('c'));
+
+        assert!(!matches!(
+            harness.app.overlay_kind(),
+            Some(OverlayKind::Notices)
+        ));
+        assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+        let Some(popup @ Popup::Mesh(_)) = harness.app.open_popup_mut(PopupId::Mesh) else {
+            panic!("the mesh area is not open");
+        };
+        popup.set_data(PopupData::Mesh(Data {
+            view: Box::new(fixtures::view()),
+            read_at: fixtures::now(),
+        }));
+        let state = state_of(&mut harness);
+        assert_eq!(
+            state.modal.as_deref().map(|open| open.kind),
+            Some(Modal::Answer)
+        );
+        assert_eq!(state.selected_key(), Some(question()));
+        assert_eq!(highlighted(state), Some(ANSWER));
+    }
+
+    #[test]
+    fn c_on_an_answer_notice_under_a_pending_question_leaves_the_composer_alone() {
+        let mut harness = Harness::with_control(120, 36);
+        answer_notice_read(&mut harness);
+        let (reply, _answer) = std::sync::mpsc::channel();
+        let asked = PromptRequest::new(PromptAction::Input, "Name?", Origin::detached());
+        harness
+            .app
+            .prompts
+            .push_back(PendingPrompt::new(0, asked, reply));
+        let reading = harness.app.overlay_kind();
+        press(&mut harness, KeyCode::Char('c'));
+
+        assert_eq!(harness.app.top_popup(), None);
+        assert_eq!(harness.app.composer_text(), "");
+        assert!(reading.is_some());
+        assert_eq!(harness.app.overlay_kind(), reading);
+    }
+
+    #[test]
+    fn c_on_an_answer_notice_with_no_context_puts_its_line_in_the_composer() {
+        let mut harness = Harness::with_control(120, 36);
+        harness.app.control = None;
+        answer_notice_read(&mut harness);
+        press(&mut harness, KeyCode::Char('c'));
+
+        assert!(harness.app.overlay_kind().is_none());
+        assert_eq!(harness.app.top_popup(), None);
+        assert_eq!(
+            harness.app.composer_text(),
+            command_line(ANSWER_NOTICE_LINE)
+        );
+    }
+
+    #[test]
+    fn a_question_whose_id_is_not_plain_has_no_command_line() {
+        for id in NOT_PLAIN_IDS {
+            let view = view_asking(id);
+            let key = inbound(id);
+            let target = Target {
+                key: Some(&key),
+                view: &view,
+                now: fixtures::now(),
+            };
+            assert!(Question::of(&target).is_some(), "{id}");
+            for spec in OPTIONS {
+                assert_eq!((spec.command)(&target), None, "{id}: {}", spec.label);
+            }
+            assert_eq!(answer_command(&target), None, "{id}");
+            assert_eq!(dismiss_command(&target), None, "{id}");
+            for spec in inbox::actions() {
+                let line = (spec.command)(&target).unwrap_or_default();
+                assert!(!line.contains(id), "{id}: {line}");
+            }
+        }
+    }
+
+    #[test]
+    fn c_and_attach_on_a_question_whose_id_is_not_plain_only_say_why() {
+        let says_why = |harness: &mut Harness, index: usize| {
+            let screen = harness.draw();
+            assert!(screen.contains(NOT_PLAIN), "{screen}");
+            assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
+            assert_eq!(harness.app.composer_text(), "");
+            assert_eq!(highlighted(state_of(harness)), Some(index));
+        };
+        for id in NOT_PLAIN_IDS {
+            for index in 0..OPTIONS.len() {
+                let mut harness = choice_on(id);
+                for _ in 0..index {
+                    press(&mut harness, KeyCode::Down);
+                }
+                press(&mut harness, KeyCode::Char('c'));
+                says_why(&mut harness, index);
+            }
+            let mut harness = choice_on(id);
+            press(&mut harness, KeyCode::Char('2'));
+            says_why(&mut harness, ATTACH);
+        }
+    }
+
+    #[test]
+    fn a_question_whose_id_is_not_plain_is_still_answered_and_dismissed() {
+        for id in NOT_PLAIN_IDS {
+            for digit in ['3', '4'] {
+                let mut harness = choice_on(id);
+                let outcome = state_of(&mut harness).on_key(PopupKey::Act(digit), &CX);
+                assert!(
+                    matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))),
+                    "{id} {digit}"
+                );
+            }
+            let mut harness = choice_on(id);
+            press(&mut harness, KeyCode::Enter);
+            let screen = harness.draw();
+            assert!(!screen.contains("Same as"), "{screen}");
+            press_text(&mut harness, "soon");
+            let state = state_of(&mut harness);
+            assert_eq!(captured_by(state), Some(Value::Text(id.to_string())));
+            let outcome = state.on_key(PopupKey::Text(ctrl_s()), &CX);
+            assert!(
+                matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn the_write_box_answers_the_question_it_opened_on_when_the_highlight_moves() {
+        let other = inbound("fr");
+        let mut harness = write_box_open(120, 36);
+        press_text(&mut harness, "soon");
+        let state = state_of(&mut harness);
+        state.hub.get_mut().select(&other);
+        assert_eq!(state.selected_key(), Some(other));
+        assert_eq!(captured_by(state), Some(Value::Text("q3".to_string())));
+
+        let outcome = state.on_key(PopupKey::Text(ctrl_s()), &CX);
+        assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))));
+        assert!(state.modal.is_none());
+        assert!(state.under.is_none());
+    }
+
+    #[test]
+    fn the_write_box_answers_the_question_it_opened_on_once_a_reload_drops_it() {
+        let mut harness = write_box_open(120, 36);
+        press_text(&mut harness, "soon");
+        let state = state_of(&mut harness);
+        let q3 = RequestKey::Inbound(MessageId::new("q3"));
+        state.set_data(Data {
+            view: Box::new(fixtures::view_with(|view| {
+                view.requests.retain(|request| request.key != q3);
+            })),
+            read_at: fixtures::now(),
+        });
+        assert_eq!(written_text(state), Some(Value::Text("soon".to_string())));
+        assert_eq!(captured_by(state), Some(Value::Text("q3".to_string())));
+
+        let outcome = state.on_key(PopupKey::Text(ctrl_s()), &CX);
+        assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Core(_))));
     }
 
     #[tokio::test]

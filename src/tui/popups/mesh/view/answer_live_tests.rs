@@ -1,6 +1,10 @@
 #![cfg(unix)]
 
 use super::super::dialogs::answer::{dismiss, send_answer};
+use super::super::test_support::{CX, loaded};
+use super::super::tree::RowKey;
+use super::super::{Data, State, fixtures};
+use super::{MessageId, RequestKey};
 use crate::config::AppState;
 use crate::mesh::Rfc3339;
 use crate::mesh::message::PeerKind;
@@ -12,9 +16,11 @@ use crate::mesh::trust::TrustOptions;
 use crate::prompt::ScriptedPrompter;
 use crate::repl::mesh::{CoreCx, CoreOutcome, no_open_question};
 use crate::testing::TestConfigDirGuard;
-use crate::tui::popups::run::CoreJob;
+use crate::tui::popups::run::{CoreJob, PopupJob};
+use crate::tui::popups::{PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::utils::create_abort_signal;
 use anyhow::Result;
+use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use rns_transport::iface::tcp_server::TcpServer;
 use serial_test::serial;
 use std::sync::Arc;
@@ -109,6 +115,31 @@ fn a_minute_ago() -> SystemTime {
     SystemTime::now() - Duration::from_secs(60)
 }
 
+fn q3() -> RequestKey {
+    RequestKey::Inbound(MessageId::new("q3"))
+}
+
+/// The area over the fixtures with the write box open on q3 and an answer
+/// typed in it.
+fn write_box_on_q3() -> State {
+    let mut state = loaded(fixtures::view());
+    state.focus(PopupFocus("q3".to_string()));
+    state.on_key(PopupKey::Enter, &CX);
+    for c in "soon".chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        state.on_key(PopupKey::Text(key), &CX);
+    }
+    state
+}
+
+fn sent(state: &mut State) -> CoreJob {
+    let ctrl_s = KeyEvent::new(KeyCode::Char('s'), KeyModifiers::CONTROL);
+    match state.on_key(PopupKey::Text(ctrl_s), &CX) {
+        PopupOutcome::Run(PopupJob::Core(job)) => job,
+        _ => panic!("Ctrl+S sent nothing"),
+    }
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_answer_job_sends_the_text_as_the_reply_to_the_question() {
@@ -141,6 +172,46 @@ async fn the_answer_job_sends_the_text_as_the_reply_to_the_question() {
         (PeerKind::Reply, "wait for my merge", Some(QUESTION))
     );
     assert!(!node.still_open());
+    node.stop().await;
+}
+
+/// The write box answers the question it opened on, with the highlight
+/// moved to another row or the question gone from a reload; the core
+/// refuses q3 as no open question here, and the area shows the refusal.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_write_box_sends_to_the_question_it_opened_on() {
+    let _guard = TestConfigDirGuard::new("answer-live-captured");
+    let node = Node::start("answer-live-captured").await;
+    let refusal = no_open_question("q3").to_string();
+
+    let mut moved = write_box_on_q3();
+    let files = RowKey::Request(RequestKey::Inbound(MessageId::new("fr")));
+    moved.hub.get_mut().select(&files);
+    assert_eq!(moved.selected_key(), Some(files));
+    let mut reloaded = write_box_on_q3();
+    reloaded.set_data(Data {
+        view: Box::new(fixtures::view_with(|view| {
+            view.requests.retain(|request| request.key != q3());
+        })),
+        read_at: fixtures::now(),
+    });
+
+    for mut state in [moved, reloaded] {
+        let error = node
+            .run(sent(&mut state))
+            .await
+            .err()
+            .expect("q3 was never filed");
+        assert_eq!(error.to_string(), refusal);
+        state.on_result(RunResult {
+            output: String::new(),
+            error: Some(error.to_string()),
+            cancelled: false,
+        });
+        let banner = state.banner.as_ref().expect("the refusal is shown");
+        assert_eq!(banner.paragraphs, vec![refusal.clone()]);
+    }
     node.stop().await;
 }
 

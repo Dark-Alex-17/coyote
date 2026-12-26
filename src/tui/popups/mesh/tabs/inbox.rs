@@ -1265,4 +1265,14 @@ mod tests {
             }
         }
     }
+
+    #[test]
+    fn each_question_footer_entry_names_an_inbox_action_or_the_composer() {
+        for entry in QUESTION_FOOTER {
+            let named = ACTIONS
+                .iter()
+                .any(|spec| format!("{} {}", spec.key, spec.label) == *entry);
+            assert!(named || *entry == "c command to composer", "{entry}");
+        }
+    }
 }
