@@ -593,6 +593,7 @@ mod tests {
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::repl::mesh::message_confirm;
     use crate::tui::keys::{OverlayKind, PopupPane};
+    use crate::tui::popups::kit::form::assert_placed_as_a_form;
     use crate::tui::popups::{PopupKey, RunResult};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
@@ -603,6 +604,7 @@ mod tests {
     use std::sync::mpsc;
 
     const ARROWS: &str = "↑↓"; // debris-exempt: the arrows are the keys
+    const CURSOR: &str = "▏";
 
     /// The session the fixture's answered question came from.
     const EPHEMERIS: &str = "a71c04d2";
@@ -738,6 +740,23 @@ mod tests {
             );
             let mut harness = open(80, 24);
             insta::assert_snapshot!(format!("{name}_80x24"), harness.draw());
+        }
+    }
+
+    #[test]
+    fn the_message_form_keeps_its_place_and_its_text_as_the_terminal_resizes() {
+        const TYPED: &str = "Merged the parser fix to main.";
+        let mut harness = message_form_open(120, 36);
+        press_text(&mut harness, TYPED);
+        for (width, height) in [(120, 36), (80, 24), (200, 60), (120, 36)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal.draw(|frame| harness.app.render(frame)).unwrap();
+            let rows = assert_placed_as_a_form(terminal.backend().buffer(), "New message");
+            assert!(
+                rows.iter()
+                    .any(|row| row.contains(&format!("{TYPED}{CURSOR}"))),
+                "{rows:#?}"
+            );
         }
     }
 

@@ -77,6 +77,13 @@ const BARE_COMMANDS: [(&str, PopupId); 12] = [
     ("mesh", PopupId::Mesh),
 ];
 
+/// How an area reads a command line: what it is to show, when the line is
+/// its own.
+type ClaimsLine = fn(&str) -> Option<String>;
+
+/// The areas that may claim a command line in place of the composer.
+const LINE_CLAIMS: [(PopupId, ClaimsLine); 1] = [(PopupId::Mesh, mesh::claims_line)];
+
 #[cfg(test)]
 thread_local! {
     static ESC_IGNORED: Cell<bool> = const { Cell::new(false) };
@@ -139,6 +146,17 @@ impl Drop for IgnoredEsc {
 
 pub(crate) struct OpenOpts {
     pub(crate) filter: Option<String>,
+}
+
+/// What an area claimed a command line for, which only that area reads.
+pub(crate) struct PopupFocus(String);
+
+/// The area that claims `line`, a command written with a `.`, and what it
+/// is to show once open; `None` leaves the line for the composer.
+pub(crate) fn open_for_line(line: &str) -> Option<(PopupId, PopupFocus)> {
+    LINE_CLAIMS
+        .into_iter()
+        .find_map(|(id, claims)| claims(line).map(|found| (id, PopupFocus(found))))
 }
 
 /// What a pop-up's keys may depend on beyond its own state.
@@ -358,6 +376,13 @@ impl Popup {
         match self {
             Popup::Mesh(_) => source.is_mesh(),
             _ => false,
+        }
+    }
+
+    /// Hands the pop-up what `open_for_line` found for it to show.
+    pub(crate) fn focus(&mut self, focus: PopupFocus) {
+        if let Popup::Mesh(state) = self {
+            state.focus(focus);
         }
     }
 

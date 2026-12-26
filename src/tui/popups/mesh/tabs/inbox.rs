@@ -2,7 +2,7 @@
 
 use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
-use super::super::dialogs::compose;
+use super::super::dialogs::{answer, compose};
 use super::super::glyphs;
 use super::super::tree::{Item, RowKey, Tone, printable};
 use super::super::view::{
@@ -57,7 +57,11 @@ const HINTS: HintLadder = &[
 ];
 const RECEIVED_FOOTER: &[&str] = &["d details"];
 const RECEIVED_UNFOCUSED_FOOTER: &[&str] = &["Enter focus to scroll"];
-const QUESTION_FOOTER: &[&str] = &["c command to composer"];
+const QUESTION_FOOTER: &[&str] = &[
+    "a answer…",  // debris-exempt: the ellipsis is drawn
+    "x dismiss…", // debris-exempt: the ellipsis is drawn
+    "c command to composer",
+];
 const DETAILS: &str = "Details (d shows addresses and delivery facts)";
 /// The body rows a pane needs before it shows the facts under From; a
 /// shorter one leaves them out so the said text starts on screen.
@@ -72,6 +76,17 @@ const NOTE_INDENT: &str = "  ";
 pub(super) const SEPARATOR: &str = " · "; // debris-exempt: the separator is drawn
 
 static ACTIONS: &[ActionSpec] = &[
+    ActionSpec {
+        verb: Some(Verb::EnvoyAnswer),
+        key: "a",
+        label: "answer…", // debris-exempt: the ellipsis is drawn
+        applies: answer::on_a_question,
+        command: answer::answer_command,
+        opens: Some(answer::open),
+        job: |_| None,
+        danger: false,
+        core_confirms: false,
+    },
     ActionSpec {
         verb: Some(Verb::MessagingSync),
         key: "s",
@@ -95,6 +110,17 @@ static ACTIONS: &[ActionSpec] = &[
         command: |_| Some(INBOX.to_string()),
         opens: None,
         job: |_| Some(read_mark()),
+        danger: false,
+        core_confirms: false,
+    },
+    ActionSpec {
+        verb: Some(Verb::EnvoyDismiss),
+        key: "x",
+        label: "dismiss…", // debris-exempt: the ellipsis is drawn
+        applies: answer::on_a_question,
+        command: answer::dismiss_command,
+        opens: Some(answer::open_on_dismiss),
+        job: |_| None,
         danger: false,
         core_confirms: false,
     },
@@ -159,8 +185,12 @@ fn on_enter(target: &Target<'_>) -> Option<Enter> {
 }
 
 /// The questions waiting on the user sit in the inbox too, though the view
-/// lists them as requests rather than as received messages.
-fn anything_shown(target: &Target<'_>, _: &PopupCx) -> Result<(), &'static str> {
+/// lists them as requests rather than as received messages. On one of them
+/// `x` dismisses that question instead.
+fn anything_shown(target: &Target<'_>, cx: &PopupCx) -> Result<(), &'static str> {
+    if answer::on_a_question(target, cx).is_ok() {
+        return Err("x dismisses the highlighted question");
+    }
     let view = target.view;
     let waiting = view.requests.iter().any(|request| {
         matches!(request.key, RequestKey::Inbound(_))
@@ -507,6 +537,18 @@ mod tests {
 
     fn needs_you() -> RowKey {
         RowKey::Request(RequestKey::Inbound(MessageId::new("q3")))
+    }
+
+    /// The option highlighted in the answer dialog, when that dialog is open.
+    fn answer_highlight(state: &super::super::super::State) -> Option<usize> {
+        use super::super::super::dialogs::{Body, Modal};
+        match state.modal.as_deref() {
+            Some(open) if open.kind == Modal::Answer => match &open.body {
+                Body::Choice(dialog) => Some(dialog.highlighted()),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     /// The whole terminal as a grid of colour tokens, drawn in the theme
@@ -912,7 +954,10 @@ mod tests {
             view: &view,
             now: fixtures::now(),
         };
-        let spec = actions().iter().find(|spec| spec.key == "x").unwrap();
+        let spec = actions()
+            .iter()
+            .find(|spec| spec.key == "x" && spec.danger)
+            .unwrap();
         let cases = [
             ("no", 2, vec![PromptAnswer::Confirmed(false)], 2),
             ("yes", 2, vec![PromptAnswer::Confirmed(true)], 0),
@@ -1081,8 +1126,24 @@ mod tests {
                 "x" => {
                     assert!(runs, "{chord}");
                     assert!(state.modal.is_none(), "{chord}");
-                    let clear = actions().iter().find(|spec| spec.key == "x").unwrap();
+                    let clear = actions()
+                        .iter()
+                        .find(|spec| spec.key == "x" && spec.danger)
+                        .unwrap();
                     assert!(clear.core_confirms, "{chord}");
+                    let mut harness = open_on(120, 36, fixtures::view());
+                    select(state_of(&mut harness), &needs_you());
+                    send(&mut harness, code, modifiers);
+                    let state = state_of(&mut harness);
+                    assert_eq!(answer_highlight(state), Some(2), "{chord}");
+                }
+                "a" => {
+                    assert!(!runs && state.modal.is_none(), "{chord}");
+                    let mut harness = open_on(120, 36, fixtures::view());
+                    select(state_of(&mut harness), &needs_you());
+                    send(&mut harness, code, modifiers);
+                    let state = state_of(&mut harness);
+                    assert_eq!(answer_highlight(state), Some(0), "{chord}");
                 }
                 "n" => assert!(
                     state.modal.as_ref().is_some_and(
@@ -1117,7 +1178,7 @@ mod tests {
     #[test]
     fn every_action_key_runs_its_core_without_the_areas_question() {
         let keys: Vec<&str> = actions().iter().map(|spec| spec.key).collect();
-        assert_eq!(keys, ["s", "m", "x", "n"]);
+        assert_eq!(keys, ["a", "s", "m", "x", "x", "n"]);
         for spec in actions().iter().filter(|spec| spec.opens.is_none()) {
             let mut state = loaded(fixtures::view());
             select(&mut state, &envoy_replied());
@@ -1131,7 +1192,10 @@ mod tests {
             );
             assert!(state.modal.is_none(), "{key}");
         }
-        let clear = actions().iter().find(|spec| spec.key == "x").unwrap();
+        let clear = actions()
+            .iter()
+            .find(|spec| spec.key == "x" && spec.danger)
+            .unwrap();
         assert!(clear.danger && clear.core_confirms);
     }
 
@@ -1199,6 +1263,16 @@ mod tests {
             for word in line[head.len()..].split_whitespace() {
                 assert!(verb.usage.contains(word), "{line}: {}", verb.usage);
             }
+        }
+    }
+
+    #[test]
+    fn each_question_footer_entry_names_an_inbox_action_or_the_composer() {
+        for entry in QUESTION_FOOTER {
+            let named = ACTIONS
+                .iter()
+                .any(|spec| format!("{} {}", spec.key, spec.label) == *entry);
+            assert!(named || *entry == "c command to composer", "{entry}");
         }
     }
 }

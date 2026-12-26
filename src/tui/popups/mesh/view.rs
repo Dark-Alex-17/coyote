@@ -1005,6 +1005,9 @@ mod live_tests;
 mod compose_live_tests;
 
 #[cfg(test)]
+mod answer_live_tests;
+
+#[cfg(test)]
 mod shares_live_tests;
 
 #[cfg(test)]

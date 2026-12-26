@@ -2888,7 +2888,22 @@ impl App {
                         .and_then(|notice| notice.next_step().map(str::to_string)),
                     _ => None,
                 };
-                next_step.and_then(|next_step| self.next_step_to_composer(&next_step))
+                let claimed = next_step.as_deref().and_then(popups::open_for_line);
+                match claimed {
+                    // An area opens only with a context to load from, and
+                    // never over a question the composer is hidden under.
+                    Some((id, focus)) if self.control.is_some() && self.prompts.is_empty() => {
+                        if matches!(self.overlay, Some(Overlay::Notices(_))) {
+                            self.pop_overlay();
+                        }
+                        self.open_popup(id, None);
+                        if let Some(popup) = self.open_popup_mut(id) {
+                            popup.focus(focus);
+                        }
+                        None
+                    }
+                    _ => next_step.and_then(|next_step| self.next_step_to_composer(&next_step)),
+                }
             }
             Action::FocusNoticeList => {
                 let side = self
