@@ -476,7 +476,6 @@ fn requester_caps(requester: Option<&Requester>, policy: impl FnOnce() -> Policy
     caps
 }
 
-/// The part of the card a source tailors to one requester.
 pub(crate) struct RequesterCard {
     pub caps: Vec<String>,
     /// Written after `caps` and before `snapshot_age_secs`, in this order.
@@ -696,7 +695,6 @@ impl StatusHandler {
         self.serve(None, now).card
     }
 
-    /// The card as `requester` is served it over `/status`.
     pub(crate) fn card_for(&self, requester: Requester, now: SystemTime) -> ServedCard {
         self.serve(Some(&requester), now)
     }

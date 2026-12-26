@@ -11984,9 +11984,6 @@ mod tests {
                 assert_eq!(silent[1].1, "never (`announce` is off)", "{silent:?}");
             }
 
-            /// The hidden rows, the `node` row and the `selection` row stay out of the
-            /// REPL's own table too, and the rows that remain follow the fixed order with
-            /// the session's steering, then `reach`, between the settings and `identity`.
             #[test]
             #[serial]
             fn info_table_order_through_the_repl_is_the_fixed_one() {

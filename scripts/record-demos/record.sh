@@ -518,8 +518,7 @@ print(peer.get(sys.argv[2], sys.argv[3]) if sys.argv[3:] else peer[sys.argv[2]])
 }
 
 # Starts the hidden peer of a mesh tape, which joins the mesh once the filmed
-# session has. It runs under the launcher's pinned env with the peer client's
-# model.
+# session has.
 start_peer() {
   local meta="$demo/.demo" scenario="$here/scenarios/$1.json" session trigger send start_after
   session="$(peer_setting "$scenario" session)"

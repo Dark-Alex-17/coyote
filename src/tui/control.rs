@@ -77,7 +77,6 @@ where
     tokio::task::spawn_blocking(move || handle.block_on(future))
 }
 
-/// What a turn's work task runs.
 enum TurnWork {
     Line {
         line: String,

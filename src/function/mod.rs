@@ -760,7 +760,6 @@ pub(crate) fn drain_live_notification_values(ctx: &RequestContext) -> Vec<Value>
         .collect()
 }
 
-/// The `event` a steer handed to the model in a tool round's notifications carries.
 const STEER_EVENT: &str = "steer";
 
 /// The steers this context's model has not been handed yet, as notification entries;
@@ -965,7 +964,6 @@ fn merge_system_channel(
     }
 }
 
-/// The instruction that tells the model how to act on `notifications`.
 fn notification_instruction(notifications: &[Value], accepts_user_after_tool: bool) -> String {
     let task_instruction = TASK_NOTIFICATION_INSTRUCTION;
     let has_event = |event: &str| {

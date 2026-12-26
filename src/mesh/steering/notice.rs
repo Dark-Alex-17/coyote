@@ -13,8 +13,8 @@ use crate::mesh::request::short;
 #[derive(Debug, Clone)]
 pub(crate) struct SteerNotice {
     /// The sender as the mesh labels it to the owner.
-    pub(crate) peer: String,
-    pub(crate) title: String,
+    peer: String,
+    title: String,
 }
 
 impl SteerNotice {
@@ -37,6 +37,22 @@ impl SteerNotice {
         let peer = capped_peer_text(peer, PEER_LINE_MAX_CHARS)
             .map_or_else(|| short(destination).to_string(), |peer| peer.text);
         Self { peer, title }
+    }
+
+    pub(crate) fn peer(&self) -> &str {
+        &self.peer
+    }
+
+    pub(crate) fn title(&self) -> &str {
+        &self.title
+    }
+
+    #[cfg(test)]
+    pub(crate) fn fixture(peer: &str, title: &str) -> Self {
+        Self {
+            peer: peer.to_string(),
+            title: title.to_string(),
+        }
     }
 }
 

@@ -129,7 +129,6 @@ mod tests {
     #[cfg(unix)]
     mod live {
         use super::*;
-        use crate::client::{Model, ModelData};
         use crate::config::{Agent, AgentConfig, RoleLike, WorkingMode, create_test_ctx};
         use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
@@ -141,6 +140,7 @@ mod tests {
         use crate::mesh::node::HUMAN_DECLINED;
         use crate::mesh::pending::{InboundRecord, PENDING_TTL, SteerProposal};
         use crate::mesh::steering::review::ReviewStore;
+        use crate::mesh::test_support::envoy_model::function_calling_model;
         use crate::mesh::test_support::{
             PeerStub, RecordingIdleSink, StartedRuntime, snapshot_fixture, started_runtime_on_with,
         };
@@ -214,12 +214,6 @@ mod tests {
             assert!(slot.stop().await.unwrap());
             stub.stop().await;
             started.relay_handle.abort();
-        }
-
-        fn function_calling_model() -> Model {
-            let mut data = ModelData::new("with-fc");
-            data.supports_function_calling = true;
-            Model::from_config("openai", &[data]).remove(0)
         }
 
         /// A REPL context on `app` with a silent UI. A macro, because the mesh module
@@ -298,8 +292,10 @@ mod tests {
                 &started.runtime.current_instance_id(),
             );
             let filed = review
-                .find(&steer_handle(&stub, "s1"), SystemTime::now())
+                .list(SystemTime::now())
                 .unwrap()
+                .into_iter()
+                .find(|record| record.handle == steer_handle(&stub, "s1"))
                 .unwrap();
             assert_eq!(filed.answer, "yes");
 
@@ -433,8 +429,10 @@ mod tests {
                 &started.runtime.current_instance_id(),
             );
             let filed = review
-                .find(&steer_handle(&stub, "s1"), SystemTime::now())
+                .list(SystemTime::now())
                 .unwrap()
+                .into_iter()
+                .find(|record| record.handle == steer_handle(&stub, "s1"))
                 .unwrap();
             assert_eq!(filed.answer, "the same words");
             assert_eq!(filed.question, "the proposal of s1");
@@ -581,8 +579,6 @@ mod tests {
             stop(&slot, stub, started).await;
         }
 
-        /// The peer's id is quoted in the model's loss message with its escape sequence
-        /// stripped.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn a_lost_answer_quotes_the_peer_s_id_cleaned() {
             let ctx = create_test_ctx();

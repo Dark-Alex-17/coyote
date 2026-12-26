@@ -236,7 +236,6 @@ impl Idle {
             .unwrap();
     }
 
-    /// A typed exchange and then a steer turn, both kept in the session.
     async fn typed_then_steered(steering: &Steering) -> Self {
         let mut idle = Idle::new(steering.ctx(true));
         assert_eq!(idle.run_line("first question").await.error, None);
@@ -265,7 +264,6 @@ impl Idle {
             .collect()
     }
 
-    /// The user lines and replies the session holds.
     fn session_turns(&self) -> Vec<String> {
         let session = self.ctx.as_ref().unwrap().session.as_ref().unwrap();
         session_entries(&[], session.messages())

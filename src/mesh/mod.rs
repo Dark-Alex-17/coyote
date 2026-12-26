@@ -1257,7 +1257,6 @@ mod tests {
         }
     }
 
-    /// The steering log line a mutation plants: the proposal a peer wrote, interpolated.
     const PLANTED_STEER_LINE: &str =
         "\nfn planted(proposal: &str) {\n    debug!(\"steer filed: {proposal}\");\n}\n";
 

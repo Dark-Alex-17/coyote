@@ -67,12 +67,10 @@ impl HandOff {
         &self.header
     }
 
-    /// The block a tool round's notifications carry.
     pub(crate) fn as_notification(&self) -> String {
         format!("{}\n{}", self.framing(), self.fence)
     }
 
-    /// The first message of an autonomous steer turn.
     pub(crate) fn as_opening(&self) -> String {
         format!(
             "{STEER_OPENING_PREAMBLE}\n\n{}\n{}",
@@ -258,7 +256,6 @@ mod tests {
 
     const LABEL: &str = "alice / research";
 
-    /// The fixture record's own question, filed as a steer proposing `proposal`.
     fn proposing(proposal: SteerProposal) -> InboundRecord {
         let record = InboundRecord::fixture();
         InboundRecord::steer_fixture(&record.peer_identity, &record.peer_destination, &record.id)

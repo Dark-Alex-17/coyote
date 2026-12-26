@@ -9,6 +9,7 @@ mod turn;
 
 pub(crate) use eligibility::{Eligibility, Policy, SteerRef};
 pub(crate) use notice::SteerNotice;
+pub(crate) use turn::NotedStep;
 
 use crate::mesh::canonical_hash;
 use crate::mesh::message::PEER_ID_MAX_CHARS;

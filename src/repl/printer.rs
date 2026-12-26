@@ -843,13 +843,8 @@ mod tests {
         assert!(platform_note.contains("ConPTY"));
     }
 
-    /// The whole idle path, as the REPL wires it: an over-budget ask the envoy
-    /// escalated is recorded on the slot, the real idle driver takes it off the slot's
-    /// idle sink, renders it, and the painted printer hands it to the editor. The
-    /// first row carries the painted prefix and the rest are plain indented rows,
-    /// however many the terminal width wraps the line into; the bodies joined back are
-    /// the one composed line, whose peer words stop on a word within the budget and
-    /// whose tail (the inbox pointer) sits whole after them.
+    /// The bodies joined back are the one composed line, whose peer words stop on a word
+    /// within the budget and whose tail (the inbox pointer) sits whole after them.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_cut_peer_ask_reaches_the_editor_painted_with_its_tail_whole() {
         use crate::config::{AppState, RequestContext, WorkingMode};

@@ -3172,10 +3172,7 @@ fn the_configuration_page_gives_every_steering_key_the_code_default() {
 }
 
 /// Mesh.md's and Mesh-Trust-Model.md's steering sections say steering is off until the
-/// user turns it on. Mesh.md keeps `mesh__answer_steer` apart from the counted mesh tools,
-/// which do not declare it or `mesh__envoy_note`, and says an escalated proposal reaches
-/// the model only as a steer; the trust page calls an exclusion a sending session address
-/// and quotes the steering help on what revoking, blocking or forgetting a user takes.
+/// user turns it on.
 #[test]
 fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
     let declarations = mesh_function_declarations();
@@ -5130,15 +5127,8 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
     report("restart-story quotes the pages do not carry", &hits);
 }
 
-/// Mesh.md's `## The brief` section sets the status card and the brief side by side: the
-/// card is served to trusted peers, the brief is what the envoy answers them from, never
-/// the transcript and never sent as such. The same section explains the digest with the
-/// two thresholds the code applies, the heading `assemble_brief` gives it, the two config
-/// keys that shape it, the note's role beside it, and the five section labels bare
-/// `.mesh envoy brief` prints in the order the code joins them. The card-vs-brief box is
-/// read with its `> ` markers stripped, so a phrase it wraps across lines is pinned as the
-/// sentence it is. The mode table's `off` row says no brief is assembled and the card
-/// still goes to peers that ask.
+/// The card-vs-brief box is read with its `> ` markers stripped, so a phrase it wraps
+/// across lines is pinned as the sentence it is.
 #[test]
 fn the_mesh_page_sets_the_card_beside_the_brief_and_explains_the_digest() {
     let generated_at = UNIX_EPOCH;
@@ -5524,15 +5514,7 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
     report("inbox shapes and lines the pages do not quote", &hits);
 }
 
-/// The Commands page's pending-lists sample shows the sections `render_pending` prints in
-/// its order, each header carrying its title, its count and the commands it names, then
-/// numbered entries ending in `id <id8>` (a peer's with `expires in <span>`, this node's
-/// own led by `->`, a steer's marked after its expiry), the quoted question and `envoy asks:`
-/// indented under them, each section ending on its help pointer. The prose names the entry
-/// shapes, both steer marks, the titles and the outbound state words, and the
-/// `.mesh envoy answer` section quotes the answer footer, the nothing-sent line and the
-/// refusal a non-terminal gets. The answered state word is the private
-/// `AWAITING_THE_MODEL`, so it is spelt here;
+/// The answered state word is the private `AWAITING_THE_MODEL`, so it is spelt here;
 /// `the_commands_page_shows_the_pending_block_shape_and_the_answer_prompt` holds that const to it.
 #[test]
 fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {

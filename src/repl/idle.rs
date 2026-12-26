@@ -53,7 +53,6 @@ use tokio_util::sync::CancellationToken;
 pub(crate) const IDLE_LOCK_RETRY_TICK: Duration = Duration::from_millis(50);
 /// How long `stop` waits for a propagation fetch in flight before aborting it.
 pub(crate) const IDLE_STOP_TIMEOUT: Duration = Duration::from_secs(5);
-/// How often a steer watch asks whether a steer turn is ready.
 pub(crate) const IDLE_STEER_POLL_TICK: Duration = Duration::from_millis(500);
 /// Model notes held back while a turn owns the context. One short of the queue's own
 /// mesh cap so the held notes fit in an empty queue without evicting each other; the
@@ -152,9 +151,7 @@ impl DeferredSteers {
     }
 
     /// Whether some steer that could open a turn now was not held back. A steer filed
-    /// after the draft held the others back is one. With nothing held back,
-    /// the slot's `steer_turn_ready` answers, stopping at the first claimable steer;
-    /// either way the candidates are derived once.
+    /// after the draft held the others back is one.
     fn any_ready_undeferred(&self, ctx: &RequestContext, now: SystemTime) -> bool {
         let candidates = autonomous_candidates(ctx, now);
         if self.0.lock().is_empty() {

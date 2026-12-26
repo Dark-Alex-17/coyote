@@ -467,7 +467,6 @@ pub struct SessionSteering {
     pub excluded: BTreeSet<String>,
 }
 
-/// Where an effective steering value came from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SteeringSource {
     Session,

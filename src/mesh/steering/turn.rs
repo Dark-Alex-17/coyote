@@ -9,6 +9,14 @@ use crate::mesh::redact_hashes;
 
 use log::warn;
 
+/// A step `note_steer` saves. Claiming a turn is not one: only `begin_steer_turn`
+/// claims, through the store.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum NotedStep {
+    Delivered,
+    OpeningFailed,
+}
+
 impl MeshSlot {
     /// Claims the first of `candidates` whose turn nobody has begun and builds its turn,
     /// with the notice the owner is told once its opening reaches the model. Each steer
@@ -48,18 +56,17 @@ impl MeshSlot {
     /// a steer whose autonomous turn was let go before its opening reached the model;
     /// the claim stays, so no second autonomous turn is begun. A failed write is only
     /// logged: the steer stays as this process already treats it.
-    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: SteerStep) -> bool {
+    pub(crate) fn note_steer(&self, handle: &SteerHandle, step: NotedStep) -> bool {
         let Some(store) = self.inbound_store() else {
             return false;
+        };
+        let (step, what) = match step {
+            NotedStep::Delivered => (SteerStep::Delivered, "mark a steer delivered"),
+            NotedStep::OpeningFailed => (SteerStep::OpeningFailed, "mark a steer turn failed"),
         };
         match store.advance_steer(handle.correlation_id(), step) {
             Ok(advanced) => advanced,
             Err(err) => {
-                let what = match step {
-                    SteerStep::ClaimTurn => "claim a steer turn",
-                    SteerStep::Delivered => "mark a steer delivered",
-                    SteerStep::OpeningFailed => "mark a steer turn failed",
-                };
                 warn!(
                     "Mesh inbound store could not {what}: {}",
                     redact_hashes(&format!("{err:#}"))
@@ -132,7 +139,6 @@ mod tests {
     }
 
     #[cfg(unix)]
-    /// `begin_steer_turn` offered every open steer.
     fn begin(slot: &MeshSlot, now: SystemTime) -> Option<SteerTurn> {
         slot.begin_steer_turn(slot.open_steers(now))
     }
@@ -343,14 +349,16 @@ mod tests {
             "{}",
             first.header
         );
-        assert_eq!(first.notice.title, "tidy the docs for s2");
+        assert_eq!(first.notice.title(), "tidy the docs for s2");
         assert!(
-            first.header.ends_with(&format!(": {}", first.notice.title)),
+            first
+                .header
+                .ends_with(&format!(": {}", first.notice.title())),
             "{}",
             first.header
         );
         assert_eq!(
-            first.notice.peer,
+            first.notice.peer(),
             slot.who(&sender.identity_hash, &sender.destination_hash)
         );
 
@@ -410,25 +418,25 @@ mod tests {
         let handle =
             SteerHandle::mint(&sender.identity_hash, &sender.destination_hash, "s1").unwrap();
 
-        assert!(!slot.note_steer(&handle, SteerStep::OpeningFailed));
+        assert!(!slot.note_steer(&handle, NotedStep::OpeningFailed));
         assert!(!steer_mark(&slot, "s1").opening_failed);
 
-        assert!(slot.note_steer(&handle, SteerStep::Delivered));
+        assert!(slot.note_steer(&handle, NotedStep::Delivered));
         assert!(steer_mark(&slot, "s1").delivered);
-        assert!(!slot.note_steer(&handle, SteerStep::Delivered));
+        assert!(!slot.note_steer(&handle, NotedStep::Delivered));
 
-        assert!(slot.note_steer(&handle, SteerStep::ClaimTurn));
+        assert!(store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
         assert!(claimed(&slot, "s1"));
-        assert!(!slot.note_steer(&handle, SteerStep::ClaimTurn));
+        assert!(!store.advance_steer("s1", SteerStep::ClaimTurn).unwrap());
 
-        assert!(slot.note_steer(&handle, SteerStep::OpeningFailed));
+        assert!(slot.note_steer(&handle, NotedStep::OpeningFailed));
         assert!(steer_mark(&slot, "s1").opening_failed);
-        assert!(!slot.note_steer(&handle, SteerStep::OpeningFailed));
+        assert!(!slot.note_steer(&handle, NotedStep::OpeningFailed));
 
         let gone =
             SteerHandle::mint(&sender.identity_hash, &sender.destination_hash, "gone").unwrap();
-        assert!(!slot.note_steer(&gone, SteerStep::Delivered));
-        assert!(!MeshSlot::default().note_steer(&handle, SteerStep::Delivered));
+        assert!(!slot.note_steer(&gone, NotedStep::Delivered));
+        assert!(!MeshSlot::default().note_steer(&handle, NotedStep::Delivered));
 
         assert!(slot.stop().await.unwrap());
         relay_handle.abort();

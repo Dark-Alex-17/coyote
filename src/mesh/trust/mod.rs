@@ -343,12 +343,10 @@ impl Forgotten {
     }
 }
 
-/// What `block_identity` took with the block.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct BlockedIdentity {
     /// The destination records on disk that were bound to the identity.
     pub removed: Vec<String>,
-    /// The steering grant and exclusions the block took.
     pub delegations: DroppedDelegations,
 }
 
@@ -6026,7 +6024,6 @@ mod tests {
         assert_eq!(fx.reopen().denied(), fx.store.denied());
     }
 
-    /// The trust list's YAML as written, its header left off.
     fn saved_yaml(fx: &Fixture) -> String {
         let text = String::from_utf8(fx.file_bytes().unwrap()).unwrap();
         text.strip_prefix(TRUST_FILE_HEADER).unwrap().to_string()
@@ -6165,7 +6162,6 @@ mod tests {
         }
     }
 
-    /// A known identity that holds nothing but steering records still has them to revoke.
     #[test]
     fn revoking_an_untrusted_identity_takes_its_steering_records() {
         let fx = Fixture::new("trust-steering-untrusted");
@@ -6304,8 +6300,6 @@ mod tests {
         assert!(!reopened.is_excluded(&identity, &excluded));
     }
 
-    /// Each sweep of an identity reports the steering records it took, and a revoke's dry
-    /// run the ones it would take.
     #[test]
     fn every_sweep_of_an_identity_reports_the_steering_records_it_takes() {
         let excluded = fake_hash(0x77);
@@ -6356,7 +6350,6 @@ mod tests {
         assert_eq!(forgotten.delegations, all);
     }
 
-    /// A grant's own bound wins over the setting, and either may be 0, unlimited.
     #[test]
     fn a_steering_grant_resolves_its_hourly_bound_against_the_setting() {
         let at = t_epoch(3_000);
@@ -6393,8 +6386,6 @@ mod tests {
         assert!(!fx.store.exclude_destination(&identity, &excluded).unwrap());
     }
 
-    /// An exclusion is refused like a grant for an identity the list does not know or
-    /// blocks, and nothing is written.
     #[test]
     fn excluding_refuses_an_identity_the_list_does_not_know_or_blocks() {
         let fx = Fixture::new("trust-steering-exclude-refused");
@@ -6428,7 +6419,6 @@ mod tests {
         assert!(fx.store.steering_records().exclusions.is_empty());
     }
 
-    /// The listing reads every grant and every exclusion, by identity.
     #[test]
     fn steering_records_list_every_grant_and_exclusion() {
         let fx = Fixture::new("trust-steering-records");

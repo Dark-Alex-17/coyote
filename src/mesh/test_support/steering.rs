@@ -8,7 +8,6 @@ use std::sync::Arc;
 use std::time::SystemTime;
 use tokio::task::JoinHandle;
 
-/// `InboundRecord::steer_fixture` from `sender` under `id`, received at `received`.
 pub(crate) fn steer_record(sender: &PeerSighting, id: &str, received: SystemTime) -> InboundRecord {
     InboundRecord {
         received_at: Rfc3339::at(received),
@@ -60,7 +59,6 @@ pub(crate) fn heard_by(node: &TestNodeHandle, sender: &PeerSighting) {
     );
 }
 
-/// The steer filed under `id` as `slot`'s inbound store holds it now.
 pub(crate) fn steer_mark(slot: &MeshSlot, id: &str) -> SteerMark {
     let record = slot.inbound_store().unwrap().get(id).unwrap().unwrap();
     record.steer.unwrap()

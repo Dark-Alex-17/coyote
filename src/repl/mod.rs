@@ -16320,8 +16320,6 @@ mod steer_turn_tests {
     }
 
     impl SteeringNode {
-        /// A sender heard by the node, trusted for its destination and granted
-        /// steering, and a REPL context on it with autonomous turns off.
         async fn start(tag: &str) -> (Self, RequestContext) {
             let sender = derived_sighting(tag, None);
             let trust =

@@ -1701,8 +1701,6 @@ fn peer_inbox_owner_only_entry_is_absent_from_the_models_read() {
     assert!(inbox.read_for_model().0.is_empty());
 }
 
-/// The human's view counts an owner-only entry as shown and unseen, never as unread
-/// by the model.
 #[test]
 fn peer_inbox_owner_only_entry_is_not_counted_unread_by_the_model() {
     let inbox = PeerInbox::default();
@@ -1716,8 +1714,6 @@ fn peer_inbox_owner_only_entry_is_not_counted_unread_by_the_model() {
     assert_eq!((view.shown, view.unseen, view.unread_by_model), (2, 2, 0));
 }
 
-/// `clear` takes an owner-only entry out of the inbox whatever the model has read,
-/// and never reports it as staying for the model.
 #[test]
 fn peer_inbox_clear_removes_owner_only_entries_and_never_keeps_them_for_the_model() {
     let inbox = PeerInbox::default();
@@ -1739,8 +1735,7 @@ fn peer_inbox_clear_removes_owner_only_entries_and_never_keeps_them_for_the_mode
     assert_eq!(inbox.len(), 0);
 }
 
-/// Evicting an owner-only entry the human never saw counts a loss for the human and
-/// none for the model, which was never going to read it.
+/// No loss counts for the model, which was never going to read the entry.
 #[test]
 fn peer_inbox_evicting_an_owner_only_entry_leaves_the_models_dropped_count_alone() {
     let inbox = PeerInbox::default();
@@ -1763,7 +1758,7 @@ fn peer_inbox_evicting_an_owner_only_entry_leaves_the_models_dropped_count_alone
 }
 
 /// A message the envoy escalated lands in the owner's inbox whole, title, content and
-/// parts, while the model reads no entry, counts no drop and gets no note.
+/// parts.
 #[test]
 fn record_envoy_escalated_files_the_original_for_the_owner_and_nothing_for_the_model() {
     use crate::mesh::MeshSlot;

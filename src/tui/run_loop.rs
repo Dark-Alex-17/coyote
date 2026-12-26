@@ -659,7 +659,6 @@ enum Step {
     Ran(Box<RanCommand>),
     /// A pop-up action that ran without the context finished.
     Detached(RunId, Result<TurnOutcome, tokio::task::JoinError>),
-    /// The steer epoch moved while the loop was idle.
     SteerMoved,
     Signal,
 }

@@ -428,7 +428,6 @@ fn take_question(store: &InboundStore, record: &InboundRecord) -> Result<()> {
     Ok(())
 }
 
-/// How many closes `CloseLog` remembers before the oldest is forgotten.
 const CLOSES_REMEMBERED: usize = 256;
 
 /// Who closed a filed question in this process.
@@ -820,7 +819,7 @@ pub(super) struct HeldMessage {
 }
 
 /// Where `hand_to_envoy` put a message.
-pub(super) enum HandOff {
+pub(super) enum EnvoyOffer {
     Taken,
     /// Parked behind its sender's runs in flight; its hook fires when it leaves.
     Parked,

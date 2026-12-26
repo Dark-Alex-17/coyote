@@ -106,7 +106,6 @@ const RESUMED_THREAD_NOTE: &str = "The earlier exchanges in this thread hold ear
 const RESUMED_THREAD_NOTE_WITHOUT_BRIEF: &str = "The earlier exchanges in this thread hold earlier answers: they may be out of date; say so if you rely on them. An answer marked \"(the owner answered this)\" or \"(the owner's working model answered this)\" is the owner's, relayed by the envoy.\n";
 /// Opens a remembered assistant turn the owner answered; the resumed notes name it.
 const OWNER_ANSWER_MARK: &str = "(the owner answered this)";
-/// Opens a remembered assistant turn the owner's working model answered.
 const MODEL_ANSWER_MARK: &str = "(the owner's working model answered this)";
 /// Stands in for a mark written into a remembered reply's own text, which the model
 /// produced and a peer can steer, so only the stored closer can mark a turn.
@@ -650,7 +649,6 @@ enum Escalation<'a> {
     Unclassified,
 }
 
-/// How an escalated proposal is filed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum SteerFiling {
     Plain,
@@ -1492,18 +1490,10 @@ impl EnvoyRunner {
     /// its close dropped, filing the question again.
     ///
     /// What the node itself said to the peer, sent or not, joins what the envoy remembers
-    /// of the thread when `memory` is on: the answer, the decline, the escalation message, the
-    /// refusal line or the human's held answer, marked as the closer's even when its close
-    /// then fails. A run that timed out, was interrupted, found the envoy unavailable or
-    /// failed said nothing of its own and adds nothing, and neither does a withheld reply
-    /// or the interim escalated notice. Nor does a provider
-    /// refusal, even one that came with the reply's text or after the human's held answer
-    /// was taken (the peer is still sent that reply): remembering the peer's turn would
-    /// replay the text the provider refused on every later message in the thread.
-    ///
-    /// Whatever the run came to, a run that escalated files the original for the owner
-    /// alone, with no note for the model, since an escalated message may be written to
-    /// steer whoever reads it.
+    /// of the thread when `memory` is on. A provider refusal is not remembered, since
+    /// remembering it would replay the refused text on every later message in the thread.
+    /// A run that escalated files the original for the owner alone, with no note for the
+    /// model, since an escalated message may be written to steer whoever reads it.
     async fn deliver(
         &self,
         message: PeerMessage,
@@ -4490,10 +4480,8 @@ mod tests {
         })
     }
 
-    /// The escalation shape after a hold is cut short: the person at the keyboard is told
-    /// the envoy escalated and holds the question in their inbox, the model reads
-    /// nothing and gets no note, no "timed out" or "interrupted" line appears, and the
-    /// question stays filed.
+    /// The person at the keyboard is told the envoy escalated and holds the question in
+    /// their inbox; the model reads nothing and gets no note.
     fn assert_escalation_shape(app: &AppState, idle: &RecordingIdleSink, store: &InboundStore) {
         assert_eq!(
             idle.count("envoy escalated to the human"),
@@ -4508,7 +4496,6 @@ mod tests {
         assert!(store.get("msg-held").unwrap().is_some());
     }
 
-    /// The model's side of an owner-only filing: no inbox entry to read and no note.
     fn assert_model_hears_nothing(app: &AppState) {
         let (envelopes, dropped) = app.mesh.peer_inbox().read_for_model();
         assert!(envelopes.is_empty(), "{envelopes:?}");
@@ -5522,8 +5509,6 @@ mod tests {
         source.remove_dir();
     }
 
-    /// Publishes a snapshot that takes steers, in `state` and with autonomous turns as
-    /// `autonomous`.
     #[cfg(unix)]
     fn publish_steering(app: &AppState, state: TurnState, autonomous: bool) {
         let mut snapshot = crate::mesh::test_support::snapshot_fixture();
@@ -5553,7 +5538,6 @@ mod tests {
         link
     }
 
-    /// `steering_link_ungranted` with the stub's identity granted `max_per_hour`.
     #[cfg(unix)]
     async fn steering_link(tag: &str, app: &Arc<AppState>, max_per_hour: Option<u32>) -> LiveLink {
         let link = steering_link_ungranted(tag, app).await;

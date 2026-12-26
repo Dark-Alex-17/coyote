@@ -249,7 +249,6 @@ fn is_steering(grant: &DelegationGrant) -> bool {
     matches!(grant.kind, DelegationKind::Steering { .. })
 }
 
-/// An identity record on disk, or a destination record on disk bound to the identity.
 fn known_on_disk(file: &TrustFile, identity: &str) -> bool {
     file.identities.contains_key(identity)
         || file

@@ -621,7 +621,6 @@ impl SteerMark {
         !self.turn_begun
     }
 
-    /// Keeps every step `kept`, the mark filed before under the same handle, had taken.
     fn absorb(&mut self, kept: &SteerMark) {
         self.turn_begun |= kept.turn_begun;
         self.delivered |= kept.delivered;
@@ -684,8 +683,6 @@ impl InboundRecord {
         }
     }
 
-    /// A proposal record from `identity` at `destination` under `id`, carrying an
-    /// untitled steer with no step taken.
     pub(crate) fn steer_fixture(identity: &str, destination: &str, id: &str) -> InboundRecord {
         let proposal = SteerProposal {
             title: None,
@@ -2396,8 +2393,6 @@ mod tests {
         assert!(serde_json::from_str::<SteerProposal>(&with_file).is_err());
     }
 
-    /// A re-filing that leaves the steer state unset keeps the stored one, and a turn
-    /// begun stays begun through a re-filing under the same handle.
     #[test]
     fn an_upsert_carries_the_stored_steer_state_forward() {
         let tmp = TempDir::new("inbound-steer-carry");
@@ -2426,8 +2421,7 @@ mod tests {
         assert_eq!(mark.proposal.content, "a revised steer");
     }
 
-    /// A delivery stays recorded through a re-filing under the same handle, so a steer
-    /// the model was handed is never handed again because its sender re-sent it.
+    /// A steer the model was handed is never handed again because its sender re-sent it.
     #[test]
     fn an_upsert_carries_the_delivered_mark_forward() {
         let tmp = TempDir::new("inbound-steer-carry-delivered");
@@ -2471,7 +2465,6 @@ mod tests {
         assert!(!mark.turn_begun, "a delivery claims no turn");
     }
 
-    /// A steer filed by a binary before the mark loads undelivered.
     #[test]
     fn a_steer_line_without_the_delivered_mark_loads_undelivered() {
         let mut line = serde_json::to_value(steered("s1", t_epoch(1_000))).unwrap();
@@ -2577,8 +2570,6 @@ mod tests {
         );
     }
 
-    /// Only a claimed turn has an opening to fail, so an unclaimed steer is left as it
-    /// was and the file is not rewritten.
     #[test]
     fn an_opening_does_not_fail_before_its_turn_is_claimed() {
         let tmp = TempDir::new("inbound-opening-failed-unclaimed");
@@ -2593,8 +2584,6 @@ mod tests {
         assert!(store.advance_steer("s1", SteerStep::OpeningFailed).unwrap());
     }
 
-    /// A saved line carrying all three steer flags loads with each as saved and is
-    /// written back byte for byte.
     #[test]
     fn a_saved_steer_line_with_every_flag_loads_and_round_trips_unchanged() {
         let tmp = TempDir::new("inbound-steer-flags-legacy");
@@ -2622,8 +2611,6 @@ mod tests {
         );
     }
 
-    /// Only a write moves the epoch: a refused filing, a remove of nothing and a claim
-    /// leave it where it was.
     #[test]
     fn the_epoch_moves_with_each_filing_and_removal() {
         let tmp = TempDir::new("inbound-epoch");

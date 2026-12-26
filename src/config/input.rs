@@ -3275,13 +3275,7 @@ mod tests {
         let mut input = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
         let handle = handle("m-1");
         input.add_steer_handoff([(handle.clone(), "Steer one".into())]);
-        input.attach_steers([(
-            handle.clone(),
-            SteerNotice {
-                peer: "Alex".into(),
-                title: "Tidy".into(),
-            },
-        )]);
+        input.attach_steers([(handle.clone(), SteerNotice::fixture("Alex", "Tidy"))]);
 
         let next = input.into_checkpoint_continuation(&ctx);
 

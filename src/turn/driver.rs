@@ -1295,8 +1295,6 @@ mod tests {
         assert_eq!(calls.load(Ordering::SeqCst), 2);
     }
 
-    /// The turn's request declares `mesh__envoy_note` and the model's call to it runs,
-    /// so the brief peers are served carries the note while the turn is still going.
     #[tokio::test]
     #[serial]
     async fn a_turn_declares_the_envoy_note_tool_and_serves_the_note_before_it_ends() {

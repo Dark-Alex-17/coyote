@@ -167,18 +167,6 @@ impl ReviewStore {
         Ok(records)
     }
 
-    #[cfg_attr(not(test), expect(dead_code, reason = "read when a steer is answered"))]
-    pub(crate) fn find(
-        &self,
-        handle: &SteerHandle,
-        now: SystemTime,
-    ) -> Result<Option<ReviewRecord>> {
-        Ok(self
-            .list(now)?
-            .into_iter()
-            .find(|record| record.handle == *handle))
-    }
-
     pub(crate) fn prune(&self, now: SystemTime) -> Result<usize> {
         let removed = self.file.with_locked_if_exists(|mut records| {
             let before = records.len();
@@ -287,6 +275,14 @@ mod tests {
         SteerHandle::mint(&fake_hash(0x1a), &fake_hash(0x2b), correlation_id).unwrap()
     }
 
+    fn found(store: &ReviewStore, correlation_id: &str, now: u64) -> Option<ReviewRecord> {
+        store
+            .list(t_epoch(now))
+            .unwrap()
+            .into_iter()
+            .find(|record| record.handle == handle(correlation_id))
+    }
+
     fn entry(correlation_id: &str, answered_at: u64) -> ReviewRecord {
         ReviewRecord {
             version: STEER_REVIEW_RECORD_VERSION,
@@ -326,7 +322,6 @@ mod tests {
         let store = ReviewStore::open(&tmp.path, "inst", t_epoch(NOW)).unwrap();
 
         assert!(store.list(t_epoch(NOW)).unwrap().is_empty());
-        assert_eq!(store.find(&handle("m-1"), t_epoch(NOW)).unwrap(), None);
         assert_eq!(store.prune(t_epoch(NOW)).unwrap(), 0);
         assert!(!mesh_cache_dir(&tmp.path).exists());
     }
@@ -342,11 +337,8 @@ mod tests {
             store.list(t_epoch(NOW)).unwrap(),
             std::slice::from_ref(&recorded)
         );
-        assert_eq!(
-            store.find(&handle("m-1"), t_epoch(NOW)).unwrap(),
-            Some(recorded)
-        );
-        assert_eq!(store.find(&handle("m-2"), t_epoch(NOW)).unwrap(), None);
+        assert_eq!(found(&store, "m-1", NOW), Some(recorded));
+        assert_eq!(found(&store, "m-2", NOW), None);
         assert!(store.path().ends_with("mesh/steering-review-inst.jsonl"));
     }
 
@@ -379,10 +371,7 @@ mod tests {
 
         let listed = store.list(t_epoch(NOW + 60)).unwrap();
         assert_eq!(correlation_ids(&listed), ["m-2", "m-1"]);
-        assert_eq!(
-            store.find(&handle("m-1"), t_epoch(NOW + 60)).unwrap(),
-            Some(again)
-        );
+        assert_eq!(found(&store, "m-1", NOW + 60), Some(again));
     }
 
     #[test]
@@ -402,8 +391,8 @@ mod tests {
             correlation_ids(&store.list(t_epoch(NOW)).unwrap()),
             ["edge", "new", "ahead"]
         );
-        assert_eq!(store.find(&handle("old"), t_epoch(NOW)).unwrap(), None);
-        assert!(store.find(&handle("edge"), t_epoch(NOW)).unwrap().is_some());
+        assert_eq!(found(&store, "old", NOW), None);
+        assert!(found(&store, "edge", NOW).is_some());
         assert_eq!(fs::read(store.path()).unwrap(), before);
 
         assert_eq!(
@@ -457,7 +446,6 @@ mod tests {
 
         let refusals = [
             store.list(t_epoch(NOW)).unwrap_err(),
-            store.find(&handle("m-1"), t_epoch(NOW)).unwrap_err(),
             store.record(entry("m-2", NOW), t_epoch(NOW)).unwrap_err(),
             store.prune(t_epoch(NOW)).unwrap_err(),
             ReviewStore::open(&tmp.path, "inst", t_epoch(NOW))
@@ -501,8 +489,6 @@ mod tests {
         assert_eq!(AnsweredBy::from(Closer::Envoy), AnsweredBy::Envoy);
     }
 
-    /// The entry goes under the running node's cache dir and instance, from the steer the
-    /// record carries; a settled question that is no steer files nothing.
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn note_steer_settled_files_the_steer_and_nothing_else() {

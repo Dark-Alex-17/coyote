@@ -13,10 +13,10 @@
 //! | ... arriving while the steering switch is off | `a_proposal_while_the_steering_switch_is_off_reaches_the_model_by_no_path` |
 //! | ... arriving while the node opt-in is off | `a_proposal_while_the_node_opt_in_is_off_reaches_the_model_by_no_path` |
 //! | ... arriving while the session has no steering-capable model | `a_proposal_while_the_session_model_cannot_take_a_steer_reaches_the_model_by_no_path` |
-//! | ... including after that model is withdrawn (a `.model` switch) | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` |
 //! | ... arriving over the bound | `a_proposal_over_the_bound_reaches_the_model_by_no_path_and_keeps_steer_on_the_card`, `config::mesh_envoy::tests::over_a_live_link_a_proposal_over_the_steer_bound_is_escalated_plainly_and_the_owner_told` |
-//! | "No path" means no steer text handed over in a preamble or tool round, no answer tool, no wait wake-up, no autonomous turn, no model note, and no `mesh__check_inbox` entry while the owner's inbox holds the original | each test above, through `assert_escalated_by_no_model_path` |
-//! | Each of those is escalated to the owner as any question is: the asker hears `escalated`, the owner's line names the answer command, and the owner's answer goes out as `answered` | each test above, through `assert_escalated_by_no_model_path` |
+//! | A steer filed while the session could take it is offered by no route, and `steer` leaves the card, once that model is withdrawn (a `.model` switch) | `a_context_that_cannot_take_a_steer_is_offered_it_by_no_route` |
+//! | "No path" means no steer text handed over in a preamble or tool round, no answer tool, no wait wake-up, no autonomous turn, no model note, and no `mesh__check_inbox` entry while the owner's inbox holds the original | the no-grant, exclusion, switch, opt-in, session-model and bound tests in this file, through `assert_escalated_by_no_model_path` |
+//! | Each of those is escalated to the owner as any question is: the asker hears `escalated`, the owner's line names the answer command, and the owner's answer goes out as `answered` | the no-grant, exclusion, switch, opt-in, session-model and bound tests in this file, through `assert_escalated_by_no_model_path` |
 //! | `steer` is absent from the card served as of the next published snapshot in each case but the bound | each no-grant, exclusion, switch, opt-in and model test above; the bound test asserts `steer` stays |
 //! | `steer` is absent on a node in a work extension's dedicated participation mode | not implemented in this node: no such mode exists; the requester's caps are built by `requester_caps` in `src/mesh/card.rs` |
 //! | The grant, exclusions, switch and autonomous-turn setting are unreachable from any model-callable or peer-callable operation | `no_model_or_peer_callable_operation_reaches_the_steering_controls`, `mesh::tests::the_steering_controls_have_no_writer_outside_the_owner_s_steering_commands` |
@@ -315,7 +315,6 @@ impl<C> Owner<C> {
         SteerHandle::mint(&self.b_identity(), &self.b_destination(), id).unwrap()
     }
 
-    /// Publishes the session's `snapshot` with its steering view changed by `change`.
     fn publish_changed(&self, mut snapshot: MeshSnapshot, change: impl FnOnce(&mut SteeringView)) {
         change(&mut snapshot.steering);
         self.slot().publish(snapshot);
@@ -459,14 +458,12 @@ macro_rules! publish {
     };
 }
 
-/// Publishes the owner's session snapshot with its steering view changed by `$change`.
 macro_rules! publish_steering {
     ($owner:expr, $change:expr) => {
         $owner.publish_changed($owner.ctx.mesh_snapshot(TurnState::idle_now()), $change)
     };
 }
 
-/// The owner's model answering the steer filed under `$id` through the answer tool.
 macro_rules! answer_as_model {
     ($owner:expr, $id:expr, $answer:expr) => {{
         let args = json!({"steer": $owner.handle($id).to_string(), "answer": $answer});
@@ -477,7 +474,6 @@ macro_rules! answer_as_model {
     }};
 }
 
-/// What `mesh__check_inbox` gives the owner's model, as text.
 macro_rules! check_inbox {
     ($owner:expr) => {
         Box::pin(handle_mesh_tool(
@@ -491,10 +487,9 @@ macro_rules! check_inbox {
     };
 }
 
-/// The proposal `ask` was escalated to the owner as any question is and reaches the
-/// owner's model by no path: no steer text handed over, no answer tool, no wake-up, no autonomous
-/// turn, no model note and no inbox entry the model can read, while the owner's inbox
-/// holds the original and the owner's answer goes out as `answered`.
+/// The proposal `ask` reaches the owner's model by no path: no steer text handed over, no
+/// answer tool, no wake-up, no autonomous turn, no model note and no inbox entry the model
+/// can read.
 macro_rules! assert_escalated_by_no_model_path {
     ($owner:expr, $ask:expr) => {{
         let ask: &OutboundPeer = $ask;
@@ -512,8 +507,6 @@ macro_rules! assert_escalated_by_no_model_path {
 }
 
 impl<C> Owner<C> {
-    /// The escalation of `ask` as the owner and node B see it, with nothing of it in a
-    /// model note and no steer filed.
     fn assert_escalated_to_the_owner(&self, ask: &OutboundPeer) {
         let id = ask.id.as_str();
         let heard = self.replies_to(id);
@@ -795,8 +788,6 @@ async fn a_context_that_cannot_take_a_steer_is_offered_it_by_no_route() {
     owner.stop().await;
 }
 
-/// Each way the sender can lose eligibility takes the steer from every route and the
-/// answer tool refuses it, and each way back restores them.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[serial]
 async fn the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_eligibility() {

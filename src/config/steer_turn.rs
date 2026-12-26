@@ -1,8 +1,7 @@
 //! Autonomous steer turns, for a session that takes them.
 
 use super::{Input, RequestContext};
-use crate::mesh::pending::SteerStep;
-use crate::mesh::steering::{SteerHandle, SteerNotice, SteerRef};
+use crate::mesh::steering::{NotedStep, SteerHandle, SteerNotice, SteerRef};
 
 use anyhow::Result;
 use std::time::SystemTime;
@@ -14,7 +13,6 @@ pub(crate) struct SteerTurn {
     pub(crate) notice: SteerNotice,
     /// What the user's transcript shows for the turn.
     pub(crate) header: String,
-    /// The turn's first message.
     pub(crate) opening: String,
 }
 
@@ -29,7 +27,7 @@ impl SteerTurn {
             Err(err) => {
                 ctx.app
                     .mesh
-                    .note_steer(&self.handle, SteerStep::OpeningFailed);
+                    .note_steer(&self.handle, NotedStep::OpeningFailed);
                 return Err(err);
             }
         };

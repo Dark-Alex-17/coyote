@@ -61,11 +61,11 @@ use crate::mcp::{
 use crate::mesh::events::MeshEvent;
 use crate::mesh::idle::IdleNotify;
 use crate::mesh::notify::{NoticeText, Source};
-use crate::mesh::pending::{SteerMark, SteerStep};
+use crate::mesh::pending::SteerMark;
 use crate::mesh::request::short;
 use crate::mesh::steering::answer;
 use crate::mesh::steering::handoff::HandOff;
-use crate::mesh::steering::{SteerHandle, SteerNotice, SteerRef};
+use crate::mesh::steering::{NotedStep, SteerHandle, SteerNotice, SteerRef};
 use crate::mesh::{MeshSlot, canonical_hash};
 use crate::prompt::{
     HeadlessPrompter, InquirePrompter, NeedsHuman, PromptAction, PromptAnswer, PromptMemory,
@@ -795,7 +795,6 @@ pub(crate) enum Wake {
 }
 
 impl Wake {
-    /// The `status` the early return reports.
     pub(crate) fn status(self) -> &'static str {
         match self {
             Wake::UserMessage => "user_message",
@@ -2186,7 +2185,7 @@ impl RequestContext {
     /// routes or contexts sharing the mesh hand it over, the delivery is reported once.
     pub(crate) fn mark_steer_handed(&self, handle: &SteerHandle, notice: SteerNotice) -> bool {
         if !self.steers_handed.lock().insert(handle.clone())
-            || !self.app.mesh.note_steer(handle, SteerStep::Delivered)
+            || !self.app.mesh.note_steer(handle, NotedStep::Delivered)
         {
             return false;
         }
@@ -2194,9 +2193,9 @@ impl RequestContext {
             Source::Message,
             short(handle.identity()).to_string(),
             NoticeText::default()
-                .peer(notice.peer)
+                .peer(notice.peer())
                 .frame(" steered this session: ")
-                .peer(notice.title),
+                .peer(notice.title()),
         ));
         true
     }
@@ -2349,7 +2348,7 @@ impl RequestContext {
                 .collect()
         };
         for handle in &failed {
-            self.app.mesh.note_steer(handle, SteerStep::OpeningFailed);
+            self.app.mesh.note_steer(handle, NotedStep::OpeningFailed);
         }
     }
 
@@ -10509,7 +10508,6 @@ pub fn context_label(vars: &HashMap<&str, String>) -> Option<String> {
 #[cfg(all(test, unix))]
 mod steer_delivery_tests {
     use super::*;
-    use crate::client::ModelData;
     use crate::config::mesh_snapshot::publish_mesh_snapshot;
     use crate::function::jobs::RingBuf;
     use crate::function::{ToolCall, eval_tool_calls};
@@ -10520,6 +10518,7 @@ mod steer_delivery_tests {
     use crate::mesh::pending::{InboundRecord, InboundStore, SteerProposal};
     use crate::mesh::snapshot::TurnState;
     use crate::mesh::steering::handoff::{STEER_HANDOFF_PREAMBLE, STEER_OPENING_PREAMBLE};
+    use crate::mesh::test_support::envoy_model::function_calling_model;
     use crate::mesh::test_support::{
         PeerSighting, RecordingIdleSink, TestNode, TestNodeHandle, TrustList, derived_sighting,
         loopback_relay, steer_mark,
@@ -10554,8 +10553,9 @@ mod steer_delivery_tests {
 
         /// Files this sender in the node's peer table, as its announce would.
         fn heard_by(&self, node: &TestNodeHandle) {
-            node.runtime.peers().observe(
-                PeerSighting {
+            crate::mesh::test_support::steering::heard_by(
+                node,
+                &PeerSighting {
                     destination_hash: self.destination.clone(),
                     identity_hash: self.identity.clone(),
                     name_hash: self.name_hash.clone(),
@@ -10563,7 +10563,6 @@ mod steer_delivery_tests {
                     display_name: None,
                     protocol_version: 1,
                 },
-                SystemTime::now(),
             );
         }
     }
@@ -10573,12 +10572,6 @@ mod steer_delivery_tests {
         sender: Sender,
         node: TestNodeHandle,
         relay: JoinHandle<()>,
-    }
-
-    fn function_calling_model() -> Model {
-        let mut data = ModelData::new("with-fc");
-        data.supports_function_calling = true;
-        Model::from_config("openai", &[data]).remove(0)
     }
 
     fn answer_tool() -> String {
@@ -11131,7 +11124,6 @@ mod steer_delivery_tests {
         session.stop().await;
     }
 
-    /// Registers `id` with a fresh supervisor as a child that runs for a minute.
     fn register_running_agent(ctx: &mut RequestContext, id: &str) {
         let supervisor = ctx
             .supervisor
@@ -11165,7 +11157,6 @@ mod steer_delivery_tests {
             .unwrap();
     }
 
-    /// Registers `id` with a fresh supervisor as a job that runs for a minute.
     fn register_running_job(ctx: &mut RequestContext, id: &str) {
         let supervisor = ctx.supervisor.get_or_insert_with(|| {
             Arc::new(RwLock::new(
@@ -11199,9 +11190,8 @@ mod steer_delivery_tests {
             .unwrap();
     }
 
-    /// Blocks `tool` on the running task `register` starts as "slow", files a steer once
-    /// the call has found it still running, and checks that the same result ends the
-    /// wait as a steer wake-up, says so, and hands the steer over.
+    /// Checks that a steer filed while `tool` waits ends the wait as a steer wake-up and
+    /// is handed over.
     async fn assert_a_steer_ends_the_wait(
         tag: &str,
         tool: &str,
@@ -11338,7 +11328,6 @@ mod steer_delivery_tests {
             crate::mesh::events::RecordingHookSink::attach(&self.ctx.app.mesh.hooks())
         }
 
-        /// Seats a session, on the same function-calling model, on the context.
         fn seat_session(&mut self) {
             let mut seated = Session::default();
             seated.set_model(function_calling_model());
@@ -13403,10 +13392,7 @@ mod tests {
             )
             .unwrap();
         let handle = SteerHandle::mint(&identity, &destination, "m-1").unwrap();
-        let notice = || SteerNotice {
-            peer: "Alex".into(),
-            title: "Review the parser".into(),
-        };
+        let notice = || SteerNotice::fixture("Alex", "Review the parser");
 
         assert!(ctx.mark_steer_handed(&handle, notice()));
         assert!(!ctx.mark_steer_handed(&handle, notice()));

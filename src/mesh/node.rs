@@ -31,7 +31,7 @@ pub(crate) use delivery::DRAINED_ON_ABANDON;
 #[cfg(all(test, unix))]
 use delivery::REGISTERED_REQUEST_PATHS;
 use delivery::{
-    AllowedRequestHook, BodyDedup, HandOff, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
+    AllowedRequestHook, BodyDedup, EnvoyOffer, HeldEnd, HeldMessage, HumanReply, OwnEntryMarks,
     ReceivedFacts, RefusalPath, SharedCloseLog, abandon_start, answer_held_by_envoy,
     close_question, decline_not_told, drain_request_handlers, envoy_bound, fold_lines,
     fold_report_lines, register_destination,
