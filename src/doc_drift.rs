@@ -23,7 +23,9 @@ use crate::config::mesh_config::{
     DEFAULT_ENVOY_MEMORY_MAX_BYTES, DEFAULT_ENVOY_MEMORY_MAX_PER_IDENTITY,
     DEFAULT_ENVOY_MEMORY_MAX_SESSIONS, DEFAULT_ENVOY_MEMORY_MAX_TURNS,
     DEFAULT_ENVOY_MEMORY_TTL_HOURS, EnvoyMemoryConfig, LOCAL_EMPTY_INSTANCE, MAX_TIMEOUT_SECS,
-    MeshBrief, MeshConfig, RNSD_PORT_ZERO, WorkerConfig,
+    MeshBrief, MeshConfig, RNSD_PORT_ZERO, WORKER_PARAM_NAME_MAX_CHARS,
+    WORKER_PARAM_VALUE_MAX_CHARS, WORKER_PARAM_VALUES_MAX, WORKER_PROFILE_NAME_MAX_CHARS,
+    WORKER_PROFILE_PARAMS_MAX, WORKER_PROFILES_MAX, WORKER_RESERVED_PARAM_NAMES, WorkerConfig,
 };
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
@@ -74,6 +76,8 @@ use crate::mesh::trust::{
     PRESENCE_BLOCK_HINT, PRESENCE_HEARD_UNDER, PRESENCE_NOTHING_MARKED, PRESENCE_NOW_PRESENTED,
     PRESENCE_REFUSED, PRESENCE_SERVED, PRESENCE_TRUST_HINT, TRUST_LABELS,
 };
+use crate::mesh::work::fields::FailureReason;
+use crate::mesh::work::grant::GrantWarning;
 use crate::mesh::work::profile::PROFILE_VERBS;
 use crate::mesh::{
     CUT_MARKER, DECLINE_NOT_TOLD_LEAD, DECLINE_NOT_TOLD_TAIL, DialAdvice, DialFailure,
@@ -2674,21 +2678,23 @@ fn list_request_lines() -> [String; 2] {
 
 /// Every disposition a reply can carry; the match stops the build when one is added and
 /// not listed here.
-fn dispositions() -> [Disposition; 4] {
+fn dispositions() -> [Disposition; 6] {
     let all = [
         Disposition::Answered,
         Disposition::Escalated,
         Disposition::Refused,
         Disposition::BudgetExhausted,
+        Disposition::Accepted,
+        Disposition::Failed,
     ];
     for disposition in all {
         match disposition {
             Disposition::Answered
             | Disposition::Escalated
             | Disposition::Refused
-            | Disposition::BudgetExhausted => {}
-            // Worker lifecycle words, not listed in the inbox section yet.
-            Disposition::Accepted | Disposition::Failed => {}
+            | Disposition::BudgetExhausted
+            | Disposition::Accepted
+            | Disposition::Failed => {}
         }
     }
     all
@@ -3110,6 +3116,136 @@ fn every_worker_key_carries_the_code_default_on_every_repo_surface() {
         &expected,
     );
     report("wiki worker rows that differ from the code", &hits);
+}
+
+/// The profile limits the README, the yaml twins and the worker wiki pages state are the
+/// `WORKER_*` limits the config check enforces.
+#[test]
+fn the_docs_state_the_worker_profile_limits_the_config_enforces() {
+    let profiles = WORKER_PROFILES_MAX;
+    let name = WORKER_PROFILE_NAME_MAX_CHARS;
+    let params = WORKER_PROFILE_PARAMS_MAX;
+    let param_name = WORKER_PARAM_NAME_MAX_CHARS;
+    let values = WORKER_PARAM_VALUES_MAX;
+    let value = WORKER_PARAM_VALUE_MAX_CHARS;
+    let [prompt, work_dir] = WORKER_RESERVED_PARAM_NAMES;
+    let yaml = [
+        format!("at most {profiles}, each name 1 to {name} characters"),
+        format!("at most {params}; names 1 to {param_name} characters, not {prompt} or {work_dir}"),
+        format!("1 to {values} entries, each 1 to {value} characters"),
+    ];
+    let readme = [
+        format!("at most {profiles}, each with a `name` of 1 to {name} characters"),
+        format!(
+            "(at most {params}, names of 1 to {param_name} characters other than `{prompt}` and `{work_dir}`"
+        ),
+        format!("`values` of 1 to {values} entries of 1 to {value} characters"),
+    ];
+    assert_phrase_fixture(&yaml);
+    assert_phrase_fixture(&readme);
+    let mut hits = phrase_hits("README.md", &read(repo_root().join("README.md")), &readme);
+    for label in ["config.example.yaml", "assets/config-template.yaml"] {
+        hits.extend(phrase_hits(label, &read(repo_root().join(label)), &yaml));
+    }
+    report("repo docs that misstate the worker profile limits", &hits);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let name_row = format!("| `name` | string, 1 to {name} characters |");
+    let configuration = [
+        name_row.clone(),
+        format!("at most {profiles}, names used once"),
+        format!(
+            "at most {params}, names of 1 to {param_name} characters other than `{prompt}` and `{work_dir}`"
+        ),
+        format!("list of 1 to {values} strings, each 1 to {value} characters"),
+    ];
+    let label = "Mesh-Configuration.md";
+    let page = wiki_page(&wiki, label);
+    hits.extend(phrase_hits(label, &page, &configuration));
+    hits.extend(phrase_hits(label, &page, &yaml));
+    let label = "Mesh-Workers.md";
+    let workers = [
+        name_row,
+        format!("At most {profiles}, each name used once"),
+        format!("The values a requester may pass; at most {params}"),
+        format!("1 to {values} strings of 1 to {value} characters"),
+        format!("A param name is 1 to {param_name} characters"),
+        format!("`{prompt}` and `{work_dir}` cannot be param names"),
+    ];
+    hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &workers));
+    report("wiki pages that misstate the worker profile limits", &hits);
+}
+
+/// The worker wiki pages quote both grant warnings as `GrantWarning::lines` prints them
+/// for a grant covering an unsandboxed profile.
+#[test]
+fn the_worker_pages_quote_the_grant_warnings_the_code_prints() {
+    let warning = GrantWarning {
+        unsandboxed: vec!["shell".to_string()],
+    };
+    let needles: Vec<String> = warning.lines().into_iter().map(String::from).collect();
+    assert_eq!(needles.len(), 2, "an unsandboxed grant shows two warnings");
+    assert_phrase_fixture(&needles);
+
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for label in ["Mesh-Trust-Model.md", "Mesh-Workers.md", "Mesh-Commands.md"] {
+        hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
+    }
+    report("wiki pages that misquote the grant warnings", &hits);
+}
+
+/// The first word of each row's first cell in the first `Flag` table under `heading`;
+/// `None` when the section or the table is missing.
+fn flag_column(page: &str, heading: &str) -> Option<Vec<String>> {
+    let section = section(page, heading)?;
+    let table = tables(&section)
+        .into_iter()
+        .find(|table| table.header.first().is_some_and(|cell| cell == "Flag"))?;
+    Some(
+        table
+            .rows
+            .iter()
+            .map(|(_, cells)| {
+                let cell = cells.first().and_then(|cell| unbacktick(cell));
+                let flag = cell.and_then(|cell| cell.split_whitespace().next());
+                flag.unwrap_or_default().to_string()
+            })
+            .collect(),
+    )
+}
+
+/// The `.mesh work grant` flag tables on the wiki list exactly the `flags` of the
+/// `work grant` row of `COMMANDS`, in its order.
+#[test]
+fn the_work_grant_flag_tables_list_the_flags_the_verb_reads() {
+    let fixture = "## Other\n\n### `x`\n\n| Flag | Meaning |\n| --- | --- |\n| `--a N` | a |\n| `--b \"text\"` | b |\n\n### `y`\n";
+    assert_eq!(
+        flag_column(fixture, "### `x`"),
+        Some(vec!["--a".to_string(), "--b".to_string()])
+    );
+    assert_eq!(flag_column(fixture, "### `y`"), None);
+
+    let grant = COMMANDS
+        .iter()
+        .find(|row| (row.group, row.verb) == ("work", "grant"))
+        .expect("COMMANDS has a `work grant` row");
+    let Some(wiki) = wiki_dir() else { return };
+    let mut hits = Vec::new();
+    for (label, heading) in [
+        ("Mesh-Commands.md", "### `.mesh work grant`"),
+        ("Mesh-Trust-Model.md", "### Scope and limits"),
+    ] {
+        match flag_column(&wiki_page(&wiki, label), heading) {
+            Some(flags) if flags == grant.flags => {}
+            Some(flags) => hits.push(format!(
+                "{label}: the flag table under `{heading}` lists {flags:?}, COMMANDS has {:?}",
+                grant.flags
+            )),
+            None => hits.push(format!("{label}: no `Flag` table under `{heading}`")),
+        }
+    }
+    report("wiki grant flag tables that differ from COMMANDS", &hits);
 }
 
 #[test]
@@ -7252,7 +7388,14 @@ fn the_messages_the_pages_quote_keep_their_wording() {
     );
     assert_eq!(
         dispositions().map(Disposition::wire_name),
-        ["answered", "escalated", "refused", "budget_exhausted"]
+        [
+            "answered",
+            "escalated",
+            "refused",
+            "budget_exhausted",
+            "accepted",
+            "failed"
+        ]
     );
     assert_eq!(
         [
@@ -13924,4 +14067,57 @@ fn the_workers_page_lists_the_profile_verb_allowlist() {
         Some(_) => Vec::new(),
     };
     report("profile verb lists that differ from PROFILE_VERBS", &hits);
+}
+
+const FAILURE_REASON_LEAD: &str = "A `failed` reply names one reason:";
+
+/// The `Reason` column, in page order, of the first table after `FAILURE_REASON_LEAD`.
+/// `None` when the page has no such lead or the table after it has no `Reason` column.
+fn failure_reason_column(label: &str, page: &str) -> Option<Vec<String>> {
+    let at = page.find(FAILURE_REASON_LEAD)?;
+    let table = markdown_tables(label, &page[at + FAILURE_REASON_LEAD.len()..])
+        .into_iter()
+        .next()?;
+    let (header, rows) = table.split_first()?;
+    let column = header.iter().position(|cell| cell == "Reason")?;
+    Some(rows.iter().map(|row| row[column].clone()).collect())
+}
+
+#[test]
+fn the_workers_page_lists_every_failure_reason() {
+    let fixture = "| Reason | Meaning |\n|---|---|\n| `x` | before the lead |\n\nA `failed` reply names one reason:\n\n| Reason | Meaning |\n|--------|---------|\n| `run_timeout` | Too slow |\n| `error` | Anything else |\n\n| Reason | Meaning |\n|---|---|\n| `later` | a later table |\n";
+    assert_eq!(
+        failure_reason_column("fixture", fixture),
+        Some(vec!["run_timeout".to_string(), "error".to_string()])
+    );
+    assert_eq!(
+        failure_reason_column("fixture", "| Reason |\n|---|\n| `error` |\n"),
+        None
+    );
+    assert_eq!(
+        failure_reason_column(
+            "fixture",
+            "A `failed` reply names one reason:\n\n| Why | Meaning |\n|---|---|\n| `error` | x |\n"
+        ),
+        None
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    let label = "Mesh-Workers.md";
+    let expected: Vec<String> = FailureReason::ALL
+        .map(|reason| reason.as_str().to_string())
+        .to_vec();
+    let hits = match failure_reason_column(label, &wiki_page(&wiki, label)) {
+        None => vec![format!(
+            "{label}: no table with a `Reason` column after {FAILURE_REASON_LEAD:?}"
+        )],
+        Some(found) if found != expected => vec![format!(
+            "{label}: the failure reasons are {found:?}, FailureReason::ALL is {expected:?}"
+        )],
+        Some(_) => Vec::new(),
+    };
+    report(
+        "failure reason lists that differ from FailureReason::ALL",
+        &hits,
+    );
 }

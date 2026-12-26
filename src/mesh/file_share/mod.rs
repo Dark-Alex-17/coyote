@@ -16,10 +16,11 @@ mod serve;
 mod wording;
 
 pub(crate) use client::{
-    FILE_FETCH_REQUEST_TIMEOUT, Fetched, FileShareError, SharesPage, is_cursor_shaped,
+    FILE_FETCH_REQUEST_TIMEOUT, FetchReply, Fetched, FileShareError, InputFetcher, SharesPage,
+    is_cursor_shaped,
 };
 #[cfg(test)]
-pub(crate) use client::{FetchReply, ListedFile, SharedEntry, field, read_fetch_reply, rule_of};
+pub(crate) use client::{ListedFile, SharedEntry, field, read_fetch_reply, rule_of};
 #[cfg(test)]
 pub(crate) use memory::LISTED_PATHS_PER_PEER;
 pub(in crate::mesh) use memory::Recent;

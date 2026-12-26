@@ -27,7 +27,7 @@ use std::path::{Component, Path, PathBuf};
 /// provisioned, which collecting would echo back to the requester as artifacts.
 pub(crate) const RESERVED_DIRS: [&str; 2] = [".coyote-work", "inputs"];
 pub(crate) const RUN_STATE_DIR: &str = RESERVED_DIRS[0];
-const INPUTS_DIR: &str = RESERVED_DIRS[1];
+pub(crate) const INPUTS_DIR: &str = RESERVED_DIRS[1];
 
 /// Directory entries `collect_outputs` looks at before it stops walking.
 const WALK_MAX_ENTRIES: usize = 65_536;

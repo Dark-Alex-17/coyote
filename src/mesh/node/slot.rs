@@ -1,12 +1,15 @@
 use super::*;
+use crate::mesh::file_share::{FetchReply, InputFetcher};
 use crate::mesh::message::{Followup, ReplySender, WorkInbox, WorkRequester};
 use crate::mesh::notify::{
     work_requester_accepted, work_requester_answered, work_requester_failed,
     work_requester_progress, work_requester_refused,
 };
 use crate::mesh::people::WHO_MAX_CHARS;
+use crate::mesh::wire_path::WirePath;
 use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
 use crate::mesh::work::profile::ProfileSet;
+use async_trait::async_trait;
 
 /// Where a slot's human-facing lines go: `current`, which starts as `default`, the
 /// `stderr` sink. `default` is kept so a cleared notifier goes back to the very same
@@ -2362,6 +2365,29 @@ impl ReplySender for MeshSlot {
     }
 }
 
+#[async_trait]
+impl InputFetcher for MeshSlot {
+    async fn fetch(&self, destination: &str, path: &str) -> Result<FetchReply> {
+        let runtime = self.get().context("mesh is off")?;
+        let path = match WirePath::parse(path) {
+            Ok(path) => path,
+            Err(invalid) => {
+                return Ok(FetchReply::InvalidPath {
+                    rule: invalid.rule.to_string(),
+                });
+            }
+        };
+        let route = runtime
+            .resolve_route(destination)
+            .await
+            .context("no route to the requester")?;
+        runtime
+            .fetch_reply(route, &path, None)
+            .await
+            .map_err(|err| anyhow!(err.log_text()))
+    }
+}
+
 impl ShareSource for MeshSlot {
     /// The snapshot's `cwd` is `std::env::current_dir()` at capture (the session's
     /// snapshot publisher), so in production it is absolute or, when that call failed,
@@ -2500,4 +2526,18 @@ impl EnvoySink for FullEnvoy {
     }
 
     fn interrupt(&self) {}
+}
+
+#[cfg(test)]
+mod input_fetcher_tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn an_input_fetch_with_the_mesh_off_is_an_error() {
+        let err = MeshSlot::default()
+            .fetch("cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd", "shared/a.txt")
+            .await
+            .unwrap_err();
+        assert_eq!(err.to_string(), "mesh is off");
+    }
 }

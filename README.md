@@ -416,6 +416,9 @@ were the first message. The record never holds your own transcript, is bounded b
 goes with the identity's trust when you `.mesh access revoke --identity` or `.mesh access block` it (revoking one of its
 destinations leaves it), and `.mesh envoy memory forget <identity|all> [thread]` wipes it at will. See
 [Conversation memory](https://github.com/Dark-Alex-17/coyote/wiki/Mesh#conversation-memory).
+Worker mode (`coyote --worker`) runs the tasks that users you grant work send from their sessions, under the
+profiles you declare in `mesh.worker`; `.mesh work` grants work and `.mesh task` sends tasks. See
+[Mesh Workers](https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Workers).
 
 | Setting                           | Default Value   | Description                                                                                                                                                                  |
 |-----------------------------------|-----------------|------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
@@ -454,14 +457,14 @@ destinations leaves it), and `.mesh envoy memory forget <identity|all> [thread]`
 | `mesh.worker.enabled`             | `false`         | Whether `--worker` may start, running tasks for peers granted work; it refuses to while this is `false`. Every `mesh.worker.*` key is read from the global config only |
 | `mesh.worker.work_root`           | `null`          | Absolute directory where task sessions and artifacts live; `null` puts them under `<cache dir>/mesh/work`                                                                   |
 | `mesh.worker.default_profile`     | `null`          | The profile a task that names none runs; `null` refuses a task naming no profile                                                                                             |
-| `mesh.worker.max_queued_per_identity` | `4`         | Tasks one requester identity may have queued; `0` = unlimited                                                                                                                |
-| `mesh.worker.queue_max`           | `16`            | Tasks queued across all requesters; `0` = unlimited                                                                                                                          |
+| `mesh.worker.max_queued_per_identity` | `4`         | Tasks one requester identity may have queued or running; `0` = unlimited                                                                                                     |
+| `mesh.worker.queue_max`           | `16`            | Tasks queued or running across all requesters; `0` = unlimited                                                                                                               |
 | `mesh.worker.max_tokens_per_day`  | `2000000`       | Model tokens one requester identity may cost per day; `0` = unlimited                                                                                                        |
 | `mesh.worker.max_cost_usd_per_day` | `0.0`          | USD one requester identity may cost per day; `0` = unlimited                                                                                                                 |
 | `mesh.worker.run_timeout_secs`    | `3600`          | Seconds a task's run may take before it is stopped; a profile's own `run_timeout_secs` takes its place; `0` = unlimited                                                      |
 | `mesh.worker.artifact_retention_days` | `7`         | Days a finished task's artifacts stay fetchable                                                                                                                              |
 | `mesh.worker.session_ttl_days`    | `30`            | Days a task session is kept after its last task                                                                                                                              |
-| `mesh.worker.profiles`            | `[]`            | The kinds of task a peer may name, at most 16, each with a `name` of 1 to 32 characters used once, a non-empty `macro`, and optional `params` (at most 8, names of 1 to 32 characters other than `prompt` and `work_dir`; `type` is `str`, `uint` or `bool`; `max_chars`, `values` of 1 to 8 entries of 1 to 32 characters, `pattern` and `path` are for `str` only), `outputs`, `run_timeout_secs`, `sandbox` (default `true`) and `restartable` (default `false`). `sandbox: false` runs the task on the owner's host with every tool confirmation automatic |
+| `mesh.worker.profiles`            | `[]`            | The kinds of task a peer may name, at most 16, each with a `name` of 1 to 32 characters used once, a non-empty `macro`, and optional `params` (at most 8, names of 1 to 32 characters other than `prompt` and `work_dir`; `type` is `str`, `uint` or `bool`; `max_chars`, `values` of 1 to 8 entries of 1 to 32 characters, `pattern` and `path` are for `str` only), `outputs`, `run_timeout_secs`, `sandbox` (default `true`) and `restartable` (default `false`). `sandbox: false` runs the task on the owner's host, as the owner's user, with no sandbox |
 
 ---
 

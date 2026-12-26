@@ -272,6 +272,10 @@ impl<R: BoxRuntime> WorkIntake<R> {
                 let isolation = self.place(&opened.key, kind)?;
                 Ok((opened, isolation))
             });
+        let confined = placed.as_ref().is_ok_and(|(opened, _)| {
+            let area = WorkArea::new(&self.work_root, &envelope.identity, &opened.key);
+            profile.confined_paths(params, &area).is_ok()
+        });
         let mut queue = self.queue();
         let (opened, isolation) = match placed {
             Ok(placed) => placed,
@@ -280,8 +284,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
                 return finish_failed(&mut queue, task, now);
             }
         };
-        let area = WorkArea::new(&self.work_root, &envelope.identity, &opened.key);
-        if profile.confined_paths(params, &area).is_err() {
+        if !confined {
             return finish_with(&mut queue, task, FieldsRefusal::InvalidParams.into(), now);
         }
         let accept = TaskEvent::Accept {
