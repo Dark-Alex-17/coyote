@@ -529,7 +529,10 @@ fn leak_scan_refuses_every_kind_of_planted_leak() {
     ];
     let (state, _) = planted_mesh_state();
     for (dump, finding) in cases {
-        for found in [leak_findings(&dump), leak_findings_with_state(&dump, &state.0)] {
+        for found in [
+            leak_findings(&dump),
+            leak_findings_with_state(&dump, &state.0),
+        ] {
             assert!(
                 found.lines().any(|line| line == finding),
                 "the leak scan let {dump:?} through without {finding:?}; it found: {found:?}"
