@@ -309,6 +309,34 @@ impl CompiledProfile {
         }
     }
 
+    /// Each path param the task passed, by name, as `area` confines it. Intake checks this
+    /// once the session is known and `render` again, since the session dir can change in
+    /// between.
+    pub(crate) fn confined_paths(
+        &self,
+        params: &ValidatedParams,
+        area: &WorkArea,
+    ) -> Result<BTreeMap<String, String>, InvalidParams> {
+        let mut confined = BTreeMap::new();
+        for schema in self.params.iter().filter(|schema| schema.path) {
+            let name = &schema.descriptor.name;
+            if let Some(Value::String(text)) = params.get(name) {
+                let wire = area.confine(text).map_err(|refused| {
+                    debug!(
+                        "Path param `{name}` is outside the work area, refused as {}",
+                        refused.as_str()
+                    );
+                    InvalidParams::Rejected {
+                        param: name.clone(),
+                        fault: ParamFault::OutsideWorkArea,
+                    }
+                })?;
+                confined.insert(name.clone(), wire.as_str().to_string());
+            }
+        }
+        Ok(confined)
+    }
+
     /// The plan for one run. Every path param the task passed is confined first, so one the
     /// work area refuses fails here with no plan. A value fills one command argument or one
     /// span of prompt text and is never parsed again. A command naming a param the task left
@@ -318,20 +346,7 @@ impl CompiledProfile {
         params: &ValidatedParams,
         builtins: &Builtins,
     ) -> Result<RunPlan, InvalidParams> {
-        let mut confined = BTreeMap::new();
-        for schema in self.params.iter().filter(|schema| schema.path) {
-            let name = &schema.descriptor.name;
-            if let Some(Value::String(text)) = params.get(name) {
-                let wire = builtins.area.confine(text).map_err(|_| {
-                    debug!("Path param `{name}` is outside the work area");
-                    InvalidParams::Rejected {
-                        param: name.clone(),
-                        fault: ParamFault::OutsideWorkArea,
-                    }
-                })?;
-                confined.insert(name.clone(), wire.as_str().to_string());
-            }
-        }
+        let confined = self.confined_paths(params, builtins.area)?;
         let text = |slot: &Slot| match slot {
             Slot::Literal(text) => Some(text.clone()),
             Slot::Param(name) if name == PROMPT => Some(builtins.prompt.to_string()),

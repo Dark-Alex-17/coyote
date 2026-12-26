@@ -7,7 +7,7 @@
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
 use super::fetch_inputs::{fetch_inputs, write_inputs};
 use super::publish::{FinishedRun, answered_with_artifacts, capped_answer};
-use super::replies::terminal_reply;
+use super::replies::{started_notice, terminal_reply};
 use super::runs_bridge::{
     self, RunId, RunsPaths, RunsSnapshot, WorkerEnvDirs, WorkerRunChange, WorkerRunEvent,
     WorkerRunSpec,
@@ -20,7 +20,7 @@ use crate::mesh::redact_hashes;
 use crate::mesh::request::short;
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::wire_path::WirePath;
-use crate::mesh::work::area::WorkArea;
+use crate::mesh::work::area::{TaskInputs, WorkArea};
 use crate::mesh::work::artifacts::ArtifactIndex;
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
 use crate::mesh::work::fields::{FailureReason, FieldsRefusal, is_expired};
@@ -37,10 +37,10 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::{debug, warn};
 use rns_transport::hash::AddressHash;
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs;
 use std::future::Future;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tokio::time::MissedTickBehavior;
@@ -81,6 +81,11 @@ pub(crate) enum SchedulerAction {
     Start {
         task: String,
         started_at: u64,
+    },
+    /// Tell the requester its task's run started. It follows the task's `Start`, and is
+    /// sent only when that `Start` took effect.
+    Notify {
+        task: String,
     },
     /// Kill the run, then stop its box. A timeout also moves the task to `Cancelling`.
     Stop {
@@ -125,9 +130,10 @@ pub(crate) fn plan(queue: &QueueSnapshot, runs: &RunsView, now: u64) -> Vec<Sche
             WorkerRunChange::Started => {
                 if matches!(record.state(), TaskState::Submitted { .. }) {
                     actions.push(SchedulerAction::Start {
-                        task,
+                        task: task.clone(),
                         started_at: now,
                     });
+                    actions.push(SchedulerAction::Notify { task });
                 }
             }
             WorkerRunChange::Finished { status, outcome } => {
@@ -408,6 +414,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             let task = match &action {
                 SchedulerAction::Submit { task }
                 | SchedulerAction::Start { task, .. }
+                | SchedulerAction::Notify { task }
                 | SchedulerAction::Stop { task, .. }
                 | SchedulerAction::Settle { task, .. }
                 | SchedulerAction::Finish { task, .. } => task.clone(),
@@ -415,6 +422,10 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             let Some(record) = snapshot.records().iter().find(|record| record.id == task) else {
                 continue;
             };
+            // The replayed event plans the `Start` and its notice again next tick.
+            if matches!(action, SchedulerAction::Notify { .. }) && unapplied.contains(&task) {
+                continue;
+            }
             let from_event = matches!(
                 action,
                 SchedulerAction::Start { .. } | SchedulerAction::Settle { .. }
@@ -455,7 +466,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     /// False when a `Start`, `Settle` or `Finish` did not take effect. A submit or a stop
-    /// that fails is planned again from the queue, so it reports true.
+    /// that fails is planned again from the queue, so it reports true, and so does a
+    /// notice, which is never sent again.
     async fn apply(&mut self, action: SchedulerAction, record: &TaskRecord, now: u64) -> bool {
         match action {
             SchedulerAction::Submit { .. } => {
@@ -470,6 +482,10 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                     warn!("Work task {task} could not be marked running: {err}");
                     return false;
                 }
+                true
+            }
+            SchedulerAction::Notify { .. } => {
+                self.notify_started(record).await;
                 true
             }
             SchedulerAction::Stop { run_id, reason, .. } => {
@@ -586,8 +602,12 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 .map_err(failed)?;
         }
         let workspace = self.ensure_box(&placement).await.map_err(failed)?;
-        stage_parts(&placement.area.inputs_dir(&placement.task), &input.parts).map_err(failed)?;
-        write_inputs(&placement.area, &placement.task, &fetched).map_err(failed)?;
+        let inputs = placement
+            .area
+            .create_inputs_dir(&placement.task)
+            .map_err(failed)?;
+        stage_parts(&inputs, &input.parts).map_err(failed)?;
+        write_inputs(&inputs, &fetched).map_err(failed)?;
         let work_dir = workspace
             .to_str()
             .context("The work session dir is not UTF-8")
@@ -645,6 +665,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 record.id
             );
             self.kill(run).await;
+            self.remove_inputs(&placement);
             return Ok(());
         }
         self.forget_input(&placement.task);
@@ -734,7 +755,8 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     /// False when the queue did not take the outcome. The reason a stopped run ends with
-    /// is kept until it does, so a settle tried again ends the task the same way.
+    /// is kept until it does, so a settle tried again ends the task the same way. The
+    /// inputs staged for its run go with it.
     fn finish(
         &mut self,
         record: &TaskRecord,
@@ -750,6 +772,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         if let Ok(task) = WorkerTaskId::parse(&record.id) {
             self.forget_input(&task);
         }
+        if let Some(placement) = self.placement_of(record) {
+            self.remove_inputs(&placement);
+        }
         true
     }
 
@@ -759,6 +784,46 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 "Work task {} input could not be removed: {err}",
                 task.as_str()
             );
+        }
+    }
+
+    fn remove_inputs(&self, placement: &Placement) {
+        if let Err(err) = placement.area.remove_inputs_dir(&placement.task) {
+            warn!(
+                "Work task {} staged inputs could not be removed: {}",
+                placement.task.as_str(),
+                redact_hashes(&format!("{err:#}"))
+            );
+        }
+    }
+
+    /// Notices are optional, so one that fails is logged and never tried again.
+    async fn notify_started(&self, record: &TaskRecord) {
+        let task = &record.id;
+        let sent = match started_notice(task, &record.thread) {
+            Ok(notice) => self.send(&record.destination, notice).await,
+            Err(err) => Err(err.into()),
+        };
+        if let Err(err) = sent {
+            warn!("Work task {task} started notice was not sent: {err:#}");
+        }
+    }
+
+    /// Sends `peer` within `REPLY_SEND_TIMEOUT`. The error names no peer hash, so it can
+    /// be logged as it is.
+    async fn send(&self, destination: &str, peer: OutboundPeer) -> Result<()> {
+        let replies = Arc::clone(&self.setup.replies);
+        let destination = destination.to_string();
+        let sent = tokio::time::timeout(
+            REPLY_SEND_TIMEOUT,
+            tokio::task::spawn_blocking(move || replies.send(&destination, peer)),
+        )
+        .await;
+        match sent {
+            Ok(Ok(Ok(()))) => Ok(()),
+            Ok(Ok(Err(err))) => Err(anyhow!(redact_hashes(&format!("{err:#}")))),
+            Ok(Err(err)) => Err(anyhow!("the send did not finish: {err}")),
+            Err(_) => Err(anyhow!("it was not sent within {REPLY_SEND_TIMEOUT:?}")),
         }
     }
 
@@ -818,30 +883,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 return;
             }
         };
-        let replies = Arc::clone(&self.setup.replies);
-        let destination = record.destination.clone();
-        let sent = tokio::time::timeout(
-            REPLY_SEND_TIMEOUT,
-            tokio::task::spawn_blocking(move || replies.send(&destination, reply)),
-        )
-        .await;
-        match sent {
-            Ok(Ok(Ok(()))) => {}
-            Ok(Ok(Err(err))) => {
-                warn!(
-                    "Work task {task} reply could not be sent: {}",
-                    redact_hashes(&format!("{err:#}"))
-                );
-                return;
-            }
-            Ok(Err(err)) => {
-                warn!("Work task {task} reply send did not finish: {err}");
-                return;
-            }
-            Err(_) => {
-                warn!("Work task {task} reply was not sent within {REPLY_SEND_TIMEOUT:?}");
-                return;
-            }
+        if let Err(err) = self.send(&record.destination, reply).await {
+            warn!("Work task {task} reply could not be sent: {err:#}");
+            return;
         }
         self.answers.remove(task);
         if let Err(err) = self.queue.transition(task, TaskEvent::MarkSent, now) {
@@ -1002,20 +1046,11 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 /// A task that cannot start, the outcome it ends with and why.
 struct Ended(TerminalOutcome, anyhow::Error);
 
-/// Writes each part into `dir` as its own new file: text as `NN.txt`, data as `NN.json`
-/// and a staged file as `NN-<name>`, `NN` its place in the task. A name that is not one
-/// path segment, and a file the node never staged, are left out.
-/// Whatever `dir` held from an earlier attempt that never reached Submit is cleared first,
-/// without following links.
-fn stage_parts(dir: &Path, parts: &[Part]) -> Result<()> {
-    match fs::symlink_metadata(dir) {
-        Ok(meta) if meta.is_dir() => fs::remove_dir_all(dir),
-        Ok(_) => fs::remove_file(dir),
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(err) => Err(err),
-    }
-    .with_context(|| format!("Failed to clear '{}'", dir.display()))?;
-    create_private_dir_all(dir).with_context(|| format!("Failed to create '{}'", dir.display()))?;
+/// Writes each part into `inputs`, which `WorkArea::create_inputs_dir` just made, as its
+/// own new file: text as `NN.txt`, data as `NN.json` and a staged file as `NN-<name>`,
+/// `NN` its place in the task. A name that is not one path segment, and a file the node
+/// never staged, are left out.
+fn stage_parts(inputs: &TaskInputs, parts: &[Part]) -> Result<()> {
     for (n, part) in parts.iter().enumerate() {
         let (name, mut source): (String, Box<dyn io::Read>) = match part {
             Part::Text { text } => (format!("{n:02}.txt"), Box::new(text.as_bytes())),
@@ -1045,14 +1080,11 @@ fn stage_parts(dir: &Path, parts: &[Part]) -> Result<()> {
             );
             continue;
         }
-        let path = dir.join(&name);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&path)
-            .with_context(|| format!("Failed to create '{}'", path.display()))?;
+        let mut file = inputs
+            .create_file(&name)
+            .with_context(|| format!("Failed to create staged part {n}"))?;
         io::copy(&mut source, &mut file)
-            .with_context(|| format!("Failed to write '{}'", path.display()))?;
+            .with_context(|| format!("Failed to write staged part {n}"))?;
     }
     Ok(())
 }
@@ -1081,7 +1113,7 @@ mod tests {
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
     use crate::mesh::file_share::FetchReply;
     use crate::mesh::hex_lower;
-    use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, RawPart};
+    use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, PeerKind, RawPart};
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
@@ -1096,6 +1128,7 @@ mod tests {
     use serde_json::{Map, Value, json};
     use serial_test::serial;
     use sha2::{Digest, Sha256};
+    use std::path::Path;
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -1515,17 +1548,30 @@ mod tests {
     }
 
     #[test]
-    fn plan_marks_a_submitted_task_running_when_its_run_starts() {
+    fn plan_marks_a_submitted_task_running_and_notifies_once_when_its_run_starts() {
         let mut runs = view(BudgetOverrides::default());
         runs.events = vec![event(7, "t1", WorkerRunChange::Started)];
         assert_eq!(
             planned(vec![submitted("t1", "th1", 7)], &runs, NOW + 5),
-            [SchedulerAction::Start {
-                task: "t1".to_string(),
-                started_at: NOW + 5,
-            }]
+            [
+                SchedulerAction::Start {
+                    task: "t1".to_string(),
+                    started_at: NOW + 5,
+                },
+                SchedulerAction::Notify {
+                    task: "t1".to_string(),
+                }
+            ]
         );
         assert!(planned(vec![running("t1", "th1", 7, NOW)], &runs, NOW + 5).is_empty());
+        assert!(
+            planned(
+                vec![submitted("t1", "th1", 7)],
+                &view(BudgetOverrides::default()),
+                NOW + 6
+            )
+            .is_empty()
+        );
     }
 
     #[test]
@@ -1748,12 +1794,24 @@ mod tests {
             self.boxes.runtime().take_calls()
         }
 
+        /// Every reply sent so far, notices left out.
         fn replies(&self) -> Vec<OutboundPeer> {
+            self.sent_of(PeerKind::Reply)
+        }
+
+        fn notices(&self) -> Vec<OutboundPeer> {
+            self.sent_of(PeerKind::Message)
+        }
+
+        fn sent_of(&self, kind: PeerKind) -> Vec<OutboundPeer> {
             let sent = self.sender.sent.lock().unwrap();
             for (destination, _) in sent.iter() {
                 assert_eq!(destination, &self.fixture.requester.destination);
             }
-            sent.iter().map(|(_, reply)| reply.clone()).collect()
+            sent.iter()
+                .map(|(_, peer)| peer.clone())
+                .filter(|peer| peer.kind == kind)
+                .collect()
         }
 
         async fn runs(&self) -> RunsSnapshot {
@@ -2078,7 +2136,7 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn a_resubmit_replaces_the_inputs_an_earlier_attempt_staged() {
+    async fn a_task_whose_inputs_dir_already_exists_ends_failed_and_the_dir_is_removed() {
         let driver = Driver::new("scheduler-restage").await;
         driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
         driver.save_input(
@@ -2092,22 +2150,64 @@ mod tests {
         let inputs = placement.area.inputs_dir(&placement.task);
         fs::create_dir_all(&inputs).unwrap();
         fs::write(inputs.join("00.txt"), "stale").unwrap();
-        fs::write(inputs.join("01-old.txt"), "stale").unwrap();
 
         scheduler.tick(WORK_NOW).await.unwrap();
 
-        let record = driver.record("t1");
-        assert!(
-            matches!(record.state(), TaskState::Submitted { .. }),
-            "{:?}",
-            record.state()
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Error.into(), "")]
         );
-        let staged: Vec<String> = fs::read_dir(&inputs)
-            .unwrap()
-            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
-            .collect();
-        assert_eq!(staged, ["00.txt"]);
-        assert_eq!(fs::read_to_string(inputs.join("00.txt")).unwrap(), "notes");
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(!inputs.exists());
+        assert!(driver.notices().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_symlinked_inputs_dir_or_task_dir_ends_the_task_failed_with_nothing_written_through_it()
+     {
+        use std::os::unix::fs::symlink;
+
+        for task_link in [false, true] {
+            let driver = Driver::new("scheduler-inputs-symlink").await;
+            driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+            driver.save_input(
+                "t1",
+                vec![Part::Text {
+                    text: "notes".to_string(),
+                }],
+            );
+            let mut scheduler = driver.scheduler();
+            let record = driver.record("t1");
+            let session = driver.session_dir(&scheduler, &record);
+            let outside = driver.fixture.tmp.path.join("outside");
+            fs::create_dir_all(&outside).unwrap();
+            if task_link {
+                fs::create_dir(session.join("inputs")).unwrap();
+                symlink(&outside, session.join("inputs").join("t1")).unwrap();
+            } else {
+                symlink(&outside, session.join("inputs")).unwrap();
+            }
+
+            scheduler.tick(WORK_NOW).await.unwrap();
+
+            assert_eq!(
+                driver.replies(),
+                [closing("t1", FailureReason::Error.into(), "")],
+                "task link: {task_link}"
+            );
+            assert!(driver.runs().await.runs.is_empty());
+            assert_eq!(
+                fs::read_dir(&outside).unwrap().count(),
+                0,
+                "task link: {task_link}"
+            );
+            assert!(outside.is_dir());
+            if task_link {
+                assert!(fs::symlink_metadata(session.join("inputs").join("t1")).is_err());
+            }
+        }
     }
 
     #[tokio::test]
@@ -2385,6 +2485,77 @@ mod tests {
             [closing("t1", FailureReason::RunTimeout.into(), "")]
         );
         assert!(driver.calls().is_empty());
+    }
+
+    /// `t1` submitted as run 1 and that run started, on a scheduler that has already
+    /// seen the runs queue without it.
+    #[cfg(unix)]
+    async fn started_run(driver: &Driver, command: &str) -> (Scheduler<Fake>, TaskRecord) {
+        let mut scheduler = driver.scheduler();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        let record = advanced(
+            driver.accepted("t1", HOST_PROFILE),
+            vec![TaskEvent::Submit { run_id: 1 }],
+        );
+        driver.seed(vec![record.clone()]);
+        let session = driver.session_dir(&scheduler, &record);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(driver.paths(), RunId(1), "t1", &identity, &session, command).await;
+        (scheduler, record)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_started_run_sends_one_started_notice_and_none_while_its_start_is_unrecorded() {
+        let driver = Driver::new("scheduler-started-notice").await;
+        let (mut scheduler, _) = started_run(&driver, "sleep 30").await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        // A directory where the queue lock file was fails every queue write, root or not.
+        let lock = crate::mesh::work::queue::work_queue_dir(&driver.fixture.cache_dir())
+            .join("queue.lock");
+        fs::remove_file(&lock).unwrap();
+        fs::create_dir(&lock).unwrap();
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Submitted { .. }
+        ));
+        assert!(driver.notices().is_empty());
+
+        fs::remove_dir(&lock).unwrap();
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Running { .. }
+        ));
+        assert_eq!(driver.notices(), [started_notice("t1", "th-t1").unwrap()]);
+        assert!(driver.replies().is_empty());
+        runs_bridge::kill(driver.paths(), RunId(1)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn the_inputs_staged_for_a_run_are_removed_when_its_task_ends() {
+        let driver = Driver::new("scheduler-inputs-removed").await;
+        let (mut scheduler, record) = started_run(&driver, "true").await;
+        let placement = driver.placement(&scheduler, &record);
+        let inputs = placement.area.inputs_dir(&placement.task);
+        fs::create_dir_all(&inputs).unwrap();
+        fs::write(inputs.join("00.txt"), "notes").unwrap();
+        wait_for(driver.paths(), RunId(1), RunStatus::Success).await;
+
+        scheduler.tick(WORK_NOW + 5).await.unwrap();
+
+        assert!(is_tombstone(&driver.record("t1")));
+        assert!(!inputs.exists());
+        assert!(placement.area.session_dir().join("inputs").is_dir());
+        assert_eq!(driver.notices(), [started_notice("t1", "th-t1").unwrap()]);
     }
 
     #[cfg(unix)]
@@ -2873,6 +3044,48 @@ mod tests {
         );
         assert!(driver.runs().await.runs.is_empty());
         assert_eq!(driver.input("t1"), None);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_symlink_planted_after_intake_under_a_path_param_is_refused_invalid_params_at_render()
+    {
+        let driver = Driver::with("scheduler-path-param-symlink", |worker| {
+            let coding = worker
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.name == BOXED_PROFILE)
+                .unwrap();
+            coding.params.get_mut("repo").unwrap().path = true;
+        })
+        .await;
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        let params = json!({"repo": "escape/x"}).as_object().unwrap().clone();
+        TaskInput {
+            content: "Fix the failing build".to_string(),
+            params,
+            parts: Vec::new(),
+        }
+        .save(&driver.fixture.cache_dir(), &task_id("t1"))
+        .unwrap();
+        let mut scheduler = driver.scheduler();
+        let record = driver.record("t1");
+        let session = driver.session_dir(&scheduler, &record);
+        let outside = driver.fixture.tmp.path.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, session.join("escape")).unwrap();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FieldsRefusal::InvalidParams.into(), "")]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+        let placement = driver.placement(&scheduler, &record);
+        assert!(!placement.area.inputs_dir(&placement.task).exists());
+        assert_eq!(fs::read_dir(&outside).unwrap().count(), 0);
     }
 
     #[tokio::test]

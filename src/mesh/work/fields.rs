@@ -223,10 +223,6 @@ impl ProgressFields {
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller until the worker reports progress")
-    )]
     pub(crate) fn to_fields(self) -> Fields {
         let mut work = Map::new();
         if let Some(percent) = self.percent {

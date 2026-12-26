@@ -3,6 +3,8 @@ mod clipboard;
 mod command;
 mod crypto;
 mod cursor_sync;
+#[cfg(unix)]
+pub(crate) mod dir_fd;
 pub(crate) mod fs;
 mod glob;
 mod html_to_md;
