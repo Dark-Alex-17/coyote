@@ -905,7 +905,7 @@ mod tests {
         for refused in [
             ".mesh envoy dismiss q-3",
             ".mesh envoy answer",
-            ".mesh envoy answers q-3",
+            ".mesh envoy questions",
             ".mesh messaging send q-3 \"\"",
             "hello",
         ] {
