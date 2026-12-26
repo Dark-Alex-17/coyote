@@ -888,6 +888,12 @@ fn added_names(blocks: &[Block]) -> impl Iterator<Item = &str> {
         .filter_map(|block| block.name.strip_prefix(NAME_PREFIX))
 }
 
+/// The name of the block Coyote adds for `name`, `Coyote: <name>`, which rnsd reports as
+/// the interface's `short_name`.
+pub(crate) fn block_name(name: &str) -> Result<String> {
+    Ok(format!("{NAME_PREFIX}{}", clean_name(name)?))
+}
+
 /// `name` without `[` and `]` and trimmed, refused when nothing is left or it holds text
 /// Coyote cannot write.
 fn clean_name(name: &str) -> Result<String> {
@@ -1717,6 +1723,16 @@ mod tests {
         for name in ["[Lan]", " Lan ", "[[Lan]]"] {
             assert_eq!(edited("", &[add(name)]), format!("[interfaces]\n{LAN}"));
         }
+    }
+
+    #[test]
+    fn the_block_name_is_the_prefixed_cleaned_name_and_refuses_what_a_block_cannot_hold() {
+        for name in ["[Lan]", " Lan ", "[[Lan]]"] {
+            assert_eq!(block_name(name).unwrap(), "Coyote: Lan");
+        }
+        assert_eq!(block_name("a/b").unwrap(), "Coyote: a/b");
+        assert!(block_name("[]").is_err());
+        assert!(block_name("a#b").is_err());
     }
 
     #[test]

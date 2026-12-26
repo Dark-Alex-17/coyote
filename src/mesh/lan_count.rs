@@ -250,11 +250,13 @@ fn resolve_target(
     Ok((rpc_endpoint(abstract_sockets, &settings, instance), key))
 }
 
-/// The interface name (`Type[name]`), kind, host count and whether it is up, of one entry
-/// of rnsd's stats, and whether a parent interface spawned it.
+/// The interface name (`Type[name]`), its config name, kind, host count and whether it is
+/// up, of one entry of rnsd's stats, and whether a parent interface spawned it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct InterfaceHosts {
     pub name: String,
+    /// The name the interface's block has in rnsd's config, such as `Coyote: Hub`.
+    pub short_name: String,
     pub kind: String,
     pub hosts: Option<u64>,
     pub online: bool,
@@ -308,6 +310,7 @@ impl LanStatsSource for SharedInstanceRpc {
             .map(|stat| InterfaceHosts {
                 spawned: has_parent_interface(&stat.raw),
                 name: stat.name,
+                short_name: stat.short_name,
                 kind: stat.kind,
                 hosts: stat.peers,
                 online: stat.online,
@@ -704,6 +707,7 @@ mod tests {
     fn entry(kind: &str, hosts: Option<u64>) -> InterfaceHosts {
         InterfaceHosts {
             name: format!("{kind}[test]"),
+            short_name: "test".to_string(),
             kind: kind.to_string(),
             hosts,
             online: true,

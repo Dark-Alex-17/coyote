@@ -11,6 +11,11 @@ mod messaging;
 mod output;
 mod overview;
 mod people;
+#[cfg_attr(
+    not(test),
+    expect(dead_code, reason = "the network find verb is the first caller")
+)]
+mod service_restart;
 mod setup;
 
 pub(crate) use access::*;
