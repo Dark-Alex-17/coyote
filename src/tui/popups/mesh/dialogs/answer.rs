@@ -66,7 +66,7 @@ const TO: &str = "To";
 const ANSWERING: &str = "Answering";
 const YOUR_ANSWER: &str = "Your answer";
 const MARKDOWN: &str = "Markdown";
-/// The one field of the record that carries the write box's question.
+/// The write box's hidden field holding the id of the question it answers.
 const QUESTION: &str = "Question";
 /// The choice's note on a question no composer line can name.
 const NOT_PLAIN: &str = "No command line can name this question's id; answer or dismiss it here";
