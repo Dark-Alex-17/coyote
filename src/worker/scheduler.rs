@@ -5,6 +5,7 @@
 //! owes, whoever finished the task.
 
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
+use super::fetch_inputs::{fetch_inputs, write_inputs};
 use super::publish::{FinishedRun, answered_with_artifacts, capped_answer};
 use super::replies::terminal_reply;
 use super::runs_bridge::{
@@ -12,6 +13,7 @@ use super::runs_bridge::{
     WorkerRunSpec,
 };
 use crate::config::mesh_config::{MeshFetch, WorkerConfig};
+use crate::mesh::file_share::InputFetcher;
 use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{OutboundPeer, Part, ReplySender};
 use crate::mesh::redact_hashes;
@@ -312,6 +314,8 @@ pub(crate) struct SchedulerSetup<R: BoxRuntime = SbxRuntime> {
     pub(crate) profiles: ProfileSet,
     pub(crate) boxes: Arc<Boxes<R>>,
     pub(crate) replies: Arc<dyn ReplySender>,
+    /// Fetches the input files a task names by reference from its requester.
+    pub(crate) inputs: Arc<dyn InputFetcher>,
     /// Where a finished run's outputs are recorded and granted to its requester.
     pub(crate) index: Arc<ArtifactIndex>,
     pub(crate) grants: Arc<GrantStore>,
@@ -560,6 +564,21 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 anyhow!("its params no longer pass its profile"),
             )
         })?;
+        let fetch_started = tokio::time::Instant::now();
+        let fetched = fetch_inputs(
+            self.setup.inputs.as_ref(),
+            &record.destination,
+            &input.parts,
+        )
+        .await
+        .map_err(failed)?;
+        let now_after_fetch = now.saturating_add(fetch_started.elapsed().as_secs());
+        if is_expired(record.expires_at_secs, now_after_fetch) {
+            return Err(Ended(
+                FailureReason::Expired.into(),
+                anyhow!("it expired while its input files were fetched"),
+            ));
+        }
         let state_dir = placement.key.state_dir(&self.setup.cache_dir);
         for dir in [placement.area.session_dir(), state_dir.as_path()] {
             create_private_dir_all(dir)
@@ -568,6 +587,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
         let workspace = self.ensure_box(&placement).await.map_err(failed)?;
         stage_parts(&placement.area.inputs_dir(&placement.task), &input.parts).map_err(failed)?;
+        write_inputs(&placement.area.inputs_dir(&placement.task), &fetched).map_err(failed)?;
         let work_dir = workspace
             .to_str()
             .context("The work session dir is not UTF-8")
@@ -1052,12 +1072,15 @@ fn unix_now() -> u64 {
 #[cfg(test)]
 mod tests {
     use super::super::boxes::fake::{Call, Fake};
+    use super::super::fetch_inputs::fake::FakeFetcher;
     use super::runs_bridge::RunStatus;
     use super::runs_bridge::test_support::{TestDaemon, pause_group, read_plan};
     #[cfg(unix)]
     use super::runs_bridge::test_support::{start_tagged, wait_for};
     use super::*;
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
+    use crate::mesh::file_share::FetchReply;
+    use crate::mesh::hex_lower;
     use crate::mesh::message::{PEER_CONTENT_MAX_CHARS, RawPart};
     use crate::mesh::test_support::work::{
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
@@ -1072,6 +1095,7 @@ mod tests {
     use crate::worker_run::protocol::{PROTOCOL_VERSION, Step, outcome_rel_path};
     use serde_json::{Map, Value, json};
     use serial_test::serial;
+    use sha2::{Digest, Sha256};
     use std::sync::Mutex;
     use std::time::Instant;
 
@@ -1557,13 +1581,15 @@ mod tests {
         }
     }
 
-    /// A worker with its runs daemon, a recording box runtime and a recording sender.
+    /// A worker with its runs daemon, a recording box runtime, a recording sender and a
+    /// scripted fetcher.
     struct Driver {
         _config: TestConfigDirGuard,
         fixture: WorkerFixture,
         daemon: TestDaemon,
         boxes: Arc<Boxes<Fake>>,
         sender: Arc<RecordingSender>,
+        fetcher: Arc<FakeFetcher>,
         grants: Arc<GrantStore>,
     }
 
@@ -1582,6 +1608,7 @@ mod tests {
                 daemon: runs_bridge::test_daemon().await,
                 boxes: Arc::new(Boxes::with_runtime(Fake::default())),
                 sender: Arc::default(),
+                fetcher: Arc::default(),
             }
         }
 
@@ -1599,6 +1626,7 @@ mod tests {
                 profiles: self.fixture.profiles(),
                 boxes: Arc::clone(&self.boxes),
                 replies: Arc::clone(&self.sender) as Arc<dyn ReplySender>,
+                inputs: Arc::clone(&self.fetcher) as Arc<dyn InputFetcher>,
                 grants: Arc::clone(&self.grants),
                 worker: self.fixture.config().clone(),
                 fetch: MeshFetch::default(),
@@ -1737,6 +1765,29 @@ mod tests {
         WorkerTaskId::parse(id).unwrap()
     }
 
+    /// A file part the requester shares at `path` rather than sending inline.
+    fn reference_part(name: &str, path: &str, bytes: &[u8]) -> Part {
+        Part::File {
+            name: name.to_string(),
+            size: bytes.len() as u64,
+            sha256: hex_lower(&Sha256::digest(bytes)),
+            staged: None,
+            reference: Some(path.to_string()),
+        }
+    }
+
+    /// The names in `dir`, sorted; none when it does not exist.
+    fn names_in(dir: &Path) -> Vec<String> {
+        let Ok(entries) = fs::read_dir(dir) else {
+            return Vec::new();
+        };
+        let mut names: Vec<String> = entries
+            .map(|entry| entry.unwrap().file_name().into_string().unwrap())
+            .collect();
+        names.sort();
+        names
+    }
+
     fn closing(id: &str, outcome: TerminalOutcome, answer: &str) -> OutboundPeer {
         terminal_reply(id, &format!("th-{id}"), &outcome, answer).unwrap()
     }
@@ -1810,9 +1861,11 @@ mod tests {
                 },
                 file("log.txt", Some(staged.clone())),
                 file("../escape", Some(staged)),
-                file("remote.bin", None),
+                file("unstaged.bin", None),
+                reference_part("remote.bin", "shared/remote.bin", b"remote"),
             ],
         );
+        driver.fetcher.serve("shared/remote.bin", b"remote");
         let mut scheduler = driver.scheduler();
 
         scheduler.tick(WORK_NOW).await.unwrap();
@@ -1837,7 +1890,7 @@ mod tests {
             .map(|entry| entry.unwrap().file_name().into_string().unwrap())
             .collect();
         staged.sort();
-        assert_eq!(staged, ["00.txt", "01.json", "02-log.txt"]);
+        assert_eq!(staged, ["00.txt", "01.json", "02-log.txt", "05-remote.bin"]);
         assert_eq!(fs::read_to_string(inputs.join("00.txt")).unwrap(), "notes");
         let data: Value =
             serde_json::from_slice(&fs::read(inputs.join("01.json")).unwrap()).unwrap();
@@ -1846,12 +1899,155 @@ mod tests {
             fs::read_to_string(inputs.join("02-log.txt")).unwrap(),
             "log"
         );
+        assert_eq!(fs::read(inputs.join("05-remote.bin")).unwrap(), b"remote");
+        assert_eq!(
+            driver.fetcher.calls(),
+            [(
+                driver.fixture.requester.destination.clone(),
+                "shared/remote.bin".to_string()
+            )]
+        );
         let calls = driver.calls();
         assert!(
             matches!(calls.as_slice(), [Call::Prepare(..), Call::Probe(..)]),
             "{calls:?}"
         );
         assert!(driver.replies().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_reference_input_is_fetched_into_the_inputs_dir_before_its_run_is_queued() {
+        let driver = Driver::new("scheduler-fetch-input").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input(
+            "t1",
+            vec![reference_part("data.csv", "shared/data.csv", b"a,b\n1,2\n")],
+        );
+        driver.fetcher.serve("shared/data.csv", b"a,b\n1,2\n");
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+
+        let record = driver.record("t1");
+        let TaskState::Submitted { run_id } = *record.state() else {
+            panic!("not submitted: {:?}", record.state());
+        };
+        let runs = driver.runs().await;
+        assert!(runs.runs.iter().any(|run| run.id == RunId(run_id)));
+        let placement = driver.placement(&scheduler, &record);
+        let inputs = placement.area.inputs_dir(&placement.task);
+        assert_eq!(names_in(&inputs), ["00-data.csv"]);
+        assert_eq!(fs::read(inputs.join("00-data.csv")).unwrap(), b"a,b\n1,2\n");
+        assert!(driver.replies().is_empty());
+    }
+
+    /// Runs `t1`, whose one input is the reference `shared/in.txt` holding `in`, with the
+    /// fetcher scripted by `script`, and checks it ends failed with `error`, answered once,
+    /// with no run and nothing in its inputs dir.
+    async fn assert_fetch_fails(tag: &str, script: impl FnOnce(&FakeFetcher)) {
+        let driver = Driver::new(tag).await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
+        script(&driver.fetcher);
+        let mut scheduler = driver.scheduler();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Error.into(), "")],
+            "{tag}"
+        );
+        assert!(driver.runs().await.runs.is_empty(), "{tag}");
+        let placement = driver.placement(&scheduler, &driver.record("t1"));
+        assert!(
+            names_in(&placement.area.inputs_dir(&placement.task)).is_empty(),
+            "{tag}"
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_unreachable_requester_fails_the_task_with_no_run() {
+        assert_fetch_fails("scheduler-fetch-unreachable", |_| {}).await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_input_the_requester_does_not_share_fails_the_task_with_no_run() {
+        assert_fetch_fails("scheduler-fetch-not-shared", |fetcher| {
+            fetcher.answer("shared/in.txt", Ok(FetchReply::NotShared));
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_input_whose_hash_does_not_match_fails_the_task_and_is_not_kept() {
+        assert_fetch_fails("scheduler-fetch-hash", |fetcher| {
+            fetcher.serve("shared/in.txt", b"IN");
+        })
+        .await;
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn every_other_failed_fetch_fails_the_task_with_no_run() {
+        let answers: [(&str, Result<FetchReply, String>); 6] = [
+            ("refused", Err("refused".to_string())),
+            ("mesh-off", Err("mesh is off".to_string())),
+            ("too-large", Ok(FetchReply::TooLarge { limit: 1 })),
+            (
+                "invalid-path",
+                Ok(FetchReply::InvalidPath {
+                    rule: "dot_segment".to_string(),
+                }),
+            ),
+            (
+                "not-modified",
+                Ok(FetchReply::NotModified {
+                    sha256: Sha256::digest(b"in").into(),
+                }),
+            ),
+            (
+                "size",
+                Ok(FetchReply::Ok {
+                    bytes: b"in\n".to_vec(),
+                    size: 3,
+                    sha256: Sha256::digest(b"in\n").into(),
+                }),
+            ),
+        ];
+        for (case, answer) in answers {
+            assert_fetch_fails(&format!("scheduler-fetch-{case}"), |fetcher| {
+                fetcher.answer("shared/in.txt", answer);
+            })
+            .await;
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_task_that_expires_while_its_inputs_are_fetched_is_answered_expired_with_no_run() {
+        let driver = Driver::new("scheduler-fetch-expired").await;
+        let mut record = driver.task(&driver.fixture.requester, "t1", BOXED_PROFILE);
+        record.expires_at_secs = Some(WORK_NOW + 5);
+        driver.seed(vec![advanced(record, vec![accept()])]);
+        driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
+        driver.fetcher.serve("shared/in.txt", b"in");
+        *driver.fetcher.delay.lock().unwrap() = Some(Duration::from_secs(10));
+
+        driver.scheduler().tick(WORK_NOW).await.unwrap();
+
+        assert_eq!(driver.fetcher.calls().len(), 1);
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Expired.into(), "")]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(driver.calls().is_empty());
     }
 
     #[tokio::test]
