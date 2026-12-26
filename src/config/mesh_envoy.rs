@@ -1493,9 +1493,10 @@ impl EnvoyRunner {
     ///
     /// What the node itself said to the peer, sent or not, joins what the envoy remembers
     /// of the thread when `memory` is on: the answer, the decline, the escalation message, the
-    /// refusal line or the human's held answer. A run that timed out, was interrupted,
-    /// found the envoy unavailable or failed said nothing of its own and adds nothing, and
-    /// neither does a withheld reply or the interim escalated notice. Nor does a provider
+    /// refusal line or the human's held answer, marked as the closer's even when its close
+    /// then fails. A run that timed out, was interrupted, found the envoy unavailable or
+    /// failed said nothing of its own and adds nothing, and neither does a withheld reply
+    /// or the interim escalated notice. Nor does a provider
     /// refusal, even one that came with the reply's text or after the human's held answer
     /// was taken (the peer is still sent that reply): remembering the peer's turn would
     /// replay the text the provider refused on every later message in the thread.
@@ -1522,6 +1523,9 @@ impl EnvoyRunner {
             )
         });
         let human_answer = answers.and_then(|text| display_text(&text, PEER_CONTENT_MAX_CHARS));
+        // Read before the close below consumes `handed`, so a close that fails still leaves
+        // the held answer marked with whoever took it.
+        let human_closer = handed.as_ref().map(ClosedQuestion::by);
         // The filed question is settled only by the envoy's own last word on an
         // escalated run or by the human's; an escalation or a failure leaves it open.
         let settles_question =
@@ -1560,7 +1564,7 @@ impl EnvoyRunner {
                     .is_none_or(|runtime| runtime.trust().knows_identity(&message.source_identity));
                 if still_known {
                     let spoken = human_answer.clone().unwrap_or_else(|| reply_text.clone());
-                    let answered_by = human_answer.as_ref().and(closed.as_ref()).map(|c| c.by());
+                    let answered_by = human_answer.as_ref().and(human_closer);
                     remember_exchange(&memory, &message, card, spoken, answered_by);
                 } else {
                     debug!(
@@ -14327,6 +14331,69 @@ mod tests {
         let turns = turns_of(&store, &PEER_IDENTITY, "q-held");
         assert_eq!(turns.len(), 2, "{turns:?}");
         assert_eq!(turns[0].role, EnvoyRole::User);
+        assert_eq!(turns[1].role, EnvoyRole::Assistant);
+        assert_eq!(turns[1].text, "yes, merge");
+        assert_eq!(turns[1].answered_by, Some(AnsweredBy::Owner));
+        source.remove_dir();
+    }
+
+    /// The owner's held answer is remembered as the owner's even when the close under
+    /// the reply fails and the reply goes unsent, so a later resume does not let the
+    /// brief override it.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_held_answer_whose_close_failed_is_still_remembered_as_the_owners() {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-held-close-failed");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-memory-held-close-failed");
+        let app = app_holding_for(30);
+        let store = memory_for(&app, &tmp);
+        let inbound = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&inbound));
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            drive_of({
+                let inbound = Arc::clone(&inbound);
+                move |ctx, _, _| {
+                    let inbound = Arc::clone(&inbound);
+                    async move {
+                        let mut ctx = ctx;
+                        handle_user_tool(
+                            &mut ctx,
+                            "user__input",
+                            &json!({"question": "Should we merge?"}),
+                        )
+                        .await?;
+                        std::fs::write(inbound.path(), "not a record\n").unwrap();
+                        anyhow::bail!("lost the thread after the answer")
+                    }
+                }
+            }),
+        );
+        assert!(
+            runner
+                .accept(threaded_job(
+                    &PEER_IDENTITY,
+                    "q-held",
+                    "t-9",
+                    "merge the branch"
+                ))
+                .is_ok()
+        );
+        wait_until("the question to reach the human", || {
+            idle.has("asks: Should we merge?")
+        })
+        .await;
+        assert!(hand_answer(&runner, "q-held", "yes, merge"));
+        wait_until("the unsent reply to be reported", || {
+            idle.has("could not be sent")
+        })
+        .await;
+        runner.stop().await;
+
+        let turns = turns_of(&store, &PEER_IDENTITY, "q-held");
+        assert_eq!(turns.len(), 2, "{turns:?}");
         assert_eq!(turns[1].role, EnvoyRole::Assistant);
         assert_eq!(turns[1].text, "yes, merge");
         assert_eq!(turns[1].answered_by, Some(AnsweredBy::Owner));
