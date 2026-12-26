@@ -332,6 +332,7 @@ const MESH_NOW: &[(&str, &str)] = &[
     ("invite", "create"),
     ("invite", "list"),
     ("invite", "cancel"),
+    ("invite", "accept"),
     ("messaging", "send"),
     ("messaging", "broadcast"),
     ("messaging", "inbox"),

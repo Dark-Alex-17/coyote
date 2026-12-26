@@ -54,7 +54,7 @@ use crate::mesh::knock::{
 };
 use crate::mesh::knocks::{KNOCK_INTRO_MAX_CHARS, KnockRecord};
 use crate::mesh::message::{
-    BroadcastOutcome, Disposition, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
+    BroadcastOutcome, Disposition, FirstContactMiss, HELD_FOR_DEPARTED, HELD_FOR_DEPARTED_END,
     HELD_REPLY_FOR_DEPARTED, OutboundPeer, PEER_CONTENT_MAX_CHARS, PEER_ID_MAX_CHARS, Part,
     PartLimits, PeerKind, PeerMessage, PeerVia, RawPart, RecipientOutcome, Route, SendError,
     SendOutcome, held_sentence, is_wire_id, left_mesh_hint, own_session_refusal, unreachable_head,
@@ -164,6 +164,7 @@ enum Verb {
     InviteCreate,
     InviteList,
     InviteCancel,
+    InviteAccept,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -202,7 +203,7 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
     },
     GroupSpec {
         name: "invite",
-        summary: "Make invite codes for people you want to trust, and see or cancel the open ones",
+        summary: "Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
         default: Some("create"),
     },
     GroupSpec {
@@ -490,6 +491,18 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Cancel an open invite so its code stops working",
         note: Some(
             "Pass the code you sent. An invite whose code you no longer have simply expires.",
+        ),
+    },
+    VerbSpec {
+        group: "invite",
+        verb: "accept",
+        id: Verb::InviteAccept,
+        usage: ".mesh invite accept <reply-code>",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Accept the code someone sent back for your invite, trusting the session that answered",
+        note: Some(
+            "The invite decides the trust: the one session that answered, or every session of its user for an invite made with `--user`. It uses up one use of the invite, and both sessions must be on the mesh.",
         ),
     },
     VerbSpec {
@@ -878,6 +891,7 @@ async fn run_verb(
         Verb::InviteCreate => invite_create(ctx, rest),
         Verb::InviteList => invite_list(ctx, rest),
         Verb::InviteCancel => invite_cancel(ctx, rest),
+        Verb::InviteAccept => invite_accept(ctx, &abort_signal, rest).await,
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -1665,8 +1679,21 @@ async fn heard_or_asked(
     tail: &str,
     abort_signal: &AbortSignal,
 ) -> Result<Option<Contact>> {
+    heard_or_missed(runtime, destination, tail, abort_signal)
+        .await?
+        .map_err(|miss| anyhow!(miss.refusal(destination)))
+}
+
+/// `heard_or_asked`, but an ask the network does not answer comes back as the miss, so
+/// a verb can word the refusal in its own terms.
+async fn heard_or_missed(
+    runtime: &MeshRuntime,
+    destination: &str,
+    tail: &str,
+    abort_signal: &AbortSignal,
+) -> Result<Result<Option<Contact>, FirstContactMiss>> {
     match runtime.contact_row(destination, AskPolicy::HumanTyped) {
-        Ok(Some(peer)) => return Ok(Some(Contact { peer, asked: false })),
+        Ok(Some(peer)) => return Ok(Ok(Some(Contact { peer, asked: false }))),
         Ok(None) => {}
         Err(RowRefusal::OwnSession { own }) => bail!(own_session_refusal(&own)),
         Err(RowRefusal::Unasked(refusal)) => {
@@ -1691,15 +1718,15 @@ async fn heard_or_asked(
     result_follows();
     tokio::select! {
         peer = runtime.peer_asking_if_unheard(destination) => match peer {
-            Ok((peer, asked)) => Ok(Some(Contact { peer, asked })),
-            Err(miss) => bail!(miss.refusal(destination)),
+            Ok((peer, asked)) => Ok(Ok(Some(Contact { peer, asked }))),
+            Err(miss) => Ok(Err(miss)),
         },
         _ = wait_user_interrupt(Some(abort_signal)) => {
             out_text(&format!(
                 "Stopped looking for {}; nothing changed. Run the command again to ask once more.",
                 short(destination)
             ));
-            Ok(None)
+            Ok(Ok(None))
         }
     }
 }
@@ -5741,7 +5768,7 @@ mod tests {
                     run_async(out_of(&mut ctx, ".mesh people")).unwrap(),
                     render_group_help("people")
                 );
-                for verb in ["create", "list", "cancel"] {
+                for verb in ["create", "list", "cancel", "accept"] {
                     assert_eq!(
                         run_async(out_of(&mut ctx, &format!(".mesh invite {verb} --help")))
                             .unwrap(),
@@ -5846,6 +5873,40 @@ mod tests {
                 assert_eq!(
                     err_of(&mut ctx, ".mesh invite list --all"),
                     unexpected("--all", "invite", "list").to_string()
+                );
+            }
+
+            /// The code is read before the mesh is checked, so a mistyped or wrong kind of
+            /// code is refused while it is off too.
+            #[test]
+            #[serial]
+            fn accept_reads_the_whole_reply_code_before_it_checks_the_mesh() {
+                use crate::mesh::invite::{CodeError, CodeKind, InviteCode};
+
+                let _env = MeshTestEnv::new("repl-mesh-invite-accept-off").with_capture();
+                let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+
+                assert_eq!(
+                    run_async(out_of(&mut ctx, ".mesh invite accept")).unwrap(),
+                    render_verb_help("invite", "accept")
+                );
+                assert_eq!(
+                    err_of(&mut ctx, ".mesh invite accept mesh-bogus"),
+                    ReplyCode::decode("mesh-bogus").unwrap_err().to_string()
+                );
+                let invite = InviteCode::new([7; 16], [1; 10]);
+                assert_eq!(
+                    err_of(&mut ctx, &format!(".mesh invite accept {invite}")),
+                    CodeError::WrongKind {
+                        found: CodeKind::Invite
+                    }
+                    .to_string()
+                );
+                let reply = ReplyCode::new([7; 16], [1; 10]);
+                let pasted = reply.to_string().replace('-', " ");
+                assert_eq!(
+                    err_of(&mut ctx, &format!(".mesh invite accept {pasted}")),
+                    MESH_OFF
                 );
             }
         }
@@ -7595,11 +7656,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "af620a82c1ca2a2375bed384d6d67de1196a248104a9e4fd92af0a5e93e086f7",
+                "2bcaa70f34e1f956c3d0843ffabbd73c52dd16e14497518ab71c3c49b7e60eec",
             ),
             (
                 "help",
-                "af620a82c1ca2a2375bed384d6d67de1196a248104a9e4fd92af0a5e93e086f7",
+                "2bcaa70f34e1f956c3d0843ffabbd73c52dd16e14497518ab71c3c49b7e60eec",
             ),
             (
                 "people",
@@ -7635,15 +7696,15 @@ mod tests {
             ),
             (
                 "invite help",
-                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+                "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
             ),
             (
                 "invite --help",
-                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+                "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
             ),
             (
                 "help invite",
-                "641a31e2de50ba14ba499d4e857375abd7ac3f2f0bdf56fd49f608c3459a4a19",
+                "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
             ),
             (
                 "messaging",
@@ -7796,6 +7857,10 @@ mod tests {
             (
                 "invite cancel --help",
                 "a10921729558b8d8338f5387782b8473dd28d2a8b6aefdee471adb59477e70fb",
+            ),
+            (
+                "invite accept --help",
+                "29fb1c2678a67c49f9ad4bf4ad5728ff7787f9e432e6b2426df94af30d27b984",
             ),
             (
                 "messaging send --help",
@@ -9213,7 +9278,8 @@ mod tests {
             use crate::mesh::grants::GrantRecord;
             use crate::mesh::hex_lower;
             use crate::mesh::idle::{IdleNotify, Origin};
-            use crate::mesh::invite::{CodeError, CodeKind, InviteCode, ReplyCode};
+            use crate::mesh::invite::{AcceptRefusal, CodeError, CodeKind, InviteCode, ReplyCode};
+            use crate::mesh::invites::{InviteScope, InviteStore, NewInvite};
             use crate::mesh::limits::{PeerRefusal, RefusalReason};
             use crate::mesh::notify::{Notification, Source};
             use crate::mesh::pending::INBOUND_RECORD_VERSION;
@@ -12329,6 +12395,203 @@ mod tests {
                     }
                     run(&mut ctx, ".mesh off --yes").await.unwrap();
                     relay_handle.abort();
+                });
+            }
+
+            fn open_invite(
+                runtime: &MeshRuntime,
+                scope: InviteScope,
+                uses: u32,
+                label: Option<&str>,
+                made: SystemTime,
+            ) -> InviteCode {
+                let own = decode_hex(&runtime.current_destination_hash()).unwrap();
+                InviteStore::new(runtime.cache_dir())
+                    .create(
+                        own.try_into().unwrap(),
+                        NewInvite {
+                            scope,
+                            lifetime: Duration::from_secs(3_600),
+                            uses,
+                            label: label.map(str::to_string),
+                        },
+                        made,
+                    )
+                    .unwrap()
+            }
+
+            fn reply_from(destination: &str, code: &InviteCode) -> ReplyCode {
+                let address = decode_hex(destination).unwrap();
+                ReplyCode::new(address.try_into().unwrap(), *code.token())
+            }
+
+            fn uses_left(runtime: &MeshRuntime) -> Vec<u32> {
+                InviteStore::new(runtime.cache_dir())
+                    .list(SystemTime::now())
+                    .unwrap()
+                    .iter()
+                    .map(|record| record.uses_left)
+                    .collect()
+            }
+
+            /// Each refusal ahead of the trust leaves the invite's uses as they were: this
+            /// session's own reply, a session you blocked and one the network never answers
+            /// for. A reply matching no open invite reads the same whatever the reason.
+            #[test]
+            #[serial]
+            fn accept_refuses_before_it_trusts_and_spends_nothing() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-invite-accept-refusals");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-invite-accept-refusals").await;
+                    let runtime = started.runtime.clone();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(runtime.clone()).unwrap();
+                    let now = SystemTime::now();
+                    let code = open_invite(&runtime, InviteScope::Session, 2, None, now);
+                    let accept = |reply: &ReplyCode| format!(".mesh invite accept {reply}");
+
+                    let own = reply_from(&runtime.current_destination_hash(), &code);
+                    assert_eq!(
+                        run(&mut ctx, &accept(&own)).await.unwrap_err().to_string(),
+                        AcceptRefusal::OwnSession.to_string()
+                    );
+
+                    let (blocked, _) = heard_peer(&runtime, "Bob", now);
+                    run(
+                        &mut ctx,
+                        &format!(".mesh access block session {blocked} --yes"),
+                    )
+                    .await
+                    .unwrap();
+                    let who = session_who(&ctx, &runtime.trust(), &blocked);
+                    assert_eq!(
+                        run(&mut ctx, &accept(&reply_from(&blocked, &code)))
+                            .await
+                            .unwrap_err()
+                            .to_string(),
+                        format!(
+                            "You blocked this session ({who}). Unblock it with `.mesh access unblock session {}` first if you want to accept their reply code.",
+                            short(&blocked)
+                        )
+                    );
+                    assert!(session_blocked(&runtime.trust(), &blocked));
+                    assert_eq!(uses_left(&runtime), [2]);
+
+                    let unheard = "4b".repeat(16);
+                    assert_eq!(
+                        run(&mut ctx, &accept(&reply_from(&unheard, &code)))
+                            .await
+                            .unwrap_err()
+                            .to_string(),
+                        format!(
+                            "{} is not reachable yet; try again once both sessions are on the mesh. The invite was not used.",
+                            short(&unheard)
+                        )
+                    );
+                    assert_eq!(uses_left(&runtime), [2]);
+
+                    let (cal, _) = heard_peer(&runtime, "Cal", now);
+                    let store = InviteStore::new(runtime.cache_dir());
+                    let expired = open_invite(
+                        &runtime,
+                        InviteScope::Session,
+                        1,
+                        None,
+                        now - Duration::from_secs(7_200),
+                    );
+                    let cancelled = open_invite(&runtime, InviteScope::Session, 1, None, now);
+                    assert!(store.cancel(cancelled.token(), now).unwrap());
+                    let used = open_invite(&runtime, InviteScope::Session, 1, None, now);
+                    run(&mut ctx, &accept(&reply_from(&cal, &used)))
+                        .await
+                        .unwrap();
+                    let never_made = InviteCode::new([7; 16], [3; 10]);
+                    for code in [&expired, &cancelled, &used, &never_made] {
+                        assert_eq!(
+                            run(&mut ctx, &accept(&reply_from(&cal, code)))
+                                .await
+                                .unwrap_err()
+                                .to_string(),
+                            AcceptRefusal::NoOpenInvite.to_string(),
+                            "{code}"
+                        );
+                    }
+                    assert_eq!(uses_left(&runtime), [2]);
+                    started.relay_handle.abort();
+                });
+            }
+
+            /// A session-scoped invite trusts the one session that answered, and nothing of
+            /// its user; the label names the invite in the line.
+            #[test]
+            #[serial]
+            fn accept_of_a_session_invite_trusts_only_the_session_that_answered() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-invite-accept-session");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-invite-accept-session").await;
+                    let runtime = started.runtime.clone();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(runtime.clone()).unwrap();
+                    let now = SystemTime::now();
+                    let (bob, identity) = heard_peer(&runtime, "Bob", now);
+                    let code = open_invite(&runtime, InviteScope::Session, 1, Some("Bob"), now);
+
+                    let out = out_of(
+                        &mut ctx,
+                        &format!(".mesh invite accept {}", reply_from(&bob, &code)),
+                    )
+                    .await
+                    .unwrap();
+
+                    let who = session_who(&ctx, &runtime.trust(), &bob);
+                    assert_eq!(
+                        out,
+                        format!(
+                            "{who} is now trusted (invite for Bob): that session can message you, ask your envoy and fetch the files you share."
+                        )
+                    );
+                    let records = runtime.trust().records();
+                    assert!(
+                        records.iter().any(|record| record.tier == Tier::Destination
+                            && record.hash == bob
+                            && !record.denied),
+                        "{records:?}"
+                    );
+                    assert!(!grants_all(&runtime.trust(), &identity), "{records:?}");
+                    assert!(uses_left(&runtime).is_empty());
+                    started.relay_handle.abort();
+                });
+            }
+
+            #[test]
+            #[serial]
+            fn accept_of_a_user_invite_trusts_every_session_of_the_user_who_answered() {
+                let _guard = TestConfigDirGuard::new("repl-mesh-invite-accept-user");
+                let _capture = capture::install();
+                run_async(async {
+                    let started = started_runtime("repl-mesh-invite-accept-user").await;
+                    let runtime = started.runtime.clone();
+                    let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
+                    ctx.app.mesh.install(runtime.clone()).unwrap();
+                    let now = SystemTime::now();
+                    let (ann, identity) = heard_peer(&runtime, "Ann", now);
+                    let code = open_invite(&runtime, InviteScope::User, 1, None, now);
+
+                    let out = out_of(
+                        &mut ctx,
+                        &format!(".mesh invite accept {}", reply_from(&ann, &code)),
+                    )
+                    .await
+                    .unwrap();
+
+                    assert_eq!(
+                        out,
+                        "Ann is now trusted, every session of theirs, now and later."
+                    );
+                    assert!(grants_all(&runtime.trust(), &identity));
+                    started.relay_handle.abort();
                 });
             }
 
@@ -27942,6 +28205,7 @@ mod tests {
                         .lines()
                         .filter_map(|line| line.strip_prefix("│ "))
                         .filter_map(|cells| cells.split(" ┆").next())
+                        .filter_map(|cell| cell.split(" <").next())
                         .map(str::trim_end)
                         .filter(|cell| cell.starts_with(".mesh "))
                         .filter(|cell| {

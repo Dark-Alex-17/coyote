@@ -1,8 +1,7 @@
 //! `.mesh connect <code> [--user|--session]` through the real `coyote` binary in a pty:
 //!
 //! - `.mesh connect` is listed by `.mesh help`, and `.mesh connect --help` shows the
-//!   usage `.mesh connect <code> [--user|--session]` and does not name the
-//!   undispatched `.mesh invite accept`.
+//!   usage `.mesh connect <code> [--user|--session]` and does not name `.mesh invite accept`.
 //! - A code that does not decode as an invite code (cut off, typo, a reply code) is
 //!   refused: nothing is trusted and no reply code is printed.
 //! - A code naming this session is refused, before any scope question.
@@ -12,8 +11,9 @@
 //!   trusted, no reply code.
 //! - `--session` trusts the one inviting session, `--user` every session of its user;
 //!   either then prints `Your reply code: mesh-...` (a reply code carrying this
-//!   session's address) and a line saying it is waiting for them to accept. There is
-//!   no card fetch after the trust, so the prompt comes back at once on a silent relay.
+//!   session's address) and a line naming `.mesh invite accept <reply-code>` and saying
+//!   it is waiting for them to accept. There is no card fetch after the trust, so the
+//!   prompt comes back at once on a silent relay.
 //! - With no flag at a terminal the scope is asked with a menu; Esc changes nothing.
 //! - An inviter not seen yet is looked for first; a silent one is refused before the
 //!   scope is asked.
@@ -31,12 +31,11 @@
 //!   and the row.
 //! - A trusted inviter not seen on a later start is still listed with the tag.
 //!
-//! `.mesh invite` is not dispatched on this branch, so the invite codes are built here
-//! from the invite code layout in `src/mesh/invite.rs` (version, 16-byte session
-//! address, 10-byte token, base32 in groups of four, two GF(32) check symbols). The
-//! inviting session is seen by planting a peer-table row before a cold start, and the
-//! node joins through a loopback listener this test owns, held silent. Every wait is
-//! bounded.
+//! The invite codes are built here from the invite code layout in `src/mesh/invite.rs`
+//! (version, 16-byte session address, 10-byte token, base32 in groups of four, two
+//! GF(32) check symbols). The inviting session is seen by planting a peer-table row
+//! before a cold start, and the node joins through a loopback listener this test owns,
+//! held silent. Every wait is bounded.
 //!
 //! **Unix only**, for the same reasons as `mesh_autostart_repl.rs`.
 
@@ -814,7 +813,10 @@ fn a_heard_inviter_is_trusted_by_scope_and_a_reply_code_is_printed() {
         out.to_lowercase().contains("waiting for them to accept"),
         "{out}"
     );
-    assert!(!out.contains("invite accept"), "{out}");
+    assert!(
+        out.contains("for them to enter with `.mesh invite accept <reply-code>`."),
+        "{out}"
+    );
     let trust = trust_file(&probe);
     assert!(trust.contains(&one.session), "{trust}");
     assert_eq!(
