@@ -1837,6 +1837,76 @@ mod tests {
         ..TabSpec::EMPTY
     };
 
+    const WAITED: &str = "the detail the row waits on";
+
+    /// Contacts as the strip shows it, with every row's pane waiting on a
+    /// detail, which no tab the strip lands on does.
+    static WAITS_ON_A_DETAIL: TabSpec = TabSpec {
+        rows: Rows::Tree(|view, now| tree::build(view, tabs::spec(Tab::Contacts), now)),
+        detail_key: |target| target.key.map(|_| WAITED.to_string()),
+        ..TabSpec::EMPTY
+    };
+
+    /// Opens the highlighted row's reading pane and draws it.
+    fn open_pane(state: &mut State) {
+        state.on_key(PopupKey::Right, &CX);
+        draw_state(state);
+        assert!(state.hub.get_mut().detail_open());
+        assert!(state.pane.get_mut().is_some());
+    }
+
+    fn assert_reset(state: &mut State) {
+        assert_eq!(state.filter, 0);
+        assert!(!state.hub.get_mut().detail_open());
+        assert!(state.pane.get_mut().is_none());
+    }
+
+    #[test]
+    fn the_strip_shows_another_tab_reset_and_asks_for_its_rows_detail() {
+        let mut state = loaded(fixtures::view());
+        state.on_key(PopupKey::Tab, &CX);
+        assert_eq!(state.tab, Tab::Requests);
+        state.on_key(PopupKey::Act('2'), &CX);
+        assert_eq!(state.filter, 1);
+        let request = shown_keys(&state)
+            .into_iter()
+            .find(|key| matches!(key, RowKey::Request(_)))
+            .expect("the filter leaves a request");
+        select(&mut state, &request);
+        open_pane(&mut state);
+        state.test_spec = Some((Tab::Contacts, &WAITS_ON_A_DETAIL));
+        assert!(matches!(
+            state.on_key(PopupKey::Tab, &CX),
+            PopupOutcome::LoadDetail(key) if key == WAITED
+        ));
+        assert_eq!(state.tab, Tab::Contacts);
+        assert_reset(&mut state);
+    }
+
+    #[test]
+    fn v_shows_the_other_view_reset_and_asks_for_its_rows_detail() {
+        let mut state = loaded(fixtures::view_with(fixtures::with_downloads));
+        for _ in 0..3 {
+            state.on_key(PopupKey::Tab, &CX);
+        }
+        state.on_key(PopupKey::Act('v'), &CX);
+        assert_eq!(state.tab, Tab::Downloaded);
+        let file = shown_keys(&state)
+            .into_iter()
+            .find(|key| matches!(key, RowKey::Downloaded(_)))
+            .expect("the view holds a download");
+        select(&mut state, &file);
+        open_pane(&mut state);
+        // No view behind `v` offers filters, so the stale one is set by hand.
+        state.filter = 1;
+        assert!(matches!(
+            state.on_key(PopupKey::Act('v'), &CX),
+            PopupOutcome::LoadDetail(key) if key == "docs/**"
+        ));
+        assert_eq!(state.tab, Tab::Shares);
+        assert_reset(&mut state);
+    }
+
     #[test]
     fn a_tab_that_builds_its_whole_tree_shows_that_tree() {
         for tab in TABS {

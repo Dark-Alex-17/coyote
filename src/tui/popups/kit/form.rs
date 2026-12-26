@@ -773,8 +773,8 @@ impl FormState {
         }
     }
 
-    /// The text the input or hidden value labelled `label` holds; empty for
-    /// one missing, masked or holding items.
+    /// The text the field labelled `label` holds; empty when it is missing,
+    /// masked or a list.
     pub(crate) fn text(&self, label: &str) -> String {
         match self.value(label) {
             Some(Value::Text(text)) => text,
@@ -2189,6 +2189,21 @@ mod tests {
             state.well_rows(60, 10)[..],
             [WellRow::Value(1), WellRow::Blank]
         ));
+    }
+
+    #[test]
+    fn text_reads_a_text_or_hidden_field_and_is_empty_for_the_rest() {
+        let state = FormState::new(vec![
+            Field::hidden("Id", "q3"),
+            Field::text("Name", "Ada"),
+            Field::secret("Token", "s3cret"),
+            Field::list("Arguments", &["--db"]),
+        ]);
+        assert_eq!(state.text("Id"), "q3");
+        assert_eq!(state.text("Name"), "Ada");
+        assert_eq!(state.text("Token"), "");
+        assert_eq!(state.text("Arguments"), "");
+        assert_eq!(state.text("Missing"), "");
     }
 
     #[test]
