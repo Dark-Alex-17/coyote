@@ -35,8 +35,8 @@ const SINGLE_VALUE_KEYS: [&str; 6] = [
     "autoconnect_discovered_interfaces",
 ];
 
-/// rnsd's config file, read whole: every line classified, the `[reticulum]` and
-/// `[interfaces]` sections and the blocks under `[interfaces]` found.
+/// rnsd's config file, read whole: every line classified and the blocks under
+/// `[interfaces]` found.
 #[derive(Debug)]
 pub(crate) struct RnsConfig {
     /// `<dir>/config`, the name rnsd reads, even when it is a link to another file.
@@ -46,9 +46,6 @@ pub(crate) struct RnsConfig {
     text: String,
     /// Concatenating every line's span gives `text` back.
     lines: Vec<Line>,
-    /// Line indices from the section's header to the next section's.
-    reticulum: Option<Range<usize>>,
-    interfaces: Option<Range<usize>>,
     blocks: Vec<Block>,
     writable: Writability,
     /// The endpoint the file serves, which no edit may change.
@@ -62,14 +59,30 @@ impl RnsConfig {
         &self.path
     }
 
-    /// Whether Coyote can change the file, or why not.
-    pub(crate) fn writable(&self) -> &Writability {
-        &self.writable
-    }
-
     /// The names of the blocks Coyote added, without their `Coyote: ` prefix.
     pub(crate) fn added(&self) -> impl Iterator<Item = &str> {
         added_names(&self.blocks)
+    }
+
+    /// The value `[reticulum]` gives the key `setting` sets, unquoted, `None` when unset.
+    pub(crate) fn setting_now(&self, setting: Setting) -> Option<String> {
+        let layout = parse(&self.path, &self.text).ok()?;
+        layout
+            .reticulum_keys
+            .get(setting.key())
+            .map(|(_, value)| value.clone())
+    }
+
+    /// Whether `[reticulum]` already holds `setting`'s value as rnsd reads it, so `Yes`
+    /// and `true` both count for a boolean.
+    pub(crate) fn has_setting(&self, setting: Setting) -> bool {
+        let Some(now) = self.setting_now(setting) else {
+            return false;
+        };
+        match setting {
+            Setting::DiscoverInterfaces(wanted) => config_bool(&now) == Some(wanted),
+            Setting::AutoconnectDiscoveredInterfaces(wanted) => now.parse::<u8>() == Ok(wanted),
+        }
     }
 
     /// The text after `changes`, applied in order and read back; nothing is written.
@@ -236,7 +249,7 @@ pub(crate) enum Setting {
 }
 
 impl Setting {
-    fn key(self) -> &'static str {
+    pub(crate) fn key(self) -> &'static str {
         match self {
             Self::DiscoverInterfaces(_) => "discover_interfaces",
             Self::AutoconnectDiscoveredInterfaces(_) => "autoconnect_discovered_interfaces",
@@ -266,6 +279,10 @@ pub(crate) enum Change {
         settings: Vec<(String, String)>,
     },
     /// Removes the block Coyote added as `[[Coyote: <name>]]`, its marker line with it.
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "the network remove verb is the first caller")
+    )]
     Remove {
         name: String,
     },
@@ -343,6 +360,7 @@ struct Block {
 /// What [`parse`] reads from a config's text.
 struct Layout {
     lines: Vec<Line>,
+    /// Line indices from the section's header to the next section's.
     reticulum: Option<Range<usize>>,
     interfaces: Option<Range<usize>>,
     blocks: Vec<Block>,
@@ -428,8 +446,6 @@ fn read(dir: &Path, wanted: &LocalEndpoint, abstract_sockets: bool) -> Result<Rn
         target,
         text,
         lines: layout.lines,
-        reticulum: layout.reticulum,
-        interfaces: layout.interfaces,
         blocks: layout.blocks,
         writable,
         served,
@@ -1535,17 +1551,17 @@ mod tests {
     fn sections_and_blocks_span_their_lines() {
         let text = "[reticulum]\nshare_instance = Yes\n[interfaces]\n  [[a]]\n    type = x\n    \
                     [[[sub]]]\n  [[b]]\n[logging]\n";
-        let config = read_text(text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
-        assert_eq!(config.reticulum, Some(0..2));
-        assert_eq!(config.interfaces, Some(2..7));
-        let blocks: Vec<(&str, Range<usize>)> = config
+        let layout = parse(Path::new("config"), text).unwrap();
+        assert_eq!(layout.reticulum, Some(0..2));
+        assert_eq!(layout.interfaces, Some(2..7));
+        let blocks: Vec<(&str, Range<usize>)> = layout
             .blocks
             .iter()
             .map(|block| (block.name.as_str(), block.lines.clone()))
             .collect();
         assert_eq!(blocks, [("a", 3..6), ("b", 6..7)]);
 
-        let none = read_text("", &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        let none = parse(Path::new("config"), "").unwrap();
         assert_eq!((none.reticulum, none.interfaces), (None, None));
     }
 
@@ -1579,10 +1595,45 @@ mod tests {
     }
 
     #[test]
+    fn a_setting_is_read_as_written_and_counts_as_held_as_rnsd_reads_it() {
+        let discover = Setting::DiscoverInterfaces(true);
+        let autoconnect = Setting::AutoconnectDiscoveredInterfaces(3);
+        let template = read_text(TEMPLATE, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+        assert_eq!(template.setting_now(discover), None);
+        assert!(!template.has_setting(discover));
+        assert!(!template.has_setting(autoconnect));
+
+        for (discover_value, discover_held, autoconnect_value, autoconnect_held) in [
+            ("Yes", true, "3", true),
+            ("true", true, "'3'", true),
+            ("No", false, "03", true),
+            ("maybe", false, "2", false),
+            ("on", true, "three", false),
+        ] {
+            let text = format!(
+                "[reticulum]\ndiscover_interfaces = {discover_value}\n\
+                 autoconnect_discovered_interfaces = {autoconnect_value}\n"
+            );
+            let config = read_text(&text, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
+            assert_eq!(
+                config.setting_now(discover).as_deref(),
+                Some(discover_value)
+            );
+            assert_eq!(config.has_setting(discover), discover_held, "{text}");
+            assert_eq!(
+                config.has_setting(Setting::DiscoverInterfaces(false)),
+                discover_value == "No",
+                "{text}"
+            );
+            assert_eq!(config.has_setting(autoconnect), autoconnect_held, "{text}");
+        }
+    }
+
+    #[test]
     fn a_normal_dir_is_writable_and_the_probe_leaves_nothing() {
         let dir = config_dir("");
         let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
-        assert_eq!(config.writable(), &Writability::Writable);
+        assert_eq!(config.writable, Writability::Writable);
         assert_eq!(config.path(), dir.path.join("config"));
         assert_eq!(fs::read_dir(&dir.path).unwrap().count(), 1);
     }
@@ -1595,8 +1646,8 @@ mod tests {
         let _restore = crate::testing::RestoreMode::read_only(&path);
         let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
         assert_eq!(
-            config.writable(),
-            &Writability::NotWritable {
+            config.writable,
+            Writability::NotWritable {
                 reason: format!("{} is read-only", path.display())
             }
         );
@@ -1612,8 +1663,8 @@ mod tests {
         }
         let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
         assert_eq!(
-            config.writable(),
-            &Writability::NotWritable {
+            config.writable,
+            Writability::NotWritable {
                 reason: format!("you cannot change files in {}", dir.path.display())
             }
         );
@@ -1630,7 +1681,7 @@ mod tests {
         let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
         assert_eq!(config.path(), dir.path.join("config"));
         assert_eq!(config.text, "[reticulum]\nshare_instance = Yes\n");
-        assert_eq!(config.writable(), &Writability::Writable);
+        assert_eq!(config.writable, Writability::Writable);
 
         let _restore = crate::testing::RestoreMode::read_only(&real.path);
         if crate::testing::mode_bits_are_ignored_in(&real.path) {
@@ -1638,8 +1689,8 @@ mod tests {
         }
         let config = read(&dir.path, &tcp(DEFAULT_LOCAL_RNSD_PORT), false).unwrap();
         assert_eq!(
-            config.writable(),
-            &Writability::NotWritable {
+            config.writable,
+            Writability::NotWritable {
                 reason: format!("you cannot change files in {}", real.path.display())
             }
         );

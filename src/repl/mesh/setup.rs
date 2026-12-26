@@ -43,6 +43,10 @@ const MAILBOX_ADDRESS_QUESTION: &str = "The mailbox server's address:";
 const BAD_MAILBOX_ADDRESS: &str =
     "That is not a mailbox server address; use the 32 hex characters of the server's full address.";
 
+const WIDER_NETWORK_QUESTION: &str = "Reach sessions beyond this network?";
+const ONLY_THIS_NETWORK: &str = "No, only this network";
+const THROUGH_A_PUBLIC_ENTRY: &str = "Yes, through a public entry";
+
 const CONFIRM_QUESTION: &str = "Write these settings to config.yaml?";
 const WROTE: &str = "Wrote the mesh settings to config.yaml; the old file is config.yaml.bak.";
 const ALREADY_MATCH: &str = "The mesh settings already match; config.yaml was not changed.";
@@ -142,6 +146,9 @@ fn ask_answers(prompter: &dyn Prompter, now: &MeshConfig) -> Result<Asked> {
     let Some(mailbox_server) = ask_mailbox(prompter, &now.propagation_nodes)? else {
         return Ok(unanswered());
     };
+    let Some(reach_wider_network) = ask_wider_network(prompter)? else {
+        return Ok(unanswered());
+    };
     Ok(Asked::Answered(SetupAnswers {
         display_name,
         person_name,
@@ -149,7 +156,7 @@ fn ask_answers(prompter: &dyn Prompter, now: &MeshConfig) -> Result<Asked> {
         mailbox_server,
         join_at_startup,
         brief,
-        reach_wider_network: false,
+        reach_wider_network,
     }))
 }
 
@@ -158,14 +165,14 @@ fn pick_position(
     prompter: &dyn Prompter,
     question: &str,
     options: Vec<String>,
-    now: &str,
+    now: Option<&str>,
 ) -> Result<Option<usize>> {
     let pick = Pick {
         group: "",
         verb: "setup",
         question,
         options: options.clone(),
-        help: Some(now_help(now)),
+        help: now.map(now_help),
     };
     Ok(pick_one(prompter, pick)?.and_then(|choice| options.iter().position(|o| *o == choice)))
 }
@@ -199,12 +206,14 @@ fn ask_name(
         TYPE_A_NEW_NAME.to_string(),
         NO_NAME.to_string(),
     ];
-    Ok(match pick_position(prompter, question, options, value)? {
-        None => None,
-        Some(0) => Some(Some(value.to_string())),
-        Some(1) => type_trimmed(prompter, question, value)?.map(non_blank),
-        Some(_) => Some(None),
-    })
+    Ok(
+        match pick_position(prompter, question, options, Some(value))? {
+            None => None,
+            Some(0) => Some(Some(value.to_string())),
+            Some(1) => type_trimmed(prompter, question, value)?.map(non_blank),
+            Some(_) => Some(None),
+        },
+    )
 }
 
 fn non_blank(text: String) -> Option<String> {
@@ -235,7 +244,7 @@ fn ask_service(prompter: &dyn Prompter, now: &MeshRnsd) -> Result<Option<MeshRns
         .map(|(choice, text)| (choice, text.to_string())),
     );
     let options = choices.iter().map(|(_, text)| text.clone()).collect();
-    let Some(position) = pick_position(prompter, SERVICE_QUESTION, options, &shown)? else {
+    let Some(position) = pick_position(prompter, SERVICE_QUESTION, options, Some(&shown))? else {
         return Ok(None);
     };
     match choices[position].0 {
@@ -297,7 +306,7 @@ fn ask_join(prompter: &dyn Prompter, now: bool) -> Result<Option<bool>> {
     let options = choices.map(|yes| if yes { "Yes" } else { "No" }.to_string());
     let shown = options[0].to_ascii_lowercase();
     Ok(
-        pick_position(prompter, JOIN_QUESTION, options.to_vec(), &shown)?
+        pick_position(prompter, JOIN_QUESTION, options.to_vec(), Some(&shown))?
             .map(|position| choices[position]),
     )
 }
@@ -307,7 +316,7 @@ fn ask_brief(prompter: &dyn Prompter, now: MeshBrief) -> Result<Option<MeshBrief
     choices.sort_by_key(|(brief, _)| *brief != now);
     let options = choices.iter().map(|(_, text)| text.to_string()).collect();
     Ok(
-        pick_position(prompter, BRIEF_QUESTION, options, &now.to_string())?
+        pick_position(prompter, BRIEF_QUESTION, options, Some(&now.to_string()))?
             .map(|position| choices[position].0),
     )
 }
@@ -323,7 +332,7 @@ fn ask_mailbox(prompter: &dyn Prompter, now: &[String]) -> Result<Option<Option<
         format!("Keep the list as it is ({})", now.len()),
         ADD_MAILBOX.to_string(),
     ];
-    match pick_position(prompter, MAILBOX_QUESTION, options, &shown)? {
+    match pick_position(prompter, MAILBOX_QUESTION, options, Some(&shown))? {
         None => return Ok(None),
         Some(0) => return Ok(Some(None)),
         Some(_) => {}
@@ -338,6 +347,19 @@ fn ask_mailbox(prompter: &dyn Prompter, now: &[String]) -> Result<Option<Option<
         }
         question = crate::prompt::reask(BAD_MAILBOX_ADDRESS, MAILBOX_ADDRESS_QUESTION);
     }
+}
+
+/// Whether to point the user at the public entries once the settings are written. Nothing
+/// in config.yaml holds the answer, so the question shows no current value.
+fn ask_wider_network(prompter: &dyn Prompter) -> Result<Option<bool>> {
+    let options = vec![
+        ONLY_THIS_NETWORK.to_string(),
+        THROUGH_A_PUBLIC_ENTRY.to_string(),
+    ];
+    Ok(
+        pick_position(prompter, WIDER_NETWORK_QUESTION, options, None)?
+            .map(|position| position == 1),
+    )
 }
 
 /// The running node's mesh service row when the answer keeps the service it joined
@@ -375,11 +397,11 @@ fn print_next_steps(steps: &[NextStep]) {
                 out_text(mesh_setup::SERVICE_NOT_RUNNING);
                 out_path_text(&format!("  {command}"));
             }
-            step => {
-                if let Some(text) = step.text() {
-                    out_text(&text);
-                }
+            NextStep::FindWiderNetwork => {
+                out_text(mesh_setup::REACH_WIDER_NETWORK);
+                out_path_text(&format!("  {}", mesh_setup::FIND_WIDER_NETWORK_COMMAND));
             }
+            step => out_text(&step.text()),
         }
     }
 }
@@ -513,6 +535,7 @@ clients:
                     selected("Yes"),
                     selected(BRIEF_OPTIONS[1].1),
                     keep_list(0),
+                    selected(ONLY_THIS_NETWORK),
                 ],
             ),
         );
@@ -568,6 +591,7 @@ clients:
                 JOIN_QUESTION,
                 BRIEF_QUESTION,
                 MAILBOX_QUESTION,
+                WIDER_NETWORK_QUESTION,
                 CONFIRM_QUESTION,
             ]
         );
@@ -588,6 +612,11 @@ clients:
         assert_eq!(requests[3].help, Some(format!("Now: port {port}")));
         assert_eq!(requests[4].options, ["No", "Yes"]);
         assert_eq!(requests[5].options[0], BRIEF_OPTIONS[0].1);
+        assert_eq!(
+            requests[7].options,
+            [ONLY_THIS_NETWORK, THROUGH_A_PUBLIC_ENTRY]
+        );
+        assert_eq!(requests[7].help, None);
         let confirm = requests.last().unwrap();
         assert_eq!(confirm.action, PromptAction::Confirm);
         assert_eq!(confirm.default, Some(json!(false)));
@@ -598,12 +627,14 @@ clients:
     #[serial]
     async fn esc_at_any_question_changes_nothing() {
         let body = "  display_name: old\n  person_name: Old\n";
+        const ANSWERS_BEFORE_THE_MAILBOX_LIST: usize = 5;
         let answered = [
             keep("old"),
             keep("Old"),
             selected(DEFAULT_SERVICE),
             selected("No"),
             selected(BRIEF_OPTIONS[0].1),
+            keep_list(0),
         ];
         let mut cases: Vec<(Vec<Option<&str>>, Vec<PromptAnswer>)> = (0..=answered.len())
             .map(|asked| {
@@ -621,7 +652,7 @@ clients:
             vec![None],
             vec![keep("old"), keep("Old"), selected(NAMED_SERVICE)],
         ));
-        let mut adding = answered.to_vec();
+        let mut adding = answered[..ANSWERS_BEFORE_THE_MAILBOX_LIST].to_vec();
         adding.push(selected(ADD_MAILBOX));
         cases.push((vec![None], adding));
 
@@ -664,6 +695,7 @@ clients:
                     selected("No"),
                     selected(BRIEF_OPTIONS[0].1),
                     keep_list(0),
+                    selected(ONLY_THIS_NETWORK),
                 ],
             ),
         );
@@ -713,6 +745,7 @@ clients:
                     selected("Yes"),
                     selected(BRIEF_OPTIONS[0].1),
                     keep_list(1),
+                    selected(ONLY_THIS_NETWORK),
                 ],
             ),
         );
@@ -724,6 +757,40 @@ clients:
                 .iter()
                 .all(|req| req.action != PromptAction::Confirm)
         );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn reaching_beyond_this_network_ends_with_the_command_that_finds_public_entries() {
+        let (_listener, port) = listening();
+        let wizard = Wizard::new(
+            &format!("  display_name: old\n  rnsd:\n    port: {port}\n"),
+            prompt_script::install_answers(
+                &[],
+                &[Some("")],
+                &[
+                    keep("old"),
+                    keep(&format!("port {port}")),
+                    selected("No"),
+                    selected(BRIEF_OPTIONS[0].1),
+                    keep_list(0),
+                    selected(THROUGH_A_PUBLIC_ENTRY),
+                ],
+            ),
+        );
+        setup(&mut ctx(), None).await.unwrap();
+        wizard.assert_untouched();
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                ALREADY_MATCH,
+                "To reach sessions beyond this network, run:",
+                "  .mesh network find",
+            ]
+        );
+        assert!(COMMANDS.iter().any(|spec| {
+            format!(".mesh {} {}", spec.group, spec.verb) == mesh_setup::FIND_WIDER_NETWORK_COMMAND
+        }));
     }
 
     #[cfg(unix)]
@@ -742,6 +809,7 @@ clients:
                     selected("No"),
                     selected(BRIEF_OPTIONS[0].1),
                     keep_list(0),
+                    selected(ONLY_THIS_NETWORK),
                 ],
             ),
         );
@@ -784,6 +852,7 @@ clients:
                     selected("No"),
                     selected(BRIEF_OPTIONS[0].1),
                     selected(ADD_MAILBOX),
+                    selected(ONLY_THIS_NETWORK),
                 ],
             ),
         );
@@ -831,6 +900,7 @@ clients:
                     selected("No"),
                     selected(BRIEF_OPTIONS[0].1),
                     keep_list(0),
+                    selected(ONLY_THIS_NETWORK),
                 ],
             ),
         );
@@ -871,7 +941,14 @@ clients:
     fn each_next_step_prints_its_own_lines() {
         let _capture = capture::install();
         print_next_steps(&[NextStep::ApplyWithOffOn, NextStep::FindWiderNetwork]);
-        assert_eq!(capture::stdout_lines(), [APPLY_WITH_OFF_ON]);
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                APPLY_WITH_OFF_ON,
+                mesh_setup::REACH_WIDER_NETWORK,
+                "  .mesh network find"
+            ]
+        );
 
         let _capture = capture::install();
         print_next_steps(&[NextStep::InstallService {
@@ -927,6 +1004,9 @@ clients:
             ADD_MAILBOX,
             MAILBOX_ADDRESS_QUESTION,
             BAD_MAILBOX_ADDRESS,
+            WIDER_NETWORK_QUESTION,
+            ONLY_THIS_NETWORK,
+            THROUGH_A_PUBLIC_ENTRY,
             CONFIRM_QUESTION,
             WROTE,
             ALREADY_MATCH,

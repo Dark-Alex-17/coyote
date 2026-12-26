@@ -8,13 +8,10 @@ mod files;
 mod help;
 mod invite;
 mod messaging;
+mod network;
 mod output;
 mod overview;
 mod people;
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the network find verb is the first caller")
-)]
 mod service_restart;
 mod setup;
 
@@ -170,6 +167,7 @@ enum Verb {
     InviteList,
     InviteCancel,
     InviteAccept,
+    NetworkFind,
     MessagingSend,
     MessagingBroadcast,
     MessagingInbox,
@@ -210,6 +208,11 @@ pub(crate) const GROUPS: &[GroupSpec] = &[
         name: "invite",
         summary: "Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
         default: Some("create"),
+    },
+    GroupSpec {
+        name: "network",
+        summary: "Find public entries that connect this machine to sessions beyond this network",
+        default: Some("find"),
     },
     GroupSpec {
         name: "messaging",
@@ -508,6 +511,18 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         summary: "Accept the code someone sent back for your invite, trusting the session that answered",
         note: Some(
             "The invite decides the trust: the one session that answered, or every session of its user for an invite made with `--user`. It uses up one use of the invite, and both sessions must be on the mesh.",
+        ),
+    },
+    VerbSpec {
+        group: "network",
+        verb: "find",
+        id: Verb::NetworkFind,
+        usage: ".mesh network find [--keep] [--yes]",
+        flags: &[],
+        refused_flags: &[],
+        summary: "Add 1 to 3 public entries to the mesh service config, then restart it",
+        note: Some(
+            "`--keep` keeps the entries for good instead of only until the mesh service finds others. `--yes` answers yes to the write and restart questions; the picks are still asked.",
         ),
     },
     VerbSpec {
@@ -897,6 +912,7 @@ async fn run_verb(
         Verb::InviteList => invite_list(ctx, rest),
         Verb::InviteCancel => invite_cancel(ctx, rest),
         Verb::InviteAccept => invite_accept(ctx, &abort_signal, rest).await,
+        Verb::NetworkFind => network::network_find(ctx, rest).await,
         Verb::MessagingSend => message(ctx, &abort_signal, rest).await,
         Verb::MessagingBroadcast => broadcast(ctx, rest).await,
         Verb::MessagingInbox => inbox(ctx, rest),
@@ -7661,11 +7677,11 @@ mod tests {
         const PINNED_HELP: &[(&str, &str)] = &[
             (
                 "--help",
-                "2bcaa70f34e1f956c3d0843ffabbd73c52dd16e14497518ab71c3c49b7e60eec",
+                "833642e1085f34f4a407e72c7d473f99a015e974e5a3483f39268d768fc3831b",
             ),
             (
                 "help",
-                "2bcaa70f34e1f956c3d0843ffabbd73c52dd16e14497518ab71c3c49b7e60eec",
+                "833642e1085f34f4a407e72c7d473f99a015e974e5a3483f39268d768fc3831b",
             ),
             (
                 "people",
@@ -7710,6 +7726,18 @@ mod tests {
             (
                 "help invite",
                 "b0350d7dea3779194557d8413633ec566eb03d5bb698b2a33045179dbc22f593",
+            ),
+            (
+                "network help",
+                "32f2dd8c5d6a4c9aa18136ddfe0ccd8d51bc92a317865c6b62d431bc5ce04c78",
+            ),
+            (
+                "network --help",
+                "32f2dd8c5d6a4c9aa18136ddfe0ccd8d51bc92a317865c6b62d431bc5ce04c78",
+            ),
+            (
+                "help network",
+                "32f2dd8c5d6a4c9aa18136ddfe0ccd8d51bc92a317865c6b62d431bc5ce04c78",
             ),
             (
                 "messaging",
@@ -7866,6 +7894,10 @@ mod tests {
             (
                 "invite accept --help",
                 "29fb1c2678a67c49f9ad4bf4ad5728ff7787f9e432e6b2426df94af30d27b984",
+            ),
+            (
+                "network find --help",
+                "e5cb8be8bc31ede55d0d9d43551217111ec071d7bd3763d186bc85dfa4001396",
             ),
             (
                 "messaging send --help",

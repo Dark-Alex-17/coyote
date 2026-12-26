@@ -85,6 +85,16 @@ const ALLOW: &[(&str, &str, &str)] = &[
         "reticulum",
         "the overview names what the mesh runs on, once",
     ),
+    (
+        "src/repl/mesh/network.rs",
+        "reticulum",
+        "the steps by hand name the config section [reticulum] the settings go under",
+    ),
+    (
+        "src/repl/mesh/network.rs",
+        "rnsd",
+        "the preview names the program behind the mesh service once, so its config can be found",
+    ),
 ];
 
 /// The retired terms `text` spells, each once. `text` is rendered, as a help line is: it

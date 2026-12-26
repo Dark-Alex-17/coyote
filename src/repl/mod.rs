@@ -220,7 +220,7 @@ impl TurnBracket {
     }
 }
 
-static REPL_COMMANDS: LazyLock<[ReplCommand; 88]> = LazyLock::new(|| {
+static REPL_COMMANDS: LazyLock<[ReplCommand; 89]> = LazyLock::new(|| {
     [
         ReplCommand::new(".help", "Show this help guide", AssertState::pass()),
         ReplCommand::new(".info", "Show system info", AssertState::pass()),
@@ -318,6 +318,11 @@ static REPL_COMMANDS: LazyLock<[ReplCommand; 88]> = LazyLock::new(|| {
         ReplCommand::new(
             ".mesh invite",
             "Make invite codes for people you want to trust, accept the codes they send back, and see or cancel the open ones",
+            AssertState::pass(),
+        ),
+        ReplCommand::new(
+            ".mesh network",
+            "Find public entries that connect this machine to sessions beyond this network",
             AssertState::pass(),
         ),
         ReplCommand::new(
@@ -10323,8 +10328,8 @@ local_hello() {\n\
     }
 
     #[test]
-    fn repl_commands_has_88_entries() {
-        assert_eq!(REPL_COMMANDS.len(), 88);
+    fn repl_commands_has_89_entries() {
+        assert_eq!(REPL_COMMANDS.len(), 89);
     }
 
     #[test]
@@ -10351,7 +10356,7 @@ local_hello() {\n\
             .filter(|cmd| cmd.name == ".mesh" || cmd.name.starts_with(".mesh "))
             .map(|cmd| (cmd.name.to_string(), cmd.description))
             .collect();
-        assert_eq!(rows.len(), 16);
+        assert_eq!(rows.len(), 17);
         assert_eq!(rows, expected);
     }
 

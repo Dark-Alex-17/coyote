@@ -1,7 +1,8 @@
 //! Black-box coverage of `.mesh setup`, through the real `coyote` binary in a pty:
 //!
 //! - The wizard asks, in order: the display name, the person name, the mesh service,
-//!   whether to join at startup, the brief, and the mailbox server.
+//!   whether to join at startup, the brief, the mailbox server, and whether to reach
+//!   sessions beyond this network.
 //! - "One with its own name" asks for "The name the mesh service runs under:".
 //! - The confirm defaults to No. Yes writes the `mesh:` block of config.yaml, keeps
 //!   every other key, and keeps the old file as config.yaml.bak.
@@ -57,6 +58,7 @@ const Q_SERVICE_NAME: &str = r"The name the mesh service runs under:";
 const Q_JOIN: &str = r"Join the mesh whenever Coyote starts\?";
 const Q_BRIEF: &str = r"What should your envoy tell trusted people who ask about this session\?";
 const Q_MAILBOX: &str = r"Add a mailbox server, where messages wait while you are away\?";
+const Q_WIDER: &str = r"Reach sessions beyond this network\?";
 const Q_CONFIRM: &str = r"Write these settings to config\.yaml\?";
 const CONFIRM_READY: &str = r"y/N";
 
@@ -182,8 +184,8 @@ fn pick(session: &mut Target, filter: &str) {
 
 /// Sends `.mesh setup` and walks every question, answering a fresh config the way the
 /// first-run test does: display "Alpha", person "Pat", a named mesh service "work",
-/// join at startup, brief manual, the mailbox list kept. Returns the text shown at the
-/// confirm (the before/after table).
+/// join at startup, brief manual, the mailbox list kept, this network only. Returns the
+/// text shown at the confirm (the before/after table).
 fn walk_fresh_answers(session: &mut Target) -> String {
     keys(session, ".mesh setup\r");
     ask(session, Q_DISPLAY, TEXT_READY);
@@ -217,6 +219,8 @@ fn walk_fresh_answers(session: &mut Target) -> String {
     pick(session, "manual");
     ask(session, Q_MAILBOX, MENU_READY);
     pick(session, "Keep the list");
+    ask(session, Q_WIDER, MENU_READY);
+    pick(session, "only this network");
     ask(session, Q_CONFIRM, CONFIRM_READY)
 }
 
@@ -329,6 +333,8 @@ fn yes_writes_the_mesh_block_with_a_backup_and_the_same_answers_again_change_not
     pick(&mut session, "manual");
     ask(&mut session, Q_MAILBOX, MENU_READY);
     pick(&mut session, "Keep the list");
+    ask(&mut session, Q_WIDER, MENU_READY);
+    pick(&mut session, "only this network");
     let again = wait_for_text(&mut session, ALREADY_MATCH);
     wait_for(&mut session, SESSION_PROMPT);
     settle(&mut session);
@@ -438,6 +444,8 @@ fn type_a_new_one_replaces_and_none_takes_the_key_out() {
     pick(&mut session, "manual");
     ask(&mut session, Q_MAILBOX, MENU_READY);
     pick(&mut session, "Keep the list");
+    ask(&mut session, Q_WIDER, MENU_READY);
+    pick(&mut session, "only this network");
     let table = ask(&mut session, Q_CONFIRM, CONFIRM_READY);
     assert!(table.contains("Beta"), "{table}");
     keys(&mut session, "y");
@@ -524,5 +532,69 @@ fn no_mesh_service_prints_the_install_command_after_the_write() {
     assert!(
         mesh_block(&written).contains("display_name: Alpha"),
         "the block was not written:\n{written}"
+    );
+}
+
+/// "Reach sessions beyond this network?" defaults to No; Yes ends the wizard with a
+/// next-step line naming `.mesh network find` and does not run it.
+#[test]
+fn reaching_beyond_this_network_names_network_find_and_does_not_run_it() {
+    let install = fresh_install("wider");
+    let mut session = start(&install);
+
+    keys(&mut session, ".mesh setup\r");
+    ask(&mut session, Q_DISPLAY, TEXT_READY);
+    keys(&mut session, "Alpha");
+    enter(&mut session);
+    ask(&mut session, Q_PERSON, TEXT_READY);
+    enter(&mut session);
+    ask(&mut session, Q_SERVICE, MENU_READY);
+    pick(&mut session, "Keep");
+    ask(&mut session, Q_JOIN, MENU_READY);
+    pick(&mut session, "No");
+    ask(&mut session, Q_BRIEF, MENU_READY);
+    pick(&mut session, "manual");
+    ask(&mut session, Q_MAILBOX, MENU_READY);
+    pick(&mut session, "Keep the list");
+    let wider = ask(&mut session, Q_WIDER, MENU_READY);
+    let options: Vec<&str> = wider
+        .lines()
+        .map(str::trim)
+        .filter(|l| l.contains("only this network") || l.contains("through a public entry"))
+        .collect();
+    assert!(
+        options
+            .first()
+            .is_some_and(|l| l.starts_with('>') && l.contains("No, only this network")),
+        "the wider-network question does not default to No:\n{wider}"
+    );
+    assert!(
+        wider.contains("Yes, through a public entry"),
+        "the wider-network question lacks Yes:\n{wider}"
+    );
+    assert!(
+        !wider.contains("Now:"),
+        "the wider-network question shows a Now: line:\n{wider}"
+    );
+    pick(&mut session, "through a public entry");
+    ask(&mut session, Q_CONFIRM, CONFIRM_READY);
+    keys(&mut session, "y");
+    enter(&mut session);
+    let after = strip_escapes(&wait_for(&mut session, SESSION_PROMPT));
+    let tail = settle(&mut session);
+    let shown = format!("{after}{tail}");
+    exit_clean(&mut session);
+
+    let at = shown
+        .find("To reach sessions beyond this network, run:")
+        .unwrap_or_else(|| panic!("no next-step line for the wider network:\n{shown}"));
+    assert!(
+        shown[at..].contains(".mesh network find"),
+        "the next step does not name `.mesh network find`:\n{shown}"
+    );
+    assert!(
+        !shown.contains("How do you want to choose")
+            && !shown.contains("Looking up public entries"),
+        "the wizard ran the find flow inline:\n{shown}"
     );
 }

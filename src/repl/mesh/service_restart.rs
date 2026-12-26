@@ -10,6 +10,8 @@ pub(super) const RESTART_QUESTION: &str = "Restart the mesh service now?";
 
 const NO_SERVICE: &str = "Coyote did not restart the mesh service: it found no service set up by the Coyote relay script, so it cannot tell how yours was started. The change waits until the mesh service restarts; restart it the way you started it.";
 const UNSUPPORTED_PLATFORM: &str = "Coyote restarts the mesh service only on Linux, macOS and Windows. The change waits until the mesh service restarts; restart it the way you started it.";
+const NOT_CHECKABLE: &str =
+    "The mesh service restarted. Coyote cannot check the discovery settings from here.";
 
 /// A config change `config::rns_block` made, or would have the user make, and what its
 /// apply did.
@@ -198,14 +200,10 @@ pub(super) fn verified_text(service: &Service, verified: &Verified) -> String {
                 .filter(|(names, _)| !names.is_empty())
                 .map(|(names, state)| format!("{} {} {state}.", quoted_names(names), is_are(names)))
                 .collect();
-            if clauses.is_empty() {
-                "The mesh service restarted and loaded the change.".to_string()
-            } else {
-                format!(
-                    "The mesh service restarted and loaded the change: {}",
-                    clauses.join(" ")
-                )
-            }
+            format!(
+                "The mesh service restarted and loaded the change: {}",
+                clauses.join(" ")
+            )
         }
         Verified::NotLoaded {
             missing,
@@ -229,6 +227,7 @@ pub(super) fn verified_text(service: &Service, verified: &Verified) -> String {
                 service.restart_command()
             )
         }
+        Verified::NotCheckable => NOT_CHECKABLE.to_string(),
         Verified::NoAnswer => format!(
             "The mesh service did not answer within {} s of the restart, so Coyote cannot tell whether it loaded the change. It may still be starting. Check it with:\n  {}",
             VERIFY_WAIT.as_secs(),
@@ -252,7 +251,7 @@ fn no_longer_has_text(names: &[String]) -> String {
 }
 
 /// `'a'`, `'a' and 'b'`, `'a', 'b' and 'c'`.
-fn quoted_names(names: &[String]) -> String {
+pub(super) fn quoted_names(names: &[String]) -> String {
     let quoted: Vec<String> = names.iter().map(|name| format!("'{name}'")).collect();
     match quoted.split_last() {
         Some((last, [])) => last.clone(),
@@ -274,39 +273,37 @@ fn sentence_start(text: &str) -> String {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::config::rns_block::Setting;
-    use crate::mesh::service_restart::{
-        InterfaceHosts, LAUNCHD_LABEL, SCHEDULED_TASK, SYSTEMD_UNIT, ServiceKind, ToolOutput,
-    };
+pub(super) mod fakes {
+    //! The service manager and the interface list as the REPL tests that restart the mesh
+    //! service script them.
+
+    use crate::mesh::service_restart::{InterfaceHosts, InterfaceProbe, ServiceTools, ToolOutput};
     use async_trait::async_trait;
-    use serial_test::serial;
     use std::io;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
-    const CONFIG: &str = "/Users/ada/.reticulum/config";
-    const LAUNCHCTL_PRINT: &str = "launchctl print gui/501/com.coyote.rnsd";
-    const KICKSTART: &str = "launchctl kickstart -k gui/501/com.coyote.rnsd";
-    const RUNNING_AGENT: &str = "gui/501/com.coyote.rnsd = {\n\tstate = running\n\targuments = {\n\t\t/Users/ada/.local/bin/rnsd\n\t\t--config\n\t\t/Users/ada/.reticulum\n\t}\n}\n";
+    pub const LAUNCHCTL_PRINT: &str = "launchctl print gui/501/com.coyote.rnsd";
+    pub const KICKSTART: &str = "launchctl kickstart -k gui/501/com.coyote.rnsd";
+
+    type Answer = Box<dyn Fn(&str) -> (i32, String) + Send + Sync>;
 
     /// Answers each call from `answer` by its call line, recording the calls with any env
     /// as leading `KEY=value` words.
-    struct Tools {
-        answer: fn(&str) -> (i32, &'static str),
+    pub struct Tools {
+        answer: Answer,
         calls: Mutex<Vec<String>>,
     }
 
     impl Tools {
-        fn new(answer: fn(&str) -> (i32, &'static str)) -> Self {
+        pub fn new(answer: impl Fn(&str) -> (i32, String) + Send + Sync + 'static) -> Self {
             Self {
-                answer,
+                answer: Box::new(answer),
                 calls: Mutex::new(Vec::new()),
             }
         }
 
-        fn calls(&self) -> Vec<String> {
+        pub fn calls(&self) -> Vec<String> {
             self.calls.lock().unwrap().clone()
         }
     }
@@ -330,42 +327,41 @@ mod tests {
             self.calls.lock().unwrap().push(call);
             Ok(ToolOutput {
                 code: Some(code),
-                stdout: stdout.to_string(),
+                stdout,
                 stderr: String::new(),
             })
         }
     }
 
-    /// The relay script's agent runs the mesh service with the config's dir.
-    fn agent_running(call: &str) -> (i32, &'static str) {
+    /// `launchctl print` of the relay script's agent running the mesh service with the
+    /// config in `dir`.
+    pub fn running_agent(dir: &str) -> String {
+        format!(
+            "gui/501/com.coyote.rnsd = {{\n\tstate = running\n\targuments = {{\n\t\t/Users/ada/.local/bin/rnsd\n\t\t--config\n\t\t{dir}\n\t}}\n}}\n"
+        )
+    }
+
+    pub fn agent_missing(call: &str) -> (i32, String) {
         match call {
-            "id -u" => (0, "501\n"),
-            LAUNCHCTL_PRINT => (0, RUNNING_AGENT),
-            _ => (0, ""),
+            "id -u" => (0, "501\n".to_string()),
+            _ => (113, String::new()),
         }
     }
 
-    fn agent_missing(call: &str) -> (i32, &'static str) {
-        match call {
-            "id -u" => (0, "501\n"),
-            _ => (113, ""),
-        }
-    }
-
-    struct Probe {
+    pub struct Probe {
         answer: Option<Vec<InterfaceHosts>>,
         polls: AtomicUsize,
     }
 
     impl Probe {
-        fn new(answer: Option<Vec<InterfaceHosts>>) -> Self {
+        pub fn new(answer: Option<Vec<InterfaceHosts>>) -> Self {
             Self {
                 answer,
                 polls: AtomicUsize::new(0),
             }
         }
 
-        fn polls(&self) -> usize {
+        pub fn polls(&self) -> usize {
             self.polls.load(Ordering::SeqCst)
         }
     }
@@ -375,6 +371,28 @@ mod tests {
         async fn interface_states(&self) -> Option<Vec<InterfaceHosts>> {
             self.polls.fetch_add(1, Ordering::SeqCst);
             self.answer.clone()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::fakes::{KICKSTART, LAUNCHCTL_PRINT, Probe, Tools, agent_missing, running_agent};
+    use super::*;
+    use crate::config::rns_block::Setting;
+    use crate::mesh::service_restart::{
+        InterfaceHosts, LAUNCHD_LABEL, SCHEDULED_TASK, SYSTEMD_UNIT, ServiceKind,
+    };
+    use serial_test::serial;
+
+    const CONFIG: &str = "/Users/ada/.reticulum/config";
+
+    /// The relay script's agent runs the mesh service with the config's dir.
+    fn agent_running(call: &str) -> (i32, String) {
+        match call {
+            "id -u" => (0, "501\n".to_string()),
+            LAUNCHCTL_PRINT => (0, running_agent("/Users/ada/.reticulum")),
+            _ => (0, String::new()),
         }
     }
 
@@ -577,8 +595,8 @@ mod tests {
             "The mesh service restarted and loaded the change: 'Old' and 'Older' are gone."
         );
         assert_eq!(
-            loaded(&[], &[], &[]),
-            "The mesh service restarted and loaded the change."
+            verified_text(&unit(), &Verified::NotCheckable),
+            "The mesh service restarted. Coyote cannot check the discovery settings from here."
         );
         let connecting_tail = "not connected yet. A connection to a public entry can take a minute; if it stays offline, the entry may be down or a firewall may block the connection.";
         assert_eq!(
@@ -654,6 +672,7 @@ mod tests {
                     },
                 ),
                 verified_text(&service, &Verified::NoAnswer),
+                verified_text(&service, &Verified::NotCheckable),
             ]);
         }
         texts.extend([
@@ -834,6 +853,96 @@ mod tests {
         assert_eq!(
             capture::stdout_lines(),
             [manual_restart_text(Some(&agent()))]
+        );
+    }
+
+    fn mixed_change() -> Vec<Change> {
+        vec![
+            Change::Add {
+                name: "Hub".to_string(),
+                settings: Vec::new(),
+            },
+            Change::Add {
+                name: "Hub2".to_string(),
+                settings: Vec::new(),
+            },
+            Change::Set(Setting::DiscoverInterfaces(true)),
+            Change::Set(Setting::AutoconnectDiscoveredInterfaces(3)),
+        ]
+    }
+
+    fn hubs(hub2_online: bool) -> Option<Vec<InterfaceHosts>> {
+        let mut states = hub_online().unwrap();
+        states.push(InterfaceHosts {
+            name: "TCPInterface[Coyote: Hub2/hub2.example.net:4242]".to_string(),
+            short_name: "Coyote: Hub2".to_string(),
+            online: hub2_online,
+            ..states[0].clone()
+        });
+        Some(states)
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_unchanged_mixed_change_with_every_entry_online_gets_no_offer() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hubs(true));
+
+        offer(&tools, &probe, &mixed_change(), &Applied::Unchanged, false)
+            .await
+            .unwrap();
+
+        assert!(tools.calls().is_empty());
+        assert_eq!(
+            capture::stdout_lines(),
+            ["Nothing changed: the mesh service already has 'Hub' and 'Hub2'."]
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_unchanged_mixed_change_with_an_entry_offline_gets_the_offer() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[false]);
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hubs(false));
+
+        offer(&tools, &probe, &mixed_change(), &Applied::Unchanged, false)
+            .await
+            .unwrap();
+
+        assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT]);
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                restart_preview(&agent(), Path::new(CONFIG)),
+                declined_text(&agent())
+            ]
+        );
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn a_restart_for_settings_only_says_they_cannot_be_checked() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(hub_online());
+        let set = [Change::Set(Setting::DiscoverInterfaces(true))];
+
+        offer(&tools, &probe, &set, &written(), true).await.unwrap();
+
+        assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT, KICKSTART]);
+        assert_eq!(probe.polls(), 1);
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                restart_preview(&agent(), Path::new(CONFIG)),
+                progress_text(&agent()),
+                NOT_CHECKABLE.to_string(),
+            ]
         );
     }
 }

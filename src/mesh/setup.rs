@@ -20,6 +20,8 @@ pub(crate) const INSTALL_COMMAND_WINDOWS: &str = "powershell -NoProfile -Executi
 pub(crate) const SERVICE_NOT_RUNNING: &str = "The mesh service (`rnsd`) is not running on this machine. This one command installs it and keeps it running:";
 pub(crate) const APPLY_WITH_OFF_ON: &str =
     "The mesh is on: run `.mesh off`, then `.mesh on`, to apply connection changes.";
+pub(crate) const REACH_WIDER_NETWORK: &str = "To reach sessions beyond this network, run:";
+pub(crate) const FIND_WIDER_NETWORK_COMMAND: &str = ".mesh network find";
 
 /// How long `probe_service` waits for the mesh service to answer before it cannot tell.
 const PROBE_BUDGET: Duration = Duration::from_secs(2);
@@ -146,18 +148,18 @@ pub(crate) enum NextStep {
     InstallService { command: &'static str },
     /// The mesh is on and the running node keeps its old connection until it rejoins.
     ApplyWithOffOn,
-    /// Continues in the public-node flow, which the caller runs or words; it has no text
-    /// here.
+    /// The user wants sessions beyond this network: the command that adds public entries.
     FindWiderNetwork,
 }
 
 impl NextStep {
-    /// The step as one message, `None` when the step carries no wording of its own.
-    pub(crate) fn text(&self) -> Option<String> {
+    pub(crate) fn text(&self) -> String {
         match self {
-            Self::InstallService { command } => Some(format!("{SERVICE_NOT_RUNNING}\n  {command}")),
-            Self::ApplyWithOffOn => Some(APPLY_WITH_OFF_ON.to_string()),
-            Self::FindWiderNetwork => None,
+            Self::InstallService { command } => format!("{SERVICE_NOT_RUNNING}\n  {command}"),
+            Self::ApplyWithOffOn => APPLY_WITH_OFF_ON.to_string(),
+            Self::FindWiderNetwork => {
+                format!("{REACH_WIDER_NETWORK}\n  {FIND_WIDER_NETWORK_COMMAND}")
+            }
         }
     }
 }
@@ -599,7 +601,7 @@ mod tests {
             assert_eq!(plan.next_steps, [NextStep::InstallService { command }]);
             assert_eq!(
                 plan.next_steps[0].text(),
-                Some(format!("{SERVICE_NOT_RUNNING}\n  {command}"))
+                format!("{SERVICE_NOT_RUNNING}\n  {command}")
             );
         }
         for service in [ServiceSeen::Running, ServiceSeen::Unknown] {
@@ -620,14 +622,11 @@ mod tests {
     fn a_change_while_the_mesh_is_on_says_how_to_apply_it() {
         let plan = plan(&Value::Null, &answers(), true, ServiceSeen::Running, false).unwrap();
         assert_eq!(plan.next_steps, [NextStep::ApplyWithOffOn]);
-        assert_eq!(
-            plan.next_steps[0].text().as_deref(),
-            Some(APPLY_WITH_OFF_ON)
-        );
+        assert_eq!(plan.next_steps[0].text(), APPLY_WITH_OFF_ON);
     }
 
     #[test]
-    fn reaching_the_wider_network_is_a_step_without_text() {
+    fn reaching_the_wider_network_names_the_command_that_finds_public_entries() {
         let answers = SetupAnswers {
             reach_wider_network: true,
             ..answers()
@@ -643,7 +642,10 @@ mod tests {
                 NextStep::FindWiderNetwork,
             ]
         );
-        assert_eq!(plan.next_steps[2].text(), None);
+        assert_eq!(
+            plan.next_steps[2].text(),
+            "To reach sessions beyond this network, run:\n  .mesh network find"
+        );
     }
 
     #[test]
@@ -725,8 +727,9 @@ mod tests {
                 command: INSTALL_COMMAND_UNIX,
             },
             NextStep::ApplyWithOffOn,
+            NextStep::FindWiderNetwork,
         ];
-        for text in steps.iter().filter_map(NextStep::text) {
+        for text in steps.iter().map(NextStep::text) {
             assert!(
                 crate::mesh::vocabulary::retired_terms(&text).is_empty(),
                 "{text}"

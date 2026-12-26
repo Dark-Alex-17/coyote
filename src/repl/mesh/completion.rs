@@ -47,6 +47,7 @@ mod mesh_path {
     pub(super) const ACCESS_FORGET: (&str, &str) = ("access", "forget");
     pub(super) const ACCESS_ASK: (&str, &str) = ("access", "ask");
     pub(super) const INVITE_CREATE: (&str, &str) = ("invite", "create");
+    pub(super) const NETWORK_FIND: (&str, &str) = ("network", "find");
     pub(super) const MESSAGING_SEND: (&str, &str) = ("messaging", "send");
     pub(super) const MESSAGING_BROADCAST: (&str, &str) = ("messaging", "broadcast");
     pub(super) const MESSAGING_INBOX: (&str, &str) = ("messaging", "inbox");
@@ -82,6 +83,7 @@ mod mesh_path {
         ACCESS_FORGET,
         ACCESS_ASK,
         INVITE_CREATE,
+        NETWORK_FIND,
         MESSAGING_SEND,
         MESSAGING_BROADCAST,
         MESSAGING_INBOX,
@@ -143,6 +145,18 @@ fn mesh_completion_invite_create(rest: &[&str]) -> Vec<(String, Option<String>)>
             "--user" | "--session" => !scoped,
             flag => !prior.contains(&flag.trim_end()),
         })
+        .map(|flag| (flag.to_string(), None))
+        .collect()
+}
+
+/// The flags of `.mesh network find` not given yet, `rest` being everything after the verb.
+fn mesh_completion_network_find(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    ["--keep", "--yes"]
+        .into_iter()
+        .filter(|flag| !prior.contains(flag))
         .map(|flag| (flag.to_string(), None))
         .collect()
 }
@@ -996,6 +1010,7 @@ impl RequestContext {
             (mesh_path::FILES_REQUEST, [_, ..]) => self.mesh_completion_request(rest),
             (mesh_path::MESSAGING_INBOX, [_, ..]) => mesh_completion_inbox(rest),
             (mesh_path::INVITE_CREATE, [_, ..]) => mesh_completion_invite_create(rest),
+            (mesh_path::NETWORK_FIND, [_, ..]) => mesh_completion_network_find(rest),
             (mesh_path::ENVOY_MEMORY, [_]) => map_completion_values(vec!["forget "]),
             (mesh_path::ENVOY_MEMORY, ["forget", forget @ ..]) if !forget.is_empty() => {
                 self.mesh_completion_memory_forget(forget)
@@ -2490,6 +2505,21 @@ mod tests {
             values(&["people", "--yes", ""]).is_empty(),
             "a group without a default command reads no flag first"
         );
+    }
+
+    #[test]
+    fn repl_complete_mesh_network_offers_find_then_its_flags_once_each() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert_eq!(values(&["network", ""]), ["find ", "--keep", "--yes"]);
+        assert_eq!(values(&["network", "find", ""]), ["--keep", "--yes"]);
+        assert_eq!(values(&["network", "--yes", ""]), ["--keep"]);
+        assert!(values(&["network", "find", "--keep", "--yes", ""]).is_empty());
     }
 
     /// The flat verbs the grouped paths replaced, each of which used to complete flags or
