@@ -11,6 +11,7 @@ use crate::mesh::message::{
     WorkInbox, is_wire_id,
 };
 use crate::mesh::trust::{TrustStore, parse_hash};
+use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::budget::WorkBudget;
 use crate::mesh::work::fields::{
     AcceptedFields, CancelNotice, FailureReason, FieldsRefusal, TaskFields, is_expired,
@@ -18,7 +19,7 @@ use crate::mesh::work::fields::{
 use crate::mesh::work::grant::{Acceptance, WorkGrant, work_acceptance};
 use crate::mesh::work::input::TaskInput;
 use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey};
-use crate::mesh::work::profile::{CompiledProfile, ProfileSet};
+use crate::mesh::work::profile::{CompiledProfile, ProfileSet, ValidatedParams};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
 use crate::mesh::work::sessions::{Evicted, OpenedSession, WorkSessions};
 use crate::mesh::work::task::{
@@ -47,6 +48,7 @@ pub(crate) struct WorkIntake<R: BoxRuntime = SbxRuntime> {
     budget: WorkBudget,
     enabled: bool,
     cache_dir: PathBuf,
+    work_root: PathBuf,
     session_ttl: Duration,
     queue: Mutex<WorkQueue>,
     /// Held from loading the sessions index to saving it, so the index, which has no lock
@@ -102,7 +104,7 @@ struct Checked<'a> {
     expires_at_secs: Option<u64>,
     /// As received, empty when the fields did not read.
     params: Map<String, Value>,
-    verdict: Result<&'a CompiledProfile, TerminalOutcome>,
+    verdict: Result<(&'a CompiledProfile, ValidatedParams), TerminalOutcome>,
 }
 
 /// What follows the acknowledgement.
@@ -132,6 +134,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
             profiles,
             budget: WorkBudget::from(config),
             enabled: config.enabled,
+            work_root: config.work_root_in(&cache_dir),
             cache_dir,
             session_ttl: Duration::from_secs(config.session_ttl_days.saturating_mul(SECS_PER_DAY)),
             queue: Mutex::new(queue),
@@ -178,11 +181,11 @@ impl<R: BoxRuntime> WorkIntake<R> {
             record,
             now,
             |held| {
-                let profile = checked.verdict?;
+                let passed = checked.verdict?;
                 self.budget
                     .check(&message.source_identity, &grant.overrides, held, now)
                     .map_err(TerminalOutcome::from)?;
-                Ok(profile.isolation_kind())
+                Ok(passed)
             },
             |_| {
                 let input = TaskInput {
@@ -194,7 +197,9 @@ impl<R: BoxRuntime> WorkIntake<R> {
             },
         );
         let followup = match admitted {
-            Ok(Ok(kind)) => self.accept(task, &envelope, kind, received_at, now),
+            Ok(Ok((profile, params))) => {
+                self.accept(task, &envelope, profile, &params, received_at, now)
+            }
             Ok(Err(outcome)) => Some(Answer::Terminal(outcome)),
             Err(QueueError::AlreadyAdmitted { .. }) => {
                 debug!("{DUPLICATE_TASK}");
@@ -247,16 +252,20 @@ impl<R: BoxRuntime> WorkIntake<R> {
 
     /// Opens the task's session and marks it accepted. A failure after the acknowledgement
     /// still owes the requester a reply, so it finishes the task failed instead; only a
-    /// queue that cannot record even that leaves no reply to send. A cancel can land while
-    /// the session opens, and then the task is answered as the cancel ended it.
+    /// queue that cannot record even that leaves no reply to send. A path param the
+    /// session's work area refuses ends the task refused, as the checks before it would. A
+    /// cancel can land while the session opens, and then the task is answered as the cancel
+    /// ended it.
     fn accept(
         &self,
         task: &str,
         envelope: &Envelope,
-        kind: IsolationKind,
+        profile: &CompiledProfile,
+        params: &ValidatedParams,
         received_at: SystemTime,
         now: u64,
     ) -> Option<Answer> {
+        let kind = profile.isolation_kind();
         let placed = self
             .open_session(envelope, kind, received_at)
             .and_then(|opened| {
@@ -271,6 +280,10 @@ impl<R: BoxRuntime> WorkIntake<R> {
                 return finish_failed(&mut queue, task, now);
             }
         };
+        let area = WorkArea::new(&self.work_root, &envelope.identity, &opened.key);
+        if profile.confined_paths(params, &area).is_err() {
+            return finish_with(&mut queue, task, FieldsRefusal::InvalidParams.into(), now);
+        }
         let accept = TaskEvent::Accept {
             session: opened.flag,
             position: None,
@@ -455,7 +468,7 @@ fn runnable<'a>(
     fields: &TaskFields,
     profile: Option<&'a CompiledProfile>,
     now: u64,
-) -> Result<&'a CompiledProfile, TerminalOutcome> {
+) -> Result<(&'a CompiledProfile, ValidatedParams), TerminalOutcome> {
     if is_expired(fields.expires_at_secs, now) {
         return Err(FailureReason::Expired.into());
     }
@@ -466,8 +479,8 @@ fn runnable<'a>(
         return Err(FailureReason::Undecodable.into());
     }
     let profile = profile.ok_or(FieldsRefusal::NoProfile)?;
-    profile.validate(&fields.params)?;
-    Ok(profile)
+    let params = profile.validate(&fields.params)?;
+    Ok((profile, params))
 }
 
 /// Every id and thread a reply names passed `is_wire_id`, so building one does not fail
@@ -486,18 +499,26 @@ fn reply(task: &str, thread: &str, answer: Answer) -> Option<Followup> {
         .map(|reply| Followup { reply, refusal })
 }
 
-/// A task that already ended, as a cancel ends one, is answered with the outcome it
-/// ended with rather than failed again.
 fn finish_failed(queue: &mut WorkQueue, task: &str, now: u64) -> Option<Answer> {
+    finish_with(queue, task, FailureReason::Error.into(), now)
+}
+
+/// A task that already ended, as a cancel ends one, is answered with the outcome it
+/// ended with rather than `outcome`.
+fn finish_with(
+    queue: &mut WorkQueue,
+    task: &str,
+    outcome: TerminalOutcome,
+    now: u64,
+) -> Option<Answer> {
     if let Some(outcome) = ended_with(queue, task) {
         debug!("Work task {task} ended before it could be accepted");
         return Some(Answer::Terminal(outcome));
     }
-    let outcome = TerminalOutcome::from(FailureReason::Error);
     match queue.transition(task, TaskEvent::Finish(outcome.clone()), now) {
         Ok(()) => Some(Answer::Terminal(outcome)),
         Err(err) => {
-            warn!("Work task {task} could not be finished failed: {err}");
+            warn!("Work task {task} could not be finished: {err}");
             None
         }
     }
@@ -1026,6 +1047,87 @@ mod tests {
             json!({"profile": BOXED_PROFILE, "params": {"branch": "main"}}),
         );
         let decision = route(&fixture, &intake(&fixture), task);
+        assert_finished(
+            &fixture,
+            decision,
+            TASK,
+            FieldsRefusal::InvalidParams.into(),
+        );
+    }
+
+    fn with_path_param() -> WorkerFixture {
+        fixture().worker(|worker| {
+            let coding = worker
+                .profiles
+                .iter_mut()
+                .find(|profile| profile.name == BOXED_PROFILE)
+                .unwrap();
+            coding.params.get_mut("repo").unwrap().path = true;
+        })
+    }
+
+    fn with_repo(fixture: &WorkerFixture, id: &str, repo: &str) -> PeerMessage {
+        fixture.task(
+            &fixture.requester,
+            id,
+            json!({"profile": BOXED_PROFILE, "params": {"repo": repo}}),
+        )
+    }
+
+    #[test]
+    fn a_path_param_spelled_outside_the_work_area_is_answered_invalid_params() {
+        let fixture = with_path_param();
+        let intake = intake(&fixture);
+        let reserved = "inputs/t0009abc";
+        let raw = json!({"repo": reserved}).as_object().unwrap().clone();
+        assert!(
+            fixture
+                .profiles()
+                .get(BOXED_PROFILE)
+                .unwrap()
+                .validate(&raw)
+                .is_ok()
+        );
+        for (id, repo) in [
+            ("t0001abc", "../x"),
+            ("t0002abc", "/etc/passwd"),
+            ("t0003abc", reserved),
+        ] {
+            let decision = route(&fixture, &intake, with_repo(&fixture, id, repo));
+            assert_finished(&fixture, decision, id, FieldsRefusal::InvalidParams.into());
+        }
+        let decision = route(&fixture, &intake, with_repo(&fixture, "t0004abc", "src/x"));
+        assert_accepted(
+            &fixture,
+            decision,
+            "t0004abc",
+            "t0004abc",
+            SessionFlag::Fresh,
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_path_param_through_a_symlink_in_the_session_is_answered_invalid_params() {
+        let fixture = with_path_param();
+        let key = session_key(&fixture, TASK, IsolationKind::Box);
+        let work_root = fixture.config().work_root_in(&fixture.cache_dir());
+        let area = WorkArea::new(
+            &work_root,
+            &parse_hash(&fixture.requester.identity).unwrap(),
+            &key,
+        );
+        let outside = fixture.tmp.path.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        fs::create_dir_all(area.session_dir()).unwrap();
+        std::os::unix::fs::symlink(&outside, area.session_dir().join("escape")).unwrap();
+
+        let decision = route(
+            &fixture,
+            &intake(&fixture),
+            with_repo(&fixture, TASK, "escape/x"),
+        );
+
         assert_finished(
             &fixture,
             decision,

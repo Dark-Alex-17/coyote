@@ -437,6 +437,7 @@ impl TerminalReply {
 
 const ACCEPTED_REPLY_TAG: &str = "accepted";
 const TERMINAL_REPLY_TAG: &str = "terminal";
+const STARTED_NOTICE_TAG: &str = "started";
 
 pub(crate) fn accepted_reply_id(task_id: &str) -> String {
     reply_id(task_id, ACCEPTED_REPLY_TAG)
@@ -445,6 +446,11 @@ pub(crate) fn accepted_reply_id(task_id: &str) -> String {
 /// The id of the one reply that closes the task, whatever its outcome.
 pub(crate) fn terminal_reply_id(task_id: &str) -> String {
     reply_id(task_id, TERMINAL_REPLY_TAG)
+}
+
+/// The id of the progress notice sent once the task's run starts.
+pub(crate) fn started_notice_id(task_id: &str) -> String {
+    reply_id(task_id, STARTED_NOTICE_TAG)
 }
 
 /// The first 16 bytes of SHA-256 over the task id then `tag`, as 32 lowercase hex
@@ -818,6 +824,15 @@ mod tests {
         assert_eq!(terminal_reply_id(TASK_ID), terminal_reply_id(TASK_ID));
         assert_ne!(terminal_reply_id(TASK_ID), terminal_reply_id("other"));
         assert_eq!(terminal_reply_id("other").len(), 32);
+    }
+
+    #[test]
+    fn the_started_notice_id_is_stable_and_apart_from_every_reply_id() {
+        assert_eq!(started_notice_id(TASK_ID), started_notice_id(TASK_ID));
+        assert_ne!(started_notice_id(TASK_ID), started_notice_id("other"));
+        assert_ne!(started_notice_id(TASK_ID), terminal_reply_id(TASK_ID));
+        assert_ne!(started_notice_id(TASK_ID), accepted_reply_id(TASK_ID));
+        assert_eq!(started_notice_id(TASK_ID).len(), 32);
     }
 
     trait NotClone {

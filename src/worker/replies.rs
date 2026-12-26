@@ -3,12 +3,15 @@
 
 use crate::mesh::message::{Disposition, OutboundPeer, PartLimits, PeerKind, RawPart, SendError};
 use crate::mesh::refusal_reply;
-use crate::mesh::work::fields::{AcceptedFields, FailureReason};
-use crate::mesh::work::task::{TerminalOutcome, accepted_reply_id, terminal_reply_id};
+use crate::mesh::work::fields::{AcceptedFields, FailureReason, ProgressFields};
+use crate::mesh::work::task::{
+    TerminalOutcome, accepted_reply_id, started_notice_id, terminal_reply_id,
+};
 
 use serde_json::Value;
 
 const ACCEPTED_TEXT: &str = "This session took on the task; its result follows in a later reply.";
+const STARTED_TEXT: &str = "This session started the task; its result follows in a later reply.";
 
 pub(crate) fn accepted_reply(
     task_id: &str,
@@ -25,6 +28,23 @@ pub(crate) fn accepted_reply(
     Ok(OutboundPeer {
         id: accepted_reply_id(task_id),
         ..reply
+    })
+}
+
+/// The progress notice sent once the task's run starts. It is a `message` in reply to the
+/// task rather than a `reply`, so it carries no disposition and closes nothing.
+pub(crate) fn started_notice(task_id: &str, thread: &str) -> Result<OutboundPeer, SendError> {
+    let notice = OutboundPeer::new(
+        PeerKind::Message,
+        STARTED_TEXT,
+        None,
+        Some(task_id),
+        Some(ProgressFields::default().to_fields()),
+    )?
+    .with_thread(Some(thread.to_string()))?;
+    Ok(OutboundPeer {
+        id: started_notice_id(task_id),
+        ..notice
     })
 }
 
@@ -173,6 +193,21 @@ mod tests {
         assert_eq!(reply.in_reply_to.as_deref(), Some(TASK));
         assert_eq!(reply.thread.as_deref(), Some(THREAD));
         assert_eq!(reply.fields, Some(json!({"work": {"session": "resumed"}})));
+    }
+
+    #[test]
+    fn the_started_notice_is_a_message_on_the_tasks_thread_under_an_id_of_its_own() {
+        let notice = started_notice(TASK, THREAD).unwrap();
+
+        assert_eq!(notice.id, started_notice(TASK, THREAD).unwrap().id);
+        assert_eq!(notice.id, started_notice_id(TASK));
+        assert_eq!(notice.kind, PeerKind::Message);
+        assert_eq!(notice.disposition, None);
+        assert_eq!(notice.retry_after, None);
+        assert_eq!(notice.in_reply_to.as_deref(), Some(TASK));
+        assert_eq!(notice.thread.as_deref(), Some(THREAD));
+        assert_eq!(notice.content, STARTED_TEXT);
+        assert_eq!(notice.fields, Some(json!({"work": {}})));
     }
 
     #[test]
