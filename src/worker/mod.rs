@@ -2,6 +2,7 @@
 //! envoy attached, every peer message and ask lands in the node's inbox unanswered.
 
 mod boxes;
+mod fetch_inputs;
 mod intake;
 pub(crate) mod owner;
 mod publish;
