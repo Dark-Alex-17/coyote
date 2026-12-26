@@ -41,18 +41,10 @@ pub(crate) fn make_dir_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<()> {
 /// Anything already named `name`, a symlink included, fails it with `AlreadyExists`.
 pub(crate) fn create_file_at(dir: BorrowedFd<'_>, name: &str) -> io::Result<File> {
     let name = entry_name(name)?;
-    let flags =
-        libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
+    let flags = libc::O_WRONLY | libc::O_CREAT | libc::O_EXCL | libc::O_NOFOLLOW | libc::O_CLOEXEC;
     // SAFETY: `name` is NUL-terminated and outlives the call, `dir` is open, and the mode
     // is passed as the promoted `c_uint` that `O_CREAT` reads from the variadic slot.
-    let fd = unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            flags,
-            0o600 as libc::c_uint,
-        )
-    };
+    let fd = unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), flags, 0o600 as libc::c_uint) };
     owned(fd).map(File::from)
 }
 
@@ -110,13 +102,7 @@ fn entry_name(name: &str) -> io::Result<CString> {
 fn open_dir_entry(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<OwnedFd> {
     // SAFETY: `name` is NUL-terminated and outlives the call, and `dir` is open; the
     // result is checked.
-    owned(unsafe {
-        libc::openat(
-            dir.as_raw_fd(),
-            name.as_ptr(),
-            DIR_FLAGS | libc::O_NOFOLLOW,
-        )
-    })
+    owned(unsafe { libc::openat(dir.as_raw_fd(), name.as_ptr(), DIR_FLAGS | libc::O_NOFOLLOW) })
 }
 
 fn is_dir_entry(dir: BorrowedFd<'_>, name: &CStr) -> io::Result<bool> {

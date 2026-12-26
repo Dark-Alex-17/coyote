@@ -273,4 +273,97 @@ mod tests {
             );
         }
     }
+
+    #[cfg(unix)]
+    mod over_the_mesh {
+        use super::*;
+        use crate::mesh::message::{
+            LxmfPeer, PeerLxmf, PeerVia, from_request_body, received_reply,
+        };
+        use crate::mesh::request::{MESSAGE_PATH, OriginName, Reply};
+        use crate::mesh::test_support::network::*;
+        use crate::mesh::test_support::wait_until;
+
+        /// Node B answers on the link, so the notice goes direct and B sees it once.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_started_notice_reaches_the_requester_once_over_a_link() {
+            let pair = NodePair::start_with("worker-started-notice-link", |_| {}, trusting_b).await;
+            pair.introduce_b_to_a().await;
+            let b_instance = pair.responder.desc.address_hash.to_hex_string();
+            let notice = started_notice(TASK, THREAD).unwrap();
+            pair.recorder_b
+                .queue(Script::Reply(Reply::Value(received_reply(&notice.id))));
+
+            let sent = pair
+                .node_a
+                .send_peer_with(&b_instance, &notice, peer_send_options())
+                .await
+                .unwrap();
+
+            assert_eq!(sent.via, PeerVia::Direct);
+            wait_until("node B to receive the started notice", || {
+                pair.recorder_b.seen_on(MESSAGE_PATH).len() == 1
+            })
+            .await;
+            pair.recorder_b
+                .assert_only_a_card_fetch_besides(MESSAGE_PATH);
+            let (_, body) = pair.recorder_b.seen_on(MESSAGE_PATH).remove(0);
+            let received = from_request_body(&body).unwrap();
+            assert_eq!(received.kind, PeerKind::Message);
+            assert_eq!(received.id, started_notice_id(TASK));
+            assert_eq!(received.in_reply_to.as_deref(), Some(TASK));
+            assert_eq!(received.thread.as_deref(), Some(THREAD));
+            assert_eq!(received.disposition, None);
+            assert_eq!(received.fields, Some(json!({"work": {}})));
+            pair.stop_node_a().await;
+        }
+
+        /// Node B has a path but never answers, so node A stores the notice with the
+        /// propagation node, and the node holds exactly that one message.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn the_started_notice_is_stored_once_when_the_requester_is_unreachable() {
+            let (pair, mut node) =
+                pair_with_propagation_node_trusting("worker-started-notice-stored", trusting_b)
+                    .await;
+            pair.introduce_b_to_a().await;
+            let b_instance = pair.responder.desc.address_hash.to_hex_string();
+            pair.recorder_b.queue(Script::Hang);
+            let notice = started_notice(TASK, THREAD).unwrap();
+
+            let sent = pair
+                .node_a
+                .send_peer_with(&b_instance, &notice, peer_send_options())
+                .await
+                .unwrap();
+
+            assert_eq!(sent.via, PeerVia::StoreAndForward);
+            let received = node.next_received().await;
+            let stored = stored_peer(
+                received.bytes(),
+                &pair.responder.identity,
+                &pair.a_desc.identity,
+            );
+            assert_eq!(
+                stored,
+                PeerLxmf::Peer(Box::new(LxmfPeer {
+                    name_hash: OriginName::of(&pair.a_desc.name).0,
+                    kind: PeerKind::Message,
+                    id: started_notice_id(TASK),
+                    in_reply_to: Some(TASK.to_string()),
+                    title: Some(String::new()),
+                    content: STARTED_TEXT.to_string(),
+                    content_lossy: false,
+                    fields: Some(json!({"work": {}})),
+                    thread: Some(THREAD.to_string()),
+                    disposition: None,
+                    retry_after: None,
+                    parts: Vec::new(),
+                    dropped_parts: 0,
+                }))
+            );
+            node.nothing_else_received();
+            pair.stop_node_a().await;
+            node.stop().await;
+        }
+    }
 }
