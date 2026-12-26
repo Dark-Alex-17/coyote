@@ -49,7 +49,9 @@ const NO_ANSWER: &str =
 const FAKE_RNSD: &str = r#"
 import sys, struct, re
 from multiprocessing.connection import Listener
+import os
 port, key, config = int(sys.argv[1]), bytes.fromhex(sys.argv[2]), sys.argv[3]
+served = sys.argv[4] if len(sys.argv) > 4 else None
 def pk(v):
     if isinstance(v, bool): return b'\xc3' if v else b'\xc2'
     if isinstance(v, int): return b'\xcf' + struct.pack('>Q', v)
@@ -58,8 +60,8 @@ def pk(v):
     if isinstance(v, list): return b'\xdd' + struct.pack('>I', len(v)) + b''.join(pk(x) for x in v)
     if isinstance(v, dict): return b'\xdf' + struct.pack('>I', len(v)) + b''.join(pk(k) + pk(x) for k, x in v.items())
     return b'\xc0'
-def stat(name, short, kind):
-    return {"name": name, "short_name": short, "type": kind, "status": True, "rxb": 0, "txb": 0}
+def stat(name, short, kind, up=True):
+    return {"name": name, "short_name": short, "type": kind, "status": up, "rxb": 0, "txb": 0}
 listener = Listener(('127.0.0.1', port), authkey=key)
 while True:
     try:
@@ -67,9 +69,14 @@ while True:
         conn.recv_bytes()
         text = open(config).read()
         ifs = [stat("Shared Instance[%d]" % port, "Shared Instance", "LocalServerInterface")]
-        for block in re.split(r'(?m)^\s*\[\[', text)[1:]:
-            name = block.split(']]', 1)[0]
-            ifs.append(stat("TCPInterface[%s]" % name, name, "TCPClientInterface"))
+        if served and os.path.exists(served):
+            for line in open(served).read().splitlines():
+                name, up = line.rsplit(' ', 1)
+                ifs.append(stat("TCPInterface[%s]" % name, name, "TCPClientInterface", up == "up"))
+        else:
+            for block in re.split(r'(?m)^\s*\[\[', text)[1:]:
+                name = block.split(']]', 1)[0]
+                ifs.append(stat("TCPInterface[%s]" % name, name, "TCPClientInterface"))
         conn.send_bytes(pk({"interfaces": ifs, "rxb": 0, "txb": 0}))
         conn.close()
     except Exception as e:
@@ -118,6 +125,7 @@ enum Service {
 struct Install {
     probe: Probe,
     control_port: u16,
+    mesh_on: bool,
     rnsd: Option<Child>,
 }
 
@@ -133,6 +141,12 @@ impl Drop for Install {
 impl Install {
     /// An rnsd config with discovery on and `blocks` under `[interfaces]`.
     fn new(label: &str, blocks: &[&str]) -> Self {
+        Self::with_mesh(label, blocks, false)
+    }
+
+    /// As `new`, with `mesh.enabled` set to `mesh_on` (the node joins through a silent
+    /// loopback relay).
+    fn with_mesh(label: &str, blocks: &[&str], mesh_on: bool) -> Self {
         let shared_port = silent_listener();
         let control_port = free_port();
         let probe = Probe::fresh("coyote-mesh-network-list", label);
@@ -142,7 +156,7 @@ impl Install {
             .append(&format!(
                 "save_session: false\n\
                  mesh:\n\
-                 \x20 enabled: false\n\
+                 \x20 enabled: {mesh_on}\n\
                  \x20 announce: false\n\
                  \x20 rnsd: {{port: {shared_port}}}\n"
             ))
@@ -150,6 +164,7 @@ impl Install {
         let install = Self {
             probe,
             control_port,
+            mesh_on,
             rnsd: None,
         };
         fs::create_dir_all(install.rns_dir()).unwrap();
@@ -323,14 +338,33 @@ impl Install {
         let mut cmd = self.command();
         cmd.args(["--repl", "--session", "net"]);
         let mut session = spawn_repl(cmd);
+        if self.mesh_on {
+            wait_for_text(&mut session, r"Joined the mesh as you / net");
+        }
         wait_for(&mut session, SESSION_PROMPT);
         settle(&mut session);
         session
     }
 
+    /// Starts the stand-in rnsd serving exactly `served` (name, online) as its interface
+    /// list instead of the config's blocks. `None` when no python3 is installed.
+    fn start_rnsd_serving(&mut self, served: &[(&str, bool)]) -> Option<()> {
+        let file = self.probe.temp_root.join("served");
+        let body: String = served
+            .iter()
+            .map(|(name, up)| format!("{name} {}\n", if *up { "up" } else { "down" }))
+            .collect();
+        fs::write(&file, body).unwrap();
+        self.spawn_rnsd(Some(file))
+    }
+
     /// Starts the stand-in rnsd RPC listener on this install's control port, listing the
     /// `[[...]]` blocks of the config as online. `None` when no python3 is installed.
     fn start_rnsd(&mut self) -> Option<()> {
+        self.spawn_rnsd(None)
+    }
+
+    fn spawn_rnsd(&mut self, served: Option<PathBuf>) -> Option<()> {
         Command::new("python3")
             .arg("--version")
             .stdout(Stdio::null())
@@ -338,11 +372,15 @@ impl Install {
             .status()
             .ok()
             .filter(|status| status.success())?;
-        let child = Command::new("python3")
-            .args(["-c", FAKE_RNSD])
+        let mut rnsd = Command::new("python3");
+        rnsd.args(["-c", FAKE_RNSD])
             .arg(self.control_port.to_string())
             .arg(RPC_KEY_HEX)
-            .arg(self.rns_config())
+            .arg(self.rns_config());
+        if let Some(file) = served {
+            rnsd.arg(file);
+        }
+        let child = rnsd
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::inherit())
@@ -570,11 +608,360 @@ fn remove_while_the_service_reads_another_config_is_refused_before_writing() {
     assert!(
         shown.contains("Nothing was changed: the `")
             && shown.contains(&other.display().to_string()),
-        "no other_config_refusal:\n{shown}"
+        "expected the refusal naming the config the service reads instead:\n{shown}"
     );
     assert!(
         !shown.contains("Coyote will change the mesh service"),
         "the preview came before the refusal:\n{shown}"
     );
     assert!(!restarted(&install.tools_run()));
+}
+
+/// `[[Coyote: New]]`, kept for good, not yet loaded by the service.
+const NEW: &str = "  # Added by Coyote (managed entry)\n  [[Coyote: New]]\n    \
+                   type = TCPClientInterface\n    enabled = Yes\n    \
+                   target_host = new.example.com\n    target_port = 4000\n";
+/// A block the user wrote by hand; Coyote must neither list nor remove it.
+const MINE: &str = "  [[Mine]]\n    type = TCPClientInterface\n    enabled = Yes\n    \
+                    target_host = mine.example.com\n    target_port = 4001\n";
+const Q_LAST: &str = r"is the last public entry Coyote added\. Turn discovery off too, so the mesh service stops finding others\?";
+const Q_WRITE: &str = r"Write this change\?";
+const Q_RESTART: &str = r"Restart the mesh service now\?";
+const READY: &str = r"y/N|Y/n";
+
+fn answer(session: &mut Target, question: &str, key: &str) -> String {
+    let head = wait_for_text(session, question);
+    let tail = wait_for_text(session, READY);
+    session.send(key).unwrap();
+    thread::sleep(Duration::from_millis(200));
+    session.send("\r").unwrap();
+    thread::sleep(Duration::from_millis(200));
+    strip_escapes(format!("{head}{tail}").as_bytes())
+}
+
+fn back_at_prompt(session: &mut Target) -> String {
+    let text = strip_escapes(&wait_for(session, SESSION_PROMPT));
+    format!("{text}{}", settle(session))
+}
+
+/// A live interface list: an online entry is connected, an offline one is not, one the
+/// service has not loaded waits for a restart and the footer explains it; a hand-written
+/// block is not listed.
+#[test]
+fn list_shows_connected_not_connected_and_waits_for_a_restart() {
+    let mut install = Install::new("list-states", &[HUB, KEEP, NEW, MINE]);
+    if install
+        .start_rnsd_serving(&[
+            ("Coyote: Hub", true),
+            ("Coyote: Keep", false),
+            ("Mine", true),
+        ])
+        .is_none()
+    {
+        eprintln!("skipped: no python3 for the stand-in rnsd");
+        return;
+    }
+    let mut session = install.start();
+    let shown = run(&mut session, ".mesh network list", r"discovery: on");
+    exit_clean(&mut session);
+
+    assert_eq!(row(&shown, "Hub")[3], "connected", "{shown}");
+    assert_eq!(row(&shown, "Keep")[3], "not connected", "{shown}");
+    assert_eq!(
+        row(&shown, "New"),
+        [
+            "New",
+            "new.example.com:4000",
+            "for good",
+            "waits for a restart"
+        ],
+        "{shown}"
+    );
+    assert!(
+        shown.contains(
+            "An entry that waits for a restart is loaded when the mesh service restarts."
+        ),
+        "{shown}"
+    );
+    assert!(
+        !shown.contains("mine.example.com"),
+        "a hand-written block was listed:\n{shown}"
+    );
+    assert!(!shown.contains(NO_ANSWER), "{shown}");
+}
+
+/// No name prints the usage and changes nothing.
+#[test]
+fn remove_without_a_name_prints_usage() {
+    let install = Install::new("remove-usage", &[HUB]);
+    let before = install.read_rns();
+    let mut session = install.start();
+    let shown = run(&mut session, ".mesh network remove", r"<name>");
+    exit_clean(&mut session);
+    assert!(
+        shown.contains(".mesh network remove <name> [--yes]"),
+        "no usage:\n{shown}"
+    );
+    assert_eq!(install.read_rns(), before);
+    assert!(!install.rns_backup().exists());
+    assert_eq!(install.tools_run(), "");
+}
+
+/// Not the last entry: no discovery question, the preview names only the removal, and
+/// No at "Write this change?" changes nothing.
+#[test]
+fn remove_of_one_of_two_entries_asks_no_discovery_question_and_no_changes_nothing() {
+    let install = Install::new("remove-decline", &[HUB, KEEP]);
+    install.set_service(Service::Running(install.rns_dir()));
+    let before = install.read_rns();
+    let mut session = install.start();
+    session.send(".mesh network remove keep\r").unwrap();
+    let shown = answer(&mut session, Q_WRITE, "n");
+    let after = back_at_prompt(&mut session);
+    exit_clean(&mut session);
+
+    assert!(
+        !regex_is(&shown, Q_LAST),
+        "asked the discovery question:\n{shown}"
+    );
+    for want in [
+        format!(
+            "Coyote will change the mesh service (rnsd) config at {}:",
+            install.rns_config().display()
+        ),
+        "remove  Keep  keep.example.net:4965".to_string(),
+        "The old file is kept as config.bak.".to_string(),
+    ] {
+        assert!(shown.contains(&want), "lacks {want:?}:\n{shown}");
+    }
+    assert!(!shown.contains("discover_interfaces"), "{shown}");
+    assert!(after.contains("Nothing was changed."), "{after}");
+    assert_eq!(install.read_rns(), before);
+    assert!(!install.rns_backup().exists());
+    assert!(!restarted(&install.tools_run()));
+}
+
+/// Declining to turn discovery off removes the last entry and leaves discovery on; the
+/// restart is then a separate question, and No there does not restart.
+#[test]
+fn remove_last_entry_declining_discovery_off_keeps_discovery_and_asks_restart_separately() {
+    let install = Install::new("remove-last-keep-discovery", &[HUB, MINE]);
+    install.set_service(Service::Running(install.rns_dir()));
+    let mut session = install.start();
+    session.send(".mesh network remove HUB\r").unwrap();
+    let mut shown = answer(&mut session, Q_LAST, "n");
+    assert!(
+        shown.contains("'Hub' is the last public entry Coyote added. Turn discovery off too, so the mesh service stops finding others?"),
+        "{shown}"
+    );
+    assert!(
+        shown.contains("Y/n"),
+        "the discovery question does not default to yes:\n{shown}"
+    );
+    shown.push_str(&answer(&mut session, Q_WRITE, "y"));
+    assert!(
+        !restarted(&install.tools_run()),
+        "restarted before the restart question"
+    );
+    shown.push_str(&answer(&mut session, Q_RESTART, "n"));
+    shown.push_str(&back_at_prompt(&mut session));
+    exit_clean(&mut session);
+
+    assert!(
+        shown.contains("remove  Hub  hub.example.org:4242"),
+        "{shown}"
+    );
+    assert!(!shown.contains("set     discover_interfaces"), "{shown}");
+    let written = install.read_rns();
+    assert!(!written.contains("Coyote: Hub"), "{written}");
+    assert!(
+        written.contains("[[Mine]]"),
+        "the hand-written block was touched:\n{written}"
+    );
+    assert!(written.contains("discover_interfaces = Yes"), "{written}");
+    assert!(install.rns_backup().exists());
+    assert!(
+        !restarted(&install.tools_run()),
+        "No at the restart question restarted"
+    );
+}
+
+/// Discovery already off: removing the last entry asks no discovery question.
+#[test]
+fn remove_last_entry_with_discovery_off_asks_no_discovery_question() {
+    let install = Install::new("remove-disc-off", &[HUB]);
+    let text = install
+        .read_rns()
+        .replace("discover_interfaces = Yes", "discover_interfaces = No");
+    fs::write(install.rns_config(), text).unwrap();
+    let mut session = install.start();
+    session.send(".mesh network remove Hub\r").unwrap();
+    let shown = answer(&mut session, Q_WRITE, "n");
+    back_at_prompt(&mut session);
+    exit_clean(&mut session);
+    assert!(
+        !regex_is(&shown, Q_LAST),
+        "asked the discovery question:\n{shown}"
+    );
+    assert!(!shown.contains("set     discover_interfaces"), "{shown}");
+}
+
+/// A config Coyote cannot write: nothing written, the manual text names the block, the
+/// discovery setting and the restart step.
+#[test]
+fn remove_from_an_unwritable_config_prints_the_change_to_make_by_hand() {
+    let install = Install::new("remove-manual", &[HUB]);
+    let before = install.read_rns();
+    fs::set_permissions(install.rns_config(), fs::Permissions::from_mode(0o444)).unwrap();
+    fs::set_permissions(install.rns_dir(), fs::Permissions::from_mode(0o555)).unwrap();
+    let mut session = install.start();
+    let shown = run(
+        &mut session,
+        ".mesh network remove Hub --yes",
+        r"restart the mesh service",
+    );
+    exit_clean(&mut session);
+    fs::set_permissions(install.rns_dir(), fs::Permissions::from_mode(0o700)).unwrap();
+    fs::set_permissions(install.rns_config(), fs::Permissions::from_mode(0o600)).unwrap();
+
+    assert_eq!(install.read_rns(), before);
+    for want in [
+        format!("Coyote cannot write {} (", install.rns_config().display()),
+        "To make the change yourself, delete the block [[Coyote: Hub]] under [interfaces] and the comment line above it".to_string(),
+        "and set this under [reticulum]:".to_string(),
+        "  discover_interfaces = no".to_string(),
+        "After you make the change, restart the mesh service".to_string(),
+    ] {
+        assert!(shown.contains(&want), "lacks {want:?}:\n{shown}");
+    }
+}
+
+/// Group help lists list and remove with the approved rows.
+#[test]
+fn network_help_lists_list_and_remove() {
+    let install = Install::new("help", &[]);
+    let mut session = install.start();
+    let group = run(&mut session, ".mesh network help", r"remove");
+    exit_clean(&mut session);
+    for want in [
+        "Show the public entries Coyote added and whether each is connected",
+        "Remove a public entry Coyote added, then restart the mesh service",
+        "The mesh service has a working connection to the entry right now.",
+    ] {
+        assert!(group.contains(want), "lacks {want:?}:\n{group}");
+    }
+}
+
+fn regex_is(text: &str, pattern: &str) -> bool {
+    fancy_regex::Regex::new(pattern)
+        .unwrap()
+        .is_match(text)
+        .unwrap_or(false)
+}
+
+fn doctor_and_overview(install: &Install) -> (String, String) {
+    let mut session = install.start();
+    let doctor = run(&mut session, ".mesh doctor", r"Summary: ");
+    let overview = run(&mut session, ".mesh", r"wider network: ");
+    exit_clean(&mut session);
+    (doctor, overview)
+}
+
+fn check_line<'a>(doctor: &'a str, name: &str) -> &'a str {
+    doctor
+        .lines()
+        .find(|l| l.contains(name) && (l.contains("pass") || l.contains("warn")))
+        .unwrap_or_else(|| panic!("no {name:?} check:\n{doctor}"))
+}
+
+#[test]
+fn doctor_and_overview_with_none_added_say_only_this_network() {
+    let mut install = Install::with_mesh("dr-none", &[], true);
+    if install.start_rnsd().is_none() {
+        return;
+    }
+    let (doctor, overview) = doctor_and_overview(&install);
+    let line = check_line(&doctor, "wider network");
+    assert!(line.trim_start().starts_with("pass"), "{doctor}");
+    assert!(
+        line.contains("only this network; Coyote has not added a public entry"),
+        "{doctor}"
+    );
+    assert!(
+        doctor
+            .contains("next step: run `.mesh network find` to reach sessions beyond this network"),
+        "{doctor}"
+    );
+    assert!(
+        overview.contains("wider network: only this network"),
+        "{overview}"
+    );
+}
+
+#[test]
+fn doctor_and_overview_with_an_online_entry_say_connected_through_it() {
+    let mut install = Install::with_mesh("dr-on", &[HUB, KEEP], true);
+    if install
+        .start_rnsd_serving(&[("Coyote: Hub", true), ("Coyote: Keep", false)])
+        .is_none()
+    {
+        return;
+    }
+    let (doctor, overview) = doctor_and_overview(&install);
+    let line = check_line(&doctor, "wider network");
+    assert!(line.trim_start().starts_with("pass"), "{doctor}");
+    assert!(line.contains("connected through 'Hub'"), "{doctor}");
+    assert!(!line.contains("Keep"), "{doctor}");
+    assert!(
+        overview.contains("wider network: connected through 'Hub'"),
+        "{overview}"
+    );
+}
+
+#[test]
+fn doctor_and_overview_with_entries_but_none_online_warn() {
+    let mut install = Install::with_mesh("dr-down", &[HUB, KEEP], true);
+    if install
+        .start_rnsd_serving(&[("Coyote: Hub", false), ("Discovered", true)])
+        .is_none()
+    {
+        return;
+    }
+    let (doctor, overview) = doctor_and_overview(&install);
+    let line = check_line(&doctor, "wider network");
+    assert!(line.trim_start().starts_with("warn"), "{doctor}");
+    assert!(
+        line.contains("2 public entries added, none connected"),
+        "{doctor}"
+    );
+    assert!(
+        doctor.contains("next step: `.mesh network list` shows each one; an entry may be down or a firewall may block it"),
+        "{doctor}"
+    );
+    assert!(
+        overview.contains("wider network: not connected (2 public entries added)"),
+        "{overview}"
+    );
+}
+
+#[test]
+fn doctor_and_overview_with_a_silent_service_say_not_known() {
+    let install = Install::with_mesh("dr-silent", &[HUB], true);
+    let (doctor, overview) = doctor_and_overview(&install);
+    let line = check_line(&doctor, "wider network");
+    assert!(line.trim_start().starts_with("warn"), "{doctor}");
+    assert!(
+        line.contains("the mesh service did not answer, so Coyote cannot tell"),
+        "{doctor}"
+    );
+    assert!(overview.contains("wider network: not known"), "{overview}");
+}
+
+#[test]
+fn overview_with_the_mesh_off_has_no_wider_network_line() {
+    let install = Install::new("ov-off", &[HUB]);
+    let mut session = install.start();
+    let overview = run(&mut session, ".mesh", r"\.mesh on");
+    exit_clean(&mut session);
+    assert!(!overview.contains("wider network:"), "{overview}");
 }

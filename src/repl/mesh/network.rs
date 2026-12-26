@@ -1709,6 +1709,99 @@ mod tests {
         assert_eq!(probe.polls(), 0);
     }
 
+    const UNMARKED_HUB: &str = "  [[Coyote: Hub]]\n    type = TCPClientInterface\n    \
+                                enabled = Yes\n    target_host = hub.example.org\n    \
+                                target_port = 4242\n";
+
+    /// `Mine` added as find adds it, with a hand-written `[[Coyote: Hub]]` and no marker
+    /// line right above Mine's marker. The backup that adding Mine wrote is removed, so a
+    /// `config.bak` afterwards comes from the remove.
+    fn config_with_unmarked_hub() -> TempDir {
+        let dir = config_with(&[("Mine", "mine.example.org", false)]);
+        let path = config_path(&dir);
+        let marker = "  # Added by Coyote (managed entry)\n";
+        let text = fs::read_to_string(&path).unwrap();
+        assert_eq!(text.matches(marker).count(), 1, "{text}");
+        fs::write(
+            &path,
+            text.replace(marker, &format!("{UNMARKED_HUB}{marker}")),
+        )
+        .unwrap();
+        fs::remove_file(dir.path.join("config.bak")).unwrap();
+        dir
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_block_without_the_marker_is_not_removed_even_when_its_name_matches() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let dir = config_with_unmarked_hub();
+        let path = config_path(&dir);
+        let before = fs::read_to_string(&path).unwrap();
+        let tools = Tools::new(|_| panic!("no service tool runs for a block Coyote did not add"));
+        let probe = Probe::new(None);
+        let run = Removal {
+            dir: &dir,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+        };
+
+        remove(run, Some("Hub"), true).await.unwrap();
+
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                "Nothing was changed: Coyote added no public entry named 'Hub'. `.mesh network list` shows the ones it added."
+            ]
+        );
+        assert_eq!(fs::read_to_string(&path).unwrap(), before);
+        assert!(!dir.path.join("config.bak").exists());
+        assert_eq!(probe.polls(), 0);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn removing_a_marked_entry_leaves_the_unmarked_block_beside_it_byte_identical() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[]);
+        let reference = config_with(&[("Mine", "mine.example.org", false)]);
+        let reference_tools = agent_in(&reference.path);
+        let reference_probe = Probe::new(Some(Vec::new()));
+        let reference_run = Removal {
+            dir: &reference,
+            platform: Platform::MacOs,
+            tools: &reference_tools,
+            probe: &reference_probe,
+        };
+        remove(reference_run, Some("Mine"), true).await.unwrap();
+        let without_mine = fs::read_to_string(config_path(&reference)).unwrap();
+
+        let dir = config_with_unmarked_hub();
+        let path = config_path(&dir);
+        let tools = agent_in(&dir.path);
+        let probe = Probe::new(Some(Vec::new()));
+        let run = Removal {
+            dir: &dir,
+            platform: Platform::MacOs,
+            tools: &tools,
+            probe: &probe,
+        };
+
+        remove(run, Some("Mine"), true).await.unwrap();
+
+        let written = fs::read_to_string(&path).unwrap();
+        assert_eq!(written.matches(UNMARKED_HUB).count(), 1, "{written}");
+        assert!(!written.contains("Coyote: Mine"), "{written}");
+        assert!(!written.contains("Added by Coyote"), "{written}");
+        assert_eq!(
+            written.replacen(UNMARKED_HUB, "", 1),
+            without_mine,
+            "removing Mine changed more than Mine's block and marker line"
+        );
+    }
+
     #[tokio::test]
     #[serial]
     async fn a_service_reading_another_config_refuses_the_remove_before_the_preview() {
