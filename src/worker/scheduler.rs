@@ -587,7 +587,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
         let workspace = self.ensure_box(&placement).await.map_err(failed)?;
         stage_parts(&placement.area.inputs_dir(&placement.task), &input.parts).map_err(failed)?;
-        write_inputs(&placement.area.inputs_dir(&placement.task), &fetched).map_err(failed)?;
+        write_inputs(&placement.area, &placement.task, &fetched).map_err(failed)?;
         let work_dir = workspace
             .to_str()
             .context("The work session dir is not UTF-8")
@@ -2048,6 +2048,32 @@ mod tests {
         );
         assert!(driver.runs().await.runs.is_empty());
         assert!(driver.calls().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_fetched_input_under_a_linked_inputs_dir_fails_the_task_with_no_run() {
+        let driver = Driver::new("scheduler-fetch-linked-inputs").await;
+        driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
+        driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
+        driver.fetcher.serve("shared/in.txt", b"in");
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &driver.record("t1"));
+        let outside = driver.fixture.tmp.path.join("outside");
+        fs::create_dir_all(&outside).unwrap();
+        std::os::unix::fs::symlink(&outside, session.join("inputs")).unwrap();
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(driver.fetcher.calls().len(), 1);
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::Error.into(), "")]
+        );
+        assert!(driver.runs().await.runs.is_empty());
+        assert!(names_in(&outside.join("t1")).is_empty());
     }
 
     #[tokio::test]

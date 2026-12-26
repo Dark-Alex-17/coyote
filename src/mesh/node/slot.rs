@@ -2380,7 +2380,7 @@ impl InputFetcher for MeshSlot {
         let route = runtime
             .resolve_route(destination)
             .await
-            .context("no live Link to the requester")?;
+            .context("no route to the requester")?;
         runtime
             .fetch_reply(route, &path, None)
             .await

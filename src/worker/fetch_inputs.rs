@@ -1,18 +1,23 @@
 //! The reference `file` parts of a task: fetched by node code from the requester instance
 //! before the run, checked against the size and hash each part names, and written into
 //! the task's inputs dir beside the parts `stage_parts` writes. No model sees a fetch.
+//! A reference part whose name is not a path segment fails the task, where `stage_parts`
+//! skips such an inline part: a reference is a fetch the requester asked for, so it fails
+//! closed.
 
 use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
 use crate::mesh::file_share::{FILE_FETCH_REQUEST_TIMEOUT, FetchReply, InputFetcher};
 use crate::mesh::hex_lower;
 use crate::mesh::message::{PEER_LINK_TIMEOUT, Part};
 use crate::mesh::wire_path::WirePath;
+use crate::mesh::work::area::{RESERVED_DIRS, WorkArea, names_dir};
+use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::{Context, Result, anyhow, bail};
 use sha2::{Digest, Sha256};
-use std::fs::OpenOptions;
+use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Component, Path};
 use std::time::Duration;
 
 /// How long one part's fetch may take: the request's own deadline plus bringing its link up.
@@ -107,9 +112,20 @@ fn check_bytes(bytes: &[u8], size: u64, sha256: &str) -> Result<()> {
     Ok(())
 }
 
-/// Writes each fetched input into `dir` as a new file, refusing any entry already there,
-/// a link included.
-pub(super) fn write_inputs(dir: &Path, inputs: &[FetchedInput]) -> Result<()> {
+/// Writes each fetched input into `area.inputs_dir(task)` as a new file, refusing any
+/// entry already there, a link included. `inputs/<task>` is a reserved dir so that no
+/// param can name it, yet it is the node's own staging dir: fetched inputs go there and
+/// never into the run state dir. Call it after `stage_parts` has made the dir.
+pub(super) fn write_inputs(
+    area: &WorkArea,
+    task: &WorkerTaskId,
+    inputs: &[FetchedInput],
+) -> Result<()> {
+    if inputs.is_empty() {
+        return Ok(());
+    }
+    let dir = area.inputs_dir(task);
+    check_inputs_dir(area, &dir)?;
     for input in inputs {
         let path = dir.join(&input.name);
         let mut file = OpenOptions::new()
@@ -119,6 +135,36 @@ pub(super) fn write_inputs(dir: &Path, inputs: &[FetchedInput]) -> Result<()> {
             .with_context(|| format!("Failed to create '{}'", path.display()))?;
         file.write_all(&input.bytes)
             .with_context(|| format!("Failed to write '{}'", path.display()))?;
+    }
+    Ok(())
+}
+
+/// Refuses `dir` unless it is `<session>/inputs/<task>`, a dir one below the reserved
+/// inputs dir, with both levels real dirs rather than links out of the area.
+fn check_inputs_dir(area: &WorkArea, dir: &Path) -> Result<()> {
+    let session = area.session_dir();
+    let relative = dir
+        .strip_prefix(session)
+        .context("The inputs dir is outside the session dir")?;
+    let mut components = relative.components();
+    let (Some(Component::Normal(top)), Some(Component::Normal(_)), None) =
+        (components.next(), components.next(), components.next())
+    else {
+        bail!("The inputs dir is not one dir below a reserved dir");
+    };
+    let is_inputs = WorkArea::is_reserved(relative)
+        && top
+            .to_str()
+            .is_some_and(|top| names_dir(top, RESERVED_DIRS[1]));
+    if !is_inputs {
+        bail!("The inputs dir is not under the reserved inputs dir");
+    }
+    for level in [session.join(top), dir.to_path_buf()] {
+        let meta = fs::symlink_metadata(&level)
+            .with_context(|| format!("Failed to inspect '{}'", level.display()))?;
+        if !meta.file_type().is_dir() {
+            bail!("'{}' is not a dir", level.display());
+        }
     }
     Ok(())
 }
@@ -184,7 +230,7 @@ pub(crate) mod fake {
             let answer = self.answers.lock().unwrap().get(path).cloned();
             match answer {
                 Some(answer) => answer.map_err(|why| anyhow!(why)),
-                None => bail!("no live Link to the requester"),
+                None => bail!("no route to the requester"),
             }
         }
     }
@@ -195,9 +241,13 @@ mod tests {
     use super::fake::FakeFetcher;
     use super::*;
     use crate::mesh::test_support::TempDir;
-    use std::fs;
+    use crate::mesh::trust::parse_hash;
+    use crate::mesh::work::area::RUN_STATE_DIR;
+    use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey};
+    use std::path::PathBuf;
 
     const DESTINATION: &str = "cdcdcdcdcdcdcdcdcdcdcdcdcdcdcdcd";
+    const IDENTITY: &str = "0123456789abcdef0123456789abcdef";
 
     fn reference(name: &str, path: &str, bytes: &[u8]) -> Part {
         Part::File {
@@ -207,6 +257,48 @@ mod tests {
             staged: None,
             reference: Some(path.to_string()),
         }
+    }
+
+    /// An area under `tmp/work` whose inputs dir for task `t1` exists, as `stage_parts`
+    /// leaves it.
+    fn area(tmp: &TempDir) -> (WorkArea, WorkerTaskId) {
+        let identity = parse_hash(IDENTITY).unwrap();
+        let session = WorkSessionKey::new(
+            &identity,
+            &parse_hash(DESTINATION).unwrap(),
+            "thread-one",
+            IsolationKind::Box,
+        );
+        let area = WorkArea::new(&tmp.path.join("work"), &identity, &session);
+        let task = WorkerTaskId::parse("t1").unwrap();
+        fs::create_dir_all(area.inputs_dir(&task)).unwrap();
+        (area, task)
+    }
+
+    fn input(name: &str) -> FetchedInput {
+        FetchedInput {
+            name: name.to_string(),
+            bytes: b"a".to_vec(),
+        }
+    }
+
+    /// Every entry under `root` with its bytes when it is a file, links not followed.
+    fn tree(root: &Path) -> Vec<(PathBuf, Option<Vec<u8>>)> {
+        let mut entries = Vec::new();
+        let mut pending = vec![root.to_path_buf()];
+        while let Some(dir) = pending.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let path = entry.unwrap().path();
+                let kind = fs::symlink_metadata(&path).unwrap().file_type();
+                if kind.is_dir() {
+                    pending.push(path.clone());
+                }
+                let bytes = kind.is_file().then(|| fs::read(&path).unwrap());
+                entries.push((path, bytes));
+            }
+        }
+        entries.sort();
+        entries
     }
 
     #[test]
@@ -297,27 +389,109 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_name_that_is_not_a_segment_or_a_size_above_the_cap_fails_before_any_fetch() {
+    async fn a_name_that_is_not_one_path_segment_fails_before_any_fetch() {
+        let fetcher = FakeFetcher::default();
+        let reserved = format!("{RUN_STATE_DIR}/x");
+        for name in ["..", "../x", "a/b.txt", &reserved, "/abs"] {
+            let part = reference(name, "shared/a.txt", b"a");
+
+            let err = fetch_inputs(&fetcher, DESTINATION, &[part])
+                .await
+                .unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                "Input part 0 has a name that is not a path segment",
+                "{name}"
+            );
+        }
+        assert!(fetcher.calls().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_size_above_the_cap_fails_before_any_fetch() {
         let fetcher = FakeFetcher::default();
         let mut oversize = reference("big.bin", "shared/big.bin", b"x");
         if let Part::File { size, .. } = &mut oversize {
             *size = MAX_FETCH_FILE_BYTES + 1;
         }
-        for part in [reference("a/b.txt", "shared/a.txt", b"a"), oversize] {
-            assert!(fetch_inputs(&fetcher, DESTINATION, &[part]).await.is_err());
-        }
+
+        let err = fetch_inputs(&fetcher, DESTINATION, &[oversize])
+            .await
+            .unwrap_err();
+
+        assert_eq!(
+            err.to_string(),
+            format!(
+                "Input part 0 is {} bytes, above the {MAX_FETCH_FILE_BYTES}-byte limit",
+                MAX_FETCH_FILE_BYTES + 1
+            )
+        );
         assert!(fetcher.calls().is_empty());
     }
 
     #[test]
     fn writing_refuses_an_entry_already_there() {
         let tmp = TempDir::new("fetch-inputs-write");
-        let input = || FetchedInput {
-            name: "00-a.txt".to_string(),
-            bytes: b"a".to_vec(),
-        };
-        write_inputs(&tmp.path, &[input()]).unwrap();
-        assert_eq!(fs::read(tmp.path.join("00-a.txt")).unwrap(), b"a");
-        assert!(write_inputs(&tmp.path, &[input()]).is_err());
+        let (area, task) = area(&tmp);
+        write_inputs(&area, &task, &[input("00-a.txt")]).unwrap();
+        let written = area.inputs_dir(&task).join("00-a.txt");
+        assert_eq!(fs::read(&written).unwrap(), b"a");
+        let before = tree(&tmp.path);
+
+        assert!(write_inputs(&area, &task, &[input("00-a.txt")]).is_err());
+
+        assert_eq!(tree(&tmp.path), before);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_refuses_a_link_planted_at_the_file_name() {
+        for target in ["outside.txt", "missing.txt"] {
+            let tmp = TempDir::new("fetch-inputs-file-link");
+            let (area, task) = area(&tmp);
+            fs::write(tmp.path.join("outside.txt"), b"outside").unwrap();
+            let link = area.inputs_dir(&task).join("00-a.txt");
+            std::os::unix::fs::symlink(tmp.path.join(target), &link).unwrap();
+            let before = tree(&tmp.path);
+
+            let err = write_inputs(&area, &task, &[input("00-a.txt")]).unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!("Failed to create '{}'", link.display()),
+                "{target}"
+            );
+            assert_eq!(tree(&tmp.path), before, "{target}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_refuses_an_inputs_dir_level_that_is_a_link_out_of_the_area() {
+        for depth in [1, 2] {
+            let tmp = TempDir::new("fetch-inputs-dir-link");
+            let (area, task) = area(&tmp);
+            let outside = tmp.path.join("outside");
+            fs::create_dir_all(outside.join(task.as_segment())).unwrap();
+            let dir = area.inputs_dir(&task);
+            let level = if depth == 1 {
+                dir.parent().unwrap().to_path_buf()
+            } else {
+                dir.clone()
+            };
+            fs::remove_dir_all(&level).unwrap();
+            std::os::unix::fs::symlink(&outside, &level).unwrap();
+            let before = tree(&tmp.path);
+
+            let err = write_inputs(&area, &task, &[input("00-a.txt")]).unwrap_err();
+
+            assert_eq!(
+                err.to_string(),
+                format!("'{}' is not a dir", level.display()),
+                "depth {depth}"
+            );
+            assert_eq!(tree(&tmp.path), before, "depth {depth}");
+        }
     }
 }

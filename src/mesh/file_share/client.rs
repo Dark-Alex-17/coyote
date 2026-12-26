@@ -180,7 +180,7 @@ pub(crate) enum FetchReply {
 pub(crate) trait InputFetcher: Send + Sync {
     /// The live answer of the instance `destination`, lowercase hex, to a fetch of `path`,
     /// asked without `if_sha256` so an `ok` carries the bytes. Nothing is staged. The
-    /// mesh being off, or no live Link to `destination`, is an error.
+    /// mesh being off, or no route to `destination`, is an error.
     async fn fetch(&self, destination: &str, path: &str) -> anyhow::Result<FetchReply>;
 }
 
