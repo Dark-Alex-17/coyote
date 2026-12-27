@@ -3,6 +3,8 @@
 //! prints nothing and writes nothing; `config::mesh_block::apply` writes the block.
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, MeshRnsd};
+use crate::mesh::public_nodes::Platform;
+use crate::mesh::service_install::{self, Relay, served_by_relay};
 use crate::mesh::{DialAdvice, DialFailure, InterfaceState, LocalEndpoint};
 
 use anyhow::{Context, Result};
@@ -17,7 +19,7 @@ pub(crate) const INSTALL_COMMAND_UNIX: &str = "curl -fsSL https://raw.githubuser
 /// The Windows twin of [`INSTALL_COMMAND_UNIX`].
 pub(crate) const INSTALL_COMMAND_WINDOWS: &str = "powershell -NoProfile -ExecutionPolicy Bypass -Command \"iwr -useb https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.ps1 | iex\"";
 
-pub(crate) const SERVICE_NOT_RUNNING: &str = "The mesh service (`rnsd`) is not running on this machine. This one command installs it and keeps it running:";
+pub(crate) const DEFAULT_SERVICE: &str = "The default one";
 pub(crate) const APPLY_WITH_OFF_ON: &str =
     "The mesh is on: run `.mesh off`, then `.mesh on`, to apply connection changes.";
 pub(crate) const REACH_WIDER_NETWORK: &str = "To reach sessions beyond this network, run:";
@@ -141,21 +143,49 @@ pub(crate) struct SettingChange {
     pub after: Option<String>,
 }
 
-/// What is left to the user once the block is written. Never run for them.
+/// What is left once the block is written. Only an `Install::Offer` acts, and only once
+/// the user agrees; every other step is printed for the user to take.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum NextStep {
-    /// The mesh service is missing: the one command that installs it.
-    InstallService { command: &'static str },
+    /// The mesh service is missing.
+    InstallService(Install),
     /// The mesh is on and the running node keeps its old connection until it rejoins.
     ApplyWithOffOn,
     /// The user wants sessions beyond this network: the command that adds public entries.
     FindWiderNetwork,
 }
 
+/// How a missing mesh service gets installed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Install {
+    /// The bundled relay script can install it, once the user agrees.
+    Offer(Relay),
+    /// The relay script does not run on this platform: the steps by hand.
+    OtherPlatform,
+    /// The configured mesh service is not the one the relay script sets up.
+    OtherService { rnsd: MeshRnsd, platform: Platform },
+}
+
+impl Install {
+    fn for_service(rnsd: &MeshRnsd, platform: Platform) -> Self {
+        if !served_by_relay(rnsd) {
+            return Self::OtherService {
+                rnsd: rnsd.clone(),
+                platform,
+            };
+        }
+        Relay::for_platform(platform).map_or(Self::OtherPlatform, Self::Offer)
+    }
+}
+
 impl NextStep {
     pub(crate) fn text(&self) -> String {
         match self {
-            Self::InstallService { command } => format!("{SERVICE_NOT_RUNNING}\n  {command}"),
+            Self::InstallService(Install::Offer(relay)) => service_install::offer_text(*relay),
+            Self::InstallService(Install::OtherPlatform) => service_install::other_platform_text(),
+            Self::InstallService(Install::OtherService { rnsd, platform }) => {
+                service_install::other_service_text(&service_text(rnsd), *platform)
+            }
             Self::ApplyWithOffOn => APPLY_WITH_OFF_ON.to_string(),
             Self::FindWiderNetwork => {
                 format!("{REACH_WIDER_NETWORK}\n  {FIND_WIDER_NETWORK_COMMAND}")
@@ -176,13 +206,13 @@ pub(crate) struct SetupPlan {
 /// The plan for `answers` over `current`, the `mesh:` block as written
 /// (`config::mesh_block::current`). Every key the answers do not cover is kept, and a key
 /// that would only spell out its default is not added. `mesh_on` is whether this session
-/// has joined; `windows` picks the install command.
+/// has joined; `platform` decides whether a missing mesh service can be installed here.
 pub(crate) fn plan(
     current: &Value,
     answers: &SetupAnswers,
     mesh_on: bool,
     service: ServiceSeen,
-    windows: bool,
+    platform: Platform,
 ) -> Result<SetupPlan> {
     let before = effective(current)?;
     let mut block = current.as_object().cloned().unwrap_or_default();
@@ -216,9 +246,10 @@ pub(crate) fn plan(
     let changes = changes(&before, &after);
     let mut next_steps = Vec::new();
     if service == ServiceSeen::NotRunning {
-        next_steps.push(NextStep::InstallService {
-            command: install_command(windows),
-        });
+        next_steps.push(NextStep::InstallService(Install::for_service(
+            &answers.rnsd,
+            platform,
+        )));
     }
     if mesh_on && !changes.is_empty() {
         next_steps.push(NextStep::ApplyWithOffOn);
@@ -238,6 +269,21 @@ pub(crate) fn install_command(windows: bool) -> &'static str {
         INSTALL_COMMAND_WINDOWS
     } else {
         INSTALL_COMMAND_UNIX
+    }
+}
+
+/// The mesh service `rnsd` names, as the wizard shows it.
+pub(crate) fn service_text(rnsd: &MeshRnsd) -> String {
+    let name = rnsd
+        .instance
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty());
+    match (name, rnsd.port) {
+        (Some(name), Some(port)) => format!("{name} on port {port}"),
+        (None, Some(port)) => format!("port {port}"),
+        (Some(name), None) => name.to_string(),
+        (None, None) => DEFAULT_SERVICE.to_string(),
     }
 }
 
@@ -363,7 +409,14 @@ mod tests {
     }
 
     fn plan_for(current: &Value, answers: &SetupAnswers) -> SetupPlan {
-        plan(current, answers, false, ServiceSeen::Running, false).unwrap()
+        plan(
+            current,
+            answers,
+            false,
+            ServiceSeen::Running,
+            Platform::Linux,
+        )
+        .unwrap()
     }
 
     fn change(key: &'static str, before: Option<&str>, after: Option<&str>) -> SettingChange {
@@ -435,7 +488,14 @@ mod tests {
             "person_name": "Ada",
             "enabled": true,
         });
-        let plan = plan(&current, &answers(), true, ServiceSeen::Running, false).unwrap();
+        let plan = plan(
+            &current,
+            &answers(),
+            true,
+            ServiceSeen::Running,
+            Platform::Linux,
+        )
+        .unwrap();
 
         assert_eq!(plan.block, current);
         assert!(plan.changes.is_empty());
@@ -542,7 +602,14 @@ mod tests {
             mailbox_server: Some("not-hex".to_string()),
             ..answers()
         };
-        let err = plan(&Value::Null, &answers, false, ServiceSeen::Running, false).unwrap_err();
+        let err = plan(
+            &Value::Null,
+            &answers,
+            false,
+            ServiceSeen::Running,
+            Platform::Linux,
+        )
+        .unwrap_err();
         assert!(
             err.to_string().contains("not a mailbox server address"),
             "{err}"
@@ -559,7 +626,14 @@ mod tests {
             join_at_startup: false,
             ..answers()
         };
-        let err = plan(&Value::Null, &answers, false, ServiceSeen::Running, false).unwrap_err();
+        let err = plan(
+            &Value::Null,
+            &answers,
+            false,
+            ServiceSeen::Running,
+            Platform::Linux,
+        )
+        .unwrap_err();
         assert_eq!(err.to_string(), crate::config::mesh_config::RNSD_PORT_ZERO);
     }
 
@@ -585,28 +659,110 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_mesh_service_yields_the_install_command_for_the_platform() {
-        for (windows, command) in [
-            (false, INSTALL_COMMAND_UNIX),
-            (true, INSTALL_COMMAND_WINDOWS),
-        ] {
-            let plan = plan(
-                &Value::Null,
-                &answers(),
-                false,
-                ServiceSeen::NotRunning,
-                windows,
-            )
-            .unwrap();
-            assert_eq!(plan.next_steps, [NextStep::InstallService { command }]);
-            assert_eq!(
-                plan.next_steps[0].text(),
-                format!("{SERVICE_NOT_RUNNING}\n  {command}")
-            );
+    fn a_missing_mesh_service_is_offered_only_where_the_relay_script_sets_it_up() {
+        let named = MeshRnsd {
+            instance: Some("work".to_string()),
+            port: None,
+        };
+        let on_port = MeshRnsd {
+            instance: None,
+            port: Some(4242),
+        };
+        let platforms = [
+            Platform::Linux,
+            Platform::MacOs,
+            Platform::Windows,
+            Platform::Other,
+        ];
+        for platform in platforms {
+            let install_for = |rnsd: &MeshRnsd| {
+                let answers = SetupAnswers {
+                    rnsd: rnsd.clone(),
+                    ..answers()
+                };
+                let plan = plan(
+                    &Value::Null,
+                    &answers,
+                    false,
+                    ServiceSeen::NotRunning,
+                    platform,
+                )
+                .unwrap();
+                let [NextStep::InstallService(install)] = plan.next_steps.as_slice() else {
+                    panic!("{:?}", plan.next_steps);
+                };
+                install.clone()
+            };
+            let default = match platform {
+                Platform::Linux => Install::Offer(Relay::Linux),
+                Platform::MacOs => Install::Offer(Relay::MacOs),
+                Platform::Windows => Install::Offer(Relay::Windows),
+                Platform::Other => Install::OtherPlatform,
+            };
+            assert_eq!(install_for(&MeshRnsd::default()), default, "{platform:?}");
+            for rnsd in [&named, &on_port] {
+                assert_eq!(
+                    install_for(rnsd),
+                    Install::OtherService {
+                        rnsd: rnsd.clone(),
+                        platform
+                    },
+                    "{platform:?}"
+                );
+            }
         }
         for service in [ServiceSeen::Running, ServiceSeen::Unknown] {
-            let plan = plan(&Value::Null, &answers(), false, service, false).unwrap();
+            let plan = plan(&Value::Null, &answers(), false, service, Platform::Linux).unwrap();
             assert!(plan.next_steps.is_empty(), "{service:?}");
+        }
+    }
+
+    #[test]
+    fn each_install_kind_prints_its_own_text() {
+        let work = MeshRnsd {
+            instance: Some("work".to_string()),
+            port: None,
+        };
+        for (install, text) in [
+            (
+                Install::Offer(Relay::MacOs),
+                service_install::offer_text(Relay::MacOs),
+            ),
+            (
+                Install::OtherPlatform,
+                service_install::other_platform_text(),
+            ),
+            (
+                Install::OtherService {
+                    rnsd: work,
+                    platform: Platform::Windows,
+                },
+                service_install::other_service_text("work", Platform::Windows),
+            ),
+        ] {
+            assert_eq!(NextStep::InstallService(install).text(), text);
+        }
+    }
+
+    #[test]
+    fn the_mesh_service_is_named_by_its_name_and_port() {
+        let rnsd = |instance: Option<&str>, port: Option<u16>| MeshRnsd {
+            instance: instance.map(str::to_string),
+            port,
+        };
+        for (instance, port, shown) in [
+            (None, Some(4242), "port 4242"),
+            (Some("work"), Some(4242), "work on port 4242"),
+            (Some("work"), None, "work"),
+            (None, None, DEFAULT_SERVICE),
+            (Some(" "), None, DEFAULT_SERVICE),
+        ] {
+            let text = service_text(&rnsd(instance, port));
+            assert_eq!(text, shown);
+            assert!(
+                crate::mesh::vocabulary::retired_terms(&text).is_empty(),
+                "{text}"
+            );
         }
     }
 
@@ -620,7 +776,14 @@ mod tests {
 
     #[test]
     fn a_change_while_the_mesh_is_on_says_how_to_apply_it() {
-        let plan = plan(&Value::Null, &answers(), true, ServiceSeen::Running, false).unwrap();
+        let plan = plan(
+            &Value::Null,
+            &answers(),
+            true,
+            ServiceSeen::Running,
+            Platform::Linux,
+        )
+        .unwrap();
         assert_eq!(plan.next_steps, [NextStep::ApplyWithOffOn]);
         assert_eq!(plan.next_steps[0].text(), APPLY_WITH_OFF_ON);
     }
@@ -631,13 +794,18 @@ mod tests {
             reach_wider_network: true,
             ..answers()
         };
-        let plan = plan(&Value::Null, &answers, true, ServiceSeen::NotRunning, false).unwrap();
+        let plan = plan(
+            &Value::Null,
+            &answers,
+            true,
+            ServiceSeen::NotRunning,
+            Platform::Linux,
+        )
+        .unwrap();
         assert_eq!(
             plan.next_steps,
             [
-                NextStep::InstallService {
-                    command: INSTALL_COMMAND_UNIX
-                },
+                NextStep::InstallService(Install::Offer(Relay::Linux)),
                 NextStep::ApplyWithOffOn,
                 NextStep::FindWiderNetwork,
             ]
@@ -696,7 +864,7 @@ mod tests {
             &answers(),
             false,
             ServiceSeen::Running,
-            false,
+            Platform::Linux,
         )
         .unwrap_err();
         assert_eq!(
@@ -723,9 +891,7 @@ mod tests {
     #[test]
     fn every_user_facing_string_uses_the_glossary() {
         let steps = [
-            NextStep::InstallService {
-                command: INSTALL_COMMAND_UNIX,
-            },
+            NextStep::InstallService(Install::Offer(Relay::Linux)),
             NextStep::ApplyWithOffOn,
             NextStep::FindWiderNetwork,
         ];

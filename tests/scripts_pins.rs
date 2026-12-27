@@ -88,6 +88,38 @@ fn relay_scripts_default_to_the_dockerfile_rns_version() {
     }
 }
 
+/// `.mesh setup` names the rns version the bundled relay script installs, and the README's
+/// steps by hand install it too: both must be the Dockerfile's version.
+#[test]
+fn the_setup_pin_and_the_readme_steps_install_the_dockerfile_rns_version() {
+    let spec = format!("rns=={}", dockerfile_rns_version());
+    let constant = format!("pub(crate) const RNS_SPEC: &str = \"{spec}\";");
+    let source = read(
+        repo_root()
+            .join("src")
+            .join("mesh")
+            .join("service_install.rs"),
+    );
+    assert_eq!(
+        source.lines().filter(|line| *line == constant).count(),
+        1,
+        "src/mesh/service_install.rs must declare `{constant}` once; bump it with the root Dockerfile"
+    );
+    let readme = read(repo_root().join("README.md"));
+    assert!(
+        readme.contains(&spec),
+        "README.md must name `{spec}` in its steps by hand"
+    );
+    let pinned = Regex::new(r"rns==[0-9][0-9A-Za-z.]*").unwrap();
+    for found in pinned.find_iter(&readme) {
+        let found = found.unwrap().as_str().trim_end_matches('.');
+        assert_eq!(
+            found, spec,
+            "README.md names `{found}`, but the root Dockerfile installs `{spec}`"
+        );
+    }
+}
+
 /// The Scheduled Task half of the Windows script: a logon-triggered, interactive,
 /// hidden, never-time-limited task that runs the `rnsd.cmd` shim, looked up before it
 /// is registered and started only when it is not already running. No CI runner has

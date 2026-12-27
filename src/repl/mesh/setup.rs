@@ -1,7 +1,18 @@
 use super::*;
 use crate::config::mesh_block;
 use crate::config::mesh_config::{MeshRnsd, is_mailbox_server_address};
-use crate::mesh::setup::{self as mesh_setup, NextStep, ServiceSeen, SettingChange, SetupAnswers};
+use crate::mesh::RnsdLocator;
+use crate::mesh::public_nodes::Platform;
+use crate::mesh::service_install::{
+    CHECKING, DECLINED, INSTALL_QUESTION, INSTALLING, JOIN_WITH_MESH_ON, Relay, ScriptRunner,
+    SystemRunner, check_installed, declined_steps, failed_text, installed_text, offer_text,
+    run_relay,
+};
+use crate::mesh::service_restart::{ConfigProbe, InterfaceProbe, ServiceTools, SystemTools};
+use crate::mesh::setup::{
+    self as mesh_setup, DEFAULT_SERVICE, Install, NextStep, ServiceSeen, SettingChange,
+    SetupAnswers, service_text,
+};
 use crate::sandbox::SANDBOX_ENV_FLAG;
 
 const SANDBOX_REFUSAL: &str = "Setting up the mesh is not supported inside a sandbox; \
@@ -13,7 +24,6 @@ const TYPE_A_NEW_NAME: &str = "Type a new one";
 const NO_NAME: &str = "None";
 
 const SERVICE_QUESTION: &str = "Which mesh service on this machine should Coyote use?";
-const DEFAULT_SERVICE: &str = "The default one";
 const NAMED_SERVICE: &str = "One with its own name";
 const TCP_SERVICE: &str = "One listening on a local TCP port";
 const INSTANCE_QUESTION: &str = "The name the mesh service runs under:";
@@ -81,16 +91,19 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
         }
     };
     let service = service_seen(ctx, &answers.rnsd).await;
-    let plan = mesh_setup::plan(
-        &current,
-        &answers,
-        ctx.app.mesh.get().is_some(),
-        service,
-        cfg!(windows),
-    )?;
+    let mesh_on = ctx.app.mesh.get().is_some();
+    let plan = mesh_setup::plan(&current, &answers, mesh_on, service, Platform::current())?;
+    let locator = RnsdLocator::default();
+    let probe = ConfigProbe::new(locator.clone(), &answers.rnsd);
+    let deps = InstallDeps {
+        runner: &SystemRunner,
+        tools: &SystemTools,
+        probe: &probe,
+        locator,
+    };
     if plan.changes.is_empty() {
         out_text(ALREADY_MATCH);
-        print_next_steps(&plan.next_steps);
+        print_next_steps(ctx.prompter.as_ref(), &deps, &plan.next_steps, mesh_on).await;
         return Ok(());
     }
     // Printed byte for byte: the rows hold config keys and the user's own names, which a
@@ -103,8 +116,17 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
     }
     mesh_block::apply(ctx, &path, &original, &plan.block)?;
     out_text(WROTE);
-    print_next_steps(&plan.next_steps);
+    print_next_steps(ctx.prompter.as_ref(), &deps, &plan.next_steps, mesh_on).await;
     Ok(())
+}
+
+/// What installing the mesh service runs and reads, so a test can stand in for the relay
+/// script, the service manager and the mesh service.
+struct InstallDeps<'a> {
+    runner: &'a dyn ScriptRunner,
+    tools: &'a dyn ServiceTools,
+    probe: &'a dyn InterfaceProbe,
+    locator: RnsdLocator,
 }
 
 enum Asked {
@@ -255,20 +277,6 @@ fn ask_service(prompter: &dyn Prompter, now: &MeshRnsd) -> Result<Option<MeshRns
     }
 }
 
-fn service_text(rnsd: &MeshRnsd) -> String {
-    let name = rnsd
-        .instance
-        .as_deref()
-        .map(str::trim)
-        .filter(|name| !name.is_empty());
-    match (name, rnsd.port) {
-        (Some(name), Some(port)) => format!("{name} on port {port}"),
-        (None, Some(port)) => format!("port {port}"),
-        (Some(name), None) => name.to_string(),
-        (None, None) => DEFAULT_SERVICE.to_string(),
-    }
-}
-
 fn ask_instance(prompter: &dyn Prompter, now: &str) -> Result<Option<MeshRnsd>> {
     let mut question = INSTANCE_QUESTION.to_string();
     loop {
@@ -388,15 +396,21 @@ fn render_changes(changes: &[SettingChange]) -> String {
     table.to_string()
 }
 
-/// Says what is left to do; nothing is run for the user.
-fn print_next_steps(steps: &[NextStep]) {
+/// Says what is left to do. The one step that acts, installing the mesh service, asks
+/// first; its failure is printed and never fails the verb.
+async fn print_next_steps(
+    prompter: &dyn Prompter,
+    deps: &InstallDeps<'_>,
+    steps: &[NextStep],
+    mesh_on: bool,
+) {
     for step in steps {
         match step {
-            // The command is printed byte for byte: a hint rewrite must not touch its URL.
-            NextStep::InstallService { command } => {
-                out_text(mesh_setup::SERVICE_NOT_RUNNING);
-                out_path_text(&format!("  {command}"));
+            NextStep::InstallService(Install::Offer(relay)) => {
+                install_service(prompter, deps, *relay, mesh_on).await;
             }
+            // Printed byte for byte: a hint rewrite must not touch the commands and URLs.
+            NextStep::InstallService(_) => out_path_text(&step.text()),
             NextStep::FindWiderNetwork => {
                 out_text(mesh_setup::REACH_WIDER_NETWORK);
                 out_path_text(&format!("  {}", mesh_setup::FIND_WIDER_NETWORK_COMMAND));
@@ -406,11 +420,50 @@ fn print_next_steps(steps: &[NextStep]) {
     }
 }
 
+/// Offers to run the bundled relay script, runs it once the user agrees, and checks that
+/// the mesh service it set up answers. Declined or failed, the user gets the steps by hand.
+async fn install_service(
+    prompter: &dyn Prompter,
+    deps: &InstallDeps<'_>,
+    relay: Relay,
+    mesh_on: bool,
+) {
+    let offer = offer_text(relay);
+    out_path_text(&offer);
+    // A question that cannot be asked installs nothing.
+    if !confirm_preview(prompter, &offer, INSTALL_QUESTION).unwrap_or(false) {
+        out_text(DECLINED);
+        out_path_text(&declined_steps(relay));
+        return;
+    }
+    out_text(INSTALLING);
+    if let Err(failed) = run_relay(deps.runner, relay).await {
+        out_path_text(&failed_text(&failed, relay));
+        return;
+    }
+    out_text(CHECKING);
+    match check_installed(deps.tools, deps.probe, relay, &deps.locator).await {
+        Ok(service) => {
+            out_path_text(&installed_text(&service));
+            if !mesh_on {
+                out_text(JOIN_WITH_MESH_ON);
+            }
+        }
+        Err(failed) => out_path_text(&failed_text(&failed, relay)),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::{AppState, WorkingMode};
-    use crate::mesh::setup::{APPLY_WITH_OFF_ON, SERVICE_NOT_RUNNING};
+    use crate::mesh::service_install::fakes::{Outcome, Runner};
+    use crate::mesh::service_install::{self, InstallFailed};
+    use crate::mesh::service_restart::{Service, ServiceKind};
+    use crate::mesh::setup::APPLY_WITH_OFF_ON;
+    use crate::repl::mesh::service_restart::fakes::{
+        LAUNCHCTL_PRINT, Probe, Tools, agent_missing, running_agent,
+    };
     use crate::testing::{EnvVarGuard, TestConfigDirGuard};
     use serde_json::json;
     use serial_test::serial;
@@ -796,7 +849,7 @@ clients:
     #[cfg(unix)]
     #[tokio::test]
     #[serial]
-    async fn a_mesh_service_that_is_not_running_gets_the_install_line() {
+    async fn a_configured_mesh_service_that_is_not_running_gets_the_steps_without_an_offer() {
         let port = crate::mesh::test_support::closed_port().await.to_string();
         let wizard = Wizard::new(
             "  display_name: old\n",
@@ -820,11 +873,15 @@ clients:
             [
                 preview,
                 WROTE.to_string(),
-                SERVICE_NOT_RUNNING.to_string(),
-                format!("  {}", mesh_setup::INSTALL_COMMAND_UNIX),
+                service_install::other_service_text(&format!("port {port}"), Platform::current()),
             ]
         );
         assert_ne!(wizard.written(), wizard.original);
+        let confirms = prompt_script::requests()
+            .into_iter()
+            .filter(|req| req.action == PromptAction::Confirm)
+            .count();
+        assert_eq!(confirms, 1);
     }
 
     #[tokio::test]
@@ -936,11 +993,59 @@ clients:
         assert_eq!(prompt_script::prompts_asked(), 0);
     }
 
-    #[test]
+    const RNSD_DIR: &str = "/Users/ada/.reticulum";
+
+    fn agent_running(call: &str) -> (i32, String) {
+        match call {
+            "id -u" => (0, "501\n".to_string()),
+            LAUNCHCTL_PRINT => (0, running_agent(RNSD_DIR)),
+            _ => (0, String::new()),
+        }
+    }
+
+    fn agent() -> Service {
+        Service {
+            kind: ServiceKind::LaunchdAgent {
+                domain: "gui/501".to_string(),
+            },
+            config_dir: PathBuf::from(RNSD_DIR),
+        }
+    }
+
+    /// Prints `steps` with the relay script, the service manager and the mesh service
+    /// standing in, on macOS.
+    async fn print_with(
+        steps: &[NextStep],
+        runner: &Runner,
+        tools: &Tools,
+        probe: &Probe,
+        mesh_on: bool,
+    ) {
+        let deps = InstallDeps {
+            runner,
+            tools,
+            probe,
+            locator: RnsdLocator {
+                dir_override: Some(PathBuf::from(RNSD_DIR)),
+            },
+        };
+        print_next_steps(&prompt_script::Scripted, &deps, steps, mesh_on).await;
+    }
+
+    async fn offer_with(runner: &Runner, tools: &Tools, probe: &Probe, mesh_on: bool) {
+        let offer = [NextStep::InstallService(Install::Offer(Relay::MacOs))];
+        print_with(&offer, runner, tools, probe, mesh_on).await;
+    }
+
+    #[tokio::test]
     #[serial]
-    fn each_next_step_prints_its_own_lines() {
+    async fn each_next_step_prints_its_own_lines() {
+        let runner = Runner::new(Outcome::Exits(Some(0)));
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(Some(Vec::new()));
         let _capture = capture::install();
-        print_next_steps(&[NextStep::ApplyWithOffOn, NextStep::FindWiderNetwork]);
+        let steps = [NextStep::ApplyWithOffOn, NextStep::FindWiderNetwork];
+        print_with(&steps, &runner, &tools, &probe, true).await;
         assert_eq!(
             capture::stdout_lines(),
             [
@@ -950,36 +1055,164 @@ clients:
             ]
         );
 
+        for install in [
+            Install::OtherPlatform,
+            Install::OtherService {
+                rnsd: MeshRnsd {
+                    instance: Some("work".to_string()),
+                    port: None,
+                },
+                platform: Platform::Windows,
+            },
+        ] {
+            let _capture = capture::install();
+            let step = NextStep::InstallService(install);
+            print_with(std::slice::from_ref(&step), &runner, &tools, &probe, false).await;
+            assert_eq!(capture::stdout_lines(), [step.text()]);
+        }
+        assert!(runner.runs().is_empty());
+        assert!(tools.calls().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn declining_the_install_runs_nothing_and_prints_the_steps() {
         let _capture = capture::install();
-        print_next_steps(&[NextStep::InstallService {
-            command: mesh_setup::INSTALL_COMMAND_WINDOWS,
-        }]);
+        let _script = prompt_script::install(&[false]);
+        let runner = Runner::new(Outcome::Exits(Some(0)));
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(Some(Vec::new()));
+
+        offer_with(&runner, &tools, &probe, false).await;
+
+        assert!(runner.runs().is_empty());
+        assert!(tools.calls().is_empty());
+        assert_eq!(probe.polls(), 0);
         assert_eq!(
             capture::stdout_lines(),
             [
-                SERVICE_NOT_RUNNING.to_string(),
-                format!("  {}", mesh_setup::INSTALL_COMMAND_WINDOWS),
+                service_install::offer_text(Relay::MacOs),
+                DECLINED.to_string(),
+                declined_steps(Relay::MacOs),
+            ]
+        );
+        let [req] = prompt_script::requests().try_into().unwrap();
+        assert_eq!(req.question, INSTALL_QUESTION);
+        assert_eq!(req.default, Some(json!(false)));
+        assert_every_request_uses_the_glossary();
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn an_install_question_that_cannot_be_asked_counts_as_declined() {
+        let _capture = capture::install();
+        let _script = prompt_script::install_non_interactive();
+        let runner = Runner::new(Outcome::Exits(Some(0)));
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(Some(Vec::new()));
+
+        offer_with(&runner, &tools, &probe, false).await;
+
+        assert!(runner.runs().is_empty());
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                service_install::offer_text(Relay::MacOs),
+                DECLINED.to_string(),
+                declined_steps(Relay::MacOs),
             ]
         );
     }
 
-    #[test]
-    fn the_mesh_service_is_named_by_its_name_and_port() {
-        let rnsd = |instance: Option<&str>, port: Option<u16>| MeshRnsd {
-            instance: instance.map(str::to_string),
-            port,
-        };
-        for (instance, port, shown) in [
-            (None, Some(4242), "port 4242"),
-            (Some("work"), Some(4242), "work on port 4242"),
-            (Some("work"), None, "work"),
-            (None, None, DEFAULT_SERVICE),
-            (Some(" "), None, DEFAULT_SERVICE),
-        ] {
-            let text = service_text(&rnsd(instance, port));
-            assert_eq!(text, shown);
-            assert_glossary(&text);
+    #[tokio::test]
+    #[serial]
+    async fn yes_runs_the_relay_script_and_checks_the_service_answers() {
+        for mesh_on in [false, true] {
+            let _capture = capture::install();
+            let _script = prompt_script::install(&[true]);
+            let runner = Runner::new(Outcome::Exits(Some(0)));
+            let tools = Tools::new(agent_running);
+            let probe = Probe::new(Some(Vec::new()));
+
+            offer_with(&runner, &tools, &probe, mesh_on).await;
+
+            assert_eq!(runner.runs(), [Relay::MacOs]);
+            assert_eq!(tools.calls(), ["id -u", LAUNCHCTL_PRINT]);
+            assert_eq!(probe.polls(), 1);
+            let mut want = vec![
+                service_install::offer_text(Relay::MacOs),
+                INSTALLING.to_string(),
+                CHECKING.to_string(),
+                installed_text(&agent()),
+            ];
+            if !mesh_on {
+                want.push(JOIN_WITH_MESH_ON.to_string());
+            }
+            assert_eq!(capture::stdout_lines(), want, "mesh on: {mesh_on}");
         }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_script_that_fails_or_sets_up_no_service_prints_why_and_the_steps() {
+        let offer = service_install::offer_text(Relay::MacOs);
+        let exited = InstallFailed::Exited { code: Some(3) };
+        for (outcome, answer, want) in [
+            (
+                Outcome::Exits(Some(3)),
+                agent_running as fn(&str) -> (i32, String),
+                vec![
+                    offer.clone(),
+                    INSTALLING.to_string(),
+                    failed_text(&exited, Relay::MacOs),
+                ],
+            ),
+            (
+                Outcome::Exits(Some(0)),
+                agent_missing,
+                vec![
+                    offer.clone(),
+                    INSTALLING.to_string(),
+                    CHECKING.to_string(),
+                    failed_text(&InstallFailed::NoService, Relay::MacOs),
+                ],
+            ),
+        ] {
+            let _capture = capture::install();
+            let _script = prompt_script::install(&[true]);
+            let runner = Runner::new(outcome);
+            let tools = Tools::new(answer);
+            let probe = Probe::new(Some(Vec::new()));
+
+            offer_with(&runner, &tools, &probe, false).await;
+
+            assert_eq!(runner.runs(), [Relay::MacOs]);
+            assert_eq!(probe.polls(), 0);
+            assert_eq!(capture::stdout_lines(), want, "{outcome:?}");
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    #[serial]
+    async fn a_service_that_never_answers_names_its_status_command() {
+        let _capture = capture::install();
+        let _script = prompt_script::install(&[true]);
+        let runner = Runner::new(Outcome::Exits(Some(0)));
+        let tools = Tools::new(agent_running);
+        let probe = Probe::new(None);
+
+        offer_with(&runner, &tools, &probe, false).await;
+
+        assert!(probe.polls() > 1);
+        assert_eq!(
+            capture::stdout_lines(),
+            [
+                service_install::offer_text(Relay::MacOs),
+                INSTALLING.to_string(),
+                CHECKING.to_string(),
+                failed_text(&InstallFailed::NoAnswer(agent()), Relay::MacOs),
+            ]
+        );
     }
 
     #[test]

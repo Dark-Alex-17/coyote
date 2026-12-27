@@ -100,7 +100,7 @@ Coyote requires the following tools to be installed on your system:
   separately with one command:
   `curl -fsSL https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.sh | bash` or
   `powershell -NoProfile -ExecutionPolicy Bypass -Command "iwr -useb https://raw.githubusercontent.com/Dark-Alex-17/coyote/refs/heads/main/scripts/mesh-relay.ps1 | iex"`,
-  or pass `--with-mesh` / `-WithMesh` to the installer.
+  or pass `--with-mesh` / `-WithMesh` to the installer, or let `.mesh setup` install it for you.
   See [Mesh Deployment](https://github.com/Dark-Alex-17/coyote/wiki/Mesh-Deployment).
 
 These tools are used to provide various functionalities within Coyote, such as document processing, JSON manipulation,
@@ -452,6 +452,18 @@ sessions leaves it), and `.mesh envoy memory forget <identity|all> [thread]` wip
 | `mesh.envoy_memory.max_bytes`     | `65536`         | Most bytes of turn text kept per thread; the oldest exchange goes first, and kept turns that do not fit the envoy model's context are left out of the run, oldest first, and stay remembered; must be `1` or more |
 | `mesh.envoy_memory.ttl_hours`     | `168`           | Hours a thread is remembered after its last written exchange; must be `1` or more                                                                                            |
 | `mesh.envoy_memory.prune_unused_after_days` | `null` | Days a session's whole store may go unused (its envoy neither loading nor saving a thread) before any session that joins the mesh deletes it, at join and once a day after, even with memory off; `null` keeps only each session's own pruning; must be `1` or more |
+
+#### Install the mesh service yourself
+`.mesh setup` offers to install the mesh service for you when none is running. It runs the relay script that ships
+with Coyote, then checks that the mesh service answers. To install it yourself instead, install `rnsd`, the program that
+is the mesh service:
+
+1. Install uv (`curl -LsSf https://astral.sh/uv/install.sh | sh`; on Windows `winget install astral-sh.uv`), or pipx.
+2. `uv tool install rns==1.6.2`, or `pipx install rns==1.6.2`.
+3. Start it with `rnsd`. To keep it running in the background, run `nohup rnsd -s >/dev/null 2>&1 &` (Linux, macOS)
+   or `Start-Process rnsd -ArgumentList '-s' -WindowStyle Hidden` (Windows). To start it at every login, use the mesh
+   relay script from [Prerequisites](#prerequisites).
+4. If a step fails, follow the [Reticulum install guide](https://reticulum.network/manual/gettingstartedfast.html).
 
 ---
 
