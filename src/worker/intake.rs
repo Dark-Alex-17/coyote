@@ -538,7 +538,7 @@ mod tests {
     use crate::mesh::MeshSlot;
     use crate::mesh::request::short;
     use crate::mesh::test_support::work::{
-        BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkerFixture,
+        BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
     use crate::mesh::test_support::{RecordingIdleSink, TestNode, t_epoch};
     use crate::mesh::work::constants::{
@@ -546,7 +546,7 @@ mod tests {
         WORK_SESSION_MAX_PER_IDENTITY,
     };
     use crate::mesh::work::fields::SessionFlag;
-    use crate::mesh::work::grant::BudgetOverrides;
+    use crate::mesh::work::grant::{BudgetOverrides, UsdAmount};
     use crate::mesh::work::input::work_inputs_dir;
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
@@ -907,6 +907,39 @@ mod tests {
         );
         let decision = route(&fixture, &intake(&fixture), task);
         assert_finished(&fixture, decision, TASK, FailureReason::Expired.into());
+    }
+
+    #[test]
+    fn a_task_is_not_answered_expired_while_the_clock_in_whole_seconds_reads_its_deadline() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        let arriving = |id: &str, after_deadline: Duration| {
+            let task = fixture.task(
+                &fixture.requester,
+                id,
+                json!({"profile": BOXED_PROFILE, "expires_at_secs": WORK_NOW}),
+            );
+            let origin = Origin {
+                via: PeerVia::Direct,
+                received_at: t_epoch(WORK_NOW) + after_deadline,
+            };
+            intake.route(task, origin)
+        };
+
+        for (id, after_deadline) in [
+            ("t0001abc", Duration::ZERO),
+            ("t0002abc", Duration::from_millis(999)),
+        ] {
+            let decision = arriving(id, after_deadline);
+            assert_accepted(&fixture, decision, id, id, SessionFlag::Fresh);
+        }
+        let decision = arriving("t0003abc", Duration::from_secs(1));
+        assert_finished(
+            &fixture,
+            decision,
+            "t0003abc",
+            FailureReason::Expired.into(),
+        );
     }
 
     #[test]
@@ -1636,6 +1669,11 @@ mod tests {
     /// The replies to `tasks` the slot tried to send, read from their warns: a slot with
     /// the mesh off fails every send, after the point where a reply is owed.
     fn reply_attempts(fixture: &WorkerFixture, tasks: &[&str]) -> Vec<String> {
+        reply_attempts_to(&fixture.requester, tasks)
+    }
+
+    /// `reply_attempts` for the replies addressed to `peer`.
+    fn reply_attempts_to(peer: &WorkPeer, tasks: &[&str]) -> Vec<String> {
         let ours: Vec<String> = tasks
             .iter()
             .flat_map(|task| [accepted_reply_id(task), terminal_reply_id(task)])
@@ -1643,7 +1681,7 @@ mod tests {
         let lead = "Mesh work reply ";
         let tail = format!(
             " to instance {} could not be sent: mesh is off",
-            short(&fixture.requester.destination)
+            short(&peer.destination)
         );
         warn_snapshot()
             .iter()
@@ -1785,6 +1823,86 @@ mod tests {
             [terminal_reply_id("d0001abc")]
         );
         assert!(is_tombstone(fixture.state("d0002abc")));
+    }
+
+    /// A worker on which the next task of both granted requesters is refused for `reason`.
+    fn over_budget_for(reason: RefusalReason) -> WorkerFixture {
+        let fixture = match reason {
+            RefusalReason::WorkQueueFull => fixture().worker(|worker| worker.queue_max = 1),
+            _ => fixture(),
+        };
+        let mut held = Vec::new();
+        for (n, peer) in [&fixture.requester, &fixture.other].into_iter().enumerate() {
+            let id = format!("s{n:04}abc");
+            let (overrides, record) = match reason {
+                RefusalReason::WorkQueueFull => (
+                    BudgetOverrides::default(),
+                    WorkerFixture::admitted(&peer.identity, &id),
+                ),
+                RefusalReason::TokenCeiling => (
+                    BudgetOverrides {
+                        max_tokens_per_day: Some(1_000),
+                        ..BudgetOverrides::default()
+                    },
+                    WorkerFixture::tombstoned_spent(&peer.identity, &id, 1_000, 3_600),
+                ),
+                RefusalReason::CostCeiling => (
+                    BudgetOverrides {
+                        max_cost_usd_per_day: UsdAmount::new(1.0),
+                        ..BudgetOverrides::default()
+                    },
+                    WorkerFixture::spent(&peer.identity, &id, 0, 1.0, 3_600),
+                ),
+                other => panic!("{other:?} is not a work budget"),
+            };
+            fixture.grant(peer, overrides);
+            held.push(record);
+        }
+        fixture.seed(held);
+        fixture
+    }
+
+    #[test]
+    fn stored_tasks_over_a_work_budget_earn_one_reply_per_identity_reason_and_window() {
+        install_log_collector();
+        let budgets = [
+            (RefusalReason::WorkQueueFull, RefusalWindow::Hour),
+            (RefusalReason::TokenCeiling, RefusalWindow::Day),
+            (RefusalReason::CostCeiling, RefusalWindow::Day),
+        ];
+        for (case, (reason, window)) in budgets.into_iter().enumerate() {
+            let fixture = over_budget_for(reason);
+            let intake = Arc::new(intake(&fixture));
+            let (slot, _idle) = worker_slot(Arc::clone(&intake));
+            let now = Instant::now();
+            let mut followups = Vec::new();
+            let mut routed = Vec::new();
+            for (tag, peer) in [('r', &fixture.requester), ('o', &fixture.other)] {
+                let ids: Vec<String> = (0..3).map(|n| format!("{tag}{case}{n:03}ab")).collect();
+                for id in &ids {
+                    let task = fixture.task(peer, id, json!({"profile": HOST_PROFILE}));
+                    let followup =
+                        owed(intake.route(task, fixture.origin(PeerVia::StoreAndForward)));
+                    let refusal = followup.refusal.as_ref().expect("the task is refused");
+                    assert_eq!((refusal.reason, refusal.window), (reason, window), "{id}");
+                    followups.push((peer.requester(PeerVia::StoreAndForward), followup, now));
+                }
+                routed.push((peer, ids));
+            }
+            carry_out(&slot, followups);
+
+            for (peer, ids) in routed {
+                let tasks: Vec<&str> = ids.iter().map(String::as_str).collect();
+                assert_eq!(
+                    reply_attempts_to(peer, &tasks),
+                    [terminal_reply_id(&ids[0])],
+                    "{reason:?}"
+                );
+                for id in &ids[1..] {
+                    assert!(is_tombstone(fixture.state(id)), "{reason:?} {id}");
+                }
+            }
+        }
     }
 
     #[test]

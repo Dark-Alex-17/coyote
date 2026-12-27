@@ -4244,6 +4244,30 @@ async fn the_work_inbox_decision_sets_the_link_reply_and_the_stored_delivery() {
     assert_eq!(worker_stored_delivery(acked(), &task), Delivery::Delivered);
 }
 
+/// The refusal a worker's intake gives a task from a trusted identity holding no work
+/// grant goes out on a link as the very bytes a node that predates work sends for an
+/// unknown kind.
+#[tokio::test]
+async fn a_worker_refusing_an_ungranted_task_sends_the_bytes_a_v1_node_sends_for_an_unknown_kind() {
+    let task = task_out();
+    let Reply::Code(worker_code) =
+        worker_link_reply(IntakeDecision::Refuse(CoreRefusal::unknown_kind()), &task).await
+    else {
+        panic!("the worker does not refuse the task");
+    };
+    let v1 = Arc::new(RecordingSurface::default());
+    let handler = PeerMessageHandler::new(Arc::downgrade(&v1) as Weak<dyn PeerSurface>);
+    let Reply::Code(v1_code) = handler
+        .handle(with_kind(link_request(&task, &stored_sender().0), "shout"))
+        .await
+    else {
+        panic!("an unknown kind over a link is not refused");
+    };
+
+    assert_eq!(pack(&worker_code.to_wire()), pack(&v1_code.to_wire()));
+    assert_eq!(pack(&worker_code.to_wire()), vec![0xcc, 0xf4]);
+}
+
 /// On a link the followup waits on the acknowledgement: the reply is settled, and the
 /// followup goes to the surface once, when the acknowledgement is sent, to the instance
 /// that sent the task.

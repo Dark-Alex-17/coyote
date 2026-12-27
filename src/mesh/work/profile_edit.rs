@@ -983,7 +983,7 @@ clients:
     }
 
     #[test]
-    fn the_card_preview_reports_dropped_and_inexpressible_params() {
+    fn the_card_preview_reports_dropped_params_and_describes_a_values_list_it_cannot_show() {
         let values = |at: usize| -> Vec<String> {
             (0..8)
                 .map(|n| format!("{at:02}-{n}-{}", "v".repeat(26)))
@@ -1011,8 +1011,8 @@ clients:
 
         let preview = &plan.card_preview;
         assert!(preview.work.is_some());
-        assert_eq!(preview.inexpressible, ["big0"]);
         assert!(preview.params_dropped.contains(&"last".to_string()), "{preview:?}");
+        assert!(!preview.params_dropped.contains(&"big0".to_string()), "{preview:?}");
         let mut packed = Vec::new();
         rmpv::encode::write_value(&mut packed, preview.work.as_ref().unwrap()).unwrap();
         assert!(packed.len() <= WORK_CARD_MAX_BYTES);
