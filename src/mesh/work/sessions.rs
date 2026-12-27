@@ -251,6 +251,16 @@ impl WorkSessions {
         self.evict_where(|session| session.identity == *identity)
     }
 
+    pub(crate) fn remove_keys(&mut self, keys: &[WorkSessionKey]) {
+        self.sessions.retain(|session| !keys.contains(&session.key));
+    }
+
+    pub(crate) fn holds_identity(&self, identity: &AddressHash) -> bool {
+        self.sessions
+            .iter()
+            .any(|session| session.identity == *identity)
+    }
+
     /// Evicts `identity`'s least recently used sessions until one more fits under the bound.
     fn make_room_for(&mut self, identity: &AddressHash) -> Vec<Evicted> {
         let mut evicted = Vec::new();
@@ -558,6 +568,29 @@ mod tests {
         assert_eq!(sessions.sessions.len(), 1);
         assert_eq!(sessions.sessions[0].key, other.key);
         assert!(sessions.purge_identity(&hash(IDENTITY)).is_empty());
+    }
+
+    #[test]
+    fn removing_keys_drops_only_those_sessions() {
+        let (_tmp, mut sessions) = empty("work-sessions-remove-keys");
+        let first = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        let second = open(&mut sessions, IDENTITY, "t2", IsolationKind::Box, at(1));
+        let other = open(
+            &mut sessions,
+            OTHER_IDENTITY,
+            "t1",
+            IsolationKind::Box,
+            at(2),
+        );
+
+        sessions.remove_keys(std::slice::from_ref(&first.key));
+
+        let keys: Vec<&WorkSessionKey> = sessions.sessions.iter().map(|s| &s.key).collect();
+        assert_eq!(keys, [&second.key, &other.key]);
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+        sessions.remove_keys(&[second.key]);
+        assert!(!sessions.holds_identity(&hash(IDENTITY)));
+        assert!(sessions.holds_identity(&hash(OTHER_IDENTITY)));
     }
 
     #[test]

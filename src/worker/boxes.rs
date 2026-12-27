@@ -215,6 +215,8 @@ pub(crate) mod fake {
         pub(crate) fail_stop: Mutex<usize>,
         /// Runs inside the next stop, before it returns.
         pub(crate) on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// Runs inside the next remove, before it returns.
+        pub(crate) on_remove: Mutex<Option<Box<dyn FnOnce() + Send>>>,
         /// A lock every remove tries to take, recording in `lock_free_on_remove` whether
         /// it was free.
         pub(crate) lock_probed_on_remove: Mutex<Option<Arc<Mutex<()>>>>,
@@ -286,6 +288,9 @@ pub(crate) mod fake {
             }
             if std::mem::take(&mut *self.fail_remove.lock().unwrap()) {
                 anyhow::bail!("sbx rm failed");
+            }
+            if let Some(during) = self.on_remove.lock().unwrap().take() {
+                during();
             }
             Ok(())
         }

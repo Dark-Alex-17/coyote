@@ -3158,6 +3158,80 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn a_session_opened_while_its_identitys_boxes_are_removed_stays_indexed_until_its_box_goes()
+     {
+        let driver = Driver::new("scheduler-grant-cleanup-reopened").await;
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        let mut scheduler = driver.scheduler();
+        let identity = driver.identity(&driver.fixture.requester);
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        runs_bridge::ensure_group(driver.paths(), &identity, 1)
+            .await
+            .unwrap();
+        let cache_dir = driver.fixture.cache_dir();
+        let work_dir =
+            WorkArea::identity_dir(&driver.fixture.config().work_root_in(&cache_dir), &identity);
+        fs::create_dir_all(&work_dir).unwrap();
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+        let first =
+            sessions.resume_or_fresh(&identity, &destination, "th-a", IsolationKind::Box, at);
+        sessions.save().unwrap();
+        let second = WorkSessionKey::new(&identity, &destination, "th-b", IsolationKind::Box);
+        let indexed = || -> Vec<String> {
+            WorkSessions::load(&cache_dir, ttl)
+                .unwrap()
+                .purge_identity(&identity)
+                .into_iter()
+                .map(|evicted| evicted.box_name.as_str().to_string())
+                .collect()
+        };
+        let lock = Arc::clone(&driver.sessions_lock);
+        let hook_cache_dir = cache_dir.clone();
+        *driver.boxes.runtime().on_remove.lock().unwrap() = Some(Box::new(move || {
+            let _sessions = lock.lock().unwrap();
+            let mut sessions = WorkSessions::load(&hook_cache_dir, ttl).unwrap();
+            sessions.resume_or_fresh(&identity, &destination, "th-b", IsolationKind::Box, at);
+            sessions.save().unwrap();
+        }));
+        driver
+            .fixture
+            .other_process_trust()
+            .forget_identity(
+                &driver.fixture.live_mesh(),
+                &driver.fixture.requester.identity,
+                false,
+            )
+            .unwrap();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        assert!(driver.calls().is_empty());
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(
+            driver.calls(),
+            [Call::Remove(first.key.box_name().as_str().to_string())]
+        );
+        assert_eq!(indexed(), [second.box_name().as_str()]);
+        assert!(work_dir.exists());
+
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+
+        assert_eq!(
+            driver.calls(),
+            [Call::Remove(second.box_name().as_str().to_string())]
+        );
+        assert!(indexed().is_empty());
+        assert!(!work_dir.exists());
+        assert_eq!(
+            runs_bridge::group_limit_in(&driver.runs().await, &identity),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn a_trust_file_another_process_broke_ends_no_work_nor_does_a_grant_that_skips_the_profile()
      {
         let driver = Driver::new("scheduler-trust-broken").await;

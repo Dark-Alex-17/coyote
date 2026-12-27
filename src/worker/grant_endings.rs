@@ -14,6 +14,7 @@ use crate::mesh::request::short;
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
+use crate::mesh::work::isolation::WorkSessionKey;
 use crate::mesh::work::sessions::WorkSessions;
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState};
 use crate::worker_run::protocol::WorkerTaskId;
@@ -362,16 +363,22 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             return true;
         };
         if !self.grant_endings.is_done(identity, Step::Sessions) {
-            if let Err(err) = self.remove_sessions(hash).await {
-                log!(
-                    self.grant_endings.note_failure(identity, Step::Sessions),
-                    "Work sessions of {} could not be removed: {}",
-                    short(identity),
-                    redact_hashes(&format!("{err:#}"))
-                );
-                return false;
+            match self.remove_sessions(hash).await {
+                Ok(true) => self.grant_endings.step_done(identity, Step::Sessions),
+                Ok(false) => {
+                    self.grant_endings.step_ok(identity, Step::Sessions);
+                    return false;
+                }
+                Err(err) => {
+                    log!(
+                        self.grant_endings.note_failure(identity, Step::Sessions),
+                        "Work sessions of {} could not be removed: {}",
+                        short(identity),
+                        redact_hashes(&format!("{err:#}"))
+                    );
+                    return false;
+                }
             }
-            self.grant_endings.step_done(identity, Step::Sessions);
         }
         if !self.grant_endings.is_done(identity, Step::WorkDir) {
             if let Err(err) = self.remove_work_dir(hash).await {
@@ -388,7 +395,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         self.remove_group(identity, &hash, runs).await
     }
 
-    async fn remove_sessions(&self, identity: AddressHash) -> Result<()> {
+    async fn remove_sessions(&self, identity: AddressHash) -> Result<bool> {
         let lock = Arc::clone(&self.setup.sessions_lock);
         let boxes = Arc::clone(&self.setup.boxes);
         let cache_dir = self.setup.cache_dir.clone();
@@ -450,14 +457,16 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
 /// The boxes are removed with the sessions lock released, since `sbx rm` can take a
 /// minute and an intake must not wait on it. The index is saved only after, so a failure
-/// or a crash in between leaves it naming the sessions and the removal runs again.
+/// or a crash in between leaves it naming the sessions and the removal runs again. Only
+/// the sessions whose boxes went are dropped from it: one opened meanwhile keeps its
+/// record, and false says a later pass must remove its box.
 fn remove_sessions_of<R: BoxRuntime>(
     lock: &Mutex<()>,
     boxes: &Boxes<R>,
     cache_dir: &Path,
     ttl: Duration,
     identity: &AddressHash,
-) -> Result<()> {
+) -> Result<bool> {
     // The index is read afresh under the lock and written by rename, so a poisoned lock
     // is still sound.
     let gone = {
@@ -465,15 +474,17 @@ fn remove_sessions_of<R: BoxRuntime>(
         WorkSessions::load(cache_dir, ttl)?.purge_identity(identity)
     };
     if gone.is_empty() {
-        return Ok(());
+        return Ok(true);
     }
     for evicted in &gone {
         boxes.remove(&evicted.isolation_in(cache_dir))?;
     }
     let _sessions = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sessions = WorkSessions::load(cache_dir, ttl)?;
-    sessions.purge_identity(identity);
-    sessions.save()
+    let keys: Vec<WorkSessionKey> = gone.into_iter().map(|evicted| evicted.key).collect();
+    sessions.remove_keys(&keys);
+    sessions.save()?;
+    Ok(!sessions.holds_identity(identity))
 }
 
 #[cfg(test)]
