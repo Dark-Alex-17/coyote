@@ -1,13 +1,15 @@
 //! Every `.mesh` verb against the actions the area's tables offer.
 
 use super::super::actions::{ActionSpec, Target};
-use super::super::dialogs::Modal;
+use super::super::dialogs::{Modal, answer};
 use super::super::tabs::{self, Enter};
-use super::super::test_support::{open_on, press, select, state_of};
+use super::super::test_support::{CX, draw_state, loaded, open_on, press, select, state_of};
 use super::super::view::MessageId;
 use super::super::{RowKey, STRIP, Tab, VIEWS, fixtures, tree};
 use crate::repl::mesh::{COMMANDS, Verb};
 use crate::tui::Command;
+use crate::tui::popups::PopupOutcome;
+use crate::tui::popups::run::PopupJob;
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use std::collections::HashSet;
 
@@ -127,6 +129,14 @@ fn exclusion(verb: Verb) -> Option<Excluded> {
 /// The actions no `.mesh` command runs, by where each is offered and its key:
 /// pinning a card is kept by the screen alone.
 const SCREEN_ONLY: &[(Place, &str)] = &[(Place::Tab(Tab::Contacts), "p")];
+
+/// The actions that leave the area for the REPL besides `c` and the off
+/// page's join, and why each must.
+const LEAVES: &[(Place, &str, &str)] = &[(
+    Place::Tab(Tab::Me),
+    "l",
+    "turning the mesh off rewrites the session's tool catalog, which only the context can",
+)];
 
 const MODALS: [Modal; 5] = [
     Modal::Answer,
@@ -282,30 +292,114 @@ fn the_off_page_join_key_runs_the_on_verb() {
 }
 
 #[test]
-fn the_untrusted_dialog_hands_the_ask_verb_to_the_composer() {
+fn the_untrusted_dialog_runs_the_ask_core_and_hands_its_verb_to_the_composer_on_c() {
     assert_eq!(
         exclusion(Verb::AccessAsk),
         Some(Excluded::AnsweredIn(Modal::Untrusted))
     );
     let untrusted = fixtures::session_id("2d6c88e1");
-    let mut harness = open_on(120, 36, fixtures::view());
-    select(
-        state_of(&mut harness),
-        &RowKey::Received(MessageId::new("m-ci")),
-    );
-    press(&mut harness, KeyCode::Char('n'));
-    press(&mut harness, KeyCode::Enter);
-    press(&mut harness, KeyCode::BackTab);
-    for c in untrusted.as_str().chars() {
-        press(&mut harness, KeyCode::Char(c));
-    }
-    harness.draw();
-    press(&mut harness, KeyCode::Enter);
-    let opened = state_of(&mut harness).modal.as_ref().map(|open| open.kind);
-    assert_eq!(opened, Some(Modal::Untrusted));
-    press(&mut harness, KeyCode::Char('3'));
+    let offers = || {
+        let mut harness = open_on(120, 36, fixtures::view());
+        select(
+            state_of(&mut harness),
+            &RowKey::Received(MessageId::new("m-ci")),
+        );
+        press(&mut harness, KeyCode::Char('n'));
+        press(&mut harness, KeyCode::Enter);
+        press(&mut harness, KeyCode::BackTab);
+        for c in untrusted.as_str().chars() {
+            press(&mut harness, KeyCode::Char(c));
+        }
+        harness.draw();
+        press(&mut harness, KeyCode::Enter);
+        let opened = state_of(&mut harness).modal.as_ref().map(|open| open.kind);
+        assert_eq!(opened, Some(Modal::Untrusted));
+        harness
+    };
+
+    let mut harness = offers();
+    let asked = harness
+        .app
+        .handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+    assert!(matches!(asked, Some(Command::RunPopup(_))), "{asked:?}");
+    assert_eq!(harness.app.composer_text(), "");
+
+    let mut harness = offers();
+    press(&mut harness, KeyCode::Down);
+    press(&mut harness, KeyCode::Down);
+    press(&mut harness, KeyCode::Char('c'));
     assert_eq!(
         harness.app.composer_text(),
         format!("{} {}", typed_head("access", "ask"), untrusted.as_str())
     );
+}
+
+/// Whether `outcome` hands the work to the REPL rather than running it here.
+fn leaves(outcome: &PopupOutcome) -> bool {
+    matches!(
+        outcome,
+        PopupOutcome::Leave(_) | PopupOutcome::ToComposer(_) | PopupOutcome::Run(PopupJob::Line(_))
+    )
+}
+
+/// Runs every action of the tables, and every option of the answer choice,
+/// on each row of its tab it applies to and on no row: only the listed ones
+/// leave the area, at once or once their yes is given.
+#[test]
+fn no_action_leaves_the_screen_unless_listed() {
+    let options = answer::OPTIONS
+        .iter()
+        .map(|spec| (Place::Dialog(Modal::Answer), spec));
+    let mut left: Vec<(Place, &str)> = Vec::new();
+    for (place, spec) in every_action().into_iter().chain(options) {
+        let tab = match place {
+            Place::Tab(tab) => tab,
+            Place::Dialog(_) => Tab::Inbox,
+        };
+        let mut state = loaded(fixtures::view());
+        state.tab = tab;
+        state.rebuild();
+        state.folds.clear();
+        let data = state.view.as_ref().expect("the view is loaded");
+        let rowless = data.target(None);
+        let runs_here = (spec.job)(&rowless).is_some()
+            || (spec.call)(&rowless).is_some()
+            || spec.opens.is_some();
+        if (spec.applies)(&rowless, &CX).is_ok() && !runs_here && (spec.command)(&rowless).is_some()
+        {
+            left.push((place, spec.key));
+        }
+        draw_state(&state);
+        let rows: Vec<RowKey> = state
+            .tree
+            .visible(&state.folds)
+            .map(|row| row.key.clone())
+            .collect();
+        for row in &rows {
+            state.modal = None;
+            state.hub.get_mut().select(row);
+            assert_eq!(state.hub.get_mut().selected(), Some(row), "{tab:?}");
+            let data = state.view.as_ref().expect("the view is loaded");
+            if (spec.applies)(&data.target(Some(row)), &CX).is_err() {
+                continue;
+            }
+            let outcome = state.run(spec, &CX);
+            let held = state.modal.take().and_then(|open| open.on_yes);
+            if (leaves(&outcome) || held.as_ref().is_some_and(leaves))
+                && !left.contains(&(place, spec.key))
+            {
+                left.push((place, spec.key));
+            }
+        }
+    }
+    let mut listed: Vec<(Place, &str)> = LEAVES
+        .iter()
+        .map(|(place, key, _)| (*place, *key))
+        .collect();
+    left.sort_by_key(|entry| format!("{entry:?}"));
+    listed.sort_by_key(|entry| format!("{entry:?}"));
+    assert_eq!(left, listed);
+    for (place, key, why) in LEAVES {
+        assert!(!why.is_empty(), "{place:?} {key}");
+    }
 }

@@ -8,8 +8,8 @@ use super::super::{STRIP, Tab};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal, choosing};
 use crate::config::mesh_envoy;
 use crate::repl::mesh::{
-    Answering, Consent, CoreCx, CoreOutcome, MESH_OFF, Verb, answer_core, dismiss_one_core,
-    no_open_question,
+    Answering, Consent, CoreCx, CoreOutcome, MESH_OFF, Verb, answer_attachment, answer_core,
+    dismiss_one_core, no_open_question,
 };
 use crate::tui::notices::cut;
 use crate::tui::popups::kit::actions::{ActionList, command_line};
@@ -65,6 +65,8 @@ const TEXT_TO_WRITE: &str = "\"…\""; // debris-exempt: the ellipsis is drawn
 const TO: &str = "To";
 const ANSWERING: &str = "Answering";
 const YOUR_ANSWER: &str = "Your answer";
+const FILE: &str = "File";
+const FILE_HINT: &str = "a path under your share root";
 const MARKDOWN: &str = "Markdown";
 /// The write box's hidden field holding the id of the question it answers.
 const QUESTION: &str = "Question";
@@ -72,9 +74,9 @@ const QUESTION: &str = "Question";
 const NOT_PLAIN: &str = "No command line can name this question's id; answer or dismiss it here";
 
 /// Each option of the choice and the command it stands for. The options
-/// answer through `on_answer` rather than as the frame's table: attaching
-/// hands its line to the composer, which no table action does.
-static OPTIONS: &[ActionSpec] = &[
+/// answer through `on_answer` rather than as the frame's table, on the
+/// question the choice opened on.
+pub(in crate::tui::popups::mesh) static OPTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::EnvoyAnswer),
         key: "1",
@@ -85,6 +87,7 @@ static OPTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyAnswer),
@@ -96,10 +99,11 @@ static OPTIONS: &[ActionSpec] = &[
                 .and_then(|question| answer_line(question.id))
                 .map(|line| line + ATTACH_FLAG)
         },
-        opens: None,
+        opens: Some(attach_box),
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyDismiss),
@@ -111,6 +115,7 @@ static OPTIONS: &[ActionSpec] = &[
         job: |target| Question::of(target).map(|question| dismiss(question.id.to_string(), false)),
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyDismiss),
@@ -126,6 +131,7 @@ static OPTIONS: &[ActionSpec] = &[
         job: |target| Question::of(target).map(|question| dismiss(question.id.to_string(), true)),
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
 ];
 
@@ -313,9 +319,18 @@ fn choice(target: &Target<'_>, selected: usize) -> OpenModal {
     }
 }
 
-/// The box the answer to the highlighted question is written in; with no
-/// question highlighted, a choice that offers nothing.
 fn write_box(target: &Target<'_>) -> OpenModal {
+    answer_box(target, false)
+}
+
+fn attach_box(target: &Target<'_>) -> OpenModal {
+    answer_box(target, true)
+}
+
+/// The box the answer to the highlighted question is written in, with the
+/// file it carries when `attaching`; with no question highlighted, a choice
+/// that offers nothing.
+fn answer_box(target: &Target<'_>, attaching: bool) -> OpenModal {
     let Some(question) = Question::of(target) else {
         return choosing(Modal::Answer);
     };
@@ -324,7 +339,7 @@ fn write_box(target: &Target<'_>) -> OpenModal {
         VALUE_WIDTH,
     );
     let asker = cut(&question.asker(), VALUE_WIDTH);
-    let fields = vec![
+    let mut fields = vec![
         Field::hidden(QUESTION, question.id),
         Field::note(&format!("{TO:<HEADER_LABEL_WIDTH$}{asker}")),
         Field::note(&format!("{ANSWERING:<HEADER_LABEL_WIDTH$}{answering}")),
@@ -334,10 +349,19 @@ fn write_box(target: &Target<'_>) -> OpenModal {
             .rows(WRITE_ROWS)
             .label_tag(MARKDOWN),
     ];
+    if attaching {
+        fields.push(Field::text(FILE, "").required().placeholder(FILE_HINT));
+    }
     let mut dialog = FormDialog::new(question.title(), "", FormState::new(fields), FORM_HINTS)
         .rule_above_notes();
-    if let Some(line) = answer_line(question.id) {
-        dialog = dialog.live_note(move |state| same_as_written(&line, state));
+    match answer_line(question.id) {
+        Some(line) if attaching => {
+            let line = line + ATTACH_FLAG;
+            dialog =
+                dialog.live_note(move |state| same_as_written(&line, state) + &state.text(FILE));
+        }
+        Some(line) => dialog = dialog.live_note(move |state| same_as_written(&line, state)),
+        None => {}
     }
     OpenModal {
         kind: Modal::Answer,
@@ -349,16 +373,21 @@ fn write_box(target: &Target<'_>) -> OpenModal {
 
 /// An option runs its job, opens its dialog or, with neither, puts its
 /// command line in the composer, and on a question with no command line
-/// the choice says why. The written answer is sent as is, since
-/// `.mesh envoy answer` asks nothing before it sends either, to the
-/// question the box opened on whatever row is highlighted by then.
+/// the choice says why. The written answer is sent as is, with its file if
+/// the box asked for one, since `.mesh envoy answer` asks nothing before it
+/// sends either, to the question the box opened on whatever row is
+/// highlighted by then.
 fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>) -> Next {
     if let Answer::Submitted(form) = answer {
         let Some(Value::Text(id)) = form.state.value(QUESTION) else {
             return Next::outcome(PopupOutcome::None);
         };
         let text = form.state.text(YOUR_ANSWER);
-        return Next::outcome(PopupOutcome::Run(core_job(send_answer(id, text))));
+        let job = match form.state.value(FILE) {
+            Some(Value::Text(path)) => send_attached(id, text, path.trim().to_string()),
+            _ => send_answer(id, text),
+        };
+        return Next::outcome(PopupOutcome::Run(core_job(job)));
     }
     if Question::of(target).is_none() {
         return Next::outcome(PopupOutcome::None);
@@ -389,12 +418,22 @@ fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>
 
 /// What the user does with the question.
 enum Reply {
-    Answer(String),
+    Answer { text: String, file: Option<String> },
     Dismiss { silent: bool },
 }
 
 pub(in crate::tui::popups::mesh) fn send_answer(id: String, text: String) -> CoreJob {
-    reply(id, Reply::Answer(text))
+    reply(id, Reply::Answer { text, file: None })
+}
+
+fn send_attached(id: String, text: String, path: String) -> CoreJob {
+    reply(
+        id,
+        Reply::Answer {
+            text,
+            file: Some(path),
+        },
+    )
 }
 
 pub(in crate::tui::popups::mesh) fn dismiss(id: String, silent: bool) -> CoreJob {
@@ -422,13 +461,16 @@ async fn replied(cx: &CoreCx<'_>, id: &str, reply: Reply) -> Result<CoreOutcome>
         _ => return Err(no_open_question(id)),
     };
     match reply {
-        Reply::Answer(text) => {
+        Reply::Answer { text, file } => {
             let who = cx
                 .app
                 .mesh
                 .who(&record.peer_identity, &record.peer_destination);
             let answering = Answering::Peer(record.peer_destination);
-            answer_core(cx, id, answering, &who, &text, None, Consent::Yes).await
+            let attachment = file
+                .map(|path| answer_attachment(cx.app, &path))
+                .transpose()?;
+            answer_core(cx, id, answering, &who, &text, attachment, Consent::Yes).await
         }
         Reply::Dismiss { silent } => dismiss_one_core(cx, record, silent, Consent::Yes).await,
     }
@@ -637,6 +679,13 @@ mod tests {
         }
     }
 
+    fn attached_file(state: &State) -> Option<Value> {
+        match state.modal.as_deref().map(|open| &open.body) {
+            Some(Body::Form(dialog)) => dialog.state.value(FILE),
+            _ => None,
+        }
+    }
+
     /// The command line the option at `index` stands for on the question.
     fn option_line(index: usize) -> String {
         let view = fixtures::view();
@@ -678,15 +727,19 @@ mod tests {
     }
 
     /// Checks what choosing the option at `index` led to: the write box, the
-    /// attach line for the composer, or a dismissal's core job.
+    /// write box with its file, or a dismissal's core job.
     fn assert_chose(index: usize, state: &State, outcome: PopupOutcome) {
         match (index, outcome) {
             (ANSWER, PopupOutcome::None) => {
                 assert!(written_text(state).is_some(), "the write box is not open");
+                assert!(
+                    attached_file(state).is_none(),
+                    "the write box asks for a file"
+                );
             }
-            (ATTACH, PopupOutcome::ToComposer(line)) => {
-                assert_eq!(line, command_line(&option_line(ATTACH)));
-                assert!(line.ends_with(ATTACH_FLAG), "{line}");
+            (ATTACH, PopupOutcome::None) => {
+                assert!(written_text(state).is_some(), "the write box is not open");
+                assert!(attached_file(state).is_some(), "the box asks for no file");
             }
             (DISMISS | SILENTLY, PopupOutcome::Run(PopupJob::Core(_))) => {
                 assert!(state.modal.is_none(), "{index}");
@@ -1087,7 +1140,9 @@ mod tests {
             }
             let mut harness = choice_on(id);
             press(&mut harness, KeyCode::Char('2'));
-            says_why(&mut harness, ATTACH);
+            harness.draw();
+            assert!(attached_file(state_of(&mut harness)).is_some(), "{id}");
+            assert_eq!(harness.app.composer_text(), "");
         }
     }
 

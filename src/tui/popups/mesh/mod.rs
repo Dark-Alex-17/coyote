@@ -9,6 +9,7 @@ mod filters;
 #[cfg(test)]
 mod fixtures;
 mod glyphs;
+mod menu;
 mod off;
 mod tabs;
 #[cfg(test)]
@@ -30,7 +31,7 @@ use super::kit::frame::HintLadder;
 use super::kit::hub::{Hub, HubItem};
 use super::kit::list::{Column, StyledRow};
 use super::kit::tabs::{Tabs, tab_strip};
-use super::run::{core_job, result_banner};
+use super::run::{PopupJob, core_job, result_banner};
 use super::{OpenOpts, PopupCx, PopupFocus, PopupKey, PopupOutcome, RunResult};
 use crate::config::RequestContext;
 use crate::prompt::{PromptAnswer, PromptRequest};
@@ -233,6 +234,9 @@ pub(crate) struct State {
     pane: Box<RefCell<Option<(RowKey, DetailPane)>>>,
     /// Whether the action menu is open.
     menu: bool,
+    /// The action last chosen from the menu, until its result returns or
+    /// its dialog closes.
+    chosen: Option<menu::Chosen>,
     banner: Option<Banner>,
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
@@ -279,6 +283,7 @@ impl State {
             hub: Box::new(RefCell::new(hub)),
             pane: Box::default(),
             menu: false,
+            chosen: None,
             banner: None,
             actions: ActionList::default(),
             recount: false,
@@ -335,34 +340,11 @@ impl State {
             return PopupOutcome::None;
         }
         let selected = self.selected();
+        if let Some(outcome) = self.menu_key(key, cx) {
+            return outcome;
+        }
         match key {
             PopupKey::Tab | PopupKey::BackTab => self.switch_tab(key, cx),
-            PopupKey::Space => {
-                self.menu = !self.menu;
-                if self.menu {
-                    self.actions.reset_highlight();
-                }
-                PopupOutcome::None
-            }
-            PopupKey::Esc if self.menu => {
-                self.menu = false;
-                PopupOutcome::None
-            }
-            PopupKey::Up | PopupKey::Down if self.boxed_menu_open() => {
-                self.actions.move_highlight(key);
-                PopupOutcome::None
-            }
-            PopupKey::Enter if self.boxed_menu_open() => match self.actions.highlighted() {
-                Some(&Action { key, .. }) => self.run_key(key, cx),
-                None => PopupOutcome::None,
-            },
-            PopupKey::Act('c') if self.boxed_menu_open() => self
-                .actions
-                .highlighted()
-                .and_then(|action| action.command.as_deref())
-                .map_or(PopupOutcome::None, |line| {
-                    PopupOutcome::ToComposer(command_line(line))
-                }),
             PopupKey::Esc | PopupKey::Left if self.hub.get_mut().detail_open() => {
                 self.hub.get_mut().set_detail_open(false);
                 PopupOutcome::None
@@ -472,6 +454,7 @@ impl State {
     /// The shown tab drops what the job may have made stale, and its panes
     /// count afresh when it says so.
     pub(crate) fn on_result(&mut self, result: RunResult) {
+        self.back_to_menu_if_cancelled();
         self.run_line = None;
         let after_result = self.spec().after_result;
         if let Some(data) = &mut self.view
@@ -842,7 +825,10 @@ impl State {
         let Some(&Action { key, .. }) = self.actions.fire(PopupKey::Act(c)) else {
             return PopupOutcome::None;
         };
-        self.run_key(key, cx)
+        self.choose_by_key(cx);
+        let outcome = self.run_key(key, cx);
+        self.keep_choice_if_taken(&outcome, cx);
+        outcome
     }
 
     /// Runs the action shown under `key`: of the actions sharing it, the
@@ -879,7 +865,10 @@ impl State {
         let command = (spec.command)(&target);
         let outcome = if let Some(core) = (spec.job)(&target) {
             self.run_line = command.as_deref().map(command_line);
-            PopupOutcome::Run(core_job(core))
+            PopupOutcome::Run(core_job(self.watched(core)))
+        } else if let Some(call) = (spec.call)(&target) {
+            self.run_line = command.as_deref().map(command_line);
+            PopupOutcome::Run(PopupJob::Call(call))
         } else if let Some(line) = &command {
             PopupOutcome::Leave(line.clone())
         } else {
@@ -891,6 +880,7 @@ impl State {
             return PopupOutcome::None;
         }
         if matches!(outcome, PopupOutcome::Run(_)) {
+            self.menu = false;
             self.show_banner(None);
         }
         outcome
@@ -959,7 +949,8 @@ impl State {
             return PopupOutcome::None;
         }
         let actions = (open.kind.spec().actions)();
-        match (answer, open.on_yes) {
+        let dismissed = matches!(answer, Answer::Dismissed);
+        let outcome = match (answer, open.on_yes) {
             (Answer::Chose(i), _) if i < actions.len() => self.run(&actions[i], cx),
             (Answer::Chose(0) | Answer::Typed(_), Some(outcome)) => {
                 if matches!(outcome, PopupOutcome::Run(_)) {
@@ -968,7 +959,13 @@ impl State {
                 outcome
             }
             (answer, _) => self.answered(open.kind, open.row.map(|row| *row), answer, cx),
+        };
+        if dismissed {
+            self.back_to_menu_if_dismissed(cx);
+        } else {
+            self.keep_choice_if_taken(&outcome, cx);
         }
+        outcome
     }
 
     /// What the dialog `kind` makes of `answer`: the outcome to hand on,
@@ -1532,6 +1529,7 @@ mod tests {
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     };
 
     static LEAVES: ActionSpec = ActionSpec {
@@ -1544,6 +1542,7 @@ mod tests {
         job: |_| None,
         danger: true,
         core_confirms: false,
+        call: |_| None,
     };
 
     #[test]
@@ -1709,6 +1708,7 @@ mod tests {
         job: |_| None,
         danger: true,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     };
 
@@ -1939,6 +1939,7 @@ mod tests {
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     };
 
     #[test]
@@ -1975,6 +1976,7 @@ mod tests {
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
     };
 
     #[test]
@@ -2211,7 +2213,10 @@ mod tests {
                     press(&mut harness, KeyCode::Enter);
                     assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
                 }
-                "n" => assert!(matches!(act(&mut harness), PopupOutcome::Leave(_))),
+                "n" => {
+                    assert!(matches!(act(&mut harness), PopupOutcome::None));
+                    assert!(state_of(&mut harness).modal.is_some());
+                }
                 "t" | "r" => assert!(matches!(act(&mut harness), PopupOutcome::Run(_)), "{key}"),
                 "Space" => {
                     press(&mut harness, KeyCode::Char(' '));

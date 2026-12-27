@@ -97,6 +97,24 @@ pub(crate) async fn knock_core(
     }
 }
 
+/// `.mesh access ask`: finds the session at `destination`, hands its confirmation to
+/// `agree` for the consent, then sends the request. `None` when nothing was sent: Ctrl-C
+/// ended the wait, which has been said, or `agree` gave no consent.
+pub(crate) async fn ask_core(
+    cx: &CoreCx<'_>,
+    destination: String,
+    intro: &str,
+    agree: impl FnOnce(Ask) -> Result<Option<Consent>>,
+) -> Result<Option<CoreOutcome>> {
+    let Some(target) = knock_target(cx.app, cx.abort, destination, intro).await? else {
+        return Ok(None);
+    };
+    let Some(consent) = agree(knock_confirm(&target))? else {
+        return Ok(None);
+    };
+    knock_core(cx, target, consent).await.map(Some)
+}
+
 pub(crate) fn trust_session_confirm(app: &AppState, store: &TrustStore, destination: &str) -> Ask {
     let refused = store.records().iter().any(|record| {
         record.tier == Tier::Destination && record.hash == destination && record.denied

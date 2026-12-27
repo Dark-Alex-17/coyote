@@ -8,6 +8,7 @@ pub(crate) use crate::mesh::human_size;
 use crate::mesh::inbox::{StagedFile, StagedFiles};
 use crate::mesh::knocks::KnockRecord;
 use crate::mesh::message::{PeekedEntry, PeerKind, PeerMessage, PeerVia};
+pub(crate) use crate::mesh::notify::NoticeText;
 pub(crate) use crate::mesh::pending::SentBy;
 use crate::mesh::pending::{
     Correlation, CorrelationKind, InboundKind, InboundRecord, PendingState,

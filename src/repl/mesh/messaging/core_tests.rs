@@ -56,6 +56,7 @@ async fn yes_or_no_cores_refuse_a_token_and_previewed_cores_a_plain_yes() {
     for core in [
         Box::pin(show_inbox_core(&cx, token()))
             as Pin<Box<dyn Future<Output = Result<CoreOutcome>>>>,
+        Box::pin(mark_inbox_read_core(&cx, token())),
         Box::pin(clear_inbox_core(&cx, view, token())),
         Box::pin(pending_core(&cx, PendingList::Asked, token())),
         Box::pin(sync_core(&cx, token())),
@@ -109,6 +110,31 @@ async fn show_inbox_core_returns_the_listing_instead_of_printing_it() {
         outcome.text
     );
     assert!(outcome.warnings.is_empty());
+}
+
+#[tokio::test]
+async fn mark_inbox_read_core_moves_the_users_mark_and_says_nothing() {
+    let app = AppState::test_with(|_| {});
+    let inbox = app.mesh.peer_inbox();
+    inbox.deliver(inbox_message("m1"));
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &app,
+        abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
+    };
+    let before = inbox.human_view();
+    assert_eq!(before.unseen, 1);
+
+    let (printed, outcome) = capture_core(mark_inbox_read_core(&cx, Consent::Yes)).await;
+
+    assert_eq!(printed, "");
+    let outcome = outcome.unwrap();
+    assert!(outcome.text.plain().is_empty(), "{}", outcome.text);
+    assert!(outcome.warnings.is_empty());
+    let after = inbox.human_view();
+    assert_eq!(after.unseen, 0);
+    assert_eq!(after.unread_by_model, before.unread_by_model);
 }
 
 /// A message that lands after the question counted the view is neither cleared nor

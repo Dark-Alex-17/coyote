@@ -210,3 +210,37 @@ async fn prune_core_refuses_a_stale_or_wrong_token_and_changes_nothing() {
 
     node.stop().await;
 }
+
+/// A request to a heard session the user declines at the confirmation ends with no
+/// outcome: the knock is never sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn ask_core_sends_nothing_when_the_user_declines() {
+    let _guard = TestConfigDirGuard::new("access-core-ask");
+    let node = Node::start("access-core-ask").await;
+    let abort = create_abort_signal();
+    let cx = CoreCx {
+        app: &node.app,
+        abort: &abort,
+        prompter: &crate::prompt::ScriptedPrompter::refusing(),
+    };
+    let sighting = derived_sighting("access-core-ask-ann", Some("access-core-ask-ann"));
+    let destination = sighting.destination_hash.clone();
+    node.started
+        .runtime
+        .peers()
+        .observe(sighting, SystemTime::now());
+    let mut asked = Vec::new();
+
+    let outcome = ask_core(&cx, destination, "hello from the tests", |ask| {
+        asked.push(ask.question);
+        Ok(None)
+    })
+    .await
+    .unwrap();
+
+    assert!(outcome.is_none());
+    assert_eq!(asked.len(), 1, "{asked:?}");
+
+    node.stop().await;
+}

@@ -99,6 +99,7 @@ static DOWNLOADED_ACTIONS: &[ActionSpec] = &[ActionSpec {
     job: |_| Some(Box::new(|cx| Box::pin(async move { purge(&cx).await }))),
     danger: true,
     core_confirms: true,
+    call: |_| None,
 }];
 
 pub(crate) fn downloaded_actions() -> &'static [ActionSpec] {

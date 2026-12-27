@@ -98,6 +98,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::AccessTrust),
@@ -115,6 +116,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::PeopleInfo),
@@ -134,6 +136,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::FilesGrant),
@@ -145,6 +148,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::FilesRefuse),
@@ -156,6 +160,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |target| Some(grant::refuse(files(target).ok()?.id.to_string())),
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
 ];
 

@@ -8,12 +8,13 @@ use super::super::{MOVE, glyphs};
 use super::{Enter, MenuSpec, Rows, TabSpec};
 use crate::config::mesh_config::MeshBrief;
 use crate::repl::mesh::{
-    Consent, CoreOutcome, ForgetReach, ForgetScope, Verb, asked_text, brief_core, brief_note_core,
-    confirmed, memory_forget_confirm, memory_forget_core, rotate_identity_confirm,
+    Consent, CoreOutcome, ForgetReach, ForgetScope, Verb, asked_text, brief_core, brief_mode_apply,
+    brief_note_core, confirmed, memory_forget_confirm, memory_forget_core, rotate_identity_confirm,
     rotate_identity_core, show_config_core, status_objective_core,
 };
 use crate::tui::popups::kit::detail::{DetailPane, Section};
 use crate::tui::popups::kit::frame::HintLadder;
+use crate::tui::popups::run::CoreJob;
 use anyhow::Result;
 #[cfg(not(test))]
 use chrono::Local;
@@ -108,6 +109,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -127,10 +129,9 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     },
-    // No job: the mode lives in the session's context, which only the REPL
-    // line can change.
     ActionSpec {
         verb: Some(Verb::EnvoyBrief),
         key: "m",
@@ -144,6 +145,16 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |target| {
+            envoy(target).ok()?;
+            let next = next_mode(target.view.me.envoy.brief_mode);
+            Some(Box::new(move |ctx| {
+                Box::pin(async move {
+                    let outcome = brief_mode_apply(ctx, next);
+                    Ok(outcome.text.render(ctx.command_prefix()))
+                })
+            }))
+        },
         opens: None,
     },
     ActionSpec {
@@ -168,6 +179,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -187,6 +199,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -200,20 +213,11 @@ static ACTIONS: &[ActionSpec] = &[
         },
         job: |target| {
             envoy(target).ok()?;
-            Some(Box::new(|cx| {
-                Box::pin(async move {
-                    let scope = ForgetScope::All;
-                    let reach = ForgetReach::read(&cx, &scope)?;
-                    let confirm = memory_forget_confirm(&reach);
-                    confirmed(&cx, confirm, |consent| {
-                        memory_forget_core(&cx, &scope, &reach, consent)
-                    })
-                    .await
-                })
-            }))
+            Some(forget_memory(ForgetScope::All))
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -228,6 +232,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: true,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -250,12 +255,33 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
         opens: None,
     },
 ];
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     ACTIONS
+}
+
+/// Forgets what the envoy remembers in `scope` as `.mesh envoy memory forget`
+/// does: nothing is asked when it remembers nothing there.
+pub(super) fn forget_memory(scope: ForgetScope) -> CoreJob {
+    Box::new(move |cx| {
+        Box::pin(async move {
+            let reach = ForgetReach::read(&cx, &scope)?;
+            if let Some(text) = reach.nothing_text(&scope) {
+                return Ok(CoreOutcome {
+                    text: text.into(),
+                    ..CoreOutcome::empty()
+                });
+            }
+            confirmed(&cx, memory_forget_confirm(&reach), |consent| {
+                memory_forget_core(&cx, &scope, &reach, consent)
+            })
+            .await
+        })
+    })
 }
 
 fn on_row(
@@ -740,18 +766,19 @@ mod tests {
     use super::super::super::{State, Tab};
     use super::*;
     use crate::config::mesh_config::{MeshConfig, MeshFetch};
-    use crate::config::{AppState, CommandPrefix};
+    use crate::config::{AppState, CommandPrefix, RequestContext, WorkingMode};
     use crate::prompt::{PromptAction, PromptAnswer, ScriptedPrompter};
-    use crate::repl::mesh::{COMMANDS, CoreCx, capture_core};
+    use crate::repl::mesh::{COMMANDS, CoreCx, capture, capture_core};
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
-    use crate::tui::popups::run::PopupJob;
-    use crate::tui::popups::{PopupKey, PopupOutcome};
+    use crate::tui::popups::run::{PopupJob, WAIT_FOR_REPLY};
+    use crate::tui::popups::{PopupCx, PopupKey, PopupOutcome};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use ratatui::Terminal;
     use ratatui::backend::TestBackend;
+    use serial_test::serial;
     use std::path::PathBuf;
 
     const ROWS: [MeRow; 5] = [
@@ -1074,11 +1101,6 @@ mod tests {
                     );
                     continue;
                 }
-                "m" => {
-                    assert!(matches!(command, Some(Command::RunLine(_))), "{chord}");
-                    assert_eq!(harness.app.top_popup(), None, "{chord}");
-                    continue;
-                }
                 _ => {}
             }
             let state = state_of(&mut harness);
@@ -1102,7 +1124,7 @@ mod tests {
                     assert_eq!(state.pane(), PopupPane::List, "{chord}");
                     assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
                 }
-                "o" | "O" | "N" | "X" | "F" | "R" => assert!(runs, "{chord}"),
+                "o" | "O" | "m" | "N" | "X" | "F" | "R" => assert!(runs, "{chord}"),
                 "l" => {
                     assert!(command.is_none(), "{chord}");
                     assert_eq!(
@@ -1144,11 +1166,13 @@ mod tests {
                 assert!((spec.applies)(&target(&view, &shown), &CX).is_ok(), "{key}");
                 let command = send(&mut harness, char_code(key));
                 let line = (spec.command)(&target(&view, &shown));
-                match (spec.job)(&target(&view, &shown)) {
-                    Some(_) => {
+                let runs_a_job = (spec.job)(&target(&view, &shown)).is_some()
+                    || (spec.call)(&target(&view, &shown)).is_some();
+                match runs_a_job {
+                    true => {
                         assert!(matches!(command, Some(Command::RunPopup(_))), "{key}");
                     }
-                    None if spec.danger => {
+                    false if spec.danger => {
                         assert_eq!(command, None, "{key}");
                         let state = state_of(&mut harness);
                         assert_eq!(
@@ -1157,7 +1181,7 @@ mod tests {
                             "{key}"
                         );
                     }
-                    None => {
+                    false => {
                         let line = line.expect("an action with no job runs its line");
                         assert_eq!(
                             command,
@@ -1179,17 +1203,14 @@ mod tests {
             let mut state = me(fixtures::view());
             select(&mut state, &row);
             let outcome = state.on_key(PopupKey::Act(spec.key.chars().next().unwrap()), &CX);
-            let view = fixtures::view();
             match spec.key {
-                "m" => {
-                    let PopupOutcome::Leave(line) = outcome else {
-                        panic!("m leaves no line to run");
-                    };
-                    assert_eq!(Some(line), (spec.command)(&target(&view, &row)));
-                }
                 "l" => {
                     assert!(matches!(outcome, PopupOutcome::None));
                     assert!(state.modal.is_some(), "l asks nothing first");
+                }
+                "m" => {
+                    assert!(matches!(outcome, PopupOutcome::Run(PopupJob::Call(_))));
+                    assert!(state.modal.is_none());
                 }
                 key => {
                     core_of(outcome);
@@ -1213,6 +1234,65 @@ mod tests {
         }
     }
 
+    /// `m` hands the loop a job on the context rather than a line for the
+    /// REPL, and the job runs the verb's own body: it says what `.mesh envoy
+    /// brief` prints and leaves the session in the same mode.
+    #[test]
+    #[serial]
+    fn m_runs_the_brief_verb_body_on_the_context() {
+        let row = me_key(MeRow::Envoy);
+        let mut state = me(fixtures::view_with(|view| {
+            view.me.envoy.brief_mode = MeshBrief::Manual;
+        }));
+        select(&mut state, &row);
+        let PopupOutcome::Run(PopupJob::Call(job)) = state.on_key(PopupKey::Act('m'), &CX) else {
+            panic!("m runs no job on the context");
+        };
+        let session = || {
+            RequestContext::new(
+                AppState::test_with(|config| config.mesh.brief = MeshBrief::Manual),
+                WorkingMode::Repl,
+            )
+        };
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let mut ctx = session();
+        let said = runtime.block_on(job(&mut ctx)).unwrap();
+        assert_eq!(ctx.app.config.mesh.brief, MeshBrief::Off);
+
+        let _capture = capture::install();
+        let mut repl = session();
+        runtime
+            .block_on(crate::repl::mesh::run(
+                &mut repl,
+                crate::utils::create_abort_signal(),
+                Some("envoy brief off"),
+            ))
+            .unwrap();
+        assert_eq!(capture::stdout_lines().join("\n"), said);
+        assert_eq!(repl.app.config.mesh.brief, MeshBrief::Off);
+    }
+
+    /// The context `m` rewrites is away while a turn runs, so the switch waits
+    /// for the reply as a typed `.mesh envoy brief` would.
+    #[test]
+    fn m_waits_for_the_reply_to_finish() {
+        let row = me_key(MeRow::Envoy);
+        let mut state = me(fixtures::view());
+        select(&mut state, &row);
+        let PopupOutcome::Run(job) = state.on_key(PopupKey::Act('m'), &CX) else {
+            panic!("m runs nothing");
+        };
+        let turn = PopupCx {
+            turn_running: true,
+            ..CX
+        };
+        assert_eq!(job.blocked(&turn), Some(WAIT_FOR_REPLY));
+        assert_eq!(job.blocked(&CX), None);
+    }
+
     #[test]
     fn an_action_does_nothing_on_a_row_it_is_not_for() {
         for spec in actions() {
@@ -1225,6 +1305,7 @@ mod tests {
                 }
                 assert_eq!((spec.command)(&target(&view, &key)), None, "{c} {row:?}");
                 assert!((spec.job)(&target(&view, &key)).is_none(), "{c} {row:?}");
+                assert!((spec.call)(&target(&view, &key)).is_none(), "{c} {row:?}");
                 let mut state = me(view);
                 select(&mut state, &key);
                 assert!(matches!(

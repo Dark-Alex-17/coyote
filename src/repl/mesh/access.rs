@@ -49,27 +49,29 @@ pub(super) async fn knock(
     };
     let destination = destination_hash(ctx, target)?;
     let intro = args.intro.as_deref().unwrap_or("");
-    let Some(target) = knock_target(&ctx.app, abort_signal, destination, intro).await? else {
-        return Ok(());
-    };
-    let Ask { confirm, question } = knock_confirm(&target);
-    let preview = show_confirm(&confirm);
-    if !confirm_preview_or_flag(
-        ctx.prompter.as_ref(),
-        &preview,
-        &question,
-        "--yes",
-        args.yes,
-    )? {
-        MeshOutput.say("Nothing was sent.");
-        return Ok(());
-    }
     let cx = CoreCx {
         app: &ctx.app,
         abort: abort_signal,
         prompter: ctx.prompter.as_ref(),
     };
-    say_core_outcome(knock_core(&cx, target, Consent::Yes).await?);
+    let agree = |Ask { confirm, question }: Ask| {
+        let preview = show_confirm(&confirm);
+        if confirm_preview_or_flag(
+            ctx.prompter.as_ref(),
+            &preview,
+            &question,
+            "--yes",
+            args.yes,
+        )? {
+            Ok(Some(Consent::Yes))
+        } else {
+            MeshOutput.say("Nothing was sent.");
+            Ok(None)
+        }
+    };
+    if let Some(outcome) = ask_core(&cx, destination, intro, agree).await? {
+        say_core_outcome(outcome);
+    }
     Ok(())
 }
 
@@ -801,8 +803,8 @@ fn reach_needed(verb: &str, target: &str) -> anyhow::Error {
 /// session's destination.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct UserTarget<'a> {
-    identity: &'a str,
-    via: Option<&'a str>,
+    pub(crate) identity: &'a str,
+    pub(crate) via: Option<&'a str>,
 }
 
 /// The user `token` names after the `user` word: a user's name, `<user>/<session>`, or a

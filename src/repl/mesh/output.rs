@@ -136,7 +136,7 @@ pub(crate) fn confirm_or_flag_with(
     Ok(prompt(question).unwrap_or(false))
 }
 
-const ANSWER_PROMPT: &str = "Your answer:";
+pub(crate) const ANSWER_PROMPT: &str = "Your answer:";
 
 /// Asks for the answer to `id` when none came on the line: no terminal on stdin is an
 /// error naming the one-line form rather than a hang, and an empty or cancelled prompt
@@ -493,6 +493,15 @@ where
     F: FnOnce(Consent) -> Fut,
     Fut: Future<Output = Result<CoreOutcome>>,
 {
+    match asked_consent(cx, confirm)? {
+        Some(consent) => core(consent).await,
+        None => Ok(nothing_changed()),
+    }
+}
+
+/// Asks `confirm` through `cx.prompter` and returns the consent the answer gives;
+/// `None` for a no, a cancel or an empty token.
+pub(crate) fn asked_consent(cx: &CoreCx<'_>, confirm: Confirm) -> Result<Option<Consent>> {
     let req = confirm.prompt_request();
     let typed = match (&confirm, crate::prompt::ask(cx.prompter, req)?) {
         (Confirm::YesNo(_) | Confirm::Preview { .. }, PromptAnswer::Confirmed(true)) => None,
@@ -502,9 +511,9 @@ where
         {
             Some(token.trim().to_string())
         }
-        _ => return Ok(nothing_changed()),
+        _ => return Ok(None),
     };
-    core(confirm.consent_for(typed)).await
+    Ok(Some(confirm.consent_for(typed)))
 }
 
 pub(crate) fn nothing_changed() -> CoreOutcome {

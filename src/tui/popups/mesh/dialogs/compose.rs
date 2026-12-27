@@ -5,13 +5,17 @@
 use super::super::actions::{ActionSpec, Target};
 use super::super::glyphs;
 use super::super::tree::{RowKey, Segment, Tone, printable};
-use super::super::view::{MeshView, Person, Presence, Session, SessionId, Standing, TrustStore};
+use super::super::view::{
+    MeshView, NoticeText, Person, Presence, Session, SessionId, Standing, TrustStore,
+};
 use super::super::{styled, tone_style};
 use super::{Answer, Body, DialogSpec, Modal, Next, OpenModal};
+use crate::events::Origin;
+use crate::prompt::{PromptAction, PromptAnswer, PromptRequest};
 use crate::repl::mesh::{
-    Ask, Confirmation, CoreCx, CoreOutcome, MESH_OFF, broadcast_confirm, broadcast_core, confirmed,
-    message_core, prepare_message, trust_session_confirm, trust_session_core, trust_user_confirm,
-    trust_user_core,
+    Ask, Confirmation, CoreCx, CoreOutcome, MESH_OFF, ask_core, asked_consent, broadcast_confirm,
+    broadcast_core, confirmed, message_core, prepare_message, trust_session_confirm,
+    trust_session_core, trust_user_confirm, trust_user_core,
 };
 use crate::tui::popups::PopupOutcome;
 use crate::tui::popups::kit::actions::command_line;
@@ -63,8 +67,9 @@ const TRUST_SESSION_LINE: &str = ".mesh access trust session";
 const TRUST_USER_LINE: &str = ".mesh access trust user";
 const ASK_LINE: &str = ".mesh access ask";
 const ASK_LABEL: &str = "Ask them to trust you, with an optional intro…"; // debris-exempt: the ellipsis is drawn
-/// The intro is written in the composer, so the offer only shows where it goes.
+/// The offer only shows where the intro goes: it is asked for once chosen.
 const INTRO_TO_WRITE: &str = " --intro \"…\""; // debris-exempt: the ellipsis is drawn
+const INTRO_QUESTION: &str = "Intro for them (optional):";
 /// The standings a message can go to, in the order the To field lists them.
 const STANDINGS: [Standing; 4] = [
     Standing::Me,
@@ -126,7 +131,7 @@ fn on_answer(answer: Answer, target: &Target<'_>, _aside: Option<Box<OpenModal>>
     }
 }
 
-/// The session the highlighted message came from.
+/// The session the highlighted message or request came from.
 pub(crate) fn sender<'a>(target: &Target<'a>) -> Option<&'a SessionId> {
     match target.key {
         Some(RowKey::Received(id)) => target
@@ -135,11 +140,15 @@ pub(crate) fn sender<'a>(target: &Target<'a>) -> Option<&'a SessionId> {
             .iter()
             .find(|received| received.id == *id)
             .map(|received| &received.from),
+        Some(RowKey::Request(key)) => target.view.request(key).map(|request| &request.from),
         _ => None,
     }
 }
 
-fn message_form(view: &MeshView, to: Option<&SessionId>) -> OpenModal {
+pub(in crate::tui::popups::mesh) fn message_form(
+    view: &MeshView,
+    to: Option<&SessionId>,
+) -> OpenModal {
     let to_field = Field::pick(TO, Box::new(recipients(view)), to.map(SessionId::as_str))
         .required()
         .placeholder("type to search")
@@ -164,6 +173,19 @@ fn broadcast_form() -> OpenModal {
         state,
         FORM_HINTS,
     )))
+}
+
+/// The session the open message form is addressed to; `None` while its To
+/// field is empty or no message form is open.
+#[cfg(test)]
+pub(in crate::tui::popups::mesh) fn addressed_to(open: &OpenModal) -> Option<String> {
+    match (&open.kind, &open.body) {
+        (Modal::Compose, Body::Form(dialog)) => match dialog.state.value(TO) {
+            Some(Value::Text(key)) if !key.is_empty() => Some(key),
+            _ => None,
+        },
+        _ => None,
+    }
 }
 
 /// The form open for writing, which a yes to a question asked over it
@@ -279,9 +301,9 @@ fn offer_line(index: usize, person: &Person, session: &Session) -> String {
     command_line(&format!("{head} {id}"))
 }
 
-/// Trusting goes back to the form, the trust's question asked over it;
-/// asking puts its line in the composer, where the intro is written; any
-/// other way back opens the form on the To field.
+/// Trusting or asking goes back to the form, the core's questions asked
+/// over it; `c` puts the offer's line in the composer; any other way back
+/// opens the form on the To field.
 fn on_offer(answer: Answer, target: &Target<'_>, aside: Option<Box<OpenModal>>) -> Next {
     let Some(mut form) = aside else {
         return Next::outcome(PopupOutcome::None);
@@ -296,10 +318,7 @@ fn on_offer(answer: Answer, target: &Target<'_>, aside: Option<Box<OpenModal>>) 
     let core = match answer {
         Answer::Chose(TRUST_SESSION) => trust_session(session.id.as_str().to_string()),
         Answer::Chose(TRUST_USER) => trust_user(person.id.as_str().to_string()),
-        Answer::Chose(ASK) => {
-            let line = offer_line(ASK, person, session);
-            return Next::outcome(PopupOutcome::ToComposer(line));
-        }
+        Answer::Chose(ASK) => ask_trust(session.id.as_str().to_string()),
         Answer::Command(index @ (TRUST_SESSION | TRUST_USER | ASK)) => {
             let line = offer_line(index, person, session);
             return Next::outcome(PopupOutcome::ToComposer(line));
@@ -390,13 +409,7 @@ pub(in crate::tui::popups::mesh) fn trust_user(identity: String) -> CoreJob {
         Box::pin(async move {
             let store = trust_store(&cx)?;
             match trust_user_confirm(cx.app, &store, &identity, None)? {
-                Confirmation::Settled(lines) => Ok(CoreOutcome {
-                    text: lines
-                        .into_iter()
-                        .reduce(|text, line| text.frame("\n").then(line))
-                        .unwrap_or_default(),
-                    warnings: Vec::new(),
-                }),
+                Confirmation::Settled(lines) => Ok(settled(lines)),
                 Confirmation::Needed(Ask { confirm, .. }) => {
                     confirmed(&cx, confirm, |consent| {
                         trust_user_core(&cx, &identity, consent)
@@ -406,6 +419,35 @@ pub(in crate::tui::popups::mesh) fn trust_user(identity: String) -> CoreJob {
             }
         })
     })
+}
+
+/// Asks the session at `destination` to trust the user as `.mesh access ask`
+/// does, with the intro they write first; nothing is sent if they cancel it.
+fn ask_trust(destination: String) -> CoreJob {
+    Box::new(move |cx| {
+        Box::pin(async move {
+            let req = PromptRequest::new(PromptAction::Input, INTRO_QUESTION, Origin::detached());
+            let intro = match crate::prompt::ask(cx.prompter, req)? {
+                PromptAnswer::Text(text) => text.trim().to_string(),
+                _ => return Ok(CoreOutcome::empty()),
+            };
+            let agree = |Ask { confirm, .. }: Ask| asked_consent(&cx, confirm);
+            Ok(ask_core(&cx, destination, &intro, agree)
+                .await?
+                .unwrap_or_else(nothing_sent))
+        })
+    })
+}
+
+/// The lines a confirmation that had nothing to ask ends with, one to a line.
+pub(in crate::tui::popups::mesh) fn settled(lines: Vec<NoticeText>) -> CoreOutcome {
+    CoreOutcome {
+        text: lines
+            .into_iter()
+            .reduce(|text, line| text.frame("\n").then(line))
+            .unwrap_or_default(),
+        warnings: Vec::new(),
+    }
 }
 
 /// A row of the To field: a standing, a person under it, or a session a
@@ -588,6 +630,7 @@ mod tests {
     use crate::config::AppState;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
     use crate::repl::mesh::message_confirm;
+    use crate::tui::Command;
     use crate::tui::keys::{OverlayKind, PopupPane};
     use crate::tui::popups::kit::form::assert_placed_as_a_form;
     use crate::tui::popups::{PopupKey, RunResult};
@@ -938,9 +981,19 @@ mod tests {
     }
 
     #[test]
-    fn asking_puts_its_line_in_the_composer_for_the_intro() {
+    fn asking_runs_its_core_over_the_form_and_c_puts_its_line_in_the_composer() {
         let mut harness = offers_open(120, 36);
-        press(&mut harness, KeyCode::Char('3'));
+        let command = harness
+            .app
+            .handle_key(KeyEvent::new(KeyCode::Char('3'), KeyModifiers::NONE));
+        assert!(matches!(command, Some(Command::RunPopup(_))), "{command:?}");
+        assert_eq!(harness.app.composer_text(), "");
+        assert_eq!(modal_kind(&mut harness), Some(Modal::Compose));
+
+        let mut harness = offers_open(120, 36);
+        press(&mut harness, KeyCode::Down);
+        press(&mut harness, KeyCode::Down);
+        press(&mut harness, KeyCode::Char('c'));
         assert_eq!(harness.app.top_popup(), None);
         let line = harness.app.composer_text();
         assert!(line.starts_with(".mesh access "), "{line}");

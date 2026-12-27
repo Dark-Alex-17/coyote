@@ -3,21 +3,25 @@
 
 use super::super::MOVE;
 use super::super::actions::{ActionSpec, Target};
-use super::super::dialogs::compose::{trust_session, trust_store, trust_user};
+use super::super::dialogs::compose::{
+    message_form, settled, trust_session, trust_store, trust_user,
+};
 use super::super::tree::{self, PeopleOptions, RowKey, Segment, Tone, Tree, printable};
 use super::super::view::{
     Activity, Card, MeshView, Person, Presence, Session, SessionId, Standing,
 };
+use super::me::forget_memory;
 use super::{MenuSpec, Rows, TabSpec};
 use crate::config::mesh_pins::MeshPinStore;
 use crate::repl::mesh::{
-    Consent, CoreCx, CoreOutcome, FilesListArgs, InfoSubject, Verb, asked_text, capture_core,
-    confirmed, forget_confirm, forget_core, list_core, people_info_core, people_name_core,
-    people_status_core, untrust_user_confirm, untrust_user_core,
+    Ask, Confirmation, Consent, CoreCx, CoreOutcome, FilesListArgs, ForgetScope, InfoSubject,
+    UserTarget, Verb, asked_text, block_user_confirm, block_user_core, capture_core, confirmed,
+    forget_confirm, forget_core, list_core, people_info_core, people_name_core, people_status_core,
+    untrust_user_confirm, untrust_user_core,
 };
 use crate::tui::popups::kit::detail::{DetailPane, Section};
 use crate::tui::popups::kit::frame::HintLadder;
-use crate::tui::popups::run::core_job;
+use crate::tui::popups::run::{CoreJob, core_job};
 use crate::tui::popups::{PopupCx, PopupOutcome};
 use anyhow::Result;
 #[cfg(not(test))]
@@ -95,6 +99,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: None,
@@ -118,6 +123,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::MessagingSend),
@@ -125,10 +131,11 @@ static ACTIONS: &[ActionSpec] = &[
         label: "New message to one of their sessions",
         applies: |target, _| message_to(target).map(drop),
         command: |target| Some(format!(".mesh messaging send {}", message_to(target).ok()?)),
-        opens: None,
+        opens: Some(|target| message_form(target.view, addressee(target))),
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::PeopleName),
@@ -153,6 +160,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::PeopleInfo),
@@ -169,6 +177,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::FilesList),
@@ -198,6 +207,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyMemory),
@@ -212,9 +222,13 @@ static ACTIONS: &[ActionSpec] = &[
             ))
         },
         opens: None,
-        job: |_| None,
+        job: |target| {
+            let identity = person(target).ok()?.0.id.as_str().to_string();
+            Some(forget_memory(ForgetScope::Identity(identity)))
+        },
         danger: false,
-        core_confirms: false,
+        core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::AccessTrust),
@@ -240,6 +254,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::AccessRevoke),
@@ -272,6 +287,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::AccessBlock),
@@ -289,9 +305,13 @@ static ACTIONS: &[ActionSpec] = &[
             ))
         },
         opens: None,
-        job: |_| None,
+        job: |target| {
+            let identity = person(target).ok()?.0.id.as_str().to_string();
+            Some(block_user(identity))
+        },
         danger: true,
-        core_confirms: false,
+        core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::AccessForget),
@@ -318,11 +338,35 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
     },
 ];
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     ACTIONS
+}
+
+/// Blocks every session of the user as `.mesh access block user` does; one
+/// blocked already is told so with nothing asked.
+pub(in crate::tui::popups::mesh) fn block_user(identity: String) -> CoreJob {
+    Box::new(move |cx| {
+        Box::pin(async move {
+            let store = trust_store(&cx)?;
+            let target = UserTarget {
+                identity: &identity,
+                via: None,
+            };
+            match block_user_confirm(cx.app, &store, target, None) {
+                Confirmation::Settled(lines) => Ok(settled(lines)),
+                Confirmation::Needed(Ask { confirm, .. }) => {
+                    confirmed(&cx, confirm, |consent| {
+                        block_user_core(&cx, &identity, None, consent)
+                    })
+                    .await
+                }
+            }
+        })
+    })
 }
 
 /// The person or the session a row stands for.
@@ -404,6 +448,23 @@ fn message_to(target: &Target<'_>) -> Result<String, &'static str> {
             card_session(target).map(|session| session.id.as_str().to_string())
         }
         None => Err(NOT_A_ROW),
+    }
+}
+
+/// The session a new message is addressed to: the one highlighted, else the
+/// highlighted person's only session one can go to.
+fn addressee<'a>(target: &Target<'a>) -> Option<&'a SessionId> {
+    let open = |session: &&Session| {
+        session.presence != Presence::ThisSession && session.standing != Standing::Blocked
+    };
+    match peer(target)? {
+        Peer::Session(_, session) => Some(session).filter(open).map(|session| &session.id),
+        Peer::User(person, _) => {
+            match person.sessions.iter().filter(open).collect::<Vec<_>>()[..] {
+                [only] => Some(&only.id),
+                _ => None,
+            }
+        }
     }
 }
 
@@ -779,6 +840,7 @@ fn zone() -> FixedOffset {
 
 #[cfg(test)]
 mod tests {
+    use super::super::super::dialogs::{Modal, compose};
     use super::super::super::fixtures::{self, session_id, user_id};
     use super::super::super::test_support::{CX, loaded, open_on, press, select, state_of};
     use super::super::super::{State, Tab};
@@ -1110,6 +1172,21 @@ mod tests {
         assert_eq!(asked[0].action, PromptAction::Input);
     }
 
+    #[test]
+    #[serial]
+    fn e_with_nothing_remembered_says_so_and_asks_nothing() {
+        let _guard = TestConfigDirGuard::new("contacts-forget-empty");
+        let mut state = contacts(fixtures::view());
+        select(&mut state, &user_key(Standing::Trusted, "Maki"));
+        let job = core_of(state.on_key(PopupKey::Act('e'), &CX));
+        let prompter = ScriptedPrompter::refusing();
+
+        let (_, result) = run_with(job, &prompter);
+
+        assert!(!result.unwrap().text.plain().is_empty());
+        assert!(prompter.requests().is_empty());
+    }
+
     /// Each action's key pressed on a row it applies to, as the user would.
     #[test]
     fn every_contacts_action_key_does_what_it_says() {
@@ -1144,20 +1221,13 @@ mod tests {
             let c = key.chars().next().unwrap();
             let outcome = state.on_key(PopupKey::Act(c), &CX);
             match key {
-                "n" | "e" => {
-                    let PopupOutcome::Leave(line) = outcome else {
-                        panic!("{key} on {row:?} leaves no line to run");
-                    };
-                    assert_eq!(Some(line), (spec(key).command)(&state_target(&state, &row)));
-                }
-                "b" => {
-                    assert!(matches!(outcome, PopupOutcome::None));
-                    assert!(state.modal.is_some(), "{key} asks nothing first");
-                    state.on_key(PopupKey::Up, &CX);
-                    assert!(matches!(
-                        state.on_key(PopupKey::Enter, &CX),
-                        PopupOutcome::Leave(_)
-                    ));
+                "n" => {
+                    assert!(matches!(outcome, PopupOutcome::None), "{key} on {row:?}");
+                    assert_eq!(
+                        state.modal.as_ref().map(|open| open.kind),
+                        Some(Modal::Compose),
+                        "{key} on {row:?}"
+                    );
                 }
                 _ => {
                     core_of(outcome);
@@ -1172,6 +1242,26 @@ mod tests {
             key: Some(row),
             view: &state.view.as_ref().unwrap().view,
             now: fixtures::now(),
+        }
+    }
+
+    /// `n` opens the message form addressed to the highlighted session, or
+    /// to a person's only session, and leaves To empty for a person with more.
+    #[test]
+    fn n_addresses_the_session_or_a_persons_only_session() {
+        let cases = [
+            (session_key("ephemeris"), Some("ephemeris")),
+            (user_key(Standing::Known, "Jo"), Some("build-bot")),
+            (user_key(Standing::Trusted, "Maki"), None),
+        ];
+        for (row, to) in cases {
+            let mut state = contacts(fixtures::view());
+            select(&mut state, &row);
+            state.on_key(PopupKey::Act('n'), &CX);
+            let open = state.modal.as_deref().expect("the message form is open");
+            assert_eq!(open.kind, Modal::Compose, "{row:?}");
+            let expected = to.map(|name| session_id(name).as_str().to_string());
+            assert_eq!(compose::addressed_to(open), expected, "{row:?}");
         }
     }
 
@@ -1194,7 +1284,11 @@ mod tests {
                 select(&mut state, &row);
                 let c = entry.chars().next().unwrap();
                 match state.on_key(PopupKey::Act(c), &CX) {
-                    PopupOutcome::Leave(_) => assert_eq!(c, 'n', "{entry} on {name}"),
+                    PopupOutcome::None if c == 'n' => assert_eq!(
+                        state.modal.as_ref().map(|open| open.kind),
+                        Some(Modal::Compose),
+                        "{entry} on {name}"
+                    ),
                     outcome => {
                         core_of(outcome);
                     }

@@ -9,9 +9,13 @@ use super::super::view::{
 };
 use super::inbox::{SEPARATOR, Sender, ago, barred, note};
 use super::{Rows, TabSpec};
-use crate::repl::mesh::{Consent, Verb, sync_core};
+use crate::repl::mesh::{
+    ANSWER_PROMPT, Consent, CoreCx, CoreOutcome, Verb, answer_core, asked_text, follow_up_route,
+    sync_core,
+};
 use crate::tui::popups::kit::detail::{DetailPane, Section};
 use crate::tui::popups::kit::frame::HintLadder;
+use anyhow::Result;
 use ratatui::style::{Modifier, Style};
 use ratatui::text::{Line, Span};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -53,7 +57,6 @@ const FOLLOW_UP: &str = ".mesh messaging follow-up";
 const NOT_SENT: &str = "highlight a sent message";
 
 static ACTIONS: &[ActionSpec] = &[
-    // No job: the frame runs the line, and the verb asks for the text.
     ActionSpec {
         verb: Some(Verb::MessagingFollowUp),
         key: "f",
@@ -65,9 +68,15 @@ static ACTIONS: &[ActionSpec] = &[
                 .map(|sent| format!("{FOLLOW_UP} {}", printable(sent.id.as_str())))
         },
         opens: None,
-        job: |_| None,
+        job: |target| {
+            let id = highlighted(target).ok()?.id.as_str().to_string();
+            Some(Box::new(move |cx| {
+                Box::pin(async move { follow_up(&cx, &id).await })
+            }))
+        },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::MessagingSync),
@@ -83,11 +92,24 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
 ];
 
 pub(crate) fn actions() -> &'static [ActionSpec] {
     ACTIONS
+}
+
+/// Follows up on the sent message `id` as `.mesh messaging follow-up` does:
+/// expired questions swept first, then the text asked for and sent.
+async fn follow_up(cx: &CoreCx<'_>, id: &str) -> Result<CoreOutcome> {
+    let now = SystemTime::now();
+    cx.app.mesh.sweep_expired_pending(now);
+    let (answering, who) = follow_up_route(cx.app, id, now)?;
+    match asked_text(cx, ANSWER_PROMPT)? {
+        Some(text) => answer_core(cx, id, answering, &who, &text, None, Consent::Yes).await,
+        None => Ok(CoreOutcome::empty()),
+    }
 }
 
 fn highlighted<'a>(target: &Target<'a>) -> Result<&'a Sent, &'static str> {
@@ -293,13 +315,12 @@ mod tests {
     use super::super::super::{STRIP, Tab, fixtures, tone_style};
     use super::super::inbox::BAR;
     use super::*;
-    use crate::config::CommandPrefix;
     use crate::repl::mesh::COMMANDS;
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::kit::detail::DetailView;
     use crate::tui::popups::run::PopupJob;
-    use crate::tui::popups::{PopupKey, PopupOutcome};
+    use crate::tui::popups::{PopupId, PopupKey, PopupOutcome};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::tui::theme::Theme;
@@ -661,7 +682,7 @@ mod tests {
         let (applies, command, job) = asked(Some(&held()));
         assert_eq!(applies, Ok(()));
         assert_eq!(command, Some(format!("{FOLLOW_UP} s3")));
-        assert!(!job, "the frame runs the line itself");
+        assert!(job, "the follow-up runs as a core");
         for key in [
             None,
             Some(RowKey::Session(fixtures::session_id("laptop"))),
@@ -675,16 +696,16 @@ mod tests {
     }
 
     #[test]
-    fn f_leaves_the_follow_up_line_and_s_runs_the_sync_core() {
+    fn f_runs_the_follow_up_core_and_s_runs_the_sync_core() {
         let keys: Vec<&str> = actions().iter().map(|spec| spec.key).collect();
         assert_eq!(keys, ["f", "s"]);
         let mut state = loaded(fixtures::view());
         state.on_key(PopupKey::Act('v'), &CX);
         select(&mut state, &held());
-        match state.on_key(PopupKey::Act('f'), &CX) {
-            PopupOutcome::Leave(line) => assert_eq!(line, format!("{FOLLOW_UP} s3")),
-            _ => panic!("f does not leave the follow-up line"),
-        }
+        assert!(matches!(
+            state.on_key(PopupKey::Act('f'), &CX),
+            PopupOutcome::Run(PopupJob::Core(_))
+        ));
         assert!(matches!(
             state.on_key(PopupKey::Act('s'), &CX),
             PopupOutcome::Run(PopupJob::Core(_))
@@ -802,14 +823,11 @@ mod tests {
                     assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
                 }
                 "f" => {
-                    let command = send(&mut harness, KeyCode::Char('f'));
-                    assert_eq!(
-                        command,
-                        Some(Command::RunLine(CommandPrefix::canonical(&format!(
-                            "{FOLLOW_UP} s2"
-                        ))))
-                    );
-                    assert_eq!(harness.app.top_popup(), None);
+                    assert!(matches!(
+                        send(&mut harness, KeyCode::Char('f')),
+                        Some(Command::RunPopup(_))
+                    ));
+                    assert_eq!(harness.app.top_popup(), Some(PopupId::Mesh));
                 }
                 "s" => assert!(matches!(
                     send(&mut harness, KeyCode::Char('s')),
@@ -858,11 +876,7 @@ mod tests {
                 KeyModifiers::NONE,
             ));
             match key {
-                "f" => {
-                    assert!(matches!(command, Some(Command::RunLine(_))), "{key}");
-                    assert_eq!(harness.app.top_popup(), None, "{key}");
-                }
-                "s" => assert!(matches!(command, Some(Command::RunPopup(_))), "{key}"),
+                "f" | "s" => assert!(matches!(command, Some(Command::RunPopup(_))), "{key}"),
                 "d" => {
                     let screen = harness.draw();
                     assert!(screen.contains("▾ Details"), "{screen}"); // debris-exempt: the open mark is drawn
@@ -950,11 +964,6 @@ mod tests {
                     );
                     continue;
                 }
-                "f" => {
-                    assert!(matches!(command, Some(Command::RunLine(_))), "{chord}");
-                    assert_eq!(harness.app.top_popup(), None, "{chord}");
-                    continue;
-                }
                 _ => {}
             }
             let state = state_of(&mut harness);
@@ -978,7 +987,7 @@ mod tests {
                     assert_eq!(state.pane(), PopupPane::List, "{chord}");
                     assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
                 }
-                "s" => assert!(runs, "{chord}"),
+                "f" | "s" => assert!(runs, "{chord}"),
                 key => panic!("nothing checks what {key} does"),
             }
         }

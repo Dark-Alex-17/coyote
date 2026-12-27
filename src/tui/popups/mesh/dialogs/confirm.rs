@@ -210,6 +210,7 @@ mod tests {
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
     };
 
     fn typed(token: &str) -> Confirm {

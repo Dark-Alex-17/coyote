@@ -6,7 +6,7 @@ use super::view::MeshView;
 use crate::repl::mesh::Verb;
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::actions::Action;
-use crate::tui::popups::run::CoreJob;
+use crate::tui::popups::run::{CoreJob, TypedJob};
 use std::time::SystemTime;
 
 /// The row an action is asked about, and the view it was read from.
@@ -43,6 +43,10 @@ pub(crate) struct ActionSpec {
     /// The job asks the human itself, through `repl::mesh::confirmed`, so
     /// the area does not ask first however dangerous the action is.
     pub(crate) core_confirms: bool,
+    /// The job that writes the session's in-memory config, which only the
+    /// context can rewrite, so it waits for a turn to end; the area checks
+    /// it after `job`.
+    pub(crate) call: fn(&Target<'_>) -> Option<TypedJob>,
 }
 
 impl ActionSpec {
@@ -76,6 +80,7 @@ mod tests {
             job: |_| None,
             danger: false,
             core_confirms: false,
+            call: |_| None,
         },
         ActionSpec {
             verb: Some(Verb::AccessRevoke),
@@ -93,6 +98,7 @@ mod tests {
             job: |_| None,
             danger: true,
             core_confirms: false,
+            call: |_| None,
         },
         ActionSpec {
             verb: Some(Verb::MessagingSync),
@@ -110,6 +116,7 @@ mod tests {
             job: |_| None,
             danger: false,
             core_confirms: false,
+            call: |_| None,
         },
     ];
 

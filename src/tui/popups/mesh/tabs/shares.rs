@@ -78,6 +78,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| Some(Box::new(|cx| Box::pin(async move { allow(&cx).await }))),
         danger: false,
         core_confirms: true,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -89,6 +90,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| Some(Box::new(|cx| Box::pin(async move { deny(&cx).await }))),
         danger: false,
         core_confirms: true,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -105,6 +107,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: true,
         core_confirms: true,
+        call: |_| None,
         opens: None,
     },
     ActionSpec {
@@ -133,6 +136,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
         opens: None,
     },
 ];

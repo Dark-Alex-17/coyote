@@ -11,7 +11,7 @@ use super::super::view::{
 use super::{Enter, Rows, TabSpec, requests};
 use crate::repl::mesh::{
     Consent, CoreCx, CoreOutcome, Verb, clear_inbox_confirm, clear_inbox_core, confirmed,
-    show_inbox_core, sync_core,
+    mark_inbox_read_core, sync_core,
 };
 use crate::tui::popups::PopupCx;
 use crate::tui::popups::kit::detail::{DetailPane, Section};
@@ -87,6 +87,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::MessagingSync),
@@ -102,6 +103,7 @@ static ACTIONS: &[ActionSpec] = &[
         },
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::MessagingInbox),
@@ -113,6 +115,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| Some(read_mark()),
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::EnvoyDismiss),
@@ -124,6 +127,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::MessagingInbox),
@@ -135,6 +139,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| Some(Box::new(|cx| Box::pin(async move { clear(&cx).await }))),
         danger: true,
         core_confirms: true,
+        call: |_| None,
     },
     ActionSpec {
         verb: Some(Verb::MessagingSend),
@@ -146,6 +151,7 @@ static ACTIONS: &[ActionSpec] = &[
         job: |_| None,
         danger: false,
         core_confirms: false,
+        call: |_| None,
     },
 ];
 
@@ -174,9 +180,10 @@ fn unread(target: &Target<'_>) -> Result<(), &'static str> {
     Ok(())
 }
 
-/// Moves the user's read mark, never the assistant's.
+/// Moves the user's read mark, never the assistant's, and says nothing: the
+/// pane shows the message.
 fn read_mark() -> CoreJob {
-    Box::new(|cx| Box::pin(async move { show_inbox_core(&cx, Consent::Yes).await }))
+    Box::new(|cx| Box::pin(async move { mark_inbox_read_core(&cx, Consent::Yes).await }))
 }
 
 /// Enter reads a message, moving the read mark while anything is new. A
@@ -513,12 +520,12 @@ mod tests {
     use super::*;
     use crate::config::AppState;
     use crate::prompt::{PromptAnswer, ScriptedPrompter};
-    use crate::repl::mesh::COMMANDS;
+    use crate::repl::mesh::{COMMANDS, capture_core};
     use crate::tui::Command;
     use crate::tui::keys::{HelpContext, KEY_HELP, OverlayKind, PopupPane};
     use crate::tui::popups::kit::detail::DetailView;
     use crate::tui::popups::run::PopupJob;
-    use crate::tui::popups::{PopupKey, PopupOutcome};
+    use crate::tui::popups::{PopupKey, PopupOutcome, RunResult};
     use crate::tui::tests::Harness;
     use crate::tui::tests::grid::{dark_truecolor_theme, token_grid};
     use crate::tui::theme::Theme;
@@ -944,6 +951,70 @@ mod tests {
             assert_eq!((after.shown, after.unseen), (2, 0), "{name}");
             assert_eq!(inbox.read_for_model().0.len(), 2, "{name}");
         }
+    }
+
+    /// Enter on an unread message reads it quietly: its job prints and says
+    /// nothing, so no banner covers the pane, which still shows the message.
+    #[test]
+    fn enter_on_an_unread_message_marks_it_read_without_a_banner() {
+        let mut harness = open_on(120, 36, fixtures::view());
+        select(state_of(&mut harness), &envoy_replied());
+        harness.draw();
+        let PopupOutcome::Run(PopupJob::Core(job)) =
+            state_of(&mut harness).on_key(PopupKey::Enter, &CX)
+        else {
+            panic!("Enter on an unread message runs no core");
+        };
+        let app = AppState::test_with(|_| {});
+        deliver_test_message(&app, "m1");
+        let abort = create_abort_signal();
+        let (printed, outcome) = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(capture_core(job(CoreCx {
+                app: &app,
+                abort: &abort,
+                prompter: &ScriptedPrompter::refusing(),
+            })));
+        let outcome = outcome.unwrap();
+        assert_eq!(printed, "");
+        assert_eq!(outcome.text, Default::default());
+        assert!(outcome.warnings.is_empty());
+        assert_eq!(app.mesh.peer_inbox().human_view().unseen, 0);
+        assert_eq!(app.mesh.peer_inbox().read_for_model().0.len(), 1);
+
+        let state = state_of(&mut harness);
+        state.on_result(RunResult {
+            output: printed,
+            error: None,
+            cancelled: false,
+        });
+        assert!(state.banner.is_none());
+        assert_eq!(state.pane(), PopupPane::Detail);
+        let screen = harness.draw();
+        assert!(screen.contains("Are you touching"), "{screen}");
+    }
+
+    /// `n` on a question writes to the session that asked it.
+    #[test]
+    fn n_on_a_question_addresses_the_asker() {
+        let view = fixtures::view();
+        let asker = view
+            .request(&RequestKey::Inbound(MessageId::new("q3")))
+            .unwrap()
+            .from
+            .clone();
+        let mut harness = open_on(120, 36, view);
+        select(state_of(&mut harness), &needs_you());
+        press(&mut harness, KeyCode::Char('n'));
+        press(&mut harness, KeyCode::Enter);
+        let state = state_of(&mut harness);
+        let open = state.modal.as_deref().expect("the message form is open");
+        assert_eq!(
+            compose::addressed_to(open),
+            Some(asker.as_str().to_string())
+        );
     }
 
     #[tokio::test]

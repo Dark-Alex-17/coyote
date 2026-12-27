@@ -1756,28 +1756,6 @@ fn typed_protected_dir(pattern: &str, head: &str) -> Option<String> {
     None
 }
 
-/// Whether the share root folds case, as the rules must be judged: the node's memoised
-/// probe while the mesh is on, which is an error when the probe failed, since the node
-/// then serves nothing from the root and a verb that guessed would describe shares that
-/// do not exist. While the mesh is off, the read-only hint, since the probe writes a
-/// temp file into the root and nothing may touch the tree before the user consents to
-/// serving it; `Ok(None)` when the hint cannot tell, for the caller to say so.
-fn root_case(ctx: &RequestContext, root: &Path) -> Result<Option<bool>> {
-    match ctx.app.mesh.get() {
-        Some(runtime) => runtime
-            .serving()
-            .case_insensitive_for(root)
-            .map(Some)
-            .ok_or_else(|| {
-                anyhow!(
-                    "The share root {} could not be probed, so you serve nothing from it; fix the directory's permissions and run `.mesh off` then `.mesh on`.",
-                    root.display()
-                )
-            }),
-        None => Ok(case_folding_hint(root)),
-    }
-}
-
 /// The fewest characters of a hash a verb accepts in place of the whole thing; what
 /// `short` prints, so a row read off `.mesh people list` can be typed back as it stands.
 const HASH_PREFIX_MIN_CHARS: usize = 8;

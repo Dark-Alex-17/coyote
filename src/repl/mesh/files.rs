@@ -2513,7 +2513,7 @@ pub(super) fn share_locations(ctx: &RequestContext) -> Option<(PathBuf, ShareLoc
 }
 
 /// `share_locations` read from the app's state, for a core.
-fn share_locations_of(app: &AppState) -> Option<(PathBuf, ShareLocations)> {
+pub(super) fn share_locations_of(app: &AppState) -> Option<(PathBuf, ShareLocations)> {
     app.mesh
         .share_locations(|| app.config.mesh.fetch.inbox_dir())
 }
@@ -2555,9 +2555,13 @@ fn loaded_for_writing(app: &AppState) -> Result<(PathBuf, ShareSet)> {
     Ok((root, set))
 }
 
-/// `root_case` read from the app's state, for a core: the node's memoised probe while
-/// the mesh is on, the read-only hint while it is off.
-fn root_case_of(app: &AppState, root: &Path) -> Result<Option<bool>> {
+/// Whether the share root folds case, as the rules must be judged: the node's memoised
+/// probe while the mesh is on, which is an error when the probe failed, since the node
+/// then serves nothing from the root and a verb that guessed would describe shares that
+/// do not exist. While the mesh is off, the read-only hint, since the probe writes a
+/// temp file into the root and nothing may touch the tree before the user consents to
+/// serving it; `Ok(None)` when the hint cannot tell, for the caller to say so.
+pub(super) fn root_case_of(app: &AppState, root: &Path) -> Result<Option<bool>> {
     match app.mesh.get() {
         Some(runtime) => runtime
             .serving()

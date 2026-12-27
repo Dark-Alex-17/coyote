@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::AppState;
-use crate::mesh::message::HumanView;
+use crate::mesh::message::{HumanView, InboxEntry};
 use crate::utils::create_abort_signal;
 use futures_util::FutureExt;
 
@@ -102,7 +102,7 @@ fn show_inbox(ctx: &RequestContext) -> Result<()> {
 /// position is left where it was.
 pub(crate) async fn show_inbox_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
     yes_only(consent)?;
-    let (entries, dropped) = cx.app.mesh.peer_inbox().read_for_human();
+    let (entries, warnings) = read_for_human(cx);
     let rows: Vec<InboxRow> = entries
         .into_iter()
         .filter_map(|entry| match entry.envelope.payload {
@@ -134,11 +134,32 @@ pub(crate) async fn show_inbox_core(cx: &CoreCx<'_>, consent: Consent) -> Result
         .map(|correlation| correlation.record.id)
         .collect();
     let listing = render_inbox(&rows, &awaiting_collect, terminal_width(), !*NO_COLOR);
-    let mut outcome = core_text(NoticeText::default().peer(listing));
-    if dropped > 0 {
-        outcome.warnings.push(dropped_warning(dropped).into());
-    }
-    Ok(outcome)
+    Ok(CoreOutcome {
+        warnings,
+        ..core_text(NoticeText::default().peer(listing))
+    })
+}
+
+/// Moves the user's read mark as `.mesh messaging inbox` does, saying nothing but the
+/// warning for messages the inbox dropped.
+pub(crate) async fn mark_inbox_read_core(cx: &CoreCx<'_>, consent: Consent) -> Result<CoreOutcome> {
+    yes_only(consent)?;
+    let (_, warnings) = read_for_human(cx);
+    Ok(CoreOutcome {
+        warnings,
+        ..CoreOutcome::empty()
+    })
+}
+
+/// The inbox as the user reads it, which moves their read mark, and the warning when
+/// messages were dropped.
+fn read_for_human(cx: &CoreCx<'_>) -> (Vec<InboxEntry>, Vec<NoticeText>) {
+    let (entries, dropped) = cx.app.mesh.peer_inbox().read_for_human();
+    let warnings = (dropped > 0)
+        .then(|| dropped_warning(dropped).into())
+        .into_iter()
+        .collect();
+    (entries, warnings)
 }
 
 fn clear_inbox(ctx: &RequestContext, yes: bool) -> Result<()> {
@@ -577,7 +598,7 @@ pub(super) async fn answer(
     let now = SystemTime::now();
     ctx.app.mesh.sweep_expired_pending(now);
     let closed = if wanted == AnswerRoute::Outbound {
-        closed_follow_up_ids(ctx)
+        closed_follow_up_ids(&ctx.app)
     } else {
         Vec::new()
     };
@@ -609,31 +630,24 @@ pub(super) async fn answer(
                 name,
             )
         }
-        (AnswerRoute::Outbound, _, Some(correlation)) => {
-            if wanted != AnswerRoute::Outbound {
-                return Err(asked_not_escalated(id));
-            }
-            let name = ctx.app.mesh.who(
-                &correlation.record.peer_identity,
-                &correlation.record.peer_destination,
-            );
-            (
-                Some(QuestionRow::outbound(&correlation.record, name.clone())),
-                Answering::OwnQuestion(Box::new(correlation)),
-                name,
-            )
+        (AnswerRoute::Outbound, _, Some(_)) if wanted != AnswerRoute::Outbound => {
+            return Err(asked_not_escalated(id));
         }
-        (_, None, None) if wanted == AnswerRoute::Outbound => match closed_sent_thread(ctx, id) {
-            Some(Ok(sent)) => {
-                let name = ctx.app.mesh.who(&sent.identity, &sent.destination);
-                (None, Answering::ClosedThread(sent), name)
-            }
-            Some(Err(refusal)) => return Err(refusal),
-            None => {
-                return Err(asked_elsewhere(ctx, id, now).unwrap_or_else(|| no_open_follow_up(id)));
-            }
-        },
-        _ => return Err(asked_elsewhere(ctx, id, now).unwrap_or_else(|| no_open_question(id))),
+        (AnswerRoute::Outbound, _, Some(_)) | (_, None, None)
+            if wanted == AnswerRoute::Outbound =>
+        {
+            let (answering, name) = follow_up_route(&ctx.app, id, now)?;
+            let row = match &answering {
+                Answering::OwnQuestion(correlation) => {
+                    Some(QuestionRow::outbound(&correlation.record, name.clone()))
+                }
+                _ => None,
+            };
+            (row, answering, name)
+        }
+        _ => {
+            return Err(asked_elsewhere(&ctx.app, id, now).unwrap_or_else(|| no_open_question(id)));
+        }
     };
     let attachment = prepared_attachment(ctx, attach, &runtime)?;
     if let Some(row) = &row {
@@ -795,13 +809,12 @@ pub(crate) struct SentThread {
 /// session that replied in it, marked `inferred` and not yet kept; with no reply in the
 /// inbox or replies from several sessions it is refused. `None` for a thread another
 /// session sent, or one a session on the other side started.
-fn closed_sent_thread(ctx: &RequestContext, id: &str) -> Option<Result<SentThread>> {
-    let sent = ctx.app.mesh.sent_threads()?;
+fn closed_sent_thread(app: &AppState, id: &str) -> Option<Result<SentThread>> {
+    let sent = app.mesh.sent_threads()?;
     let thread = if sent.was_sent(id) {
         id.to_string()
     } else {
-        ctx.app
-            .mesh
+        app.mesh
             .peer_inbox()
             .newest(|message| {
                 !message.source_destination.is_empty()
@@ -820,7 +833,7 @@ fn closed_sent_thread(ctx: &RequestContext, id: &str) -> Option<Result<SentThrea
         }));
     }
     let mut repliers: Vec<(String, String)> = Vec::new();
-    ctx.app.mesh.peer_inbox().newest(|message| {
+    app.mesh.peer_inbox().newest(|message| {
         if message.kind == PeerKind::Reply
             && !message.source_destination.is_empty()
             && message.thread() == thread
@@ -859,12 +872,12 @@ fn closed_sent_thread(ctx: &RequestContext, id: &str) -> Option<Result<SentThrea
 /// The ids `messaging follow-up` takes for a message this session sent whose reply
 /// already closed it: each sent thread, and the ids of the messages the inbox holds in
 /// those threads.
-fn closed_follow_up_ids(ctx: &RequestContext) -> Vec<String> {
-    let Some(sent) = ctx.app.mesh.sent_threads() else {
+fn closed_follow_up_ids(app: &AppState) -> Vec<String> {
+    let Some(sent) = app.mesh.sent_threads() else {
         return Vec::new();
     };
     let mut ids = sent.sent();
-    ctx.app.mesh.peer_inbox().newest(|message| {
+    app.mesh.peer_inbox().newest(|message| {
         if !message.source_destination.is_empty() && sent.was_sent(message.thread()) {
             ids.push(message.message_id.clone());
         }
@@ -881,6 +894,31 @@ fn no_open_follow_up(id: &str) -> anyhow::Error {
             .peer(id)
             .frame(". `.mesh messaging sent` lists what is still open, and `.mesh messaging inbox` shows the thread a reply came in."),
     )
+}
+
+/// Where a follow-up on `id`, a question or message this session sent, goes and the
+/// name of the session it goes to, as `.mesh messaging follow-up` routes it: the open
+/// question, else the thread a reply closed.
+pub(crate) fn follow_up_route(
+    app: &AppState,
+    id: &str,
+    now: SystemTime,
+) -> Result<(Answering, String)> {
+    if let Some(correlation) = app.mesh.correlations().get(id) {
+        let who = app.mesh.who(
+            &correlation.record.peer_identity,
+            &correlation.record.peer_destination,
+        );
+        return Ok((Answering::OwnQuestion(Box::new(correlation)), who));
+    }
+    match closed_sent_thread(app, id) {
+        Some(Ok(sent)) => {
+            let who = app.mesh.who(&sent.identity, &sent.destination);
+            Ok((Answering::ClosedThread(sent), who))
+        }
+        Some(Err(refusal)) => Err(refusal),
+        None => Err(asked_elsewhere(app, id, now).unwrap_or_else(|| no_open_follow_up(id))),
+    }
 }
 
 /// The line a follow-up on a message whose reply already closed it ends with: the new
@@ -1320,7 +1358,7 @@ pub(super) fn open_escalated_question(
         Some(record) if record.kind == InboundKind::Access => Err(access_not_a_question(id)),
         Some(record) => Ok(record),
         None if ctx.app.mesh.correlations().get(id).is_some() => Err(asked_by_this_node(id)),
-        None => Err(asked_elsewhere(ctx, id, now).unwrap_or_else(|| no_open_question(id))),
+        None => Err(asked_elsewhere(&ctx.app, id, now).unwrap_or_else(|| no_open_question(id))),
     }
 }
 
@@ -1660,7 +1698,7 @@ fn prepared_attachment(
 ) -> Result<Option<Attachment>> {
     args.map(|args| {
         attachment(
-            ctx,
+            &ctx.app,
             &args.path,
             args.force,
             &runtime.part_limits(),
@@ -1668,6 +1706,19 @@ fn prepared_attachment(
         )
     })
     .transpose()
+}
+
+/// The file at `path_text` as `--attach` carries it on an answer, `--force` left to the
+/// command line.
+pub(crate) fn answer_attachment(app: &AppState, path_text: &str) -> Result<Attachment> {
+    let runtime = live_runtime(app)?;
+    attachment(
+        app,
+        path_text,
+        false,
+        &runtime.part_limits(),
+        runtime.serving().serving_limit(),
+    )
 }
 
 fn parts_of(attachment: Option<Attachment>) -> Vec<RawPart> {
@@ -1686,13 +1737,13 @@ fn parts_of(attachment: Option<Attachment>) -> Vec<RawPart> {
 /// never lifts, or because the share list was refused at load) is refused here rather
 /// than sent as a dead reference.
 pub(crate) fn attachment(
-    ctx: &RequestContext,
+    app: &AppState,
     path_text: &str,
     force: bool,
     limits: &PartLimits,
     serving_limit: u64,
 ) -> Result<Attachment> {
-    let Some((root, locations)) = share_locations(ctx) else {
+    let Some((root, locations)) = share_locations_of(app) else {
         bail!(SHARE_ROOT_UNKNOWN);
     };
     let shown = shown_pattern(path_text);
@@ -1780,7 +1831,7 @@ pub(crate) fn attachment(
             " changed while it was being read; nothing was sent.",
         ));
     }
-    let case_insensitive = root_case(ctx, &root)?.unwrap_or(false);
+    let case_insensitive = root_case_of(app, &root)?.unwrap_or(false);
     match (set.builtin_denies(path_text, case_insensitive)?, force) {
         (Some(BuiltinHit::ByText), false) => {
             return Err(attach_path_error(
@@ -2167,8 +2218,8 @@ fn never_sent_sentence(path: &str, head: &str) -> String {
 /// The refusal for `id` when another session on this config dir asked it, naming that
 /// session and what to run to reach it; `None` when none did. The id and the session
 /// name are quoted as they stand.
-fn asked_elsewhere(ctx: &RequestContext, id: &str, now: SystemTime) -> Option<anyhow::Error> {
-    let runtime = ctx.app.mesh.get()?;
+fn asked_elsewhere(app: &AppState, id: &str, now: SystemTime) -> Option<anyhow::Error> {
+    let runtime = app.mesh.get()?;
     let (ask, asker) = runtime
         .other_sessions_asked(now)
         .into_iter()

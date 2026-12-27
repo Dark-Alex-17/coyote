@@ -71,7 +71,7 @@ fn brief_note_apply(cx: &CoreCx<'_>, note: Option<&str>) -> CoreOutcome {
 
 /// The brief mode lives in the session's in-memory config, which only the context can
 /// rewrite.
-fn brief_mode_apply(ctx: &mut RequestContext, mode: MeshBrief) -> CoreOutcome {
+pub(crate) fn brief_mode_apply(ctx: &mut RequestContext, mode: MeshBrief) -> CoreOutcome {
     ctx.set_mesh_brief_for_session(mode);
     CoreOutcome {
         text: ctx.render_hints(brief_mode_line(mode)).into_owned().into(),
@@ -307,7 +307,7 @@ impl ForgetReach {
     }
 
     /// What is said when `scope` names nothing remembered; nothing is asked or written then.
-    fn nothing_text(&self, scope: &ForgetScope) -> Option<String> {
+    pub(crate) fn nothing_text(&self, scope: &ForgetScope) -> Option<String> {
         if self.in_reach {
             return None;
         }

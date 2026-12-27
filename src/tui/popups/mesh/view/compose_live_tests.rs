@@ -1,6 +1,7 @@
 #![cfg(unix)]
 
 use super::super::dialogs::compose::{broadcast, send, trust_session, trust_user};
+use super::super::tabs::contacts::block_user;
 use crate::config::AppState;
 use crate::mesh::message::PeerKind;
 use crate::mesh::short;
@@ -225,5 +226,62 @@ async fn a_send_to_a_session_the_node_no_longer_knows_is_refused() {
     let error = refused.err().expect("nobody answers for the destination");
     assert!(error.to_string().contains(short(&destination)), "{error}");
     assert!(prompter.requests().is_empty());
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_block_user_job_settles_for_a_user_blocked_already_asking_nothing() {
+    let _guard = TestConfigDirGuard::new("contacts-live-block-again");
+    let node = Node::start("contacts-live-block-again").await;
+    let sighting = derived_sighting("contacts-live-block-again", None);
+    let identity = sighting.identity_hash.clone();
+    let runtime = node.started.runtime.clone();
+    runtime.peers().observe(sighting, SystemTime::now());
+    runtime
+        .trust()
+        .block_identity(node.app.mesh.as_ref(), &identity, None, SystemTime::now())
+        .unwrap();
+    let before = node.records();
+    let prompter = ScriptedPrompter::refusing();
+
+    let settled = node.run(block_user(identity), &prompter).await.unwrap();
+
+    assert!(!settled.text.plain().is_empty());
+    assert!(prompter.requests().is_empty());
+    assert_eq!(node.records(), before);
+    node.stop().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_block_user_job_blocks_nothing_when_the_user_says_no() {
+    let _guard = TestConfigDirGuard::new("contacts-live-block-declined");
+    let node = Node::start("contacts-live-block-declined").await;
+    let sighting = derived_sighting("contacts-live-block-declined", None);
+    let identity = sighting.identity_hash.clone();
+    let runtime = node.started.runtime.clone();
+    runtime.peers().observe(sighting, SystemTime::now());
+    runtime
+        .trust()
+        .trust_identity(
+            node.app.mesh.as_ref(),
+            &identity,
+            TrustOptions::default(),
+            SystemTime::now(),
+        )
+        .unwrap();
+    let trusted = IdentityStanding::Trusted {
+        all_destinations: true,
+    };
+    assert_eq!(runtime.trust().identity_standing(&identity), trusted);
+    let prompter = ScriptedPrompter::new(vec![PromptAnswer::Confirmed(false)]);
+
+    node.run(block_user(identity.clone()), &prompter)
+        .await
+        .unwrap();
+
+    assert_eq!(prompter.requests().len(), 1);
+    assert_eq!(runtime.trust().identity_standing(&identity), trusted);
     node.stop().await;
 }
