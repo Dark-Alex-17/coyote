@@ -150,13 +150,29 @@ use crate::utils::untrusted_content::{
 const WIKI_DIR: &str = "COYOTE_WIKI_DIR";
 const RECIPE: &str = "`COYOTE_WIKI_DIR=../coyote.wiki cargo test doc_drift`";
 
-/// Section links that resolve to no heading today, as (wiki page or source file, link as
-/// written). An entry no scan sees any more fails the test, so the list empties out as
+/// Wiki links that resolve to no page or heading today, as (wiki page or repo file, link
+/// as written). An entry no scan sees any more fails the test, so the list empties out as
 /// the links are fixed.
-const KNOWN_DANGLING_ANCHORS: &[(&str, &str)] = &[(
-    "Mesh-Commands.md",
-    "Mesh-File-Sharing#--attach-on-mesh-message-and-mesh-answer",
-)];
+const KNOWN_DANGLING_ANCHORS: &[(&str, &str)] = &[];
+
+/// The mesh pages in the order the sidebar, the `## Pages` list of Mesh.md and the page
+/// plan of Mesh-Writing-Guide.md list them.
+const MESH_PAGE_ORDER: &[&str] = &[
+    "Mesh-Overview",
+    "Mesh-Getting-Started",
+    "Mesh-Commands",
+    "Mesh-Trust-Model",
+    "Mesh-File-Sharing",
+    "Mesh-Configuration",
+    "Mesh-Relays-and-Mailboxes",
+    "Mesh-Troubleshooting",
+    "Mesh-Containers",
+    "Mesh-Platform-Support",
+    "Mesh-Glossary",
+    "Mesh-Deployment",
+];
+
+const COYOTE_WIKI_URL: &str = "github.com/Dark-Alex-17/coyote/wiki";
 
 fn repo_root() -> &'static Path {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1349,10 +1365,10 @@ fn unknown_flag_hits(label: &str, page: &str) -> (Vec<String>, usize) {
     (hits, flagged)
 }
 
-/// Every `](Page#anchor)` or `](#anchor)` link on a prose line of `text`, code spans
-/// left out, as (line, target page, anchor, link as written). A same-page link targets
-/// `page` itself; links that leave the wiki are skipped.
-fn section_links<'a>(page: &'a str, text: &'a str) -> Vec<(usize, &'a str, &'a str, &'a str)> {
+/// Every `](Page)`, `](Page#anchor)` or `](#anchor)` link on a prose line of `text`, code
+/// spans left out, as (line, target page, anchor, link as written). A same-page link
+/// targets `page` itself; links that leave the wiki are skipped.
+fn wiki_links<'a>(page: &'a str, text: &'a str) -> Vec<(usize, &'a str, Option<&'a str>, &'a str)> {
     let mut out = Vec::new();
     for (number, line, fenced) in markdown_lines(text) {
         if fenced {
@@ -1368,10 +1384,11 @@ fn section_links<'a>(page: &'a str, text: &'a str) -> Vec<(usize, &'a str, &'a s
                 continue;
             };
             let link = target[..close].split_whitespace().next().unwrap_or("");
-            let Some((target_page, anchor)) = link.split_once('#') else {
-                continue;
+            let (target_page, anchor) = match link.split_once('#') {
+                Some((target_page, anchor)) => (target_page, Some(anchor)),
+                None => (link, None),
             };
-            if target_page.contains(['/', '.', ':']) {
+            if link.is_empty() || target_page.contains(['/', '.', ':']) {
                 continue;
             }
             let target_page = if target_page.is_empty() {
@@ -1385,31 +1402,49 @@ fn section_links<'a>(page: &'a str, text: &'a str) -> Vec<(usize, &'a str, &'a s
     out
 }
 
-/// Every `wiki/<Page>#<anchor>` URL in the tracked Rust files under `src/`, as (file,
-/// line, page, anchor, link as written).
-fn source_wiki_links(root: &Path) -> Vec<(String, usize, String, String, String)> {
-    const URL_PATH: &str = "/wiki/";
+/// Every coyote wiki URL on `line` as (page, anchor, URL from the host on). The bare
+/// `/wiki` or `/wiki/` is the `Home` page, as GitHub serves it.
+fn coyote_wiki_urls(line: &str) -> Vec<(&str, Option<&str>, &str)> {
+    let is_name = |c: char| c.is_alphanumeric() || matches!(c, '-' | '_');
+    let mut out = Vec::new();
+    for (at, _) in line.match_indices(COYOTE_WIKI_URL) {
+        let rest = &line[at + COYOTE_WIKI_URL.len()..];
+        let after = rest.strip_prefix('/').unwrap_or(rest);
+        if after.len() == rest.len() && after.starts_with(is_name) {
+            continue;
+        }
+        let tail = &after[..after
+            .find(|c: char| !(is_name(c) || c == '#'))
+            .unwrap_or(after.len())];
+        let (page, anchor) = match tail.split_once('#') {
+            Some((page, anchor)) => (page, Some(anchor)),
+            None => (tail, None),
+        };
+        let page = if page.is_empty() { "Home" } else { page };
+        let end = at + COYOTE_WIKI_URL.len() + rest.len() - after.len() + tail.len();
+        out.push((page, anchor, &line[at..end]));
+    }
+    out
+}
+
+/// Every coyote wiki URL in the tracked `*.md` files of the repo and its tracked Rust
+/// files under `src/`, as (file, line, page, anchor, URL as written).
+fn source_wiki_links(root: &Path) -> Vec<(String, usize, String, Option<String>, String)> {
     let mut out = Vec::new();
     for file in tracked_paths(root) {
-        if !(file.starts_with("src/") && file.ends_with(".rs")) {
+        if !(file.ends_with(".md") || (file.starts_with("src/") && file.ends_with(".rs"))) {
             continue;
         }
         let source = read(root.join(&file));
         for (index, line) in source.lines().enumerate() {
-            for (at, _) in line.match_indices(URL_PATH) {
-                let link: String = line[at + URL_PATH.len()..]
-                    .chars()
-                    .take_while(|c| c.is_alphanumeric() || matches!(c, '-' | '_' | '#'))
-                    .collect();
-                if let Some((page, anchor)) = link.split_once('#') {
-                    out.push((
-                        file.clone(),
-                        index + 1,
-                        page.to_string(),
-                        anchor.to_string(),
-                        link.clone(),
-                    ));
-                }
+            for (page, anchor, url) in coyote_wiki_urls(line) {
+                out.push((
+                    file.clone(),
+                    index + 1,
+                    page.to_string(),
+                    anchor.map(str::to_string),
+                    url.to_string(),
+                ));
             }
         }
     }
@@ -1636,32 +1671,29 @@ fn memory_default_hits(label: &str, page: &str) -> Vec<String> {
     hits
 }
 
-/// `label:line -> link` for every section link that resolves to no heading of `pages`:
-/// the links on or into a `Mesh*` page and every one of `source_links`. A dangling link
-/// that `known` lists is not a hit, and an entry of `known` that matches no dangling link
-/// is. Also returns how many links were checked.
+/// `label:line -> link` for every link on `pages` and every one of `source_links` that
+/// names no page of `pages` or no heading of its page. A dangling link that `known` lists
+/// is not a hit, and an entry of `known` that matches no dangling link is. Also returns
+/// how many links were checked.
 fn dangling_anchor_hits(
     pages: &[(String, String)],
-    source_links: &[(String, usize, String, String, String)],
+    source_links: &[(String, usize, String, Option<String>, String)],
     known: &[(&str, &str)],
 ) -> (Vec<String>, usize) {
     let anchors: BTreeMap<&str, BTreeSet<String>> = pages
         .iter()
         .map(|(name, text)| (name.trim_end_matches(".md"), heading_anchors(text)))
         .collect();
-    let resolves = |page: &str, anchor: &str| {
+    let resolves = |page: &str, anchor: Option<&str>| {
         anchors
             .get(page)
-            .is_some_and(|slugs| slugs.contains(anchor))
+            .is_some_and(|slugs| anchor.is_none_or(|anchor| slugs.contains(anchor)))
     };
     let mut dangling: Vec<(String, usize, String)> = Vec::new();
     let mut checked = 0;
     for (name, text) in pages {
         let page = name.trim_end_matches(".md");
-        for (line, target, anchor, link) in section_links(page, text) {
-            if !(page.starts_with("Mesh") || target.starts_with("Mesh")) {
-                continue;
-            }
+        for (line, target, anchor, link) in wiki_links(page, text) {
             checked += 1;
             if !resolves(target, anchor) {
                 dangling.push((name.clone(), line, link.to_string()));
@@ -1670,7 +1702,7 @@ fn dangling_anchor_hits(
     }
     for (file, line, page, anchor, link) in source_links {
         checked += 1;
-        if !resolves(page, anchor) {
+        if !resolves(page, anchor.as_deref()) {
             dangling.push((file.clone(), *line, link.clone()));
         }
     }
@@ -1695,6 +1727,81 @@ fn dangling_anchor_hits(
         }
     }
     (hits, checked)
+}
+
+/// The `Mesh-*` pages that `links` name, in order, anchors dropped.
+fn mesh_page_links(label: &str, links: &str) -> Vec<String> {
+    wiki_links(label, links)
+        .into_iter()
+        .filter(|(_, target, _, _)| target.starts_with("Mesh-"))
+        .map(|(_, target, _, _)| target.to_string())
+        .collect()
+}
+
+/// A hit for every place in `pages` whose mesh page list differs from `order`: the set
+/// of `Mesh-*.md` files but the writing guide, the bullets under the sidebar's Mesh
+/// bullet, the `## Pages` list of Mesh.md and, while it exists, the first column of the
+/// writing guide's `### Pages` table.
+fn mesh_page_order_hits(pages: &[(String, String)], order: &[&str]) -> Vec<String> {
+    const GUIDE: &str = "Mesh-Writing-Guide.md";
+    let expected: Vec<String> = order.iter().map(|page| page.to_string()).collect();
+    let mut hits = Vec::new();
+    let files: BTreeSet<&str> = pages
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .filter(|name| name.starts_with("Mesh-") && *name != GUIDE)
+        .map(|name| name.trim_end_matches(".md"))
+        .collect();
+    let listed: BTreeSet<&str> = order.iter().copied().collect();
+    if files != listed {
+        hits.push(format!(
+            "wiki: Mesh-*.md pages other than {GUIDE} are {files:?}, expected {listed:?}"
+        ));
+    }
+    let page = |name: &str| {
+        pages
+            .iter()
+            .find(|(found, _)| found == name)
+            .map(|(_, text)| text.as_str())
+    };
+    let mut compare = |label: &str, found: Vec<String>| {
+        if found != expected {
+            hits.push(format!(
+                "{label}: mesh pages listed in the order {found:?}, expected {expected:?}"
+            ));
+        }
+    };
+    match page("_Sidebar.md") {
+        Some(sidebar) => {
+            let block: Vec<&str> = sidebar
+                .lines()
+                .skip_while(|line| *line != "- [Mesh](Mesh)")
+                .skip(1)
+                .take_while(|line| line.starts_with(char::is_whitespace))
+                .collect();
+            compare(
+                "_Sidebar.md",
+                mesh_page_links("_Sidebar", &block.join("\n")),
+            );
+        }
+        None => compare("_Sidebar.md", Vec::new()),
+    }
+    match page("Mesh.md").and_then(|mesh| section(mesh, "## Pages")) {
+        Some(list) => compare("Mesh.md", mesh_page_links("Mesh", &list)),
+        None => compare("Mesh.md `## Pages`", Vec::new()),
+    }
+    if let Some(table) = page(GUIDE).and_then(|guide| section(guide, "### Pages")) {
+        let first_column: Vec<&str> = table
+            .lines()
+            .filter_map(|line| line.trim_start().strip_prefix('|'))
+            .filter_map(|row| row.split('|').next())
+            .collect();
+        compare(
+            GUIDE,
+            mesh_page_links("Mesh-Writing-Guide", &first_column.join("\n")),
+        );
+    }
+    hits
 }
 
 /// The lines under `heading` in `page`, up to the next heading of its level or above;
@@ -3555,7 +3662,7 @@ fn the_mesh_page_says_the_envoy_fence_names_the_peer_by_its_short_hash_as_the_co
 }
 
 #[test]
-fn every_section_link_on_or_into_a_mesh_page_and_every_source_wiki_url_resolves_to_a_heading() {
+fn every_wiki_link_and_every_coyote_wiki_url_in_the_repo_resolves_to_a_page_and_heading() {
     assert_eq!(github_slug("### `.mesh config show`"), "mesh-config-show");
     assert_eq!(
         github_slug("## Talking to peers (tools)"),
@@ -3570,11 +3677,30 @@ fn every_section_link_on_or_into_a_mesh_page_and_every_source_wiki_url_resolves_
         BTreeSet::from(["top".to_string(), "top-1".to_string(), "top-2".to_string()])
     );
     assert_eq!(
-        section_links(
+        wiki_links(
             "Here",
-            "[a](There#one) [b](#two) `[c](There#code)` [d](https://x.example/p#q)\n```\n[e](There#fenced)\n```\n"
+            "[a](There#one) [b](#two) `[c](There#code)` [d](https://x.example/p#q)\n```\n[e](There#fenced)\n```\n[f](There) ![g](images/g.png) [h]()\n"
         ),
-        [(1, "There", "one", "There#one"), (1, "Here", "two", "#two"),]
+        [
+            (1, "There", Some("one"), "There#one"),
+            (1, "Here", Some("two"), "#two"),
+            (5, "There", None, "There"),
+        ]
+    );
+    let url = format!(
+        "[a](https://{COYOTE_WIKI_URL}/Mesh#setup) [b](https://{COYOTE_WIKI_URL}/Vault). \
+         https://{COYOTE_WIKI_URL} https://{COYOTE_WIKI_URL}/ \
+         https://github.com/Dark-Alex-17/other/wiki/Page {COYOTE_WIKI_URL}s"
+    );
+    let wiki_url = |tail: &str| format!("{COYOTE_WIKI_URL}{tail}");
+    assert_eq!(
+        coyote_wiki_urls(&url),
+        [
+            ("Mesh", Some("setup"), wiki_url("/Mesh#setup").as_str()),
+            ("Vault", None, wiki_url("/Vault").as_str()),
+            ("Home", None, wiki_url("").as_str()),
+            ("Home", None, wiki_url("/").as_str()),
+        ]
     );
     let pages = [
         ("Mesh.md".to_string(), "# Mesh\n## Setup\n".to_string()),
@@ -3582,38 +3708,112 @@ fn every_section_link_on_or_into_a_mesh_page_and_every_source_wiki_url_resolves_
             "Mesh-Commands.md".to_string(),
             "# Commands\nSee [setup](Mesh#setup) and [gone](Mesh#gone).\n".to_string(),
         ),
+        (
+            "Hooks.md".to_string(),
+            "# Hooks\n[a](Mesh) [b](Nowhere) [c](Nowhere#x) [d](#hooks) [e](#none)\n".to_string(),
+        ),
     ];
     assert_eq!(
         dangling_anchor_hits(&pages, &[], &[]),
-        (vec!["Mesh-Commands.md:2 -> Mesh#gone".to_string()], 2)
+        (
+            vec![
+                "Mesh-Commands.md:2 -> Mesh#gone".to_string(),
+                "Hooks.md:2 -> Nowhere".to_string(),
+                "Hooks.md:2 -> Nowhere#x".to_string(),
+                "Hooks.md:2 -> #none".to_string(),
+            ],
+            7
+        )
+    );
+    let source = [
+        (
+            "README.md".to_string(),
+            3,
+            "Mesh".to_string(),
+            None,
+            "Mesh".to_string(),
+        ),
+        (
+            "README.md".to_string(),
+            4,
+            "Gone".to_string(),
+            None,
+            "Gone".to_string(),
+        ),
+    ];
+    assert_eq!(
+        dangling_anchor_hits(&pages[..1], &source, &[]),
+        (vec!["README.md:4 -> Gone".to_string()], 2)
     );
     let stale = ("Mesh.md", "Mesh#nothing");
     assert_eq!(
-        dangling_anchor_hits(&pages, &[], &[stale]).0,
+        dangling_anchor_hits(&pages[..2], &[], &[stale]).0,
         [
             "Mesh-Commands.md:2 -> Mesh#gone".to_string(),
             format!("KNOWN_DANGLING_ANCHORS lists {stale:?}, which no longer dangles; drop it"),
         ]
     );
     assert_eq!(
-        dangling_anchor_hits(&pages, &[], &[("Mesh-Commands.md", "Mesh#gone")]).0,
+        dangling_anchor_hits(&pages[..2], &[], &[("Mesh-Commands.md", "Mesh#gone")]).0,
         Vec::<String>::new()
     );
     let root = repo_root();
     let source_links = source_wiki_links(root);
-    assert!(
-        !source_links.is_empty(),
-        "no wiki URL with an anchor found in the tracked src/**/*.rs files; the scan reads nothing"
-    );
+    for (prefix, suffix) in [("README.md", ".md"), ("src/", ".rs")] {
+        assert!(
+            source_links
+                .iter()
+                .any(|(file, ..)| file.starts_with(prefix) && file.ends_with(suffix)),
+            "no coyote wiki URL found in {prefix}; the scan reads nothing"
+        );
+    }
 
     let Some(wiki) = wiki_dir() else { return };
     let (hits, checked) =
         dangling_anchor_hits(&wiki_pages(&wiki), &source_links, KNOWN_DANGLING_ANCHORS);
     assert!(
-        checked >= 20,
-        "only {checked} section links found; the scan reads nothing"
+        checked >= 200,
+        "only {checked} wiki links found; the scan reads nothing"
     );
-    report("section links that resolve to no heading", &hits);
+    report("wiki links that resolve to no page or heading", &hits);
+}
+
+#[test]
+fn the_sidebar_mesh_md_and_the_writing_guide_list_every_mesh_page_in_one_order() {
+    let order = ["Mesh-A", "Mesh-B"];
+    let page = |name: &str, text: &str| (name.to_string(), text.to_string());
+    let sidebar = "- [Home](Home)\n- [Mesh](Mesh)\n  - [A](Mesh-A)\n  - [B](Mesh-B#top)\n- [Hooks](Hooks)\n  - [C](Mesh-C)\n";
+    let mesh = "# Mesh\n## Pages\n- [A](Mesh-A)\n- [B](Mesh-B)\n- [Hooks](Hooks#mesh)\n## Next\n- [C](Mesh-C)\n";
+    let guide = "# Guide\n### Pages\n| Page | For |\n|---|---|\n| [Mesh](Mesh) | x |\n| [A](Mesh-A) | see [B](Mesh-B) |\n| [B](Mesh-B) | y |\n";
+    let mut pages = vec![
+        page("Mesh-A.md", ""),
+        page("Mesh-B.md", ""),
+        page("Mesh-Writing-Guide.md", guide),
+        page("Mesh.md", mesh),
+        page("_Sidebar.md", sidebar),
+    ];
+    assert_eq!(mesh_page_order_hits(&pages, &order), Vec::<String>::new());
+    pages[2].1 = "# Guide\n".to_string();
+    assert_eq!(mesh_page_order_hits(&pages, &order), Vec::<String>::new());
+    pages.push(page("Mesh-C.md", ""));
+    pages[4].1 = sidebar.replace("Mesh-A)", "Mesh-X)");
+    pages[3].1 = mesh.replace("## Pages", "## Page list");
+    pages[2].1 = guide.replace("| [B](Mesh-B) | y |", "");
+    assert_eq!(
+        mesh_page_order_hits(&pages, &order),
+        [
+            r#"wiki: Mesh-*.md pages other than Mesh-Writing-Guide.md are {"Mesh-A", "Mesh-B", "Mesh-C"}, expected {"Mesh-A", "Mesh-B"}"#,
+            r#"_Sidebar.md: mesh pages listed in the order ["Mesh-X", "Mesh-B"], expected ["Mesh-A", "Mesh-B"]"#,
+            r#"Mesh.md `## Pages`: mesh pages listed in the order [], expected ["Mesh-A", "Mesh-B"]"#,
+            r#"Mesh-Writing-Guide.md: mesh pages listed in the order ["Mesh-A"], expected ["Mesh-A", "Mesh-B"]"#,
+        ]
+    );
+
+    let Some(wiki) = wiki_dir() else { return };
+    report(
+        "mesh page lists out of order",
+        &mesh_page_order_hits(&wiki_pages(&wiki), MESH_PAGE_ORDER),
+    );
 }
 
 #[test]
