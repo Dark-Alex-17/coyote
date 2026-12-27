@@ -965,3 +965,67 @@ fn yes_with_a_relay_script_that_sets_up_no_service_reports_the_detection() {
     assert_manual_steps(&shown);
     assert_ran_the_bundled_script_privately(&stubs, &install, &shown);
 }
+
+/// What `.mesh config show` prints for the running session.
+fn session_settings(session: &mut Target) -> String {
+    keys(session, ".mesh config show\r");
+    // The rows run enabled, announce, display_name, about, share_session_name,
+    // person_name, brief, ..., knock_retention_hours.
+    let shown = wait_for_text(session, "knock_retention_hours");
+    settle(session);
+    shown
+}
+
+/// A write that config.yaml's dir refuses leaves the running session's mesh settings
+/// as they were; a write that lands hands the new settings to the running session, so
+/// `.mesh config show` reads them without a restart.
+#[test]
+fn a_refused_write_leaves_the_session_settings_and_a_landed_write_updates_them() {
+    use std::os::unix::fs::PermissionsExt;
+    let install = fresh_install("session-sync");
+    let original = read_config(&install);
+    let mut session = start(&install);
+
+    let before = session_settings(&mut session);
+    assert!(
+        before.contains("display_name") && !before.contains("Alpha"),
+        "a fresh session already shows Alpha:\n{before}"
+    );
+
+    fs::set_permissions(&install.config_dir, fs::Permissions::from_mode(0o555)).unwrap();
+    walk_fresh_answers(&mut session);
+    keys(&mut session, "y");
+    enter(&mut session);
+    let refused = wait_for_text(&mut session, "Permission denied");
+    settle(&mut session);
+    fs::set_permissions(&install.config_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    assert!(
+        !refused.contains("Wrote the mesh settings"),
+        "a read-only config dir still reported a write:\n{refused}"
+    );
+    assert_eq!(
+        read_config(&install),
+        original,
+        "the refused write changed config.yaml"
+    );
+    let after_refused = session_settings(&mut session);
+    assert!(
+        !after_refused.contains("Alpha") && !after_refused.contains("Pat"),
+        "a refused write still changed the session's settings:\n{after_refused}"
+    );
+
+    walk_fresh_answers(&mut session);
+    keys(&mut session, "y");
+    enter(&mut session);
+    wait_for_text(&mut session, r"Wrote the mesh settings to config\.yaml");
+    settle(&mut session);
+    assert!(mesh_block(&read_config(&install)).contains("display_name: Alpha"));
+    let after_write = session_settings(&mut session);
+    for want in ["Alpha", "Pat", "manual"] {
+        assert!(
+            after_write.contains(want),
+            "after the write the session's settings lack {want:?}:\n{after_write}"
+        );
+    }
+    exit_clean(&mut session);
+}
