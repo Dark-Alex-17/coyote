@@ -2680,7 +2680,7 @@ fn peer_body<'a>(heard: &'a Value, worker_identity: &str) -> &'a Value {
 /// the two implementations. Its run leaves one file past the inline cap, so the
 /// artifact goes as a reference part the reference then fetches under its grant.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
 async fn a_reference_task_to_a_worker_is_accepted_then_answered_once_with_a_fetchable_artifact() {
     const TASK_ID: &str = "py-task-1";
     const ANSWER: &str = "The zebra ledger is tallied by quarter.";
