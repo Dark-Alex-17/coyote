@@ -157,6 +157,10 @@ impl ActionList {
         self.highlighted = self.actions.iter().position(Action::enabled).unwrap_or(0);
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.actions.is_empty()
+    }
+
     /// Highlights the action `from` highlights, when this list has it
     /// enabled too.
     pub(crate) fn keep_highlight(&mut self, from: &ActionList) {
@@ -301,6 +305,7 @@ impl Widget for BoxedActionsView<'_> {
         }
         let (list, theme) = (self.actions, self.theme);
         Clear.render(area, buf);
+        buf.set_style(area, theme.surface_raised);
         // The border's accent would otherwise show through the title.
         let title_style = Style::new().fg(Color::Reset).add_modifier(Modifier::BOLD);
         let heading = Line::styled(format!(" {} ", self.title), title_style);

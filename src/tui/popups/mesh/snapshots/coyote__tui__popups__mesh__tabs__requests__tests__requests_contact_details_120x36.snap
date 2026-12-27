@@ -6,7 +6,7 @@ expression: harness.draw()
 " ┌ Mesh ─────────────────────────────────────────────────────────────────────────────────── on the mesh as parser-fix ┐ "
 "I│  Inbox ●4   Requests ●3   Contacts   Files   Me                                                                    │ "
 " │────────────────────────────────────────────────────────────────────────────────────────────────────────────────────│ "
-"P│  All 3   Contact 1   Files 1   Questions 1             │  ⚑ Contact request                            14 min ago  │ "
+"P│  All 3   Contact 1   Files 1   Questions 1       v/1-4 │  ⚑ Contact request                            14 min ago  │ "
 "•│────────────────────────────────────────────────────────│───────────────────────────────────────────────────────────│ "
 "•│ ▾ TRUSTED (2)                                          │  From       build-bot (Jo) · e2c9f310                     │ "
 " │   ▾ Maki 3f9a1c2e                                      │  Who        You know Jo, but trust no session yet         │ "

@@ -4,7 +4,8 @@
 use super::super::glyphs;
 use super::super::tree::Segment;
 use super::super::view::{MessageKind, Presence, RequestKind, SentKind};
-use super::super::{STRIP, VIEWS, fixtures, tabs, tone_style, tree};
+use super::super::views::VIEWS;
+use super::super::{STRIP, fixtures, tabs, tone_style, tree};
 use crate::tui::tests::grid::dark_truecolor_theme;
 use crate::tui::theme::Token;
 use std::collections::HashSet;

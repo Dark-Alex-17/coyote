@@ -12,6 +12,10 @@ use anyhow::Result;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+/// The menu's title where the tab names none for the row, and over a
+/// dialog's actions.
+const MENU_TITLE: &str = "Actions";
+
 /// An action chosen from the action menu: the menu opens again if the user
 /// backs out of it.
 pub(super) struct Chosen {
@@ -61,11 +65,26 @@ impl Prompter for NotingCancel<'_> {
 }
 
 impl State {
+    /// The menu's title for the highlighted row.
+    pub(super) fn menu_title(&self) -> String {
+        let key = self.selected_key();
+        match (self.menu_spec(), &self.view) {
+            (Some(menu), Some(data)) => (menu.title)(&data.target(key.as_ref())),
+            _ => MENU_TITLE.to_string(),
+        }
+    }
+
+    /// Whether the menu is up: one left open over a row or tab with no
+    /// actions draws nothing, so it must not take keys either.
+    pub(super) fn menu_open(&self) -> bool {
+        self.menu && !self.actions.is_empty()
+    }
+
     /// What `key` does to the action menu: Space opens or closes it, and
-    /// while it is open Esc closes it and a boxed menu takes the arrows,
+    /// while it is open Esc closes it and its highlight takes the arrows,
     /// Enter and `c`. `None` for a key the menu leaves to the area.
     pub(super) fn menu_key(&mut self, key: PopupKey, cx: &PopupCx) -> Option<PopupOutcome> {
-        let boxed = self.boxed_menu_open();
+        let open = self.menu_open();
         Some(match key {
             PopupKey::Space => {
                 self.menu = !self.menu;
@@ -74,15 +93,15 @@ impl State {
                 }
                 PopupOutcome::None
             }
-            PopupKey::Esc if self.menu => {
+            PopupKey::Esc if open => {
                 self.menu = false;
                 PopupOutcome::None
             }
-            PopupKey::Up | PopupKey::Down if boxed => {
+            PopupKey::Up | PopupKey::Down if open => {
                 self.actions.move_highlight(key);
                 PopupOutcome::None
             }
-            PopupKey::Enter if boxed => match self.actions.highlighted() {
+            PopupKey::Enter if open => match self.actions.highlighted() {
                 Some(&Action { key, .. }) => {
                     self.choose_by_key(cx);
                     let outcome = self.run_key(key, cx);
@@ -91,7 +110,7 @@ impl State {
                 }
                 None => PopupOutcome::None,
             },
-            PopupKey::Act('c') if boxed => self
+            PopupKey::Act('c') if open => self
                 .actions
                 .highlighted()
                 .and_then(|action| action.command.as_deref())

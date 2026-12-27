@@ -1083,6 +1083,11 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Popups, "/", "Filter the list"),
         row(
             Popups,
+            "v / 1-9",
+            "Switch to the next view or filter, or to the numbered one, where the pop-up has them",
+        ),
+        row(
+            Popups,
             "c",
             "Put the highlighted action's command in the composer, without running it",
         ),
@@ -5092,6 +5097,13 @@ mod tests {
                 H::Popups,
                 "/",
                 vec![(letter('/'), POPUP_LIST, to_popup(PopupKey::Filter))],
+            ),
+            (
+                H::Popups,
+                "v / 1-9",
+                ['v', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+                    .map(acts)
+                    .to_vec(),
             ),
             (H::Popups, "c", vec![acts('c')]),
             (H::Popups, "r", vec![acts('r')]),

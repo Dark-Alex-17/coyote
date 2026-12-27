@@ -1072,6 +1072,7 @@ mod tests {
                 "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
                 "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
                 "Esc" => (KeyCode::Esc, plain, None),
+                "1-9" => (KeyCode::Char('1'), plain, None),
                 key => (char_code(key), plain, None),
             };
             if let Some(setup) = setup {
@@ -1125,6 +1126,10 @@ mod tests {
                     assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
                 }
                 "o" | "O" | "m" | "N" | "X" | "F" | "R" => assert!(runs, "{chord}"),
+                "v" | "1-9" => {
+                    assert!(command.is_none(), "{chord}");
+                    assert_eq!(state.tab, Tab::Me, "{chord}");
+                }
                 "l" => {
                     assert!(command.is_none(), "{chord}");
                     assert_eq!(

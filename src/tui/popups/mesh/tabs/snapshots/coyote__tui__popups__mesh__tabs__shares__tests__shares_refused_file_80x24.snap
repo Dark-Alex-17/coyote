@@ -6,7 +6,7 @@ expression: harness.draw()
 " ┌ Mesh ─────────────────────────────────────────── on the mesh as parser-fix ┐ "
 "I│  Inbox ●4   Requests ●3   Contacts   Files   Me                            │ "
 " │────────────────────────────────────────────────────────────────────────────│ "
-"P│  Their files   Downloaded   My shares                           v switches │ "
+"P│  Their files   Downloaded   My shares                                v/1-3 │ "
 "•│────────────────────────────────────────────────────────────────────────────│ "
 "•│▸  ▫ deny   .env, .env.*, … built in                                 always │ "
 " │                                                                            │ "

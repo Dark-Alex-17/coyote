@@ -40,7 +40,7 @@ const HINTS: HintLadder = &[
         "Tab next tab",
         MOVE,
         "Enter read",
-        "v received/sent",
+        "v/1-2 received/sent",
         "n new",
         "s sync",
         "x clear",
@@ -1140,6 +1140,7 @@ mod tests {
                 "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
                 "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
                 "Esc" => (KeyCode::Esc, plain, None),
+                "1-9" => (KeyCode::Char('2'), plain, None),
                 key => {
                     let mut chars = key.chars();
                     let (Some(c), None) = (chars.next(), chars.next()) else {
@@ -1189,6 +1190,7 @@ mod tests {
                 }
                 "Space" => assert!(state.menu, "{chord}"),
                 "/" => assert_eq!(state.pane(), PopupPane::Filter, "{chord}"),
+                "v" | "1-9" => assert_eq!(state.tab, Tab::Sent, "{chord}"),
                 "r" => {
                     assert!(command.is_none(), "{chord}");
                     assert_eq!(state.pane(), PopupPane::List, "{chord}");

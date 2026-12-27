@@ -4,6 +4,7 @@
 use super::tabs::{Filter, Rows, TabSpec};
 use super::tree::{self, Item, Tree};
 use super::view::MeshView;
+use super::views::draw_switch_hint;
 use super::{Data, State};
 use crate::tui::popups::PopupCx;
 use crate::tui::theme::Theme;
@@ -37,30 +38,14 @@ impl State {
         ))
     }
 
-    /// Whether the digit `c` picks one of the tab's filters, while the list
-    /// has the keys and no menu is open.
-    pub(super) fn picks_filter(&self, c: char) -> bool {
-        self.filter_for(c).is_some()
-    }
-
-    /// Shows the filter the digit `c` picks, the list rebuilt to the items
-    /// it keeps.
-    pub(super) fn show_filter(&mut self, c: char, cx: &PopupCx) {
-        let Some(at) = self.filter_for(c) else {
-            return;
-        };
+    /// Shows the filter at `at` with the reading pane closed, the list
+    /// rebuilt to the items it keeps.
+    pub(super) fn show_filter(&mut self, at: usize, cx: &PopupCx) {
         self.filter = at;
+        self.hub.get_mut().set_detail_open(false);
         *self.pane.get_mut() = None;
         self.rebuild();
         self.on_context(cx);
-    }
-
-    fn filter_for(&self, c: char) -> Option<usize> {
-        if self.menu || self.hub.borrow().detail_open() {
-            return None;
-        }
-        let at = usize::try_from(c.to_digit(10)?.checked_sub(1)?).ok()?;
-        (at < self.filters().len()).then_some(at)
     }
 
     /// Draws each of the tab's filters with its count on the top row of
@@ -94,9 +79,10 @@ fn counts(view: &MeshView, spec: &TabSpec, filters: &[Filter]) -> Vec<(&'static 
 }
 
 /// Draws each filter's label and count on the top row of `header`, over
-/// the list, the one at `shown` in the accent. When the one shown keeps
-/// nothing, says so under the header, above `bottom`, as the list draws
-/// no text of its own for an empty tree.
+/// the list, the one at `shown` in the accent, and the keys that switch
+/// among them at the right edge. When the one shown keeps nothing, says
+/// so under the header, above `bottom`, as the list draws no text of its
+/// own for an empty tree.
 fn draw(
     header: Rect,
     bottom: u16,
@@ -118,6 +104,9 @@ fn draw(
             .set_stringn(x, header.y, format!("{label} {count}"), room, style)
             .0
             + 3;
+    }
+    if counts.len() > 1 {
+        draw_switch_hint(header, buf, x, counts.len(), theme);
     }
     if counts.get(shown).is_some_and(|(_, count)| *count == 0) && header.bottom() < bottom {
         let room = usize::from(header.width.saturating_sub(2));

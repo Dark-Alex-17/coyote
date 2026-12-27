@@ -34,14 +34,14 @@ const HINTS: HintLadder = &[
     &[
         "Tab next tab",
         MOVE,
-        "1-4 filter",
+        "v/1-4 filter",
         "Enter open",
         "Space actions",
         "/ search",
         "? keys",
         "Esc close",
     ],
-    &["Tab next tab", "1-4 filter", "Space actions", "Esc close"],
+    &["Tab next tab", "v/1-4 filter", "Space actions", "Esc close"],
 ];
 
 /// Every request, then each kind of request alone.
@@ -715,12 +715,14 @@ mod tests {
                     press(&mut harness, KeyCode::Tab);
                     assert_eq!(state_of(&mut harness).tab, Tab::Contacts);
                 }
-                "1-4" => {
+                "v/1-4" => {
                     assert_eq!(FILTERS.len(), 4, "the hint names every filter");
                     for (at, digit) in ['1', '2', '3', '4'].into_iter().enumerate() {
                         press(&mut harness, KeyCode::Char(digit));
                         assert_eq!(state_of(&mut harness).filter, at, "{digit}");
                     }
+                    press(&mut harness, KeyCode::Char('v'));
+                    assert_eq!(state_of(&mut harness).filter, 0);
                 }
                 "Enter" => {
                     press(&mut harness, KeyCode::Enter);
@@ -991,6 +993,7 @@ mod tests {
                 "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
                 "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
                 "Esc" => (KeyCode::Esc, plain, None),
+                "1-9" => (KeyCode::Char('3'), plain, None),
                 key => {
                     let mut chars = key.chars();
                     let (Some(c), None) = (chars.next(), chars.next()) else {
@@ -1042,6 +1045,8 @@ mod tests {
                 "Space" => assert!(state.menu, "{chord}"),
                 "/" => assert_eq!(state.pane(), PopupPane::Filter, "{chord}"),
                 "r" | "t" | "T" | "i" => assert!(runs, "{chord}"),
+                "v" => assert_eq!(state.filter, 1, "{chord}"),
+                "1-9" => assert_eq!(state.filter, 2, "{chord}"),
                 key => panic!("nothing checks what {key} does"),
             }
         }

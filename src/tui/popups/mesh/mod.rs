@@ -11,6 +11,8 @@ mod fixtures;
 mod glyphs;
 mod menu;
 mod off;
+#[cfg(test)]
+mod overlay_tests;
 mod tabs;
 #[cfg(test)]
 mod test_support;
@@ -18,12 +20,13 @@ mod tree;
 #[cfg(test)]
 mod usage_tests;
 mod view;
+mod views;
 pub(crate) use view::online_count;
 
 #[cfg(test)]
 pub(crate) use view::{MeshVerbError, say_progress};
 
-use super::kit::actions::{Action, ActionList, ActionListView, BoxedActionsView, command_line};
+use super::kit::actions::{Action, ActionList, BoxedActionsView, command_line};
 use super::kit::detail::{Banner, BannerKind, DetailPane};
 use super::kit::dialog::{DialogAnswer, DialogView, TypedAnswer, TypedConfirmView};
 use super::kit::form::{FormDialog, FormDialogView, FormEvent, FormState};
@@ -55,6 +58,7 @@ use std::sync::mpsc;
 use std::time::SystemTime;
 use tabs::{Enter, MenuSpec, TabSpec};
 use tree::{Segment, Tone, Tree};
+use views::{Pick, draw_views};
 
 pub(crate) use dialogs::answer::claims_line;
 pub(crate) use tree::RowKey;
@@ -92,17 +96,6 @@ const STRIP: [(&str, Tab); 5] = [
     ("Files", Tab::Files),
     ("Me", Tab::Me),
 ];
-/// The views of the Inbox tab and of the Files tab, in the order `v` steps
-/// through them.
-const VIEWS: [&[(&str, Tab)]; 2] = [
-    &[("Received", Tab::Inbox), ("Sent", Tab::Sent)],
-    &[
-        ("Their files", Tab::Files),
-        ("Downloaded", Tab::Downloaded),
-        ("My shares", Tab::Shares),
-    ],
-];
-const SWITCH_HINT: &str = "v switches";
 const SEARCH_HINT: &str = "/ search";
 /// Rows the views or a tab's heading take over the list: a row and a rule.
 const HEADER_ROWS: u16 = 2;
@@ -177,27 +170,6 @@ enum Tab {
     Downloaded,
     Shares,
     Me,
-}
-
-impl Tab {
-    /// The views of the tab this is one view of; `None` for a tab of one view.
-    fn views(self) -> Option<&'static [(&'static str, Tab)]> {
-        VIEWS
-            .into_iter()
-            .find(|views| views.iter().any(|(_, tab)| *tab == self))
-    }
-
-    /// The tab's next view, which `v` switches to.
-    fn other_view(self) -> Self {
-        let Some(views) = self.views() else {
-            return self;
-        };
-        let at = views
-            .iter()
-            .position(|(_, tab)| *tab == self)
-            .expect("views() returns the group holding the tab");
-        views[(at + 1) % views.len()].1
-    }
 }
 
 pub(crate) struct State {
@@ -404,17 +376,17 @@ impl State {
                     PopupOutcome::None
                 }
             },
-            PopupKey::Act('v') if self.tab.other_view() != self.tab => {
-                self.show_tab(self.tab.other_view(), cx)
-            }
             PopupKey::Act('c') => self.first_command(cx).map_or(PopupOutcome::None, |line| {
                 PopupOutcome::ToComposer(command_line(&line))
             }),
-            PopupKey::Act(c) if self.picks_filter(c) => {
-                self.show_filter(c, cx);
-                PopupOutcome::None
-            }
-            PopupKey::Act(c) => self.fire(c, cx),
+            PopupKey::Act(c) => match self.pick_view(c) {
+                Some(Pick::Tab(tab)) => self.show_tab(tab, cx),
+                Some(Pick::Filter(at)) => {
+                    self.show_filter(at, cx);
+                    PopupOutcome::None
+                }
+                None => self.fire(c, cx),
+            },
             key => self.list_key(key, cx),
         }
     }
@@ -578,30 +550,12 @@ impl State {
         let body = drawn.body;
         accent_border(body, buf, theme);
         if self.menu {
-            let key = self.selected_key();
-            match self.menu_spec() {
-                Some(menu) => BoxedActionsView {
-                    actions: &self.actions,
-                    title: &(menu.title)(&data.target(key.as_ref())),
-                    theme,
-                }
-                .render(self.actions.boxed_area(body), buf),
-                None => {
-                    let height = self.actions.height(body.width).min(body.height);
-                    ActionListView {
-                        actions: &self.actions,
-                        theme,
-                    }
-                    .render(
-                        Rect {
-                            y: body.bottom() - height,
-                            height,
-                            ..body
-                        },
-                        buf,
-                    );
-                }
+            BoxedActionsView {
+                actions: &self.actions,
+                title: &self.menu_title(),
+                theme,
             }
+            .render(self.actions.boxed_area(body), buf);
         }
         let shown_under = self.under.as_deref().filter(|_| self.asked.is_some());
         for open in shown_under.into_iter().chain(self.modal.as_deref()) {
@@ -765,12 +719,6 @@ impl State {
             Some(_) => None,
             None => self.spec().menu.as_ref(),
         }
-    }
-
-    /// Whether the action menu is up as a box, whose highlight takes the
-    /// arrows, Enter and `c`.
-    fn boxed_menu_open(&self) -> bool {
-        self.menu && self.menu_spec().is_some()
     }
 
     fn on_enter(&self) -> Option<Enter> {
@@ -1043,28 +991,6 @@ fn frame_state(view: &MeshView) -> String {
         (_, false) => "off".to_string(),
         (Some(this), true) => format!("on the mesh as {}", tree::printable(&this.name)),
         (None, true) => "on the mesh".to_string(),
-    }
-}
-
-/// Draws `views` on the top row of `header`, over the list, the one
-/// `shown` in the accent and `v switches` at the right edge.
-fn draw_views(header: Rect, buf: &mut Buffer, views: &[(&str, Tab)], shown: Tab, theme: &Theme) {
-    let right = header.right();
-    let mut x = header.x + 2;
-    for &(label, tab) in views {
-        let style = if tab == shown {
-            theme.your_turn.add_modifier(Modifier::BOLD)
-        } else {
-            theme.faded
-        };
-        let room = usize::from(right.saturating_sub(x));
-        x = buf.set_stringn(x, header.y, label, room, style).0 + 3;
-    }
-    let switch_width = u16::try_from(SWITCH_HINT.len()).unwrap_or(u16::MAX);
-    if let Some(switch_x) = right.checked_sub(switch_width)
-        && switch_x >= x
-    {
-        buf.set_string(switch_x, header.y, SWITCH_HINT, theme.faded);
     }
 }
 
@@ -1415,7 +1341,7 @@ mod tests {
         let tables = [
             (tabs::inbox::actions(), true),
             (tabs::sent::actions(), true),
-            (tabs::requests::actions(), false),
+            (tabs::requests::actions(), true),
             (tabs::contacts::actions(), false),
             (tabs::files::actions(), true),
             (tabs::shares::actions(), true),
@@ -1443,7 +1369,7 @@ mod tests {
             state.tab = tab;
             state.rebuild();
             state.on_key(PopupKey::Act('v'), &CX);
-            assert!((state.tab == tab) == (tab.other_view() == tab), "{tab:?}");
+            assert_eq!(state.tab == tab, tab.views().is_none(), "{tab:?}");
         }
     }
 
@@ -2147,8 +2073,12 @@ mod tests {
                     assert!(matches!(command, Some(crate::tui::Command::RunPopup(_))));
                     assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
                 }
-                "v" => {
+                "v/1-2" => {
                     press(&mut harness, KeyCode::Char('v'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Sent);
+                    press(&mut harness, KeyCode::Char('1'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
+                    press(&mut harness, KeyCode::Char('2'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Sent);
                 }
                 "s" => runs(&mut harness, 's'),
@@ -2330,18 +2260,26 @@ mod tests {
     }
 
     #[test]
-    fn only_the_inbox_and_files_views_draw_their_switch_over_the_list() {
+    fn only_tabs_of_views_or_filters_draw_their_switch_over_the_list() {
         for tab in TABS {
             let mut harness = open_on(120, 36, fixtures::view());
             let state = state_of(&mut harness);
             state.tab = tab;
             state.rebuild();
             let screen = harness.draw();
-            let views = matches!(
-                tab,
-                Tab::Inbox | Tab::Sent | Tab::Files | Tab::Downloaded | Tab::Shares
-            );
-            assert_eq!(screen.contains(SWITCH_HINT), views, "{tab:?}:\n{screen}");
+            let count = match tab {
+                Tab::Inbox | Tab::Sent => 2,
+                Tab::Files | Tab::Downloaded | Tab::Shares => 3,
+                Tab::Requests => 4,
+                Tab::Contacts | Tab::Me => 0,
+            };
+            // The hint row on the frame's foot names the same keys.
+            let above_foot = screen.lines().filter(|row| !row.contains('└')); // debris-exempt: the drawn corner
+            for n in 2..=4 {
+                let hint = views::switch_hint(n);
+                let drawn = above_foot.clone().any(|row| row.contains(&hint));
+                assert_eq!(drawn, n == count, "{tab:?} {n}:\n{screen}");
+            }
         }
     }
 

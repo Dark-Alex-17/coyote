@@ -36,7 +36,7 @@ const HINTS: HintLadder = &[
         "Tab next tab",
         MOVE,
         "Enter read",
-        "v received/sent",
+        "v/1-2 received/sent",
         "f follow up",
         "s sync",
         "Space actions",
@@ -818,8 +818,12 @@ mod tests {
                     assert_eq!(send(&mut harness, KeyCode::Enter), None);
                     assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
                 }
-                "v" => {
+                "v/1-2" => {
                     send(&mut harness, KeyCode::Char('v'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
+                    send(&mut harness, KeyCode::Char('2'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Sent);
+                    send(&mut harness, KeyCode::Char('1'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Inbox);
                 }
                 "f" => {
@@ -926,6 +930,7 @@ mod tests {
                 "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
                 "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
                 "Esc" => (KeyCode::Esc, plain, None),
+                "1-9" => (KeyCode::Char('1'), plain, None),
                 key => {
                     let mut chars = key.chars();
                     let (Some(c), None) = (chars.next(), chars.next()) else {
@@ -988,6 +993,7 @@ mod tests {
                     assert_eq!(highlighted.as_ref(), Some(&leaf), "{chord}");
                 }
                 "f" | "s" => assert!(runs, "{chord}"),
+                "v" | "1-9" => assert_eq!(state.tab, Tab::Inbox, "{chord}"),
                 key => panic!("nothing checks what {key} does"),
             }
         }

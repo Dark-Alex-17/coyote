@@ -36,8 +36,8 @@ pub(super) struct TabSpec {
     /// reading pane the keys.
     pub(super) on_enter: fn(&Target<'_>) -> Option<Enter>,
     pub(super) on_tick: fn(&MeshView, &PopupCx) -> PopupOutcome,
-    /// The action menu drawn as a titled box holding only the actions shown;
-    /// `None` lists every action across the foot of the body.
+    /// The action menu's title and the actions it holds; `None` holds every
+    /// action under the default title.
     pub(super) menu: Option<MenuSpec>,
     pub(super) header: Option<&'static str>,
     /// The rows folded the first time the tab is shown.

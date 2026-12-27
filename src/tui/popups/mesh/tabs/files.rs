@@ -41,7 +41,7 @@ pub(super) static DOWNLOADED: TabSpec = TabSpec {
     ..TabSpec::EMPTY
 };
 
-const VIEWS_HINT: &str = "v their files/downloaded/my shares";
+const VIEWS_HINT: &str = "v/1-3 their files/downloaded/my shares";
 const HINTS: HintLadder = &[
     &[
         "Tab next tab",
@@ -866,9 +866,13 @@ mod tests {
                     ));
                     assert_eq!(state_of(&mut harness).pane(), PopupPane::Detail);
                 }
-                "v" => {
+                "v/1-3" => {
                     send(&mut harness, KeyCode::Char('v'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Downloaded);
+                    for (digit, tab) in [('3', Tab::Shares), ('1', Tab::Files)] {
+                        send(&mut harness, KeyCode::Char(digit));
+                        assert_eq!(state_of(&mut harness).tab, tab, "{digit}");
+                    }
                 }
                 "?" => {
                     send(&mut harness, KeyCode::Char('?'));
@@ -902,9 +906,11 @@ mod tests {
                     send(&mut harness, KeyCode::Tab);
                     assert_eq!(state_of(&mut harness).tab, Tab::Me);
                 }
-                "v" => {
+                "v/1-3" => {
                     send(&mut harness, KeyCode::Char('v'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Shares);
+                    send(&mut harness, KeyCode::Char('2'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Downloaded);
                 }
                 "P" => assert!(matches!(
                     send(&mut harness, KeyCode::Char('P')),
@@ -1027,6 +1033,7 @@ mod tests {
                 "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
                 "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
                 "Esc" => (KeyCode::Esc, plain, None),
+                "1-9" => (KeyCode::Char('3'), plain, None),
                 key => {
                     let mut chars = key.chars();
                     let (Some(c), None) = (chars.next(), chars.next()) else {
@@ -1091,6 +1098,8 @@ mod tests {
                     assert_eq!(highlighted.as_ref(), Some(leaf), "{chord}");
                 }
                 "P" => assert!(runs, "{chord}"),
+                "v" => assert_eq!(state.tab, [Tab::Downloaded, Tab::Shares][views], "{chord}"),
+                "1-9" => assert_eq!(state.tab, Tab::Shares, "{chord}"),
                 key => panic!("nothing checks what {key} does"),
             }
         }

@@ -36,7 +36,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     ..TabSpec::EMPTY
 };
 
-const VIEWS_HINT: &str = "v their files/downloaded/my shares";
+const VIEWS_HINT: &str = "v/1-3 their files/downloaded/my shares";
 const HINTS: HintLadder = &[
     &[
         "Tab next tab",
@@ -1076,7 +1076,7 @@ mod tests {
     #[test]
     fn every_key_the_hints_name_does_what_it_says() {
         let keys = hint_keys(SPEC.hints);
-        assert!(keys.contains(&"v"), "{keys:?}");
+        assert!(keys.contains(&"v/1-3"), "{keys:?}");
         for key in keys {
             let mut harness = my_shares_on(120, 36, shares_view(), &parser());
             match key {
@@ -1084,9 +1084,11 @@ mod tests {
                     send(&mut harness, KeyCode::Tab);
                     assert_eq!(state_of(&mut harness).tab, Tab::Me);
                 }
-                "v" => {
+                "v/1-3" => {
                     send(&mut harness, KeyCode::Char('v'));
                     assert_eq!(state_of(&mut harness).tab, Tab::Files);
+                    send(&mut harness, KeyCode::Char('3'));
+                    assert_eq!(state_of(&mut harness).tab, Tab::Shares);
                 }
                 "Space" => {
                     send(&mut harness, KeyCode::Char(' '));
@@ -1193,6 +1195,7 @@ mod tests {
                 "Alt+Q" => (KeyCode::Char('q'), KeyModifiers::ALT, None),
                 "Ctrl+C" => (KeyCode::Char('c'), KeyModifiers::CONTROL, None),
                 "Esc" => (KeyCode::Esc, plain, None),
+                "1-9" => (KeyCode::Char('2'), plain, None),
                 key => {
                     let mut chars = key.chars();
                     let (Some(c), None) = (chars.next(), chars.next()) else {
@@ -1252,6 +1255,8 @@ mod tests {
                     assert_eq!(highlighted, Some(parser()), "{chord}");
                 }
                 "a" | "D" | "u" | "w" => assert!(runs, "{chord}"),
+                "v" => assert_eq!(state.tab, Tab::Files, "{chord}"),
+                "1-9" => assert_eq!(state.tab, Tab::Downloaded, "{chord}"),
                 key => panic!("nothing checks what {key} does"),
             }
         }
