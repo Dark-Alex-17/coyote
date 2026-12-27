@@ -62,7 +62,8 @@ pub(crate) fn work_root_share_set(config_dir: &Path, cache_dir: &Path) -> ShareS
         vec![WORKSPACE_COYOTE_DIR_NAME.to_string()],
     )
     .with_cache_dir(cache_dir)
-    .with_work_root(&work_root);
+    .with_work_root(&work_root)
+    .serving_work_artifacts();
     ShareSet::load(locations)
 }
 

@@ -18041,14 +18041,16 @@ async fn the_slot_with_a_running_node_never_resolves_the_inbox_dir_itself() {
     assert_eq!(locations, started.runtime.serving().share_locations(&root));
     assert_eq!(
         locations,
-        default_node_locations(&mesh_paths(&started.tmp), &root)
+        default_node_locations(&mesh_paths(&started.tmp), &root),
+        "a node started without a work root closes it and serves no work artifacts"
     );
     assert!(slot.stop().await.unwrap());
     started.relay_handle.abort();
 }
 
 /// A worker hands the node the work root it already resolved, since it has moved its cwd
-/// into that root and a relative `mesh.worker.work_root` would resolve elsewhere now.
+/// into that root and a relative `mesh.worker.work_root` would resolve elsewhere now. That
+/// work root is what marks the node as a worker that serves its artifacts.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn a_node_given_a_work_root_closes_that_one_and_not_the_configured_one() {
@@ -18069,6 +18071,7 @@ async fn a_node_given_a_work_root_closes_that_one_and_not_the_configured_one() {
         ShareLocations::new(&paths.config_dir, &root)
             .with_cache_dir(&paths.cache_dir)
             .with_work_root(&given.path)
+            .serving_work_artifacts()
     );
     started.runtime.shutdown().await.unwrap();
     started.relay_handle.abort();

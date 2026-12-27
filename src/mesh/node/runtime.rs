@@ -482,21 +482,19 @@ impl MeshRuntime {
                 resolved.display()
             );
         }
-        let work_root = options
-            .work_root
-            .clone()
-            .unwrap_or_else(|| config.worker.work_root_in(&paths.cache_dir));
-        let serving = Arc::new(
-            FetchServing::new(
-                paths.config_dir,
-                paths.cache_dir.clone(),
-                inbox_dir.clone(),
-                config.fetch.max_bytes,
-                grants,
-                options.hooks.clone(),
-            )
-            .with_work_root(work_root),
+        let serving = FetchServing::new(
+            paths.config_dir,
+            paths.cache_dir.clone(),
+            inbox_dir.clone(),
+            config.fetch.max_bytes,
+            grants,
+            options.hooks.clone(),
         );
+        // Only a worker hands the node its work root, so only a worker serves artifacts.
+        let serving = Arc::new(match options.work_root.clone() {
+            Some(work_root) => serving.with_worker_work_root(work_root),
+            None => serving.with_work_root(config.worker.work_root_in(&paths.cache_dir)),
+        });
 
         let transport = Transport::new(transport_config_with(
             SCOPE_APP_NAME,

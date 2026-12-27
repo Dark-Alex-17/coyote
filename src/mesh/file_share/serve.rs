@@ -37,6 +37,7 @@ pub(crate) struct FetchServing {
     cache_dir: PathBuf,
     inbox_dir: Option<PathBuf>,
     work_root: Option<PathBuf>,
+    serves_work_artifacts: bool,
     max_bytes: u64,
     grants: ArcSwap<GrantStore>,
     hooks: MeshHooks,
@@ -62,6 +63,7 @@ impl FetchServing {
             cache_dir,
             inbox_dir,
             work_root: None,
+            serves_work_artifacts: false,
             max_bytes,
             grants: ArcSwap::from_pointee(grants),
             hooks,
@@ -74,6 +76,13 @@ impl FetchServing {
     pub(crate) fn with_work_root(mut self, work_root: PathBuf) -> Self {
         self.work_root = Some(work_root);
         self
+    }
+
+    /// `with_work_root` for a worker, which also serves a requester its own artifacts on
+    /// a grant when the share root is that work root.
+    pub(crate) fn with_worker_work_root(mut self, work_root: PathBuf) -> Self {
+        self.serves_work_artifacts = true;
+        self.with_work_root(work_root)
     }
 
     /// Serves from `grants`, handing back the store it displaces.
@@ -132,6 +141,9 @@ impl FetchServing {
         }
         if let Some(work_root) = &self.work_root {
             locations = locations.with_work_root(work_root);
+        }
+        if self.serves_work_artifacts {
+            locations = locations.serving_work_artifacts();
         }
         locations
     }
@@ -797,7 +809,7 @@ mod tests {
                 |tmp, root| {
                     Arc::new(
                         fetch_serving(tmp, MAX_FETCH_FILE_BYTES, None)
-                            .with_work_root(root.to_path_buf()),
+                            .with_worker_work_root(root.to_path_buf()),
                     )
                 },
             )
