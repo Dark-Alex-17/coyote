@@ -12,6 +12,7 @@ mod support;
 #[path = "common/fake_llm.rs"]
 mod fake_llm;
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
@@ -966,8 +967,8 @@ fn launch_args(state: &Path) -> Vec<String> {
     .collect()
 }
 
-/// The local inner stage is this binary, run with the state dir as its config dir, so
-/// the dry-run config written there answers the plan's prompt.
+/// The local inner stage is this binary, run with the launch stage's own config dir, so
+/// the dry-run config there answers the plan's prompt and the state dir needs none.
 #[test]
 fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage() {
     let sandbox = Sandbox::new("launch");
@@ -976,11 +977,7 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
     for dir in [&session, &state] {
         fs::create_dir_all(dir).unwrap();
     }
-    let vault_pass = state.join("vault-pass");
-    fs::write(&vault_pass, "test-password\n").unwrap();
-    DryRunConfig::default()
-        .vault_password_file(&vault_pass)
-        .write(&state);
+    dry_run_config(&sandbox);
     let args = launch_args(&state);
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
 
@@ -1017,6 +1014,166 @@ fn worker_run_launch_runs_the_local_exec_stage_and_records_its_outcome_and_usage
     let usage: Value = serde_json::from_slice(&fs::read(&usage_file).unwrap()).unwrap();
     assert_eq!(usage["turns"], 1, "{usage}");
     assert_eq!(usage["tool_calls"], 0, "{usage}");
+}
+
+/// Runs the launch stage of a local run in the `work` dir, with `state` as its state dir
+/// and `plan` on stdin.
+fn launch_local(sandbox: &Sandbox, state: &Path, plan: &Value, envs: &[(&str, &str)]) -> Output {
+    let args = launch_args(state);
+    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+    let work = sandbox.root.join("work");
+    sandbox.run_in(&work, &args, envs, plan.to_string().as_bytes())
+}
+
+/// Every path under `dir`, with the bytes of each file and `None` for a directory.
+fn tree(dir: &Path) -> BTreeMap<PathBuf, Option<Vec<u8>>> {
+    let mut found = BTreeMap::new();
+    let mut pending = vec![dir.to_path_buf()];
+    while let Some(next) = pending.pop() {
+        for entry in fs::read_dir(&next).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                pending.push(path.clone());
+                found.insert(path, None);
+            } else {
+                let bytes = fs::read(&path).unwrap();
+                found.insert(path, Some(bytes));
+            }
+        }
+    }
+    found
+}
+
+/// The tool bin dirs every coyote run creates when they are missing, so an owner who has
+/// run coyote before already has them.
+fn add_tool_bin_dirs(config: &Path, agents: &[&str]) {
+    fs::create_dir_all(config.join("functions").join("bin")).unwrap();
+    for agent in agents {
+        fs::create_dir_all(config.join("agents").join(agent).join("bin")).unwrap();
+    }
+}
+
+fn assert_tree_unchanged(dir: &Path, before: &BTreeMap<PathBuf, Option<Vec<u8>>>, output: &Output) {
+    let after = tree(dir);
+    let changed: Vec<&PathBuf> = before
+        .keys()
+        .chain(after.keys())
+        .filter(|path| before.get(*path) != after.get(*path))
+        .collect();
+    assert!(
+        changed.is_empty(),
+        "changed: {changed:?}\n{}",
+        describe(output)
+    );
+}
+
+#[test]
+fn worker_run_launch_resumes_its_session_under_the_state_dir_and_leaves_the_owner_config_as_it_was()
+{
+    let sandbox = Sandbox::new("launch-resume");
+    let config = sandbox.dirs().config;
+    let state = sandbox.root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let fake = FakeLlm::start(vec![
+        Reply::Text("noted p4q".to_string()),
+        Reply::Text("recalled".to_string()),
+    ]);
+    write_fake_config(&config, &fake, &sandbox.root.join("route"));
+    add_tool_bin_dirs(&config, &[]);
+    let before = tree(&config);
+
+    let first = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "remember m2n" }])),
+        &[],
+    );
+    assert_eq!(text(&first.stdout), "answered\n", "{}", describe(&first));
+    let second = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "what did I say?" }])),
+        &[],
+    );
+
+    assert_eq!(text(&second.stdout), "answered\n", "{}", describe(&second));
+    let outcome = outcome(&sandbox.root.join("work"), &second);
+    assert_eq!(outcome["content"], "recalled", "{outcome}");
+    let body = &fake.bodies()[1];
+    assert!(body.contains("remember m2n"), "{body}");
+    assert!(body.contains("noted p4q"), "{body}");
+    let saved = state.join("sessions").join(format!("{SESSION}.yaml"));
+    assert!(saved.is_file(), "{}", describe(&second));
+    assert_tree_unchanged(&config, &before, &second);
+}
+
+const OWNER_SESSION: &str = "model: fake:fake-model\n\
+    messages:\n\
+    - role: user\n\
+    \x20 content: owner secret s9x\n\
+    - role: assistant\n\
+    \x20 content: owner reply o3w\n";
+
+/// The owner holds a session and an agent session under the plan's session name, and the
+/// launch stage inherits a sessions dir override naming the owner's sessions dir.
+#[test]
+fn worker_run_launch_never_loads_the_owners_sessions_or_agent_sessions() {
+    let sandbox = Sandbox::new("launch-owner-sessions");
+    let config = sandbox.dirs().config;
+    let state = sandbox.root.join("state");
+    fs::create_dir_all(&state).unwrap();
+    let fake = FakeLlm::start(vec![
+        Reply::Text("fresh f2g".to_string()),
+        Reply::Text("fresh h7j".to_string()),
+    ]);
+    write_fake_config(&config, &fake, &sandbox.root.join("route"));
+    write_agent(&sandbox);
+    let owner_sessions = config.join("sessions");
+    let owner_agent_sessions = config.join("agents").join("probe").join("sessions");
+    for dir in [&owner_sessions, &owner_agent_sessions] {
+        fs::create_dir_all(dir).unwrap();
+        fs::write(dir.join(format!("{SESSION}.yaml")), OWNER_SESSION).unwrap();
+    }
+    add_tool_bin_dirs(&config, &["probe"]);
+    let before = tree(&config);
+    let stray = [("COYOTE_SESSIONS_DIR", owner_sessions.to_str().unwrap())];
+
+    let plain = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([{ "kind": "prompt", "text": "plain p1" }])),
+        &stray,
+    );
+    assert_eq!(text(&plain.stdout), "answered\n", "{}", describe(&plain));
+    let agent = launch_local(
+        &sandbox,
+        &state,
+        &plan(json!([
+            { "kind": "command", "verb": "agent", "args": ["probe"] },
+            { "kind": "prompt", "text": "agent a1" },
+        ])),
+        &stray,
+    );
+
+    assert_eq!(text(&agent.stdout), "answered\n", "{}", describe(&agent));
+    let bodies = fake.bodies();
+    assert_eq!(bodies.len(), 2, "{}", describe(&agent));
+    assert!(
+        bodies[1].contains("Do what the user asks."),
+        "{}",
+        bodies[1]
+    );
+    for body in &bodies {
+        assert!(!body.contains("s9x") && !body.contains("o3w"), "{body}");
+    }
+    for saved in [
+        state.join("sessions"),
+        state.join("agents").join("probe").join("sessions"),
+    ] {
+        let saved = saved.join(format!("{SESSION}.yaml"));
+        assert!(saved.is_file(), "{}: {}", saved.display(), describe(&agent));
+    }
+    assert_tree_unchanged(&config, &before, &agent);
 }
 
 #[test]

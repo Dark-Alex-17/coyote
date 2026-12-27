@@ -93,8 +93,8 @@ impl WorkSessionKey {
         mesh_cache_dir(cache_dir).join("work-state").join(&self.0)
     }
 
-    /// How a run of this session is isolated: in its box, or on the host with its state
-    /// dir as the run's config and cache dir.
+    /// How a run of this session is isolated: in its box, or on the host reading the
+    /// owner's config, with its state dir as the run's cache dir and sessions home.
     pub(crate) fn isolation(&self, kind: IsolationKind, cache_dir: &Path) -> Isolation {
         match kind {
             IsolationKind::Box => Isolation::Box(self.box_name()),
