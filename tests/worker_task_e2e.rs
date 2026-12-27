@@ -141,6 +141,14 @@ impl Drop for Node {
                 break;
             }
         }
+        if self.root.exists() {
+            let message = format!("the node left {} behind", self.root.display());
+            if thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 

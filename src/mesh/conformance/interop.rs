@@ -2414,6 +2414,7 @@ struct WorkerProcess {
     lines: Receiver<String>,
     seen: Vec<String>,
     tmp: TempDir,
+    runs_daemon_stopped: bool,
 }
 
 impl WorkerProcess {
@@ -2534,6 +2535,7 @@ impl WorkerProcess {
             lines,
             seen: Vec::new(),
             tmp,
+            runs_daemon_stopped: false,
         }
     }
 
@@ -2609,7 +2611,12 @@ impl WorkerProcess {
         status
     }
 
-    fn stop_runs_daemon(&self) {
+    /// Stops the runs daemon at most once, so a later call cannot signal a pid the
+    /// system has since handed to another process.
+    fn stop_runs_daemon(&mut self) {
+        if self.runs_daemon_stopped {
+            return;
+        }
         let info = self.tmp.path.join("cache").join("runs").join("daemon.json");
         let Some(pid) = fs::read_to_string(info)
             .ok()
@@ -2619,17 +2626,21 @@ impl WorkerProcess {
         else {
             return;
         };
+        self.runs_daemon_stopped = true;
         signal(pid, "-TERM");
         let deadline = Instant::now() + WORKER_EXIT_GRACE;
         while signal(pid, "-0") && Instant::now() < deadline {
             thread::sleep(POLL);
         }
-        signal(pid, "-KILL");
+        if signal(pid, "-0") {
+            signal(pid, "-KILL");
+        }
     }
 }
 
 /// Kills a worker a failed assertion left running, and its runs daemon, before the dir
-/// they write to goes.
+/// they write to goes. A root that outlives its removal fails the test, unless the test
+/// is already failing.
 impl Drop for WorkerProcess {
     fn drop(&mut self) {
         if matches!(self.child.try_wait(), Ok(None)) {
@@ -2637,6 +2648,22 @@ impl Drop for WorkerProcess {
             let _ = self.child.wait();
         }
         self.stop_runs_daemon();
+        let deadline = Instant::now() + WORKER_EXIT_GRACE;
+        loop {
+            let _ = fs::remove_dir_all(&self.tmp.path);
+            thread::sleep(POLL);
+            if !self.tmp.path.exists() || Instant::now() >= deadline {
+                break;
+            }
+        }
+        if self.tmp.path.exists() {
+            let message = format!("the worker left {} behind", self.tmp.path.display());
+            if thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
