@@ -177,10 +177,14 @@ fn absolute_dirs(paths: MeshPaths, worker: &WorkerConfig) -> Result<(MeshPaths, 
 /// The worker runs in `work_root`, so nothing it resolves against its cwd lands
 /// anywhere else.
 fn enter_work_root(work_root: &Path) -> Result<()> {
-    create_private_dir_all(work_root)
-        .with_context(|| format!("Failed to create the work root '{}'", work_root.display()))?;
+    create_work_root(work_root)?;
     std::env::set_current_dir(work_root)
         .with_context(|| format!("Failed to enter the work root '{}'", work_root.display()))
+}
+
+fn create_work_root(work_root: &Path) -> Result<()> {
+    create_private_dir_all(work_root)
+        .with_context(|| format!("Failed to create the work root '{}'", work_root.display()))
 }
 
 fn queue_refusal(unreadable: QueueUnreadable) -> anyhow::Error {
@@ -416,6 +420,22 @@ mod tests {
 
     async fn idle_scheduler(stop: oneshot::Receiver<()>) {
         let _ = stop.await;
+    }
+
+    #[test]
+    fn a_missing_nested_work_root_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("worker-work-root");
+        let parent = tmp.path.join("mesh");
+        let work_root = parent.join("work");
+
+        create_work_root(&work_root).unwrap();
+
+        assert!(work_root.is_dir());
+        for dir in [&work_root, &parent] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
+        }
     }
 
     #[test]
