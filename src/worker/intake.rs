@@ -808,6 +808,13 @@ mod tests {
     }
 
     #[test]
+    fn the_scheduler_is_given_the_sessions_lock_intake_takes() {
+        let shared = crate::worker::SessionsLock::default();
+        let intake = shared.intake(intake(&fixture()));
+        assert!(Arc::ptr_eq(&intake.sessions, &shared.scheduler()));
+    }
+
+    #[test]
     fn a_requester_without_a_work_grant_is_refused_and_opens_no_session() {
         let fixture = fixture();
         let task = fixture.task(&fixture.stranger, TASK, json!({"profile": HOST_PROFILE}));

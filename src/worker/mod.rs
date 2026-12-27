@@ -12,7 +12,7 @@ mod replies;
 mod runs_bridge;
 mod scheduler;
 
-use self::boxes::Boxes;
+use self::boxes::{BoxRuntime, Boxes};
 use self::intake::WorkIntake;
 use self::notices::TaskReports;
 use self::runs_bridge::RunsPaths;
@@ -76,7 +76,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     enter_work_root(&work_root)?;
     let queue = WorkQueue::open(&cache_dir).map_err(queue_refusal)?;
     let boxes = Arc::new(Boxes::default());
-    let sessions_lock = Arc::new(Mutex::new(()));
+    let sessions_lock = SessionsLock::default();
     ctx.app.mesh.offer_work(Arc::new(profiles.clone()));
     let slot = &ctx.app.mesh;
     let reports = TaskReports::worker(slot);
@@ -87,18 +87,15 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         config.function_calling_support,
         paths,
         |runtime| {
-            slot.set_work_inbox(Arc::new(
-                WorkIntake::new(
-                    &worker,
-                    runtime.trust(),
-                    profiles.clone(),
-                    queue,
-                    cache_dir.clone(),
-                    Arc::clone(&boxes),
-                    reports.clone(),
-                )
-                .with_sessions_lock(Arc::clone(&sessions_lock)),
-            ));
+            slot.set_work_inbox(Arc::new(sessions_lock.intake(WorkIntake::new(
+                &worker,
+                runtime.trust(),
+                profiles.clone(),
+                queue,
+                cache_dir.clone(),
+                Arc::clone(&boxes),
+                reports.clone(),
+            ))));
         },
     )
     .await?;
@@ -113,7 +110,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         trust: runtime.trust(),
         profiles,
         boxes,
-        sessions_lock,
+        sessions_lock: sessions_lock.scheduler(),
         replies: Arc::clone(slot) as Arc<dyn ReplySender>,
         inputs: Arc::clone(slot) as Arc<dyn InputFetcher>,
         grants: runtime.serving().grants(),
@@ -152,6 +149,22 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
 /// Runs once before the scheduler's first tick: the place to pick up runs a previous
 /// worker process left in flight.
 fn reattach_on_start() {}
+
+/// The one lock intake and the scheduler take around the sessions index, which has no
+/// lock of its own: an intake opening a session and a grant ending purging the index
+/// would otherwise each save over the other's change.
+#[derive(Default)]
+struct SessionsLock(Arc<Mutex<()>>);
+
+impl SessionsLock {
+    fn intake<R: BoxRuntime>(&self, intake: WorkIntake<R>) -> WorkIntake<R> {
+        intake.with_sessions_lock(Arc::clone(&self.0))
+    }
+
+    fn scheduler(self) -> Arc<Mutex<()>> {
+        self.0
+    }
+}
 
 /// `paths` and the work root made absolute against the launch dir, so every user after
 /// `enter_work_root` moves the cwd sees the same dirs.

@@ -14,13 +14,12 @@ use crate::mesh::request::short;
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
-use crate::mesh::work::isolation::{Isolation, IsolationKind};
 use crate::mesh::work::sessions::WorkSessions;
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState};
 use crate::worker_run::protocol::WorkerTaskId;
 
 use anyhow::{Context, Result};
-use log::{debug, warn};
+use log::{Level, debug, log, warn};
 use rns_transport::hash::AddressHash;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
@@ -69,13 +68,28 @@ pub(crate) enum EndingAction {
     CleanUp { identity: String },
 }
 
+/// A step of ending an identity's work that can fail and is tried again next tick.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Step {
+    Kill,
+    DropTasks,
+    Sessions,
+    WorkDir,
+    RunsGroup,
+}
+
 /// What the scheduler keeps between ticks about grants that ended.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 pub(crate) struct GrantEndings {
     /// Who held a work grant at the last tick; `None` before the first.
     holders: Option<BTreeSet<String>>,
     /// Each identity whose grant ended and whose work is not all gone yet.
     ending: BTreeMap<String, EndingKind>,
+    /// The steps that failed for an ending identity and have not succeeded since, so a
+    /// step failing every tick warns once.
+    failures: BTreeSet<(String, Step)>,
+    /// Whether the trust list was missing at the last tick.
+    trust_list_missing: bool,
 }
 
 impl GrantEndings {
@@ -107,7 +121,11 @@ impl GrantEndings {
             .filter(|identity| !holders.contains(*identity))
             .cloned()
             .collect();
-        self.ending.retain(|identity, _| !holders.contains(identity));
+        self.ending
+            .retain(|identity, _| !holders.contains(identity));
+        let ending = &self.ending;
+        self.failures
+            .retain(|(identity, _)| ending.contains_key(identity));
         for identity in ended {
             let kind = match standing(&identity) {
                 Standing::Known => EndingKind::Revoke,
@@ -153,6 +171,34 @@ impl GrantEndings {
 
     fn cleaned_up(&mut self, identity: &str) {
         self.ending.remove(identity);
+        self.failures.retain(|(failed, _)| failed != identity);
+    }
+
+    /// True while the identity's tasks are to be dropped unanswered, so no reply goes
+    /// out for one of them even when the purge is held up.
+    pub(crate) fn is_purging(&self, identity: &str) -> bool {
+        self.ending.get(&identity.to_ascii_lowercase()) == Some(&EndingKind::Purge)
+    }
+
+    /// The level to log a failed step at: warn the first time, debug while it keeps
+    /// failing.
+    fn note_failure(&mut self, identity: &str, step: Step) -> Level {
+        if self.failures.insert((identity.to_string(), step)) {
+            Level::Warn
+        } else {
+            Level::Debug
+        }
+    }
+
+    fn step_ok(&mut self, identity: &str, step: Step) {
+        self.failures.remove(&(identity.to_string(), step));
+    }
+
+    /// True only on the first tick the trust list is found missing.
+    fn trust_list_gone(&mut self, on_disk: bool) -> bool {
+        let first = !on_disk && !self.trust_list_missing;
+        self.trust_list_missing = !on_disk;
+        first
     }
 }
 
@@ -160,22 +206,39 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     /// Runs before the tick reads the queue for `plan`, so a cancelled task's run is
     /// stopped in the same tick and the reply sweep never sees a purged task. The trust
     /// list is re-read when another process wrote it; one that no longer parses keeps
-    /// the list loaded last, so a broken file never reads as every grant gone.
+    /// the list loaded last, so a broken file never reads as every grant gone. A missing
+    /// file loads as an empty list, so while it is missing nothing is decided and the
+    /// holders stay as they were, for the next good read to see what really went.
     pub(super) async fn end_removed_grants(&mut self, runs: &RunsSnapshot, now: u64) -> Result<()> {
         let trust = Arc::clone(&self.setup.trust);
         // Snapshot first: every task in it was admitted under a grant check made before
         // the holders are read, so a grant given in between never reads as removed.
         let snapshot = self.queue.snapshot()?;
+        let was_on_disk = trust.list_loaded_from_disk();
         let holders = trust
             .work_grants()
             .into_iter()
             .map(|held| held.identity)
             .collect();
-        let actions = self.grant_endings.decide(
+        let mut endings = self.grant_endings.clone();
+        let actions = endings.decide(
             holders,
             |identity| Standing::of(&trust, identity),
             snapshot.records(),
         );
+        // Checked on both sides of every read the decision made, so a file that went
+        // missing in between is never taken for one that lists nobody.
+        let on_disk = was_on_disk && trust.list_loaded_from_disk();
+        if self.grant_endings.trust_list_gone(on_disk) {
+            warn!(
+                "Work grants are not checked while the mesh trust list is missing; no work is ended"
+            );
+        }
+        if !on_disk {
+            return Ok(());
+        }
+        endings.trust_list_missing = false;
+        self.grant_endings = endings;
         for action in actions {
             match action {
                 EndingAction::Cancel { task } => self.cancel_ungranted(&task, now),
@@ -200,7 +263,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             .transition(task, TaskEvent::Cancel { deadline }, now)
         {
             Ok(()) => debug!("Work task {task} is cancelled: its requester's grant is gone"),
-            Err(err) => warn!("Work task {task} could not be cancelled after its grant went: {err}"),
+            Err(err) => {
+                warn!("Work task {task} could not be cancelled after its grant went: {err}")
+            }
         }
     }
 
@@ -224,21 +289,35 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 .runs
                 .iter()
                 .any(|held| held.id == RunId(run) && !held.status.is_finished());
-            if live && !self.kill(RunId(run)).await {
-                return;
+            if live {
+                let killed = bounded(
+                    "kill the run",
+                    runs_bridge::kill(&self.setup.runs, RunId(run)),
+                )
+                .await;
+                if let Err(err) = killed {
+                    log!(
+                        self.grant_endings.note_failure(identity, Step::Kill),
+                        "Work run {run} could not be killed: {err:#}"
+                    );
+                    return;
+                }
             }
             self.stop_box_of(record).await;
         }
+        self.grant_endings.step_ok(identity, Step::Kill);
         let purged = match self.queue.purge_requester(identity, now) {
             Ok(purged) => purged,
             Err(err) => {
-                warn!(
+                log!(
+                    self.grant_endings.note_failure(identity, Step::DropTasks),
                     "Work tasks of {} could not be dropped after its grant went: {err}",
                     short(identity)
                 );
                 return;
             }
         };
+        self.grant_endings.step_ok(identity, Step::DropTasks);
         for record in &purged {
             self.stopping.remove(&record.id);
             self.answers.remove(&record.id);
@@ -257,7 +336,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     /// True once the identity's sessions, work dir and runs group are all gone. The work
     /// dir goes only after the boxes that mount it.
-    async fn clean_up(&self, identity: &str, runs: &RunsSnapshot) -> bool {
+    async fn clean_up(&mut self, identity: &str, runs: &RunsSnapshot) -> bool {
         let Some(hash) = parse_hash(identity) else {
             warn!(
                 "Work requester {} is not an identity hash, so nothing of it is removed",
@@ -266,22 +345,26 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             return true;
         };
         if let Err(err) = self.remove_sessions(hash).await {
-            warn!(
+            log!(
+                self.grant_endings.note_failure(identity, Step::Sessions),
                 "Work sessions of {} could not be removed: {}",
                 short(identity),
                 redact_hashes(&format!("{err:#}"))
             );
             return false;
         }
+        self.grant_endings.step_ok(identity, Step::Sessions);
         if let Err(err) = WorkArea::remove_identity_dir(&self.setup.work_root, &hash) {
-            warn!(
+            log!(
+                self.grant_endings.note_failure(identity, Step::WorkDir),
                 "Work dir of {} could not be removed: {}",
                 short(identity),
                 redact_hashes(&format!("{err:#}"))
             );
             return false;
         }
-        self.remove_group(&hash, runs).await
+        self.grant_endings.step_ok(identity, Step::WorkDir);
+        self.remove_group(identity, &hash, runs).await
     }
 
     async fn remove_sessions(&self, identity: AddressHash) -> Result<()> {
@@ -303,9 +386,14 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     /// Asks the runs queue only once the tick's snapshot shows the group empty, so a
     /// group kept by runs nobody cleared costs nothing each tick.
-    async fn remove_group(&self, identity: &AddressHash, runs: &RunsSnapshot) -> bool {
-        let group = runs_bridge::requester_group(identity);
-        if runs_bridge::group_limit_in(runs, identity).is_none() {
+    async fn remove_group(
+        &mut self,
+        identity: &str,
+        hash: &AddressHash,
+        runs: &RunsSnapshot,
+    ) -> bool {
+        let group = runs_bridge::requester_group(hash);
+        if runs_bridge::group_limit_in(runs, hash).is_none() {
             return true;
         }
         if runs.runs.iter().any(|run| run.group == group) {
@@ -313,13 +401,19 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
         let removed = bounded(
             "remove the requester's runs group",
-            runs_bridge::remove_group_if_empty(&self.setup.runs, identity),
+            runs_bridge::remove_group_if_empty(&self.setup.runs, hash),
         )
         .await;
         match removed {
-            Ok(removed) => removed,
+            Ok(removed) => {
+                self.grant_endings.step_ok(identity, Step::RunsGroup);
+                removed
+            }
             Err(err) => {
-                warn!("Work runs group {group} could not be removed: {err:#}");
+                log!(
+                    self.grant_endings.note_failure(identity, Step::RunsGroup),
+                    "Work runs group {group} could not be removed: {err:#}"
+                );
                 false
             }
         }
@@ -345,12 +439,8 @@ fn remove_sessions_of<R: BoxRuntime>(
     if gone.is_empty() {
         return Ok(());
     }
-    // A host session has no box to remove.
-    for evicted in gone
-        .iter()
-        .filter(|evicted| evicted.isolation == IsolationKind::Box)
-    {
-        boxes.remove(&Isolation::Box(evicted.box_name.clone()))?;
+    for evicted in &gone {
+        boxes.remove(&evicted.isolation_in(cache_dir))?;
     }
     let _sessions = lock.lock().unwrap_or_else(PoisonError::into_inner);
     let mut sessions = WorkSessions::load(cache_dir, ttl)?;
@@ -424,7 +514,10 @@ mod tests {
     }
 
     fn set(identities: &[&str]) -> BTreeSet<String> {
-        identities.iter().map(|identity| identity.to_string()).collect()
+        identities
+            .iter()
+            .map(|identity| identity.to_string())
+            .collect()
     }
 
     fn cancels(ids: &[&str]) -> Vec<EndingAction> {
@@ -529,7 +622,7 @@ mod tests {
         for case in cases {
             let mut endings = GrantEndings {
                 holders: case.prev.map(set),
-                ending: BTreeMap::new(),
+                ..GrantEndings::default()
             };
             let actions = endings.decide(set(case.now), |_| case.standing, &case.records);
             assert_eq!(actions, case.expected, "{}", case.name);
@@ -547,7 +640,11 @@ mod tests {
             endings.decide(set(&[]), known, &records),
             cancels(&OPEN_CANCELLED)
         );
-        let owed = vec![record(ALICE, "t-owed", vec![TaskEvent::Cancel { deadline: 1 }])];
+        let owed = vec![record(
+            ALICE,
+            "t-owed",
+            vec![TaskEvent::Cancel { deadline: 1 }],
+        )];
         assert_eq!(endings.decide(set(&[]), known, &owed), vec![]);
         assert_eq!(
             endings.decide(set(&[]), |_| Standing::Blocked, &owed),
@@ -562,5 +659,58 @@ mod tests {
         endings.decide(set(&[ALICE]), known, &records);
         endings.decide(set(&[]), known, &[]);
         assert_eq!(endings.decide(set(&[ALICE]), known, &records), vec![]);
+    }
+
+    #[test]
+    fn a_failing_step_warns_once_until_it_succeeds_or_the_ending_ends() {
+        let mut endings = GrantEndings::default();
+        endings.decide(set(&[ALICE, BOB]), |_| Standing::Known, &[]);
+        endings.decide(set(&[]), |_| Standing::Known, &[]);
+
+        assert_eq!(endings.note_failure(ALICE, Step::Kill), Level::Warn);
+        assert_eq!(endings.note_failure(ALICE, Step::Kill), Level::Debug);
+        assert_eq!(endings.note_failure(ALICE, Step::WorkDir), Level::Warn);
+        assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Warn);
+        endings.step_ok(ALICE, Step::Kill);
+        assert_eq!(endings.note_failure(ALICE, Step::Kill), Level::Warn);
+
+        endings.cleaned_up(ALICE);
+        assert_eq!(endings.note_failure(ALICE, Step::WorkDir), Level::Warn);
+        assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Debug);
+        endings.decide(set(&[BOB]), |_| Standing::Known, &[]);
+        assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Warn);
+    }
+
+    #[test]
+    fn only_a_purge_holds_back_replies() {
+        let mut endings = GrantEndings::default();
+        endings.decide(set(&[ALICE, BOB]), |_| Standing::Known, &[]);
+        endings.decide(
+            set(&[]),
+            |identity| {
+                if identity == ALICE {
+                    Standing::Blocked
+                } else {
+                    Standing::Known
+                }
+            },
+            &[],
+        );
+
+        assert!(endings.is_purging(ALICE));
+        assert!(endings.is_purging(&ALICE.to_ascii_uppercase()));
+        assert!(!endings.is_purging(BOB));
+        endings.decide(set(&[ALICE]), |_| Standing::Known, &[]);
+        assert!(!endings.is_purging(ALICE));
+    }
+
+    #[test]
+    fn a_missing_trust_list_is_warned_about_once_each_time_it_goes() {
+        let mut endings = GrantEndings::default();
+        assert!(!endings.trust_list_gone(true));
+        assert!(endings.trust_list_gone(false));
+        assert!(!endings.trust_list_gone(false));
+        assert!(!endings.trust_list_gone(true));
+        assert!(endings.trust_list_gone(false));
     }
 }

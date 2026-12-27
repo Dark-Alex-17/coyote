@@ -1148,6 +1148,13 @@ impl TrustStore {
             .contains_key(&identity_hash.to_ascii_lowercase())
     }
 
+    /// Whether the list loaded last was read from a `trust.yaml` present on disk. A
+    /// missing file loads as an empty list, which a caller acting on grants that went
+    /// must not read as every grant taken back.
+    pub(crate) fn list_loaded_from_disk(&self) -> bool {
+        self.loaded().last_text.is_some()
+    }
+
     /// Every identity and destination record, disk first then session, each section in key
     /// order. A denied destination is still listed, flagged, so the user can see what a
     /// refusal is holding back; a deny with no record of its own is listed too, so the
@@ -7571,6 +7578,22 @@ mod tests {
             verdict(Decision::Refuse, Rule::DefaultClosed)
         );
         assert_eq!(warnings(), 1);
+    }
+
+    #[test]
+    fn a_list_reads_as_loaded_from_disk_only_while_its_file_is_there() {
+        let fx = Fixture::new("trust-loaded-from-disk");
+        let (other, _, _) = second_process(&fx);
+        assert!(!other.list_loaded_from_disk(), "no file was ever written");
+        fx.trust_identity(&fake_hash(0x11), t_epoch(3_000));
+        assert!(other.list_loaded_from_disk());
+        let bytes = fx.file_bytes().unwrap();
+
+        fs::remove_file(fx.store.path()).unwrap();
+        assert!(!other.list_loaded_from_disk());
+
+        fs::write(fx.store.path(), &bytes).unwrap();
+        assert!(other.list_loaded_from_disk());
     }
 
     #[test]

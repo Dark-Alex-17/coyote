@@ -8,7 +8,7 @@ use crate::mesh::schema::Remedy;
 use crate::mesh::trust::parse_hash;
 use crate::mesh::work::constants::WORK_SESSION_MAX_PER_IDENTITY;
 use crate::mesh::work::fields::SessionFlag;
-use crate::mesh::work::isolation::{IsolationKind, WorkSessionKey, WorkerBoxName};
+use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey, WorkerBoxName};
 use crate::mesh::work::store::{VersionedDoc, WORK_STORE_VERSION};
 
 use anyhow::{Result, anyhow, bail};
@@ -84,6 +84,13 @@ impl From<RecordedIsolation> for IsolationKind {
 pub(crate) struct Evicted {
     pub box_name: WorkerBoxName,
     pub isolation: IsolationKind,
+    pub key: WorkSessionKey,
+}
+
+impl Evicted {
+    pub(crate) fn isolation_in(&self, cache_dir: &Path) -> Isolation {
+        self.key.isolation(self.isolation, cache_dir)
+    }
 }
 
 /// The session a task runs in, whether it was resumed for the `accepted` reply, and the
@@ -115,6 +122,7 @@ impl Session {
         Evicted {
             box_name: self.key.box_name(),
             isolation: self.isolation,
+            key: self.key.clone(),
         }
     }
 
