@@ -1749,6 +1749,7 @@ mod tests {
         sender: Arc<RecordingSender>,
         fetcher: Arc<FakeFetcher>,
         grants: Arc<GrantStore>,
+        sessions_lock: Arc<Mutex<()>>,
     }
 
     impl Driver {
@@ -1767,6 +1768,7 @@ mod tests {
                 boxes: Arc::new(Boxes::with_runtime(Fake::default())),
                 sender: Arc::default(),
                 fetcher: Arc::default(),
+                sessions_lock: Arc::default(),
             }
         }
 
@@ -1783,7 +1785,7 @@ mod tests {
                 trust: Arc::clone(&self.fixture.trust),
                 profiles: self.fixture.profiles(),
                 boxes: Arc::clone(&self.boxes),
-                sessions_lock: Arc::default(),
+                sessions_lock: Arc::clone(&self.sessions_lock),
                 replies: Arc::clone(&self.sender) as Arc<dyn ReplySender>,
                 inputs: Arc::clone(&self.fetcher) as Arc<dyn InputFetcher>,
                 grants: Arc::clone(&self.grants),
@@ -2375,7 +2377,11 @@ mod tests {
         assert!(driver.runs().await.runs.is_empty());
         assert_eq!(
             driver.replies(),
-            [closing("t1", TerminalOutcome::from(FailureReason::Cancelled), "")]
+            [closing(
+                "t1",
+                TerminalOutcome::from(FailureReason::Cancelled),
+                ""
+            )]
         );
         assert!(is_tombstone(&record));
         let placement = driver.placement(&scheduler, &record);
@@ -2807,8 +2813,7 @@ mod tests {
      {
         for removal in [GrantRemoval::Revoke, GrantRemoval::Untrust] {
             let driver = Driver::new("scheduler-grant-revoked").await;
-            let (mut scheduler, running, session) =
-                queued_and_running_then(&driver, removal).await;
+            let (mut scheduler, running, session) = queued_and_running_then(&driver, removal).await;
 
             scheduler.tick(WORK_NOW + 1).await.unwrap();
 
@@ -2854,8 +2859,7 @@ mod tests {
      {
         for removal in [GrantRemoval::Block, GrantRemoval::Forget] {
             let driver = Driver::new("scheduler-grant-purged").await;
-            let (mut scheduler, running, session) =
-                queued_and_running_then(&driver, removal).await;
+            let (mut scheduler, running, session) = queued_and_running_then(&driver, removal).await;
 
             scheduler.tick(WORK_NOW + 1).await.unwrap();
 
@@ -2870,10 +2874,7 @@ mod tests {
             scheduler.tick(WORK_NOW + 2).await.unwrap();
             scheduler.tick(WORK_NOW + 3).await.unwrap();
 
-            assert!(
-                driver.sender.sent.lock().unwrap().is_empty(),
-                "{removal:?}"
-            );
+            assert!(driver.sender.sent.lock().unwrap().is_empty(), "{removal:?}");
             assert!(!session.parent().unwrap().exists(), "{removal:?}");
             let identity = driver.identity(&driver.fixture.requester);
             assert!(
@@ -3058,6 +3059,8 @@ mod tests {
             )
             .unwrap();
         *driver.boxes.runtime().fail_remove.lock().unwrap() = true;
+        *driver.boxes.runtime().lock_probed_on_remove.lock().unwrap() =
+            Some(Arc::clone(&driver.sessions_lock));
 
         scheduler.tick(WORK_NOW).await.unwrap();
         assert_eq!(driver.fixture.held_count(), 0);
@@ -3065,7 +3068,11 @@ mod tests {
         assert!(driver.calls().is_empty());
         scheduler.tick(WORK_NOW + 1).await.unwrap();
         assert_eq!(driver.calls(), [Call::Remove(boxed.as_str().to_string())]);
-        assert_eq!(indexed().len(), 3, "a box that is not removed stays indexed");
+        assert_eq!(
+            indexed().len(),
+            3,
+            "a box that is not removed stays indexed"
+        );
         assert!(session.exists());
 
         scheduler.tick(WORK_NOW + 2).await.unwrap();
@@ -3078,6 +3085,75 @@ mod tests {
             None
         );
         assert!(driver.sender.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            *driver.boxes.runtime().lock_free_on_remove.lock().unwrap(),
+            [true, true],
+            "a box is removed with the sessions lock free"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_clean_up_held_up_by_its_runs_group_does_not_redo_the_sessions_or_the_work_dir() {
+        let driver = Driver::new("scheduler-grant-cleanup-held").await;
+        let mut scheduler = driver.scheduler();
+        let identity = driver.identity(&driver.fixture.requester);
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t9",
+            &identity,
+            &driver.fixture.tmp.path,
+            "true",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Success).await;
+        let cache_dir = driver.fixture.cache_dir();
+        let work_dir =
+            WorkArea::identity_dir(&driver.fixture.config().work_root_in(&cache_dir), &identity);
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let leave_work = |thread: &str| {
+            let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+            let session =
+                sessions.resume_or_fresh(&identity, &destination, thread, IsolationKind::Box, at);
+            sessions.save().unwrap();
+            fs::create_dir_all(work_dir.join(session.key.as_str())).unwrap();
+            session.key.box_name().as_str().to_string()
+        };
+        let first = leave_work("th-a");
+        scheduler.tick(WORK_NOW).await.unwrap();
+        driver
+            .fixture
+            .other_process_trust()
+            .forget_identity(
+                &driver.fixture.live_mesh(),
+                &driver.fixture.requester.identity,
+                false,
+            )
+            .unwrap();
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        assert_eq!(driver.calls(), [Call::Remove(first)]);
+        assert!(!work_dir.exists());
+        let second = leave_work("th-b");
+
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+
+        assert!(driver.calls().is_empty());
+        assert_eq!(
+            WorkSessions::load(&cache_dir, ttl)
+                .unwrap()
+                .purge_identity(&identity)
+                .into_iter()
+                .map(|evicted| evicted.box_name.as_str().to_string())
+                .collect::<Vec<_>>(),
+            [second]
+        );
+        assert!(work_dir.exists());
+        assert!(runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some());
     }
 
     #[tokio::test]

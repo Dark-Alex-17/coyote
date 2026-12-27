@@ -156,15 +156,23 @@ impl WorkArea {
     /// a link in its place is removed itself. A directory already gone is no error.
     pub(crate) fn remove_identity_dir(work_root: &Path, identity: &AddressHash) -> Result<()> {
         let dir = Self::identity_dir(work_root, identity);
+        // A run can fill its session past the walk's bounds, which would keep the dir
+        // forever. std's `remove_dir_all` takes the rest without following a link either,
+        // and is given only an entry that is still a real directory.
         #[cfg(unix)]
-        let removed = dir_fd::open_dir(work_root).and_then(|root| {
-            dir_fd::remove_entry_at(
-                root.as_fd(),
-                &identity.to_hex_string(),
-                IDENTITY_TREE_MAX_DEPTH,
-                WALK_MAX_ENTRIES,
-            )
-        });
+        let removed = dir_fd::open_dir(work_root)
+            .and_then(|root| {
+                dir_fd::remove_entry_at(
+                    root.as_fd(),
+                    &identity.to_hex_string(),
+                    IDENTITY_TREE_MAX_DEPTH,
+                    WALK_MAX_ENTRIES,
+                )
+            })
+            .or_else(|err| match fs::symlink_metadata(&dir) {
+                Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&dir),
+                _ => Err(err),
+            });
         #[cfg(not(unix))]
         let removed = match fs::symlink_metadata(&dir) {
             Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&dir),
@@ -510,7 +518,10 @@ mod tests {
         let identity = tmp.path.join("mesh").join("work").join(IDENTITY);
         let session = identity.join(key.as_str());
         assert_eq!(
-            WorkArea::identity_dir(&tmp.path.join("mesh").join("work"), &parse_hash(IDENTITY).unwrap()),
+            WorkArea::identity_dir(
+                &tmp.path.join("mesh").join("work"),
+                &parse_hash(IDENTITY).unwrap()
+            ),
             identity
         );
         assert_eq!(area.session_dir(), session);
@@ -708,6 +719,22 @@ mod tests {
 
         assert!(fs::symlink_metadata(WorkArea::identity_dir(&work_root, &identity)).is_err());
         assert!(outside.join("kept.txt").is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_dir_nested_deeper_than_the_walk_goes_is_still_removed() {
+        let tmp = TempDir::new("work-area-identity-deep");
+        let area = area(&tmp);
+        let work_root = WorkerConfig::default().work_root_in(&tmp.path);
+        let identity = parse_hash(IDENTITY).unwrap();
+        let deep = (0..IDENTITY_TREE_MAX_DEPTH)
+            .fold(area.session_dir().to_path_buf(), |dir, _| dir.join("d"));
+        write(&deep.join("a.txt"), b"a");
+
+        WorkArea::remove_identity_dir(&work_root, &identity).unwrap();
+
+        assert!(fs::symlink_metadata(WorkArea::identity_dir(&work_root, &identity)).is_err());
     }
 
     #[cfg(unix)]

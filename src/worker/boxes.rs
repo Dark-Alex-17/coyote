@@ -191,6 +191,7 @@ pub(crate) mod fake {
     use super::*;
     use crate::worker_run::protocol::PROTOCOL_VERSION;
     use std::collections::VecDeque;
+    use std::sync::Arc;
 
     #[derive(Debug, Clone, PartialEq, Eq)]
     pub(crate) enum Call {
@@ -214,6 +215,10 @@ pub(crate) mod fake {
         pub(crate) fail_stop: Mutex<usize>,
         /// Runs inside the next stop, before it returns.
         pub(crate) on_stop: Mutex<Option<Box<dyn FnOnce() + Send>>>,
+        /// A lock every remove tries to take, recording in `lock_free_on_remove` whether
+        /// it was free.
+        pub(crate) lock_probed_on_remove: Mutex<Option<Arc<Mutex<()>>>>,
+        pub(crate) lock_free_on_remove: Mutex<Vec<bool>>,
     }
 
     impl Fake {
@@ -275,6 +280,10 @@ pub(crate) mod fake {
 
         fn remove(&self, name: &WorkerBoxName) -> Result<()> {
             self.record(Call::Remove(name.as_str().into()));
+            if let Some(lock) = &*self.lock_probed_on_remove.lock().unwrap() {
+                let free = lock.try_lock().is_ok();
+                self.lock_free_on_remove.lock().unwrap().push(free);
+            }
             if std::mem::take(&mut *self.fail_remove.lock().unwrap()) {
                 anyhow::bail!("sbx rm failed");
             }

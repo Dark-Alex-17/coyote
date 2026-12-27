@@ -88,6 +88,9 @@ pub(crate) struct GrantEndings {
     /// The steps that failed for an ending identity and have not succeeded since, so a
     /// step failing every tick warns once.
     failures: BTreeSet<(String, Step)>,
+    /// The clean-up steps already done for an identity with no task left, so a clean-up
+    /// held up by its runs group redoes nothing else each tick.
+    done: BTreeSet<(String, Step)>,
     /// Whether the trust list was missing at the last tick.
     trust_list_missing: bool,
 }
@@ -126,6 +129,10 @@ impl GrantEndings {
         let ending = &self.ending;
         self.failures
             .retain(|(identity, _)| ending.contains_key(identity));
+        // A task held again can come with new sessions and files, so its clean-up
+        // starts over.
+        self.done
+            .retain(|(identity, _)| ending.contains_key(identity) && !held.contains_key(identity));
         for identity in ended {
             let kind = match standing(&identity) {
                 Standing::Known => EndingKind::Revoke,
@@ -172,6 +179,7 @@ impl GrantEndings {
     fn cleaned_up(&mut self, identity: &str) {
         self.ending.remove(identity);
         self.failures.retain(|(failed, _)| failed != identity);
+        self.done.retain(|(done, _)| done != identity);
     }
 
     /// True while the identity's tasks are to be dropped unanswered, so no reply goes
@@ -192,6 +200,15 @@ impl GrantEndings {
 
     fn step_ok(&mut self, identity: &str, step: Step) {
         self.failures.remove(&(identity.to_string(), step));
+    }
+
+    fn step_done(&mut self, identity: &str, step: Step) {
+        self.step_ok(identity, step);
+        self.done.insert((identity.to_string(), step));
+    }
+
+    fn is_done(&self, identity: &str, step: Step) -> bool {
+        self.done.contains(&(identity.to_string(), step))
     }
 
     /// True only on the first tick the trust list is found missing.
@@ -344,26 +361,30 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             );
             return true;
         };
-        if let Err(err) = self.remove_sessions(hash).await {
-            log!(
-                self.grant_endings.note_failure(identity, Step::Sessions),
-                "Work sessions of {} could not be removed: {}",
-                short(identity),
-                redact_hashes(&format!("{err:#}"))
-            );
-            return false;
+        if !self.grant_endings.is_done(identity, Step::Sessions) {
+            if let Err(err) = self.remove_sessions(hash).await {
+                log!(
+                    self.grant_endings.note_failure(identity, Step::Sessions),
+                    "Work sessions of {} could not be removed: {}",
+                    short(identity),
+                    redact_hashes(&format!("{err:#}"))
+                );
+                return false;
+            }
+            self.grant_endings.step_done(identity, Step::Sessions);
         }
-        self.grant_endings.step_ok(identity, Step::Sessions);
-        if let Err(err) = WorkArea::remove_identity_dir(&self.setup.work_root, &hash) {
-            log!(
-                self.grant_endings.note_failure(identity, Step::WorkDir),
-                "Work dir of {} could not be removed: {}",
-                short(identity),
-                redact_hashes(&format!("{err:#}"))
-            );
-            return false;
+        if !self.grant_endings.is_done(identity, Step::WorkDir) {
+            if let Err(err) = self.remove_work_dir(hash).await {
+                log!(
+                    self.grant_endings.note_failure(identity, Step::WorkDir),
+                    "Work dir of {} could not be removed: {}",
+                    short(identity),
+                    redact_hashes(&format!("{err:#}"))
+                );
+                return false;
+            }
+            self.grant_endings.step_done(identity, Step::WorkDir);
         }
-        self.grant_endings.step_ok(identity, Step::WorkDir);
         self.remove_group(identity, &hash, runs).await
     }
 
@@ -384,8 +405,15 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         .context("The work sessions removal did not finish")?
     }
 
+    async fn remove_work_dir(&self, identity: AddressHash) -> Result<()> {
+        let work_root = self.setup.work_root.clone();
+        tokio::task::spawn_blocking(move || WorkArea::remove_identity_dir(&work_root, &identity))
+            .await
+            .context("The work dir removal did not finish")?
+    }
+
     /// Asks the runs queue only once the tick's snapshot shows the group empty, so a
-    /// group kept by runs nobody cleared costs nothing each tick.
+    /// group kept by runs nobody cleared makes no runs queue call each tick.
     async fn remove_group(
         &mut self,
         identity: &str,
@@ -679,6 +707,28 @@ mod tests {
         assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Debug);
         endings.decide(set(&[BOB]), |_| Standing::Known, &[]);
         assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Warn);
+    }
+
+    #[test]
+    fn a_done_clean_up_step_stays_done_until_a_task_is_held_again_or_the_ending_ends() {
+        let mut endings = GrantEndings::default();
+        let known = |_: &str| Standing::Known;
+        endings.decide(set(&[ALICE, BOB]), known, &[]);
+        endings.decide(set(&[]), known, &[]);
+
+        endings.note_failure(ALICE, Step::Sessions);
+        endings.step_done(ALICE, Step::Sessions);
+        endings.step_done(BOB, Step::WorkDir);
+        assert_eq!(endings.note_failure(ALICE, Step::Sessions), Level::Warn);
+        endings.decide(set(&[]), known, &[]);
+        assert!(endings.is_done(ALICE, Step::Sessions));
+        assert!(!endings.is_done(ALICE, Step::WorkDir));
+
+        endings.decide(set(&[]), known, &[record(ALICE, "t1", vec![])]);
+        assert!(!endings.is_done(ALICE, Step::Sessions));
+        assert!(endings.is_done(BOB, Step::WorkDir));
+        endings.cleaned_up(BOB);
+        assert!(!endings.is_done(BOB, Step::WorkDir));
     }
 
     #[test]
