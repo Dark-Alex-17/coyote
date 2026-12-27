@@ -3948,6 +3948,37 @@ mod tests {
 
     #[tokio::test]
     #[serial]
+    async fn after_a_restart_a_run_timeout_stop_wins_over_an_outcome_whose_usage_is_kept() {
+        let driver = Driver::new("scheduler-restart-timeout-outcome").await;
+        let record = advanced(
+            driver.running("t1", HOST_PROFILE, 1),
+            vec![TaskEvent::Cancel {
+                deadline: WORK_NOW + WORK_CANCEL_GRACE_SECS,
+                reason: FailureReason::RunTimeout,
+            }],
+        );
+        driver.seed(vec![record.clone()]);
+        let mut scheduler = driver.scheduler();
+        write_outcome(&driver.session_dir(&scheduler, &record), "t1");
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(
+            driver.replies(),
+            [closing("t1", FailureReason::RunTimeout.into(), "")]
+        );
+        assert_eq!(
+            driver.record("t1").usage(),
+            Some(TaskUsage {
+                tokens: 120,
+                cost_usd: dollars(0.5),
+                at: WORK_NOW + 1,
+            })
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
     async fn after_a_restart_a_task_whose_box_will_not_stop_is_decided_once_it_does() {
         for restartable in [false, true] {
             let driver = Driver::with("scheduler-restart-stop-fails", |worker| {

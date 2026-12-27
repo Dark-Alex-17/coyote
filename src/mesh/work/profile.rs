@@ -217,6 +217,7 @@ pub(crate) struct CompiledProfile {
     run_timeout_secs: Option<u64>,
     /// Globs over the session dir, as `WorkArea::collect_outputs` takes them.
     outputs: Vec<String>,
+    /// Whether restart reconcile runs a task again when its run died without an outcome.
     restartable: bool,
 }
 

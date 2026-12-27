@@ -217,10 +217,11 @@ pub(crate) enum Reconciled {
 }
 
 /// Decides a task left in flight by a previous worker process. A run that is still alive
-/// is watched as before. A run that ended with an outcome is settled from it, and a stop
-/// the task was in still wins. One that ended without an outcome ends the task with its
-/// stop's reason, or runs it again when its profile is `restartable` and it has not
-/// expired, or else ends it interrupted.
+/// is watched as before. A run that ended with an outcome gets `Settle`: the settle path
+/// reads the outcome and applies the stop-wins rule, so a task that was stopping ends with
+/// its stop's reason and keeps the outcome's usage. One that ended without an outcome ends
+/// the task with its stop's reason, or runs it again when its profile is `restartable` and
+/// it has not expired, or else ends it interrupted.
 pub(crate) fn reconcile(
     record: &TaskRecord,
     run: RunObserved,

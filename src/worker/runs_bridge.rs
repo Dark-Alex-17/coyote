@@ -287,7 +287,8 @@ impl WorkerRun {
 }
 
 /// Every run in a `work-` group with its task, read from its worker tag or, for a run
-/// whose meta is gone, from the argv the bridge gave it. A run naming no task is left out.
+/// whose meta is gone or whose tag is malformed, from the argv the bridge gave it. A run
+/// naming no task is left out.
 pub(crate) fn worker_runs(snapshot: &RunsSnapshot) -> Vec<WorkerRun> {
     snapshot
         .runs
@@ -295,7 +296,17 @@ pub(crate) fn worker_runs(snapshot: &RunsSnapshot) -> Vec<WorkerRun> {
         .filter(|run| run.group.starts_with(WORK_GROUP_PREFIX))
         .filter_map(|run| {
             let task = match &run.worker {
-                Some(tag) => WorkerTaskId::parse(&tag.task).ok(),
+                Some(tag) => match WorkerTaskId::parse(&tag.task) {
+                    Ok(task) => Some(task),
+                    Err(_) => {
+                        // The tag's text came from a peer, so only the run id is logged.
+                        let id = run.id;
+                        warn!(
+                            "Run {id} has a malformed worker tag, its task is read from its argv"
+                        );
+                        argv_task(run)
+                    }
+                },
                 None => argv_task(run),
             }?;
             Some(WorkerRun {
@@ -955,6 +966,110 @@ mod tests {
         };
 
         assert!(observe(&paths, &prev, &next).is_empty());
+    }
+
+    fn bridge_argv(root: &Path) -> Vec<String> {
+        spec(root)
+            .submit_request(worker_env(&dirs(root), &[]).unwrap())
+            .unwrap()
+            .argv
+    }
+
+    fn tag(task: &str) -> Option<WorkerRunTag> {
+        Some(WorkerRunTag {
+            task: task.to_string(),
+            requester_label: PEER_LABEL.to_string(),
+        })
+    }
+
+    fn tasks_of(runs: &[WorkerRun]) -> Vec<(u64, String)> {
+        runs.iter()
+            .map(|run| (run.run.0, run.task.as_str().to_string()))
+            .collect()
+    }
+
+    #[test]
+    fn worker_runs_are_observed_from_their_status() {
+        let statuses = [
+            (RunStatus::Killed, RunObserved::Killed),
+            (RunStatus::Success, RunObserved::Finished),
+            (RunStatus::Failed, RunObserved::Finished),
+            (RunStatus::Running, RunObserved::Alive),
+            (RunStatus::Queued, RunObserved::Alive),
+        ];
+        let snapshot = RunsSnapshot {
+            groups: Vec::new(),
+            runs: (1..)
+                .zip(statuses)
+                .map(|(id, (status, _))| {
+                    let mut run = record(id, "work-01234567", status);
+                    run.worker = tag(TASK);
+                    run
+                })
+                .collect(),
+        };
+
+        let observed: Vec<RunObserved> = worker_runs(&snapshot)
+            .iter()
+            .map(WorkerRun::observed)
+            .collect();
+
+        assert_eq!(observed, statuses.map(|(_, observed)| observed).to_vec());
+    }
+
+    #[test]
+    fn a_worker_run_takes_its_task_from_its_tag_or_else_its_argv() {
+        let root = TempDir::new("worker-bridge-worker-runs");
+        let argv = bridge_argv(&root.path);
+        let cases = [
+            (1, "work-01234567", tag(TASK), Vec::new()),
+            (2, "work-01234567", None, argv.clone()),
+            (3, "work-01234567", tag("../bad task"), argv.clone()),
+            (4, "work-01234567", tag("../bad task"), Vec::new()),
+            (5, "work-01234567", None, vec!["echo".to_string()]),
+            (6, "default", tag(TASK), argv),
+        ];
+        let snapshot = RunsSnapshot {
+            groups: Vec::new(),
+            runs: cases
+                .into_iter()
+                .map(|(id, group, worker, argv)| {
+                    let mut run = record(id, group, RunStatus::Running);
+                    run.worker = worker;
+                    run.argv = argv;
+                    run
+                })
+                .collect(),
+        };
+
+        let runs = worker_runs(&snapshot);
+
+        assert_eq!(
+            tasks_of(&runs),
+            [1, 2, 3].map(|id| (id, TASK.to_string())).to_vec()
+        );
+        assert!(runs.iter().all(|run| run.group == "work-01234567"));
+    }
+
+    /// Reconcile looks a task's run up by run id and task id, so a run tagged for
+    /// another task is the task's run gone missing.
+    #[test]
+    fn a_run_tagged_for_another_task_is_missing_for_this_one() {
+        let mut run = record(1, "work-01234567", RunStatus::Running);
+        run.worker = tag("task-2");
+        let snapshot = RunsSnapshot {
+            groups: Vec::new(),
+            runs: vec![run],
+        };
+
+        let runs = worker_runs(&snapshot);
+        let observed = runs
+            .iter()
+            .find(|worker| worker.run == RunId(1) && worker.task.as_str() == TASK)
+            .map_or(RunObserved::Missing, WorkerRun::observed);
+
+        assert_eq!(tasks_of(&runs), vec![(1, "task-2".to_string())]);
+        assert_eq!(observed, RunObserved::Missing);
     }
 
     #[test]
