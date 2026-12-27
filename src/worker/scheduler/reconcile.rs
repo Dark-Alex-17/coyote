@@ -6,6 +6,7 @@ use super::runs_bridge::{
     self, RunId, RunStatus, RunsSnapshot, WorkerRun, WorkerRunChange, WorkerRunEvent,
 };
 use super::{BoxRuntime, CompiledProfile, Scheduler, run_of};
+use crate::mesh::trust::parse_hash;
 use crate::mesh::work::input::TaskInput;
 use crate::mesh::work::queue::QueueSnapshot;
 use crate::mesh::work::task::{
@@ -28,7 +29,9 @@ pub(super) enum Untracked {
 }
 
 /// Every unfinished run no task holds. A task still `Accepted` adopts the newest of its
-/// runs; every other run is killed.
+/// runs in its requester's group; every other run is killed. The task id in a run's tag
+/// is the requester's choice, so a run naming it from another requester's group is
+/// never adopted.
 pub(super) fn untracked(records: &[TaskRecord], runs: &[WorkerRun]) -> Vec<Untracked> {
     let loose: Vec<&WorkerRun> = runs
         .iter()
@@ -45,10 +48,13 @@ pub(super) fn untracked(records: &[TaskRecord], runs: &[WorkerRun]) -> Vec<Untra
             let waiting = records.iter().any(|record| {
                 record.id == run.task.as_str()
                     && matches!(record.state(), TaskState::Accepted { .. })
+                    && parse_hash(&record.requester).is_some_and(|identity| {
+                        runs_bridge::requester_group(&identity) == run.group
+                    })
             });
             let newest = loose
                 .iter()
-                .filter(|other| other.task == run.task)
+                .filter(|other| other.task == run.task && other.group == run.group)
                 .all(|other| other.run <= run.run);
             if waiting && newest {
                 Untracked::Adopt {
@@ -182,11 +188,13 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 true
             }
             Reconciled::Apply(TaskEvent::Finish(ended)) => {
-                self.stop_box_of(record).await;
-                self.finish(record, ended, None, now)
+                self.box_stopped(record, placement.is_some()).await
+                    && self.finish(record, ended, None, now)
             }
             Reconciled::Apply(event) => {
-                self.stop_box_of(record).await;
+                if !self.box_stopped(record, placement.is_some()).await {
+                    return false;
+                }
                 if let Some(placement) = &placement {
                     self.remove_inputs(placement);
                 }
@@ -199,6 +207,12 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 true
             }
         }
+    }
+
+    /// A box that may still run leaves the task as it is, for the next tick to stop
+    /// again. A task with no placement has no box to find, so it does not wait on one.
+    async fn box_stopped(&self, record: &TaskRecord, placed: bool) -> bool {
+        !placed || self.stop_box_of(record).await
     }
 
     /// `observe` reports each change once, so a run decided again after a failed step
@@ -217,6 +231,7 @@ mod tests {
     use crate::mesh::work::task::TerminalOutcome;
 
     const ACCEPTED_ID: &str = "t1";
+    const OTHER_GROUP: &str = "work-cdcdcdcd";
 
     fn record(id: &str, events: Vec<TaskEvent>) -> TaskRecord {
         let mut record = TaskRecord::admit(
@@ -244,11 +259,20 @@ mod tests {
         )
     }
 
+    fn requester_group() -> String {
+        runs_bridge::requester_group(&parse_hash(&"ab".repeat(16)).unwrap())
+    }
+
     fn worker_run(run: u64, task: &str, status: RunStatus) -> WorkerRun {
+        in_group(run, task, status, &requester_group())
+    }
+
+    fn in_group(run: u64, task: &str, status: RunStatus, group: &str) -> WorkerRun {
         WorkerRun {
             run: RunId(run),
             task: WorkerTaskId::parse(task).unwrap(),
             status,
+            group: group.to_string(),
         }
     }
 
@@ -305,5 +329,28 @@ mod tests {
             }]
         );
         assert!(untracked(&records, &[]).is_empty());
+    }
+
+    #[test]
+    fn a_run_naming_a_waiting_task_from_another_requesters_group_is_killed() {
+        let records = vec![accepted(ACCEPTED_ID), accepted("t2")];
+        let runs = vec![
+            worker_run(3, ACCEPTED_ID, RunStatus::Queued),
+            in_group(4, ACCEPTED_ID, RunStatus::Running, OTHER_GROUP),
+            in_group(5, "t2", RunStatus::Running, OTHER_GROUP),
+        ];
+
+        assert_eq!(
+            untracked(&records, &runs),
+            [
+                Untracked::Adopt {
+                    task: WorkerTaskId::parse(ACCEPTED_ID).unwrap(),
+                    run: RunId(3),
+                    started: false,
+                },
+                Untracked::Kill(RunId(4)),
+                Untracked::Kill(RunId(5)),
+            ]
+        );
     }
 }

@@ -229,6 +229,12 @@ impl WorkSessions {
         }
     }
 
+    /// True when `key`'s session is live, as it is again after a task reopens a key whose
+    /// removal is still pending.
+    pub(crate) fn holds(&self, key: &WorkSessionKey) -> bool {
+        self.sessions.iter().any(|session| session.key == *key)
+    }
+
     /// Drops every session idle for the TTL or longer, or stamped later than `now` by more
     /// than `LAST_USED_FUTURE_SKEW`. A session whose `last_used_at` does not parse cannot
     /// show it is in use, so it goes too.
@@ -637,8 +643,11 @@ mod tests {
             Isolation::Local(local.key.state_dir(&tmp.path))
         );
 
+        assert!(!reloaded.holds(&boxed.key));
         let reopened = open(&mut reloaded, IDENTITY, "boxed", IsolationKind::Box, at(1));
         assert_eq!(reopened.flag, SessionFlag::Fresh);
+        assert!(reloaded.holds(&boxed.key));
+        assert!(!reloaded.holds(&local.key));
         assert_eq!(reloaded.pending_removals().len(), 2);
 
         reloaded.removed(&boxed.key);

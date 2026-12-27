@@ -273,6 +273,7 @@ pub(crate) struct WorkerRun {
     pub(crate) run: RunId,
     pub(crate) task: WorkerTaskId,
     pub(crate) status: RunStatus,
+    pub(crate) group: String,
 }
 
 impl WorkerRun {
@@ -301,6 +302,7 @@ pub(crate) fn worker_runs(snapshot: &RunsSnapshot) -> Vec<WorkerRun> {
                 run: run.id,
                 task,
                 status: run.status,
+                group: run.group.clone(),
             })
         })
         .collect()

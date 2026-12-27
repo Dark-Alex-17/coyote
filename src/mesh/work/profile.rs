@@ -1184,6 +1184,16 @@ mod tests {
     }
 
     #[test]
+    fn a_compiled_profile_is_restartable_only_when_its_config_says_so() {
+        let restartable = compile_one(ProfileConfig {
+            restartable: true,
+            ..profile(&["hi"])
+        });
+        assert!(restartable.restartable());
+        assert!(!compile_one(profile(&["hi"])).restartable());
+    }
+
+    #[test]
     fn each_load_refusal_is_a_typed_error_naming_the_profile_and_key() {
         let p = || "p".to_string();
         let mut seventeen = Vec::new();

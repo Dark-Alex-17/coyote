@@ -1612,6 +1612,24 @@ mod tests {
     }
 
     #[test]
+    fn a_restartable_task_is_requeued_at_its_expiry_second_and_ends_after_it() {
+        let task = TaskRecord {
+            expires_at_secs: Some(EXPIRES_AT),
+            ..in_state(TaskState::Submitted { run_id: 7 })
+        };
+        for run in [RunObserved::Finished, RunObserved::Missing] {
+            assert_eq!(
+                reconcile(&task, run, false, true, EXPIRES_AT),
+                Reconciled::Apply(TaskEvent::Requeue)
+            );
+            assert_eq!(
+                reconcile(&task, run, false, true, EXPIRES_AT + 1),
+                failed_with(FailureReason::Interrupted)
+            );
+        }
+    }
+
+    #[test]
     fn reconcile_leaves_every_state_without_a_run_to_the_ticks_that_follow() {
         for state in states() {
             if run_of_state(&state) {
