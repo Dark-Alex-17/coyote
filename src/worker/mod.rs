@@ -1,6 +1,7 @@
 //! `coyote --worker`: a mesh node with no REPL, no full-screen UI and no envoy. With no
 //! envoy attached, every peer message and ask lands in the node's inbox unanswered.
 
+mod artifact_sweep;
 mod boxes;
 mod fetch_inputs;
 mod intake;
@@ -11,6 +12,7 @@ mod replies;
 mod runs_bridge;
 mod scheduler;
 
+use self::artifact_sweep::sweeping;
 use self::boxes::Boxes;
 use self::intake::WorkIntake;
 use self::notices::TaskReports;
@@ -85,6 +87,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         &config.mesh,
         config.function_calling_support,
         paths,
+        &work_root,
         |runtime| {
             slot.set_work_inbox(Arc::new(
                 WorkIntake::new(
@@ -101,8 +104,10 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     )
     .await?;
     let runs = RunsPaths::under(&cache_dir).with_config_dir(&config_dir);
+    let index = Arc::new(ArtifactIndex::new(&cache_dir, &work_root));
+    let grants = runtime.serving().grants();
     let built = Scheduler::new(SchedulerSetup {
-        index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
+        index: Arc::clone(&index),
         work_root,
         cache_dir,
         config_dir,
@@ -114,7 +119,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         sessions_lock,
         replies: Arc::clone(slot) as Arc<dyn ReplySender>,
         inputs: Arc::clone(slot) as Arc<dyn InputFetcher>,
-        grants: runtime.serving().grants(),
+        grants: Arc::clone(&grants),
         worker,
         fetch: config.mesh.fetch.clone(),
         publish_timeout: WORK_PUBLISH_TIMEOUT,
@@ -137,9 +142,13 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     );
     drop(runtime);
     let scheduling = |stop: oneshot::Receiver<()>| {
-        scheduler.run(async {
-            let _ = stop.await;
-        })
+        sweeping(
+            index,
+            grants,
+            scheduler.run(async {
+                let _ = stop.await;
+            }),
+        )
     };
     serve_until(slot, scheduling, signals.recv()).await?;
     eprintln!("Worker node stopped.");
@@ -165,10 +174,14 @@ fn absolute_dirs(paths: MeshPaths, worker: &WorkerConfig) -> Result<(MeshPaths, 
 /// The worker runs in `work_root`, so nothing it resolves against its cwd lands
 /// anywhere else.
 fn enter_work_root(work_root: &Path) -> Result<()> {
-    create_private_dir_all(work_root)
-        .with_context(|| format!("Failed to create the work root '{}'", work_root.display()))?;
+    create_work_root(work_root)?;
     std::env::set_current_dir(work_root)
         .with_context(|| format!("Failed to enter the work root '{}'", work_root.display()))
+}
+
+fn create_work_root(work_root: &Path) -> Result<()> {
+    create_private_dir_all(work_root)
+        .with_context(|| format!("Failed to create the work root '{}'", work_root.display()))
 }
 
 fn queue_refusal(unreadable: QueueUnreadable) -> anyhow::Error {
@@ -242,17 +255,20 @@ fn check_startup(
 /// calling `before_install` in between: the node takes no peer traffic until it is
 /// installed. The slot's hook handle goes to the node, as the REPL's join passes it. A
 /// worker-run exec process keeps off the mesh, so it is refused here before anything
-/// starts.
+/// starts. The node serves `work_root`'s areas to their owners alone, and `work_root` is
+/// created before the node starts so it never serves a missing root.
 async fn start(
     slot: &Arc<MeshSlot>,
     config: &MeshConfig,
     function_calling_support: bool,
     paths: MeshPaths,
+    work_root: &Path,
     before_install: impl FnOnce(&Arc<MeshRuntime>),
 ) -> Result<Arc<MeshRuntime>> {
     if worker_run_exec() {
         bail!("A worker run's exec stage never starts a mesh node");
     }
+    create_work_root(work_root)?;
     let mut session = Session::default();
     let runtime = MeshRuntime::start(
         config,
@@ -261,6 +277,7 @@ async fn start(
         paths,
         NodeOptions {
             hooks: slot.hooks(),
+            work_root: Some(work_root.to_path_buf()),
             ..NodeOptions::default()
         },
     )
@@ -445,6 +462,22 @@ mod tests {
                 "{case}: {refusal}"
             );
             assert!(refusal.ends_with(&detail), "{case}: {refusal}");
+        }
+    }
+
+    #[test]
+    fn a_missing_nested_work_root_is_created_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("worker-work-root");
+        let parent = tmp.path.join("mesh");
+        let work_root = parent.join("work");
+
+        create_work_root(&work_root).unwrap();
+
+        assert!(work_root.is_dir());
+        for dir in [&work_root, &parent] {
+            let mode = std::fs::metadata(dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o700, "{}", dir.display());
         }
     }
 
@@ -686,15 +719,18 @@ mod tests {
         let (addr, relay, _) = loopback_relay().await;
         let tmp = TempDir::new(tag);
         let slot = Arc::new(MeshSlot::default());
+        let work_root = tmp.path.join("work");
         start(
             &slot,
             &rnsd_config(addr.port()),
             true,
             mesh_paths(&tmp),
+            &work_root,
             |_| {},
         )
         .await
         .unwrap();
+        assert!(work_root.is_dir());
         (slot, tmp, relay)
     }
 
@@ -704,6 +740,7 @@ mod tests {
         let (addr, relay, _) = loopback_relay().await;
         let tmp = TempDir::new("worker-before-install");
         let slot = Arc::new(MeshSlot::default());
+        let work_root = tmp.path.join("work");
         let mut seen = None;
 
         let runtime = start(
@@ -711,14 +748,19 @@ mod tests {
             &rnsd_config(addr.port()),
             true,
             mesh_paths(&tmp),
+            &work_root,
             |runtime| {
-                seen = Some((runtime.fingerprint().to_string(), slot.get().is_some()));
+                seen = Some((
+                    runtime.fingerprint().to_string(),
+                    slot.get().is_some(),
+                    work_root.is_dir(),
+                ));
             },
         )
         .await
         .unwrap();
 
-        assert_eq!(seen, Some((runtime.fingerprint().to_string(), false)));
+        assert_eq!(seen, Some((runtime.fingerprint().to_string(), false, true)));
         assert!(slot.get().is_some());
         slot.stop().await.unwrap();
         relay.abort();
@@ -731,8 +773,9 @@ mod tests {
         let tmp = TempDir::new("worker-exec-no-node");
         let slot = Arc::new(MeshSlot::default());
         let config = MeshConfig::default();
+        let work_root = tmp.path.join("work");
 
-        let started = start(&slot, &config, true, mesh_paths(&tmp), |_| {
+        let started = start(&slot, &config, true, mesh_paths(&tmp), &work_root, |_| {
             panic!("the hook ran for a node that must not start")
         });
         let Err(error) = started.await else {
@@ -744,6 +787,7 @@ mod tests {
             "{error:#}"
         );
         assert!(slot.get().is_none());
+        assert!(!work_root.exists());
     }
 
     #[tokio::test]

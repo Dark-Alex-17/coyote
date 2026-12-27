@@ -50,16 +50,20 @@ const WORKER_YAML: &str = "mesh:
         topic: {type: str}
 ";
 
-/// The share set a worker serves its work areas from: the work root is the share root
-/// and nothing is allowed, so only a grant lets a requester fetch an artifact.
-pub(crate) fn work_root_share_set(config_dir: &Path, work_root: &Path) -> ShareSet {
-    fs::create_dir_all(work_root).expect("the fixture work root is created");
+/// The share set a worker serves its work areas from, placed as a running worker places
+/// it: the work root is the default one inside the protected mesh cache dir and is the
+/// share root, and nothing is allowed, so only a grant lets a requester fetch an artifact.
+pub(crate) fn work_root_share_set(config_dir: &Path, cache_dir: &Path) -> ShareSet {
+    let work_root = WorkerConfig::default().work_root_in(cache_dir);
+    fs::create_dir_all(&work_root).expect("the fixture work root is created");
     let locations = ShareLocations::with_dir_names(
         config_dir,
-        work_root,
+        &work_root,
         vec![WORKSPACE_COYOTE_DIR_NAME.to_string()],
     )
-    .with_work_root(work_root);
+    .with_cache_dir(cache_dir)
+    .with_work_root(&work_root)
+    .serving_work_artifacts();
     ShareSet::load(locations)
 }
 

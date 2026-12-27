@@ -213,10 +213,10 @@ mod tests {
                 &task.thread,
                 IsolationKind::Box,
             );
-            let work_root = tmp.path.join("work");
+            let cache_dir = tmp.path.join("cache");
+            let work_root = WorkerConfig::default().work_root_in(&cache_dir);
             let area = WorkArea::new(&work_root, &identity, &session);
             fs::create_dir_all(area.session_dir()).unwrap();
-            let cache_dir = tmp.path.join("cache");
             Self {
                 index: ArtifactIndex::new(&cache_dir, &work_root),
                 grants: GrantStore::new(&cache_dir, "inst"),
@@ -260,7 +260,7 @@ mod tests {
 
         fn served_at(&self, destination: &str, path: &str, at: SystemTime) -> bool {
             let set =
-                work_root_share_set(&self.tmp.path.join("config"), &self.tmp.path.join("work"));
+                work_root_share_set(&self.tmp.path.join("config"), &self.tmp.path.join("cache"));
             served_on_grant(
                 &set,
                 &self.grants,

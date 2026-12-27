@@ -7683,13 +7683,14 @@ impl RequestContext {
         self.update_app_config(|app| app.mesh.brief = brief);
     }
 
-    /// The share root and its two share files, the configured inbox protected whether or
-    /// not a node is running; `None` before a snapshot names the root. The inbox is
-    /// resolved from config only when no node is running to protect its own.
+    /// The share root and its two share files, the configured inbox protected and work
+    /// root closed whether or not a node is running; `None` before a snapshot names the
+    /// root. Both are resolved from config only when no node is running to protect its own.
     pub(crate) fn share_locations(&self) -> Option<(PathBuf, crate::mesh::shares::ShareLocations)> {
-        self.app
-            .mesh
-            .share_locations(|| self.app.config.mesh.fetch.inbox_dir())
+        self.app.mesh.share_locations(
+            || self.app.config.mesh.fetch.inbox_dir(),
+            |cache_dir| self.app.config.mesh.worker.work_root_in(cache_dir),
+        )
     }
 
     fn compute_mcp_tool_filters(&self) -> HashMap<String, ToolFilter> {

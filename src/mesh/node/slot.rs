@@ -2401,22 +2401,25 @@ impl ShareSource for MeshSlot {
 impl MeshSlot {
     /// The share root, the published snapshot's `cwd`, and where its two share files
     /// live; `None` before a snapshot exists. With a running node this is the node's own
-    /// `FetchServing::share_locations`, cache dir and configured inbox protected, and
-    /// `inbox_dir` is never called; while the mesh is off it is built from
+    /// `FetchServing::share_locations`, cache dir and configured inbox protected and work
+    /// root closed, and neither closure is called; while the mesh is off it is built from
     /// `MeshPaths::from_env()` with the directory `inbox_dir` resolves, the configured
-    /// `mesh.fetch.inbox_dir`, protected the same way, so `.mesh files list` and the
-    /// `.mesh on` preview see exactly what the node will serve.
+    /// `mesh.fetch.inbox_dir`, protected the same way, and the work root `work_root`
+    /// resolves against the cache dir, the configured `mesh.worker.work_root`, so
+    /// `.mesh files list` and the `.mesh on` preview see exactly what the node will serve.
     pub(crate) fn share_locations(
         &self,
         inbox_dir: impl FnOnce() -> Option<PathBuf>,
+        work_root: impl FnOnce(&Path) -> PathBuf,
     ) -> Option<(PathBuf, ShareLocations)> {
         let root = ShareSource::share_root(self)?;
         let locations = match self.get() {
             Some(runtime) => runtime.serving().share_locations(&root),
             None => {
                 let paths = MeshPaths::from_env();
-                let locations =
-                    ShareLocations::new(&paths.config_dir, &root).with_cache_dir(&paths.cache_dir);
+                let locations = ShareLocations::new(&paths.config_dir, &root)
+                    .with_cache_dir(&paths.cache_dir)
+                    .with_work_root(&work_root(&paths.cache_dir));
                 match inbox_dir() {
                     Some(inbox_dir) => locations.with_protected(&inbox_dir),
                     None => locations,

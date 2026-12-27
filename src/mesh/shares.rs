@@ -419,6 +419,7 @@ pub(crate) struct ShareLocations {
     mesh_cache_dir: Option<PathBuf>,
     protected: Vec<PathBuf>,
     work_root: Option<PathBuf>,
+    serves_work_artifacts: bool,
 }
 
 impl ShareLocations {
@@ -435,6 +436,7 @@ impl ShareLocations {
             mesh_cache_dir: None,
             protected: Vec::new(),
             work_root: None,
+            serves_work_artifacts: false,
         }
     }
 
@@ -461,6 +463,7 @@ impl ShareLocations {
             mesh_cache_dir: None,
             protected: Vec::new(),
             work_root: None,
+            serves_work_artifacts: false,
         }
     }
 
@@ -478,6 +481,14 @@ impl ShareLocations {
     /// requester but their owner.
     pub(crate) fn with_work_root(mut self, work_root: &Path) -> Self {
         self.work_root = Some(work_root.to_path_buf());
+        self
+    }
+
+    /// Lets a grant serve the requester's own artifacts when the share root is the work
+    /// root inside the mesh cache dir. Only a worker sets it; any other node sharing that
+    /// directory keeps it protected.
+    pub(crate) fn serving_work_artifacts(mut self) -> Self {
+        self.serves_work_artifacts = true;
         self
     }
 
@@ -619,6 +630,8 @@ impl ShareSet {
             .iter()
             .map(|entry| entry.path.clone())
             .collect();
+        let work_root = self.canonical_work_root()?;
+        let artifact_root = self.artifact_root(&canonical_root, work_root.as_ref());
         Ok(ShareRules {
             allow,
             deny,
@@ -627,7 +640,8 @@ impl ShareSet {
             case_insensitive,
             protected_dirs: protected_dirs(&self.locations),
             canonical_root,
-            work_root: self.canonical_work_root()?,
+            work_root,
+            artifact_root,
             requester: peer.identity.to_string(),
         })
     }
@@ -645,6 +659,34 @@ impl ShareSet {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
             Err(err) => Err(err).context("Failed to resolve the work root"),
         }
+    }
+
+    /// The work root and the protected directories that still hold under it, when the
+    /// locations serve work artifacts and the share root is the work root strictly inside
+    /// the mesh cache dir and inside no other protected directory. The others are resolved
+    /// afresh without the cache dir rather than filtered out of the full list, so a
+    /// directory configured at the cache dir's own path stays protected.
+    fn artifact_root(
+        &self,
+        canonical_root: &Path,
+        work_root: Option<&PathBuf>,
+    ) -> Option<(PathBuf, Vec<PathBuf>)> {
+        if !self.locations.serves_work_artifacts {
+            return None;
+        }
+        let work_root = work_root.filter(|dir| dir.as_path() == canonical_root)?;
+        let cache_dir = canonicalize(self.locations.mesh_cache_dir.as_ref()?).ok()?;
+        if *work_root == cache_dir || !work_root.starts_with(&cache_dir) {
+            return None;
+        }
+        let others = protected_dirs(&ShareLocations {
+            mesh_cache_dir: None,
+            ..self.locations.clone()
+        });
+        if others.iter().any(|dir| work_root.starts_with(dir)) {
+            return None;
+        }
+        Some((work_root.clone(), others))
     }
 
     fn builtin(&self, case_insensitive: bool) -> Result<GlobSet> {
@@ -1107,6 +1149,7 @@ impl ShareSet {
             protected_dirs: protected_dirs(&self.locations),
             canonical_root: self.canonical_root()?,
             work_root: None,
+            artifact_root: None,
             requester: String::new(),
         };
         let mut walk = Walk::new(&rules, walk_bound, cap);
@@ -1217,7 +1260,9 @@ pub(crate) fn write_target(workspace_exists: bool, scope: WriteScope) -> Layer {
 /// file. Deny is judged on both the name the peer sent and the path it resolved to under
 /// the share root, so no alias dodges one; allow and override are judged on the resolved
 /// path alone, so a symlink serves only what an allow names on disk. An override lifts
-/// the built-in layer alone and grants nothing.
+/// the built-in layer alone and grants nothing. A worker sharing its own work root inside
+/// the mesh cache dir is the one exception to the cache dir's protection: there only a
+/// grant serves, never an allow.
 pub(crate) struct ShareRules {
     allow: GlobSet,
     deny: GlobSet,
@@ -1228,6 +1273,9 @@ pub(crate) struct ShareRules {
     canonical_root: PathBuf,
     /// `None` when no work root is configured or it does not exist, so nothing is under it.
     work_root: Option<PathBuf>,
+    /// The work root that is also the share root, inside the mesh cache dir, with the
+    /// protected directories other than that cache dir; `None` everywhere else.
+    artifact_root: Option<(PathBuf, Vec<PathBuf>)>,
     /// The identity hash naming the one area under `work_root` the requester may be served
     /// from; empty for `PeerRef::unscoped`, which owns none.
     requester: String,
@@ -1255,7 +1303,15 @@ impl ShareRules {
 
     /// `judge` with the reason kept; the one place the order of the rules is written.
     pub(crate) fn verdict(&self, wire: &WirePath, canonical: &Path) -> Verdict {
-        if self.is_protected(canonical) {
+        let lifted = self
+            .artifact_root
+            .as_ref()
+            .filter(|(root, _)| canonical.starts_with(root));
+        let protected = match lifted {
+            Some((_, others)) => others.iter().any(|dir| canonical.starts_with(dir)),
+            None => self.is_protected(canonical),
+        };
+        if protected {
             return Verdict::Protected;
         }
         let Some(resolved) = self.resolved(canonical) else {
@@ -1275,6 +1331,9 @@ impl ShareRules {
             && !self.overridden(&resolved)
         {
             return Verdict::BuiltinDenied;
+        }
+        if lifted.is_some() {
+            return Verdict::NotAllowed;
         }
         if self.allow.is_match(&resolved) {
             Verdict::Shared
@@ -6244,5 +6303,281 @@ mod tests {
         let page = listing(&set, None, DEFAULT_LIST_WALK_BOUND);
 
         assert_eq!(listed_paths(&page), ["docs/c.md", own.as_str()]);
+    }
+
+    /// A worker's share: the share root is its work root at the default place inside the
+    /// mesh cache dir, as a worker's `FetchServing` has it. The grant store lives in the
+    /// same cache dir.
+    fn artifact_fixture(tag: &str) -> (Fixture, PathBuf) {
+        let tmp = TempDir::new(tag);
+        let cache_dir = tmp.path.join("cache");
+        let config_dir = tmp.path.join("config");
+        let root = mesh_cache_dir(&cache_dir).join("work");
+        (Fixture::at(tmp, config_dir, root), cache_dir)
+    }
+
+    fn artifact_set(fx: &Fixture, locations: ShareLocations) -> ShareSet {
+        let mut set = ShareSet::load(locations.with_work_root(&fx.root).serving_work_artifacts());
+        set.apply(allow("**"), WriteScope::Global).unwrap();
+        set
+    }
+
+    fn artifact_rules(set: &ShareSet, case_insensitive: bool) -> ShareRules {
+        let (identity, destination) = anyone();
+        let peer = PeerRef {
+            identity: &identity,
+            destination: &destination,
+        };
+        set.rules(&peer, case_insensitive).unwrap()
+    }
+
+    /// `relative` in session `s` of `identity`'s area, from a share root that is the work
+    /// root itself.
+    fn artifact(identity: &str, relative: &str) -> String {
+        format!("{identity}/s/{relative}")
+    }
+
+    #[test]
+    fn a_grant_serves_the_requesters_own_artifact_from_a_work_root_inside_the_cache() {
+        let (fx, cache_dir) = artifact_fixture("artifact-granted");
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let path = artifact(&anyone().0, "out/result.txt");
+        let canonical = fx.file(&path);
+
+        let served = granted(&fx, &set, &path);
+
+        let Served::File(file) = served else {
+            panic!("{served:?}");
+        };
+        assert_eq!(file.via, Via::Grant);
+        assert_eq!(
+            artifact_rules(&set, false).verdict(&wire(&path), &canonical),
+            Verdict::NotAllowed
+        );
+    }
+
+    #[test]
+    fn an_allow_alone_serves_nothing_from_a_work_root_inside_the_cache() {
+        let (fx, cache_dir) = artifact_fixture("artifact-allowed");
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let path = artifact(&anyone().0, "out/result.txt");
+        fx.file(&path);
+
+        assert!(is_not_shared(&fetch(&set, &path)));
+        assert!(listed_paths(&listing(&set, None, DEFAULT_LIST_WALK_BOUND)).is_empty());
+    }
+
+    #[test]
+    fn the_work_roots_own_files_and_other_areas_stay_protected_past_a_grant() {
+        let (fx, cache_dir) = artifact_fixture("artifact-closed");
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let own = anyone().0;
+        let mut closed = vec![
+            "queue.json".to_string(),
+            "queue.lock".to_string(),
+            "artifacts.json".to_string(),
+            "artifacts.lock".to_string(),
+            "sessions.json".to_string(),
+            artifact(&fake_hash(0x3c), "out/result.txt"),
+        ];
+        closed.extend(
+            RESERVED_DIRS
+                .iter()
+                .map(|dir| artifact(&own, &format!("{dir}/t/x.txt"))),
+        );
+
+        for path in &closed {
+            let canonical = fx.file(path);
+            assert_eq!(
+                artifact_rules(&set, false).verdict(&wire(path), &canonical),
+                Verdict::Protected,
+                "{path}"
+            );
+            assert!(is_not_shared(&granted(&fx, &set, path)), "{path}");
+        }
+    }
+
+    /// Grants name exact files, so one on a directory reaches nothing below it: not the
+    /// reserved dirs of the requester's own session, and not even a plain artifact. The
+    /// work root's top level is the share root, which no grant can name at all.
+    #[test]
+    fn a_grant_on_a_parent_dir_reaches_nothing_under_the_work_root() {
+        let (fx, cache_dir) = artifact_fixture("artifact-parent-grant");
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let own = anyone().0;
+        let store = grant_store(&fx);
+        let session = format!("{own}/s");
+        let mut cases: Vec<(String, String)> = RESERVED_DIRS
+            .iter()
+            .flat_map(|dir| {
+                let path = artifact(&own, &format!("{dir}/t/x.txt"));
+                [
+                    (session.clone(), path.clone()),
+                    (own.clone(), path.clone()),
+                    (artifact(&own, dir), path),
+                ]
+            })
+            .collect();
+        cases.push((artifact(&own, "out"), artifact(&own, "out/result.txt")));
+        assert!(
+            store
+                .grant("req", &anyone().1, &[".".to_string()], None, 1, now())
+                .is_err()
+        );
+
+        for (grant, path) in &cases {
+            fx.file(path);
+            store
+                .grant(
+                    "req",
+                    &anyone().1,
+                    std::slice::from_ref(grant),
+                    None,
+                    DEFAULT_GRANT_USES,
+                    now(),
+                )
+                .unwrap();
+
+            assert!(
+                is_not_shared(&fetch_with(&set, path, false, Some((&store, now())))),
+                "a grant on {grant} served {path}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_work_root_share_that_does_not_serve_work_artifacts_serves_no_grant() {
+        let (fx, cache_dir) = artifact_fixture("artifact-not-worker");
+        let mut set = ShareSet::load(
+            fx.locations()
+                .with_cache_dir(&cache_dir)
+                .with_work_root(&fx.root),
+        );
+        set.apply(allow("**"), WriteScope::Global).unwrap();
+        let path = artifact(&anyone().0, "out/result.txt");
+        let canonical = fx.file(&path);
+
+        assert_eq!(
+            artifact_rules(&set, false).verdict(&wire(&path), &canonical),
+            Verdict::Protected
+        );
+        assert!(is_not_shared(&granted(&fx, &set, &path)));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_from_the_requesters_own_area_out_to_the_cache_or_config_is_refused() {
+        let (fx, cache_dir) = artifact_fixture("artifact-link");
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let mesh = mesh_cache_dir(&cache_dir);
+        let own = anyone().0;
+        let targets = [
+            mesh.join("pending-x.jsonl"),
+            mesh.join("work-state/f"),
+            fx.config_dir.join("config.yaml"),
+        ];
+        for (index, target) in targets.iter().enumerate() {
+            fs::create_dir_all(target.parent().unwrap()).unwrap();
+            fs::write(target, "secret").unwrap();
+            let path = artifact(&own, &format!("out/link-{index}"));
+            let canonical = fx.link(&path, &target.display().to_string());
+
+            assert_eq!(
+                artifact_rules(&set, false).verdict(&wire(&path), &canonical),
+                Verdict::Protected,
+                "{path}"
+            );
+            assert!(is_not_shared(&granted(&fx, &set, &path)), "{path}");
+        }
+    }
+
+    #[test]
+    fn a_share_root_below_the_work_root_inside_the_cache_stays_protected() {
+        let tmp = TempDir::new("artifact-session-root");
+        let cache_dir = tmp.path.join("cache");
+        let config_dir = tmp.path.join("config");
+        let work_root = mesh_cache_dir(&cache_dir).join("work");
+        let session = work_root.join(anyone().0).join("s");
+        let fx = Fixture::at(tmp, config_dir, session);
+        let mut set = ShareSet::load(
+            fx.locations()
+                .with_cache_dir(&cache_dir)
+                .with_work_root(&work_root)
+                .serving_work_artifacts(),
+        );
+        set.apply(allow("**"), WriteScope::Global).unwrap();
+        let path = "out/result.txt";
+        let canonical = fx.file(path);
+
+        assert_eq!(
+            artifact_rules(&set, false).verdict(&wire(path), &canonical),
+            Verdict::Protected
+        );
+        assert!(is_not_shared(&granted(&fx, &set, path)));
+    }
+
+    #[test]
+    fn a_work_root_at_the_mesh_cache_dir_itself_stays_protected() {
+        let tmp = TempDir::new("artifact-cache-root");
+        let cache_dir = tmp.path.join("cache");
+        let config_dir = tmp.path.join("config");
+        let fx = Fixture::at(tmp, config_dir, mesh_cache_dir(&cache_dir));
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let path = artifact(&anyone().0, "out/result.txt");
+        let canonical = fx.file(&path);
+
+        assert_eq!(
+            artifact_rules(&set, false).verdict(&wire(&path), &canonical),
+            Verdict::Protected
+        );
+        assert!(is_not_shared(&granted(&fx, &set, &path)));
+    }
+
+    #[test]
+    fn a_protected_dir_inside_or_around_the_work_root_holds_under_the_cache_exception() {
+        let (fx, cache_dir) = artifact_fixture("artifact-protected");
+        let own = anyone().0;
+        let in_inbox = artifact(&own, "inbox/a.md");
+        let in_inbox_canonical = fx.file(&in_inbox);
+        let kept = artifact(&own, "out/result.txt");
+        let kept_canonical = fx.file(&kept);
+        let inside = artifact_set(
+            &fx,
+            fx.locations()
+                .with_cache_dir(&cache_dir)
+                .with_protected(&fx.root.join(&own).join("s/inbox")),
+        );
+        let around = artifact_set(
+            &fx,
+            fx.locations()
+                .with_cache_dir(&cache_dir)
+                .with_protected(&mesh_cache_dir(&cache_dir)),
+        );
+
+        assert_eq!(
+            artifact_rules(&inside, false).verdict(&wire(&in_inbox), &in_inbox_canonical),
+            Verdict::Protected
+        );
+        assert!(is_not_shared(&granted(&fx, &inside, &in_inbox)));
+        assert!(matches!(granted(&fx, &inside, &kept), Served::File(_)));
+        assert_eq!(
+            artifact_rules(&around, false).verdict(&wire(&kept), &kept_canonical),
+            Verdict::Protected,
+            "a dir configured at the cache dir's own path is no cache dir to lift"
+        );
+        assert!(is_not_shared(&granted(&fx, &around, &kept)));
+    }
+
+    #[test]
+    fn a_respelled_identity_reaches_no_artifact_under_a_work_root_inside_the_cache() {
+        let (fx, cache_dir) = artifact_fixture("artifact-respelled");
+        let set = artifact_set(&fx, fx.locations().with_cache_dir(&cache_dir));
+        let path = artifact(&anyone().0.to_uppercase(), "out/result.txt");
+        let canonical = fx.file(&path);
+
+        assert_eq!(
+            artifact_rules(&set, true).verdict(&wire(&path), &canonical),
+            Verdict::Protected
+        );
     }
 }

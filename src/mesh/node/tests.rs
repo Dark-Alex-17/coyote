@@ -3,7 +3,9 @@ use super::slot::{MeshNoteEvent, return_line};
 use super::tasks::{log_aged_out_peers, prune_unused_envoy_stores, sweep_peers_once};
 use super::*;
 use crate::config::CommandPrefix;
-use crate::config::mesh_config::{EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief, MeshRnsd};
+use crate::config::mesh_config::{
+    EnvoyMemoryConfig, MAX_TIMEOUT_SECS, MeshBrief, MeshRnsd, WorkerConfig,
+};
 use crate::hooks::HookEvent;
 use crate::mesh::access::{AccessOptions, access_message, validate_access};
 #[cfg(unix)]
@@ -17947,20 +17949,34 @@ fn the_slot_names_the_share_files_only_once_a_snapshot_names_a_root() {
     let _default_name =
         crate::testing::EnvVarGuard::unset(crate::utils::get_env_name("workspace_config_dir"));
     let slot = MeshSlot::default();
-    assert!(slot.share_locations(|| None).is_none(), "nothing published");
+    assert!(
+        slot.share_locations(|| None, default_work_root).is_none(),
+        "nothing published"
+    );
 
     let tmp = TempDir::new("slot-share-locations");
     let mut snapshot = snapshot_fixture();
     snapshot.cwd = tmp.path.clone();
     slot.publish(snapshot);
 
-    let (root, locations) = slot.share_locations(|| None).unwrap();
+    let (root, locations) = slot.share_locations(|| None, default_work_root).unwrap();
     assert_eq!(root, tmp.path);
     assert!(
         locations.global.ends_with("mesh/shares.yaml"),
         "{locations:?}"
     );
     assert!(locations.workspace.starts_with(&tmp.path), "{locations:?}");
+}
+
+fn default_work_root(cache_dir: &Path) -> PathBuf {
+    WorkerConfig::default().work_root_in(cache_dir)
+}
+
+/// What a node started with `paths` and the default config protects under `root`.
+fn default_node_locations(paths: &MeshPaths, root: &Path) -> ShareLocations {
+    ShareLocations::new(&paths.config_dir, root)
+        .with_cache_dir(&paths.cache_dir)
+        .with_work_root(&default_work_root(&paths.cache_dir))
 }
 
 #[test]
@@ -17975,14 +17991,33 @@ fn the_slot_without_a_node_resolves_the_inbox_dir_once_and_protects_it() {
     let resolutions = std::cell::Cell::new(0);
 
     let (_, locations) = slot
-        .share_locations(|| {
-            resolutions.set(resolutions.get() + 1);
-            Some(inbox.clone())
-        })
+        .share_locations(
+            || {
+                resolutions.set(resolutions.get() + 1);
+                Some(inbox.clone())
+            },
+            default_work_root,
+        )
         .unwrap();
 
     assert_eq!(resolutions.get(), 1);
     assert!(locations.protected_dirs().contains(&inbox), "{locations:?}");
+}
+
+#[test]
+fn the_slot_without_a_node_closes_the_work_root_a_node_with_the_same_config_would() {
+    let slot = MeshSlot::default();
+    let tmp = TempDir::new("slot-share-locations-work-root");
+    let mut snapshot = snapshot_fixture();
+    snapshot.cwd = tmp.path.clone();
+    slot.publish(snapshot);
+
+    let (root, locations) = slot.share_locations(|| None, default_work_root).unwrap();
+
+    assert_eq!(
+        locations,
+        default_node_locations(&MeshPaths::from_env(), &root)
+    );
 }
 
 #[cfg(unix)]
@@ -17996,12 +18031,49 @@ async fn the_slot_with_a_running_node_never_resolves_the_inbox_dir_itself() {
     slot.publish(snapshot);
 
     let (root, locations) = slot
-        .share_locations(|| panic!("a running node protects its own inbox"))
+        .share_locations(
+            || panic!("a running node protects its own inbox"),
+            |_| panic!("a running node protects its own work root"),
+        )
         .unwrap();
 
     assert_eq!(root, started.tmp.path);
     assert_eq!(locations, started.runtime.serving().share_locations(&root));
+    assert_eq!(
+        locations,
+        default_node_locations(&mesh_paths(&started.tmp), &root),
+        "a node started without a work root closes it and serves no work artifacts"
+    );
     assert!(slot.stop().await.unwrap());
+    started.relay_handle.abort();
+}
+
+/// A worker hands the node the work root it already resolved, since it has moved its cwd
+/// into that root and a relative `mesh.worker.work_root` would resolve elsewhere now. That
+/// work root is what marks the node as a worker that serves its artifacts.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_node_given_a_work_root_closes_that_one_and_not_the_configured_one() {
+    let given = TempDir::new("node-work-root-given");
+    let options = NodeOptions {
+        work_root: Some(given.path.clone()),
+        ..NodeOptions::default()
+    };
+    let started = started_runtime_with_options("node-work-root", options, |config| {
+        config.worker.work_root = Some(PathBuf::from("relative-work"));
+    })
+    .await;
+    let root = started.tmp.path.clone();
+    let paths = mesh_paths(&started.tmp);
+
+    assert_eq!(
+        started.runtime.serving().share_locations(&root),
+        ShareLocations::new(&paths.config_dir, &root)
+            .with_cache_dir(&paths.cache_dir)
+            .with_work_root(&given.path)
+            .serving_work_artifacts()
+    );
+    started.runtime.shutdown().await.unwrap();
     started.relay_handle.abort();
 }
 

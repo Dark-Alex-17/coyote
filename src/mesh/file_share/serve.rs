@@ -37,6 +37,7 @@ pub(crate) struct FetchServing {
     cache_dir: PathBuf,
     inbox_dir: Option<PathBuf>,
     work_root: Option<PathBuf>,
+    serves_work_artifacts: bool,
     max_bytes: u64,
     grants: ArcSwap<GrantStore>,
     hooks: MeshHooks,
@@ -62,6 +63,7 @@ impl FetchServing {
             cache_dir,
             inbox_dir,
             work_root: None,
+            serves_work_artifacts: false,
             max_bytes,
             grants: ArcSwap::from_pointee(grants),
             hooks,
@@ -71,13 +73,16 @@ impl FetchServing {
     }
 
     /// Keeps every identity's area under `work_root` from all requesters but its owner.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the runtime wires the configured work root in here")
-    )]
     pub(crate) fn with_work_root(mut self, work_root: PathBuf) -> Self {
         self.work_root = Some(work_root);
         self
+    }
+
+    /// `with_work_root` for a worker, which also serves a requester its own artifacts on
+    /// a grant when the share root is that work root.
+    pub(crate) fn with_worker_work_root(mut self, work_root: PathBuf) -> Self {
+        self.serves_work_artifacts = true;
+        self.with_work_root(work_root)
     }
 
     /// Serves from `grants`, handing back the store it displaces.
@@ -136,6 +141,9 @@ impl FetchServing {
         }
         if let Some(work_root) = &self.work_root {
             locations = locations.with_work_root(work_root);
+        }
+        if self.serves_work_artifacts {
+            locations = locations.serving_work_artifacts();
         }
         locations
     }
@@ -694,11 +702,11 @@ mod tests {
     use crate::config::mesh_config::MAX_FETCH_FILE_BYTES;
     use crate::hooks::HookEvent;
     use crate::mesh::events::{RecordingHookSink, env_value, one_fire};
-    use crate::mesh::mesh_config_dir;
     use crate::mesh::request::{FETCH_PATH, LIST_PATH, PathHash, RequestId, ResponseFrame};
     use crate::mesh::test_support::{TempDir, map};
     use crate::mesh::wire_path::WIRE_PATH_MAX_BYTES;
     use crate::mesh::work::area::{RESERVED_DIRS, RUN_STATE_DIR};
+    use crate::mesh::{mesh_cache_dir, mesh_config_dir};
     #[cfg(unix)]
     use crate::testing::{debug_snapshot, install_log_collector, warn_snapshot};
     use rns_transport::destination::link::LinkId;
@@ -788,8 +796,33 @@ mod tests {
             allow: &[&str],
             serving: impl FnOnce(&TempDir, &Path) -> Arc<FetchServing>,
         ) -> Self {
+            Self::rooted(tag, allow, |tmp| tmp.path.join("workspace"), serving)
+        }
+
+        /// A worker sharing its own work root at the default place, inside the cache dir
+        /// the serving protects, created before serving as the worker creates it.
+        fn worker(tag: &str, allow: &[&str]) -> Self {
+            Self::rooted(
+                tag,
+                allow,
+                |tmp| mesh_cache_dir(&tmp.path.join("cache")).join("work"),
+                |tmp, root| {
+                    Arc::new(
+                        fetch_serving(tmp, MAX_FETCH_FILE_BYTES, None)
+                            .with_worker_work_root(root.to_path_buf()),
+                    )
+                },
+            )
+        }
+
+        fn rooted(
+            tag: &str,
+            allow: &[&str],
+            root: impl FnOnce(&TempDir) -> PathBuf,
+            serving: impl FnOnce(&TempDir, &Path) -> Arc<FetchServing>,
+        ) -> Self {
             let tmp = TempDir::new(tag);
-            let root = tmp.path.join("workspace");
+            let root = root(&tmp);
             fs::create_dir_all(&root).unwrap();
             write_allow(&tmp, allow);
             let serving = serving(&tmp, &root);
@@ -1315,6 +1348,28 @@ mod tests {
 
         assert_eq!(status_of(&reply), "ok");
         sent(reply);
+    }
+
+    #[tokio::test]
+    async fn a_worker_serves_a_granted_artifact_from_its_work_root_inside_the_protected_cache() {
+        let fx = Fixture::worker("fetch-worker-artifact", &["**"]);
+        let own = fx.identity.as_identity().address_hash.to_hex_string();
+        let granted = format!("{own}/s/out/result.txt");
+        let ungranted = format!("{own}/s/out/other.txt");
+        let stranger = format!("{}/s/out/result.txt", stranger_hex());
+        for path in [granted.as_str(), &ungranted, &stranger, "artifacts.json"] {
+            fx.file(path, b"r");
+        }
+        fx.grant(&[&granted, &stranger, "artifacts.json"]);
+
+        let reply = fx.fetch(&granted, None).await;
+        assert_eq!(status_of(&reply), "ok");
+        sent(reply);
+
+        let missing = encoded(fx.fetch("docs/missing.md", None).await);
+        for path in [ungranted.as_str(), &stranger, "artifacts.json"] {
+            assert_eq!(encoded(fx.fetch(path, None).await), missing, "{path}");
+        }
     }
 
     #[tokio::test]

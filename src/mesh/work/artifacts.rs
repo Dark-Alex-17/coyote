@@ -420,13 +420,6 @@ impl ArtifactIndex {
     /// Drops the rows whose grants lapsed by `now` and each identity's oldest rows past
     /// the byte cap, revoking their grants and removing their files. Returns how many
     /// rows went.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the worker does not sweep its artifacts on a timer yet"
-        )
-    )]
     pub(crate) fn evict_over_cap(&self, grants: &GrantStore, now: SystemTime) -> Result<usize> {
         let evicted = self.commit(|doc| Ok(doc.evict(unix_secs(now), self.byte_cap, None)))?;
         Ok(self.retire(evicted, grants))
@@ -665,7 +658,9 @@ fn unix_secs(at: SystemTime) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MAX_FETCH_FILE_BYTES};
+    use crate::config::mesh_config::{
+        DEFAULT_INLINE_MAX_BYTES, MAX_FETCH_FILE_BYTES, WorkerConfig,
+    };
     use crate::mesh::rfc3339_utc;
     use crate::mesh::test_support::work::{served_on_grant, work_root_share_set};
     use crate::mesh::test_support::{TempDir, fake_hash, t_epoch};
@@ -702,10 +697,10 @@ mod tests {
                 "thread-one",
                 IsolationKind::Box,
             );
-            let work_root = tmp.path.join("work");
+            let cache_dir = tmp.path.join("cache");
+            let work_root = WorkerConfig::default().work_root_in(&cache_dir);
             let area = WorkArea::new(&work_root, &identity_hash, &session);
             fs::create_dir_all(area.session_dir()).unwrap();
-            let cache_dir = tmp.path.join("cache");
             Self {
                 index: ArtifactIndex::new(&cache_dir, &work_root),
                 grants: GrantStore::new(&cache_dir, "inst"),
@@ -719,7 +714,7 @@ mod tests {
         }
 
         fn work_root(&self) -> PathBuf {
-            self.tmp.path.join("work")
+            WorkerConfig::default().work_root_in(&self.tmp.path.join("cache"))
         }
 
         fn session_file(&self, relative: &str) -> PathBuf {
@@ -870,7 +865,7 @@ mod tests {
         fx.write("out/result.txt", b"result");
         let published = fx.publish("t1", &fx.collected()).unwrap();
         let path = reference(&published.parts[0]);
-        let set = work_root_share_set(&fx.tmp.path.join("config"), &fx.work_root());
+        let set = work_root_share_set(&fx.tmp.path.join("config"), &fx.tmp.path.join("cache"));
         let now = t_epoch(NOW + 60);
 
         let other_destination = fake_hash(0x3c);
