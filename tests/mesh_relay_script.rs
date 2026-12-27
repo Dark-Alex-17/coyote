@@ -2456,19 +2456,20 @@ fn wiki_dir() -> Option<PathBuf> {
     Some(dir)
 }
 
-/// The text under `heading`, an `## ` line of `page`, up to the next `## ` heading.
-fn wiki_section(page: &str, heading: &str) -> String {
+/// The text under `heading`, an `## ` line of the wiki page `label`, up to the next `## `
+/// heading.
+fn wiki_section(label: &str, page: &str, heading: &str) -> String {
     let marker = format!("\n{heading}\n");
     let at = page
         .find(&marker)
-        .unwrap_or_else(|| panic!("Mesh-Deployment.md has no `{heading}` heading"));
+        .unwrap_or_else(|| panic!("{label} has no `{heading}` heading"));
     let body = &page[at + marker.len()..];
     let end = body.find("\n## ").unwrap_or(body.len());
     body[..end].to_string()
 }
 
-/// A first-time reader follows `Mesh-Deployment.md`'s "Setting up rnsd" with the dry
-/// run: the config the plan prints is the page's fenced block line for line (trimmed,
+/// A first-time reader follows `Mesh-Relays-and-Mailboxes.md`'s "Setting up rnsd" with the
+/// dry run: the config the plan prints is the page's fenced block line for line (trimmed,
 /// in order), it pins the shared instance Coyote attaches to by default
 /// (`share_instance = Yes`, `shared_instance_port = 37428`,
 /// `instance_name = default`, consecutive) and keeps the 4242 listener for the remote
@@ -2477,10 +2478,10 @@ fn wiki_section(page: &str, heading: &str) -> String {
 /// coyote config to add, followed by the Next line. With
 /// `--relay HOST:PORT` the only added lines are the page's second fenced block. The
 /// script-side checks run on every run; the page comparison needs `COYOTE_WIKI_DIR`.
-/// Not a row: it compares the plan with the wiki page named by `COYOTE_WIKI_DIR` and
+/// Not a row: it compares the plan with the wiki pages under `COYOTE_WIKI_DIR` and
 /// the relay plan's config lines with the plain plan's.
 #[test]
-fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line() {
+fn the_dry_run_plan_is_the_config_block_the_relays_page_quotes_line_for_line() {
     let bash = pinned_bash_or_skip!();
     let home = Home::new("plan-vs-wiki");
 
@@ -2598,16 +2599,17 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
         eprintln!("skipping the page comparison: COYOTE_WIKI_DIR unset");
         return;
     };
-    let page = fs::read_to_string(wiki.join("Mesh-Deployment.md")).unwrap();
-    let setup = wiki_section(&page, "## Setting up rnsd");
+    let relays_label = "Mesh-Relays-and-Mailboxes.md";
+    let relays = fs::read_to_string(wiki.join(relays_label)).unwrap();
+    let setup = wiki_section(relays_label, &relays, "## Setting up rnsd");
     let blocks = fenced_text_blocks(&setup);
     assert!(
         blocks.len() >= 2,
-        "Mesh-Deployment.md's `## Setting up rnsd` has fewer than two fenced text blocks"
+        "Mesh-Relays-and-Mailboxes.md's `## Setting up rnsd` has fewer than two fenced text blocks"
     );
     assert_eq!(
         plain, blocks[0],
-        "the config the dry run prints is not Mesh-Deployment.md's first fenced block, line for line"
+        "the config the dry run prints is not Mesh-Relays-and-Mailboxes.md's first fenced block, line for line"
     );
     let page_stanza: Vec<String> = blocks[1]
         .iter()
@@ -2618,11 +2620,13 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
         .collect();
     assert_eq!(
         relay_stanza, page_stanza,
-        "the `--relay` stanza the dry run appends is not Mesh-Deployment.md's second fenced block"
+        "the `--relay` stanza the dry run appends is not Mesh-Relays-and-Mailboxes.md's second fenced block"
     );
 
-    let two_laptops = wiki_section(&page, "## Two laptops on one network");
-    let yaml: Vec<String> = two_laptops
+    let started_label = "Mesh-Getting-Started.md";
+    let started = fs::read_to_string(wiki.join(started_label)).unwrap();
+    let two_machines = wiki_section(started_label, &started, "## Two machines on one network");
+    let yaml: Vec<String> = two_machines
         .lines()
         .skip_while(|line| line.trim() != "```yaml")
         .skip(1)
@@ -2633,7 +2637,7 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     assert_eq!(
         yaml_trimmed,
         ["mesh:", "enabled: true"],
-        "Mesh-Deployment.md's `## Two laptops on one network` yaml block adds more than enabled: true, though the script says there is nothing to add"
+        "Mesh-Getting-Started.md's `## Two machines on one network` yaml block adds more than enabled: true, though the script says there is nothing to add"
     );
 
     // The silent-LAN fix: one host listens on its LAN address, the others run the script
@@ -2644,7 +2648,13 @@ fn the_dry_run_plan_is_the_config_block_the_deployment_page_quotes_line_for_line
     ));
     assert_eq!(code, 0, "stdout:\n{lan_out}\nstderr:\n{err}");
     let lan_relay_stanza = planned_config_lines(&lan_out)[plain.len()..].to_vec();
-    let silent = wiki_section(&page, "## When the LAN is silent");
+    let troubleshooting_label = "Mesh-Troubleshooting.md";
+    let troubleshooting = fs::read_to_string(wiki.join(troubleshooting_label)).unwrap();
+    let silent = wiki_section(
+        troubleshooting_label,
+        &troubleshooting,
+        "## When the LAN is silent",
+    );
     let silent_blocks = fenced_text_blocks(&silent);
     let server = silent_blocks
         .iter()

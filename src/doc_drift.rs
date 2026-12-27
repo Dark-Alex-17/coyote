@@ -3959,14 +3959,14 @@ fn the_pages_state_the_heartbeat_period_the_constants_set() {
             ],
         ),
         (
-            "Mesh-Deployment.md",
+            "Mesh-Getting-Started.md",
             vec![
                 "No peers after an hour".to_string(),
-                slack.clone(),
                 new_sessions,
                 known_sessions,
             ],
         ),
+        ("Mesh-Relays-and-Mailboxes.md", vec![slack.clone()]),
         ("Mesh-Platform-Support.md", vec![slack]),
     ];
     let needles: Vec<String> = pages
@@ -4081,7 +4081,7 @@ fn the_timer_comments_name_the_floor_and_range_the_code_enforces() {
 }
 
 #[test]
-fn the_commands_and_deployment_pages_quote_the_interface_states_config_show_prints() {
+fn the_commands_and_troubleshooting_pages_quote_the_interface_states_config_show_prints() {
     let states = interface_states();
     let page = states.join("\n\n");
     assert_eq!(phrase_hits("fixture", &page, &states), Vec::<String>::new());
@@ -4100,7 +4100,7 @@ fn the_commands_and_deployment_pages_quote_the_interface_states_config_show_prin
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
-    for label in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
+    for label in ["Mesh-Commands.md", "Mesh-Troubleshooting.md"] {
         hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &states));
     }
     report("interface states the pages do not quote", &hits);
@@ -4339,16 +4339,16 @@ fn the_pages_quote_the_off_lines_and_the_session_exit_line_as_the_code_prints_th
     report("off and session-exit lines the pages do not quote", &hits);
 }
 
-/// The Commands and Deployment pages quote every `WARNING:` line `.mesh on` prints for an
+/// The Commands and Troubleshooting pages quote every `WARNING:` line `.mesh on` prints for an
 /// interface that did not come up.
 #[test]
-fn the_commands_and_deployment_pages_quote_the_interface_warning_lines() {
+fn the_commands_and_troubleshooting_pages_quote_the_interface_warning_lines() {
     let needles = interface_warning_lines();
     assert_phrase_fixture(&needles);
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
-    for label in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
+    for label in ["Mesh-Commands.md", "Mesh-Troubleshooting.md"] {
         hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
     }
     report("interface warnings the pages do not quote", &hits);
@@ -4525,7 +4525,7 @@ fn the_status_section_quotes_the_rnsd_line_in_each_state() {
 
 /// The `.mesh config show` sample is the key/value table with the default `rnsd` row and
 /// a fresh node's facts in the order the code draws them, and the section and the
-/// Deployment page's host step quote the loopback `reach` row.
+/// Relays and Mailboxes page's host step quote the loopback `reach` row.
 #[test]
 fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopback_reach() {
     let rnsd = format!("127.0.0.1:37428{RNSD_ROW_GAP}{}", InterfaceState::Connected);
@@ -4564,14 +4564,14 @@ fn the_config_show_sample_is_the_key_value_table_and_the_pages_quote_the_loopbac
         Some(rnsd.as_str()),
         "the {RNSD_KEY} row is not the default rnsd's endpoint and state: {rows:?}"
     );
-    let deployment = "Mesh-Deployment.md";
+    let relays = "Mesh-Relays-and-Mailboxes.md";
     let host = section(
-        &wiki_page(&wiki, deployment),
+        &wiki_page(&wiki, relays),
         "### 1. The host: Coyote is a client of your `rnsd`",
     )
-    .expect("Mesh-Deployment.md has a host step");
+    .expect("Mesh-Relays-and-Mailboxes.md has a host step");
     let mut hits = phrase_hits(label, &show, &reach);
-    hits.extend(phrase_hits(deployment, &host, &reach));
+    hits.extend(phrase_hits(relays, &host, &reach));
     report("loopback reach rows the pages do not quote", &hits);
 }
 
@@ -4841,7 +4841,7 @@ fn the_on_section_quotes_the_join_line() {
     report("join lines that differ from the code", &hits);
 }
 
-/// The Configuration page's `enabled` section and the Deployment page quote the line an
+/// The Configuration page's `enabled` section and the Getting Started page quote the line an
 /// autostart join prints, with the session and short destination as placeholders.
 #[test]
 fn the_pages_quote_the_autostart_join_line() {
@@ -4856,7 +4856,7 @@ fn the_pages_quote_the_autostart_join_line() {
         &enabled,
         &joined,
     );
-    let label = "Mesh-Deployment.md";
+    let label = "Mesh-Getting-Started.md";
     hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &joined));
     report("join lines that differ from the code", &hits);
 }
@@ -4889,10 +4889,10 @@ fn the_log_path_variable_the_pages_name_is_the_one_the_code_reads() {
     report("log path statements that differ from the code", &hits);
 }
 
-/// The Commands and Deployment pages quote the `Local rnsd` failure text the node formats
+/// The Commands and Troubleshooting pages quote the `Local rnsd` failure text the node formats
 /// as it joins, each piece of text around a placeholder as the node spells it.
 #[test]
-fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats_them() {
+fn the_commands_and_troubleshooting_pages_quote_the_join_failures_as_the_node_formats_them() {
     let needles = [
         LOCAL_JOIN_FAILURE_LEAD,
         LOCAL_JOIN_FAILURE_REASON,
@@ -4903,13 +4903,13 @@ fn the_commands_and_deployment_pages_quote_the_join_failures_as_the_node_formats
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
-    for label in ["Mesh-Commands.md", "Mesh-Deployment.md"] {
+    for label in ["Mesh-Commands.md", "Mesh-Troubleshooting.md"] {
         hits.extend(phrase_hits(label, &wiki_page(&wiki, label), &needles));
     }
     report("join failure pieces the pages do not quote", &hits);
 }
 
-/// The Deployment page's "Moving between networks" section and the Commands page quote
+/// The Troubleshooting page's "Moving between networks" section and the Commands page quote
 /// the network-change and reconnect greetings, each with its announced tail.
 /// `the_upstream_line_is_built_from_the_pieces_doc_drift_quotes` holds `upstream_line` to
 /// this splice order.
@@ -4923,12 +4923,12 @@ fn the_pages_quote_the_upstream_greeting_lines() {
 
     let Some(wiki) = wiki_dir() else { return };
     let moving = section(
-        &wiki_page(&wiki, "Mesh-Deployment.md"),
+        &wiki_page(&wiki, "Mesh-Troubleshooting.md"),
         "## Moving between networks",
     )
-    .expect("Mesh-Deployment.md has a Moving between networks section");
+    .expect("Mesh-Troubleshooting.md has a Moving between networks section");
     let mut hits = phrase_hits(
-        "Mesh-Deployment.md's Moving between networks section",
+        "Mesh-Troubleshooting.md's Moving between networks section",
         &moving,
         &lines,
     );
@@ -5124,7 +5124,11 @@ fn the_mesh_pages_tell_the_restart_story_as_a_path_request_with_the_timeout_the_
             Some("## A two-machine walkthrough on Windows"),
             &walkthrough,
         ),
-        ("Mesh-Deployment.md", Some("## Relay gotchas"), &gotchas),
+        (
+            "Mesh-Relays-and-Mailboxes.md",
+            Some("## Relay gotchas"),
+            &gotchas,
+        ),
         ("Mesh-File-Sharing.md", Some("## The verbs"), &verbs),
         ("Mesh-Configuration.md", Some("## Timers"), &timers),
         ("Mesh.md", None, &peers_keys),
@@ -5470,10 +5474,10 @@ fn the_inbox_section_shows_the_block_shape_and_quotes_the_clear_lines() {
             "Mesh-Platform-Support.md",
             format!("{}<id8>", segment(INBOX_ANSWERING)),
         ),
-        ("Mesh-Deployment.md", INBOX_FROM.to_string()),
-        ("Mesh-Deployment.md", INBOX_OWN_LEAD.to_string()),
+        ("Mesh-Getting-Started.md", INBOX_FROM.to_string()),
+        ("Mesh-Getting-Started.md", INBOX_OWN_LEAD.to_string()),
         (
-            "Mesh-Deployment.md",
+            "Mesh-Getting-Started.md",
             format!("{}<id8>", segment(INBOX_ANSWERING)),
         ),
     ];
@@ -6944,18 +6948,19 @@ fn the_configuration_page_quotes_the_propagation_nodes_refusal() {
     );
 }
 
-/// A first-time reader of `Mesh-Deployment.md` climbs rung 1 and the two-laptop walk as a
-/// client of the host rnsd: the rung is headed `Coyote is a client of your rnsd`, its
+/// A first-time reader climbs rung 1 on `Mesh-Relays-and-Mailboxes.md` and the two-machine
+/// walk on `Mesh-Getting-Started.md` as a client of the host rnsd: the rung is headed
+/// `Coyote is a client of your rnsd`, its
 /// `reach` row is the one `reach_line` splices, the label and row name the `@rns/default`
 /// form Linux and Android show, and it says the 4242 listener is on loopback, that
 /// sessions on this host do not need it, and that other hosts need a reachable
-/// `listen_ip`; the two-laptop walk says it is stage 1 of the mesh test plan, that both
+/// `listen_ip`; the two-machine walk says it is stage 1 of the mesh test plan, that both
 /// sessions attach over the shared instance without dialing 4242, its yaml block is
 /// `enabled: true` alone, its text block is the one line `joined_line` prints, and the
 /// prose after it names `.mesh config show` for the interfaces with the `@rns/default`
 /// form.
 #[test]
-fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rnsd() {
+fn rung_one_and_the_two_machine_walk_run_through_the_local_rnsd() {
     let joined = joined_line_needle();
     let reach = format!("{LOOPBACK_REACH_LEAD}127.0.0.1:37428{LOOPBACK_REACH_TAIL}");
     let rung_needles = [
@@ -6978,14 +6983,22 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
     assert_phrase_fixture(&walk_needles);
 
     let Some(wiki) = wiki_dir() else { return };
-    let page = wiki_page(&wiki, "Mesh-Deployment.md");
-    let rung = section(&page, "### 1. The host: Coyote is a client of your `rnsd`")
-        .expect("Mesh-Deployment.md has rung 1");
-    let walk = section(&page, "## Two laptops on one network")
-        .expect("Mesh-Deployment.md has a Two laptops on one network section");
-    let mut hits = phrase_hits("Mesh-Deployment.md's rung 1", &rung, &rung_needles);
+    let relays = wiki_page(&wiki, "Mesh-Relays-and-Mailboxes.md");
+    let rung = section(
+        &relays,
+        "### 1. The host: Coyote is a client of your `rnsd`",
+    )
+    .expect("Mesh-Relays-and-Mailboxes.md has rung 1");
+    let started = wiki_page(&wiki, "Mesh-Getting-Started.md");
+    let walk = section(&started, "## Two machines on one network")
+        .expect("Mesh-Getting-Started.md has a Two machines on one network section");
+    let mut hits = phrase_hits(
+        "Mesh-Relays-and-Mailboxes.md's rung 1",
+        &rung,
+        &rung_needles,
+    );
     hits.extend(phrase_hits(
-        "Mesh-Deployment.md's `## Two laptops on one network`",
+        "Mesh-Getting-Started.md's `## Two machines on one network`",
         &walk,
         &walk_needles,
     ));
@@ -6999,17 +7012,17 @@ fn the_deployment_page_rung_one_and_the_two_laptop_walk_run_through_the_local_rn
     };
     if fence("yaml") != ["mesh:", "enabled: true"] {
         hits.push(
-            "Mesh-Deployment.md: the two-laptop walk's `mesh:` block is not `enabled: true` alone"
+            "Mesh-Getting-Started.md: the two-machine walk's `mesh:` block is not `enabled: true` alone"
                 .to_string(),
         );
     }
     if fence("text") != [joined.clone()] {
         hits.push(format!(
-            "Mesh-Deployment.md: the two-laptop walk's join block is not the one line joined_line prints, {joined:?}"
+            "Mesh-Getting-Started.md: the two-machine walk's join block is not the one line joined_line prints, {joined:?}"
         ));
     }
     report(
-        "rung 1 and two-laptop phrases Mesh-Deployment.md does not carry",
+        "rung 1 and two-machine phrases the pages do not carry",
         &hits,
     );
 }
@@ -8059,7 +8072,7 @@ mod mesh_docs {
     const SCOPE_LEAD: &str = "SCOPE: Session Coordination & Presence Exchange";
     /// What the README's and the Configuration page's `rnsd.port` rows say a set port does.
     const RNSD_PORT_ON_EVERY_PLATFORM: &str = "dials TCP `127.0.0.1:<port>` on every platform";
-    /// The live-sharing sentence the two-sessions prose carries on the Deployment and
+    /// The live-sharing sentence the two-sessions prose carries on the Getting Started and
     /// Configuration pages alike, whitespace flattened: the trust list is reloaded before
     /// every decision and written under its lock, so nothing needs splitting for a change
     /// made in one REPL to hold in the other.
@@ -9374,7 +9387,7 @@ mod mesh_docs {
     /// `mesh.enabled`'s commented yaml line is one text on every surface and names both
     /// moments the REPL joins (a session at start, a session entered later), the `.mesh off`
     /// hold and the one-shot exclusion; the README row, the Keys row, the `enabled` section,
-    /// the Mesh lead and the Deployment walkthrough say the same in prose. The
+    /// the Mesh lead and the Getting Started walkthrough say the same in prose. The
     /// template/example/README comparison runs on every run.
     #[test]
     fn the_enabled_line_names_the_session_entered_later_on_every_surface() {
@@ -9471,7 +9484,7 @@ mod mesh_docs {
             ],
         );
         prose(
-            "Mesh-Deployment.md",
+            "Mesh-Getting-Started.md",
             &[
                 "`.session a` then joins by itself",
                 "`.mesh off` keeps the mesh off for the rest of the run",
@@ -9585,7 +9598,7 @@ mod mesh_docs {
     }
 
     /// The join failure is built from the pieces doc_drift holds the Commands and
-    /// Deployment pages to. The producer is private, so its format string is read here,
+    /// Troubleshooting pages to. The producer is private, so its format string is read here,
     /// the only one of its kind.
     #[test]
     fn the_join_failures_are_built_from_the_pieces_doc_drift_quotes() {
@@ -9608,7 +9621,7 @@ mod mesh_docs {
     }
 
     /// The upstream greeting lines are built from the `UPSTREAM_*` pieces whose bytes
-    /// doc_drift pins. The Deployment and Commands pages are held to those pieces, in this
+    /// doc_drift pins. The Troubleshooting and Commands pages are held to those pieces, in this
     /// splice order, by `the_pages_quote_the_upstream_greeting_lines`.
     /// `upstream_line` is private, so its format strings are read here.
     #[test]
@@ -10271,9 +10284,9 @@ mod mesh_docs {
     }
 
     /// The decision tree, from `**Which setup?**` through `reached through the local rnsd.`,
-    /// is one text on the Mesh and Deployment pages.
+    /// is one text on the Mesh and Getting Started pages.
     #[test]
-    fn the_decision_tree_is_byte_identical_on_the_mesh_and_deployment_pages() {
+    fn the_decision_tree_is_byte_identical_on_the_mesh_and_getting_started_pages() {
         let fixture = "intro\n**Which setup?** lead\n1. one\n\nconfigured in rnsd and\nreached through the local rnsd.\nAll of it is elsewhere.\n";
         assert_eq!(
             decision_tree("fixture", fixture),
@@ -10282,11 +10295,13 @@ mod mesh_docs {
         );
         let Some(wiki) = wiki_dir() else { return };
         let mesh = decision_tree("Mesh.md", &read(wiki.join("Mesh.md")));
-        let deployment =
-            decision_tree("Mesh-Deployment.md", &read(wiki.join("Mesh-Deployment.md")));
+        let started = decision_tree(
+            "Mesh-Getting-Started.md",
+            &read(wiki.join("Mesh-Getting-Started.md")),
+        );
         assert_eq!(
-            mesh, deployment,
-            "the decision tree differs between Mesh.md and Mesh-Deployment.md"
+            mesh, started,
+            "the decision tree differs between Mesh.md and Mesh-Getting-Started.md"
         );
         assert!(
             !mesh.contains("All of it is on"),
@@ -10294,14 +10309,16 @@ mod mesh_docs {
         );
     }
 
-    /// The Deployment page keeps its section order, leads with the one-liner and the local
-    /// rnsd default, climbs the ladder local rnsd, then team relay, then `type: public`, and quotes
-    /// the relay script: every line of the rnsd config it writes, its firewall sentence (on
-    /// the Platform page too), its usage lines, its exit codes, both root refusals and the
-    /// enable command it prints when no user session bus answers. The script-side shape
-    /// checks run on every run.
+    /// The Deployment page is a short page whose sections point to Getting Started, Relays and
+    /// Mailboxes and Troubleshooting, and those pages keep the setup sections in order.
+    /// Getting Started's `## Before you start` carries the one-liner and the local rnsd
+    /// default; the Relays page climbs the ladder local rnsd, then team relay, then community
+    /// node, and quotes the relay script: every line of the rnsd config it writes, its
+    /// firewall sentence (on the Platform page too), its usage lines, its exit codes, both
+    /// root refusals and the enable command it prints when no user session bus answers. The
+    /// script-side shape checks run on every run.
     #[test]
-    fn the_deployment_page_keeps_its_section_order_and_quotes_the_relay_script() {
+    fn the_setup_pages_keep_their_section_order_and_quote_the_relay_script() {
         const SH: &str = "scripts/mesh-relay.sh";
         const PS1: &str = "scripts/mesh-relay.ps1";
         let config_lines: Vec<String> = ["settings_text", "interfaces_text", "config_text"]
@@ -10386,33 +10403,87 @@ mod mesh_docs {
         );
 
         let Some(wiki) = wiki_dir() else { return };
-        let page = read(wiki.join("Mesh-Deployment.md"));
+        let deployment = read(wiki.join("Mesh-Deployment.md"));
+        let started = read(wiki.join("Mesh-Getting-Started.md"));
+        let page = read(wiki.join("Mesh-Relays-and-Mailboxes.md"));
+        let troubleshooting = read(wiki.join("Mesh-Troubleshooting.md"));
         let platform = read(wiki.join("Mesh-Platform-Support.md"));
 
-        let sections: Vec<&str> = headings(&page)
+        let pointers: Vec<&str> = headings(&deployment)
             .into_iter()
             .filter_map(|line| line.strip_prefix("## "))
             .collect();
         assert_eq!(
-            sections,
+            pointers,
             [
-                "The ladder",
-                "Setting up rnsd",
-                "When the LAN is silent",
-                "Two laptops on one network",
-                "Moving between networks",
-                "Joining with some interfaces down",
-                "Running without rnsd",
-                "Two sessions on one host",
-                "Relay gotchas",
-                "Propagation nodes",
-                "Identity portability",
-                "Success looks like",
+                "Pairing two sessions",
+                "Setting up the mesh service and relays",
+                "When sessions do not see each other",
             ],
             "Mesh-Deployment.md's `## ` headings moved"
         );
+        for (heading, target) in [
+            ("## Pairing two sessions", "](Mesh-Getting-Started)"),
+            (
+                "## Setting up the mesh service and relays",
+                "](Mesh-Relays-and-Mailboxes)",
+            ),
+            (
+                "## When sessions do not see each other",
+                "](Mesh-Troubleshooting)",
+            ),
+        ] {
+            assert!(
+                section("Mesh-Deployment.md", &deployment, heading).contains(target),
+                "Mesh-Deployment.md's `{heading}` does not link {target}"
+            );
+        }
+        for (label, text, order) in [
+            (
+                "Mesh-Getting-Started.md",
+                &started,
+                &[
+                    "Before you start",
+                    "Two sessions on one machine",
+                    "Two machines on one network",
+                ][..],
+            ),
+            (
+                "Mesh-Relays-and-Mailboxes.md",
+                &page,
+                &[
+                    "How far your sessions reach",
+                    "Setting up rnsd",
+                    "Running without rnsd",
+                    "Relay gotchas",
+                    "Mailbox servers",
+                    "Propagation nodes",
+                ][..],
+            ),
+            (
+                "Mesh-Troubleshooting.md",
+                &troubleshooting,
+                &[
+                    "When nothing is seen",
+                    "When the LAN is silent",
+                    "Moving between networks",
+                    "Joining with some interfaces down",
+                ][..],
+            ),
+        ] {
+            let found: Vec<&str> = headings(text)
+                .into_iter()
+                .filter_map(|line| line.strip_prefix("## "))
+                .filter(|heading| order.contains(heading))
+                .collect();
+            assert_eq!(found, order, "{label}'s setup sections moved");
+        }
 
-        let intro = flat(&lead(&page));
+        let intro = flat(&section(
+            "Mesh-Getting-Started.md",
+            &started,
+            "## Before you start",
+        ));
         for needle in [
             "local rnsd at 127.0.0.1:37428",
             "rnsd",
@@ -10420,11 +10491,15 @@ mod mesh_docs {
         ] {
             assert!(
                 intro.contains(needle),
-                "Mesh-Deployment.md does not say {needle:?} before its first `## ` heading:\n{intro}"
+                "Mesh-Getting-Started.md's `## Before you start` does not say {needle:?}:\n{intro}"
             );
         }
 
-        let ladder = section("Mesh-Deployment.md", &page, "## The ladder");
+        let ladder = section(
+            "Mesh-Relays-and-Mailboxes.md",
+            &page,
+            "## How far your sessions reach",
+        );
         let rungs: Vec<&str> = ladder
             .lines()
             .filter(|line| line.starts_with("### "))
@@ -10438,30 +10513,30 @@ mod mesh_docs {
         }
         assert!(
             page.contains("\"Private\" means network reachability, not access control."),
-            "Mesh-Deployment.md no longer says what \"private\" means"
+            "Mesh-Relays-and-Mailboxes.md no longer says what \"private\" means"
         );
         let team = flat(&section(
-            "Mesh-Deployment.md",
+            "Mesh-Relays-and-Mailboxes.md",
             &page,
             "### 2. The team: a relay in rnsd's config",
         ));
         let relay_is_rnsd = "The relay is an rnsd on a host your team reaches (scripts/mesh-relay.sh there, with listen_ip opened); a propagation node is optional, see [Propagation nodes](#propagation-nodes).";
         assert!(
             team.contains(relay_is_rnsd),
-            "Mesh-Deployment.md's team rung does not say {relay_is_rnsd:?}:\n{team}"
+            "Mesh-Relays-and-Mailboxes.md's team rung does not say {relay_is_rnsd:?}:\n{team}"
         );
 
-        let setup = section("Mesh-Deployment.md", &page, "## Setting up rnsd");
+        let setup = section("Mesh-Relays-and-Mailboxes.md", &page, "## Setting up rnsd");
         let setup_lines: Vec<&str> = setup.lines().map(str::trim).collect();
         for line in &config_lines {
             assert!(
                 setup_lines.contains(&line.as_str()),
-                "Mesh-Deployment.md's `## Setting up rnsd` does not quote the config line {line:?}"
+                "Mesh-Relays-and-Mailboxes.md's `## Setting up rnsd` does not quote the config line {line:?}"
             );
         }
         assert!(
             flat(&setup).contains(&no_bus_enable),
-            "Mesh-Deployment.md's `## Setting up rnsd` does not quote the no-bus enable command {no_bus_enable:?}"
+            "Mesh-Relays-and-Mailboxes.md's `## Setting up rnsd` does not quote the no-bus enable command {no_bus_enable:?}"
         );
         let setup_prose = flat(&setup).replace('`', "");
         for needle in [
@@ -10477,7 +10552,7 @@ mod mesh_docs {
         ] {
             assert!(
                 setup_prose.contains(needle),
-                "Mesh-Deployment.md's `## Setting up rnsd` does not say {needle:?}:\n{setup}"
+                "Mesh-Relays-and-Mailboxes.md's `## Setting up rnsd` does not say {needle:?}:\n{setup}"
             );
         }
         let platform_rnsd = section(
@@ -10486,7 +10561,10 @@ mod mesh_docs {
             "## Running rnsd per platform",
         );
         for (label, text) in [
-            ("Mesh-Deployment.md's `## Setting up rnsd`", &setup),
+            (
+                "Mesh-Relays-and-Mailboxes.md's `## Setting up rnsd`",
+                &setup,
+            ),
             (
                 "Mesh-Platform-Support.md's `## Running rnsd per platform`",
                 &platform_rnsd,
@@ -10506,7 +10584,7 @@ mod mesh_docs {
         }
 
         for (label, text) in [
-            ("Mesh-Deployment.md", &page),
+            ("Mesh-Relays-and-Mailboxes.md", &page),
             ("Mesh-Platform-Support.md", &platform),
         ] {
             assert!(
@@ -10522,14 +10600,14 @@ mod mesh_docs {
                 .unwrap_or_else(|| panic!("usage line {line:?} has no two-space gap"));
             assert!(
                 page.contains(&format!("`{flag}`")),
-                "Mesh-Deployment.md's flag table has no `{flag}`"
+                "Mesh-Relays-and-Mailboxes.md's flag table has no `{flag}`"
             );
             if effect.contains("${") {
                 continue;
             }
             assert!(
                 page.contains(effect.trim()),
-                "Mesh-Deployment.md's flag table does not say {:?} for `{flag}`",
+                "Mesh-Relays-and-Mailboxes.md's flag table does not say {:?} for `{flag}`",
                 effect.trim()
             );
         }
@@ -10537,13 +10615,13 @@ mod mesh_docs {
         let prose = flat(&page).replace('`', "");
         assert!(
             prose.contains(&exit_codes),
-            "Mesh-Deployment.md does not spell the exit codes as {SH}'s header does:\n{exit_codes}"
+            "Mesh-Relays-and-Mailboxes.md does not spell the exit codes as {SH}'s header does:\n{exit_codes}"
         );
 
         for refusal in [root_refusal.as_str(), admin_refusal] {
             assert!(
                 page.contains(refusal),
-                "Mesh-Deployment.md does not quote the refusal {refusal:?}"
+                "Mesh-Relays-and-Mailboxes.md does not quote the refusal {refusal:?}"
             );
         }
     }
@@ -10552,7 +10630,7 @@ mod mesh_docs {
     /// linger hint, quotes the macOS and Windows firewall prompts as the scripts word them,
     /// carries the macOS firewall pointer `firewall_pointer_darwin` prints (the log line, the
     /// System Settings path and the loopback-only exemption, read from the script), and links
-    /// the Deployment sections that replaced the two-instance recipe. The script-side shape
+    /// the Relays and Mailboxes sections that replaced the two-instance recipe. The script-side shape
     /// checks run on every run.
     #[test]
     fn the_platform_page_names_the_services_and_quotes_the_firewall_prompts() {
@@ -10650,8 +10728,8 @@ mod mesh_docs {
         );
 
         for anchor in [
-            "Mesh-Deployment#setting-up-rnsd",
-            "Mesh-Deployment#running-without-rnsd",
+            "Mesh-Relays-and-Mailboxes#setting-up-rnsd",
+            "Mesh-Relays-and-Mailboxes#running-without-rnsd",
         ] {
             assert!(
                 page.contains(&format!("]({anchor})")),
@@ -10661,8 +10739,7 @@ mod mesh_docs {
     }
 
     #[test]
-    fn the_config_show_section_quotes_the_node_off_line_and_the_deployment_page_the_selection_rule()
-    {
+    fn the_config_show_section_quotes_the_node_off_line_and_the_relays_page_the_selection_rule() {
         let node_off = const_str("src/repl/mesh.rs", "NODE_OFF_LINE");
 
         let Some(wiki) = wiki_dir() else { return };
@@ -10673,14 +10750,18 @@ mod mesh_docs {
             "the `.mesh config show` section does not quote the node-off line {node_off:?}"
         );
 
-        let deployment = read(wiki.join("Mesh-Deployment.md"));
-        let nodes = section("Mesh-Deployment.md", &deployment, "## Propagation nodes");
+        let relays = read(wiki.join("Mesh-Relays-and-Mailboxes.md"));
+        let nodes = section(
+            "Mesh-Relays-and-Mailboxes.md",
+            &relays,
+            "## Propagation nodes",
+        );
         assert!(
             flat(&nodes).contains("nearest by hops (an operator-pinned node goes first, see below)")
                 && flat(&nodes).contains(
                     "while any of them is filed Coyote posts to and fetches from pinned nodes only, asking each of them once per sync interval; other filed nodes are used only when no pinned node is filed"
                 ),
-            "Mesh-Deployment.md's Propagation nodes section does not state the selection rule"
+            "Mesh-Relays-and-Mailboxes.md's Propagation nodes section does not state the selection rule"
         );
     }
 
@@ -10932,7 +11013,7 @@ mod mesh_docs {
         assert!(hits.is_empty(), "{}", hits.join("\n"));
     }
 
-    /// The two-sessions prose on the Deployment and Configuration pages carries the same
+    /// The two-sessions prose on the Getting Started and Configuration pages carries the same
     /// `mesh/trust.yaml` live-sharing sentence, and the Directories section keeps the split
     /// rule: nothing split to run, both directories split for two identities.
     #[test]
@@ -10940,7 +11021,10 @@ mod mesh_docs {
         let Some(wiki) = wiki_dir() else { return };
         let configuration = read(wiki.join("Mesh-Configuration.md"));
         for (label, text) in [
-            ("Mesh-Deployment.md", read(wiki.join("Mesh-Deployment.md"))),
+            (
+                "Mesh-Getting-Started.md",
+                read(wiki.join("Mesh-Getting-Started.md")),
+            ),
             ("Mesh-Configuration.md", configuration.clone()),
         ] {
             assert!(
@@ -11254,10 +11338,10 @@ mod mesh_docs {
     #[test]
     fn the_walkthroughs_show_a_messages_answer_as_a_reply_in_its_thread() {
         let Some(wiki) = wiki_dir() else { return };
-        let deployment = flat(&section(
-            "Mesh-Deployment.md",
-            &read(wiki.join("Mesh-Deployment.md")),
-            "## Two sessions on one host",
+        let started = flat(&section(
+            "Mesh-Getting-Started.md",
+            &read(wiki.join("Mesh-Getting-Started.md")),
+            "## Two sessions on one machine",
         ));
         for needle in [
             "`[mesh:reply] <A's name> replies: ...`",
@@ -11265,8 +11349,8 @@ mod mesh_docs {
             "`<id8>` being the id the `Sent` line named",
         ] {
             assert!(
-                deployment.contains(needle),
-                "Mesh-Deployment.md's Two sessions on one host does not carry {needle:?}:\n{deployment}"
+                started.contains(needle),
+                "Mesh-Getting-Started.md's Two sessions on one machine does not carry {needle:?}:\n{started}"
             );
         }
     }
@@ -13278,11 +13362,11 @@ mod mesh_docs {
     /// and why (a relay's announce rate check, strict compare), and that the node table
     /// survives a restart.
     #[test]
-    fn mesh_deployment_says_why_a_propagation_node_announces_past_the_hour() {
+    fn mesh_relays_page_says_why_a_propagation_node_announces_past_the_hour() {
         let Some(wiki) = wiki_dir() else { return };
-        let page = read(wiki.join("Mesh-Deployment.md"));
+        let page = read(wiki.join("Mesh-Relays-and-Mailboxes.md"));
         let text = flat(&section(
-            "Mesh-Deployment.md",
+            "Mesh-Relays-and-Mailboxes.md",
             &page,
             "## Propagation nodes",
         ));
@@ -13299,7 +13383,7 @@ mod mesh_docs {
         ] {
             assert!(
                 text.contains(needle),
-                "Mesh-Deployment.md's propagation-node section lacks {needle:?}"
+                "Mesh-Relays-and-Mailboxes.md's propagation-node section lacks {needle:?}"
             );
         }
     }
@@ -13318,7 +13402,7 @@ mod mesh_docs {
                     &containers,
                     "## Propagation nodes",
                 )),
-                "Coyote ships no propagation node image, and one is optional. A container's rnsd dials your team's relay with `COYOTE_MESH_RELAY=<host>:4242`; any lxmd or public store-and-forward node reachable from there serves held messages, see [Mesh Deployment](Mesh-Deployment#propagation-nodes).",
+                "Coyote ships no propagation node image, and one is optional. A container's rnsd dials your team's relay with `COYOTE_MESH_RELAY=<host>:4242`; any lxmd or public store-and-forward node reachable from there serves held messages, see [Mesh Relays and Mailboxes](Mesh-Relays-and-Mailboxes#propagation-nodes).",
             ),
             (
                 "Mesh-Platform-Support.md",
@@ -13328,11 +13412,11 @@ mod mesh_docs {
             (
                 "Mesh-Commands.md",
                 flat(&read(wiki.join("Mesh-Commands.md"))),
-                "(the node's announce_interval apart, see [Mesh Deployment](Mesh-Deployment#propagation-nodes))",
+                "(the node's announce_interval apart, see [Mesh Relays and Mailboxes](Mesh-Relays-and-Mailboxes#propagation-nodes))",
             ),
             (
-                "Mesh-Deployment.md",
-                flat(&read(wiki.join("Mesh-Deployment.md"))),
+                "Mesh-Troubleshooting.md",
+                flat(&read(wiki.join("Mesh-Troubleshooting.md"))),
                 "A propagation node is optional; if your team uses one, list its hash under",
             ),
         ] {
@@ -13351,18 +13435,17 @@ mod mesh_docs {
     }
 
     /// `mesh.propagation_nodes` is described where an owner looks for it: the propagation-node
-    /// section of the deployment page names the key and the announce wait it avoids,
+    /// section of the relays page names the key and the announce wait it avoids,
     /// and the configuration page carries its yaml line, its table row and a section on what
     /// `.mesh config show` prints for it. The doc_drift page checks outside this module hold
     /// the page to the refusal `validate` gives a bad entry.
     #[test]
-    fn the_configured_propagation_nodes_key_is_described_on_the_deployment_and_configuration_pages()
-    {
+    fn the_configured_propagation_nodes_key_is_described_on_the_relays_and_configuration_pages() {
         let Some(wiki) = wiki_dir() else { return };
-        let deployment = read(wiki.join("Mesh-Deployment.md"));
+        let relays = read(wiki.join("Mesh-Relays-and-Mailboxes.md"));
         let nodes = flat(&section(
-            "Mesh-Deployment.md",
-            &deployment,
+            "Mesh-Relays-and-Mailboxes.md",
+            &relays,
             "## Propagation nodes",
         ));
         for needle in [
@@ -13374,7 +13457,7 @@ mod mesh_docs {
         ] {
             assert!(
                 nodes.contains(needle),
-                "Mesh-Deployment.md's propagation-node section lacks {needle:?}"
+                "Mesh-Relays-and-Mailboxes.md's propagation-node section lacks {needle:?}"
             );
         }
 
@@ -13582,7 +13665,7 @@ mod mesh_docs {
                 ],
             ),
             (
-                "Mesh-Deployment.md",
+                "Mesh-Relays-and-Mailboxes.md",
                 vec![
                     "A verb typed with the node's own session hash asks nothing and is refused at once: a session cannot message or ask itself.".to_string(),
                 ],
@@ -13672,13 +13755,13 @@ mod mesh_docs {
 
         let Some(wiki) = wiki_dir() else { return };
         let silent = folded_section(
-            &read(wiki.join("Mesh-Deployment.md")),
+            &read(wiki.join("Mesh-Troubleshooting.md")),
             "## When the LAN is silent",
         );
         let quoted = format!("`{words}`");
         assert!(
             silent.contains(&quoted),
-            "Mesh-Deployment.md's silent-LAN section does not quote the sentence as the code prints it: {quoted}"
+            "Mesh-Troubleshooting.md's silent-LAN section does not quote the sentence as the code prints it: {quoted}"
         );
         for needle in [
             "`/etc/reticulum`, then `~/.config/reticulum`, then `~/.reticulum`",
@@ -13696,7 +13779,7 @@ mod mesh_docs {
         ] {
             assert!(
                 silent.contains(needle),
-                "Mesh-Deployment.md's silent-LAN section does not say {needle:?}"
+                "Mesh-Troubleshooting.md's silent-LAN section does not say {needle:?}"
             );
         }
         let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
@@ -13730,7 +13813,7 @@ mod mesh_docs {
     }
 
     /// The Windows notes: the install page's build prerequisites, each with the error it
-    /// prevents, and Git Bash for the tools; the deployment page's restart that ends rnsd's
+    /// prevents, and Git Bash for the tools; the relays page's restart that ends rnsd's
     /// process tree as the script prints it, `-AllowRoot` over SSH, and the rnstatus shim the
     /// script writes.
     #[test]
@@ -13780,7 +13863,7 @@ mod mesh_docs {
                 "Installation.md does not say {needle:?}"
             );
         }
-        let deployment = flat(&read(wiki.join("Mesh-Deployment.md")));
+        let relays = flat(&read(wiki.join("Mesh-Relays-and-Mailboxes.md")));
         for needle in [
             "over SSH, pass `-AllowRoot`",
             "`<config> is the one this script wrote (already there); not touched`",
@@ -13792,8 +13875,8 @@ mod mesh_docs {
             "so it also works as `pwsh -Command \"<line>\"` over SSH",
         ] {
             assert!(
-                deployment.contains(needle),
-                "Mesh-Deployment.md does not say {needle:?}"
+                relays.contains(needle),
+                "Mesh-Relays-and-Mailboxes.md does not say {needle:?}"
             );
         }
         let platform = flat(&read(wiki.join("Mesh-Platform-Support.md")));
@@ -13837,8 +13920,8 @@ mod mesh_docs {
             );
         }
         let gotchas = flat(&section(
-            "Mesh-Deployment.md",
-            &read(wiki.join("Mesh-Deployment.md")),
+            "Mesh-Relays-and-Mailboxes.md",
+            &read(wiki.join("Mesh-Relays-and-Mailboxes.md")),
             "## Relay gotchas",
         ));
         for needle in [
@@ -13850,7 +13933,7 @@ mod mesh_docs {
         ] {
             assert!(
                 gotchas.contains(needle),
-                "Mesh-Deployment.md's Relay gotchas do not say {needle:?}"
+                "Mesh-Relays-and-Mailboxes.md's Relay gotchas do not say {needle:?}"
             );
         }
     }
@@ -13893,7 +13976,7 @@ mod mesh_docs {
 
         let Some(wiki) = wiki_dir() else { return };
         let moving = folded_section(
-            &read(wiki.join("Mesh-Deployment.md")),
+            &read(wiki.join("Mesh-Troubleshooting.md")),
             "## Moving between networks",
         );
         for needle in [
@@ -13908,7 +13991,7 @@ mod mesh_docs {
         ] {
             assert!(
                 moving.contains(needle),
-                "Mesh-Deployment.md's Moving between networks section does not say {needle:?}"
+                "Mesh-Troubleshooting.md's Moving between networks section does not say {needle:?}"
             );
         }
         let moving_lower = moving.to_lowercase();
@@ -13922,7 +14005,7 @@ mod mesh_docs {
         ] {
             assert!(
                 !moving_lower.contains(stale_phrase),
-                "Mesh-Deployment.md's Moving between networks section still says {stale_phrase:?}, which describes Coyote asking for routes of its own"
+                "Mesh-Troubleshooting.md's Moving between networks section still says {stale_phrase:?}, which describes Coyote asking for routes of its own"
             );
         }
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
@@ -14005,7 +14088,7 @@ mod mesh_docs {
 
         let Some(wiki) = wiki_dir() else { return };
         let moving = folded_section(
-            &read(wiki.join("Mesh-Deployment.md")),
+            &read(wiki.join("Mesh-Troubleshooting.md")),
             "## Moving between networks",
         );
         for needle in [
@@ -14017,7 +14100,7 @@ mod mesh_docs {
         ] {
             assert!(
                 moving.contains(needle),
-                "Mesh-Deployment.md's Moving between networks section does not say {needle:?}"
+                "Mesh-Troubleshooting.md's Moving between networks section does not say {needle:?}"
             );
         }
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
@@ -14028,7 +14111,7 @@ mod mesh_docs {
             "(`its 8 greetings` for the network line)",
             "`, but showing this session online failed; the next heartbeat will try again (details in the log).`",
             "A session with `mesh.announce` off prints nothing for these",
-            "(Mesh-Deployment#moving-between-networks)",
+            "(Mesh-Troubleshooting#moving-between-networks)",
         ] {
             assert!(
                 commands.contains(needle),
