@@ -2551,22 +2551,23 @@ fn text_samples(section: &str) -> Vec<&str> {
         .collect()
 }
 
-/// `label: ...` unless the `last announce` sentence of `section` names the start
-/// announce, a reconnect and the heartbeat and no `.mesh` path the REPL refuses, and the
-/// section quotes the row a node with announce off shows.
+/// `label: ...` unless the sentence of `section` explaining the `LAST_ANNOUNCE_KEY` row
+/// names the join, a reconnect and the heartbeat and no `.mesh` path the REPL refuses, and
+/// the section quotes the row a node with announce off shows.
 fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
     let flattened = flat(section);
+    let lead = format!("`{LAST_ANNOUNCE_KEY}` is how long ago");
     let Some(sentence) = flattened
         .split(". ")
-        .find(|sentence| sentence.contains("`last announce` is how long ago"))
+        .find(|sentence| sentence.contains(&lead))
     else {
-        return vec![format!("{label}: does not explain `last announce`")];
+        return vec![format!("{label}: does not explain `{LAST_ANNOUNCE_KEY}`")];
     };
     let mut hits = Vec::new();
-    for cause in ["start announce", "reconnect", "heartbeat"] {
+    for cause in ["joined", "reconnected", "heartbeat"] {
         if !sentence.contains(cause) {
             hits.push(format!(
-                "{label}: the `last announce` sentence does not name the {cause}"
+                "{label}: the `{LAST_ANNOUNCE_KEY}` sentence does not name {cause:?}"
             ));
         }
     }
@@ -2575,7 +2576,7 @@ fn last_announce_hits(label: &str, section: &str) -> Vec<String> {
             && !mesh_dispatches(&path)
         {
             hits.push(format!(
-                "{label}: the `last announce` sentence names `{code}`, a command the REPL refuses"
+                "{label}: the `{LAST_ANNOUNCE_KEY}` sentence names `{code}`, a command the REPL refuses"
             ));
         }
     }
@@ -4120,13 +4121,14 @@ fn the_configuration_page_quotes_the_rnsd_refusals_as_the_code_bails() {
     );
 }
 
-/// The `.mesh config show` section explains `last announce` by the announces the node
-/// sends, names no `.mesh` path the REPL refuses there, and quotes the announce-off row.
+/// The `.mesh config show` section explains the `LAST_ANNOUNCE_KEY` row by the times the
+/// session shows itself online, names no `.mesh` path the REPL refuses there, and quotes
+/// the announce-off row.
 #[test]
 fn the_config_show_section_explains_last_announce_by_the_announces_the_node_sends() {
     let dot = ".mesh";
     let fixture = format!(
-        "`last announce` is how long ago this node announced: the start announce, a reconnect or the heartbeat, `{dot} off` then `{dot} on` sends a new one. A node with announce off shows {ANNOUNCE_OFF_ROW}.\n"
+        "`{LAST_ANNOUNCE_KEY}` is how long ago your session last showed itself online (when it joined, when it reconnected, or at the heartbeat), `{dot} off` then `{dot} on` shows it again. A session with announce off shows {ANNOUNCE_OFF_ROW}.\n"
     );
     assert_eq!(
         last_announce_hits("fixture", &fixture),
@@ -4135,12 +4137,12 @@ fn the_config_show_section_explains_last_announce_by_the_announces_the_node_send
     assert_eq!(
         last_announce_hits(
             "fixture",
-            &fixture.replace("a reconnect", &format!("`{dot} announce`"))
+            &fixture.replace("when it reconnected", &format!("`{dot} announce`"))
         ),
         [
-            "fixture: the `last announce` sentence does not name the reconnect".to_string(),
+            format!("fixture: the `{LAST_ANNOUNCE_KEY}` sentence does not name \"reconnected\""),
             format!(
-                "fixture: the `last announce` sentence names `{dot} announce`, a command the REPL refuses"
+                "fixture: the `{LAST_ANNOUNCE_KEY}` sentence names `{dot} announce`, a command the REPL refuses"
             ),
         ]
     );
@@ -4957,12 +4959,12 @@ fn the_knock_pages_say_a_knock_is_not_first_contact_and_quote_the_reports() {
         }
         .to_string(),
         KnockError::NoPropagationNode.to_string(),
-        "(Mesh-Deployment#two-laptops-on-one-network)".to_string(),
+        "(Mesh-Getting-Started#trusting-by-hand)".to_string(),
     ];
     let requests = [
         "A request to be trusted is not first contact.",
         "reports the request as unanswered rather than the session as unreachable",
-        "(Mesh-Deployment#two-laptops-on-one-network)",
+        "(Mesh-Getting-Started#trusting-by-hand)",
     ]
     .map(String::from);
     assert_phrase_fixture(&ask);
@@ -12154,9 +12156,9 @@ mod mesh_docs {
 
         let configuration = flat(&read(wiki.join("Mesh-Configuration.md")));
         for needle in [
-            "A Coyote sender continues a thread only from the session that sent or received it, so a different session of the same identity starts a new conversation.",
-            "The receiving node holds to the same line: another instance of the identity naming the same thread is answered as a new conversation.",
-            "per (proved sender identity, sending destination, thread)",
+            "A Coyote sender continues a thread only from the session that sent or received it, so a different session of the same user starts a new conversation.",
+            "The receiving session holds to the same line: another session of the same user naming the same thread is answered as a new conversation.",
+            "per (proved sending user, sending session, thread)",
             "`mesh/sent-threads-<instance_id>.json` (the threads each session may continue)",
         ] {
             assert!(
@@ -12165,7 +12167,7 @@ mod mesh_docs {
             );
         }
         let commands = flat(&read(wiki.join("Mesh-Commands.md")));
-        let several_instances = "when several instance stores held the same thread, or one store held it for several instances of the identity, more records went than conversations were counted";
+        let several_instances = "when the stores of several of your sessions held the same thread, or one store held it for several sessions of the user, more records went than conversations were counted";
         assert!(
             commands.contains(several_instances),
             "Mesh-Commands.md does not say {several_instances:?}"
@@ -12285,9 +12287,10 @@ mod mesh_docs {
     }
 
     /// Every string literal the trust verbs `untrust`, `forget`, `block` and `unblock` print
-    /// or bail with, placeholders blanked: the REPL emitters in src/repl/mesh.rs, the refusals
-    /// in src/mesh/trust, the words `UserWords` names a user with and `plural`. A REPL
-    /// literal that splices a const of src/repl/mesh.rs reads as the sentence it prints, the
+    /// or bail with, placeholders blanked: the REPL emitters in src/repl/mesh/access.rs (and
+    /// the `--yes` refusal in src/repl/mesh/args.rs), the refusals in src/mesh/trust, the
+    /// words `UserWords` names a user with and `plural`. A REPL literal that splices a const
+    /// of the src/repl/mesh.rs module reads as the sentence it prints, the
     /// const's text in place of its name. The consts an emitter prints or passes on as they
     /// stand are listed beside it, so a const it only compares against is not a fragment.
     /// Every other `&str` const an emitter names bare goes on `compared_only` as (emitter,
@@ -12295,34 +12298,46 @@ mod mesh_docs {
     /// stay off the pool unnoticed.
     fn trust_verb_fragments() -> Vec<String> {
         let repl = "src/repl/mesh.rs";
+        let access = "src/repl/mesh/access.rs";
+        let args = "src/repl/mesh/args.rs";
         let trust = "src/mesh/trust";
         let mut repl_source = production_source(repl);
         repl_source.push('\n');
-        let emitters: [(&str, &[&str]); 14] = [
-            ("untrust", &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"]),
-            ("untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
-            ("untrust_identity", &[]),
-            ("envoy_memory_sweep_line", &[]),
-            ("unreadable_memory_stores", &[]),
-            ("forget", &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"]),
-            ("block", &["NOTHING_CHANGED"]),
-            ("block_identity", &["NOTHING_CHANGED"]),
-            ("unblock", &["NOTHING_CHANGED"]),
-            ("unblocked_standing", &[]),
-            ("classify_untrust", &[]),
-            ("refuse_yes_with_dry_run", &[]),
-            ("classify_forget", &[]),
-            ("confirmed_user_arg", &[]),
+        let emitters: [(&str, &str, &[&str]); 16] = [
+            (
+                access,
+                "untrust",
+                &["NOTHING_CHANGED", "DRY_RUN_NOTHING_CHANGED"],
+            ),
+            (access, "untrusted_tail", &["UNTRUSTED_REQUEST_LISTED"]),
+            (access, "untrust_identity", &[]),
+            (access, "envoy_memory_sweep_line", &[]),
+            (access, "unreadable_memory_stores", &[]),
+            (
+                access,
+                "forget",
+                &["FORGET_CLAIMS_ONE", "FORGET_CLAIMS_MANY"],
+            ),
+            (access, "block", &["NOTHING_CHANGED"]),
+            (access, "block_session_disclosure", &[]),
+            (access, "block_session", &[]),
+            (access, "block_identity", &["NOTHING_CHANGED"]),
+            (access, "unblock", &["NOTHING_CHANGED"]),
+            (access, "unblocked_standing", &[]),
+            (access, "classify_untrust", &[]),
+            (args, "refuse_yes_with_dry_run", &[]),
+            (access, "classify_forget", &[]),
+            (access, "confirmed_user_arg", &[]),
         ];
         assert!(
-            fn_body(repl, "classify_untrust").contains("refuse_yes_with_dry_run("),
+            fn_body(access, "classify_untrust").contains("refuse_yes_with_dry_run("),
             "refuse_yes_with_dry_run's literals are pooled with the trust verbs' because classify_untrust calls it; it no longer does, so drop the helper from the emitters"
         );
         let compared_only: [(&str, &str, &str); 0] = [];
         let mut fragments = Vec::new();
         let mut unlisted = Vec::new();
-        for (name, printed) in emitters {
-            let body = fn_body(repl, name);
+        for (path, name, printed) in emitters {
+            let body = fn_body(path, name);
             unlisted.extend(unlisted_str_consts(
                 name,
                 &body,
@@ -12340,7 +12355,7 @@ mod mesh_docs {
                     body.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
                         .any(|word| word == *constant)
                         && !body.contains(&format!("{{{constant}}}")),
-                    "{repl}'s fn {name} no longer names {constant} bare, outside a placeholder; drop it from its printed consts"
+                    "{path}'s fn {name} no longer names {constant} bare, outside a placeholder; drop it from its printed consts"
                 );
                 fragments.push(const_str_in(repl, &repl_source, constant));
             }
@@ -12358,10 +12373,10 @@ mod mesh_docs {
         sources.push(fn_body(trust, "nothing_to_untrust"));
         sources.push(fn_body(trust, "nothing_to_untrust_identity"));
         sources.push(
-            repl_source
+            production_source(access)
                 .split("\nimpl UserWords {")
                 .nth(1)
-                .expect("src/repl/mesh.rs implements UserWords")
+                .expect("src/repl/mesh/access.rs implements UserWords")
                 .split("\n}\n")
                 .next()
                 .unwrap()
@@ -13365,7 +13380,7 @@ mod mesh_docs {
 
         let configuration = read(wiki.join("Mesh-Configuration.md"));
         for needle in [
-            "\n  propagation_nodes: []          # Destination hashes (32 hex characters each)",
+            "\n  propagation_nodes: []          # Addresses (32 hex characters each) of mailbox servers to look for on the mesh at join",
             "| `propagation_nodes` ",
             "## `propagation_nodes`",
             "`(configured, 2 hop(s), 3m ago)`",
@@ -13668,7 +13683,7 @@ mod mesh_docs {
         for needle in [
             "`/etc/reticulum`, then `~/.config/reticulum`, then `~/.reticulum`",
             "its `rpc_key` or the key rnsd derives from its transport identity",
-            "`.mesh status` shows it as `LAN: N hosts reachable`",
+            "`.mesh status` shows it as `sessions on this network: N`",
             "Coyote never raises this on its own: a session doing its own work alone sees nothing.",
             "`.mesh people list` with nobody in it or a name that resolves to nobody",
             "when it knows peers, that is any row in its peer table heard within the last three hourly announces",
@@ -13685,7 +13700,7 @@ mod mesh_docs {
             );
         }
         let status = folded_section(&read(wiki.join("Mesh-Commands.md")), "### `.mesh status`");
-        let needle = "`LAN: N hosts reachable` (`LAN: 1 host reachable`)";
+        let needle = "one more line follows, `sessions on this network: N`";
         assert!(
             status.contains(needle),
             "Mesh-Commands.md's `.mesh status` section does not say {needle:?}"

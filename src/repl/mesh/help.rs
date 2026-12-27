@@ -621,7 +621,7 @@ mod help_output_tests {
         );
         assert_eq!(
             render_verb_help("", "setup"),
-            "Usage: .mesh setup\n  Answer a few questions and write the `mesh:` block of config.yaml\n  It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. It never installs or starts anything; when the mesh service is missing it prints the command that does."
+            "Usage: .mesh setup\n  Answer a few questions and write the `mesh:` block of config.yaml\n  It shows each setting before and after and asks first; every other key stays as it was and the old file is kept as config.yaml.bak. When the mesh service is not running, it offers to install it (you are asked first) and otherwise prints the steps to do it yourself."
         );
         assert_eq!(
             render_verb_help("", "session"),
