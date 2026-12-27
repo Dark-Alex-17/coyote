@@ -23,13 +23,15 @@ set -euo pipefail
 #
 # A mesh--* tape starts an rnsd of its own on free loopback ports, with
 # transport off and no interfaces, so nothing reaches your LAN or your rnsd,
-# and its config at /tmp/demo/.reticulum. It also starts a hidden peer
-# session (mesh_peer.py) on the demo config dir, so the two are sessions of
-# one user, with a mock model of its own that has no replies scripted. The
-# tape's scenario holds a "peer" object: the peer's "session" name, the
-# "trigger" text the filmed session must draw first, and the "send" line the
-# peer then types. The tape fails when the peer never joins or never sends,
-# when its mock got a request, or when that rnsd ignored SIGTERM or left a
+# and its config at /tmp/demo/.reticulum. The scenario's optional "mesh"
+# object adds its keys, such as "worker", to the mesh block of the demo
+# config. When the scenario holds a "peer" object, the tape also starts a
+# hidden peer session (mesh_peer.py) on the demo config dir, so the two are
+# sessions of one user, with a mock model of its own that has no replies
+# scripted. The "peer" object gives the peer's "session" name, the "trigger"
+# text the filmed session must draw first, and the "send" line the peer then
+# types. The tape fails when its peer never joins or never sends, when the
+# peer's mock got a request, or when that rnsd ignored SIGTERM or left a
 # process behind.
 #
 # Each tape runs against a scripted model (mock_llm.py replaying
@@ -97,10 +99,12 @@ usage() {
   echo
   echo "Mesh tapes: a tape named mesh--<name> films the TUI and mesh--<name>--repl"
   echo "the REPL, both written to <wiki dir>/images/mesh/. Each runs an rnsd of its"
-  echo "own (rnsd must be on PATH) on free loopback ports with no interfaces, and a"
-  echo "hidden peer session of the same user. The scenario's \"peer\" object gives the"
-  echo "peer's \"session\" name, the \"trigger\" text the filmed session must show, and"
-  echo "the \"send\" line the peer types then, such as"
+  echo "own (rnsd must be on PATH) on free loopback ports with no interfaces. The"
+  echo "scenario's \"mesh\" object adds its keys, such as \"worker\", to the mesh block"
+  echo "of the demo config. A scenario with a \"peer\" object also gets a hidden peer"
+  echo "session of the same user. The object gives the peer's \"session\" name, the"
+  echo "\"trigger\" text the filmed session must show, and the \"send\" line the peer"
+  echo "types then, such as"
   echo "  .mesh messaging send <filmed session> --yes \"<text>\""
   echo "Start the filmed session with --session, and have the tape wait for what"
   echo "the peer's message causes."
@@ -457,13 +461,14 @@ EOF
   die "rnsd for $name never listened on ports $rnsd_port and $control"
 }
 
-# Gives the demo config the mesh block for the tape's rnsd and a peer client
-# for the hidden peer's mock model on port $2.
+# Gives the demo config the mesh block for the tape's rnsd, with the keys of
+# scenario $2's "mesh" object added as JSON, which YAML reads as is. With a
+# port in $3 it also adds a peer client for the hidden peer's mock model.
 write_mesh_config() {
-  local dir="$1" peer_port="$2"
-  env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$peer_port" "$rnsd_port" << 'EOF'
-import sys
-path, peer_port, rnsd_port = sys.argv[1:]
+  local dir="$1" scenario="$2" peer_port="${3:-}"
+  env -i PATH="$PATH" HOME="$demo" python3 - "$dir/config.yaml" "$scenario" "$peer_port" "$rnsd_port" << 'EOF'
+import json, sys
+path, scenario, peer_port, rnsd_port = sys.argv[1:]
 peer = f"""  - type: openai-compatible
     name: peer
     api_base: 'http://127.0.0.1:{peer_port}/v1'
@@ -472,12 +477,15 @@ peer = f"""  - type: openai-compatible
       - name: demo-model
         max_input_tokens: 128000
         supports_function_calling: true
-"""
+""" if peer_port else ""
 mesh = f"""mesh:
   enabled: true
   rnsd:
     port: {rnsd_port}
 """
+with open(scenario, encoding="utf-8") as f:
+    for key, value in json.load(f).get("mesh", {}).items():
+        mesh += f"  {key}: {json.dumps(value)}\n"
 with open(path, encoding="utf-8") as f:
     text = f.read()
 if "\nclients:\n" not in text or "\nmesh:" in text:
@@ -485,6 +493,12 @@ if "\nclients:\n" not in text or "\nmesh:" in text:
 with open(path, "w", encoding="utf-8") as f:
     f.write(text.replace("\nclients:\n", "\nclients:\n" + peer, 1) + mesh)
 EOF
+}
+
+# Prints yes when scenario $1 has a "peer" object, else no.
+scenario_has_peer() {
+  python3 -c 'import json, sys; print("yes" if "peer" in json.load(open(sys.argv[1])) else "no")' "$1" \
+    || die "${1##*/} is not readable JSON"
 }
 
 # Prints the "peer" object's $2 from scenario $1.
@@ -990,7 +1004,8 @@ EOF
 }
 
 record() {
-  local name="$1" meta="$demo/.demo" held="" peer_failed="" leftover=""
+  local name="$1" meta="$demo/.demo" scenario="$here/scenarios/$1.json" held="" peer_failed=""
+  local leftover="" peer=no
   mkdir -m 700 "$demo" || die "could not create $demo for $name"
   [[ -O "$demo" && ! -L "$demo" ]] || die "$demo is not a directory of yours"
   current="$name"
@@ -1007,10 +1022,15 @@ record() {
   write_config "$conf" "$(cat "$meta/port")" "$here/scenarios/$name.json"
   if [[ $name == mesh--* ]]; then
     start_rnsd "$name"
-    mkdir -p "$meta/peer"
-    printf '{"replies": []}\n' > "$meta/peer/scenario.json"
-    start_mock "$meta/peer" "$meta/peer/scenario.json" "the peer of $name"
-    write_mesh_config "$conf" "$(cat "$meta/peer/port")"
+    peer="$(scenario_has_peer "$scenario")"
+    if [[ $peer == yes ]]; then
+      mkdir -p "$meta/peer"
+      printf '{"replies": []}\n' > "$meta/peer/scenario.json"
+      start_mock "$meta/peer" "$meta/peer/scenario.json" "the peer of $name"
+      write_mesh_config "$conf" "$scenario" "$(cat "$meta/peer/port")"
+    else
+      write_mesh_config "$conf" "$scenario"
+    fi
   fi
   fixtures "$name"
   cat "$here/settings.tape" "$here/tapes/$name.tape" > "$meta/run.tape"
@@ -1019,7 +1039,7 @@ record() {
   # environment can show in a gif.
   mkdir -p "$meta/home"
   touch "$meta/home/.bashrc" "$meta/home/.bash_profile" "$meta/home/.profile"
-  [[ $name != mesh--* ]] || start_peer "$name"
+  [[ $peer == no ]] || start_peer "$name"
   echo "record.sh: recording $name"
   (cd "$stage/$name" && env -i PATH="$(pinned_path vhs ttyd ffmpeg)" TERM=xterm-256color \
     LANG=en_US.UTF-8 HOME="$meta/home" vhs -q "$meta/run.tape") \
@@ -1038,7 +1058,7 @@ record() {
     || die "a process of $name still held its runs dir open after the daemon stopped: ${held_by:-unknown}"
   [[ -z "$rnsd_killed" ]] || die "the rnsd of $name ignored SIGTERM and was killed"
   [[ -z "$leftover" ]] || die "processes of $name outlived it: ${leftover//$'\n'/; }"
-  if [[ $name == mesh--* ]]; then
+  if [[ $peer == yes ]]; then
     [[ -z "$peer_failed" ]] \
       || die "the mesh peer of $name failed: $(cat "$run/$name/.demo/peer.err")"
     grep -qx sent "$run/$name/.demo/peer.status" \

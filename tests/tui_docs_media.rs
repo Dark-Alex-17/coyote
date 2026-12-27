@@ -14,6 +14,8 @@ mod common;
 
 use std::collections::BTreeSet;
 use std::env;
+#[cfg(unix)]
+use std::ffi::OsStr;
 use std::fs;
 use std::path::{Path, PathBuf};
 #[cfg(unix)]
@@ -203,6 +205,7 @@ fn record_script_help_lists_every_tape_and_exits_zero() {
         "mesh--<name>--repl",
         "rnsd",
         "\"peer\"",
+        "\"mesh\"",
         ".mesh messaging send",
     ] {
         assert!(
@@ -542,6 +545,124 @@ fn mesh_tape_processes_stay_in_the_demo_home_and_off_the_network() {
             && stop.contains("*\"rnsd --config $demo/.reticulum\""),
         "stop_rnsd signals the pid without checking it is the tape's rnsd:\n{stop}"
     );
+}
+
+/// Runs record.sh's functions `names` in bash with the demo dir at `demo`
+/// and the tape's rnsd on port 4242, then `call` with `args` as `$@`.
+#[cfg(unix)]
+fn run_record_functions(
+    names: &[&str],
+    demo: &Path,
+    call: &str,
+    args: &[&OsStr],
+) -> process::Output {
+    let script = read(demos().join("record.sh"));
+    let functions: String = names
+        .iter()
+        .map(|name| shell_function(&script, name) + "\n")
+        .collect();
+    process::Command::new("/bin/bash")
+        .arg("-c")
+        .arg(format!(
+            "set -euo pipefail\n{functions}demo=\"{}\" rnsd_port=4242\n{call} \"$@\"\n",
+            demo.display()
+        ))
+        .arg("record-functions")
+        .args(args)
+        .output()
+        .expect("run record.sh's functions")
+}
+
+#[cfg(unix)]
+#[test]
+fn mesh_config_adds_the_scenario_mesh_keys_and_a_peer_client_only_for_a_peer() {
+    let dir = TempDir::new("mesh-config");
+    let scenario = dir.0.join("scenario.json");
+    fs::write(
+        &scenario,
+        r#"{"mesh": {"worker": {"enabled": true, "profiles": [{"name": "review", "macro": ["Review it."]}]}}}"#,
+    )
+    .unwrap();
+    let clients = "model: demo:demo-model\nclients:\n  - type: openai-compatible\n    name: demo\n";
+    let mesh = "mesh:\n  enabled: true\n  rnsd:\n    port: 4242\n  worker: {\"enabled\": true, \"profiles\": [{\"name\": \"review\", \"macro\": [\"Review it.\"]}]}\n";
+    let config = dir.0.join("config.yaml");
+    let write = |port: Option<&str>| {
+        fs::write(&config, clients).unwrap();
+        let mut args = vec![dir.0.as_os_str(), scenario.as_os_str()];
+        args.extend(port.map(OsStr::new));
+        let out = run_record_functions(&["write_mesh_config"], &dir.0, "write_mesh_config", &args);
+        assert!(out.status.success(), "write_mesh_config failed: {out:?}");
+        read(&config)
+    };
+
+    assert_eq!(
+        write(None),
+        format!("{clients}{mesh}"),
+        "a tape with no peer gets a peer client or loses the scenario's mesh keys"
+    );
+    let with_peer = write(Some("5151"));
+    assert!(
+        with_peer.starts_with("model: demo:demo-model\nclients:\n  - type: openai-compatible\n    name: peer\n    api_base: 'http://127.0.0.1:5151/v1'\n"),
+        "a tape with a peer gets no peer client first in its clients list:\n{with_peer}"
+    );
+    assert!(
+        with_peer.ends_with(&format!("    name: demo\n{mesh}")),
+        "a tape with a peer loses the demo client or the scenario's mesh keys:\n{with_peer}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn only_a_scenario_with_a_peer_object_gets_a_hidden_peer() {
+    let dir = TempDir::new("scenario-peer");
+    let has_peer = |scenario: &Path| {
+        run_record_functions(
+            &["die", "scenario_has_peer"],
+            &dir.0,
+            "scenario_has_peer",
+            &[scenario.as_os_str()],
+        )
+    };
+    for (name, expected) in [
+        ("mesh--envoy-question--repl", "yes\n"),
+        ("mesh--work-grants", "no\n"),
+    ] {
+        let out = has_peer(&demos().join("scenarios").join(format!("{name}.json")));
+        assert!(
+            out.status.success(),
+            "scenario_has_peer failed on {name}: {out:?}"
+        );
+        assert_eq!(
+            String::from_utf8_lossy(&out.stdout),
+            expected,
+            "{name}.json"
+        );
+    }
+    let broken = dir.0.join("broken.json");
+    fs::write(&broken, "{\"peer\": ").unwrap();
+    let out = has_peer(&broken);
+    assert_eq!(
+        out.status.code(),
+        Some(1),
+        "an unreadable scenario passed: {out:?}"
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr)
+            .ends_with("record.sh: broken.json is not readable JSON\n"),
+        "an unreadable scenario is not named: {out:?}"
+    );
+
+    let record = shell_function(&read(demos().join("record.sh")), "record");
+    for needle in [
+        "peer=\"$(scenario_has_peer \"$scenario\")\"",
+        "[[ $peer == no ]] || start_peer \"$name\"",
+        "if [[ $peer == yes ]]; then\n    [[ -z \"$peer_failed\" ]]",
+    ] {
+        assert!(
+            record.contains(needle),
+            "record.sh does not tie the hidden peer and its checks to the scenario's peer object ({needle:?}):\n{record}"
+        );
+    }
 }
 
 #[test]
