@@ -991,7 +991,7 @@ impl State {
         if matches!(next.outcome, PopupOutcome::Run(_)) {
             self.show_banner(None);
         }
-        next.outcome
+        self.watched_run(next.outcome)
     }
 
     /// Shows `banner` in the reading pane and at the foot of the list, where

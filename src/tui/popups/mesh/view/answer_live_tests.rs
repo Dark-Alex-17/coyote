@@ -10,11 +10,12 @@ use crate::mesh::Rfc3339;
 use crate::mesh::message::PeerKind;
 use crate::mesh::pending::{INBOUND_RECORD_VERSION, InboundKind, InboundRecord, PENDING_TTL};
 use crate::mesh::test_support::{
-    PeerStub, StartedRuntime, fake_hash, started_runtime, started_runtime_on,
+    PeerStub, StartedRuntime, TempDir, fake_hash, snapshot_fixture, started_runtime,
+    started_runtime_on,
 };
 use crate::mesh::trust::TrustOptions;
 use crate::prompt::ScriptedPrompter;
-use crate::repl::mesh::{CoreCx, CoreOutcome, no_open_question};
+use crate::repl::mesh::{CoreCx, CoreOutcome, answer_attachment, no_open_question};
 use crate::testing::TestConfigDirGuard;
 use crate::tui::popups::run::{CoreJob, PopupJob};
 use crate::tui::popups::{PopupFocus, PopupKey, PopupOutcome, RunResult};
@@ -27,6 +28,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 const QUESTION: &str = "q-live";
+const NOTES: &[u8] = b"# notes\n";
 
 /// A running node installed in an app, which is all an answer job reads.
 struct Node {
@@ -95,6 +97,19 @@ impl Node {
         store.get(QUESTION).unwrap().is_some()
     }
 
+    /// Publishes a share root holding `docs/notes.md`, as a running session
+    /// would.
+    fn share_root(&self, tag: &str) -> TempDir {
+        let root = TempDir::new(&format!("{tag}-root"));
+        let docs = root.path.join("docs");
+        std::fs::create_dir_all(&docs).unwrap();
+        std::fs::write(docs.join("notes.md"), NOTES).unwrap();
+        let mut snapshot = snapshot_fixture();
+        snapshot.cwd = root.path.clone();
+        self.app.mesh.publish(snapshot);
+        root
+    }
+
     async fn run(&self, job: CoreJob) -> Result<CoreOutcome> {
         let abort = create_abort_signal();
         job(CoreCx {
@@ -138,6 +153,91 @@ fn sent(state: &mut State) -> CoreJob {
         PopupOutcome::Run(PopupJob::Core(job)) => job,
         _ => panic!("Ctrl+S sent nothing"),
     }
+}
+
+fn typed(state: &mut State, text: &str) {
+    for c in text.chars() {
+        let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+        state.on_key(PopupKey::Text(key), &CX);
+    }
+}
+
+/// The attach box open on `QUESTION`, `text` written and `path` given as
+/// its file.
+fn attach_box_with(text: &str, path: &str) -> State {
+    let mut state = loaded(fixtures::view_with(|view| {
+        for request in &mut view.requests {
+            if request.key == q3() {
+                request.key = RequestKey::Inbound(MessageId::new(QUESTION));
+            }
+        }
+    }));
+    state.focus(PopupFocus(QUESTION.to_string()));
+    state.on_key(PopupKey::Act('2'), &CX);
+    typed(&mut state, text);
+    state.on_key(PopupKey::Tab, &CX);
+    typed(&mut state, path);
+    state
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_attach_box_sends_its_file_with_the_answer() {
+    let _guard = TestConfigDirGuard::new("answer-live-attach");
+    let (node, stub) = Node::with_stub("answer-live-attach").await;
+    let _root = node.share_root("answer-live-attach");
+    node.escalate(
+        &stub.destination_hex(),
+        &stub.identity_hex(),
+        a_minute_ago(),
+    );
+    let part = answer_attachment(&node.app, "docs/notes.md").unwrap().part;
+
+    let job = sent(&mut attach_box_with("here", "docs/notes.md"));
+    node.run(job).await.unwrap();
+
+    let seen = stub.seen();
+    let [body] = seen.as_slice() else {
+        panic!("one reply reached the stub: {seen:?}");
+    };
+    assert_eq!(
+        (
+            body.kind,
+            body.content.as_str(),
+            body.in_reply_to.as_deref()
+        ),
+        (PeerKind::Reply, "here", Some(QUESTION))
+    );
+    assert_eq!(body.parts, [part]);
+    assert!(!node.still_open());
+    node.stop().await;
+}
+
+/// A file the share root does not hold fails the job with the attachment's
+/// own refusal, and nothing is sent.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[serial]
+async fn the_attach_box_with_a_bad_path_fails_with_the_attachments_refusal() {
+    let _guard = TestConfigDirGuard::new("answer-live-attach-bad");
+    let (node, stub) = Node::with_stub("answer-live-attach-bad").await;
+    let _root = node.share_root("answer-live-attach-bad");
+    node.escalate(
+        &stub.destination_hex(),
+        &stub.identity_hex(),
+        a_minute_ago(),
+    );
+    let refusal = answer_attachment(&node.app, "docs/missing.md")
+        .err()
+        .expect("the share root holds no docs/missing.md")
+        .to_string();
+
+    let job = sent(&mut attach_box_with("here", "docs/missing.md"));
+    let error = node.run(job).await.err().expect("the file is missing");
+
+    assert_eq!(error.to_string(), refusal);
+    assert!(stub.seen().is_empty(), "{:?}", stub.seen());
+    assert!(node.still_open());
+    node.stop().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

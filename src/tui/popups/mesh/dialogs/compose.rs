@@ -365,7 +365,8 @@ async fn send_message(cx: &CoreCx<'_>, destination: &str, text: &str) -> Result<
     .await
 }
 
-/// What the area says when Ctrl-C ended the wait for an unheard peer.
+/// What the area says when the user backed out before anything was sent:
+/// Ctrl-C on the wait for an unheard peer, Esc on an intro, or a no.
 fn nothing_sent() -> CoreOutcome {
     CoreOutcome {
         text: "Nothing was sent.".into(),
@@ -429,7 +430,7 @@ fn ask_trust(destination: String) -> CoreJob {
             let req = PromptRequest::new(PromptAction::Input, INTRO_QUESTION, Origin::detached());
             let intro = match crate::prompt::ask(cx.prompter, req)? {
                 PromptAnswer::Text(text) => text.trim().to_string(),
-                _ => return Ok(CoreOutcome::empty()),
+                _ => return Ok(nothing_sent()),
             };
             let agree = |Ask { confirm, .. }: Ask| asked_consent(&cx, confirm);
             Ok(ask_core(&cx, destination, &intro, agree)
@@ -1100,5 +1101,22 @@ mod tests {
         let error = job(cx).await.err().expect("no mesh runs in the test");
 
         assert_eq!(error.to_string(), MESH_OFF);
+    }
+
+    #[tokio::test]
+    async fn a_cancelled_intro_sends_nothing_and_says_so() {
+        let app = AppState::test_with(|_| {});
+        let abort = create_abort_signal();
+        let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+        let cx = CoreCx {
+            app: &app,
+            abort: &abort,
+            prompter: &prompter,
+        };
+
+        let outcome = ask_trust(UNTRUSTED_SESSION.to_string())(cx).await.unwrap();
+
+        assert_eq!(prompter.requests().len(), 1);
+        assert_eq!(outcome.text.plain(), nothing_sent().text.plain());
     }
 }

@@ -6,7 +6,7 @@ use crate::client::oauth::SignInUi;
 use crate::prompt::{PromptAnswer, PromptRequest, Prompter, Reach};
 use crate::repl::mesh::CoreCx;
 use crate::tui::popups::kit::actions::{Action, command_line};
-use crate::tui::popups::run::CoreJob;
+use crate::tui::popups::run::{CoreJob, PopupJob};
 use crate::tui::popups::{PopupCx, PopupKey, PopupOutcome};
 use anyhow::Result;
 use std::sync::Arc;
@@ -142,10 +142,31 @@ impl State {
         })
     }
 
+    /// `outcome`, its core job `watched`: a dialog's job asks its questions
+    /// for the action chosen from the menu as the action's own job does.
+    pub(super) fn watched_run(&self, outcome: PopupOutcome) -> PopupOutcome {
+        match outcome {
+            PopupOutcome::Run(PopupJob::Core(core)) => {
+                PopupOutcome::Run(PopupJob::Core(self.watched(core)))
+            }
+            outcome => outcome,
+        }
+    }
+
     /// Opens the menu again when the action chosen from it ended on a
-    /// question the user cancelled.
+    /// question the user cancelled. With a dialog still open the user is
+    /// back in it instead, and Esc there returns to the menu.
     pub(super) fn back_to_menu_if_cancelled(&mut self) {
-        if self.chosen.take().is_some_and(|chosen| chosen.cancelled()) {
+        let Some(chosen) = self.chosen.take() else {
+            return;
+        };
+        if !chosen.cancelled() {
+            return;
+        }
+        if self.modal.is_some() {
+            chosen.cancelled.store(false, Ordering::SeqCst);
+            self.chosen = Some(chosen);
+        } else {
             self.menu = true;
         }
     }
@@ -163,10 +184,11 @@ impl State {
 
 #[cfg(test)]
 mod tests {
-    use super::super::dialogs::Modal;
+    use super::super::dialogs::{Body, Modal, compose};
     use super::super::fixtures::{self, session_id};
     use super::super::test_support::{CX, loaded, select};
     use super::super::tree::{MeRow, RowKey};
+    use super::super::view::{MessageId, RequestKey};
     use super::super::{RunResult, Tab};
     use super::*;
     use crate::config::AppState;
@@ -174,7 +196,11 @@ mod tests {
     use crate::prompt::{PromptAction, ScriptedPrompter};
     use crate::repl::mesh::{CoreOutcome, asked_consent, asked_text, off_confirm};
     use crate::tui::popups::run::PopupJob;
+    use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
     use std::sync::mpsc;
+
+    /// A session the fixtures list but do not trust.
+    const UNTRUSTED_SESSION: &str = "2d6c88e1";
 
     fn asking() -> CoreJob {
         Box::new(|cx| {
@@ -246,6 +272,71 @@ mod tests {
 
     fn runs_a_core(outcome: &PopupOutcome) -> bool {
         matches!(outcome, PopupOutcome::Run(PopupJob::Core(_)))
+    }
+
+    /// Opens the menu on a tab whose menu is the footer's keys, not a box,
+    /// and presses `c` there.
+    fn press_from_menu(state: &mut State, c: char) -> PopupOutcome {
+        state.on_key(PopupKey::Space, &CX);
+        assert!(state.menu);
+        state.on_key(PopupKey::Act(c), &CX)
+    }
+
+    fn question() -> RowKey {
+        RowKey::Request(RequestKey::Inbound(MessageId::new("q3")))
+    }
+
+    fn typed(state: &mut State, text: &str) {
+        for c in text.chars() {
+            let key = KeyEvent::new(KeyCode::Char(c), KeyModifiers::NONE);
+            state.on_key(PopupKey::Text(key), &CX);
+        }
+    }
+
+    fn open_kind(state: &State) -> Option<Modal> {
+        state.modal.as_ref().map(|open| open.kind)
+    }
+
+    fn addressed(state: &State) -> Option<String> {
+        compose::addressed_to(state.modal.as_deref().expect("the message form is open"))
+    }
+
+    /// The message form `n` opened on Contacts, from the menu or not, with
+    /// an untrusted session picked for To and Ask for trust chosen on the
+    /// offers: the ask's job, which asks for the intro first.
+    fn asking_from(by_menu: bool) -> (State, CoreJob) {
+        let mut state = on(Tab::Contacts, &RowKey::Session(session_id("ephemeris")));
+        if by_menu {
+            choose(&mut state, "n");
+        } else {
+            state.on_key(PopupKey::Act('n'), &CX);
+        }
+        state.on_key(PopupKey::BackTab, &CX);
+        typed(&mut state, UNTRUSTED_SESSION);
+        state.on_key(PopupKey::Enter, &CX);
+        assert_eq!(open_kind(&state), Some(Modal::Untrusted));
+        let job = core_of(state.on_key(PopupKey::Act('3'), &CX));
+        assert_eq!(open_kind(&state), Some(Modal::Compose));
+        (state, job)
+    }
+
+    /// The answer choice on q3, opened from the menu or not, with Answer
+    /// and attach a file chosen: the write box with its File field.
+    fn attach_box_from(by_menu: bool) -> State {
+        let mut state = on(Tab::Inbox, &question());
+        if by_menu {
+            press_from_menu(&mut state, 'a');
+        } else {
+            state.on_key(PopupKey::Act('a'), &CX);
+        }
+        assert_eq!(open_kind(&state), Some(Modal::Answer));
+        state.on_key(PopupKey::Act('2'), &CX);
+        let file = match state.modal.as_deref().map(|open| &open.body) {
+            Some(Body::Form(form)) => form.state.value("File"),
+            _ => None,
+        };
+        assert!(file.is_some(), "the attach box is not open");
+        state
     }
 
     #[test]
@@ -501,6 +592,59 @@ mod tests {
             .await;
             ended(&mut state);
             assert!(!state.menu, "{by_enter}");
+        }
+    }
+
+    #[test]
+    fn n_chosen_from_the_menu_addresses_the_row_as_the_key_does() {
+        let mut state = on(Tab::Contacts, &RowKey::Session(session_id("ephemeris")));
+        choose(&mut state, "n");
+        assert_eq!(open_kind(&state), Some(Modal::Compose));
+        let ephemeris = Some(session_id("ephemeris").as_str().to_string());
+        assert_eq!(addressed(&state), ephemeris);
+
+        let view = fixtures::view();
+        let asker = view.request(&RequestKey::Inbound(MessageId::new("q3")));
+        let asker = asker.unwrap().from.as_str().to_string();
+        let rows = [
+            (RowKey::Received(MessageId::new("m-ci")), ephemeris),
+            (question(), Some(asker)),
+        ];
+        for (row, to) in rows {
+            let mut state = on(Tab::Inbox, &row);
+            press_from_menu(&mut state, 'n');
+            assert_eq!(open_kind(&state), Some(Modal::Compose), "{row:?}");
+            state.on_key(PopupKey::Enter, &CX);
+            assert_eq!(addressed(&state), to, "{row:?}");
+        }
+    }
+
+    /// Esc on the intro brings back the message form the ask was chosen
+    /// over; Esc there returns to the menu when `n` was chosen from it.
+    #[tokio::test]
+    async fn esc_on_the_intro_returns_to_the_form_then_to_the_menu_it_was_chosen_from() {
+        for by_menu in [true, false] {
+            let (mut state, job) = asking_from(by_menu);
+            let prompter = ScriptedPrompter::new(vec![PromptAnswer::Cancelled]);
+            run(job, &prompter).await;
+            assert_eq!(prompter.requests().len(), 1, "{by_menu}");
+            ended(&mut state);
+            assert!(!state.menu, "{by_menu}");
+            assert_eq!(open_kind(&state), Some(Modal::Compose), "{by_menu}");
+            state.on_key(PopupKey::Esc, &CX);
+            assert!(state.modal.is_none(), "{by_menu}");
+            assert_eq!(state.menu, by_menu, "{by_menu}");
+        }
+    }
+
+    #[test]
+    fn esc_on_the_attach_box_returns_to_the_menu_it_was_chosen_from() {
+        for by_menu in [true, false] {
+            let mut state = attach_box_from(by_menu);
+            assert!(!state.menu, "{by_menu}");
+            state.on_key(PopupKey::Esc, &CX);
+            assert!(state.modal.is_none(), "{by_menu}");
+            assert_eq!(state.menu, by_menu, "{by_menu}");
         }
     }
 }
