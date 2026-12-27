@@ -392,7 +392,9 @@ mod tests {
         assert!(hub.on_key(PopupKey::Down, 120));
         assert!(hub.on_key(PopupKey::Down, 120));
         let (text, shown) = draw(&mut hub, 120, 36);
-        let expected = CLIENTS_120X36
+        // A Windows checkout may give the snapshot CRLF line endings.
+        let snapshot = CLIENTS_120X36.replace("\r\n", "\n");
+        let expected = snapshot
             .splitn(3, "---\n")
             .nth(2)
             .expect("the snapshot has an insta header");
