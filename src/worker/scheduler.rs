@@ -372,7 +372,7 @@ pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
     pub(super) grant_endings: GrantEndings,
     /// Whether every task a previous worker process left in flight has been decided.
     reattached: bool,
-    next_session_sweep: u64,
+    pub(super) next_session_sweep: u64,
 }
 
 pub(super) struct SettledAnswer {
@@ -448,25 +448,28 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
     }
 
-    /// One pass: reads the runs queue, ends the work of every requester whose grant is
-    /// gone, reads the work queue, carries out `plan` and then answers every task that
-    /// still owes its terminal reply. Until it has decided every task a previous worker
-    /// process left in flight, it first does that. A failure on one task is logged and
-    /// leaves the rest of the tick running; only state the tick cannot read fails it.
+    /// One pass: reads the runs queue, decides the tasks a previous worker process left
+    /// in flight until every one is decided, ends the work of every requester whose grant
+    /// is gone, reads the work queue, carries out `plan` and then answers every task that
+    /// still owes its terminal reply. A failure on one task is logged and leaves the rest
+    /// of the tick running; only state the tick cannot read fails it.
     pub(crate) async fn tick(&mut self, now: u64) -> Result<()> {
         let next = bounded(
             "read the runs queue",
             runs_bridge::snapshot(&self.setup.runs),
         )
         .await?;
+        // Reattach goes first: a purge drops its tasks, and reattach would then take
+        // their runs, which the purge killed after `next` was read, for untracked ones
+        // to kill again.
+        if !self.reattached {
+            let snapshot = self.queue.snapshot()?;
+            self.reattached = self.reattach(&snapshot, &next, now).await;
+        }
         self.end_removed_grants(&next, now).await?;
         // Read before the kept events are taken, so a queue that cannot be read keeps
         // them for the next tick.
-        let mut snapshot = self.queue.snapshot()?;
-        if !self.reattached {
-            self.reattached = self.reattach(&snapshot, &next, now).await;
-            snapshot = self.queue.snapshot()?;
-        }
+        let snapshot = self.queue.snapshot()?;
         let mut events = std::mem::take(&mut self.replay);
         if let Some(prev) = &self.prev_runs {
             events.extend(runs_bridge::observe(&self.setup.runs, prev, &next));
@@ -1275,7 +1278,10 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     /// Runs `change` on the sessions index under the lock intake shares, saving the index
     /// when `change` reports it changed.
-    fn with_sessions<T>(&self, change: impl FnOnce(&mut WorkSessions) -> (T, bool)) -> Result<T> {
+    pub(super) fn with_sessions<T>(
+        &self,
+        change: impl FnOnce(&mut WorkSessions) -> (T, bool),
+    ) -> Result<T> {
         // The index is read afresh under the lock and written by rename, so a poisoned
         // lock is still sound.
         let _held = self
@@ -3288,9 +3294,12 @@ mod tests {
         let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
         let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
         let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
-        for kind in [IsolationKind::Box, IsolationKind::Local] {
-            sessions.resume_or_fresh(&identity, &destination, "th-t1", kind, at);
-        }
+        sessions.resume_or_fresh(&identity, &destination, "th-t1", IsolationKind::Box, at);
+        let local = sessions
+            .resume_or_fresh(&identity, &destination, "th-t1", IsolationKind::Local, at)
+            .key
+            .state_dir(&cache_dir);
+        fs::create_dir_all(&local).unwrap();
         let other = &driver.fixture.other;
         let kept = sessions.resume_or_fresh(
             &driver.identity(other),
@@ -3300,14 +3309,14 @@ mod tests {
             at,
         );
         sessions.save().unwrap();
-        let indexed = || -> Vec<String> {
+        let listed = |list: &str| -> Vec<String> {
             let index: Value =
                 serde_json::from_str(&fs::read_to_string(work_sessions_path(&cache_dir)).unwrap())
                     .unwrap();
-            index["sessions"]
+            index[list]
                 .as_array()
-                .unwrap()
-                .iter()
+                .into_iter()
+                .flatten()
                 .map(|session| session["box_name"].as_str().unwrap().to_string())
                 .collect()
         };
@@ -3330,17 +3339,38 @@ mod tests {
         assert!(driver.calls().is_empty());
         scheduler.tick(WORK_NOW + 1).await.unwrap();
         assert_eq!(driver.calls(), [Call::Remove(boxed.as_str().to_string())]);
+        assert_eq!(listed("sessions"), [kept.key.box_name().as_str()]);
         assert_eq!(
-            indexed().len(),
-            3,
-            "a box that is not removed stays indexed"
+            listed("removing"),
+            [boxed.as_str()],
+            "a box that is not removed stays pending"
+        );
+        assert!(!local.exists());
+        assert!(session.exists());
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        assert!(
+            driver.calls().is_empty(),
+            "the retry waits for the next sweep"
         );
         assert!(session.exists());
 
-        scheduler.tick(WORK_NOW + 2).await.unwrap();
-
+        scheduler
+            .tick(WORK_NOW + 1 + SESSION_SWEEP_EVERY_SECS)
+            .await
+            .unwrap();
         assert_eq!(driver.calls(), [Call::Remove(boxed.as_str().to_string())]);
-        assert_eq!(indexed(), [kept.key.box_name().as_str()]);
+        assert!(listed("removing").is_empty());
+        assert!(
+            session.exists(),
+            "the work dir outlasts the boxes that mount it"
+        );
+        scheduler
+            .tick(WORK_NOW + 2 + SESSION_SWEEP_EVERY_SECS)
+            .await
+            .unwrap();
+
+        assert!(driver.calls().is_empty());
+        assert_eq!(listed("sessions"), [kept.key.box_name().as_str()]);
         assert!(!session.parent().unwrap().exists());
         assert_eq!(
             runs_bridge::group_limit_in(&driver.runs().await, &identity),
@@ -3399,10 +3429,13 @@ mod tests {
 
         scheduler.tick(WORK_NOW + 1).await.unwrap();
         assert_eq!(driver.calls(), [Call::Remove(first)]);
+        assert!(work_dir.exists());
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        assert!(driver.calls().is_empty());
         assert!(!work_dir.exists());
         let second = leave_work("th-b");
 
-        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
 
         assert!(driver.calls().is_empty());
         assert_eq!(
@@ -3442,10 +3475,10 @@ mod tests {
         sessions.save().unwrap();
         let second = WorkSessionKey::new(&identity, &destination, "th-b", IsolationKind::Box);
         let indexed = || -> Vec<String> {
-            WorkSessions::load(&cache_dir, ttl)
-                .unwrap()
-                .purge_identity(&identity)
-                .into_iter()
+            let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+            let mut held = sessions.pending_removals();
+            held.extend(sessions.purge_identity(&identity));
+            held.into_iter()
                 .map(|evicted| evicted.box_name.as_str().to_string())
                 .collect()
         };
@@ -3485,6 +3518,10 @@ mod tests {
             [Call::Remove(second.box_name().as_str().to_string())]
         );
         assert!(indexed().is_empty());
+        assert!(work_dir.exists());
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+        assert!(driver.calls().is_empty());
         assert!(!work_dir.exists());
         assert_eq!(
             runs_bridge::group_limit_in(&driver.runs().await, &identity),

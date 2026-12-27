@@ -254,13 +254,11 @@ impl WorkSessions {
         self.evict_where(|session| session.identity == *identity)
     }
 
-    pub(crate) fn remove_keys(&mut self, keys: &[WorkSessionKey]) {
-        self.sessions.retain(|session| !keys.contains(&session.key));
-    }
-
+    /// True while `identity` has a live session or one whose removal is still pending.
     pub(crate) fn holds_identity(&self, identity: &AddressHash) -> bool {
         self.sessions
             .iter()
+            .chain(&self.removing)
             .any(|session| session.identity == *identity)
     }
 
@@ -612,6 +610,30 @@ mod tests {
         assert_eq!(sessions.sessions.len(), 1);
         assert_eq!(sessions.sessions[0].key, other.key);
         assert!(sessions.purge_identity(&hash(IDENTITY)).is_empty());
+    }
+
+    #[test]
+    fn an_identity_is_held_until_its_purged_sessions_are_removed() {
+        let (_tmp, mut sessions) = empty("work-sessions-holds-identity");
+        let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
+        open(
+            &mut sessions,
+            OTHER_IDENTITY,
+            "t1",
+            IsolationKind::Box,
+            at(2),
+        );
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+
+        sessions.purge_identity(&hash(IDENTITY));
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+        sessions.removed(&boxed.key);
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+        sessions.removed(&local.key);
+
+        assert!(!sessions.holds_identity(&hash(IDENTITY)));
+        assert!(sessions.holds_identity(&hash(OTHER_IDENTITY)));
     }
 
     #[test]

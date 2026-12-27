@@ -3,10 +3,10 @@
 //! left to do about each one; the scheduler methods below carry it out. An identity the
 //! trust list still knows, as after a revoke or an untrust, has its tasks cancelled and
 //! answered; a blocked or forgotten one has its runs killed and its tasks dropped with no
-//! reply. Either way its sessions with their boxes, its work dir and its runs group go
-//! once none of its tasks is left.
+//! reply. Either way, once none of its tasks is left, its sessions go through the
+//! scheduler's session removal sweep, then its work dir and its runs group go.
 
-use super::boxes::{BoxRuntime, Boxes};
+use super::boxes::BoxRuntime;
 use super::runs_bridge::{self, RunId, RunsSnapshot};
 use super::scheduler::{Scheduler, bounded, run_of};
 use crate::mesh::redact_hashes;
@@ -15,8 +15,6 @@ use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
 use crate::mesh::work::fields::FailureReason;
-use crate::mesh::work::isolation::WorkSessionKey;
-use crate::mesh::work::sessions::WorkSessions;
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState};
 use crate::worker_run::protocol::WorkerTaskId;
 
@@ -24,11 +22,7 @@ use anyhow::{Context, Result};
 use log::{Level, debug, log, warn};
 use rns_transport::hash::AddressHash;
 use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
-use std::sync::{Arc, Mutex, PoisonError};
-use std::time::Duration;
-
-const SECS_PER_DAY: u64 = 86_400;
+use std::sync::Arc;
 
 /// How an identity's work ends once its grant is gone. A purge outranks a revoke, so an
 /// identity blocked while its revoke is under way loses what is left with no reply.
@@ -365,9 +359,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             return true;
         };
         if !self.grant_endings.is_done(identity, Step::Sessions) {
-            match self.remove_sessions(hash).await {
-                Ok(true) => self.grant_endings.step_done(identity, Step::Sessions),
-                Ok(false) => {
+            match self.queue_sessions_removal(&hash) {
+                Ok(false) => self.grant_endings.step_done(identity, Step::Sessions),
+                Ok(true) => {
                     self.grant_endings.step_ok(identity, Step::Sessions);
                     return false;
                 }
@@ -397,21 +391,19 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         self.remove_group(identity, &hash, runs).await
     }
 
-    async fn remove_sessions(&self, identity: AddressHash) -> Result<bool> {
-        let lock = Arc::clone(&self.setup.sessions_lock);
-        let boxes = Arc::clone(&self.setup.boxes);
-        let cache_dir = self.setup.cache_dir.clone();
-        let ttl = Duration::from_secs(
-            self.setup
-                .worker
-                .session_ttl_days
-                .saturating_mul(SECS_PER_DAY),
-        );
-        tokio::task::spawn_blocking(move || {
-            remove_sessions_of(&lock, &boxes, &cache_dir, ttl, &identity)
-        })
-        .await
-        .context("The work sessions removal did not finish")?
+    /// Moves the identity's sessions onto the index's pending removals, for
+    /// `sweep_sessions` to remove their boxes and state dirs with the sessions lock
+    /// released. True while any of them is still pending. A session opened since the
+    /// last pass is moved too, and the sweep is brought forward to this tick for it.
+    fn queue_sessions_removal(&mut self, identity: &AddressHash) -> Result<bool> {
+        let (moved, held) = self.with_sessions(|sessions| {
+            let moved = !sessions.purge_identity(identity).is_empty();
+            ((moved, sessions.holds_identity(identity)), moved)
+        })?;
+        if moved {
+            self.next_session_sweep = 0;
+        }
+        Ok(held)
     }
 
     async fn remove_work_dir(&self, identity: AddressHash) -> Result<()> {
@@ -455,38 +447,6 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             }
         }
     }
-}
-
-/// The boxes are removed with the sessions lock released, since `sbx rm` can take a
-/// minute and an intake must not wait on it. The index is saved only after, so a failure
-/// or a crash in between leaves it naming the sessions and the removal runs again. Only
-/// the sessions whose boxes went are dropped from it: one opened meanwhile keeps its
-/// record, and false says a later pass must remove its box.
-fn remove_sessions_of<R: BoxRuntime>(
-    lock: &Mutex<()>,
-    boxes: &Boxes<R>,
-    cache_dir: &Path,
-    ttl: Duration,
-    identity: &AddressHash,
-) -> Result<bool> {
-    // The index is read afresh under the lock and written by rename, so a poisoned lock
-    // is still sound.
-    let gone = {
-        let _sessions = lock.lock().unwrap_or_else(PoisonError::into_inner);
-        WorkSessions::load(cache_dir, ttl)?.purge_identity(identity)
-    };
-    if gone.is_empty() {
-        return Ok(true);
-    }
-    for evicted in &gone {
-        boxes.remove(&evicted.isolation_in(cache_dir))?;
-    }
-    let _sessions = lock.lock().unwrap_or_else(PoisonError::into_inner);
-    let mut sessions = WorkSessions::load(cache_dir, ttl)?;
-    let keys: Vec<WorkSessionKey> = gone.into_iter().map(|evicted| evicted.key).collect();
-    sessions.remove_keys(&keys);
-    sessions.save()?;
-    Ok(!sessions.holds_identity(identity))
 }
 
 #[cfg(test)]
