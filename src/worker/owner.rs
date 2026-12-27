@@ -172,7 +172,7 @@ fn inert_reason(
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum CardListing {
     WithParams,
-    /// Listed, but its params cannot be described or were left out to fit the card.
+    /// Listed, but its params were left out to fit the card.
     NameOnly,
     /// Not listed: the name cannot be shown as written, or the card is full.
     Absent,
@@ -754,9 +754,11 @@ mod tests {
             summary,
             [
                 ("coding", true, true, true, CardListing::WithParams),
-                ("shell", false, false, false, CardListing::NameOnly),
+                ("shell", false, false, true, CardListing::WithParams),
             ]
         );
+        let shell = rows[1].params.as_deref().unwrap();
+        assert_eq!((shell[0].values.as_ref(), shell[0].pattern), (None, true));
     }
 
     fn admitted(id: &str, requester: &str) -> TaskRecord {

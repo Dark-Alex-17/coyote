@@ -1912,10 +1912,11 @@ fn admitted_request(
     }
 }
 
-/// A slot nobody installed a work inbox on has none, and refuses a task over a link as an
-/// unknown kind without counting it against the sender.
+/// A slot nobody installed a work inbox on has none, and refuses a task as a node that
+/// predates work refuses an unknown kind: `InvalidData` (0xf4) on a link and a drop when
+/// fetched, neither counted against the sender's hourly window.
 #[tokio::test]
-async fn a_slot_without_a_work_inbox_refuses_a_task_uncounted() {
+async fn a_slot_without_a_work_inbox_refuses_a_task_with_the_v1_bytes_on_both_routes_uncounted() {
     let slot = Arc::new(MeshSlot::default());
     assert!(PeerSurface::work_inbox(&*slot).is_none());
     let identity = TransportIdentity::new_from_rand(OsRng);
@@ -1928,8 +1929,39 @@ async fn a_slot_without_a_work_inbox_refuses_a_task_uncounted() {
     let reply = handler
         .handle(admitted_request(&identity, &destination, &task))
         .await;
-    assert!(matches!(reply, Reply::Code(RefusalCode::InvalidData)));
+    let Reply::Code(code) = reply else {
+        panic!("a task over a link is not refused");
+    };
+    assert_eq!(
+        crate::mesh::test_support::packed(&code.to_wire()),
+        [0xcc, 0xf4]
+    );
     assert_eq!(slot.limits().window_of(&identity_hex, Instant::now()), None);
+
+    let (trust, _trust_dir) = TrustList::default()
+        .destination(&destination, &identity_hex)
+        .open("node-task-without-work-inbox");
+    let routing = PeerRouting {
+        trust: &trust,
+        surface: Some(slot.clone() as Arc<dyn PeerSurface>),
+        inner: &NullSink,
+    };
+    let lxmf = peer_lxmf_message(&task, &origin);
+    let delivery = routing.deliver(InboundMessage {
+        transient_id: [1u8; 32],
+        message_id: [2u8; 32],
+        source_identity_hash: identity_hex.clone(),
+        source_delivery_hash: hex_lower(&[0x03; 16]),
+        timestamp: 1_700_000_000.0,
+        title: None,
+        content: Some(lxmf.content),
+        fields: lxmf.fields,
+        raw_fields: None,
+        stamp_value: None,
+    });
+    assert_eq!(delivery, propagation_fetch::Delivery::Dropped);
+    assert_eq!(slot.limits().window_of(&identity_hex, Instant::now()), None);
+    assert!(slot.peer_inbox().drain().0.is_empty());
 }
 
 /// A third message in an hour from one identity is refused on its link with

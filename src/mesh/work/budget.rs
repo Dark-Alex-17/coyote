@@ -146,6 +146,8 @@ mod tests {
         DEFAULT_WORKER_MAX_QUEUED_PER_IDENTITY, DEFAULT_WORKER_MAX_TOKENS_PER_DAY,
         DEFAULT_WORKER_QUEUE_MAX,
     };
+    use crate::mesh::test_support::TestNode;
+    use crate::mesh::test_support::work::WorkerFixture;
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::task::TaskEvent;
 
@@ -644,6 +646,16 @@ mod tests {
                 vec![spent(1_000, 1.0)],
                 token_ceiling(window_wait),
             ),
+            row(
+                "concurrency: a grant's limit queues a task behind a running one, never refuses it",
+                defaults(),
+                BudgetOverrides {
+                    concurrency: Some(1),
+                    ..none()
+                },
+                vec![running(&identity())],
+                Ok(()),
+            ),
         ]
     }
 
@@ -662,23 +674,18 @@ mod tests {
     }
 
     #[test]
-    fn a_snapshot_rebuilt_from_the_stored_records_gives_the_same_verdict() {
+    fn after_a_restart_every_row_gives_the_same_verdict_from_the_queue_reopened_from_disk() {
         for row in rows() {
-            let stored = serde_json::to_string(&row.records).unwrap();
-            let restarted: Vec<TaskRecord> = serde_json::from_str(&stored).unwrap();
-            let before = row.budget.check(
-                &identity(),
-                &row.overrides,
-                &QueueSnapshot::new(row.records),
-                NOW,
+            let fixture = WorkerFixture::new(TestNode::new("budget-restart"));
+            fixture.seed(row.records);
+            let reopened = fixture.queue().snapshot().unwrap();
+            assert_eq!(
+                row.budget
+                    .check(&identity(), &row.overrides, &reopened, NOW),
+                row.expected,
+                "{}",
+                row.name
             );
-            let after = row.budget.check(
-                &identity(),
-                &row.overrides,
-                &QueueSnapshot::new(restarted),
-                NOW,
-            );
-            assert_eq!(after, before, "{}", row.name);
         }
     }
 

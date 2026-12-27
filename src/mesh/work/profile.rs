@@ -58,6 +58,9 @@ pub(crate) enum Slot {
 #[derive(Debug, Clone)]
 pub(crate) struct ParamSchema {
     pub descriptor: ParamDescriptor,
+    /// The allowed values when a card cannot show one of them exactly: the descriptor
+    /// leaves them out and sets `pattern`, and `check` still holds a value to them.
+    unshown_values: Option<Vec<String>>,
     pattern: Option<Regex>,
     /// A command step takes the value as an argument, so it must be one plain token.
     token: bool,
@@ -67,15 +70,26 @@ pub(crate) struct ParamSchema {
 impl ParamSchema {
     fn new(name: &str, config: &ParamConfig, pattern: Option<Regex>, in_command: bool) -> Self {
         let token = in_command && config.kind == mesh_config::ParamType::Str;
+        let shown = config
+            .values
+            .iter()
+            .flatten()
+            .all(|value| shows_as_written(value, WORKER_PARAM_VALUE_MAX_CHARS));
+        let (values, unshown_values) = if shown {
+            (config.values.clone(), None)
+        } else {
+            (None, config.values.clone())
+        };
         Self {
             descriptor: ParamDescriptor {
                 name: name.to_string(),
                 kind: wire_type(config.kind),
                 required: config.required,
                 max_chars: config.max_chars,
-                values: config.values.clone(),
-                pattern: pattern.is_some() || token || config.path,
+                values,
+                pattern: pattern.is_some() || token || config.path || unshown_values.is_some(),
             },
+            unshown_values,
             pattern,
             token,
             path: config.path,
@@ -89,6 +103,11 @@ impl ParamSchema {
         let Value::String(text) = value else {
             return Ok(());
         };
+        if let Some(values) = &self.unshown_values
+            && !values.contains(text)
+        {
+            return Err(ParamFault::Violation(ParamViolation::NotAllowed));
+        }
         if self.token && !is_command_token(text) {
             return Err(ParamFault::NotAToken);
         }
@@ -211,9 +230,6 @@ pub(crate) struct CompiledProfile {
     sandbox: bool,
     steps: Vec<Step>,
     params: Vec<ParamSchema>,
-    /// False when a card cannot describe the params exactly, such as an allowed value
-    /// `display_text` would change.
-    expressible: bool,
     run_timeout_secs: Option<u64>,
     /// Globs over the session dir, as `WorkArea::collect_outputs` takes them.
     outputs: Vec<String>,
@@ -304,16 +320,18 @@ impl CompiledProfile {
         }
     }
 
+    /// Always carries `params`: the shapes a descriptor cannot express (too many params, a
+    /// name `display_text` would change, a str-only key on another type) never load.
     pub(crate) fn descriptor(&self) -> ProfileDescriptor {
         ProfileDescriptor {
             name: self.name.clone(),
             default: self.default,
-            params: self.expressible.then(|| {
+            params: Some(
                 self.params
                     .iter()
                     .map(|schema| schema.descriptor.clone())
-                    .collect()
-            }),
+                    .collect(),
+            ),
         }
     }
 
@@ -456,18 +474,12 @@ impl CompiledProfile {
                 ParamSchema::new(param, config, pattern, in_command.contains(param))
             })
             .collect();
-        let expressible = profile
-            .params
-            .values()
-            .flat_map(|config| config.values.iter().flatten())
-            .all(|value| shows_as_written(value, WORKER_PARAM_VALUE_MAX_CHARS));
         Ok(Self {
             name: name.clone(),
             default,
             sandbox: profile.sandbox,
             steps,
             params,
-            expressible,
             run_timeout_secs: profile.run_timeout_secs,
             outputs: profile.outputs.clone(),
             restartable: profile.restartable,
@@ -2272,22 +2284,30 @@ mod tests {
     }
 
     #[test]
-    fn descriptors_mark_the_default_and_omit_params_they_cannot_express() {
+    fn descriptors_mark_the_default_and_describe_every_param() {
         let config = WorkerConfig {
             default_profile: Some("b".to_string()),
             ..worker(vec![
-                profile_with("a", &["hi"], vec![("v", choice(&["ok", "bad\u{200b}"]))]),
+                profile_with("a", &["hi"], vec![("v", choice(&["ok"]))]),
                 profile_with("b", &["hi"], Vec::new()),
             ])
         };
         let set = ProfileSet::compile(&config).unwrap();
+        let shown = |name: &str, values: Option<&[&str]>, pattern: bool| ParamDescriptor {
+            name: name.to_string(),
+            kind: ParamType::Str,
+            required: false,
+            max_chars: None,
+            values: values.map(|values| values.iter().map(|value| value.to_string()).collect()),
+            pattern,
+        };
         assert_eq!(
             set.descriptors(),
             [
                 ProfileDescriptor {
                     name: "a".to_string(),
                     default: false,
-                    params: None,
+                    params: Some(vec![shown("v", Some(&["ok"]), false)]),
                 },
                 ProfileDescriptor {
                     name: "b".to_string(),
@@ -2298,6 +2318,51 @@ mod tests {
         );
         assert_eq!(set.get("b").unwrap().name(), "b");
         assert!(set.get("c").is_none());
+    }
+
+    #[test]
+    fn a_values_entry_a_card_cannot_show_drops_that_params_values_and_sets_pattern() {
+        let compiled = compile_one(profile_with(
+            "a",
+            &["hi"],
+            vec![
+                ("v", choice(&["ok", "bad\u{200b}"])),
+                ("w", choice(&["x", "y"])),
+            ],
+        ));
+        let expected = vec![
+            ParamDescriptor {
+                name: "v".to_string(),
+                kind: ParamType::Str,
+                required: false,
+                max_chars: None,
+                values: None,
+                pattern: true,
+            },
+            ParamDescriptor {
+                name: "w".to_string(),
+                kind: ParamType::Str,
+                required: false,
+                max_chars: None,
+                values: Some(vec!["x".to_string(), "y".to_string()]),
+                pattern: false,
+            },
+        ];
+        assert_eq!(compiled.descriptor().params.as_ref(), Some(&expected));
+
+        for allowed in ["ok", "bad\u{200b}"] {
+            assert!(compiled.validate(&params(json!({ "v": allowed }))).is_ok());
+        }
+        assert_eq!(
+            compiled.validate(&params(json!({ "v": "other" }))),
+            Err(InvalidParams::Rejected {
+                param: "v".to_string(),
+                fault: ParamFault::Violation(ParamViolation::NotAllowed),
+            })
+        );
+
+        let offer = served_offer(vec![compiled]);
+        assert_eq!(offer.profiles[0].params.as_ref(), Some(&expected));
     }
 
     /// Every combination of the keys a param declaration takes, and whether a command
