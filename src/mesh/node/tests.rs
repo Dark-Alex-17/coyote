@@ -18109,6 +18109,39 @@ async fn a_node_given_a_work_root_closes_that_one_and_not_the_configured_one() {
     started.relay_handle.abort();
 }
 
+/// A worker publishes no snapshot, so without the work-root fallback its `/fetch`
+/// provider would find no share root and answer every request `not_shared`. A node
+/// started without a work root, as a REPL's is, still shares nothing until a snapshot
+/// names its root, and a published snapshot's `cwd` wins over a worker's work root.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn only_a_worker_node_shares_its_work_root_without_a_snapshot() {
+    let given = TempDir::new("node-worker-share-root");
+    let options = NodeOptions {
+        work_root: Some(given.path.clone()),
+        ..NodeOptions::default()
+    };
+    let worker = started_runtime_with_options("node-worker-share", options, |_| {}).await;
+    let worker_slot = Arc::new(MeshSlot::default());
+    worker_slot.install(worker.runtime.clone()).unwrap();
+    let repl = started_runtime("node-repl-share").await;
+    let repl_slot = Arc::new(MeshSlot::default());
+    repl_slot.install(repl.runtime.clone()).unwrap();
+
+    assert_eq!(worker_slot.share_root(), Some(given.path.clone()));
+    assert_eq!(repl_slot.share_root(), None);
+
+    let mut snapshot = snapshot_fixture();
+    snapshot.cwd = worker.tmp.path.clone();
+    worker_slot.publish(snapshot);
+    assert_eq!(worker_slot.share_root(), Some(worker.tmp.path.clone()));
+
+    assert!(worker_slot.stop().await.unwrap());
+    assert!(repl_slot.stop().await.unwrap());
+    worker.relay_handle.abort();
+    repl.relay_handle.abort();
+}
+
 /// The info lines announcing an `inbox_dir` translation that mention `configured`.
 #[cfg(unix)]
 fn inbox_translation_lines(configured: &Path) -> Vec<String> {

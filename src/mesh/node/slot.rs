@@ -2387,10 +2387,15 @@ impl ShareSource for MeshSlot {
     /// empty. An empty or relative root names nothing: the share set
     /// resolves against its root, and the process's own directory is not the session's.
     /// A hand-built snapshot with a relative `cwd` is refused by the same check.
+    /// A worker publishes no snapshot, so its node's work root is its share root.
     fn share_root(&self) -> Option<PathBuf> {
         self.snapshot()
             .map(|snapshot| snapshot.cwd.clone())
             .filter(|cwd| cwd.is_absolute())
+            .or_else(|| {
+                self.get()
+                    .and_then(|runtime| runtime.worker_work_root().map(Path::to_path_buf))
+            })
     }
 
     fn serving(&self) -> Option<Arc<FetchServing>> {
