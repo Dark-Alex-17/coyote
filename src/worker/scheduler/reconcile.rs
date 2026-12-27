@@ -132,15 +132,24 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
                 // The box is stopped before the run is killed: a stop that fails leaves
                 // the run alive and untracked, so the next tick finds it and stops again.
                 // A box another task still runs in is left running.
-                let placement = ended
-                    .and_then(|task| {
-                        let record = queue
+                let placement = match ended {
+                    None => None,
+                    Some(task) => {
+                        let placement = queue
                             .records()
                             .iter()
-                            .find(|record| record.id == task.as_str())?;
-                        self.placement_of(record)
-                    })
-                    .filter(|placement| !self.session_in_use(queue, &placement.key));
+                            .find(|record| record.id == task.as_str())
+                            .and_then(|record| self.placement_of(record));
+                        if placement.is_none() {
+                            warn!(
+                                "Work task {} has no box to stop, so only its run is killed",
+                                task.as_str()
+                            );
+                        }
+                        placement
+                    }
+                }
+                .filter(|placement| !self.session_in_use(queue, &placement.key));
                 if let Some(placement) = placement
                     && let Err(err) = self.stop_box(&placement).await
                 {

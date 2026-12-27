@@ -626,8 +626,17 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             )
         })?;
         let placement = self.place(record, profile).map_err(failed)?;
-        if !self.purge_if_pending(&placement).await.map_err(failed)? {
-            return Ok(());
+        match self.purge_if_pending(&placement).await {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(_) => {
+                warn!(
+                    "Work task {} waits for its old box {} to be removed on a later tick",
+                    record.id,
+                    placement.key.box_name().as_str()
+                );
+                return Ok(());
+            }
         }
         let input = TaskInput::load(&self.setup.cache_dir, &placement.task)
             .map_err(|err| failed(err.into()))?
@@ -4386,6 +4395,57 @@ mod tests {
             "{calls:?}"
         );
         assert_eq!(*lock_free.lock().unwrap(), Some(true));
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Submitted { .. }
+        ));
+        assert!(driver.sessions().pending_removals().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_task_whose_old_box_cannot_be_removed_stays_accepted_until_it_is() {
+        let driver = Driver::new("scheduler-session-reopened-remove-fails").await;
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 3)
+            .await
+            .unwrap();
+        pause_group(driver.paths(), &identity).await;
+        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let mut sessions = driver.sessions();
+        sessions.evict_expired(t_epoch(WORK_NOW));
+        sessions.resume_or_fresh(
+            &identity,
+            &parse_hash(&driver.fixture.requester.destination).unwrap(),
+            "th-t1",
+            IsolationKind::Box,
+            t_epoch(WORK_NOW),
+        );
+        sessions.save().unwrap();
+        let task = driver.accepted("t1", BOXED_PROFILE);
+        driver.seed(vec![task.clone()]);
+        driver.save_input("t1", Vec::new());
+        *driver.boxes.runtime().fail_remove.lock().unwrap() = true;
+        let mut scheduler = driver.scheduler();
+
+        scheduler.submit(&task, WORK_NOW).await;
+
+        let name = key.box_name().as_str().to_string();
+        assert_eq!(driver.calls(), [Call::Remove(name.clone())]);
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Accepted { .. }
+        ));
+        assert!(driver.replies().is_empty());
+        assert_eq!(driver.sessions().pending_removals().len(), 1);
+
+        scheduler.submit(&task, WORK_NOW).await;
+
+        let calls = driver.calls();
+        assert!(
+            matches!(calls.as_slice(), [Call::Remove(removed), Call::Prepare(prepared, _), ..] if *removed == name && *prepared == name),
+            "{calls:?}"
+        );
         assert!(matches!(
             driver.record("t1").state(),
             TaskState::Submitted { .. }
