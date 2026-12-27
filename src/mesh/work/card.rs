@@ -27,8 +27,6 @@ pub(crate) struct WorkCardPreview {
     pub work: Option<Value>,
     /// Listed profiles whose params were left out to fit `WORK_CARD_MAX_BYTES`.
     pub params_dropped: Vec<String>,
-    /// Listed profiles whose params cannot be described, so none were offered.
-    pub inexpressible: Vec<String>,
 }
 
 /// Lists at most `WORK_PROFILES_MAX` profiles, skipping any whose name `display_text`
@@ -60,15 +58,9 @@ pub(crate) fn card_preview(profiles: &[ProfileDescriptor]) -> WorkCardPreview {
         .filter(|(profile, kept)| profile.params.is_some() && !**kept)
         .map(|(profile, _)| profile.name.clone())
         .collect();
-    let inexpressible = listed
-        .iter()
-        .filter(|profile| profile.params.is_none())
-        .map(|profile| profile.name.clone())
-        .collect();
     WorkCardPreview {
         work: Some(work),
         params_dropped,
-        inexpressible,
     }
 }
 
@@ -474,7 +466,6 @@ mod tests {
         let profiles = padded(WORK_CARD_MAX_BYTES + 1);
         let preview = card_preview(&profiles);
         assert_eq!(preview.params_dropped, ["p15"]);
-        assert!(preview.inexpressible.is_empty());
         let work = preview.work.unwrap();
         assert!(packed_len(&work) <= WORK_CARD_MAX_BYTES);
         let mut expected = profiles.clone();
@@ -529,11 +520,10 @@ mod tests {
     }
 
     #[test]
-    fn the_preview_names_inexpressible_profiles_apart_from_dropped_ones() {
+    fn a_profile_offered_without_params_is_not_reported_as_dropped() {
         let mut profiles = padded(WORK_CARD_MAX_BYTES + 1);
         profiles[3].params = None;
         let preview = card_preview(&profiles);
-        assert_eq!(preview.inexpressible, ["p3"]);
         assert!(preview.params_dropped.is_empty(), "p3 no longer takes room");
         assert_eq!(preview.work, Some(emitted(&profiles)));
     }

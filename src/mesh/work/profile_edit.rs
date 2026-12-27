@@ -1011,7 +1011,6 @@ clients:
 
         let preview = &plan.card_preview;
         assert!(preview.work.is_some());
-        assert!(preview.inexpressible.is_empty(), "{preview:?}");
         assert!(preview.params_dropped.contains(&"last".to_string()), "{preview:?}");
         assert!(!preview.params_dropped.contains(&"big0".to_string()), "{preview:?}");
         let mut packed = Vec::new();
