@@ -830,7 +830,8 @@ fn tui_page_documents_the_mesh_screen() {
     let mesh = src(&["tui", "popups", "mesh", "mod.rs"]);
     let tabs = string_literals(&const_expr(&mesh, "STRIP"));
     assert_eq!(tabs, ["Inbox", "Requests", "Contacts", "Files", "Me"]);
-    let views = string_literals(&const_expr(&mesh, "VIEWS"));
+    let views_source = src(&["tui", "popups", "mesh", "views.rs"]);
+    let views = string_literals(&const_expr(&views_source, "VIEWS"));
     assert_eq!(
         views,
         ["Received", "Sent", "Their files", "Downloaded", "My shares"]
