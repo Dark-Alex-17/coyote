@@ -52,6 +52,20 @@ pub(crate) fn declaration() -> FunctionDeclaration {
     }
 }
 
+/// `handle` for a model's call: a steer `shown` says this model never saw is refused
+/// as not open, so a model steered into naming a handle it never saw cannot answer a
+/// steer filed since or handed to another session.
+pub(crate) async fn handle_for(
+    slot: &MeshSlot,
+    args: &Value,
+    shown: impl Fn(&SteerHandle) -> bool,
+) -> Value {
+    if !named_steer(args).is_some_and(|handle| shown(&handle)) {
+        return refusal(NOT_OPEN);
+    }
+    handle(slot, args, shown).await
+}
+
 /// Sends `answer` as this session's reply to the steer `steer` names, closing it as the
 /// model. Only a handle `open_steers` lists now is answered, so a malformed or forged
 /// handle, a question that is no steer, and a steer that was closed, has expired or
@@ -168,6 +182,7 @@ mod tests {
         use crate::mesh::message::{Disposition, PeerBody};
         use crate::mesh::node::HUMAN_DECLINED;
         use crate::mesh::pending::{InboundRecord, PENDING_TTL, SteerProposal};
+        use crate::mesh::steering::SteerNotice;
         use crate::mesh::steering::review::ReviewStore;
         use crate::mesh::test_support::envoy_model::function_calling_model;
         use crate::mesh::test_support::{
@@ -279,6 +294,16 @@ mod tests {
             )
         }
 
+        /// Hands every unhanded open steer to `ctx`'s model, as a turn's first request
+        /// does once the runner accepts it. A macro for the reason `repl_ctx` is one.
+        macro_rules! hand_over {
+            ($ctx:expr) => {{
+                let mut input = Input::from_str(&$ctx, "hi", None).unwrap();
+                $ctx.apply_steering(&mut input);
+                $ctx.commit_steer_handoffs(&input);
+            }};
+        }
+
         fn steers_answered(hooks: &RecordingHookSink) -> Vec<Vec<(&'static str, String)>> {
             hooks
                 .drain()
@@ -302,6 +327,7 @@ mod tests {
             let store = slot.inbound_store().unwrap();
             let now = SystemTime::now();
             store.upsert(steer(&stub, "s1", now), now).unwrap();
+            hand_over!(ctx);
             hooks.drain();
 
             let replied = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
@@ -541,6 +567,120 @@ mod tests {
             stop(&slot, stub, started).await;
         }
 
+        /// The model may answer a steer in the very response whose request carried it.
+        /// The turn runs that response's tool calls before it marks the steer handed, so
+        /// the answer goes through while the steer is in flight and not yet handed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_answered_in_the_response_that_carried_it_is_answered_before_it_is_marked_handed()
+         {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-in-flight").await;
+            let mut ctx = steering_ctx!(&app);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            let mut input = Input::from_str(&ctx, "hi", None).unwrap();
+            ctx.apply_steering(&mut input);
+            let handle = steer_handle(&stub, "s1");
+            assert!(
+                input
+                    .pending_steers()
+                    .iter()
+                    .any(|(carried, _)| *carried == handle)
+            );
+
+            let replied = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(replied["status"], "replied", "{replied}");
+            assert!(!ctx.steers_handed.lock().contains(&handle));
+            ctx.commit_steer_handoffs(&input);
+            let replies: Vec<String> = stub
+                .seen()
+                .into_iter()
+                .filter_map(|body| body.in_reply_to)
+                .collect();
+            assert_eq!(replies, ["s1"]);
+            stop(&slot, stub, started).await;
+        }
+
+        /// An autonomous turn's opening carries its steer, so the model may answer it in
+        /// the first response, before the driver marks it handed.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_an_autonomous_opening_carries_is_answered_before_it_is_marked_handed() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-opening").await;
+            let mut ctx = steering_ctx!(&app);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            let handle = steer_handle(&stub, "s1");
+            let notice = SteerNotice::of(&slot, &store.get("s1").unwrap().unwrap());
+            let mut opening = Input::from_str(&ctx, "the opening", None).unwrap();
+            ctx.attach_opening(&mut opening, handle.clone(), notice);
+
+            let replied = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(replied["status"], "replied", "{replied}");
+            assert!(!ctx.steers_handed.lock().contains(&handle));
+            ctx.commit_steer_handoffs(&opening);
+            let replies: Vec<String> = stub
+                .seen()
+                .into_iter()
+                .filter_map(|body| body.in_reply_to)
+                .collect();
+            assert_eq!(replies, ["s1"]);
+            stop(&slot, stub, started).await;
+        }
+
+        /// An open steer this model was never shown and that rides on none of its
+        /// requests is refused exactly as a handle of no open steer is: a model steered
+        /// into naming it learns nothing, and nothing is sent.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn an_open_steer_never_shown_here_is_refused_as_not_open() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-unshown").await;
+            let mut ctx = steering_ctx!(&app);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            assert!(ctx.steer_answer_open(SystemTime::now()));
+
+            let not_open = answer_call(&stub, "unknown").eval(&mut ctx).await.unwrap();
+            let refused = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(refused, not_open);
+            assert_eq!(refused["status"], "error", "{refused}");
+            assert!(stub.seen().is_empty());
+            assert!(store.get("s1").unwrap().is_some());
+            stop(&slot, stub, started).await;
+        }
+
+        /// A steer rendered into a tool round's results is not shown until the request
+        /// carrying those results is sent, so an answer naming it first is refused as
+        /// not open.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_steer_still_to_carry_is_refused_as_not_open() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-to-carry").await;
+            let mut ctx = steering_ctx!(&app);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            assert_eq!(ctx.hand_over_steers(SystemTime::now()).len(), 1);
+
+            let not_open = answer_call(&stub, "unknown").eval(&mut ctx).await.unwrap();
+            let refused = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(refused, not_open);
+            assert!(stub.seen().is_empty());
+            assert!(store.get("s1").unwrap().is_some());
+            stop(&slot, stub, started).await;
+        }
+
         /// A user agent whose catalogue declares the mesh tools but not the answer tool
         /// answers an open steer the same way.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -561,6 +701,7 @@ mod tests {
             let store = slot.inbound_store().unwrap();
             let now = SystemTime::now();
             store.upsert(steer(&stub, "s1", now), now).unwrap();
+            hand_over!(ctx);
 
             let replied = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
 
@@ -576,14 +717,16 @@ mod tests {
         /// dismissal of a steer are logged beside it, each under who settled it.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
         async fn the_steering_log_lists_model_and_owner_answers_and_an_owner_decline() {
-            let mut ctx = create_test_ctx();
+            let mut ctx = steering_ctx!(&create_test_ctx().app);
             let slot = Arc::clone(&ctx.app.mesh);
             let (stub, started) = steering_peer(&slot, "steer-answer-log").await;
-            let idle = RecordingIdleSink::new(true);
-            slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
             let store = slot.inbound_store().unwrap();
             let now = SystemTime::now();
-            for id in ["s1", "s2", "s3"] {
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            hand_over!(ctx);
+            let idle = RecordingIdleSink::new(true);
+            slot.set_idle(Arc::clone(&idle) as Arc<dyn IdleSink>);
+            for id in ["s2", "s3"] {
                 store.upsert(steer(&stub, id, now), now).unwrap();
             }
 

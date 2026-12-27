@@ -2748,12 +2748,12 @@ impl ToolCall {
         result
     }
 
-    /// A call answering a steer handed to this context's model reaches the handler after
+    /// A call answering a steer shown to this context's model reaches the handler after
     /// the steer closes and the tool is withdrawn, so the model is told who closed it.
-    fn answers_a_handed_steer(&self, ctx: &RequestContext) -> bool {
+    fn answers_a_shown_steer(&self, ctx: &RequestContext) -> bool {
         self.name == answer::name()
             && answer::named_steer(&self.arguments)
-                .is_some_and(|handle| ctx.steer_handed_here(&handle))
+                .is_some_and(|handle| ctx.steer_shown_here(&handle))
     }
 
     async fn eval_inner(&self, ctx: &mut RequestContext) -> Result<ToolOutput> {
@@ -2777,7 +2777,7 @@ impl ToolCall {
                 .is_some_and(|function| function.agent),
         });
         let (call_name, cmd_name, mut cmd_args, mut envs) =
-            if per_request_tool_open(ctx, &self.name) || self.answers_a_handed_steer(ctx) {
+            if per_request_tool_open(ctx, &self.name) || self.answers_a_shown_steer(ctx) {
                 (
                     self.name.clone(),
                     self.name.clone(),

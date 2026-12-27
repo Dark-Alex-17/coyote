@@ -7,7 +7,7 @@
 use crate::config::envoy::EnvoySource;
 use crate::config::mesh_config::{MeshConfig, MeshRnsd};
 use crate::config::reserved_agents::BuiltinSourceGuard;
-use crate::config::{AppState, EnvoyRunner, Session, publish_mesh_snapshot};
+use crate::config::{AppState, EnvoyRunner, Input, Session, publish_mesh_snapshot};
 use crate::function::mesh::handle_mesh_tool;
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
@@ -2148,6 +2148,9 @@ async fn a_reference_proposal_is_escalated_and_the_model_s_answer_reaches_it_as_
             .any(|open| open.handle == handle)
     })
     .await;
+    let mut input = Input::from_str(&ctx, "hi", None).unwrap();
+    ctx.apply_steering(&mut input);
+    ctx.commit_steer_handoffs(&input);
     let replied = handle_mesh_tool(
         &mut ctx,
         &answer::name(),

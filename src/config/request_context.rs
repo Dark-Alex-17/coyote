@@ -2232,13 +2232,24 @@ impl RequestContext {
         !self.deliverable_steers(now).is_empty()
     }
 
-    /// Whether `handle` was handed to this context's model, which may still be shown
-    /// steers. Dispatch admits an answer to such a steer after it closes, so the model
+    /// Whether `handle` was shown to this context's model, which may still be shown
+    /// steers: handed, or on the request the model is answering now. A steer rendered
+    /// for the next request (still to carry) has not been shown. Only such a steer may
+    /// be answered, and dispatch admits an answer to it after it closes, so the model
     /// is told who closed it rather than that the tool does not exist.
-    pub(crate) fn steer_handed_here(&self, handle: &SteerHandle) -> bool {
-        !self.steers_withheld()
-            && self.steering_capable()
-            && self.steers_handed.lock().contains(handle)
+    pub(crate) fn steer_shown_here(&self, handle: &SteerHandle) -> bool {
+        if self.steers_withheld() || !self.steering_capable() {
+            return false;
+        }
+        if self.steers_handed.lock().contains(handle) {
+            return true;
+        }
+        let attached = self.steers_attached.lock();
+        attached.in_flight.contains(handle)
+            && !attached
+                .to_carry
+                .iter()
+                .any(|(carried, _)| carried == handle)
     }
 
     /// `deliverable_steers` less the ones handed to the model, saved delivered, or in
@@ -10873,7 +10884,7 @@ mod steer_delivery_tests {
         assert!(crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).is_none());
 
         let answer = |steer: String| json!({"steer": steer, "answer": "yes"});
-        let handed_here = |handle: &SteerHandle| session.ctx.steer_handed_here(handle);
+        let handed_here = |handle: &SteerHandle| session.ctx.steer_shown_here(handle);
         let not_open = answer::handle(&mesh, &answer("not a handle".into()), handed_here).await;
         let refused = answer::handle(&mesh, &answer(held.to_string()), handed_here).await;
         assert_eq!(refused, not_open, "answer handler");

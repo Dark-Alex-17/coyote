@@ -6379,6 +6379,41 @@ mod tests {
         link.close(&app).await;
     }
 
+    /// With autonomous turns on, the owner's line for a filed steer says an autonomous
+    /// turn of the model may answer it, beside the answer command.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn over_a_live_link_a_steer_filed_with_autonomous_on_says_an_autonomous_turn_may_answer_it()
+     {
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-steer-autonomous-line");
+        let app = test_app();
+        let link = steering_link("envoy-steer-autonomous-line", &app, None).await;
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = idle_runner(&app);
+        publish_steering(&app, TurnState::idle_now(), true);
+
+        let ask = link.ask("live-autonomous-line", "tidy the module");
+        assert_eq!(
+            escalate_directly(&runner, &ask, PROPOSAL, None, true)
+                .await
+                .0,
+            Ok(false)
+        );
+
+        let who = app.mesh.sender(&ask);
+        let line = format!(
+            "{who} sent a steer: May I tidy the module?; an autonomous turn of your model may answer it, or answer it with `.mesh envoy answer live-autonomous-line \"<text>\"`"
+        );
+        assert!(
+            idle.texts().iter().any(|text| text.ends_with(&line)),
+            "{:?}",
+            idle.texts()
+        );
+        runner.stop().await;
+        link.close(&app).await;
+    }
+
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]

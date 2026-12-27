@@ -50,7 +50,7 @@ pub async fn handle_mesh_tool(
 
     if cmd_name == answer::name() {
         return Ok(refusal_hints(
-            answer::handle(&ctx.app.mesh, args, |handle| ctx.steer_handed_here(handle)).await,
+            answer::handle_for(&ctx.app.mesh, args, |handle| ctx.steer_shown_here(handle)).await,
             prefix,
         ));
     }

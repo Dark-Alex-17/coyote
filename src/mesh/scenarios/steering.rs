@@ -482,6 +482,16 @@ macro_rules! answer_as_model {
     }};
 }
 
+/// Hands every unhanded open steer to the owner's model, as a turn's first request does
+/// once the runner accepts it.
+macro_rules! hand_over {
+    ($owner:expr) => {{
+        let mut input = Input::from_str(&$owner.ctx, "hi", None).unwrap();
+        $owner.ctx.apply_steering(&mut input);
+        $owner.ctx.commit_steer_handoffs(&input);
+    }};
+}
+
 macro_rules! check_inbox {
     ($owner:expr) => {
         Box::pin(handle_mesh_tool(
@@ -597,6 +607,7 @@ async fn an_eligible_proposal_over_a_link_reaches_the_model_by_every_route() {
     assert!(!inbox.contains(&ask.content), "{inbox}");
 
     owner.expect_reply();
+    hand_over!(owner);
     let replied = answer_as_model!(owner, &ask.id, "go ahead");
     assert_eq!(replied["status"], "replied", "{replied}");
     let (answered, _) = owner.answered(&ask.id).await;
@@ -846,6 +857,7 @@ async fn the_answer_tool_and_every_route_drop_a_steer_once_its_sender_loses_elig
         "no refused answer was sent"
     );
     owner.expect_reply();
+    hand_over!(owner);
     let replied = answer_as_model!(owner, &ask.id, "now it goes");
     assert_eq!(replied["status"], "replied", "{replied}");
     assert_eq!(owner.answered(&ask.id).await.0.content, "now it goes");
@@ -890,7 +902,7 @@ async fn a_steer_whose_origin_is_unproven_is_offered_by_no_route() {
     let refused = answer::handle(
         owner.slot(),
         &json!({"steer": handle.to_string(), "answer": "no"}),
-        |handed| owner.ctx.steer_handed_here(handed),
+        |handed| owner.ctx.steer_shown_here(handed),
     )
     .await;
     assert_eq!(refused["status"], "error", "{refused}");
@@ -959,6 +971,7 @@ async fn two_answers_to_one_steer_arriving_together_send_the_asker_one_reply() {
     publish!(owner);
 
     let raced = owner.propose("raced-probe").await;
+    hand_over!(owner);
     owner.expect_reply();
     owner.expect_reply();
     let slot = Arc::clone(owner.slot());
@@ -979,6 +992,7 @@ async fn two_answers_to_one_steer_arriving_together_send_the_asker_one_reply() {
     assert_eq!(answered.content, winner);
 
     let model_first = owner.propose("model-first-probe").await;
+    hand_over!(owner);
     owner.expect_reply();
     let replied = answer_as_model!(owner, &model_first.id, "model words");
     assert_eq!(replied["status"], "replied", "{replied}");
@@ -992,6 +1006,7 @@ async fn two_answers_to_one_steer_arriving_together_send_the_asker_one_reply() {
     );
 
     let owner_first = owner.propose("owner-first-probe").await;
+    hand_over!(owner);
     owner.expect_reply();
     slot.answer_inbound(&owner_first.id, OWNER_WORDS)
         .await
@@ -1092,6 +1107,7 @@ async fn the_escalated_and_answered_replies_are_byte_identical_with_and_without_
             .any(|open| open.record.id == steer.id)
     );
     owner.expect_reply();
+    hand_over!(owner);
     let replied = answer_as_model!(owner, &steer.id, words);
     assert_eq!(replied["status"], "replied", "{replied}");
     let (steer_answered, steer_answered_raw) = owner.answered(&steer.id).await;
