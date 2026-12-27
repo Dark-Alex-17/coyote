@@ -402,6 +402,14 @@ struct Placement {
     isolation: Isolation,
 }
 
+/// Whether a submit may use its session now. A failed removal is retried on a later
+/// tick like a sweep's; any other error reading or writing the index fails the task.
+enum Purge {
+    Ready,
+    Deferred,
+    RemovalFailed(anyhow::Error),
+}
+
 impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     pub(crate) fn new(setup: SchedulerSetup<R>) -> Result<Self, QueueUnreadable> {
         Ok(Self {
@@ -626,12 +634,12 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             )
         })?;
         let placement = self.place(record, profile).map_err(failed)?;
-        match self.purge_if_pending(&placement).await {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(_) => {
+        match self.purge_if_pending(&placement).await.map_err(failed)? {
+            Purge::Ready => {}
+            Purge::Deferred => return Ok(()),
+            Purge::RemovalFailed(err) => {
                 warn!(
-                    "Work task {} waits for its old box {} to be removed on a later tick",
+                    "Work task {} waits for its old box {} to be removed on a later tick: {err:#}",
                     record.id,
                     placement.key.box_name().as_str()
                 );
@@ -1197,9 +1205,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     /// A task reopening a session whose removal is still pending gets a fresh box and
-    /// state dir, as intake told its requester. False while another task still runs in
-    /// that session, so the submit waits for a later tick.
-    async fn purge_if_pending(&self, placement: &Placement) -> Result<bool> {
+    /// state dir, as intake told its requester. Deferred while another task still runs
+    /// in that session, so the submit waits for a later tick.
+    async fn purge_if_pending(&self, placement: &Placement) -> Result<Purge> {
         let pending = self.with_sessions(|sessions| {
             let pending = sessions.pending_removals();
             (
@@ -1208,18 +1216,20 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             )
         })?;
         let Some(gone) = pending else {
-            return Ok(true);
+            return Ok(Purge::Ready);
         };
         if self.session_in_use(&self.queue.snapshot()?, &placement.key) {
             debug!(
                 "Work task {} waits for the session another task still runs in",
                 placement.task.as_str()
             );
-            return Ok(false);
+            return Ok(Purge::Deferred);
         }
-        self.remove_session(&gone).await?;
+        if let Err(err) = self.remove_session(&gone).await {
+            return Ok(Purge::RemovalFailed(err));
+        }
         self.forget_sessions(&[gone.key])?;
-        Ok(true)
+        Ok(Purge::Ready)
     }
 
     /// A task holding a run that cannot be placed, its profile gone from the config,
@@ -4451,6 +4461,34 @@ mod tests {
             TaskState::Submitted { .. }
         ));
         assert!(driver.sessions().pending_removals().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_task_whose_sessions_index_cannot_be_read_fails_and_is_not_retried() {
+        let driver = Driver::new("scheduler-session-index-unreadable").await;
+        driver.expired_session("th-t1", IsolationKind::Box);
+        let mut sessions = driver.sessions();
+        sessions.evict_expired(t_epoch(WORK_NOW));
+        sessions.save().unwrap();
+        fs::write(work_sessions_path(&driver.fixture.cache_dir()), b"{not json").unwrap();
+        let task = driver.accepted("t1", BOXED_PROFILE);
+        driver.seed(vec![task.clone()]);
+        driver.save_input("t1", Vec::new());
+        let mut scheduler = driver.scheduler();
+
+        scheduler.submit(&task, WORK_NOW).await;
+
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Terminal { .. }
+        ));
+        let failed = [closing("t1", FailureReason::Error.into(), "")];
+        for now in [WORK_NOW + 1, WORK_NOW + 2] {
+            scheduler.tick(now).await.unwrap();
+            assert_eq!(driver.replies(), failed);
+            assert!(driver.calls().is_empty());
+        }
     }
 
     /// Records, inside the next box removal, whether the sessions lock was free.
