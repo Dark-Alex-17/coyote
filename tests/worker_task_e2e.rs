@@ -34,6 +34,9 @@ const STOPPED_LINE: &str = "Worker node stopped.";
 const TASK_TEXT: &str = "tally the zebra ledger by quarter";
 const STAMP: &str = "2025-01-01T00:00:00Z";
 const WAIT: Duration = Duration::from_secs(90);
+/// How long the sender's inbox is watched for a reply after the first: many times the
+/// worker's one-second scheduler tick, which is also when it sends any reply it owes.
+const REPLY_SETTLE: Duration = Duration::from_secs(12);
 /// Wide enough that no command line scrolls the editor sideways.
 const COLUMNS: u16 = 240;
 
@@ -441,6 +444,108 @@ fn accepted_task_id(listed: &str) -> String {
     id.to_string()
 }
 
+/// Lists the sender's inbox for `REPLY_SETTLE`, failing as soon as it holds anything
+/// but the `accepted` reply, the started notice and one `failed` reply, in that order.
+/// A reply to a task already answered lands there as an ordinary message, so a later
+/// message with any disposition or none would show.
+fn hold_one_failed_reply(session: &mut Target) {
+    let deadline = Instant::now() + REPLY_SETTLE;
+    loop {
+        let inbox = command(session, ".mesh messaging inbox");
+        let mut messages: Vec<Vec<&str>> = Vec::new();
+        for line in inbox.lines() {
+            if line.contains(" . from ") {
+                messages.push(Vec::new());
+            }
+            if let Some(message) = messages.last_mut() {
+                message.push(line);
+            }
+        }
+        let kinds: Vec<String> = messages
+            .iter()
+            .map(|message| {
+                let found: Vec<&str> = message
+                    .iter()
+                    .filter_map(|line| line.trim().strip_prefix("disposition: "))
+                    .filter_map(|rest| rest.split(' ').next())
+                    .collect();
+                found.join(",")
+            })
+            .collect();
+        assert_eq!(kinds, ["accepted", "", "failed"], "{inbox}");
+        assert!(
+            messages[1]
+                .iter()
+                .any(|line| line.contains("started the task")),
+            "{inbox}"
+        );
+        if Instant::now() >= deadline {
+            return;
+        }
+        thread::sleep(Duration::from_secs(1));
+    }
+}
+
+/// The state task `id` is in on the worker's queue file.
+fn queued_state(worker: &Node, id: &str) -> serde_json::Value {
+    let path = worker
+        .dirs()
+        .cache
+        .join("mesh")
+        .join("work")
+        .join("queue.json");
+    let queue: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&path).unwrap()).unwrap();
+    queue["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == id)
+        .unwrap_or_else(|| panic!("no task {id} in {queue}"))["state"]
+        .clone()
+}
+
+/// Waits up to `WAIT` for task `id` to be a tombstone. Only a terminal task whose reply
+/// is marked sent may become one, and the scheduler retires it in the same pass that
+/// marks the reply sent, so a terminal state seen on the way must carry the cancelled
+/// reply.
+fn wait_for_tombstone(worker: &Node, id: &str) {
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let state = queued_state(worker, id);
+        match state["kind"].as_str() {
+            Some("tombstone") => return,
+            Some("terminal") => {
+                assert_eq!(state["reply"], serde_json::json!({"failed": "cancelled"}));
+            }
+            _ => {}
+        }
+        assert!(Instant::now() < deadline, "never retired: {state}");
+        thread::sleep(Duration::from_millis(200));
+    }
+}
+
+/// The sender's record of task `id`, from whichever `pending-<instance>.jsonl` holds it.
+fn pending_record(sender: &Node, id: &str) -> serde_json::Value {
+    let mesh = sender.dirs().cache.join("mesh");
+    let mut records = Vec::new();
+    for entry in fs::read_dir(&mesh).unwrap() {
+        let path = entry.unwrap().path();
+        let name = path.file_name().unwrap().to_string_lossy().into_owned();
+        if name.starts_with("pending-") && name.ends_with(".jsonl") {
+            for line in fs::read_to_string(&path).unwrap().lines() {
+                if !line.trim().is_empty() {
+                    records.push(serde_json::from_str::<serde_json::Value>(line).unwrap());
+                }
+            }
+        }
+    }
+    records
+        .into_iter()
+        .find(|record| record["id"] == id)
+        .unwrap_or_else(|| panic!("no pending record for task {id} in {mesh:?}"))
+}
+
 #[test]
 fn a_granted_task_is_accepted_and_queued_in_the_senders_work_group() {
     let Some(relay) = RnsdRelay::start("worker-task") else {
@@ -698,6 +803,135 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
         running.child.try_wait().unwrap().is_none(),
         "the worker died"
     );
+
+    exit_repl(&mut session);
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+}
+
+#[test]
+fn a_run_killed_from_the_runs_cli_ends_its_task_failed_cancelled_with_one_reply() {
+    let Some(relay) = RnsdRelay::start("killed-task") else {
+        eprintln!("skipped: no rnsd on the PATH");
+        return;
+    };
+    let sender = Node::new("ks");
+    let identity_log = sender.root.join("identity.log");
+    sender.write_config(&sender_mesh(relay.port, &identity_log));
+    let mut minting = sender_repl(&sender);
+    let sender_identity = hash_in(&identity_log);
+    exit_repl(&mut minting);
+
+    let worker = Node::new("kw");
+    worker.write_config(&format!(
+        "mesh:\n\
+         \x20 announce: true\n\
+         \x20 rnsd: {{port: {}}}\n\
+         \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
+        relay.port
+    ));
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    label: ledger-desk\n    granted_at: {STAMP}\n"
+        )),
+    ));
+    let child = held_child(&worker);
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let (worker_destination, worker_identity) = running.hashes();
+
+    sender.write_trust(&trust_list(&worker_identity, None));
+    let mut session = sender_repl(&sender);
+    let deadline = Instant::now() + WAIT;
+    loop {
+        command(
+            &mut session,
+            &format!(".mesh people status {worker_destination}"),
+        );
+        let sent = command(
+            &mut session,
+            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+        );
+        if sent.contains("`.mesh task list` follows it") {
+            break;
+        }
+        assert!(Instant::now() < deadline, "never sent: {sent}");
+        thread::sleep(Duration::from_secs(1));
+    }
+    let listed = command_until(&mut session, ".mesh task list", " accepted ");
+    let task_id = accepted_task_id(&listed);
+    // Killing only once the run has started makes the started notice part of every
+    // run of this test, so the inbox it ends with is the same each time.
+    command_until(&mut session, ".mesh messaging inbox", "started the task");
+
+    let group = format!("work-{}", &sender_identity[..8]);
+    let report = listed_runs(&worker);
+    let run_id = report["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["group"] == group.as_str())
+        .and_then(|run| run["id"].as_u64())
+        .unwrap_or_else(|| panic!("no run in {group}: {report}"));
+    let killed = worker
+        .command()
+        .args(["runs", "kill", &run_id.to_string()])
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    assert!(killed.status.success(), "{killed:?}");
+
+    command_until(&mut session, ".mesh task list", "failed: cancelled");
+    command_until(
+        &mut session,
+        ".mesh messaging inbox",
+        "disposition: failed (",
+    );
+    hold_one_failed_reply(&mut session);
+    wait_for_tombstone(&worker, &task_id);
+    let pending = pending_record(&sender, &task_id);
+    assert_eq!(pending["state"], "answered", "{pending}");
+    assert_eq!(pending["reply"]["disposition"], "failed", "{pending}");
+    assert_eq!(
+        pending["reply"]["fields"]["work"]["failure"], "cancelled",
+        "{pending}"
+    );
+
+    let report = listed_runs(&worker);
+    let run = report["runs"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|run| run["id"] == run_id)
+        .unwrap_or_else(|| panic!("run {run_id} gone: {report}"));
+    assert_eq!(run["status"], "killed", "{report}");
+    assert_eq!(run["group"], group.as_str(), "{report}");
+    let plain = worker
+        .command()
+        .args(["runs", "list", "--all"])
+        .env("NO_COLOR", "1")
+        .stdin(Stdio::null())
+        .output()
+        .unwrap();
+    let plain = String::from_utf8_lossy(&plain.stdout).into_owned();
+    let row = plain
+        .lines()
+        .find(|line| line.trim_start().starts_with(&format!("{run_id} ")))
+        .unwrap_or_else(|| panic!("no row for run {run_id}: {plain}"));
+    assert!(row.contains("killed"), "{row}");
+    assert!(row.contains("ledger-desk"), "{row}");
+    assert!(row.contains(&format!("task {task_id}")), "{row}");
+
+    // A restarted worker resends only a reply it never marked sent, so this one stays
+    // the only reply the sender ever gets.
+    let (code, seen) = running.terminate();
+    assert_eq!(code, Some(0), "{seen:#?}");
+    assert!(seen.iter().any(|line| line == STOPPED_LINE), "{seen:#?}");
+    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    hold_one_failed_reply(&mut session);
+    assert_eq!(queued_state(&worker, &task_id)["kind"], "tombstone");
+    assert_eq!(pending_record(&sender, &task_id), pending);
 
     exit_repl(&mut session);
     let (code, seen) = running.terminate();
