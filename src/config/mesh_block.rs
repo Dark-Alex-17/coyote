@@ -2,7 +2,7 @@
 //! [`config_edit`]: only the `mesh:` value changes, every other byte of the
 //! file comes back as it was.
 
-use super::{Config, MeshConfig, RequestContext, config_edit};
+use super::{Config, MeshConfig, config_edit};
 
 use anyhow::{Context, Result, anyhow, bail};
 use noyalib::Value;
@@ -68,18 +68,6 @@ pub(crate) fn write(path: &Path, original: &str, block: &serde_json::Value) -> R
     let config = Config::load_from_str(&edited)?;
     config_edit::write_with_backup(path, original, &edited)?;
     Ok(config.mesh)
-}
-
-/// [`write`], then hands the new mesh settings to the running session.
-pub(crate) fn apply(
-    ctx: &mut RequestContext,
-    path: &Path,
-    original: &str,
-    block: &serde_json::Value,
-) -> Result<()> {
-    let mesh = write(path, original, block)?;
-    ctx.update_app_config(|app| app.mesh = mesh);
-    Ok(())
 }
 
 /// The byte range of the `mesh:` mapping's content and the column it starts
@@ -175,12 +163,10 @@ fn entry_key<'s>(entry: &GreenNode, source: &'s str, mut offset: usize) -> Optio
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::config::{AppState, WorkingMode};
     use crate::utils::temp_file;
 
     use serde_json::json;
     use std::fs;
-    use std::sync::Arc;
 
     const BEFORE_MESH: &str = "\
 # coyote settings
@@ -527,45 +513,6 @@ clients:
             )
         );
         assert_eq!(fs::read_to_string(&path).unwrap(), "save: false\n");
-        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn apply_hands_the_new_settings_to_the_session() {
-        let src = source();
-        let (dir, path) = temp_config(&src);
-        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        assert!(!ctx.app.config.mesh.enabled);
-
-        apply(&mut ctx, &path, &src, &new_block()).unwrap();
-
-        assert!(ctx.app.config.mesh.enabled);
-        assert_eq!(ctx.app.config.mesh.display_name.as_deref(), Some("Ada"));
-        assert!(!ctx.app.config.save);
-        assert_eq!(ctx.app.config.model_id, "");
-        assert_eq!(
-            fs::read_to_string(&path).unwrap(),
-            rewrite(&src, &new_block()).unwrap()
-        );
-        assert_eq!(
-            fs::read_to_string(dir.join("config.yaml.bak")).unwrap(),
-            src
-        );
-        fs::remove_dir_all(&dir).unwrap();
-    }
-
-    #[test]
-    fn a_refused_apply_changes_neither_the_session_nor_the_file() {
-        let src = "save: true\nmesh: {enabled: false}\n";
-        let (dir, path) = temp_config(src);
-        let mut ctx = RequestContext::new(Arc::new(AppState::test_default()), WorkingMode::Cmd);
-        let before = ctx.app.config.mesh.clone();
-
-        assert!(apply(&mut ctx, &path, src, &new_block()).is_err());
-
-        assert_eq!(ctx.app.config.mesh, before);
-        assert_eq!(fs::read_to_string(&path).unwrap(), src);
         assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
         fs::remove_dir_all(&dir).unwrap();
     }

@@ -24,6 +24,7 @@ pub(crate) use messaging::*;
 pub(crate) use output::*;
 pub(crate) use overview::*;
 pub(crate) use people::*;
+pub(crate) use setup::first_run_offer;
 
 use args::*;
 use invite::*;
