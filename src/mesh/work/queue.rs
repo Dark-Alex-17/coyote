@@ -8,6 +8,7 @@ use crate::mesh::schema::Remedy;
 use crate::mesh::work::constants::{
     WORK_CANCEL_GRACE_SECS, WORK_HELD_MAX, WORK_HELD_MAX_PER_IDENTITY,
 };
+use crate::mesh::work::fields::FailureReason;
 use crate::mesh::work::store::{Unreadable, UnreadableKind, VersionedDoc};
 use crate::mesh::work::task::{
     IllegalTransition, TaskEvent, TaskRecord, TaskState, TaskUsage, TerminalOutcome, TerminalReply,
@@ -345,6 +346,7 @@ impl WorkQueue {
     ) -> Result<(), QueueError> {
         let event = TaskEvent::Cancel {
             deadline: now.saturating_add(WORK_CANCEL_GRACE_SECS),
+            reason: FailureReason::Cancelled,
         };
         self.commit_event(task, event, now, |record| match &by {
             CancelBy::Requester(identity) if *identity != record.requester => {
@@ -569,8 +571,8 @@ mod tests {
     use crate::mesh::limits::RefusalReason;
     use crate::mesh::message::Disposition;
     use crate::mesh::test_support::TempDir;
-    use crate::mesh::work::fields::{FailureReason, SessionFlag};
-    use crate::mesh::work::task::{TerminalOutcome, WorkEvent};
+    use crate::mesh::work::fields::SessionFlag;
+    use crate::mesh::work::task::{TerminalOutcome, WorkEvent, terminal_reply_id};
     use std::fs;
     use std::sync::{Arc, Mutex};
 
@@ -942,6 +944,7 @@ mod tests {
             TaskState::Cancelling {
                 run_id: 2,
                 deadline: NOW + WORK_CANCEL_GRACE_SECS,
+                reason: FailureReason::Cancelled,
             }
         );
         queue
@@ -953,13 +956,12 @@ mod tests {
             .unwrap();
         assert_eq!(state_of(&queue, "running"), cancelled());
         let seen = seen.lock().unwrap();
-        let replies: Vec<&str> = seen
+        let finished = seen
             .iter()
-            .filter_map(|transition| transition.reply.as_ref())
-            .map(|reply| reply.task_id())
-            .collect();
+            .filter(|transition| transition.to == cancelled())
+            .count();
         assert_eq!(seen.len(), 3);
-        assert_eq!(replies, ["queued", "running"]);
+        assert_eq!(finished, 2);
     }
 
     #[test]
@@ -1066,19 +1068,14 @@ mod tests {
         queue
             .transition("t1", TaskEvent::Finish(TerminalOutcome::Answered {}), NOW)
             .unwrap();
-        let first_id = seen.lock().unwrap()[0]
-            .reply
-            .as_ref()
-            .unwrap()
-            .reply_id()
-            .to_string();
+        assert_eq!(seen.lock().unwrap().len(), 1);
         drop(queue);
 
         let reopened = WorkQueue::open_in(&tmp.path).unwrap();
         let snapshot = reopened.snapshot().unwrap();
         let resend = snapshot.records()[0].pending_reply().unwrap();
 
-        assert_eq!(resend.reply_id(), first_id);
+        assert_eq!(resend.reply_id(), terminal_reply_id("t1"));
         assert_eq!(resend.task_id(), "t1");
         assert_eq!(resend.outcome(), &TerminalOutcome::Answered {});
 
@@ -1181,8 +1178,11 @@ mod tests {
         let seen = seen.lock().unwrap();
         assert_eq!(seen.len(), 1);
         assert_eq!(
-            seen[0].reply.as_ref().map(TerminalReply::task_id),
-            Some("t1")
+            seen[0].to,
+            TaskState::Terminal {
+                reply: TerminalOutcome::Answered {},
+                sent: false,
+            }
         );
     }
 

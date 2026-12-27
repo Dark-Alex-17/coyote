@@ -189,7 +189,8 @@ fn mesh_event(
                 }
             }
         },
-        WorkEvent::Submitted
+        WorkEvent::Requeued
+        | WorkEvent::Submitted
         | WorkEvent::CancelRequested
         | WorkEvent::ReplySent
         | WorkEvent::Tombstoned => return None,
@@ -233,7 +234,8 @@ fn notice(
                 work_worker_refused(peer, id, reason)
             }
         },
-        WorkEvent::Submitted
+        WorkEvent::Requeued
+        | WorkEvent::Submitted
         | WorkEvent::CancelRequested
         | WorkEvent::ReplySent
         | WorkEvent::Tombstoned => return None,

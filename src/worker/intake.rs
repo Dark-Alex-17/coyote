@@ -3,7 +3,6 @@
 //! durable by the time the requester hears the task arrived. A requester's cancel notice
 //! comes through here too.
 
-use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
 use super::notices::TaskReports;
 use super::replies::{accepted_reply, terminal_reply};
 use crate::config::mesh_config::WorkerConfig;
@@ -22,7 +21,7 @@ use crate::mesh::work::input::TaskInput;
 use crate::mesh::work::isolation::{Isolation, IsolationKind, WorkSessionKey};
 use crate::mesh::work::profile::{CompiledProfile, ProfileSet, ValidatedParams};
 use crate::mesh::work::queue::{CancelBy, QueueError, WorkQueue};
-use crate::mesh::work::sessions::{Evicted, OpenedSession, WorkSessions};
+use crate::mesh::work::sessions::{OpenedSession, WorkSessions};
 use crate::mesh::work::task::{
     TaskEvent, TaskRecord, TaskState, TerminalOutcome, TerminalReply, terminal_reply_id,
 };
@@ -43,7 +42,7 @@ const DUPLICATE_TASK: &str = "Work task id is already held; the task was not adm
 
 const SECS_PER_DAY: u64 = 86_400;
 
-pub(crate) struct WorkIntake<R: BoxRuntime = SbxRuntime> {
+pub(crate) struct WorkIntake {
     trust: Arc<TrustStore>,
     profiles: ProfileSet,
     budget: WorkBudget,
@@ -53,11 +52,8 @@ pub(crate) struct WorkIntake<R: BoxRuntime = SbxRuntime> {
     session_ttl: Duration,
     queue: Mutex<WorkQueue>,
     /// Held from loading the sessions index to saving it, so the index, which has no lock
-    /// of its own, changes one task at a time. The queue lock is not held meanwhile: a box
-    /// removal can take a minute, and a cancel must not wait on it. The scheduler shares
-    /// it for the sessions it removes when a grant ends.
+    /// of its own, changes one writer at a time; the scheduler holds it too.
     sessions: Arc<Mutex<()>>,
-    boxes: Arc<Boxes<R>>,
 }
 
 /// The parts of a task checked before it is acknowledged.
@@ -115,14 +111,13 @@ enum Answer {
     Terminal(TerminalOutcome),
 }
 
-impl<R: BoxRuntime> WorkIntake<R> {
+impl WorkIntake {
     pub(crate) fn new(
         config: &WorkerConfig,
         trust: Arc<TrustStore>,
         profiles: ProfileSet,
         queue: WorkQueue,
         cache_dir: PathBuf,
-        boxes: Arc<Boxes<R>>,
         reports: TaskReports,
     ) -> Self {
         Self {
@@ -135,12 +130,12 @@ impl<R: BoxRuntime> WorkIntake<R> {
             session_ttl: Duration::from_secs(config.session_ttl_days.saturating_mul(SECS_PER_DAY)),
             queue: Mutex::new(queue.with_observer(reports.observer())),
             sessions: Arc::default(),
-            boxes,
         }
     }
 
-    pub(crate) fn with_sessions_lock(mut self, sessions: Arc<Mutex<()>>) -> Self {
-        self.sessions = sessions;
+    /// Shares the sessions lock with the scheduler, which removes evicted sessions.
+    pub(crate) fn with_sessions_lock(mut self, lock: Arc<Mutex<()>>) -> Self {
+        self.sessions = lock;
         self
     }
 
@@ -311,8 +306,8 @@ impl<R: BoxRuntime> WorkIntake<R> {
         }))
     }
 
-    /// Every evicted box is removed before the index that names it is saved: a failure or
-    /// a crash in between leaves the index naming the box, so the eviction runs again.
+    /// The sessions this pushes out are saved as pending removals, which the scheduler
+    /// carries out, so no `sbx` call runs here.
     fn open_session(
         &self,
         envelope: &Envelope,
@@ -323,8 +318,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
         // lock is still sound.
         let _sessions = self.sessions.lock().unwrap_or_else(PoisonError::into_inner);
         let mut sessions = WorkSessions::load(&self.cache_dir, self.session_ttl)?;
-        let expired = sessions.evict_expired(now);
-        self.remove_boxes(&expired)?;
+        sessions.evict_expired(now);
         let opened = sessions.resume_or_fresh(
             &envelope.identity,
             &envelope.destination,
@@ -332,7 +326,6 @@ impl<R: BoxRuntime> WorkIntake<R> {
             kind,
             now,
         );
-        self.remove_boxes(&opened.evicted)?;
         sessions.save()?;
         Ok(opened)
     }
@@ -350,19 +343,6 @@ impl<R: BoxRuntime> WorkIntake<R> {
                 Ok(Isolation::Local(dir))
             }
         }
-    }
-
-    fn remove_boxes(&self, evicted: &[Evicted]) -> anyhow::Result<()> {
-        for Evicted { box_name, .. } in evicted {
-            if let Err(err) = self.boxes.remove(&Isolation::Box(box_name.clone())) {
-                warn!(
-                    "Work session box {} could not be removed, so the sessions index keeps it: {err:#}",
-                    box_name.as_str()
-                );
-                return Err(err);
-            }
-        }
-        Ok(())
     }
 
     /// No work grant is asked for: a requester whose grant was taken back may still stop
@@ -414,7 +394,7 @@ fn pending_reply(queue: &WorkQueue, task_id: &str) -> Option<TerminalReply> {
         .and_then(TaskRecord::pending_reply)
 }
 
-impl<R: BoxRuntime + Send + Sync> WorkInbox for WorkIntake<R> {
+impl WorkInbox for WorkIntake {
     fn route(&self, message: PeerMessage, origin: Origin) -> IntakeDecision {
         let cancel = message.fields.as_ref().and_then(CancelNotice::read);
         match (message.kind, message.in_reply_to.clone(), cancel) {
@@ -568,98 +548,35 @@ mod tests {
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::grant::BudgetOverrides;
     use crate::mesh::work::input::work_inputs_dir;
-    use crate::mesh::work::isolation::WorkerBoxName;
     use crate::mesh::work::queue::work_queue_dir;
     use crate::mesh::work::sessions::work_sessions_path;
     use crate::mesh::work::task::{accepted_reply_id, terminal_reply_id};
-    use crate::sandbox::worker_box::{KillOutcome, Prepared, ProbeOutcome};
     use crate::testing::{install_log_collector, warn_snapshot};
 
     use serde_json::json;
     use std::fs;
-    use std::path::Path;
-    use std::sync::mpsc;
     use std::thread;
     use std::time::Instant;
 
     const TASK: &str = "t0001abc";
     const CANCEL: &str = "c0001abc";
 
-    /// Each box removed, with whether the sessions index on disk still named it then.
-    #[derive(Default)]
-    struct Removals {
-        seen: Mutex<Vec<(String, bool)>>,
-        fail: bool,
-        /// Runs inside each removal, before it returns.
-        during: Option<Box<dyn Fn() + Send + Sync>>,
-    }
-
-    struct FakeRuntime {
-        sessions: PathBuf,
-        removals: Arc<Removals>,
-    }
-
-    impl BoxRuntime for FakeRuntime {
-        fn prepare(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<Prepared> {
-            anyhow::bail!("intake prepares no box")
-        }
-
-        fn probe(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<ProbeOutcome> {
-            anyhow::bail!("intake probes no box")
-        }
-
-        fn kill_in_box(&self, _: &WorkerBoxName, _: &Path) -> anyhow::Result<KillOutcome> {
-            anyhow::bail!("intake kills nothing")
-        }
-
-        fn stop(&self, _: &WorkerBoxName) -> anyhow::Result<()> {
-            anyhow::bail!("intake stops no box")
-        }
-
-        fn remove(&self, name: &WorkerBoxName) -> anyhow::Result<()> {
-            let listed =
-                fs::read_to_string(&self.sessions).is_ok_and(|index| index.contains(name.as_str()));
-            let removed = (name.as_str().to_string(), listed);
-            self.removals.seen.lock().unwrap().push(removed);
-            if let Some(during) = &self.removals.during {
-                during();
-            }
-            if self.removals.fail {
-                anyhow::bail!("sbx rm failed");
-            }
-            Ok(())
-        }
-    }
-
     fn fixture() -> WorkerFixture {
         WorkerFixture::new(TestNode::new("intake"))
     }
 
-    fn intake_with(fixture: &WorkerFixture, removals: Arc<Removals>) -> WorkIntake<FakeRuntime> {
-        let runtime = FakeRuntime {
-            sessions: work_sessions_path(&fixture.cache_dir()),
-            removals,
-        };
+    fn intake(fixture: &WorkerFixture) -> WorkIntake {
         WorkIntake::new(
             fixture.config(),
             Arc::clone(&fixture.trust),
             fixture.profiles(),
             fixture.queue(),
             fixture.cache_dir(),
-            Arc::new(Boxes::with_runtime(runtime)),
             TaskReports::hooks_only(MeshHooks::default()),
         )
     }
 
-    fn intake(fixture: &WorkerFixture) -> WorkIntake<FakeRuntime> {
-        intake_with(fixture, Arc::default())
-    }
-
-    fn route(
-        fixture: &WorkerFixture,
-        intake: &WorkIntake<FakeRuntime>,
-        message: PeerMessage,
-    ) -> IntakeDecision {
+    fn route(fixture: &WorkerFixture, intake: &WorkIntake, message: PeerMessage) -> IntakeDecision {
         intake.route(message, fixture.origin(PeerVia::Direct))
     }
 
@@ -767,17 +684,21 @@ mod tests {
         let names = threads
             .iter()
             .map(|(thread, at)| {
-                let opened = sessions.resume_or_fresh(
-                    &parse_hash(&fixture.requester.identity).unwrap(),
-                    &parse_hash(&fixture.requester.destination).unwrap(),
-                    thread,
-                    IsolationKind::Box,
-                    t_epoch(*at),
-                );
-                assert!(opened.evicted.is_empty());
-                opened.key.box_name().as_str().to_string()
+                sessions
+                    .resume_or_fresh(
+                        &parse_hash(&fixture.requester.identity).unwrap(),
+                        &parse_hash(&fixture.requester.destination).unwrap(),
+                        thread,
+                        IsolationKind::Box,
+                        t_epoch(*at),
+                    )
+                    .key
+                    .box_name()
+                    .as_str()
+                    .to_string()
             })
             .collect();
+        assert!(sessions.pending_removals().is_empty());
         sessions.save().unwrap();
         names
     }
@@ -800,18 +721,22 @@ mod tests {
         index["sessions"].as_array().unwrap().len()
     }
 
+    /// The box names of the sessions waiting for the scheduler to remove them.
+    fn pending_removals(fixture: &WorkerFixture) -> Vec<String> {
+        let index: Value = serde_json::from_str(&sessions_index(fixture)).unwrap();
+        index["removing"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|session| session["box_name"].as_str().unwrap().to_string())
+            .collect()
+    }
+
     #[test]
     fn work_turned_off_refuses_a_task_as_an_unknown_kind() {
         let fixture = fixture().worker(|worker| worker.enabled = false);
         let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
         assert_refused_before_admission(&fixture, decision, CoreRefusal::unknown_kind());
-    }
-
-    #[test]
-    fn the_scheduler_is_given_the_sessions_lock_intake_takes() {
-        let shared = crate::worker::SessionsLock::default();
-        let intake = shared.intake(intake(&fixture()));
-        assert!(Arc::ptr_eq(&intake.sessions, &shared.scheduler()));
     }
 
     #[test]
@@ -868,6 +793,22 @@ mod tests {
 
         let decision = route(&fixture, &intake, coding(&fixture, TASK));
         assert_eq!(decision, IntakeDecision::Silent);
+    }
+
+    #[test]
+    fn a_queue_gone_unreadable_answers_a_new_task_with_silence_and_keeps_the_file() {
+        let fixture = fixture();
+        let intake = intake(&fixture);
+        let path = fixture.queue().path();
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, "{\"v\": 1, \"tasks\": [").unwrap();
+
+        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        assert_eq!(decision, IntakeDecision::Silent);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "{\"v\": 1, \"tasks\": ["
+        );
     }
 
     fn input_of(fixture: &WorkerFixture, id: &str) -> Option<TaskInput> {
@@ -1311,70 +1252,34 @@ mod tests {
     }
 
     #[test]
-    fn an_expired_session_box_is_removed_while_the_index_still_names_it() {
+    fn the_sessions_lock_given_to_the_intake_is_the_one_it_holds() {
+        let fixture = fixture();
+        let lock = Arc::new(Mutex::new(()));
+
+        let shared = intake(&fixture).with_sessions_lock(Arc::clone(&lock));
+        assert!(Arc::ptr_eq(&shared.sessions, &lock));
+        assert!(!Arc::ptr_eq(&intake(&fixture).sessions, &lock));
+    }
+
+    #[test]
+    fn an_expired_session_is_left_pending_removal_for_the_scheduler() {
         let fixture = fixture();
         let old = expired_session(&fixture);
-        let removals = Arc::new(Removals::default());
-        let intake = intake_with(&fixture, Arc::clone(&removals));
 
-        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
         assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
-        assert_eq!(*removals.seen.lock().unwrap(), vec![(old.clone(), true)]);
-        assert!(!sessions_index(&fixture).contains(&old));
+        assert_eq!(pending_removals(&fixture), [old]);
+        assert_eq!(indexed_sessions(&fixture), 1);
     }
 
     #[test]
-    fn a_box_that_cannot_be_removed_fails_the_task_and_stays_in_the_index() {
-        let fixture = fixture();
-        let old = expired_session(&fixture);
-        let removals = Arc::new(Removals {
-            fail: true,
-            ..Removals::default()
-        });
-        let intake = intake_with(&fixture, Arc::clone(&removals));
-
-        let decision = route(&fixture, &intake, coding(&fixture, TASK));
-        assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
-        assert_eq!(*removals.seen.lock().unwrap(), vec![(old.clone(), true)]);
-        assert!(sessions_index(&fixture).contains(&old));
-    }
-
-    #[test]
-    fn a_session_past_the_requester_bound_removes_the_least_recent_box_before_the_save() {
+    fn a_session_past_the_requester_bound_leaves_the_least_recent_pending_removal() {
         let fixture = fixture();
         let held = seed_full_identity(&fixture);
-        let removals = Arc::new(Removals::default());
-        let intake = intake_with(&fixture, Arc::clone(&removals));
 
-        let decision = route(&fixture, &intake, coding(&fixture, TASK));
+        let decision = route(&fixture, &intake(&fixture), coding(&fixture, TASK));
         assert_accepted(&fixture, decision, TASK, TASK, SessionFlag::Fresh);
-        assert_eq!(
-            *removals.seen.lock().unwrap(),
-            vec![(held[0].clone(), true)]
-        );
-        let index = sessions_index(&fixture);
-        assert!(!index.contains(&held[0]));
-        assert!(held[1..].iter().all(|name| index.contains(name)));
-        assert_eq!(indexed_sessions(&fixture), WORK_SESSION_MAX_PER_IDENTITY);
-    }
-
-    #[test]
-    fn a_least_recent_box_that_cannot_be_removed_fails_the_task_and_stays_in_the_index() {
-        let fixture = fixture();
-        let held = seed_full_identity(&fixture);
-        let removals = Arc::new(Removals {
-            fail: true,
-            ..Removals::default()
-        });
-        let intake = intake_with(&fixture, Arc::clone(&removals));
-
-        let decision = route(&fixture, &intake, coding(&fixture, TASK));
-        assert_finished(&fixture, decision, TASK, FailureReason::Error.into());
-        assert_eq!(
-            *removals.seen.lock().unwrap(),
-            vec![(held[0].clone(), true)]
-        );
-        assert!(sessions_index(&fixture).contains(&held[0]));
+        assert_eq!(pending_removals(&fixture), held[..1].to_vec());
         assert_eq!(indexed_sessions(&fixture), WORK_SESSION_MAX_PER_IDENTITY);
     }
 
@@ -1666,73 +1571,8 @@ mod tests {
         assert!(is_tombstone(fixture.state("s0001abc")));
     }
 
-    #[test]
-    fn a_cancel_landing_while_a_box_is_removed_is_what_the_task_is_answered_with() {
-        for fail in [false, true] {
-            let fixture = fixture();
-            expired_session(&fixture);
-            let cache_dir = fixture.cache_dir();
-            let requester = fixture.requester.identity.clone();
-            let removals = Arc::new(Removals {
-                fail,
-                during: Some(Box::new(move || {
-                    let by = CancelBy::Requester(requester.clone());
-                    WorkQueue::open(&cache_dir)
-                        .unwrap()
-                        .request_cancel(TASK, by, WORK_NOW)
-                        .unwrap();
-                })),
-                ..Removals::default()
-            });
-            let intake = intake_with(&fixture, removals);
-
-            let decision = route(&fixture, &intake, coding(&fixture, TASK));
-            assert_finished(&fixture, decision, TASK, FailureReason::Cancelled.into());
-        }
-    }
-
-    #[test]
-    fn a_cancel_is_taken_while_a_box_removal_is_still_running() {
-        let fixture = fixture();
-        expired_session(&fixture);
-        let (removing, removal_started) = mpsc::channel();
-        let (cancelled, cancel_taken) = mpsc::channel();
-        let cancel_taken = Mutex::new(cancel_taken);
-        let removals = Arc::new(Removals {
-            during: Some(Box::new(move || {
-                removing.send(()).unwrap();
-                cancel_taken
-                    .lock()
-                    .unwrap()
-                    .recv_timeout(Duration::from_secs(10))
-                    .expect("the cancel is taken while the removal runs");
-            })),
-            ..Removals::default()
-        });
-        let intake = intake_with(&fixture, removals);
-
-        let task = coding(&fixture, TASK);
-        let origin = fixture.origin(PeerVia::Direct);
-        thread::scope(|scope| {
-            let intake = &intake;
-            let task = scope.spawn(move || intake.route(task, origin));
-            removal_started.recv().unwrap();
-            let cancel = fixture.cancel(&fixture.requester, CANCEL, TASK);
-            assert_eq!(
-                route(&fixture, intake, cancel),
-                IntakeDecision::Acked {
-                    ack_id: CANCEL.to_string(),
-                    followup: None,
-                }
-            );
-            cancelled.send(()).unwrap();
-            let decision = task.join().unwrap();
-            assert_finished(&fixture, decision, TASK, FailureReason::Cancelled.into());
-        });
-    }
-
     /// A slot carrying `intake` as its work inbox, with every idle line kept.
-    fn worker_slot(intake: Arc<WorkIntake<FakeRuntime>>) -> (Arc<MeshSlot>, Arc<RecordingIdleSink>) {
+    fn worker_slot(intake: Arc<WorkIntake>) -> (Arc<MeshSlot>, Arc<RecordingIdleSink>) {
         let slot = Arc::new(MeshSlot::default());
         slot.set_work_inbox(intake);
         let idle = RecordingIdleSink::new(true);

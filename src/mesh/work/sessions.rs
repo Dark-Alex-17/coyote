@@ -35,6 +35,10 @@ const SESSIONS_DOC: VersionedDoc<WorkSessionsFile> =
 #[serde(deny_unknown_fields)]
 pub(crate) struct WorkSessionsFile {
     pub sessions: Vec<WorkSessionRecord>,
+    /// Sessions that went and whose box or state dir is not removed yet; the scheduler
+    /// removes them and only then drops them from here.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub removing: Vec<WorkSessionRecord>,
 }
 
 /// One session as the file holds it. `key` and `box_name` are derived from the other
@@ -79,7 +83,7 @@ impl From<RecordedIsolation> for IsolationKind {
     }
 }
 
-/// A session that went; the caller removes its box.
+/// A session that went, waiting for its box or state dir to be removed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Evicted {
     pub box_name: WorkerBoxName,
@@ -93,13 +97,11 @@ impl Evicted {
     }
 }
 
-/// The session a task runs in, whether it was resumed for the `accepted` reply, and the
-/// sessions opening it pushed out.
+/// The session a task runs in and whether it was resumed for the `accepted` reply.
 #[derive(Debug)]
 pub(crate) struct OpenedSession {
     pub key: WorkSessionKey,
     pub flag: SessionFlag,
-    pub evicted: Vec<Evicted>,
 }
 
 #[derive(Debug)]
@@ -141,12 +143,14 @@ impl Session {
 }
 
 /// The index loaded into memory. Changes reach the file only through `save`; the worker
-/// is the one writer, so there is no lock around the load and the save.
+/// is the one writer, and its intake and scheduler share a lock held from the load to
+/// the save.
 #[derive(Debug)]
 pub(crate) struct WorkSessions {
     path: PathBuf,
     ttl: Duration,
     sessions: Vec<Session>,
+    removing: Vec<Session>,
 }
 
 pub(crate) fn work_sessions_path(cache_dir: &Path) -> PathBuf {
@@ -159,25 +163,18 @@ impl WorkSessions {
     pub(crate) fn load(cache_dir: &Path, ttl: Duration) -> Result<Self> {
         let path = work_sessions_path(cache_dir);
         let file = SESSIONS_DOC.load_fail_closed(&path)?.unwrap_or_default();
-        let mut seen = HashSet::new();
-        let mut sessions = Vec::with_capacity(file.sessions.len());
-        for record in file.sessions {
-            if !seen.insert(record.key.clone()) {
-                let cause = anyhow!("session {:?} appears more than once", record.key);
-                return Err(refusal(&path, &cause));
-            }
-            sessions.push(session_from(record).map_err(|cause| refusal(&path, &cause))?);
-        }
         Ok(Self {
+            sessions: sessions_from(file.sessions).map_err(|cause| refusal(&path, &cause))?,
+            removing: sessions_from(file.removing).map_err(|cause| refusal(&path, &cause))?,
             path,
             ttl,
-            sessions,
         })
     }
 
     pub(crate) fn save(&self) -> Result<()> {
         let file = WorkSessionsFile {
             sessions: self.sessions.iter().map(Session::record).collect(),
+            removing: self.removing.iter().map(Session::record).collect(),
         };
         SESSIONS_DOC.save(&self.path, &file)
     }
@@ -186,7 +183,9 @@ impl WorkSessions {
     /// isolation differs from the one its thread was first used under gets its own
     /// session under its own key, so box and host state are never mixed; the other
     /// session stays and resumes when the thread switches back. Opening a session past
-    /// `WORK_SESSION_MAX_PER_IDENTITY` evicts the identity's least recently used one.
+    /// `WORK_SESSION_MAX_PER_IDENTITY` evicts the identity's least recently used one. A
+    /// session pushed out waits in the pending removals, and one waiting there is not
+    /// resumed: its key opens fresh.
     pub(crate) fn resume_or_fresh(
         &mut self,
         identity: &AddressHash,
@@ -200,10 +199,9 @@ impl WorkSessions {
             return OpenedSession {
                 key,
                 flag: SessionFlag::Resumed,
-                evicted: Vec::new(),
             };
         }
-        let evicted = self.make_room_for(identity);
+        self.make_room_for(identity);
         let stamp = rfc3339_utc(now);
         self.sessions.push(Session {
             key: key.clone(),
@@ -217,7 +215,6 @@ impl WorkSessions {
         OpenedSession {
             key,
             flag: SessionFlag::Fresh,
-            evicted,
         }
     }
 
@@ -230,6 +227,12 @@ impl WorkSessions {
             }
             None => false,
         }
+    }
+
+    /// True when `key`'s session is live, as it is again after a task reopens a key whose
+    /// removal is still pending.
+    pub(crate) fn holds(&self, key: &WorkSessionKey) -> bool {
+        self.sessions.iter().any(|session| session.key == *key)
     }
 
     /// Drops every session idle for the TTL or longer, or stamped later than `now` by more
@@ -262,8 +265,7 @@ impl WorkSessions {
     }
 
     /// Evicts `identity`'s least recently used sessions until one more fits under the bound.
-    fn make_room_for(&mut self, identity: &AddressHash) -> Vec<Evicted> {
-        let mut evicted = Vec::new();
+    fn make_room_for(&mut self, identity: &AddressHash) {
         loop {
             let held = self
                 .sessions
@@ -271,21 +273,57 @@ impl WorkSessions {
                 .enumerate()
                 .filter(|(_, session)| session.identity == *identity);
             if held.clone().count() < WORK_SESSION_MAX_PER_IDENTITY {
-                return evicted;
+                return;
             }
             let Some((oldest, _)) = held.min_by_key(|(_, session)| session.last_used()) else {
-                return evicted;
+                return;
             };
-            evicted.push(self.sessions.remove(oldest).evicted());
+            let session = self.sessions.remove(oldest);
+            self.retire(session);
         }
     }
 
     fn evict_where(&mut self, mut gone: impl FnMut(&Session) -> bool) -> Vec<Evicted> {
-        self.sessions
+        let went: Vec<Session> = self
+            .sessions
             .extract_if(.., |session| gone(session))
-            .map(|session| session.evicted())
+            .collect();
+        went.into_iter()
+            .map(|session| self.retire(session))
             .collect()
     }
+
+    /// Queues `session` for removal, in place of an earlier removal of the same key that
+    /// is still pending.
+    fn retire(&mut self, session: Session) -> Evicted {
+        let evicted = session.evicted();
+        self.removing.retain(|pending| pending.key != session.key);
+        self.removing.push(session);
+        evicted
+    }
+
+    /// The sessions whose box or state dir is still to be removed.
+    pub(crate) fn pending_removals(&self) -> Vec<Evicted> {
+        self.removing.iter().map(Session::evicted).collect()
+    }
+
+    /// Drops `key` from the pending removals once its box and state dir are gone.
+    pub(crate) fn removed(&mut self, key: &WorkSessionKey) {
+        self.removing.retain(|pending| pending.key != *key);
+    }
+}
+
+/// Each record as a session, refusing a key held twice.
+fn sessions_from(records: Vec<WorkSessionRecord>) -> Result<Vec<Session>> {
+    let mut seen = HashSet::new();
+    let mut sessions = Vec::with_capacity(records.len());
+    for record in records {
+        if !seen.insert(record.key.clone()) {
+            bail!("session {:?} appears more than once", record.key);
+        }
+        sessions.push(session_from(record)?);
+    }
+    Ok(sessions)
 }
 
 fn session_from(record: WorkSessionRecord) -> Result<Session> {
@@ -356,8 +394,11 @@ mod tests {
         sessions.resume_or_fresh(&hash(identity), &hash(DESTINATION), thread, isolation, now)
     }
 
-    fn box_names(evicted: &[Evicted]) -> Vec<&str> {
-        evicted.iter().map(|gone| gone.box_name.as_str()).collect()
+    fn box_names(evicted: &[Evicted]) -> Vec<String> {
+        evicted
+            .iter()
+            .map(|gone| gone.key.box_name().as_str().to_string())
+            .collect()
     }
 
     fn empty(tag: &str) -> (TempDir, WorkSessions) {
@@ -379,7 +420,7 @@ mod tests {
         assert_eq!(second.flag, SessionFlag::Resumed);
         assert_eq!(first.key, second.key);
         assert_eq!(first.key.box_name(), second.key.box_name());
-        assert!(second.evicted.is_empty());
+        assert!(reloaded.pending_removals().is_empty());
         assert_eq!(reloaded.sessions.len(), 1);
         assert_eq!(reloaded.sessions[0].last_used_at, rfc3339_utc(at(60)));
         assert_eq!(reloaded.sessions[0].created_at, rfc3339_utc(at(0)));
@@ -505,7 +546,7 @@ mod tests {
                 IsolationKind::Box,
                 at(n),
             );
-            assert!(opened.evicted.is_empty());
+            assert!(sessions.pending_removals().is_empty());
             keys.push(opened.key);
         }
         open(
@@ -526,7 +567,10 @@ mod tests {
         );
 
         assert_eq!(extra.flag, SessionFlag::Fresh);
-        assert_eq!(box_names(&extra.evicted), [keys[1].box_name().as_str()]);
+        assert_eq!(
+            box_names(&sessions.pending_removals()),
+            [keys[1].box_name().as_str()]
+        );
         let held = |identity: &str| {
             sessions
                 .sessions
@@ -571,26 +615,81 @@ mod tests {
     }
 
     #[test]
-    fn removing_keys_drops_only_those_sessions() {
-        let (_tmp, mut sessions) = empty("work-sessions-remove-keys");
-        let first = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
-        let second = open(&mut sessions, IDENTITY, "t2", IsolationKind::Box, at(1));
-        let other = open(
+    fn an_evicted_session_waits_for_removal_across_a_save_and_its_key_opens_fresh() {
+        let (tmp, mut sessions) = empty("work-sessions-removing");
+        let boxed = open(&mut sessions, IDENTITY, "boxed", IsolationKind::Box, at(0));
+        let local = open(
             &mut sessions,
-            OTHER_IDENTITY,
-            "t1",
-            IsolationKind::Box,
-            at(2),
+            IDENTITY,
+            "local",
+            IsolationKind::Local,
+            at(0),
+        );
+        let evicted = sessions.evict_expired(at(TTL.as_secs()));
+        sessions.save().unwrap();
+
+        let mut reloaded = WorkSessions::load(&tmp.path, TTL).unwrap();
+        let expected = vec![
+            Evicted {
+                box_name: boxed.key.box_name(),
+                isolation: IsolationKind::Box,
+                key: boxed.key.clone(),
+            },
+            Evicted {
+                box_name: local.key.box_name(),
+                isolation: IsolationKind::Local,
+                key: local.key.clone(),
+            },
+        ];
+        assert_eq!(evicted, expected);
+        assert_eq!(reloaded.pending_removals(), expected);
+        assert_eq!(
+            expected[1].isolation_in(&tmp.path),
+            Isolation::Local(local.key.state_dir(&tmp.path))
         );
 
-        sessions.remove_keys(std::slice::from_ref(&first.key));
+        assert!(!reloaded.holds(&boxed.key));
+        let reopened = open(&mut reloaded, IDENTITY, "boxed", IsolationKind::Box, at(1));
+        assert_eq!(reopened.flag, SessionFlag::Fresh);
+        assert!(reloaded.holds(&boxed.key));
+        assert!(!reloaded.holds(&local.key));
+        assert_eq!(reloaded.pending_removals().len(), 2);
 
-        let keys: Vec<&WorkSessionKey> = sessions.sessions.iter().map(|s| &s.key).collect();
-        assert_eq!(keys, [&second.key, &other.key]);
-        assert!(sessions.holds_identity(&hash(IDENTITY)));
-        sessions.remove_keys(&[second.key]);
-        assert!(!sessions.holds_identity(&hash(IDENTITY)));
-        assert!(sessions.holds_identity(&hash(OTHER_IDENTITY)));
+        reloaded.removed(&boxed.key);
+        reloaded.removed(&local.key);
+        reloaded.save().unwrap();
+        let written: serde_json::Value =
+            serde_json::from_slice(&fs::read(work_sessions_path(&tmp.path)).unwrap()).unwrap();
+        assert!(written.get("removing").is_none(), "{written}");
+        assert_eq!(written["sessions"].as_array().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn a_key_evicted_again_before_its_removal_is_pending_once() {
+        let (tmp, mut sessions) = empty("work-sessions-removing-twice");
+        let first = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        sessions.evict_expired(at(TTL.as_secs()));
+        open(
+            &mut sessions,
+            IDENTITY,
+            "t1",
+            IsolationKind::Box,
+            at(TTL.as_secs()),
+        );
+        sessions.evict_expired(at(2 * TTL.as_secs()));
+
+        assert_eq!(
+            box_names(&sessions.pending_removals()),
+            [first.key.box_name().as_str()]
+        );
+        sessions.save().unwrap();
+        assert_eq!(
+            WorkSessions::load(&tmp.path, TTL)
+                .unwrap()
+                .pending_removals()
+                .len(),
+            1
+        );
     }
 
     #[test]
@@ -673,6 +772,17 @@ mod tests {
             (
                 "duplicate key",
                 format!(r#"{{"v": 1, "sessions": [{valid}, {valid}]}}"#),
+            ),
+            (
+                "duplicate pending removal",
+                format!(r#"{{"v": 1, "sessions": [], "removing": [{valid}, {valid}]}}"#),
+            ),
+            (
+                "bad pending removal",
+                format!(
+                    r#"{{"v": 1, "sessions": [], "removing": [{}]}}"#,
+                    record_object(key.as_str(), "coyote-box-0", "box")
+                ),
             ),
         ];
         for (case, content) in cases {

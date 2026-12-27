@@ -14,6 +14,7 @@ use crate::mesh::request::short;
 use crate::mesh::trust::{TrustStore, parse_hash};
 use crate::mesh::work::area::WorkArea;
 use crate::mesh::work::constants::WORK_CANCEL_GRACE_SECS;
+use crate::mesh::work::fields::FailureReason;
 use crate::mesh::work::isolation::WorkSessionKey;
 use crate::mesh::work::sessions::WorkSessions;
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState};
@@ -276,10 +277,11 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     fn cancel_ungranted(&mut self, task: &str, now: u64) {
         let deadline = now.saturating_add(WORK_CANCEL_GRACE_SECS);
-        match self
-            .queue
-            .transition(task, TaskEvent::Cancel { deadline }, now)
-        {
+        let cancel = TaskEvent::Cancel {
+            deadline,
+            reason: FailureReason::Cancelled,
+        };
+        match self.queue.transition(task, cancel, now) {
             Ok(()) => debug!("Work task {task} is cancelled: its requester's grant is gone"),
             Err(err) => {
                 warn!("Work task {task} could not be cancelled after its grant went: {err}")
@@ -490,7 +492,7 @@ fn remove_sessions_of<R: BoxRuntime>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::work::fields::{FailureReason, SessionFlag};
+    use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::task::TerminalOutcome;
 
     const ALICE: &str = "abababababababababababababababab";
@@ -522,7 +524,10 @@ mod tests {
 
     /// One task of `requester` in each state but the tombstone, `t-<state>` by id.
     fn every_open_and_owed(requester: &str) -> Vec<TaskRecord> {
-        let cancel = || TaskEvent::Cancel { deadline: 10 };
+        let cancel = || TaskEvent::Cancel {
+            deadline: 10,
+            reason: FailureReason::Cancelled,
+        };
         let submit = || TaskEvent::Submit { run_id: 1 };
         let start = || TaskEvent::Start { started_at: 1 };
         let owed = || TaskEvent::Finish(TerminalOutcome::from(FailureReason::Error));
@@ -682,7 +687,10 @@ mod tests {
         let owed = vec![record(
             ALICE,
             "t-owed",
-            vec![TaskEvent::Cancel { deadline: 1 }],
+            vec![TaskEvent::Cancel {
+                deadline: 1,
+                reason: FailureReason::Cancelled,
+            }],
         )];
         assert_eq!(endings.decide(set(&[]), known, &owed), vec![]);
         assert_eq!(
