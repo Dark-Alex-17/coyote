@@ -1427,12 +1427,17 @@ fn coyote_wiki_urls(line: &str) -> Vec<(&str, Option<&str>, &str)> {
     out
 }
 
-/// Every coyote wiki URL in the tracked `*.md` files of the repo and its tracked Rust
-/// files under `src/`, as (file, line, page, anchor, URL as written).
+/// Every coyote wiki URL in the tracked `*.md`, `*.yaml` and `*.yml` files of the repo and
+/// its tracked Rust files under `src/` and `tests/`, as (file, line, page, anchor, URL as
+/// written). This file is skipped: its `COYOTE_WIKI_URL` constant would read as a link.
 fn source_wiki_links(root: &Path) -> Vec<(String, usize, String, Option<String>, String)> {
     let mut out = Vec::new();
     for file in tracked_paths(root) {
-        if !(file.ends_with(".md") || (file.starts_with("src/") && file.ends_with(".rs"))) {
+        let scanned = [".md", ".yaml", ".yml"]
+            .iter()
+            .any(|suffix| file.ends_with(suffix))
+            || ((file.starts_with("src/") || file.starts_with("tests/")) && file.ends_with(".rs"));
+        if !scanned || file == "src/doc_drift.rs" {
             continue;
         }
         let source = read(root.join(&file));
@@ -3759,7 +3764,12 @@ fn every_wiki_link_and_every_coyote_wiki_url_in_the_repo_resolves_to_a_page_and_
     );
     let root = repo_root();
     let source_links = source_wiki_links(root);
-    for (prefix, suffix) in [("README.md", ".md"), ("src/", ".rs")] {
+    for (prefix, suffix) in [
+        ("README.md", ".md"),
+        ("src/", ".rs"),
+        ("config.agent.example.yaml", ".yaml"),
+        ("tests/", ".rs"),
+    ] {
         assert!(
             source_links
                 .iter()
@@ -3767,12 +3777,20 @@ fn every_wiki_link_and_every_coyote_wiki_url_in_the_repo_resolves_to_a_page_and_
             "no coyote wiki URL found in {prefix}; the scan reads nothing"
         );
     }
+    assert!(
+        !source_links
+            .iter()
+            .any(|(file, ..)| file == "src/doc_drift.rs"),
+        "src/doc_drift.rs is scanned; its COYOTE_WIKI_URL constant reads as a Home link"
+    );
 
     let Some(wiki) = wiki_dir() else { return };
     let (hits, checked) =
         dangling_anchor_hits(&wiki_pages(&wiki), &source_links, KNOWN_DANGLING_ANCHORS);
+    // About 10% under the 1289 links the wiki and repo carry today, so a scan that stops
+    // reading fails.
     assert!(
-        checked >= 200,
+        checked >= 1160,
         "only {checked} wiki links found; the scan reads nothing"
     );
     report("wiki links that resolve to no page or heading", &hits);
