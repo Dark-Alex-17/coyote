@@ -482,14 +482,21 @@ impl MeshRuntime {
                 resolved.display()
             );
         }
-        let serving = Arc::new(FetchServing::new(
-            paths.config_dir,
-            paths.cache_dir.clone(),
-            inbox_dir.clone(),
-            config.fetch.max_bytes,
-            grants,
-            options.hooks.clone(),
-        ));
+        let work_root = options
+            .work_root
+            .clone()
+            .unwrap_or_else(|| config.worker.work_root_in(&paths.cache_dir));
+        let serving = Arc::new(
+            FetchServing::new(
+                paths.config_dir,
+                paths.cache_dir.clone(),
+                inbox_dir.clone(),
+                config.fetch.max_bytes,
+                grants,
+                options.hooks.clone(),
+            )
+            .with_work_root(work_root),
+        );
 
         let transport = Transport::new(transport_config_with(
             SCOPE_APP_NAME,

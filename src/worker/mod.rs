@@ -1,6 +1,7 @@
 //! `coyote --worker`: a mesh node with no REPL, no full-screen UI and no envoy. With no
 //! envoy attached, every peer message and ask lands in the node's inbox unanswered.
 
+mod artifact_sweep;
 mod boxes;
 mod fetch_inputs;
 mod intake;
@@ -11,6 +12,7 @@ mod replies;
 mod runs_bridge;
 mod scheduler;
 
+use self::artifact_sweep::ArtifactSweep;
 use self::boxes::Boxes;
 use self::intake::WorkIntake;
 use self::notices::TaskReports;
@@ -84,6 +86,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         &config.mesh,
         config.function_calling_support,
         paths,
+        &work_root,
         |runtime| {
             slot.set_work_inbox(Arc::new(WorkIntake::new(
                 &worker,
@@ -98,8 +101,10 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     )
     .await?;
     let runs = RunsPaths::under(&cache_dir).with_config_dir(&config_dir);
+    let index = Arc::new(ArtifactIndex::new(&cache_dir, &work_root));
+    let grants = runtime.serving().grants();
     let built = Scheduler::new(SchedulerSetup {
-        index: Arc::new(ArtifactIndex::new(&cache_dir, &work_root)),
+        index: Arc::clone(&index),
         work_root,
         cache_dir,
         config_dir,
@@ -110,7 +115,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         boxes,
         replies: Arc::clone(slot) as Arc<dyn ReplySender>,
         inputs: Arc::clone(slot) as Arc<dyn InputFetcher>,
-        grants: runtime.serving().grants(),
+        grants: Arc::clone(&grants),
         worker,
         fetch: config.mesh.fetch.clone(),
         publish_timeout: WORK_PUBLISH_TIMEOUT,
@@ -134,9 +139,15 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     drop(runtime);
     let scheduling = |stop: oneshot::Receiver<()>| {
         reattach_on_start();
-        scheduler.run(async {
-            let _ = stop.await;
-        })
+        let sweep = ArtifactSweep::start(index, grants);
+        async move {
+            let _sweep = sweep;
+            scheduler
+                .run(async {
+                    let _ = stop.await;
+                })
+                .await
+        }
     };
     serve_until(slot, scheduling, signals.recv()).await?;
     eprintln!("Worker node stopped.");
@@ -243,12 +254,13 @@ fn check_startup(
 /// calling `before_install` in between: the node takes no peer traffic until it is
 /// installed. The slot's hook handle goes to the node, as the REPL's join passes it. A
 /// worker-run exec process keeps off the mesh, so it is refused here before anything
-/// starts.
+/// starts. The node serves `work_root`'s areas to their owners alone.
 async fn start(
     slot: &Arc<MeshSlot>,
     config: &MeshConfig,
     function_calling_support: bool,
     paths: MeshPaths,
+    work_root: &Path,
     before_install: impl FnOnce(&Arc<MeshRuntime>),
 ) -> Result<Arc<MeshRuntime>> {
     if worker_run_exec() {
@@ -262,6 +274,7 @@ async fn start(
         paths,
         NodeOptions {
             hooks: slot.hooks(),
+            work_root: Some(work_root.to_path_buf()),
             ..NodeOptions::default()
         },
     )
@@ -648,6 +661,7 @@ mod tests {
             &rnsd_config(addr.port()),
             true,
             mesh_paths(&tmp),
+            &tmp.path.join("work"),
             |_| {},
         )
         .await
@@ -668,6 +682,7 @@ mod tests {
             &rnsd_config(addr.port()),
             true,
             mesh_paths(&tmp),
+            &tmp.path.join("work"),
             |runtime| {
                 seen = Some((runtime.fingerprint().to_string(), slot.get().is_some()));
             },
@@ -688,8 +703,9 @@ mod tests {
         let tmp = TempDir::new("worker-exec-no-node");
         let slot = Arc::new(MeshSlot::default());
         let config = MeshConfig::default();
+        let work_root = tmp.path.join("work");
 
-        let started = start(&slot, &config, true, mesh_paths(&tmp), |_| {
+        let started = start(&slot, &config, true, mesh_paths(&tmp), &work_root, |_| {
             panic!("the hook ran for a node that must not start")
         });
         let Err(error) = started.await else {
