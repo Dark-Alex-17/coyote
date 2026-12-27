@@ -17,7 +17,7 @@ use serde_yaml::{Mapping, Value};
 use support::relay_cases::{CASES, Ps1Flags};
 
 /// Jobs that run on every PR but sit outside branch protection.
-const INFORMATIONAL_JOBS: [&str; 2] = ["mesh-interop", "image-smoke"];
+const INFORMATIONAL_JOBS: [&str; 3] = ["mesh-interop", "image-smoke", "worker-e2e"];
 
 const INTEROP_SETUP: &str = "scripts/mesh-interop/setup.sh";
 const NETNS_SETUP: &str = "scripts/mesh-netns/setup.sh";
@@ -438,6 +438,39 @@ fn the_interop_job_runs_the_suite_between_setup_and_teardown() {
             .iter()
             .any(|step| run(step).contains("date +%s") && run(step).contains("GITHUB_ENV")),
         "the clock starts before the reference is prepared, so the recorded wall-clock covers it too"
+    );
+}
+
+/// The worker suite skips without rnsd, so its job installs rnsd at the version the
+/// Dockerfile pins before the suite runs, and runs the suite with
+/// `COYOTE_TEST_REQUIRE_RNSD` set so a missing rnsd fails it rather than skipping it.
+#[test]
+fn the_worker_e2e_job_runs_the_suite_on_the_pinned_rnsd_it_installs() {
+    let Some(ci) = workflow("ci.yaml") else {
+        return;
+    };
+    let pin = support::repo::read("Dockerfile")
+        .lines()
+        .find_map(|line| line.strip_prefix("ARG RNS_VERSION="))
+        .map(str::to_string)
+        .expect("the Dockerfile pins ARG RNS_VERSION");
+    let steps = steps(job(&ci, "ci.yaml", "worker-e2e"));
+    let install = position(steps, "installs rns", |step| {
+        run(step).contains("pip install rns")
+    });
+    assert_runs(
+        &steps[install],
+        &format!("pip install rns=={pin}"),
+        "the worker suite runs on the rnsd the Dockerfile ships",
+    );
+    let suite = only_position(steps, "running the worker suite", |step| {
+        run(step).contains("cargo test") && run(step).contains("--test worker_task_e2e")
+    });
+    assert!(install < suite, "rnsd is installed before the suite runs");
+    assert_eq!(
+        steps[suite]["env"]["COYOTE_TEST_REQUIRE_RNSD"].as_str(),
+        Some("1"),
+        "without COYOTE_TEST_REQUIRE_RNSD the suite skips silently when rnsd is missing"
     );
 }
 
