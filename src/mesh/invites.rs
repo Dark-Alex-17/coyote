@@ -465,6 +465,23 @@ mod tests {
     }
 
     #[test]
+    fn an_act_that_errors_leaves_every_use_and_a_later_redeem_spends_one() {
+        let (store, _tmp) = store("invites-act-error-multi-use");
+        let token = token_of(&store, invite(3, 600), t_epoch(1_000));
+        let before = fs::read_to_string(store.path()).unwrap();
+
+        let err = store
+            .redeem::<()>(&token, t_epoch(1_100), |_| Err(anyhow!("trust failed")))
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "trust failed");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
+        assert_eq!(on_disk(&store)[0].uses_left, 3);
+        assert_eq!(consume(&store, &token, t_epoch(1_200)), Redeemed::Spent(()));
+        assert_eq!(on_disk(&store)[0].uses_left, 2);
+    }
+
+    #[test]
     fn an_act_that_succeeds_before_the_write_fails_stands_and_spends_nothing() {
         let (store, tmp) = store("invites-act-then-write-fails");
         let token = token_of(&store, invite(1, 600), t_epoch(1_000));

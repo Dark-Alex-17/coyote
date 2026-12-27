@@ -2827,6 +2827,54 @@ async fn wait_with_no_open_question_returns_none_at_once() {
     assert_eq!(waited["waiting"], json!([]));
 }
 
+/// An explicit empty `ids` behaves as an omitted one when nothing is open, returning `none` at
+/// once instead of refusing or blocking.
+#[tokio::test]
+async fn wait_on_an_empty_ids_list_with_nothing_open_returns_none_at_once() {
+    let ctx = plain_ctx();
+    open_correlation(&ctx.app.mesh, "m1", CorrelationKind::Message);
+    let (waited, elapsed) = timed_wait(&ctx, json!({"ids": [], "timeout_secs": 600})).await;
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    let (omitted, _) = timed_wait(&ctx, json!({"timeout_secs": 600})).await;
+    assert_eq!(waited, omitted, "empty and omitted ids differ");
+    assert_eq!(waited["status"], "none", "{waited}");
+}
+
+/// Exactly the cap is accepted, repeats included, and the repeats still collapse to one watched
+/// question.
+#[tokio::test]
+async fn wait_accepts_exactly_the_cap_of_ids() {
+    let ctx = plain_ctx();
+    open_question(&ctx.app.mesh, "q1");
+    ctx.app
+        .mesh
+        .deliver_peer(peer_message(PeerKind::Reply, "r1", Some("q1")));
+    let ids = vec!["q1"; MAX_WAIT_IDS];
+    let (waited, elapsed) = timed_wait(&ctx, json!({"ids": ids, "timeout_secs": 600})).await;
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(waited["status"], "ready", "{waited}");
+    assert_eq!(waited["ready"].as_array().unwrap().len(), 1, "{waited}");
+}
+
+/// Too many ids is refused even when no question is open, so the refusal does not depend on
+/// session state.
+#[tokio::test]
+async fn wait_refuses_too_many_ids_with_nothing_open() {
+    let ctx = plain_ctx();
+    let ids: Vec<String> = (0..=MAX_WAIT_IDS).map(|i| format!("q{i}")).collect();
+    let (waited, elapsed) = timed_wait(&ctx, json!({"ids": ids, "timeout_secs": 600})).await;
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(waited["status"], "error", "{waited}");
+    assert_eq!(waited["kind"], "too_many_ids", "{waited}");
+    assert!(
+        waited["message"]
+            .as_str()
+            .unwrap()
+            .contains("leave `ids` out to watch every open question"),
+        "{waited}"
+    );
+}
+
 #[tokio::test]
 async fn wait_refuses_a_message_id_and_points_at_the_inbox() {
     let ctx = plain_ctx();

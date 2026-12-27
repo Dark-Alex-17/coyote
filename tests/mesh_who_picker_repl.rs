@@ -524,7 +524,7 @@ fn no_candidates_or_mesh_off_prints_the_usage() {
     }
 }
 
-/// Spec-first (owner ruling b): trust offers users not trusted for every session;
+/// Trust offers users not trusted for every session;
 /// revoke offers users trusted for every session and sessions with their own grant.
 /// After `trust user`, the user leaves trust's user list and joins revoke's, while
 /// the session (covered by the user grant, no grant of its own) is no revoke
@@ -573,7 +573,7 @@ fn trusted_user_moves_from_trust_to_revoke_and_session_has_no_own_grant() {
     exit_clean(&mut session);
 }
 
-/// Spec-first (owner ruling b): block offers sessions not blocked; unblock offers
+/// Block offers sessions not blocked; unblock offers
 /// blocked sessions; ask offers sessions not blocked. Blocking the one session through
 /// the picker empties block-session and ask, and fills unblock-session.
 #[test]
@@ -618,7 +618,7 @@ fn blocked_session_leaves_block_and_ask_and_joins_unblock() {
     exit_clean(&mut session);
 }
 
-/// Spec-first (owner ruling b): info lists sessions seen, then users known.
+/// Info lists sessions seen, then users known.
 #[test]
 fn bare_info_lists_sessions_then_users() {
     let probe = new_probe("info-order", true);
