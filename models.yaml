@@ -6906,7 +6906,7 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.2
+    cache_write_price: 4.0
     max_output_tokens: 131072
     supports_vision: true
     supports_function_calling: true
@@ -6940,7 +6940,7 @@
     input_price: 4.0
     output_price: 20.0
     cache_read_price: 0.2
-    cache_write_price: 0.2
+    cache_write_price: 4.0
     max_output_tokens: 131072
     supports_vision: true
     supports_function_calling: true
@@ -8901,6 +8901,14 @@
     output_price: 0.41
     max_output_tokens: 147456
     supports_function_calling: true
+  - name: deepseek/deepseek-v3.2:tee
+    type: chat
+    max_input_tokens: 163840
+    input_price: 0.26
+    output_price: 0.42
+    cache_read_price: 0.13
+    max_output_tokens: 65536
+    supports_function_calling: true
   - name: deepseek/deepseek-v4-flash
     type: chat
     max_input_tokens: 1048576
@@ -9513,8 +9521,9 @@
     type: chat
     max_input_tokens: 131072
     input_price: 0.08
-    output_price: 0.16
-    max_output_tokens: 16384
+    output_price: 0.45
+    cache_read_price: 0.04
+    max_output_tokens: 117964
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -9907,9 +9916,9 @@
   - name: minimax/minimax-m3.1-flash
     type: chat
     max_input_tokens: 1048576
-    input_price: 0.15
-    output_price: 0.6
-    cache_read_price: 0.015
+    input_price: 0.075
+    output_price: 0.3
+    cache_read_price: 0.0075
     max_output_tokens: 524288
     supports_vision: true
     supports_function_calling: true
@@ -10016,7 +10025,6 @@
     max_input_tokens: 262144
     input_price: 0.5
     output_price: 1.5
-    cache_read_price: 0.05
     max_output_tokens: 209715
     supports_vision: true
     supports_function_calling: true
@@ -10065,6 +10073,15 @@
     input_price: 0.029
     output_price: 0.03
     max_output_tokens: 16384
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: mistralai/mistral-nemo:tee
+    type: chat
+    max_input_tokens: 131072
+    input_price: 0.03
+    output_price: 0.03
+    cache_read_price: 0.015
+    max_output_tokens: 65536
     supports_function_calling: true
     supports_structured_output: true
   - name: mistralai/mistral-small-24b-instruct-2501
@@ -10191,10 +10208,10 @@
   - name: moonshotai/kimi-k3.1-pro:tee
     type: chat
     max_input_tokens: 1048576
-    input_price: 4.0
-    output_price: 20.0
-    cache_read_price: 0.4
-    max_output_tokens: 943718
+    input_price: 2.0
+    output_price: 10.0
+    cache_read_price: 0.2
+    max_output_tokens: 65535
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -10215,16 +10232,6 @@
     output_price: 11.4
     cache_read_price: 0.228
     max_output_tokens: 16384
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
-  - name: moonshotai/kimi-k3:tee
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 2.3
-    output_price: 12.0
-    cache_read_price: 0.1741
-    max_output_tokens: 65535
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -11426,6 +11433,15 @@
     max_output_tokens: 117964
     supports_function_calling: true
     supports_structured_output: true
+  - name: openai/gpt-oss-120b:tee
+    type: chat
+    max_input_tokens: 131072
+    input_price: 0.09
+    output_price: 0.36
+    cache_read_price: 0.0315
+    max_output_tokens: 65536
+    supports_function_calling: true
+    supports_structured_output: true
   - name: openai/gpt-oss-20b
     type: chat
     max_input_tokens: 131072
@@ -11672,6 +11688,15 @@
     max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
+  - name: qwen/qwen3-30b-a3b-instruct-2507:tee
+    type: chat
+    max_input_tokens: 262144
+    input_price: 0.1
+    output_price: 0.32
+    cache_read_price: 0.05
+    max_output_tokens: 65536
+    supports_function_calling: true
+    supports_structured_output: true
   - name: qwen/qwen3-32b
     type: chat
     max_input_tokens: 131072
@@ -11715,6 +11740,15 @@
     max_output_tokens: 235929
     supports_function_calling: true
     supports_structured_output: true
+  - name: qwen/qwen3-coder-next:tee
+    type: chat
+    max_input_tokens: 262144
+    input_price: 0.11
+    output_price: 0.8
+    cache_read_price: 0.0495
+    max_output_tokens: 65536
+    supports_function_calling: true
+    supports_structured_output: true
   - name: qwen/qwen3-next-80b-a3b-instruct
     type: chat
     max_input_tokens: 262144
@@ -11738,6 +11772,16 @@
     max_input_tokens: 262144
     input_price: 0.15
     output_price: 0.6
+    max_output_tokens: 16384
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
+  - name: qwen/qwen3-vl-30b-a3b-instruct:tee
+    type: chat
+    max_input_tokens: 262144
+    input_price: 0.17
+    output_price: 0.65
+    cache_read_price: 0.085
     max_output_tokens: 16384
     supports_vision: true
     supports_function_calling: true
@@ -11943,9 +11987,9 @@
   - name: qwen/qwen3.8-27b
     type: chat
     max_input_tokens: 1024000
-    input_price: 0.06
-    output_price: 1.96
-    cache_read_price: 0.059
+    input_price: 0.04
+    output_price: 2.3
+    cache_read_price: 0.02
     max_output_tokens: 235929
     supports_vision: true
     supports_function_calling: true
@@ -12875,16 +12919,6 @@
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
-  - name: ~moonshotai/kimi-latest:tee
-    type: chat
-    max_input_tokens: 1048576
-    input_price: 2.3
-    output_price: 12.0
-    cache_read_price: 0.1741
-    max_output_tokens: 65535
-    supports_vision: true
-    supports_function_calling: true
-    supports_structured_output: true
   - name: ~moonshotai/kimi-pro-latest
     type: chat
     max_input_tokens: 1048576
@@ -12898,10 +12932,10 @@
   - name: ~moonshotai/kimi-pro-latest:tee
     type: chat
     max_input_tokens: 1048576
-    input_price: 4.0
-    output_price: 20.0
-    cache_read_price: 0.4
-    max_output_tokens: 943718
+    input_price: 2.0
+    output_price: 10.0
+    cache_read_price: 0.2
+    max_output_tokens: 65535
     supports_vision: true
     supports_function_calling: true
     supports_structured_output: true
@@ -13130,6 +13164,16 @@
     max_input_tokens: 131072
 - provider: deepinfra
   models:
+  - name: inclusionAI/Ling-3.3-flash
+    type: chat
+    max_input_tokens: 262144
+    input_price: 0.3
+    output_price: 0.9
+    cache_read_price: 0.06
+    max_output_tokens: 262144
+    supports_vision: true
+    supports_function_calling: true
+    supports_structured_output: true
   - name: tencent/Hy4.1-flash
     type: chat
     max_input_tokens: 1048576
