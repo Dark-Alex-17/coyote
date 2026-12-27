@@ -1065,87 +1065,6 @@ fn pool_start(pid: u32) -> u16 {
     u16::try_from(scaled).unwrap()
 }
 
-#[cfg(test)]
-mod clock_tests {
-    use super::*;
-
-    #[test]
-    fn t_epoch_counts_from_the_unix_epoch() {
-        assert_eq!(t_epoch(0), UNIX_EPOCH);
-        assert_eq!(t_epoch(1_000), UNIX_EPOCH + Duration::from_secs(1_000));
-    }
-
-    #[test]
-    fn t_recent_counts_from_ten_thousand_seconds_ago() {
-        let base = t_recent(0);
-        let after = SystemTime::now();
-        let latest = after - Duration::from_secs(10_000);
-        assert!(base <= latest, "base {base:?} is later than {latest:?}");
-        // The base is fixed at the first call anywhere in this process, possibly long
-        // before this test started, so only a loose bound holds.
-        let lag = latest.duration_since(base).unwrap();
-        assert!(lag < Duration::from_secs(3_600), "base lags by {lag:?}");
-        assert_eq!(t_recent(5), t_recent(0) + Duration::from_secs(5));
-    }
-}
-
-#[cfg(all(test, unix))]
-mod tests {
-    use super::*;
-
-    /// Every start and draw a `u16` can hold lands in the pool without overflowing.
-    #[test]
-    fn pool_port_stays_in_the_pool_and_wraps_at_its_end() {
-        let span = pool_span();
-        assert_eq!(pool_port(0, 0), CLOSED_PORT_POOL.start);
-        assert_eq!(pool_port(span - 1, 0), CLOSED_PORT_POOL.end - 1);
-        assert_eq!(pool_port(span - 1, 1), CLOSED_PORT_POOL.start);
-        assert!(CLOSED_PORT_POOL.contains(&pool_port(u16::MAX, u16::MAX)));
-        for start in [0, 1, span / 2, span - 1, span, u16::MAX] {
-            for drawn in [0, 1, span - 1, span, u16::MAX] {
-                assert!(CLOSED_PORT_POOL.contains(&pool_port(start, drawn)));
-            }
-        }
-    }
-
-    /// The counter hands out each draw below the span once and stops at the span.
-    #[test]
-    fn draw_counts_up_to_the_span_and_stops_there() {
-        let drawn = AtomicU16::new(pool_span() - 1);
-        assert_eq!(draw(&drawn), pool_span() - 1);
-        assert_eq!(drawn.load(Ordering::Relaxed), pool_span());
-        let past = std::panic::catch_unwind(|| draw(&drawn));
-        assert!(past.is_err(), "a draw past the span panics");
-        assert_eq!(drawn.load(Ordering::Relaxed), pool_span());
-    }
-
-    /// Neighbouring process ids start in both halves of the pool, never past its end.
-    #[test]
-    fn pool_start_spreads_process_ids_over_the_whole_pool() {
-        let span = pool_span();
-        for pid in [0, 1, u32::MAX] {
-            assert!(pool_start(pid) < span, "pid {pid}");
-        }
-        let starts: Vec<u16> = (0..1000).map(pool_start).collect();
-        assert!(starts.iter().all(|&start| start < span));
-        assert!(starts.iter().any(|&start| start < span / 2));
-        assert!(starts.iter().any(|&start| start >= span / 2));
-    }
-
-    /// Successive draws in one process are all in the pool and never repeat.
-    #[tokio::test]
-    async fn closed_port_hands_out_distinct_ports_from_the_pool() {
-        let mut ports = Vec::new();
-        for _ in 0..50 {
-            ports.push(closed_port().await);
-        }
-        assert!(ports.iter().all(|port| CLOSED_PORT_POOL.contains(port)));
-        ports.sort_unstable();
-        ports.dedup();
-        assert_eq!(ports.len(), 50);
-    }
-}
-
 #[cfg(unix)]
 pub(crate) async fn wait_until(what: &str, mut condition: impl FnMut() -> bool) {
     let deadline = tokio::time::Instant::now() + INTEROP_TIMEOUT;
@@ -2879,4 +2798,85 @@ pub(crate) fn raw_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -
 /// `raw_message` as it lands, through the sanitiser.
 pub(crate) fn peer_message(kind: PeerKind, id: &str, in_reply_to: Option<&str>) -> PeerMessage {
     PeerMessage::new(raw_message(kind, id, in_reply_to))
+}
+
+#[cfg(test)]
+mod clock_tests {
+    use super::*;
+
+    #[test]
+    fn t_epoch_counts_from_the_unix_epoch() {
+        assert_eq!(t_epoch(0), UNIX_EPOCH);
+        assert_eq!(t_epoch(1_000), UNIX_EPOCH + Duration::from_secs(1_000));
+    }
+
+    #[test]
+    fn t_recent_counts_from_ten_thousand_seconds_ago() {
+        let base = t_recent(0);
+        let after = SystemTime::now();
+        let latest = after - Duration::from_secs(10_000);
+        assert!(base <= latest, "base {base:?} is later than {latest:?}");
+        // The base is fixed at the first call anywhere in this process, possibly long
+        // before this test started, so only a loose bound holds.
+        let lag = latest.duration_since(base).unwrap();
+        assert!(lag < Duration::from_secs(3_600), "base lags by {lag:?}");
+        assert_eq!(t_recent(5), t_recent(0) + Duration::from_secs(5));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+
+    /// Every start and draw a `u16` can hold lands in the pool without overflowing.
+    #[test]
+    fn pool_port_stays_in_the_pool_and_wraps_at_its_end() {
+        let span = pool_span();
+        assert_eq!(pool_port(0, 0), CLOSED_PORT_POOL.start);
+        assert_eq!(pool_port(span - 1, 0), CLOSED_PORT_POOL.end - 1);
+        assert_eq!(pool_port(span - 1, 1), CLOSED_PORT_POOL.start);
+        assert!(CLOSED_PORT_POOL.contains(&pool_port(u16::MAX, u16::MAX)));
+        for start in [0, 1, span / 2, span - 1, span, u16::MAX] {
+            for drawn in [0, 1, span - 1, span, u16::MAX] {
+                assert!(CLOSED_PORT_POOL.contains(&pool_port(start, drawn)));
+            }
+        }
+    }
+
+    /// The counter hands out each draw below the span once and stops at the span.
+    #[test]
+    fn draw_counts_up_to_the_span_and_stops_there() {
+        let drawn = AtomicU16::new(pool_span() - 1);
+        assert_eq!(draw(&drawn), pool_span() - 1);
+        assert_eq!(drawn.load(Ordering::Relaxed), pool_span());
+        let past = std::panic::catch_unwind(|| draw(&drawn));
+        assert!(past.is_err(), "a draw past the span panics");
+        assert_eq!(drawn.load(Ordering::Relaxed), pool_span());
+    }
+
+    /// Neighbouring process ids start in both halves of the pool, never past its end.
+    #[test]
+    fn pool_start_spreads_process_ids_over_the_whole_pool() {
+        let span = pool_span();
+        for pid in [0, 1, u32::MAX] {
+            assert!(pool_start(pid) < span, "pid {pid}");
+        }
+        let starts: Vec<u16> = (0..1000).map(pool_start).collect();
+        assert!(starts.iter().all(|&start| start < span));
+        assert!(starts.iter().any(|&start| start < span / 2));
+        assert!(starts.iter().any(|&start| start >= span / 2));
+    }
+
+    /// Successive draws in one process are all in the pool and never repeat.
+    #[tokio::test]
+    async fn closed_port_hands_out_distinct_ports_from_the_pool() {
+        let mut ports = Vec::new();
+        for _ in 0..50 {
+            ports.push(closed_port().await);
+        }
+        assert!(ports.iter().all(|port| CLOSED_PORT_POOL.contains(port)));
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 50);
+    }
 }
