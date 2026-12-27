@@ -362,6 +362,25 @@ impl WorkQueue {
         self.transition(task, TaskEvent::Tombstone { until }, now)
     }
 
+    /// Drops every task `requester` sent, its tombstones aside, in one commit. No task
+    /// moves through a transition, so the observer hears nothing and no reply is owed for
+    /// any of them. Returns the tasks dropped.
+    pub(crate) fn purge_requester(
+        &mut self,
+        requester: &str,
+        now: u64,
+    ) -> Result<Vec<TaskRecord>, QueueError> {
+        self.commit(now, |doc| {
+            Ok(doc
+                .tasks
+                .extract_if(.., |task| {
+                    task.requester.eq_ignore_ascii_case(requester)
+                        && !matches!(task.state(), TaskState::Tombstone { .. })
+                })
+                .collect())
+        })
+    }
+
     /// Ends `task` with `outcome`, writing `usage` onto it in the same commit, so the
     /// budget never counts a run the queue has not finished or misses one it has.
     pub(crate) fn finish(
@@ -662,6 +681,46 @@ mod tests {
         );
         assert!(queue.snapshot().unwrap().records().is_empty());
         assert!(!tmp.path.join("mesh").exists());
+    }
+
+    #[test]
+    fn purging_a_requester_drops_its_tasks_but_tombstones_and_tells_the_observer_nothing() {
+        let tmp = TempDir::new("work-queue-purge");
+        let mut queue = WorkQueue::open_in(&tmp.path).unwrap();
+        let retired = |id: &str| {
+            let mut record = task(id, &alice());
+            for event in [
+                TaskEvent::Finish(TerminalOutcome::Answered {}),
+                TaskEvent::MarkSent,
+                TaskEvent::Tombstone { until: NOW + 60 },
+            ] {
+                record.apply(event).unwrap();
+            }
+            record
+        };
+        let mut owed = task("t2", &alice());
+        owed.apply(TaskEvent::Finish(TerminalOutcome::Answered {}))
+            .unwrap();
+        queue.seed(
+            vec![
+                task("t1", &alice()),
+                owed,
+                retired("t3"),
+                task("t4", &bob()),
+            ],
+            NOW,
+        );
+        let (mut queue, seen) = recording(queue);
+
+        let purged = queue
+            .purge_requester(&alice().to_ascii_uppercase(), NOW)
+            .unwrap();
+
+        let purged: Vec<&str> = purged.iter().map(|task| task.id.as_str()).collect();
+        assert_eq!(purged, ["t1", "t2"]);
+        assert_eq!(ids(&queue), ["t3", "t4"]);
+        assert!(seen.lock().unwrap().is_empty());
+        assert!(queue.purge_requester(&alice(), NOW).unwrap().is_empty());
     }
 
     #[test]

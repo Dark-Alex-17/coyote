@@ -3,6 +3,7 @@
 
 mod boxes;
 mod fetch_inputs;
+mod grant_endings;
 mod intake;
 pub(crate) mod notices;
 pub(crate) mod owner;
@@ -35,7 +36,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::warn;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -75,6 +76,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     enter_work_root(&work_root)?;
     let queue = WorkQueue::open(&cache_dir).map_err(queue_refusal)?;
     let boxes = Arc::new(Boxes::default());
+    let sessions_lock = Arc::new(Mutex::new(()));
     ctx.app.mesh.offer_work(Arc::new(profiles.clone()));
     let slot = &ctx.app.mesh;
     let reports = TaskReports::worker(slot);
@@ -85,15 +87,18 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         config.function_calling_support,
         paths,
         |runtime| {
-            slot.set_work_inbox(Arc::new(WorkIntake::new(
-                &worker,
-                runtime.trust(),
-                profiles.clone(),
-                queue,
-                cache_dir.clone(),
-                Arc::clone(&boxes),
-                reports.clone(),
-            )));
+            slot.set_work_inbox(Arc::new(
+                WorkIntake::new(
+                    &worker,
+                    runtime.trust(),
+                    profiles.clone(),
+                    queue,
+                    cache_dir.clone(),
+                    Arc::clone(&boxes),
+                    reports.clone(),
+                )
+                .with_sessions_lock(Arc::clone(&sessions_lock)),
+            ));
         },
     )
     .await?;
@@ -108,6 +113,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         trust: runtime.trust(),
         profiles,
         boxes,
+        sessions_lock,
         replies: Arc::clone(slot) as Arc<dyn ReplySender>,
         inputs: Arc::clone(slot) as Arc<dyn InputFetcher>,
         grants: runtime.serving().grants(),

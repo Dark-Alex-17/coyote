@@ -54,8 +54,9 @@ pub(crate) struct WorkIntake<R: BoxRuntime = SbxRuntime> {
     queue: Mutex<WorkQueue>,
     /// Held from loading the sessions index to saving it, so the index, which has no lock
     /// of its own, changes one task at a time. The queue lock is not held meanwhile: a box
-    /// removal can take a minute, and a cancel must not wait on it.
-    sessions: Mutex<()>,
+    /// removal can take a minute, and a cancel must not wait on it. The scheduler shares
+    /// it for the sessions it removes when a grant ends.
+    sessions: Arc<Mutex<()>>,
     boxes: Arc<Boxes<R>>,
 }
 
@@ -133,9 +134,14 @@ impl<R: BoxRuntime> WorkIntake<R> {
             cache_dir,
             session_ttl: Duration::from_secs(config.session_ttl_days.saturating_mul(SECS_PER_DAY)),
             queue: Mutex::new(queue.with_observer(reports.observer())),
-            sessions: Mutex::new(()),
+            sessions: Arc::default(),
             boxes,
         }
+    }
+
+    pub(crate) fn with_sessions_lock(mut self, sessions: Arc<Mutex<()>>) -> Self {
+        self.sessions = sessions;
+        self
     }
 
     fn take_task(&self, message: PeerMessage, received_at: SystemTime) -> IntakeDecision {
@@ -347,7 +353,7 @@ impl<R: BoxRuntime> WorkIntake<R> {
     }
 
     fn remove_boxes(&self, evicted: &[Evicted]) -> anyhow::Result<()> {
-        for Evicted { box_name } in evicted {
+        for Evicted { box_name, .. } in evicted {
             if let Err(err) = self.boxes.remove(&Isolation::Box(box_name.clone())) {
                 warn!(
                     "Work session box {} could not be removed, so the sessions index keeps it: {err:#}",

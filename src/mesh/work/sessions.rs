@@ -83,6 +83,7 @@ impl From<RecordedIsolation> for IsolationKind {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Evicted {
     pub box_name: WorkerBoxName,
+    pub isolation: IsolationKind,
 }
 
 /// The session a task runs in, whether it was resumed for the `accepted` reply, and the
@@ -113,6 +114,7 @@ impl Session {
     fn evicted(&self) -> Evicted {
         Evicted {
             box_name: self.key.box_name(),
+            isolation: self.isolation,
         }
     }
 
@@ -237,13 +239,6 @@ impl WorkSessions {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until revoking a grant ends its sessions"
-        )
-    )]
     pub(crate) fn purge_identity(&mut self, identity: &AddressHash) -> Vec<Evicted> {
         self.evict_where(|session| session.identity == *identity)
     }
@@ -532,7 +527,7 @@ mod tests {
     }
 
     #[test]
-    fn purging_an_identity_removes_all_its_sessions_and_returns_their_box_names() {
+    fn purging_an_identity_removes_all_its_sessions_and_returns_their_box_names_and_kinds() {
         let (_tmp, mut sessions) = empty("work-sessions-purge");
         let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
         let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
@@ -550,6 +545,8 @@ mod tests {
             box_names(&evicted),
             [boxed.key.box_name().as_str(), local.key.box_name().as_str()]
         );
+        let kinds: Vec<IsolationKind> = evicted.iter().map(|gone| gone.isolation).collect();
+        assert_eq!(kinds, [IsolationKind::Box, IsolationKind::Local]);
         assert_eq!(sessions.sessions.len(), 1);
         assert_eq!(sessions.sessions[0].key, other.key);
         assert!(sessions.purge_identity(&hash(IDENTITY)).is_empty());

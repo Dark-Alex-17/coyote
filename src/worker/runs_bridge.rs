@@ -199,13 +199,6 @@ pub(crate) fn group_limit_in(snapshot: &RunsSnapshot, identity: &AddressHash) ->
 }
 
 /// True when the group was removed; one that still holds runs is kept.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until revoking a grant ends its requester's runs"
-    )
-)]
 pub(crate) async fn remove_group_if_empty(
     paths: &RunsPaths,
     identity: &AddressHash,

@@ -32,6 +32,10 @@ pub(crate) const INPUTS_DIR: &str = RESERVED_DIRS[1];
 /// Directory entries `collect_outputs` looks at before it stops walking.
 const WALK_MAX_ENTRIES: usize = 65_536;
 
+/// The identity dir and its session dir sit above the deepest path a session holds.
+#[cfg(unix)]
+const IDENTITY_TREE_MAX_DEPTH: usize = WIRE_PATH_MAX_SEGMENTS + 2;
+
 /// Whether the directory name `name` is one of the `RESERVED_DIRS`, as `names_dir` judges.
 pub(crate) fn is_reserved_name(name: &str) -> bool {
     RESERVED_DIRS.iter().any(|dir| names_dir(name, dir))
@@ -127,7 +131,6 @@ pub(crate) struct Artifact {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct WorkArea {
-    identity_dir: PathBuf,
     session_dir: PathBuf,
     /// `<identity>/<session>`: the session dir relative to the work root.
     share_prefix: String,
@@ -136,25 +139,42 @@ pub(crate) struct WorkArea {
 impl WorkArea {
     /// `work_root` is `WorkerConfig::work_root`, so the default stays in one place.
     pub(crate) fn new(work_root: &Path, identity: &AddressHash, session: &WorkSessionKey) -> Self {
+        let session_dir = Self::identity_dir(work_root, identity).join(session.as_str());
         let identity = identity.to_hex_string();
-        let identity_dir = work_root.join(&identity);
-        let session_dir = identity_dir.join(session.as_str());
         Self {
-            identity_dir,
             session_dir,
             share_prefix: format!("{identity}/{}", session.as_str()),
         }
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "nothing outside the work area module reads it yet"
-        )
-    )]
-    pub(crate) fn identity_dir(&self) -> &Path {
-        &self.identity_dir
+    /// The directory every session of `identity` lives under.
+    pub(crate) fn identity_dir(work_root: &Path, identity: &AddressHash) -> PathBuf {
+        work_root.join(identity.to_hex_string())
+    }
+
+    /// Removes `identity`'s directory and every session in it without following a link:
+    /// a link in its place is removed itself. A directory already gone is no error.
+    pub(crate) fn remove_identity_dir(work_root: &Path, identity: &AddressHash) -> Result<()> {
+        let dir = Self::identity_dir(work_root, identity);
+        #[cfg(unix)]
+        let removed = dir_fd::open_dir(work_root).and_then(|root| {
+            dir_fd::remove_entry_at(
+                root.as_fd(),
+                &identity.to_hex_string(),
+                IDENTITY_TREE_MAX_DEPTH,
+                WALK_MAX_ENTRIES,
+            )
+        });
+        #[cfg(not(unix))]
+        let removed = match fs::symlink_metadata(&dir) {
+            Ok(metadata) if metadata.is_dir() => fs::remove_dir_all(&dir),
+            Ok(_) => fs::remove_file(&dir),
+            Err(err) => Err(err),
+        };
+        match removed {
+            Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
+            removed => removed.with_context(|| format!("Failed to remove '{}'", dir.display())),
+        }
     }
 
     pub(crate) fn session_dir(&self) -> &Path {
@@ -489,7 +509,10 @@ mod tests {
         let key = session_key();
         let identity = tmp.path.join("mesh").join("work").join(IDENTITY);
         let session = identity.join(key.as_str());
-        assert_eq!(area.identity_dir(), identity);
+        assert_eq!(
+            WorkArea::identity_dir(&tmp.path.join("mesh").join("work"), &parse_hash(IDENTITY).unwrap()),
+            identity
+        );
         assert_eq!(area.session_dir(), session);
         assert_eq!(
             area.inputs_dir(&task("abc123")),
@@ -648,6 +671,43 @@ mod tests {
         assert!(!made.exists());
         assert!(area.inputs_dir(&task("t2")).is_dir());
         area.remove_inputs_dir(&task("t1")).unwrap();
+    }
+
+    #[test]
+    fn removing_the_identity_dir_takes_every_session_and_leaves_other_identities() {
+        let tmp = TempDir::new("work-area-identity-remove");
+        let area = area(&tmp);
+        let work_root = WorkerConfig::default().work_root_in(&tmp.path);
+        let identity = parse_hash(IDENTITY).unwrap();
+        let other = work_root.join(DESTINATION);
+        write(&area.session_dir().join("out").join("a.txt"), b"a");
+        write(&other.join("kept.txt"), b"kept");
+
+        WorkArea::remove_identity_dir(&work_root, &identity).unwrap();
+
+        assert!(!WorkArea::identity_dir(&work_root, &identity).exists());
+        assert!(other.join("kept.txt").is_file());
+        WorkArea::remove_identity_dir(&work_root, &identity).unwrap();
+        WorkArea::remove_identity_dir(&tmp.path.join("no-work-root"), &identity).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_identity_dir_that_is_a_symlink_is_removed_without_following_it() {
+        use std::os::unix::fs::symlink;
+
+        let tmp = TempDir::new("work-area-identity-symlink");
+        let work_root = WorkerConfig::default().work_root_in(&tmp.path);
+        let identity = parse_hash(IDENTITY).unwrap();
+        let outside = tmp.path.join("outside");
+        write(&outside.join("kept.txt"), b"kept");
+        fs::create_dir_all(&work_root).unwrap();
+        symlink(&outside, WorkArea::identity_dir(&work_root, &identity)).unwrap();
+
+        WorkArea::remove_identity_dir(&work_root, &identity).unwrap();
+
+        assert!(fs::symlink_metadata(WorkArea::identity_dir(&work_root, &identity)).is_err());
+        assert!(outside.join("kept.txt").is_file());
     }
 
     #[cfg(unix)]

@@ -2,11 +2,12 @@
 //! profiles and the cache dir the queue and sessions index live in, so no test builds its
 //! own granted identity, profile or queue.
 
-use super::{TempDir, TestNode, TrustList, fake_hash, t_epoch};
+use super::{MeshOn, TempDir, TestNode, TrustList, fake_hash, t_epoch};
 use crate::config::mesh_config::{MAX_FETCH_FILE_BYTES, WorkerConfig};
 use crate::config::{Config, WORKSPACE_COYOTE_DIR_NAME};
 use crate::mesh::grants::GrantStore;
 use crate::mesh::message::{Origin, PeerKind, PeerMessage, PeerVia, WorkRequester};
+use crate::mesh::peers::PeerTable;
 use crate::mesh::shares::{PeerRef, Served, ServedFile, ShareLocations, ShareSet, Via};
 use crate::mesh::trust::TrustStore;
 use crate::mesh::work::fields::CancelNotice;
@@ -15,11 +16,12 @@ use crate::mesh::work::profile::ProfileSet;
 use crate::mesh::work::queue::{WORK_TOMBSTONE_KEEP_SECS, WorkQueue};
 use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskState, TaskUsage, TerminalOutcome};
 
+use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 /// The clock every fixture task arrives by, in Unix seconds.
 pub(crate) const WORK_NOW: u64 = 1_700_000_000;
@@ -185,6 +187,31 @@ impl WorkerFixture {
 
     pub(crate) fn queue(&self) -> WorkQueue {
         WorkQueue::open(&self.cache_dir()).expect("the fixture queue opens")
+    }
+
+    /// The trust list as another process on the worker's config dir holds it, such as a
+    /// session revoking a grant while the worker runs.
+    pub(crate) fn other_process_trust(&self) -> TrustStore {
+        TrustStore::open(&self.tmp.path).expect("the fixture trust list opens again")
+    }
+
+    /// Pushes the trust file's mtime out of the window in which the worker's store
+    /// re-reads it on every look, as time passing would, so only a later write to the
+    /// file makes the store reload it.
+    pub(crate) fn settle_trust_file(&self) {
+        fs::OpenOptions::new()
+            .write(true)
+            .open(self.trust.path())
+            .and_then(|file| file.set_modified(SystemTime::now() - Duration::from_secs(10)))
+            .expect("the fixture trust file is aged");
+    }
+
+    /// A running mesh with nobody in its peer table, for the trust mutators that refuse
+    /// to run with the mesh off.
+    pub(crate) fn live_mesh(&self) -> MeshOn {
+        let peers = PeerTable::load(self.tmp.path.join("peers.json"), t_epoch(WORK_NOW))
+            .expect("the fixture peer table loads");
+        MeshOn(Arc::new(peers), Mutex::new(Vec::new()))
     }
 
     /// Replaces `peer`'s grant with one covering `BOXED_PROFILE` and `HOST_PROFILE`.
