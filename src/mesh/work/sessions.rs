@@ -14,7 +14,7 @@ use crate::mesh::work::store::{VersionedDoc, WORK_STORE_VERSION};
 use anyhow::{Result, anyhow, bail};
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -250,15 +250,25 @@ impl WorkSessions {
         })
     }
 
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no caller until revoking a grant ends its sessions"
-        )
-    )]
     pub(crate) fn purge_identity(&mut self, identity: &AddressHash) -> Vec<Evicted> {
         self.evict_where(|session| session.identity == *identity)
+    }
+
+    /// True while `identity` has a live session or one whose removal is still pending.
+    pub(crate) fn holds_identity(&self, identity: &AddressHash) -> bool {
+        self.sessions
+            .iter()
+            .chain(&self.removing)
+            .any(|session| session.identity == *identity)
+    }
+
+    /// Every identity with a live session or one whose removal is still pending.
+    pub(crate) fn identities(&self) -> BTreeSet<AddressHash> {
+        self.sessions
+            .iter()
+            .chain(&self.removing)
+            .map(|session| session.identity)
+            .collect()
     }
 
     /// Evicts `identity`'s least recently used sessions until one more fits under the bound.
@@ -586,7 +596,7 @@ mod tests {
     }
 
     #[test]
-    fn purging_an_identity_removes_all_its_sessions_and_returns_their_box_names() {
+    fn purging_an_identity_removes_all_its_sessions_and_returns_their_box_names_and_kinds() {
         let (_tmp, mut sessions) = empty("work-sessions-purge");
         let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
         let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
@@ -604,9 +614,43 @@ mod tests {
             box_names(&evicted),
             [boxed.key.box_name().as_str(), local.key.box_name().as_str()]
         );
+        let kinds: Vec<IsolationKind> = evicted.iter().map(|gone| gone.isolation).collect();
+        assert_eq!(kinds, [IsolationKind::Box, IsolationKind::Local]);
         assert_eq!(sessions.sessions.len(), 1);
         assert_eq!(sessions.sessions[0].key, other.key);
         assert!(sessions.purge_identity(&hash(IDENTITY)).is_empty());
+    }
+
+    #[test]
+    fn an_identity_is_held_until_its_purged_sessions_are_removed() {
+        let (_tmp, mut sessions) = empty("work-sessions-holds-identity");
+        let boxed = open(&mut sessions, IDENTITY, "t1", IsolationKind::Box, at(0));
+        let local = open(&mut sessions, IDENTITY, "t1", IsolationKind::Local, at(1));
+        open(
+            &mut sessions,
+            OTHER_IDENTITY,
+            "t1",
+            IsolationKind::Box,
+            at(2),
+        );
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+
+        sessions.purge_identity(&hash(IDENTITY));
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+        assert_eq!(
+            sessions.identities(),
+            BTreeSet::from([hash(IDENTITY), hash(OTHER_IDENTITY)])
+        );
+        sessions.removed(&boxed.key);
+        assert!(sessions.holds_identity(&hash(IDENTITY)));
+        sessions.removed(&local.key);
+
+        assert!(!sessions.holds_identity(&hash(IDENTITY)));
+        assert!(sessions.holds_identity(&hash(OTHER_IDENTITY)));
+        assert_eq!(
+            sessions.identities(),
+            BTreeSet::from([hash(OTHER_IDENTITY)])
+        );
     }
 
     #[test]

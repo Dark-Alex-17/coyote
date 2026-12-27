@@ -4,6 +4,7 @@
 mod artifact_sweep;
 mod boxes;
 mod fetch_inputs;
+mod grant_endings;
 mod intake;
 pub(crate) mod notices;
 pub(crate) mod owner;

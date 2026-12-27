@@ -200,13 +200,6 @@ pub(crate) fn group_limit_in(snapshot: &RunsSnapshot, identity: &AddressHash) ->
 }
 
 /// True when the group was removed; one that still holds runs is kept.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "no caller until revoking a grant ends its requester's runs"
-    )
-)]
 pub(crate) async fn remove_group_if_empty(
     paths: &RunsPaths,
     identity: &AddressHash,
@@ -462,6 +455,20 @@ pub(crate) mod test_support {
                 .all(|outcome| outcome.kind == OutcomeKind::Ok),
             "{}",
             messages(&paused)
+        );
+    }
+
+    /// Removes finished run `run` from the runs queue, as a user clearing it would.
+    #[cfg(unix)]
+    pub(crate) async fn clear_run(paths: &RunsPaths, run: RunId) {
+        let removed = perform(paths, RunsAction::Remove(vec![run])).await.unwrap();
+        assert!(
+            removed
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.kind == OutcomeKind::Ok),
+            "{}",
+            messages(&removed)
         );
     }
 

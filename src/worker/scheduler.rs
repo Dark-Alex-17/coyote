@@ -8,6 +8,7 @@ mod reconcile;
 
 use super::boxes::{BoxRuntime, Boxes, SbxRuntime};
 use super::fetch_inputs::{FetchedInput, fetch_inputs, has_references, write_inputs};
+use super::grant_endings::GrantEndings;
 use super::notices::TaskReports;
 use super::publish::{FinishedRun, answered_with_artifacts, capped_answer};
 use super::replies::{started_notice, terminal_reply};
@@ -269,7 +270,7 @@ fn thread_key(record: &TaskRecord) -> ThreadKey<'_> {
     (&record.requester, &record.destination, &record.thread)
 }
 
-fn run_of(record: &TaskRecord) -> Option<u64> {
+pub(super) fn run_of(record: &TaskRecord) -> Option<u64> {
     match *record.state() {
         TaskState::Submitted { run_id }
         | TaskState::Running { run_id, .. }
@@ -353,34 +354,35 @@ pub(crate) struct SchedulerSetup<R: BoxRuntime = SbxRuntime> {
 }
 
 pub(crate) struct Scheduler<R: BoxRuntime = SbxRuntime> {
-    queue: WorkQueue,
-    setup: SchedulerSetup<R>,
+    pub(super) queue: WorkQueue,
+    pub(super) setup: SchedulerSetup<R>,
     prev_runs: Option<RunsSnapshot>,
     /// The run events whose `Start` or `Settle` did not take effect, fed to the next tick
     /// again: `observe` reports each change once. `plan` ignores one whose task no longer
     /// holds its run, and such an event is not kept again.
-    replay: Vec<WorkerRunEvent>,
-    stopping: BTreeMap<String, FailureReason>,
+    pub(super) replay: Vec<WorkerRunEvent>,
+    pub(super) stopping: BTreeMap<String, FailureReason>,
     /// Each answered task whose reply has not gone out yet.
-    answers: BTreeMap<String, SettledAnswer>,
+    pub(super) answers: BTreeMap<String, SettledAnswer>,
     /// Each task whose reference inputs are being fetched, by task id.
-    fetching: BTreeMap<String, InputsFetch>,
+    pub(super) fetching: BTreeMap<String, InputsFetch>,
     /// Publishes cancelled when they ran past `publish_timeout`, still finishing on
     /// their threads; dropped once done.
     late_publishes: Vec<JoinHandle<Result<OutboundPeer>>>,
+    pub(super) grant_endings: GrantEndings,
     /// Whether every task a previous worker process left in flight has been decided.
     reattached: bool,
-    next_session_sweep: u64,
+    pub(super) next_session_sweep: u64,
 }
 
-struct SettledAnswer {
+pub(super) struct SettledAnswer {
     text: String,
     /// False when the box stop failed, so a process of the run may still change its
     /// outputs and the box is stopped again before any are published.
     box_stopped: bool,
 }
 
-struct InputsFetch {
+pub(super) struct InputsFetch {
     requester: String,
     job: JoinHandle<Result<Vec<FetchedInput>>>,
 }
@@ -421,6 +423,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             answers: BTreeMap::new(),
             fetching: BTreeMap::new(),
             late_publishes: Vec::new(),
+            grant_endings: GrantEndings::default(),
             reattached: false,
             next_session_sweep: 0,
         })
@@ -445,24 +448,28 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         }
     }
 
-    /// One pass: reads the runs queue and the work queue, carries out `plan` and then
-    /// answers every task that still owes its terminal reply. Until it has decided every
-    /// task a previous worker process left in flight, it first does that. A failure on
-    /// one task is logged and leaves the rest of the tick running; only state the tick
-    /// cannot read fails it.
+    /// One pass: reads the runs queue, decides the tasks a previous worker process left
+    /// in flight until every one is decided, ends the work of every requester whose grant
+    /// is gone, reads the work queue, carries out `plan` and then answers every task that
+    /// still owes its terminal reply. A failure on one task is logged and leaves the rest
+    /// of the tick running; only state the tick cannot read fails it.
     pub(crate) async fn tick(&mut self, now: u64) -> Result<()> {
         let next = bounded(
             "read the runs queue",
             runs_bridge::snapshot(&self.setup.runs),
         )
         .await?;
+        // Reattach goes first: a purge drops its tasks, and reattach would then take
+        // their runs, which the purge killed after `next` was read, for untracked ones
+        // to kill again.
+        if !self.reattached {
+            let snapshot = self.queue.snapshot()?;
+            self.reattached = self.reattach(&snapshot, &next, now).await;
+        }
+        self.end_removed_grants(&next, now).await?;
         // Read before the kept events are taken, so a queue that cannot be read keeps
         // them for the next tick.
-        let mut snapshot = self.queue.snapshot()?;
-        if !self.reattached {
-            self.reattached = self.reattach(&snapshot, &next, now).await;
-            snapshot = self.queue.snapshot()?;
-        }
+        let snapshot = self.queue.snapshot()?;
         let mut events = std::mem::take(&mut self.replay);
         if let Some(prev) = &self.prev_runs {
             events.extend(runs_bridge::observe(&self.setup.runs, prev, &next));
@@ -820,7 +827,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     /// False when the box may still be running.
-    async fn stop_box_of(&self, record: &TaskRecord) -> bool {
+    pub(super) async fn stop_box_of(&self, record: &TaskRecord) -> bool {
         let stopped = match self.placement_of(record) {
             Some(placement) => self.stop_box(&placement).await,
             None => Err(anyhow!("it has no profile to find its box by")),
@@ -855,7 +862,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         true
     }
 
-    fn forget_input(&self, task: &WorkerTaskId) {
+    pub(super) fn forget_input(&self, task: &WorkerTaskId) {
         if let Err(err) = remove_input(&self.setup.cache_dir, task) {
             warn!(
                 "Work task {} input could not be removed: {err}",
@@ -908,6 +915,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     /// reply went out, and removes the input of every task no longer waiting to start.
     /// The input fetch of such a task, or of one whose requester lost its grant, is
     /// aborted and its bytes dropped.
+    /// A requester whose tasks are being purged is never answered.
     async fn sweep(&mut self, now: u64) -> Result<()> {
         let snapshot = self.queue.snapshot()?;
         let records = snapshot.records();
@@ -954,6 +962,9 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     }
 
     async fn answer(&mut self, record: &TaskRecord, records: &[TaskRecord], now: u64) {
+        if self.grant_endings.is_purging(&record.requester) {
+            return;
+        }
         let task = &record.id;
         let token = match self.queue.claim_reply(task, now) {
             Ok(Some(token)) => token,
@@ -1267,7 +1278,10 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     /// Runs `change` on the sessions index under the lock intake shares, saving the index
     /// when `change` reports it changed.
-    fn with_sessions<T>(&self, change: impl FnOnce(&mut WorkSessions) -> (T, bool)) -> Result<T> {
+    pub(super) fn with_sessions<T>(
+        &self,
+        change: impl FnOnce(&mut WorkSessions) -> (T, bool),
+    ) -> Result<T> {
         // The index is read afresh under the lock and written by rename, so a poisoned
         // lock is still sound.
         let _held = self
@@ -1395,7 +1409,7 @@ fn stage_parts(inputs: &TaskInputs, parts: &[Part]) -> Result<()> {
     Ok(())
 }
 
-async fn bounded<T>(what: &str, call: impl Future<Output = Result<T>>) -> Result<T> {
+pub(super) async fn bounded<T>(what: &str, call: impl Future<Output = Result<T>>) -> Result<T> {
     tokio::time::timeout(RUNS_CALL_TIMEOUT, call)
         .await
         .map_err(|_| anyhow!("Timed out after {RUNS_CALL_TIMEOUT:?} trying to {what}"))?
@@ -1414,7 +1428,7 @@ mod tests {
     use super::runs_bridge::RunStatus;
     use super::runs_bridge::test_support::{TestDaemon, pause_group, read_plan};
     #[cfg(unix)]
-    use super::runs_bridge::test_support::{start_tagged, wait_for};
+    use super::runs_bridge::test_support::{clear_run, start_tagged, wait_for};
     use super::*;
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
     use crate::mesh::events::MeshHooks;
@@ -1425,14 +1439,17 @@ mod tests {
         BOXED_PROFILE, HOST_PROFILE, UNGRANTED_PROFILE, WORK_NOW, WorkPeer, WorkerFixture,
     };
     use crate::mesh::test_support::{TestNode, t_epoch};
+    use crate::mesh::work::constants::WORK_SESSION_TTL_SECS;
     use crate::mesh::work::fields::SessionFlag;
     use crate::mesh::work::grant::{BudgetOverrides, ProfileScope};
     use crate::mesh::work::input::work_inputs_dir;
     use crate::mesh::work::isolation::IsolationKind;
     use crate::mesh::work::queue::{CancelBy, WORK_REPLY_CLAIM_SECS};
-    use crate::mesh::work::sessions::work_sessions_path;
+    use crate::mesh::work::sessions::{WorkSessions, work_sessions_path};
     use crate::mesh::work::task::terminal_reply_id;
     use crate::testing::TestConfigDirGuard;
+    #[cfg(unix)]
+    use crate::testing::{install_log_collector, warn_snapshot};
     use crate::utils::fs::{EXCLUSIVE_LOCK_WAIT, ExclusiveLock};
     use crate::worker_run::protocol::{PROTOCOL_VERSION, Step, outcome_rel_path};
     use serde_json::{Map, Value, json};
@@ -2604,7 +2621,8 @@ mod tests {
 
     #[tokio::test]
     #[serial]
-    async fn a_grant_taken_back_while_inputs_are_fetched_starts_no_run_and_stages_nothing() {
+    async fn a_grant_taken_back_while_inputs_are_fetched_starts_no_run_stages_nothing_and_ends_the_task_cancelled()
+     {
         let driver = Driver::new("scheduler-fetch-revoked").await;
         driver.seed(vec![driver.accepted("t1", HOST_PROFILE)]);
         driver.save_input("t1", vec![reference_part("in.txt", "shared/in.txt", b"in")]);
@@ -2621,10 +2639,17 @@ mod tests {
         scheduler.tick(WORK_NOW + 1).await.unwrap();
 
         let record = driver.record("t1");
-        assert!(matches!(record.state(), TaskState::Accepted { .. }));
         assert!(scheduler.fetching.is_empty());
         assert!(driver.runs().await.runs.is_empty());
-        assert!(driver.replies().is_empty());
+        assert_eq!(
+            driver.replies(),
+            [closing(
+                "t1",
+                TerminalOutcome::from(FailureReason::Cancelled),
+                ""
+            )]
+        );
+        assert!(is_tombstone(&record));
         let placement = driver.placement(&scheduler, &record);
         assert!(!placement.area.inputs_dir(&placement.task).exists());
         assert!(driver.calls().is_empty());
@@ -2983,6 +3008,658 @@ mod tests {
         );
         assert_eq!(driver.calls(), box_stop(&scheduler, &record));
         assert!(is_tombstone(&driver.record("t1")));
+    }
+
+    /// How another process on the worker's config dir takes a requester's grant away.
+    #[cfg(unix)]
+    #[derive(Debug, Clone, Copy)]
+    enum GrantRemoval {
+        Revoke,
+        Untrust,
+        Block,
+        Forget,
+    }
+
+    #[cfg(unix)]
+    impl GrantRemoval {
+        fn apply(self, driver: &Driver) {
+            let trust = driver.fixture.other_process_trust();
+            let mesh = driver.fixture.live_mesh();
+            let identity = driver.fixture.requester.identity.as_str();
+            match self {
+                Self::Revoke => trust.remove_work_grant(identity).unwrap(),
+                Self::Untrust => {
+                    trust.untrust_identity(&mesh, identity, false).unwrap();
+                }
+                Self::Block => {
+                    trust
+                        .block_identity(&mesh, identity, None, SystemTime::now())
+                        .unwrap();
+                }
+                Self::Forget => {
+                    trust.forget_identity(&mesh, identity, false).unwrap();
+                }
+            }
+        }
+    }
+
+    /// `t2` running in its box as run 1 and seen by a tick, then `t1` queued, then the
+    /// grant taken away by another process. Returns the scheduler, `t2` and its session
+    /// dir.
+    #[cfg(unix)]
+    async fn queued_and_running_then(
+        driver: &Driver,
+        removal: GrantRemoval,
+    ) -> (Scheduler<Fake>, TaskRecord, PathBuf) {
+        let running = driver.running("t2", BOXED_PROFILE, 1);
+        driver.seed(vec![running.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &running);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t2",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        driver.fixture.settle_trust_file();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        driver.save_input("t1", Vec::new());
+        removal.apply(driver);
+        (scheduler, running, session)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_grant_revoked_or_untrusted_in_another_process_ends_queued_and_running_tasks_cancelled_with_replies()
+     {
+        for removal in [GrantRemoval::Revoke, GrantRemoval::Untrust] {
+            let driver = Driver::new("scheduler-grant-revoked").await;
+            let (mut scheduler, running, session) = queued_and_running_then(&driver, removal).await;
+
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            assert_eq!(
+                driver.calls(),
+                box_stop(&scheduler, &running),
+                "{removal:?}"
+            );
+            assert!(
+                matches!(driver.record("t2").state(), TaskState::Cancelling { .. }),
+                "{removal:?}"
+            );
+            assert_eq!(driver.input("t1"), None, "{removal:?}");
+            wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+            scheduler.tick(WORK_NOW + 2).await.unwrap();
+            scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+            let cancelled = || TerminalOutcome::from(FailureReason::Cancelled);
+            assert_eq!(
+                driver.replies(),
+                [
+                    closing("t1", cancelled(), ""),
+                    closing("t2", cancelled(), "")
+                ],
+                "{removal:?}"
+            );
+            for id in ["t1", "t2"] {
+                assert!(is_tombstone(&driver.record(id)), "{removal:?} {id}");
+            }
+            assert!(!session.parent().unwrap().exists(), "{removal:?}");
+            let identity = driver.identity(&driver.fixture.requester);
+            assert!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some(),
+                "the killed run keeps its group: {removal:?}"
+            );
+            clear_run(driver.paths(), RunId(1)).await;
+            scheduler.tick(WORK_NOW + 4).await.unwrap();
+            assert_eq!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity),
+                None,
+                "{removal:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_requester_blocked_or_forgotten_in_another_process_has_its_runs_killed_and_tasks_purged_with_no_reply()
+     {
+        for removal in [GrantRemoval::Block, GrantRemoval::Forget] {
+            let driver = Driver::new("scheduler-grant-purged").await;
+            let (mut scheduler, running, session) = queued_and_running_then(&driver, removal).await;
+
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            assert_eq!(
+                driver.calls(),
+                box_stop(&scheduler, &running),
+                "{removal:?}"
+            );
+            assert_eq!(driver.fixture.held_count(), 0, "{removal:?}");
+            assert_eq!(driver.input("t1"), None, "{removal:?}");
+            wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+            scheduler.tick(WORK_NOW + 2).await.unwrap();
+            scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+            assert!(driver.sender.sent.lock().unwrap().is_empty(), "{removal:?}");
+            assert!(!session.parent().unwrap().exists(), "{removal:?}");
+            let identity = driver.identity(&driver.fixture.requester);
+            assert!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some(),
+                "the killed run keeps its group: {removal:?}"
+            );
+            clear_run(driver.paths(), RunId(1)).await;
+            scheduler.tick(WORK_NOW + 4).await.unwrap();
+            assert_eq!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity),
+                None,
+                "{removal:?}"
+            );
+        }
+    }
+
+    /// A boxed session of the requester with its session dir and runs group, as a worker
+    /// that stopped leaves them. Returns its identity dir and box name.
+    #[cfg(unix)]
+    async fn work_left_behind(driver: &Driver) -> (PathBuf, String) {
+        let identity = driver.identity(&driver.fixture.requester);
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        runs_bridge::ensure_group(driver.paths(), &identity, 1)
+            .await
+            .unwrap();
+        let cache_dir = driver.fixture.cache_dir();
+        let work_dir =
+            WorkArea::identity_dir(&driver.fixture.config().work_root_in(&cache_dir), &identity);
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+        let session =
+            sessions.resume_or_fresh(&identity, &destination, "th-a", IsolationKind::Box, at);
+        sessions.save().unwrap();
+        fs::create_dir_all(work_dir.join(session.key.as_str())).unwrap();
+        (work_dir, session.key.box_name().as_str().to_string())
+    }
+
+    #[cfg(unix)]
+    fn indexed_identities(driver: &Driver) -> BTreeSet<AddressHash> {
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        WorkSessions::load(&driver.fixture.cache_dir(), ttl)
+            .unwrap()
+            .identities()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_fresh_scheduler_removes_what_an_identity_left_behind_when_its_grant_went_while_none_ran()
+     {
+        for removal in [GrantRemoval::Revoke, GrantRemoval::Block] {
+            let driver = Driver::new("scheduler-grant-restart").await;
+            let identity = driver.identity(&driver.fixture.requester);
+            let (work_dir, box_name) = work_left_behind(&driver).await;
+            removal.apply(&driver);
+            let mut scheduler = driver.scheduler();
+
+            scheduler.tick(WORK_NOW).await.unwrap();
+            assert_eq!(driver.calls(), [Call::Remove(box_name)], "{removal:?}");
+            assert!(work_dir.exists(), "{removal:?}");
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            assert!(driver.calls().is_empty(), "{removal:?}");
+            assert!(indexed_identities(&driver).is_empty(), "{removal:?}");
+            assert!(!work_dir.exists(), "{removal:?}");
+            assert_eq!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity),
+                None,
+                "{removal:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_fresh_scheduler_keeps_what_a_granted_identity_left_behind_and_all_of_it_while_the_trust_list_is_missing()
+     {
+        for trust_list_missing in [false, true] {
+            let driver = Driver::new("scheduler-grant-restart-kept").await;
+            let identity = driver.identity(&driver.fixture.requester);
+            let (work_dir, _) = work_left_behind(&driver).await;
+            if trust_list_missing {
+                fs::remove_file(driver.fixture.trust.path()).unwrap();
+            }
+            let mut scheduler = driver.scheduler();
+
+            scheduler.tick(WORK_NOW).await.unwrap();
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            let missing = format!("trust list missing: {trust_list_missing}");
+            assert!(driver.calls().is_empty(), "{missing}");
+            assert_eq!(
+                indexed_identities(&driver),
+                BTreeSet::from([identity]),
+                "{missing}"
+            );
+            assert!(work_dir.exists(), "{missing}");
+            assert!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some(),
+                "{missing}"
+            );
+        }
+    }
+
+    /// The lines warned so far that hold `needle`.
+    #[cfg(unix)]
+    fn warned(needle: &str) -> usize {
+        warn_snapshot()
+            .iter()
+            .filter(|line| line.contains(needle))
+            .count()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_trust_file_that_vanished_ends_no_work_and_none_once_it_is_back() {
+        install_log_collector();
+        let driver = Driver::new("scheduler-trust-vanished").await;
+        let trust_path = driver.fixture.trust.path().to_path_buf();
+        let trust_bytes = fs::read(&trust_path).unwrap();
+        let running = driver.running("t2", BOXED_PROFILE, 1);
+        driver.seed(vec![running.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &running);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t2",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        scheduler.tick(WORK_NOW).await.unwrap();
+        driver.seed(vec![driver.accepted("t1", UNGRANTED_PROFILE)]);
+        driver.save_input("t1", Vec::new());
+        let missing = "mesh trust list is missing";
+        let warned_before = warned(missing);
+
+        fs::remove_file(&trust_path).unwrap();
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        assert_eq!(warned(missing) - warned_before, 1, "{:#?}", warn_snapshot());
+        fs::write(&trust_path, &trust_bytes).unwrap();
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+        assert!(matches!(
+            driver.record("t2").state(),
+            TaskState::Running { .. }
+        ));
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Accepted { .. }
+        ));
+        assert!(driver.input("t1").is_some());
+        assert!(driver.sender.sent.lock().unwrap().is_empty());
+        assert!(driver.calls().is_empty());
+        assert!(session.exists());
+        let runs = driver.runs().await;
+        let run = runs.runs.iter().find(|run| run.id == RunId(1)).unwrap();
+        assert_eq!(run.status, RunStatus::Running);
+        runs_bridge::kill(driver.paths(), RunId(1)).await.unwrap();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_purge_whose_kill_fails_answers_nothing_and_completes_once_the_kill_is_no_longer_needed()
+     {
+        install_log_collector();
+        let driver = Driver::new("scheduler-purge-kill-fails").await;
+        let running = driver.running("t2", BOXED_PROFILE, 1);
+        driver.seed(vec![running.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &running);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t2",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        driver.fixture.settle_trust_file();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        // Shows run 1 live after it ended, so the purge's kill of it is refused.
+        let stale = driver.runs().await;
+        runs_bridge::kill(driver.paths(), RunId(1)).await.unwrap();
+        wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+        let owed = advanced(
+            driver.task(&driver.fixture.requester, "t3", BOXED_PROFILE),
+            vec![TaskEvent::Finish(FailureReason::Error.into())],
+        );
+        driver.seed(vec![owed]);
+        GrantRemoval::Block.apply(&driver);
+        let not_killed = "Work run 1 could not be killed";
+        let warned_before = warned(not_killed);
+
+        for now in [WORK_NOW + 1, WORK_NOW + 2] {
+            scheduler.end_removed_grants(&stale, now).await.unwrap();
+            scheduler.sweep(now).await.unwrap();
+
+            assert!(driver.sender.sent.lock().unwrap().is_empty());
+            assert_eq!(driver.fixture.held_count(), 2);
+        }
+        assert_eq!(
+            warned(not_killed) - warned_before,
+            1,
+            "{:#?}",
+            warn_snapshot()
+        );
+
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+        assert_eq!(driver.fixture.held_count(), 0);
+        assert!(driver.sender.sent.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_forgotten_requester_loses_its_sessions_boxes_work_dir_and_empty_group_retrying_a_box_that_will_not_go()
+     {
+        let driver = Driver::new("scheduler-grant-cleanup").await;
+        let queued = driver.accepted("t1", BOXED_PROFILE);
+        driver.seed(vec![queued.clone()]);
+        driver.save_input("t1", Vec::new());
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &queued);
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 1)
+            .await
+            .unwrap();
+        let Isolation::Box(boxed) = driver.placement(&scheduler, &queued).isolation else {
+            panic!("t1 is not boxed");
+        };
+        let cache_dir = driver.fixture.cache_dir();
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        sessions.resume_or_fresh(&identity, &destination, "th-t1", IsolationKind::Box, at);
+        let local = sessions
+            .resume_or_fresh(&identity, &destination, "th-t1", IsolationKind::Local, at)
+            .key
+            .state_dir(&cache_dir);
+        fs::create_dir_all(&local).unwrap();
+        let other = &driver.fixture.other;
+        let kept = sessions.resume_or_fresh(
+            &driver.identity(other),
+            &parse_hash(&other.destination).unwrap(),
+            "th-x",
+            IsolationKind::Box,
+            at,
+        );
+        sessions.save().unwrap();
+        let listed = |list: &str| -> Vec<String> {
+            let index: Value =
+                serde_json::from_str(&fs::read_to_string(work_sessions_path(&cache_dir)).unwrap())
+                    .unwrap();
+            index[list]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|session| session["box_name"].as_str().unwrap().to_string())
+                .collect()
+        };
+        driver
+            .fixture
+            .other_process_trust()
+            .forget_identity(
+                &driver.fixture.live_mesh(),
+                &driver.fixture.requester.identity,
+                false,
+            )
+            .unwrap();
+        *driver.boxes.runtime().fail_remove.lock().unwrap() = true;
+        *driver.boxes.runtime().lock_probed_on_remove.lock().unwrap() =
+            Some(Arc::clone(&driver.sessions_lock));
+
+        scheduler.tick(WORK_NOW).await.unwrap();
+        assert_eq!(driver.fixture.held_count(), 0);
+        assert_eq!(driver.input("t1"), None);
+        assert!(driver.calls().is_empty());
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        assert_eq!(driver.calls(), [Call::Remove(boxed.as_str().to_string())]);
+        assert_eq!(listed("sessions"), [kept.key.box_name().as_str()]);
+        assert_eq!(
+            listed("removing"),
+            [boxed.as_str()],
+            "a box that is not removed stays pending"
+        );
+        assert!(!local.exists());
+        assert!(session.exists());
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        assert!(
+            driver.calls().is_empty(),
+            "the retry waits for the next sweep"
+        );
+        assert!(session.exists());
+
+        scheduler
+            .tick(WORK_NOW + 1 + SESSION_SWEEP_EVERY_SECS)
+            .await
+            .unwrap();
+        assert_eq!(driver.calls(), [Call::Remove(boxed.as_str().to_string())]);
+        assert!(listed("removing").is_empty());
+        assert!(
+            session.exists(),
+            "the work dir outlasts the boxes that mount it"
+        );
+        scheduler
+            .tick(WORK_NOW + 2 + SESSION_SWEEP_EVERY_SECS)
+            .await
+            .unwrap();
+
+        assert!(driver.calls().is_empty());
+        assert_eq!(listed("sessions"), [kept.key.box_name().as_str()]);
+        assert!(!session.parent().unwrap().exists());
+        assert_eq!(
+            runs_bridge::group_limit_in(&driver.runs().await, &identity),
+            None
+        );
+        assert!(driver.sender.sent.lock().unwrap().is_empty());
+        assert_eq!(
+            *driver.boxes.runtime().lock_free_on_remove.lock().unwrap(),
+            [true, true],
+            "a box is removed with the sessions lock free"
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_clean_up_held_up_by_its_runs_group_does_not_redo_the_sessions_or_the_work_dir() {
+        let driver = Driver::new("scheduler-grant-cleanup-held").await;
+        let mut scheduler = driver.scheduler();
+        let identity = driver.identity(&driver.fixture.requester);
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t9",
+            &identity,
+            &driver.fixture.tmp.path,
+            "true",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Success).await;
+        let cache_dir = driver.fixture.cache_dir();
+        let work_dir =
+            WorkArea::identity_dir(&driver.fixture.config().work_root_in(&cache_dir), &identity);
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let leave_work = |thread: &str| {
+            let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+            let session =
+                sessions.resume_or_fresh(&identity, &destination, thread, IsolationKind::Box, at);
+            sessions.save().unwrap();
+            fs::create_dir_all(work_dir.join(session.key.as_str())).unwrap();
+            session.key.box_name().as_str().to_string()
+        };
+        let first = leave_work("th-a");
+        scheduler.tick(WORK_NOW).await.unwrap();
+        driver
+            .fixture
+            .other_process_trust()
+            .forget_identity(
+                &driver.fixture.live_mesh(),
+                &driver.fixture.requester.identity,
+                false,
+            )
+            .unwrap();
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+        assert_eq!(driver.calls(), [Call::Remove(first)]);
+        assert!(work_dir.exists());
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+        assert!(driver.calls().is_empty());
+        assert!(!work_dir.exists());
+        let second = leave_work("th-b");
+
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+        assert!(driver.calls().is_empty());
+        assert_eq!(
+            WorkSessions::load(&cache_dir, ttl)
+                .unwrap()
+                .purge_identity(&identity)
+                .into_iter()
+                .map(|evicted| evicted.box_name.as_str().to_string())
+                .collect::<Vec<_>>(),
+            [second]
+        );
+        assert!(work_dir.exists());
+        assert!(runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some());
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_session_opened_while_its_identitys_boxes_are_removed_stays_indexed_until_its_box_goes()
+     {
+        let driver = Driver::new("scheduler-grant-cleanup-reopened").await;
+        driver.seed(vec![driver.accepted("t1", BOXED_PROFILE)]);
+        let mut scheduler = driver.scheduler();
+        let identity = driver.identity(&driver.fixture.requester);
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        runs_bridge::ensure_group(driver.paths(), &identity, 1)
+            .await
+            .unwrap();
+        let cache_dir = driver.fixture.cache_dir();
+        let work_dir =
+            WorkArea::identity_dir(&driver.fixture.config().work_root_in(&cache_dir), &identity);
+        fs::create_dir_all(&work_dir).unwrap();
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+        let first =
+            sessions.resume_or_fresh(&identity, &destination, "th-a", IsolationKind::Box, at);
+        sessions.save().unwrap();
+        let second = WorkSessionKey::new(&identity, &destination, "th-b", IsolationKind::Box);
+        let indexed = || -> Vec<String> {
+            let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+            let mut held = sessions.pending_removals();
+            held.extend(sessions.purge_identity(&identity));
+            held.into_iter()
+                .map(|evicted| evicted.box_name.as_str().to_string())
+                .collect()
+        };
+        let lock = Arc::clone(&driver.sessions_lock);
+        let hook_cache_dir = cache_dir.clone();
+        *driver.boxes.runtime().on_remove.lock().unwrap() = Some(Box::new(move || {
+            let _sessions = lock.lock().unwrap();
+            let mut sessions = WorkSessions::load(&hook_cache_dir, ttl).unwrap();
+            sessions.resume_or_fresh(&identity, &destination, "th-b", IsolationKind::Box, at);
+            sessions.save().unwrap();
+        }));
+        driver
+            .fixture
+            .other_process_trust()
+            .forget_identity(
+                &driver.fixture.live_mesh(),
+                &driver.fixture.requester.identity,
+                false,
+            )
+            .unwrap();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        assert!(driver.calls().is_empty());
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(
+            driver.calls(),
+            [Call::Remove(first.key.box_name().as_str().to_string())]
+        );
+        assert_eq!(indexed(), [second.box_name().as_str()]);
+        assert!(work_dir.exists());
+
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+
+        assert_eq!(
+            driver.calls(),
+            [Call::Remove(second.box_name().as_str().to_string())]
+        );
+        assert!(indexed().is_empty());
+        assert!(work_dir.exists());
+        scheduler.tick(WORK_NOW + 3).await.unwrap();
+
+        assert!(driver.calls().is_empty());
+        assert!(!work_dir.exists());
+        assert_eq!(
+            runs_bridge::group_limit_in(&driver.runs().await, &identity),
+            None
+        );
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_trust_file_another_process_broke_ends_no_work_nor_does_a_grant_that_skips_the_profile()
+     {
+        let driver = Driver::new("scheduler-trust-broken").await;
+        driver.seed(vec![driver.accepted("t1", UNGRANTED_PROFILE)]);
+        driver.save_input("t1", Vec::new());
+        let mut scheduler = driver.scheduler();
+        driver.fixture.settle_trust_file();
+        scheduler.tick(WORK_NOW).await.unwrap();
+        fs::write(driver.fixture.trust.path(), "version: [").unwrap();
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Accepted { .. }
+        ));
+        assert!(driver.input("t1").is_some());
+        assert!(driver.sender.sent.lock().unwrap().is_empty());
+        assert!(
+            driver
+                .fixture
+                .trust
+                .work_grant(&driver.fixture.requester.identity)
+                .is_some()
+        );
     }
 
     #[cfg(unix)]
