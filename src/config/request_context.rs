@@ -10994,6 +10994,7 @@ mod steer_delivery_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn with_no_human_a_request_carrying_a_steer_declares_no_user_tool() {
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let mut session = SteeringSession::start("rc-steer-headless").await;
@@ -11031,7 +11032,9 @@ mod steer_delivery_tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn with_a_human_present_a_request_carrying_a_steer_keeps_the_user_tools() {
+        let _acp_off = crate::testing::AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
         let mut session = SteeringSession::start("rc-steer-human").await;
         session
@@ -11058,6 +11061,7 @@ mod steer_delivery_tests {
     /// A steer that reaches the model mid-turn, beside a tool result, withdraws the
     /// `user__*` tools from every later request of that turn.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn with_no_human_a_steer_handed_mid_turn_withdraws_the_user_tools_from_later_rounds() {
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let mut session = SteeringSession::start("rc-steer-headless-turn").await;
@@ -11115,6 +11119,7 @@ mod steer_delivery_tests {
     /// With no human present, a steer the model was handed and left stays filed for the
     /// owner, unanswered, across a restart, until it expires.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn with_no_human_a_steer_the_model_leaves_stays_filed_for_the_owner_across_a_restart() {
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let mut session = SteeringSession::start("rc-steer-headless-left").await;

@@ -363,6 +363,7 @@ mod tests {
         /// With no human present, a `user__*` call made while a steer is open is refused
         /// at dispatch before its handler runs; with no steer open it is handled.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::serial]
         async fn with_no_human_a_user_tool_call_while_a_steer_is_open_is_refused() {
             let _headless = AtomicFlagGuard::set(&HEADLESS, true);
             let app = create_test_ctx().app;
@@ -389,7 +390,9 @@ mod tests {
         }
 
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::serial]
         async fn with_a_human_present_a_user_tool_call_while_a_steer_is_open_is_asked() {
+            let _acp_off = AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
             let _headless = AtomicFlagGuard::set(&HEADLESS, false);
             let app = create_test_ctx().app;
             let slot = Arc::clone(&app.mesh);

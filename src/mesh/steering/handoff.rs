@@ -662,7 +662,9 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn load_with_a_human_present_renders_the_owner_text() {
+        let _acp_off = crate::testing::AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
         let record = proposing(proposal("go on"));
         let slot = MeshSlot::default();
@@ -676,6 +678,7 @@ mod tests {
     }
 
     #[test]
+    #[serial_test::serial]
     fn load_in_a_headless_run_tells_the_model_no_human_is_there() {
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let record = proposing(proposal("go on"));

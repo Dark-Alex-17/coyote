@@ -273,6 +273,7 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
     async fn in_a_headless_run_only_the_owner_s_autonomous_session_takes_a_steer_turn() {
         let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-headless").await;
