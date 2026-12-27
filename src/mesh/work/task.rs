@@ -2,7 +2,7 @@
 //! terminal reply (spec section 7). `TaskRecord::apply` is the only way a state changes.
 
 use super::constants::WORK_RETRY_AFTER_CAPACITY;
-use super::fields::{FailureReason, FieldsRefusal, SessionFlag};
+use super::fields::{FailureReason, FieldsRefusal, SessionFlag, is_expired};
 use super::grant::UsdAmount;
 use crate::mesh::hex_lower;
 use crate::mesh::limits::{PeerRefusal, RefusalReason, RefusalWindow};
@@ -127,8 +127,8 @@ impl TaskRecord {
     }
 
     /// Moves the task to the state `event` leads to, or refuses an event its state does
-    /// not take and leaves the record as it was. Entering `Terminal` hands out the one
-    /// `TerminalReply` the task will ever have.
+    /// not take and leaves the record as it was. Entering `Terminal` makes the one
+    /// `TerminalReply` the task will ever have owed, for `pending_reply` to hand out.
     pub(crate) fn apply(&mut self, event: TaskEvent) -> Result<Transition, IllegalTransition> {
         use TaskEvent as E;
         use TaskState as S;
@@ -147,8 +147,8 @@ impl TaskRecord {
                     position,
                 }
             }
-            (S::Admitted {} | S::Accepted { .. }, E::Cancel { .. }) => S::Terminal {
-                reply: FailureReason::Cancelled.into(),
+            (S::Admitted {} | S::Accepted { .. }, E::Cancel { reason, .. }) => S::Terminal {
+                reply: reason.into(),
                 sent: false,
             },
             (
@@ -164,9 +164,18 @@ impl TaskRecord {
                 run_started = Some(started_at);
                 S::Running { run_id, started_at }
             }
-            (&S::Submitted { run_id } | &S::Running { run_id, .. }, E::Cancel { deadline }) => {
-                S::Cancelling { run_id, deadline }
-            }
+            (
+                &S::Submitted { run_id } | &S::Running { run_id, .. },
+                E::Cancel { deadline, reason },
+            ) => S::Cancelling {
+                run_id,
+                deadline,
+                reason,
+            },
+            (S::Submitted { .. } | S::Running { .. }, E::Requeue) => S::Accepted {
+                session: self.session.unwrap_or(SessionFlag::Resumed),
+                position: None,
+            },
             (S::Terminal { reply, sent: false }, E::MarkSent) => S::Terminal {
                 reply: reply.clone(),
                 sent: true,
@@ -179,17 +188,65 @@ impl TaskRecord {
                 });
             }
         };
-        let entered_terminal = !matches!(self.state, S::Terminal { .. });
-        let reply = match &to {
-            S::Terminal { reply, .. } if entered_terminal => {
-                Some(TerminalReply::new(&self.id, reply.clone()))
-            }
-            _ => None,
-        };
         let from = std::mem::replace(&mut self.state, to.clone());
         self.session = session;
         self.started_at = run_started;
-        Ok(Transition { from, to, reply })
+        Ok(Transition { from, to })
+    }
+}
+
+/// How a task's run looks to a worker that has just restarted.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RunObserved {
+    /// Queued, waiting or running in the runs queue.
+    Alive,
+    Finished,
+    /// Killed on purpose, from the runs queue or by a worker.
+    Killed,
+    /// Gone from the runs queue, or the run of that id is another task's.
+    Missing,
+}
+
+/// What restart reconcile does with a task: leave it to the ticks that follow, settle it
+/// from the outcome its run left as a finished run is settled, or apply an event.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum Reconciled {
+    Observe,
+    Settle,
+    Apply(TaskEvent),
+}
+
+/// Decides a task left in flight by a previous worker process. A run that is still alive
+/// is watched as before. A run that ended with an outcome gets `Settle`: the settle path
+/// reads the outcome and applies the stop-wins rule, so a task that was stopping ends with
+/// its stop's reason and keeps the outcome's usage. One that ended without an outcome ends
+/// the task with its stop's reason, or runs it again when its profile is `restartable` and
+/// it has not expired, or else ends it interrupted.
+pub(crate) fn reconcile(
+    record: &TaskRecord,
+    run: RunObserved,
+    outcome_present: bool,
+    restartable: bool,
+    now: u64,
+) -> Reconciled {
+    use RunObserved as R;
+    let stopped = match record.state() {
+        TaskState::Submitted { .. } | TaskState::Running { .. } => None,
+        TaskState::Cancelling { reason, .. } => Some(*reason),
+        _ => return Reconciled::Observe,
+    };
+    let finish = |reason: FailureReason| Reconciled::Apply(TaskEvent::Finish(reason.into()));
+    match (run, stopped) {
+        (R::Alive, _) => Reconciled::Observe,
+        (R::Finished | R::Missing, _) if outcome_present => Reconciled::Settle,
+        (_, Some(reason)) => finish(reason),
+        (R::Killed, None) => finish(FailureReason::Cancelled),
+        (R::Finished | R::Missing, None)
+            if restartable && !is_expired(record.expires_at_secs, now) =>
+        {
+            Reconciled::Apply(TaskEvent::Requeue)
+        }
+        (R::Finished | R::Missing, None) => finish(FailureReason::Interrupted),
     }
 }
 
@@ -225,6 +282,14 @@ pub(crate) enum TaskState {
     Cancelling {
         run_id: u64,
         deadline: u64,
+        /// What the task ends with once its run stops. A file written before this field
+        /// existed, and a plain cancel, carry none and read as `cancelled`.
+        #[serde(
+            default = "cancelled_reason",
+            skip_serializing_if = "is_cancelled_reason",
+            with = "failure_reason"
+        )]
+        reason: FailureReason,
     },
     /// `sent` is persisted false before the reply goes out and true after, so a restart
     /// resends an unsent reply under the same id.
@@ -277,7 +342,10 @@ pub(crate) enum TaskEvent {
     },
     Cancel {
         deadline: u64,
+        reason: FailureReason,
     },
+    /// The run died with no outcome after a restart; the task waits for a run again.
+    Requeue,
     Finish(TerminalOutcome),
     MarkSent,
     Tombstone {
@@ -292,6 +360,7 @@ impl TaskEvent {
             Self::Submit { .. } => "submit",
             Self::Start { .. } => "start",
             Self::Cancel { .. } => "cancel",
+            Self::Requeue => "requeue",
             Self::Finish(_) => "finish",
             Self::MarkSent => "mark_sent",
             Self::Tombstone { .. } => "tombstone",
@@ -299,24 +368,11 @@ impl TaskEvent {
     }
 }
 
-/// What `TaskRecord::apply` changed. `reply` is `Some` exactly when the task entered
-/// `Terminal` from another state.
+/// What `TaskRecord::apply` changed.
 #[derive(Debug)]
 pub(crate) struct Transition {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no observer reads the state a task left yet")
-    )]
     pub from: TaskState,
     pub to: TaskState,
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "no observer sends the terminal reply it is handed yet"
-        )
-    )]
-    pub reply: Option<TerminalReply>,
 }
 
 impl Transition {
@@ -326,7 +382,6 @@ impl Transition {
         Self {
             from: TaskState::Admitted {},
             to: TaskState::Admitted {},
-            reply: None,
         }
     }
 }
@@ -357,6 +412,8 @@ pub(crate) enum WorkEvent {
     /// `TaskRecord::admit`, not `apply`, puts a task here.
     Admitted,
     Accepted,
+    /// Back to `Accepted` from a run that died with no outcome.
+    Requeued,
     Submitted,
     Started,
     CancelRequested,
@@ -366,11 +423,19 @@ pub(crate) enum WorkEvent {
 }
 
 impl From<&Transition> for WorkEvent {
-    /// Read from the state entered alone: each state but `Terminal` has one way in, and
-    /// `sent` tells `Terminal`'s two apart.
+    /// Read from the state entered: `Accepted` is entered from `Admitted` or, on a
+    /// requeue, from a run state, and `sent` tells `Terminal`'s two ways in apart.
     fn from(transition: &Transition) -> Self {
         match &transition.to {
             TaskState::Admitted {} => Self::Admitted,
+            TaskState::Accepted { .. }
+                if matches!(
+                    transition.from,
+                    TaskState::Submitted { .. } | TaskState::Running { .. }
+                ) =>
+            {
+                Self::Requeued
+            }
             TaskState::Accepted { .. } => Self::Accepted,
             TaskState::Submitted { .. } => Self::Submitted,
             TaskState::Running { .. } => Self::Started,
@@ -563,6 +628,14 @@ mod failure_reason {
     }
 }
 
+fn cancelled_reason() -> FailureReason {
+    FailureReason::Cancelled
+}
+
+fn is_cancelled_reason(reason: &FailureReason) -> bool {
+    *reason == FailureReason::Cancelled
+}
+
 mod refusal_reason {
     use super::*;
     use serde::Serializer;
@@ -678,6 +751,7 @@ mod tests {
             TaskState::Cancelling {
                 run_id: 7,
                 deadline: 130,
+                reason: FailureReason::RunTimeout,
             },
             TaskState::Terminal {
                 reply: answered(),
@@ -699,10 +773,14 @@ mod tests {
             },
             TaskEvent::Submit { run_id: 9 },
             TaskEvent::Start { started_at: 200 },
-            TaskEvent::Cancel { deadline: 230 },
+            TaskEvent::Cancel {
+                deadline: 230,
+                reason: FailureReason::Cancelled,
+            },
             TaskEvent::Finish(answered()),
             TaskEvent::MarkSent,
             TaskEvent::Tombstone { until: 1_000 },
+            TaskEvent::Requeue,
         ]
     }
 
@@ -766,6 +844,7 @@ mod tests {
                 TaskState::Cancelling {
                     run_id: 7,
                     deadline: 230,
+                    reason: FailureReason::Cancelled,
                 },
                 WorkEvent::CancelRequested,
             ),
@@ -776,11 +855,21 @@ mod tests {
                 WorkEvent::Finished(Disposition::Answered),
             ),
             (
+                2,
+                7,
+                TaskState::Accepted {
+                    session: SessionFlag::Resumed,
+                    position: None,
+                },
+                WorkEvent::Requeued,
+            ),
+            (
                 3,
                 3,
                 TaskState::Cancelling {
                     run_id: 7,
                     deadline: 230,
+                    reason: FailureReason::Cancelled,
                 },
                 WorkEvent::CancelRequested,
             ),
@@ -789,6 +878,15 @@ mod tests {
                 4,
                 finished(answered()),
                 WorkEvent::Finished(Disposition::Answered),
+            ),
+            (
+                3,
+                7,
+                TaskState::Accepted {
+                    session: SessionFlag::Resumed,
+                    position: None,
+                },
+                WorkEvent::Requeued,
             ),
             (
                 4,
@@ -840,17 +938,15 @@ mod tests {
     }
 
     #[test]
-    fn a_reply_is_handed_out_only_on_entering_terminal() {
+    fn a_reply_is_owed_from_entering_terminal_until_it_is_sent() {
         let (states, events) = (states(), events());
         for (s, e, to, _) in legal() {
-            let transition = in_state(states[s].clone())
-                .apply(events[e].clone())
-                .unwrap();
-            let entered = matches!(to, TaskState::Terminal { .. })
-                && !matches!(states[s], TaskState::Terminal { .. });
+            let mut after = in_state(states[s].clone());
+            after.apply(events[e].clone()).unwrap();
+            let owed = matches!(to, TaskState::Terminal { sent: false, .. });
             assert_eq!(
-                transition.reply.is_some(),
-                entered,
+                after.pending_reply().is_some(),
+                owed,
                 "{:?} + {:?}",
                 states[s],
                 events[e]
@@ -863,6 +959,7 @@ mod tests {
         let mut task = in_state(TaskState::Cancelling {
             run_id: 7,
             deadline: 130,
+            reason: FailureReason::Cancelled,
         });
         let transition = task.apply(TaskEvent::Finish(answered())).unwrap();
         assert_eq!(
@@ -886,7 +983,11 @@ mod tests {
             TaskEvent::MarkSent,
             TaskEvent::Tombstone { until: 99 },
         ] {
-            replies.extend(task.apply(event).unwrap().reply);
+            let owed = task.pending_reply().is_some();
+            task.apply(event).unwrap();
+            if !owed {
+                replies.extend(task.pending_reply());
+            }
         }
         assert_eq!(task.state(), &TaskState::Tombstone { until: 99 });
         let [reply] = replies.as_slice() else {
@@ -1250,7 +1351,10 @@ mod tests {
             },
             TaskEvent::Submit { run_id: 3 },
             TaskEvent::Start { started_at: 10 },
-            TaskEvent::Cancel { deadline: 40 },
+            TaskEvent::Cancel {
+                deadline: 40,
+                reason: FailureReason::Cancelled,
+            },
         ] {
             task.apply(event).unwrap();
         }
@@ -1276,5 +1380,292 @@ mod tests {
         assert_eq!(read.session(), None);
         assert_eq!(read.started_at(), None);
         assert!(read.is_open());
+    }
+
+    #[test]
+    fn a_cancel_carries_its_reason_into_cancelling_or_straight_into_the_failure() {
+        let cancel = TaskEvent::Cancel {
+            deadline: 40,
+            reason: FailureReason::RunTimeout,
+        };
+        let mut queued = in_state(TaskState::Admitted {});
+        queued.apply(cancel.clone()).unwrap();
+        assert_eq!(
+            queued.state(),
+            &TaskState::Terminal {
+                reply: FailureReason::RunTimeout.into(),
+                sent: false,
+            }
+        );
+        let mut running = in_state(TaskState::Running {
+            run_id: 7,
+            started_at: 10,
+        });
+        running.apply(cancel).unwrap();
+        assert_eq!(
+            running.state(),
+            &TaskState::Cancelling {
+                run_id: 7,
+                deadline: 40,
+                reason: FailureReason::RunTimeout,
+            }
+        );
+    }
+
+    #[test]
+    fn a_plain_cancel_is_written_as_before_and_a_cancelling_without_a_reason_reads_cancelled() {
+        let plain = in_state(TaskState::Cancelling {
+            run_id: 7,
+            deadline: 40,
+            reason: FailureReason::Cancelled,
+        });
+        let value = serde_json::to_value(&plain).unwrap();
+        assert_eq!(
+            value["state"],
+            json!({"kind": "cancelling", "run_id": 7, "deadline": 40})
+        );
+        assert_eq!(serde_json::from_value::<TaskRecord>(value).unwrap(), plain);
+
+        let timed_out = in_state(TaskState::Cancelling {
+            run_id: 7,
+            deadline: 40,
+            reason: FailureReason::RunTimeout,
+        });
+        let value = serde_json::to_value(&timed_out).unwrap();
+        assert_eq!(value["state"]["reason"], json!("run_timeout"));
+        assert_eq!(
+            serde_json::from_value::<TaskRecord>(value).unwrap(),
+            timed_out
+        );
+
+        let err = rejected(|v| {
+            v["state"] =
+                json!({"kind": "cancelling", "run_id": 7, "deadline": 40, "reason": "late"})
+        });
+        assert!(err.contains("unknown failure reason `late`"), "{err}");
+    }
+
+    #[test]
+    fn a_requeue_keeps_the_session_and_the_start_and_is_told_as_requeued() {
+        let mut task = record();
+        for event in [
+            TaskEvent::Accept {
+                session: SessionFlag::Fresh,
+                position: Some(1),
+            },
+            TaskEvent::Submit { run_id: 3 },
+            TaskEvent::Start { started_at: 10 },
+        ] {
+            task.apply(event).unwrap();
+        }
+        let transition = task.apply(TaskEvent::Requeue).unwrap();
+        assert_eq!(WorkEvent::from(&transition), WorkEvent::Requeued);
+        assert_eq!(
+            task.state(),
+            &TaskState::Accepted {
+                session: SessionFlag::Fresh,
+                position: None,
+            }
+        );
+        assert_eq!(task.session(), Some(SessionFlag::Fresh));
+        assert_eq!(task.started_at(), Some(10));
+    }
+
+    const EXPIRES_AT: u64 = 1_700_003_600;
+
+    /// The run states reconcile decides for, by name.
+    fn run_states() -> Vec<(&'static str, TaskState)> {
+        let cancelling = |reason| TaskState::Cancelling {
+            run_id: 7,
+            deadline: 130,
+            reason,
+        };
+        vec![
+            ("submitted", TaskState::Submitted { run_id: 7 }),
+            (
+                "running",
+                TaskState::Running {
+                    run_id: 7,
+                    started_at: 100,
+                },
+            ),
+            ("cancelled", cancelling(FailureReason::Cancelled)),
+            ("timed_out", cancelling(FailureReason::RunTimeout)),
+        ]
+    }
+
+    const OBSERVED: [RunObserved; 4] = [
+        RunObserved::Alive,
+        RunObserved::Finished,
+        RunObserved::Killed,
+        RunObserved::Missing,
+    ];
+
+    /// `record()` in `state`, expiring at `EXPIRES_AT` or never.
+    fn reconciled(
+        state: &TaskState,
+        run: RunObserved,
+        outcome: bool,
+        restartable: bool,
+        expiring: bool,
+    ) -> (TaskRecord, Reconciled) {
+        let task = TaskRecord {
+            expires_at_secs: expiring.then_some(EXPIRES_AT),
+            ..in_state(state.clone())
+        };
+        let decided = reconcile(&task, run, outcome, restartable, EXPIRES_AT + 1);
+        (task, decided)
+    }
+
+    fn failed_with(reason: FailureReason) -> Reconciled {
+        Reconciled::Apply(TaskEvent::Finish(reason.into()))
+    }
+
+    #[test]
+    fn reconcile_decides_every_run_state_by_the_table() {
+        use RunObserved::{Alive, Finished, Killed, Missing};
+        type Row = (
+            &'static [&'static str],
+            &'static [RunObserved],
+            Option<bool>,
+            Option<bool>,
+            Option<bool>,
+            Reconciled,
+        );
+        const RUN: &[&str] = &["submitted", "running"];
+        const ALL: &[&str] = &["submitted", "running", "cancelled", "timed_out"];
+        const ENDED: &[RunObserved] = &[Finished, Missing];
+        // (states, runs, outcome, restartable, expiring, decision); the first row that
+        // matches decides, and `None` matches either value.
+        let rows: Vec<Row> = vec![
+            (ALL, &[Alive], None, None, None, Reconciled::Observe),
+            (ALL, ENDED, Some(true), None, None, Reconciled::Settle),
+            (
+                &["cancelled"],
+                &[Finished, Killed, Missing],
+                None,
+                None,
+                None,
+                failed_with(FailureReason::Cancelled),
+            ),
+            (
+                &["timed_out"],
+                &[Finished, Killed, Missing],
+                None,
+                None,
+                None,
+                failed_with(FailureReason::RunTimeout),
+            ),
+            (
+                RUN,
+                &[Killed],
+                None,
+                None,
+                None,
+                failed_with(FailureReason::Cancelled),
+            ),
+            (
+                RUN,
+                ENDED,
+                Some(false),
+                Some(true),
+                Some(false),
+                Reconciled::Apply(TaskEvent::Requeue),
+            ),
+            (
+                RUN,
+                ENDED,
+                Some(false),
+                None,
+                None,
+                failed_with(FailureReason::Interrupted),
+            ),
+        ];
+        let fits = |want: Option<bool>, got: bool| want.is_none_or(|want| want == got);
+        for (name, state) in run_states() {
+            for run in OBSERVED {
+                for (outcome, restartable, expiring) in flags() {
+                    let (_, decided) = reconciled(&state, run, outcome, restartable, expiring);
+                    let case = format!(
+                        "{name} {run:?} outcome={outcome} restartable={restartable} expiring={expiring}"
+                    );
+                    let row = rows
+                        .iter()
+                        .find(|(states, runs, o, r, e, _)| {
+                            states.contains(&name)
+                                && runs.contains(&run)
+                                && fits(*o, outcome)
+                                && fits(*r, restartable)
+                                && fits(*e, expiring)
+                        })
+                        .unwrap_or_else(|| panic!("no row for {case}"));
+                    assert_eq!(decided, row.5, "{case}");
+                }
+            }
+        }
+    }
+
+    fn flags() -> Vec<(bool, bool, bool)> {
+        let both = [false, true];
+        both.iter()
+            .flat_map(|&o| both.iter().flat_map(move |&r| both.map(|e| (o, r, e))))
+            .collect()
+    }
+
+    #[test]
+    fn a_restartable_task_is_requeued_at_its_expiry_second_and_ends_after_it() {
+        let task = TaskRecord {
+            expires_at_secs: Some(EXPIRES_AT),
+            ..in_state(TaskState::Submitted { run_id: 7 })
+        };
+        for run in [RunObserved::Finished, RunObserved::Missing] {
+            assert_eq!(
+                reconcile(&task, run, false, true, EXPIRES_AT),
+                Reconciled::Apply(TaskEvent::Requeue)
+            );
+            assert_eq!(
+                reconcile(&task, run, false, true, EXPIRES_AT + 1),
+                failed_with(FailureReason::Interrupted)
+            );
+        }
+    }
+
+    #[test]
+    fn reconcile_leaves_every_state_without_a_run_to_the_ticks_that_follow() {
+        for state in states() {
+            if run_of_state(&state) {
+                continue;
+            }
+            for run in OBSERVED {
+                for (outcome, restartable, expiring) in flags() {
+                    let (_, decided) = reconciled(&state, run, outcome, restartable, expiring);
+                    assert_eq!(decided, Reconciled::Observe, "{state:?} {run:?}");
+                }
+            }
+        }
+    }
+
+    fn run_of_state(state: &TaskState) -> bool {
+        matches!(
+            state,
+            TaskState::Submitted { .. } | TaskState::Running { .. } | TaskState::Cancelling { .. }
+        )
+    }
+
+    #[test]
+    fn every_event_reconcile_applies_is_one_the_task_takes() {
+        let mut states = states();
+        states.extend(run_states().into_iter().map(|(_, state)| state));
+        for state in states {
+            for run in OBSERVED {
+                for (outcome, restartable, expiring) in flags() {
+                    let (task, decided) = reconciled(&state, run, outcome, restartable, expiring);
+                    if let Reconciled::Apply(event) = decided {
+                        let taken = task.clone().apply(event.clone());
+                        assert!(taken.is_ok(), "{state:?} + {event:?}: {taken:?}");
+                    }
+                }
+            }
+        }
     }
 }

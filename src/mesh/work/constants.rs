@@ -45,7 +45,7 @@ mod tests {
     use super::*;
     use crate::mesh::limits::RefusalReason;
     use crate::mesh::message::PEER_ID_MAX_CHARS;
-    use crate::mesh::work::fields::SessionFlag;
+    use crate::mesh::work::fields::{FailureReason, SessionFlag};
     use crate::mesh::work::grant::UsdAmount;
     use crate::mesh::work::queue::WORK_QUEUE_MAX_BYTES;
     use crate::mesh::work::task::{TaskEvent, TaskRecord, TaskUsage, TerminalOutcome};
@@ -97,7 +97,10 @@ mod tests {
             TaskEvent::Start {
                 started_at: u64::MAX,
             },
-            TaskEvent::Cancel { deadline: u64::MAX },
+            TaskEvent::Cancel {
+                deadline: u64::MAX,
+                reason: FailureReason::Undecodable,
+            },
         ] {
             running.apply(event).unwrap();
             widest = widest.max(queue_file_bytes(&running));
