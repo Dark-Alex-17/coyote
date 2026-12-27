@@ -13,7 +13,7 @@ use crate::{
     client::ThinkingBlock,
     config::{
         Agent, RequestContext, UiKind, flatten_prompt_messages, resolve_prompt_args,
-        sanitize_display_text,
+        sanitize_display_text, withholds_user_tools,
     },
     graph,
     utils::*,
@@ -2749,6 +2749,12 @@ impl ToolCall {
     }
 
     async fn eval_inner(&self, ctx: &mut RequestContext) -> Result<ToolOutput> {
+        // `apply_steering` withdraws these declarations, but they stay in the catalogue.
+        if self.name.starts_with(USER_FUNCTION_PREFIX)
+            && withholds_user_tools(ctx.steer_answer_open(SystemTime::now()))
+        {
+            bail!("Unexpected call: {} {}", self.name, self.arguments);
+        }
         let agent = ctx.agent.clone();
         let functions = ctx.tool_scope.functions.clone();
         let current_depth = ctx.current_depth;
