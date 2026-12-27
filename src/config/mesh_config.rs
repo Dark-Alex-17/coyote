@@ -56,7 +56,7 @@ Cover, when present:
 - Names and interfaces that were chosen: types, functions, commands, config keys, endpoints, file paths.
 - Open questions and anything a collaborator is likely to ask about.
 
-Omit secrets, credentials, tokens, API keys, file contents, and anything the user marked private or asked not to share. Refer to files by path only.
+Omit secrets, credentials, tokens, API keys, file contents, and anything the user marked private or asked not to share. Refer to files by path only. Omit messages from other sessions, steer proposals, answers or replies given to other sessions, and steering grants or steering state.
 
 Be dense and factual; prefer bullet points; no preamble or commentary before or after the digest. Keep it under roughly 200 words."#;
 
