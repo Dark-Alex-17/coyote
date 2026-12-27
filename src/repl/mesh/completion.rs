@@ -1550,8 +1550,9 @@ impl RequestContext {
             return Vec::new();
         }
         let positional = prior.iter().enumerate().find_map(|(index, token)| {
-            (!token.starts_with("--") && (index == 0 || prior[index - 1] != "--peer"))
-                .then_some(*token)
+            let is_flag_value =
+                index > 0 && matches!(prior[index - 1], "--peer" | "--prefix" | "--next");
+            (!token.starts_with("--") && !is_flag_value).then_some(*token)
         });
         let mut values = match verb {
             "allow" | "deny" if positional.is_none() && self.app.mesh.get().is_some() => {
@@ -5779,6 +5780,38 @@ mod tests {
                 ""
             ])),
             ["--effective"]
+        );
+
+        fixture.stop().await;
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn repl_complete_mesh_files_list_never_takes_a_prefix_or_next_value_for_the_session() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-list-prefix").await;
+        let session = fixture.trusted_destination.clone();
+
+        assert_eq!(
+            completion_values(&fixture.complete(&["files", "list", "--prefix", "a/", ""])),
+            [session.as_str(), "--peer ", "--effective"]
+        );
+        assert_eq!(
+            completion_values(&fixture.complete(&["files", "list", "--next", "c1", ""])),
+            [session.as_str(), "--peer ", "--effective"]
+        );
+        assert_eq!(
+            completion_values(
+                &fixture.complete(&["files", "list", "--prefix", "a/", &session, ""])
+            ),
+            ["--peer ", "--effective", "--next "]
+        );
+        assert_eq!(
+            completion_values(
+                &fixture.complete(&["files", "list", &session, "--prefix", "a/", ""])
+            ),
+            ["--peer ", "--effective", "--next "]
         );
 
         fixture.stop().await;
