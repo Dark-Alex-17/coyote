@@ -502,6 +502,14 @@ impl Input {
         }
     }
 
+    /// Withdraws every declaration whose name starts with `prefix` from this input's
+    /// requests from here on.
+    pub(crate) fn withdraw_declared_with_prefix(&mut self, prefix: &str) {
+        if let Some(functions) = self.functions.as_mut() {
+            functions.retain(|f| !f.name.starts_with(prefix));
+        }
+    }
+
     pub fn set_cached_prefix(&mut self, text: impl Into<String>) {
         // An empty cached block is rejected by Anthropic, so blank means none.
         let text = strip_image_slots(&text.into());
@@ -3135,6 +3143,28 @@ mod tests {
 
         let mut bare = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
         bare.set_declared(declaration("answer"), true);
+        assert!(bare.functions.is_none());
+    }
+
+    #[test]
+    fn withdraw_declared_with_prefix_removes_only_the_matching_declarations() {
+        let ctx = create_test_ctx();
+        let functions = Some(vec![
+            declaration("user__ask"),
+            declaration("fs_read"),
+            declaration("user__confirm"),
+        ]);
+        let mut input =
+            Input::attached_with_role(&ctx, "hi", Role::new("r", ""), functions).unwrap();
+
+        input.withdraw_declared_with_prefix("user__");
+
+        assert_eq!(
+            input.declared_function_names(),
+            HashSet::from(["fs_read".to_string()])
+        );
+        let mut bare = Input::attached_with_role(&ctx, "hi", Role::new("r", ""), None).unwrap();
+        bare.withdraw_declared_with_prefix("user__");
         assert!(bare.functions.is_none());
     }
 

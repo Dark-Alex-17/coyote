@@ -96,6 +96,7 @@ pub use self::mesh_snapshot::{publish_mesh_snapshot, refresh_mesh_snapshot};
 pub(crate) use self::request_context::McpToolDetail;
 pub(crate) use self::request_context::Wake;
 pub(crate) use self::request_context::asset_table;
+pub(crate) use self::request_context::withholds_user_tools;
 #[allow(unused_imports)]
 pub use self::request_context::{
     ForkedSession, PendingFork, RenderMode, RequestContext, child_sessions_enabled,

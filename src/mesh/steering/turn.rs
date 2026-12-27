@@ -273,6 +273,48 @@ mod tests {
 
     #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn in_a_headless_run_only_the_owner_s_autonomous_session_takes_a_steer_turn() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
+        let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-headless").await;
+        heard_by(&node, &sender);
+        let now = SystemTime::now();
+        let store = slot.inbound_store().unwrap();
+        store.upsert(steer_record(&sender, "s1", now), now).unwrap();
+        let mut ctx = capable_ctx!(slot);
+
+        assert!(!ctx.autonomous_turns().0);
+        assert!(!steer_turn_ready(&ctx, now));
+        assert!(begin_steer_turn(&ctx, now).is_none());
+
+        ctx.update_session_steering(|s| s.autonomous = Some(true))
+            .unwrap();
+        ctx.current_depth = 1;
+        ctx.self_agent_id = Some("envoy-1".to_string());
+        assert!(!steer_turn_ready(&ctx, now), "a run for a peer");
+        assert!(begin_steer_turn(&ctx, now).is_none());
+        assert!(!claimed(&slot, "s1"));
+
+        ctx.current_depth = 0;
+        ctx.self_agent_id = None;
+        let turn = begin_steer_turn(&ctx, now).unwrap();
+        assert!(claimed(&slot, "s1"));
+        assert!(
+            turn.opening.contains("No human is available right now"),
+            "{}",
+            turn.opening
+        );
+        assert_eq!(
+            steer_opening_header(&turn.opening).as_deref(),
+            Some(turn.header.as_str())
+        );
+
+        assert!(slot.stop().await.unwrap());
+        relay_handle.abort();
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unproven_or_withheld_session_takes_no_steer_turn() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-unproven").await;
         let now = SystemTime::now();

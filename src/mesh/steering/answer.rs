@@ -133,6 +133,7 @@ mod tests {
         use crate::config::{Agent, AgentConfig, RoleLike, WorkingMode, create_test_ctx};
         use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
+        use crate::function::user_interaction::USER_FUNCTION_PREFIX;
         use crate::hooks::HookEvent;
         use crate::mesh::Rfc3339;
         use crate::mesh::events::{RecordingHookSink, env_value};
@@ -146,9 +147,11 @@ mod tests {
             PeerStub, RecordingIdleSink, StartedRuntime, snapshot_fixture, started_runtime_on_with,
         };
         use crate::mesh::trust::TrustOptions;
+        use crate::prompt::{PromptAnswer, ScriptedPrompter};
         use crate::repl::mesh::run_captured;
+        use crate::testing::AtomicFlagGuard;
         use crate::turn::SilentSink;
-        use crate::utils::create_abort_signal;
+        use crate::utils::{HEADLESS, create_abort_signal};
         use rns_transport::iface::tcp_server::TcpServer;
         use std::sync::Arc;
         use std::time::Duration;
@@ -346,6 +349,67 @@ mod tests {
             assert!(stub.seen().is_empty());
             assert!(store.get("s1").unwrap().is_some());
             assert!(steers_answered(&hooks).is_empty());
+            stop(&slot, stub, started).await;
+        }
+
+        fn confirm_call() -> ToolCall {
+            ToolCall::new(
+                format!("{USER_FUNCTION_PREFIX}confirm"),
+                json!({"question": "go ahead?"}),
+                None,
+            )
+        }
+
+        /// With no human present, a `user__*` call made while a steer is open is refused
+        /// at dispatch before its handler runs; with no steer open it is handled.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::serial]
+        async fn with_no_human_a_user_tool_call_while_a_steer_is_open_is_refused() {
+            let _headless = AtomicFlagGuard::set(&HEADLESS, true);
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-user-tool-headless").await;
+            let mut ctx = steering_ctx!(&app);
+            ctx.tool_scope.functions.append_user_interaction_functions();
+            let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]));
+            ctx.prompter = prompter.clone();
+
+            confirm_call().eval(&mut ctx).await.unwrap();
+            assert_eq!(prompter.requests().len(), 1);
+
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            assert!(ctx.steer_answer_open(SystemTime::now()));
+            let err = confirm_call().eval(&mut ctx).await.unwrap_err();
+
+            assert!(format!("{err:#}").contains("Unexpected call"), "{err:#}");
+            assert_eq!(prompter.requests().len(), 1, "the handler was not reached");
+            assert!(store.get("s1").unwrap().is_some());
+            stop(&slot, stub, started).await;
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[serial_test::serial]
+        async fn with_a_human_present_a_user_tool_call_while_a_steer_is_open_is_asked() {
+            let _acp_off = AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
+            let _headless = AtomicFlagGuard::set(&HEADLESS, false);
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-user-tool-human").await;
+            let mut ctx = steering_ctx!(&app);
+            ctx.tool_scope.functions.append_user_interaction_functions();
+            let prompter = Arc::new(ScriptedPrompter::new(vec![PromptAnswer::Confirmed(true)]));
+            ctx.prompter = prompter.clone();
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+            assert!(ctx.steer_answer_open(SystemTime::now()));
+
+            let answered = confirm_call().eval(&mut ctx).await.unwrap();
+
+            assert_eq!(answered, json!({"answer": "yes"}));
+            assert_eq!(prompter.requests().len(), 1);
             stop(&slot, stub, started).await;
         }
 

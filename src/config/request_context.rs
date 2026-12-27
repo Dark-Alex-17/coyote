@@ -554,6 +554,13 @@ fn default_prompter(memory: &Arc<PromptMemory>) -> Arc<dyn Prompter> {
     }
 }
 
+/// Whether a request whose turn has an open steer (`steer_open`) withholds the
+/// `user__*` tools: with no human to ask, the model settles the steer itself or leaves
+/// it filed. The declaration and the dispatch gate both read this.
+pub(crate) fn withholds_user_tools(steer_open: bool) -> bool {
+    steer_open && !human_present()
+}
+
 fn ensure_reasoning_effort_supported(agent: &Agent) -> Result<()> {
     if let Some(ref effort) = agent.reasoning_effort() {
         let levels = agent.model().reasoning_levels();
@@ -2387,13 +2394,16 @@ impl RequestContext {
     /// Declares the steer answer tool on `input` while an eligible steer is open, handed
     /// or not, and withdraws it otherwise. At the start of a turn the unhanded steers
     /// not already on `input` go in its handoff; later rounds get theirs in the tool
-    /// results.
+    /// results. With no human to ask, an open steer also withdraws the `user__*` tools.
     pub(crate) fn apply_steering(&self, input: &mut Input) {
         let now = SystemTime::now();
         let epoch = self.app.mesh.steer_epoch();
         let deliverable = self.deliverable_steers(now);
         let open = !deliverable.is_empty();
         input.set_declared(answer::declaration(), open);
+        if withholds_user_tools(open) {
+            input.withdraw_declared_with_prefix(USER_FUNCTION_PREFIX);
+        }
         if !open || input.tool_calls().is_some() {
             return;
         }
@@ -10518,7 +10528,7 @@ mod steer_delivery_tests {
     use crate::graph::llm::test_support::{boxed_completion, completion_runner};
     use crate::mesh::Rfc3339;
     use crate::mesh::idle::IdleSink;
-    use crate::mesh::pending::{InboundRecord, InboundStore, SteerProposal};
+    use crate::mesh::pending::{InboundRecord, InboundStore, PENDING_TTL, SteerProposal};
     use crate::mesh::snapshot::TurnState;
     use crate::mesh::steering::handoff::{STEER_HANDOFF_PREAMBLE, STEER_OPENING_PREAMBLE};
     use crate::mesh::test_support::envoy_model::function_calling_model;
@@ -10967,6 +10977,194 @@ mod steer_delivery_tests {
         session.ctx.self_agent_id = Some("child-1".into());
         session.ctx.apply_steering(&mut input);
         assert!(!declared(&mut session, &input), "never for a child");
+        session.stop().await;
+    }
+
+    const NO_HUMAN_NOTE: &str = "No human is available right now";
+    const LEAVE_IT_FOR_THE_USER: &str = "or leave it for the user to answer";
+
+    fn user_tools(input: &Input) -> Vec<String> {
+        let mut names: Vec<String> = input
+            .declared_function_names()
+            .into_iter()
+            .filter(|name| name.starts_with(USER_FUNCTION_PREFIX))
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn with_no_human_a_request_carrying_a_steer_declares_no_user_tool() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
+        let mut session = SteeringSession::start("rc-steer-headless").await;
+        session
+            .ctx
+            .tool_scope
+            .functions
+            .append_user_interaction_functions();
+
+        let mut idle = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut idle);
+        assert!(!user_tools(&idle).is_empty(), "no steer is open");
+
+        session.file_steer("s1", "headless-probe");
+        let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut input);
+        assert_eq!(user_tools(&input), Vec::<String>::new());
+        assert!(input.declared_function_names().contains(&answer_tool()));
+        let text = sent(&input);
+        assert!(text.contains("headless-probe"), "{text}");
+        assert!(text.contains(NO_HUMAN_NOTE), "{text}");
+        assert!(text.contains(LEAVE_IT_FOR_THE_USER), "{text}");
+        session.ctx.release_steer_handoffs();
+
+        session
+            .ctx
+            .update_app_config(|app| app.mesh.steering.autonomous_turns = true);
+        let turn = crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).unwrap();
+        assert!(turn.opening.contains(NO_HUMAN_NOTE), "{}", turn.opening);
+        let mut opening = turn.into_input(&session.ctx).unwrap();
+        assert!(!user_tools(&opening).is_empty());
+        session.ctx.apply_steering(&mut opening);
+        assert_eq!(user_tools(&opening), Vec::<String>::new());
+        session.stop().await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn with_a_human_present_a_request_carrying_a_steer_keeps_the_user_tools() {
+        let _acp_off = crate::testing::AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
+        let mut session = SteeringSession::start("rc-steer-human").await;
+        session
+            .ctx
+            .tool_scope
+            .functions
+            .append_user_interaction_functions();
+        let mut idle = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut idle);
+        let all = user_tools(&idle);
+        assert!(!all.is_empty());
+
+        session.file_steer("s1", "human-probe");
+        let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut input);
+
+        assert_eq!(user_tools(&input), all);
+        let text = sent(&input);
+        assert!(text.contains("human-probe"), "{text}");
+        assert!(!text.contains(NO_HUMAN_NOTE), "{text}");
+        session.stop().await;
+    }
+
+    /// A steer that reaches the model mid-turn, beside a tool result, withdraws the
+    /// `user__*` tools from every later request of that turn.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn with_no_human_a_steer_handed_mid_turn_withdraws_the_user_tools_from_later_rounds() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
+        let mut session = SteeringSession::start("rc-steer-headless-turn").await;
+        session
+            .ctx
+            .tool_scope
+            .functions
+            .append_user_interaction_functions();
+        let sender = session.sender.clone();
+        let calls = Arc::new(AtomicUsize::new(0));
+        let seen = Arc::clone(&calls);
+        let mut runner = completion_runner(move |input, ctx, _abort| {
+            let round = seen.fetch_add(1, Ordering::SeqCst) + 1;
+            match round {
+                1 => {
+                    assert!(!user_tools(input).is_empty(), "no steer is open yet");
+                    file_steer(&ctx.app.mesh, &sender, "s1", "mid-turn-probe");
+                }
+                2 => {
+                    assert_eq!(user_tools(input), Vec::<String>::new());
+                    let (steers, _) = delivered_steers(input);
+                    assert_eq!(steers.len(), 1, "{steers:?}");
+                    assert!(steers[0].contains(NO_HUMAN_NOTE), "{}", steers[0]);
+                    assert!(steers[0].contains(LEAVE_IT_FOR_THE_USER), "{}", steers[0]);
+                }
+                _ => {
+                    assert_eq!(user_tools(input), Vec::<String>::new());
+                    return boxed_completion(async { Ok(("done".to_string(), vec![])) });
+                }
+            }
+            boxed_completion(async move {
+                let call = ToolCall::new("unknown_tool".into(), json!({}), Some("id".into()));
+                let results = eval_tool_calls(ctx, vec![call]).await?;
+                Ok((String::new(), results))
+            })
+        });
+        let input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        let mut driver = TurnDriver {
+            runner: &mut runner,
+            mode: TurnMode::Repl,
+        };
+
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            driver.run_turn(&mut session.ctx, create_abort_signal(), input, false, None),
+        )
+        .await
+        .expect("the three-round turn did not finish within 10s")
+        .unwrap();
+
+        assert_eq!(calls.load(Ordering::SeqCst), 3);
+        session.stop().await;
+    }
+
+    /// With no human present, a steer the model was handed and left stays filed for the
+    /// owner, unanswered, across a restart, until it expires.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial_test::serial]
+    async fn with_no_human_a_steer_the_model_leaves_stays_filed_for_the_owner_across_a_restart() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
+        let mut session = SteeringSession::start("rc-steer-headless-left").await;
+        let handle = session.file_steer("s1", "left-probe");
+        let mut input = Input::from_str(&session.ctx, "hi", None).unwrap();
+        session.ctx.apply_steering(&mut input);
+        assert!(sent(&input).contains("left-probe"));
+        session.ctx.commit_steer_handoffs(&input);
+        session.ctx.release_steer_handoffs();
+        assert!(session.ctx.steers_handed.lock().contains(&handle));
+
+        let mesh = Arc::clone(&session.ctx.app.mesh);
+        let open = |now: SystemTime| -> Vec<SteerHandle> {
+            mesh.open_steers(now)
+                .into_iter()
+                .map(|steer| steer.handle)
+                .collect()
+        };
+        let listed = |out: &str| out.lines().any(|line| line.ends_with(" . id s1"));
+        assert_eq!(open(SystemTime::now()), std::slice::from_ref(&handle));
+        let (out, result) = crate::repl::mesh::run_captured(
+            &mut session.ctx,
+            create_abort_signal(),
+            Some("envoy questions"),
+        )
+        .await;
+        result.unwrap();
+        assert!(listed(&out), "{out}");
+
+        let store = mesh.inbound_store().unwrap();
+        let cache_dir = store.path().parent().unwrap().parent().unwrap();
+        let reopened = InboundStore::new(cache_dir, &session.node.runtime.current_instance_id());
+        assert_eq!(reopened.path(), store.path());
+        mesh.set_inbound_store_for_tests(Arc::new(reopened));
+
+        assert_eq!(open(SystemTime::now()), std::slice::from_ref(&handle));
+        let (out, result) = crate::repl::mesh::run_captured(
+            &mut session.ctx,
+            create_abort_signal(),
+            Some("envoy questions"),
+        )
+        .await;
+        result.unwrap();
+        assert!(listed(&out), "{out}");
+        assert!(open(SystemTime::now() + PENDING_TTL).is_empty());
         session.stop().await;
     }
 

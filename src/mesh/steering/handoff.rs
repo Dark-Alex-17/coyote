@@ -45,21 +45,41 @@ const LINE_BREAKS: [char; 7] = [
 pub(crate) struct HandOff {
     handle: SteerHandle,
     files_withheld: u32,
+    audience: Audience,
     fence: String,
     header: String,
+}
+
+/// Who can answer a steer the model leaves: the owner at the prompt, or no one until
+/// the owner returns.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Audience {
+    OwnerPresent,
+    NoHuman,
+}
+
+impl Audience {
+    fn current() -> Self {
+        if crate::prompt::human_present() {
+            Self::OwnerPresent
+        } else {
+            Self::NoHuman
+        }
+    }
 }
 
 impl HandOff {
     /// `render` with the retained turns of the record's thread and the sender's label;
     /// a memory that cannot be read hands the steer over without its earlier turns.
-    /// `None` for a record that carries no steer.
+    /// The audience is whether a human is at the prompt now. `None` for a record that
+    /// carries no steer.
     pub(crate) fn load(slot: &MeshSlot, record: &InboundRecord) -> Option<Self> {
         let turns = slot
             .envoy_memory()
             .map(|store| Self::retained_turns(&store, record))
             .unwrap_or_default();
         let label = slot.who(&record.peer_identity, &record.peer_destination);
-        render(record, &turns, &label)
+        render(record, &turns, &label, Audience::current())
     }
 
     /// `Steer from <peer label>: <title or first line>`, for the user's transcript.
@@ -96,6 +116,13 @@ impl HandOff {
             count => framing.push_str(&format!(
                 " The message also carried {count} files, which were withheld."
             )),
+        }
+        if self.audience == Audience::NoHuman {
+            framing.push_str(
+                " No human is available right now, so there is no one to ask: adopt or \
+                 decline the steer in your own work, answer it, or leave it filed for the \
+                 user to read when they return.",
+            );
         }
         framing
     }
@@ -158,6 +185,7 @@ pub(crate) fn render(
     record: &InboundRecord,
     turns: &[EnvoyTurn],
     peer_label: &str,
+    audience: Audience,
 ) -> Option<HandOff> {
     let steer = record.steer.as_ref()?;
     let proposal = &steer.proposal;
@@ -207,6 +235,7 @@ pub(crate) fn render(
     Some(HandOff {
         handle: steer.handle.clone(),
         files_withheld: proposal.files_withheld,
+        audience,
         fence,
         header,
     })
@@ -305,7 +334,7 @@ mod tests {
     }
 
     fn hand_off(proposal: SteerProposal, turns: &[EnvoyTurn]) -> HandOff {
-        render(&proposing(proposal), turns, LABEL).unwrap()
+        render(&proposing(proposal), turns, LABEL, Audience::OwnerPresent).unwrap()
     }
 
     /// The fence body: every line strictly between the one begin and the one end
@@ -468,7 +497,7 @@ mod tests {
     #[test]
     fn a_peer_label_that_could_pass_for_a_marker_is_replaced() {
         let record = proposing(proposal("hello"));
-        let handoff = render(&record, &[], &short_end_line(LABEL)).unwrap();
+        let handoff = render(&record, &[], &short_end_line(LABEL), Audience::OwnerPresent).unwrap();
 
         assert_eq!(handoff.header(), "Steer from untrusted source: hello");
     }
@@ -591,7 +620,78 @@ mod tests {
 
     #[test]
     fn a_record_with_no_steer_renders_nothing() {
-        assert!(render(&InboundRecord::fixture(), &[], LABEL).is_none());
+        assert!(
+            render(
+                &InboundRecord::fixture(),
+                &[],
+                LABEL,
+                Audience::OwnerPresent
+            )
+            .is_none()
+        );
+    }
+
+    const NO_HUMAN_NOTE: &str = "No human is available right now, so there is no one to ask";
+    const LEAVE_IT_FOR_THE_USER: &str =
+        "or leave it for the user to answer; the user is told either way.";
+
+    #[test]
+    fn with_no_human_the_framing_says_so_and_still_offers_to_leave_the_steer() {
+        let record = proposing(full_proposal());
+        let owner = render(&record, &turns(), LABEL, Audience::OwnerPresent).unwrap();
+        let nobody = render(&record, &turns(), LABEL, Audience::NoHuman).unwrap();
+
+        for text in [nobody.as_notification(), nobody.as_opening()] {
+            let (framing, _) = text.split_once(&short_begin_line(LABEL)).unwrap();
+            assert!(framing.contains(NO_HUMAN_NOTE), "{text}");
+            assert!(
+                framing.contains("leave it filed for the user to read when they return"),
+                "{text}"
+            );
+            assert!(framing.contains(LEAVE_IT_FOR_THE_USER), "{text}");
+        }
+        for text in [owner.as_notification(), owner.as_opening()] {
+            assert!(!text.contains(NO_HUMAN_NOTE), "{text}");
+        }
+        assert_eq!(nobody.fence, owner.fence);
+        assert_eq!(nobody.header(), owner.header());
+        assert_eq!(
+            steer_opening_header(&nobody.as_opening()).as_deref(),
+            Some(owner.header())
+        );
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_with_a_human_present_renders_the_owner_text() {
+        let _acp_off = crate::testing::AtomicFlagGuard::set(&crate::utils::ACP_SERVER, false);
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, false);
+        let record = proposing(proposal("go on"));
+        let slot = MeshSlot::default();
+        let label = slot.who(&record.peer_identity, &record.peer_destination);
+
+        let loaded = HandOff::load(&slot, &record).unwrap();
+
+        let owner = render(&record, &[], &label, Audience::OwnerPresent).unwrap();
+        assert_eq!(loaded.as_notification(), owner.as_notification());
+        assert_eq!(loaded.as_opening(), owner.as_opening());
+    }
+
+    #[test]
+    #[serial_test::serial]
+    fn load_in_a_headless_run_tells_the_model_no_human_is_there() {
+        let _headless = crate::testing::AtomicFlagGuard::set(&crate::utils::HEADLESS, true);
+        let record = proposing(proposal("go on"));
+
+        let loaded = HandOff::load(&MeshSlot::default(), &record).unwrap();
+
+        let notification = loaded.as_notification();
+        assert!(notification.contains(NO_HUMAN_NOTE), "{notification}");
+        assert!(
+            notification.contains(LEAVE_IT_FOR_THE_USER),
+            "{notification}"
+        );
+        assert!(loaded.as_opening().contains(NO_HUMAN_NOTE));
     }
 
     #[test]

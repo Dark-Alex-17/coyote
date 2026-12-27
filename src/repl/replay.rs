@@ -364,12 +364,16 @@ mod tests {
             )),
             ..record
         };
-        let opening = handoff::render(&record, &[], "alice").unwrap().as_opening();
+        for audience in [handoff::Audience::OwnerPresent, handoff::Audience::NoHuman] {
+            let opening = handoff::render(&record, &[], "alice", audience)
+                .unwrap()
+                .as_opening();
 
-        assert_eq!(
-            user_line(&opening),
-            UserLine::SteerOpening("Steer from alice: Rename the crate.".to_string())
-        );
+            assert_eq!(
+                user_line(&opening),
+                UserLine::SteerOpening("Steer from alice: Rename the crate.".to_string())
+            );
+        }
         assert_eq!(
             user_line("Rename the crate."),
             UserLine::Typed("Rename the crate.")
