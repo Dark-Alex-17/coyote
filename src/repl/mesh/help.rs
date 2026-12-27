@@ -521,7 +521,7 @@ mod help_output_tests {
                 ".mesh steering list | List the steering grants and the session addresses kept out of steering",
                 ".mesh steering log | List the steers this session settled in the last seven days, who answered and what",
                 ".mesh steering on | Let the users you granted steer this session again",
-                ".mesh steering off | Refuse every steer in this session, whatever the grants",
+                ".mesh steering off | Put every proposal in this session to you as an ordinary question, whatever the grants",
                 ".mesh steering autonomous | Decide whether a steer may start a turn in this session on its own",
                 "`.mesh steering <command> --help` shows a command's usage.",
                 "What the words mean:",
