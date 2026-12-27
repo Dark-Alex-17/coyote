@@ -458,6 +458,20 @@ pub(crate) mod test_support {
         );
     }
 
+    /// Removes finished run `run` from the runs queue, as a user clearing it would.
+    #[cfg(unix)]
+    pub(crate) async fn clear_run(paths: &RunsPaths, run: RunId) {
+        let removed = perform(paths, RunsAction::Remove(vec![run])).await.unwrap();
+        assert!(
+            removed
+                .outcomes
+                .iter()
+                .all(|outcome| outcome.kind == OutcomeKind::Ok),
+            "{}",
+            messages(&removed)
+        );
+    }
+
     /// Runs `command` as run `run` in `identity`'s group, made if missing, under the
     /// worker tag of `task` and with `session_dir` as its cwd. It is a plain command for
     /// the reason `pause_group` gives.

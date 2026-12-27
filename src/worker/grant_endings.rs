@@ -89,19 +89,27 @@ pub(crate) struct GrantEndings {
     done: BTreeSet<(String, Step)>,
     /// Whether the trust list was missing at the last tick.
     trust_list_missing: bool,
+    /// Whether the work an earlier worker left behind was found and decided on, so it is
+    /// not looked for again.
+    leftovers_found: bool,
+    /// Whether looking for that work failed at the last try.
+    leftover_scan_failing: bool,
 }
 
 impl GrantEndings {
     /// `holders` is who holds a work grant now. A grant ended when its holder had one at
     /// the last tick, or when the queue holds a task of an identity with none, which
-    /// covers a grant taken back while the worker was down. A grant that only stopped
-    /// covering a task's profile is still a grant, so its tasks wait. An identity granted
-    /// again stops ending.
+    /// covers a grant taken back while the worker was down. So does an identity in
+    /// `leftovers`, one with a work dir or a session, with no grant, so what it left
+    /// behind goes even with no task of it queued. A grant that only stopped covering a
+    /// task's profile is still a grant, so its tasks wait. An identity granted again
+    /// stops ending.
     pub(crate) fn decide(
         &mut self,
         holders: BTreeSet<String>,
         standing: impl Fn(&str) -> Standing,
         records: &[TaskRecord],
+        leftovers: &BTreeSet<String>,
     ) -> Vec<EndingAction> {
         let mut held: BTreeMap<String, Vec<&TaskRecord>> = BTreeMap::new();
         for record in records
@@ -117,6 +125,7 @@ impl GrantEndings {
             .iter()
             .flatten()
             .chain(held.keys())
+            .chain(leftovers)
             .filter(|identity| !holders.contains(*identity))
             .cloned()
             .collect();
@@ -213,6 +222,16 @@ impl GrantEndings {
         self.trust_list_missing = !on_disk;
         first
     }
+
+    /// The level to log a failed look for leftover work at: warn the first time, debug
+    /// while it keeps failing.
+    fn leftover_scan_failed(&mut self) -> Level {
+        if std::mem::replace(&mut self.leftover_scan_failing, true) {
+            Level::Debug
+        } else {
+            Level::Warn
+        }
+    }
 }
 
 impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
@@ -222,11 +241,28 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
     /// the list loaded last, so a broken file never reads as every grant gone. A missing
     /// file loads as an empty list, so while it is missing nothing is decided and the
     /// holders stay as they were, for the next good read to see what really went.
+    /// What an earlier worker left behind is looked for until a look succeeds and its
+    /// decision is made, so a sessions index that cannot be read holds up only that.
     pub(super) async fn end_removed_grants(&mut self, runs: &RunsSnapshot, now: u64) -> Result<()> {
         let trust = Arc::clone(&self.setup.trust);
         // Snapshot first: every task in it was admitted under a grant check made before
         // the holders are read, so a grant given in between never reads as removed.
         let snapshot = self.queue.snapshot()?;
+        let leftovers = if self.grant_endings.leftovers_found {
+            Some(BTreeSet::new())
+        } else {
+            match self.leftover_identities().await {
+                Ok(found) => Some(found),
+                Err(err) => {
+                    log!(
+                        self.grant_endings.leftover_scan_failed(),
+                        "Work an earlier worker left behind was not looked for: {}",
+                        redact_hashes(&format!("{err:#}"))
+                    );
+                    None
+                }
+            }
+        };
         let was_on_disk = trust.list_loaded_from_disk();
         let holders = trust
             .work_grants()
@@ -238,6 +274,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             holders,
             |identity| Standing::of(&trust, identity),
             snapshot.records(),
+            leftovers.as_ref().unwrap_or(&BTreeSet::new()),
         );
         // Checked on both sides of every read the decision made, so a file that went
         // missing in between is never taken for one that lists nobody.
@@ -251,6 +288,10 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
             return Ok(());
         }
         endings.trust_list_missing = false;
+        if leftovers.is_some() {
+            endings.leftovers_found = true;
+            endings.leftover_scan_failing = false;
+        }
         self.grant_endings = endings;
         for action in actions {
             match action {
@@ -408,9 +449,32 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
 
     async fn remove_work_dir(&self, identity: AddressHash) -> Result<()> {
         let work_root = self.setup.work_root.clone();
-        tokio::task::spawn_blocking(move || WorkArea::remove_identity_dir(&work_root, &identity))
+        let removal = async {
+            tokio::task::spawn_blocking(move || {
+                WorkArea::remove_identity_dir(&work_root, &identity)
+            })
             .await
             .context("The work dir removal did not finish")?
+        };
+        bounded("remove the work dir", removal).await
+    }
+
+    /// The identities a worker that stopped may have left work behind for: each with a
+    /// work dir and each with a session, live or pending removal.
+    async fn leftover_identities(&self) -> Result<BTreeSet<String>> {
+        let work_root = self.setup.work_root.clone();
+        let listing = async {
+            tokio::task::spawn_blocking(move || WorkArea::identity_dirs(&work_root))
+                .await
+                .context("The work dir listing did not finish")?
+        };
+        let dirs = bounded("list the work dirs", listing).await?;
+        let sessions = self.with_sessions(|sessions| (sessions.identities(), false))?;
+        Ok(dirs
+            .into_iter()
+            .chain(sessions)
+            .map(|identity| identity.to_hex_string())
+            .collect())
     }
 
     /// Asks the runs queue only once the tick's snapshot shows the group empty, so a
@@ -553,6 +617,7 @@ mod tests {
             name: &'static str,
             prev: Option<&'static [&'static str]>,
             now: &'static [&'static str],
+            leftovers: &'static [&'static str],
             standing: Standing,
             records: Vec<TaskRecord>,
             expected: Vec<EndingAction>,
@@ -562,6 +627,7 @@ mod tests {
                 name: "a revoked holder still known has its open tasks cancelled",
                 prev: Some(&[ALICE, BOB]),
                 now: &[BOB],
+                leftovers: &[],
                 standing: Standing::Known,
                 records: [every_open_and_owed(ALICE), every_open_and_owed(BOB)].concat(),
                 expected: cancels(&OPEN_CANCELLED),
@@ -570,6 +636,7 @@ mod tests {
                 name: "a blocked holder is purged",
                 prev: Some(&[ALICE, BOB]),
                 now: &[BOB],
+                leftovers: &[],
                 standing: Standing::Blocked,
                 records: every_open_and_owed(ALICE),
                 expected: purge(ALICE),
@@ -578,6 +645,7 @@ mod tests {
                 name: "a forgotten holder is purged",
                 prev: Some(&[ALICE]),
                 now: &[],
+                leftovers: &[],
                 standing: Standing::Forgotten,
                 records: every_open_and_owed(ALICE),
                 expected: purge(ALICE),
@@ -586,6 +654,7 @@ mod tests {
                 name: "a holder with nothing but tombstones goes straight to clean up",
                 prev: Some(&[ALICE]),
                 now: &[],
+                leftovers: &[],
                 standing: Standing::Known,
                 records: vec![tombstone(ALICE, "t-retired")],
                 expected: clean_up(ALICE),
@@ -594,6 +663,7 @@ mod tests {
                 name: "a task held with no grant behind it ends on the first tick",
                 prev: None,
                 now: &[BOB],
+                leftovers: &[],
                 standing: Standing::Known,
                 records: [every_open_and_owed(ALICE), every_open_and_owed(BOB)].concat(),
                 expected: cancels(&OPEN_CANCELLED),
@@ -602,6 +672,7 @@ mod tests {
                 name: "a requester written in capitals is matched to its grant",
                 prev: Some(&[ALICE]),
                 now: &[ALICE],
+                leftovers: &[],
                 standing: Standing::Known,
                 records: every_open_and_owed(&ALICE.to_ascii_uppercase()),
                 expected: vec![],
@@ -610,6 +681,7 @@ mod tests {
                 name: "a grant still held ends nothing",
                 prev: Some(&[ALICE]),
                 now: &[ALICE],
+                leftovers: &[],
                 standing: Standing::Forgotten,
                 records: every_open_and_owed(ALICE),
                 expected: vec![],
@@ -618,9 +690,46 @@ mod tests {
                 name: "a holder whose grant is gone and who never had tasks is cleaned up",
                 prev: Some(&[ALICE]),
                 now: &[],
+                leftovers: &[],
                 standing: Standing::Blocked,
                 records: vec![],
                 expected: clean_up(ALICE),
+            },
+            Case {
+                name: "an identity that left work behind with no grant is cleaned up on the first tick",
+                prev: None,
+                now: &[BOB],
+                leftovers: &[ALICE, BOB],
+                standing: Standing::Known,
+                records: vec![],
+                expected: clean_up(ALICE),
+            },
+            Case {
+                name: "a blocked identity that left work behind is purged on the first tick",
+                prev: None,
+                now: &[],
+                leftovers: &[ALICE],
+                standing: Standing::Blocked,
+                records: every_open_and_owed(ALICE),
+                expected: purge(ALICE),
+            },
+            Case {
+                name: "what a granted identity left behind ends nothing",
+                prev: None,
+                now: &[ALICE],
+                leftovers: &[ALICE],
+                standing: Standing::Forgotten,
+                records: vec![],
+                expected: vec![],
+            },
+            Case {
+                name: "what was left behind ends an identity on a later tick too",
+                prev: Some(&[ALICE]),
+                now: &[ALICE],
+                leftovers: &[BOB],
+                standing: Standing::Forgotten,
+                records: vec![],
+                expected: clean_up(BOB),
             },
         ];
         for case in cases {
@@ -628,7 +737,12 @@ mod tests {
                 holders: case.prev.map(set),
                 ..GrantEndings::default()
             };
-            let actions = endings.decide(set(case.now), |_| case.standing, &case.records);
+            let actions = endings.decide(
+                set(case.now),
+                |_| case.standing,
+                &case.records,
+                &set(case.leftovers),
+            );
             assert_eq!(actions, case.expected, "{}", case.name);
         }
     }
@@ -638,10 +752,10 @@ mod tests {
         let mut endings = GrantEndings::default();
         let records = every_open_and_owed(ALICE);
         let known = |_: &str| Standing::Known;
-        endings.decide(set(&[ALICE]), known, &records);
+        endings.decide(set(&[ALICE]), known, &records, &set(&[]));
 
         assert_eq!(
-            endings.decide(set(&[]), known, &records),
+            endings.decide(set(&[]), known, &records, &set(&[])),
             cancels(&OPEN_CANCELLED)
         );
         let owed = vec![record(
@@ -652,27 +766,55 @@ mod tests {
                 reason: FailureReason::Cancelled,
             }],
         )];
-        assert_eq!(endings.decide(set(&[]), known, &owed), vec![]);
+        assert_eq!(endings.decide(set(&[]), known, &owed, &set(&[])), vec![]);
         assert_eq!(
-            endings.decide(set(&[]), |_| Standing::Blocked, &owed),
+            endings.decide(set(&[]), |_| Standing::Blocked, &owed, &set(&[])),
             purge(ALICE)
         );
-        assert_eq!(endings.decide(set(&[]), known, &owed), purge(ALICE));
-        assert_eq!(endings.decide(set(&[]), known, &[]), clean_up(ALICE));
-        assert_eq!(endings.decide(set(&[]), known, &[]), clean_up(ALICE));
+        assert_eq!(
+            endings.decide(set(&[]), known, &owed, &set(&[])),
+            purge(ALICE)
+        );
+        assert_eq!(
+            endings.decide(set(&[]), known, &[], &set(&[])),
+            clean_up(ALICE)
+        );
+        assert_eq!(
+            endings.decide(set(&[]), known, &[], &set(&[])),
+            clean_up(ALICE)
+        );
         endings.cleaned_up(ALICE);
-        assert_eq!(endings.decide(set(&[]), known, &[]), vec![]);
+        assert_eq!(endings.decide(set(&[]), known, &[], &set(&[])), vec![]);
 
-        endings.decide(set(&[ALICE]), known, &records);
-        endings.decide(set(&[]), known, &[]);
-        assert_eq!(endings.decide(set(&[ALICE]), known, &records), vec![]);
+        endings.decide(set(&[ALICE]), known, &records, &set(&[]));
+        endings.decide(set(&[]), known, &[], &set(&[]));
+        assert_eq!(
+            endings.decide(set(&[ALICE]), known, &records, &set(&[])),
+            vec![]
+        );
+    }
+
+    #[test]
+    fn an_ending_found_from_what_was_left_behind_lasts_until_cleaned_up() {
+        let mut endings = GrantEndings::default();
+        let known = |_: &str| Standing::Known;
+        assert_eq!(
+            endings.decide(set(&[]), known, &[], &set(&[ALICE])),
+            clean_up(ALICE)
+        );
+        assert_eq!(
+            endings.decide(set(&[]), known, &[], &set(&[])),
+            clean_up(ALICE)
+        );
+        endings.cleaned_up(ALICE);
+        assert_eq!(endings.decide(set(&[]), known, &[], &set(&[])), vec![]);
     }
 
     #[test]
     fn a_failing_step_warns_once_until_it_succeeds_or_the_ending_ends() {
         let mut endings = GrantEndings::default();
-        endings.decide(set(&[ALICE, BOB]), |_| Standing::Known, &[]);
-        endings.decide(set(&[]), |_| Standing::Known, &[]);
+        endings.decide(set(&[ALICE, BOB]), |_| Standing::Known, &[], &set(&[]));
+        endings.decide(set(&[]), |_| Standing::Known, &[], &set(&[]));
 
         assert_eq!(endings.note_failure(ALICE, Step::Kill), Level::Warn);
         assert_eq!(endings.note_failure(ALICE, Step::Kill), Level::Debug);
@@ -684,7 +826,7 @@ mod tests {
         endings.cleaned_up(ALICE);
         assert_eq!(endings.note_failure(ALICE, Step::WorkDir), Level::Warn);
         assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Debug);
-        endings.decide(set(&[BOB]), |_| Standing::Known, &[]);
+        endings.decide(set(&[BOB]), |_| Standing::Known, &[], &set(&[]));
         assert_eq!(endings.note_failure(BOB, Step::Kill), Level::Warn);
     }
 
@@ -692,18 +834,18 @@ mod tests {
     fn a_done_clean_up_step_stays_done_until_a_task_is_held_again_or_the_ending_ends() {
         let mut endings = GrantEndings::default();
         let known = |_: &str| Standing::Known;
-        endings.decide(set(&[ALICE, BOB]), known, &[]);
-        endings.decide(set(&[]), known, &[]);
+        endings.decide(set(&[ALICE, BOB]), known, &[], &set(&[]));
+        endings.decide(set(&[]), known, &[], &set(&[]));
 
         endings.note_failure(ALICE, Step::Sessions);
         endings.step_done(ALICE, Step::Sessions);
         endings.step_done(BOB, Step::WorkDir);
         assert_eq!(endings.note_failure(ALICE, Step::Sessions), Level::Warn);
-        endings.decide(set(&[]), known, &[]);
+        endings.decide(set(&[]), known, &[], &set(&[]));
         assert!(endings.is_done(ALICE, Step::Sessions));
         assert!(!endings.is_done(ALICE, Step::WorkDir));
 
-        endings.decide(set(&[]), known, &[record(ALICE, "t1", vec![])]);
+        endings.decide(set(&[]), known, &[record(ALICE, "t1", vec![])], &set(&[]));
         assert!(!endings.is_done(ALICE, Step::Sessions));
         assert!(endings.is_done(BOB, Step::WorkDir));
         endings.cleaned_up(BOB);
@@ -713,7 +855,7 @@ mod tests {
     #[test]
     fn only_a_purge_holds_back_replies() {
         let mut endings = GrantEndings::default();
-        endings.decide(set(&[ALICE, BOB]), |_| Standing::Known, &[]);
+        endings.decide(set(&[ALICE, BOB]), |_| Standing::Known, &[], &set(&[]));
         endings.decide(
             set(&[]),
             |identity| {
@@ -724,12 +866,13 @@ mod tests {
                 }
             },
             &[],
+            &set(&[]),
         );
 
         assert!(endings.is_purging(ALICE));
         assert!(endings.is_purging(&ALICE.to_ascii_uppercase()));
         assert!(!endings.is_purging(BOB));
-        endings.decide(set(&[ALICE]), |_| Standing::Known, &[]);
+        endings.decide(set(&[ALICE]), |_| Standing::Known, &[], &set(&[]));
         assert!(!endings.is_purging(ALICE));
     }
 
@@ -741,5 +884,12 @@ mod tests {
         assert!(!endings.trust_list_gone(false));
         assert!(!endings.trust_list_gone(true));
         assert!(endings.trust_list_gone(false));
+    }
+
+    #[test]
+    fn a_look_for_leftover_work_that_keeps_failing_warns_once() {
+        let mut endings = GrantEndings::default();
+        assert_eq!(endings.leftover_scan_failed(), Level::Warn);
+        assert_eq!(endings.leftover_scan_failed(), Level::Debug);
     }
 }

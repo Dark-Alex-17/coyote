@@ -1428,7 +1428,7 @@ mod tests {
     use super::runs_bridge::RunStatus;
     use super::runs_bridge::test_support::{TestDaemon, pause_group, read_plan};
     #[cfg(unix)]
-    use super::runs_bridge::test_support::{start_tagged, wait_for};
+    use super::runs_bridge::test_support::{clear_run, start_tagged, wait_for};
     use super::*;
     use crate::config::mesh_config::DEFAULT_INLINE_MAX_BYTES;
     use crate::mesh::events::MeshHooks;
@@ -3117,6 +3117,13 @@ mod tests {
                 runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some(),
                 "the killed run keeps its group: {removal:?}"
             );
+            clear_run(driver.paths(), RunId(1)).await;
+            scheduler.tick(WORK_NOW + 4).await.unwrap();
+            assert_eq!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity),
+                None,
+                "{removal:?}"
+            );
         }
     }
 
@@ -3148,6 +3155,103 @@ mod tests {
             assert!(
                 runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some(),
                 "the killed run keeps its group: {removal:?}"
+            );
+            clear_run(driver.paths(), RunId(1)).await;
+            scheduler.tick(WORK_NOW + 4).await.unwrap();
+            assert_eq!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity),
+                None,
+                "{removal:?}"
+            );
+        }
+    }
+
+    /// A boxed session of the requester with its session dir and runs group, as a worker
+    /// that stopped leaves them. Returns its identity dir and box name.
+    #[cfg(unix)]
+    async fn work_left_behind(driver: &Driver) -> (PathBuf, String) {
+        let identity = driver.identity(&driver.fixture.requester);
+        let destination = parse_hash(&driver.fixture.requester.destination).unwrap();
+        runs_bridge::ensure_group(driver.paths(), &identity, 1)
+            .await
+            .unwrap();
+        let cache_dir = driver.fixture.cache_dir();
+        let work_dir =
+            WorkArea::identity_dir(&driver.fixture.config().work_root_in(&cache_dir), &identity);
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        let at = UNIX_EPOCH + Duration::from_secs(WORK_NOW);
+        let mut sessions = WorkSessions::load(&cache_dir, ttl).unwrap();
+        let session =
+            sessions.resume_or_fresh(&identity, &destination, "th-a", IsolationKind::Box, at);
+        sessions.save().unwrap();
+        fs::create_dir_all(work_dir.join(session.key.as_str())).unwrap();
+        (work_dir, session.key.box_name().as_str().to_string())
+    }
+
+    #[cfg(unix)]
+    fn indexed_identities(driver: &Driver) -> BTreeSet<AddressHash> {
+        let ttl = Duration::from_secs(WORK_SESSION_TTL_SECS);
+        WorkSessions::load(&driver.fixture.cache_dir(), ttl)
+            .unwrap()
+            .identities()
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_fresh_scheduler_removes_what_an_identity_left_behind_when_its_grant_went_while_none_ran()
+     {
+        for removal in [GrantRemoval::Revoke, GrantRemoval::Block] {
+            let driver = Driver::new("scheduler-grant-restart").await;
+            let identity = driver.identity(&driver.fixture.requester);
+            let (work_dir, box_name) = work_left_behind(&driver).await;
+            removal.apply(&driver);
+            let mut scheduler = driver.scheduler();
+
+            scheduler.tick(WORK_NOW).await.unwrap();
+            assert_eq!(driver.calls(), [Call::Remove(box_name)], "{removal:?}");
+            assert!(work_dir.exists(), "{removal:?}");
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            assert!(driver.calls().is_empty(), "{removal:?}");
+            assert!(indexed_identities(&driver).is_empty(), "{removal:?}");
+            assert!(!work_dir.exists(), "{removal:?}");
+            assert_eq!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity),
+                None,
+                "{removal:?}"
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    #[serial]
+    async fn a_fresh_scheduler_keeps_what_a_granted_identity_left_behind_and_all_of_it_while_the_trust_list_is_missing()
+     {
+        for trust_list_missing in [false, true] {
+            let driver = Driver::new("scheduler-grant-restart-kept").await;
+            let identity = driver.identity(&driver.fixture.requester);
+            let (work_dir, _) = work_left_behind(&driver).await;
+            if trust_list_missing {
+                fs::remove_file(driver.fixture.trust.path()).unwrap();
+            }
+            let mut scheduler = driver.scheduler();
+
+            scheduler.tick(WORK_NOW).await.unwrap();
+            scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+            let missing = format!("trust list missing: {trust_list_missing}");
+            assert!(driver.calls().is_empty(), "{missing}");
+            assert_eq!(
+                indexed_identities(&driver),
+                BTreeSet::from([identity]),
+                "{missing}"
+            );
+            assert!(work_dir.exists(), "{missing}");
+            assert!(
+                runs_bridge::group_limit_in(&driver.runs().await, &identity).is_some(),
+                "{missing}"
             );
         }
     }

@@ -14,7 +14,7 @@ use crate::mesh::work::store::{VersionedDoc, WORK_STORE_VERSION};
 use anyhow::{Result, anyhow, bail};
 use rns_transport::hash::AddressHash;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -260,6 +260,15 @@ impl WorkSessions {
             .iter()
             .chain(&self.removing)
             .any(|session| session.identity == *identity)
+    }
+
+    /// Every identity with a live session or one whose removal is still pending.
+    pub(crate) fn identities(&self) -> BTreeSet<AddressHash> {
+        self.sessions
+            .iter()
+            .chain(&self.removing)
+            .map(|session| session.identity)
+            .collect()
     }
 
     /// Evicts `identity`'s least recently used sessions until one more fits under the bound.
@@ -628,12 +637,20 @@ mod tests {
 
         sessions.purge_identity(&hash(IDENTITY));
         assert!(sessions.holds_identity(&hash(IDENTITY)));
+        assert_eq!(
+            sessions.identities(),
+            BTreeSet::from([hash(IDENTITY), hash(OTHER_IDENTITY)])
+        );
         sessions.removed(&boxed.key);
         assert!(sessions.holds_identity(&hash(IDENTITY)));
         sessions.removed(&local.key);
 
         assert!(!sessions.holds_identity(&hash(IDENTITY)));
         assert!(sessions.holds_identity(&hash(OTHER_IDENTITY)));
+        assert_eq!(
+            sessions.identities(),
+            BTreeSet::from([hash(OTHER_IDENTITY)])
+        );
     }
 
     #[test]

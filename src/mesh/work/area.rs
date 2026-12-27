@@ -5,6 +5,7 @@
 
 use crate::mesh::fsio::read_capped_nofollow;
 use crate::mesh::redact_hashes;
+use crate::mesh::trust::parse_hash;
 use crate::mesh::wire_path::{WIRE_PATH_MAX_SEGMENTS, WirePath};
 use crate::mesh::work::isolation::WorkSessionKey;
 #[cfg(unix)]
@@ -183,6 +184,40 @@ impl WorkArea {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(()),
             removed => removed.with_context(|| format!("Failed to remove '{}'", dir.display())),
         }
+    }
+
+    /// Every identity with a directory of its own directly under `work_root`, as
+    /// `identity_dir` names it. A link, a file or any other name is passed over, and the
+    /// listing stops after `WALK_MAX_ENTRIES` entries. A missing work root holds none.
+    pub(crate) fn identity_dirs(work_root: &Path) -> Result<Vec<AddressHash>> {
+        let entries = match fs::read_dir(work_root) {
+            Ok(entries) => entries,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+            Err(err) => {
+                return Err(err)
+                    .with_context(|| format!("Failed to list '{}'", work_root.display()));
+            }
+        };
+        let mut identities = Vec::new();
+        for (visited, entry) in entries.enumerate() {
+            if visited >= WALK_MAX_ENTRIES {
+                warn!("The work root listing stopped after {WALK_MAX_ENTRIES} entries");
+                break;
+            }
+            let Ok(entry) = entry else { continue };
+            if !entry.file_type().is_ok_and(|file_type| file_type.is_dir()) {
+                continue;
+            }
+            let name = entry.file_name();
+            let Some(identity) = name.to_str().and_then(parse_hash) else {
+                continue;
+            };
+            // An upper-case name parses too, but it is not the dir `identity_dir` names.
+            if name.to_str() == Some(identity.to_hex_string().as_str()) {
+                identities.push(identity);
+            }
+        }
+        Ok(identities)
     }
 
     pub(crate) fn session_dir(&self) -> &Path {
@@ -454,7 +489,6 @@ mod tests {
     use super::*;
     use crate::config::mesh_config::WorkerConfig;
     use crate::mesh::test_support::TempDir;
-    use crate::mesh::trust::parse_hash;
     use crate::mesh::work::isolation::IsolationKind;
     use crate::source_scan;
 
@@ -719,6 +753,26 @@ mod tests {
 
         assert!(fs::symlink_metadata(WorkArea::identity_dir(&work_root, &identity)).is_err());
         assert!(outside.join("kept.txt").is_file());
+    }
+
+    #[test]
+    fn the_identity_dirs_are_the_dirs_named_by_an_identity_and_nothing_else() {
+        let tmp = TempDir::new("work-area-identity-dirs");
+        let work_root = WorkerConfig::default().work_root_in(&tmp.path);
+        assert_eq!(WorkArea::identity_dirs(&work_root).unwrap(), vec![]);
+        let identity = parse_hash(IDENTITY).unwrap();
+        fs::create_dir_all(WorkArea::identity_dir(&work_root, &identity)).unwrap();
+        fs::create_dir_all(work_root.join("not-an-identity")).unwrap();
+        fs::create_dir_all(work_root.join("AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA")).unwrap();
+        write(&work_root.join(DESTINATION), b"a file");
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(
+            tmp.path.join("outside"),
+            work_root.join("ffffffffffffffffffffffffffffffff"),
+        )
+        .unwrap();
+
+        assert_eq!(WorkArea::identity_dirs(&work_root).unwrap(), vec![identity]);
     }
 
     #[cfg(unix)]
