@@ -399,7 +399,7 @@ impl MeshTool {
                                     ..Default::default()
                                 })),
                                 description: Some(format!(
-                                    "The question ids returned by mesh__ask to watch, at most {MAX_WAIT_IDS} (default: every open question this session asked)"
+                                    "The question ids returned by mesh__ask to watch, at most {MAX_WAIT_IDS}. Omit or pass an empty list to watch every open question this session asked"
                                 )),
                                 ..Default::default()
                             },

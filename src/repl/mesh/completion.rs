@@ -36,6 +36,7 @@ fn push_missing(values: &mut Vec<(String, Option<String>)>, extra: Vec<(String, 
 mod mesh_path {
     pub(super) const ON: (&str, &str) = ("", "on");
     pub(super) const OFF: (&str, &str) = ("", "off");
+    pub(super) const CONNECT: (&str, &str) = ("", "connect");
     pub(super) const STATUS: (&str, &str) = ("", "status");
     pub(super) const SESSION: (&str, &str) = ("", "session");
     pub(super) const DOCTOR: (&str, &str) = ("", "doctor");
@@ -73,6 +74,7 @@ mod mesh_path {
     pub(super) const ALL: &[(&str, &str)] = &[
         ON,
         OFF,
+        CONNECT,
         STATUS,
         SESSION,
         DOCTOR,
@@ -128,6 +130,48 @@ fn access_reach_values(verb: &str) -> Vec<(String, Option<String>)> {
         ],
         _ => vec![user, session],
     }
+}
+
+/// The flags an access verb takes once `reach` and who are given, `after` being the words
+/// since then with the token being typed last: each offered once, nothing while a value is
+/// being typed, and `--yes`, `--dry-run` and `--confirm`, which are alternatives, all
+/// dropping once one is present.
+fn access_flag_values(verb: &str, reach: &str, after: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = after.split_last() else {
+        return Vec::new();
+    };
+    if matches!(prior.last(), Some(&("--note" | "--confirm"))) {
+        return Vec::new();
+    }
+    let flags: &[&str] = match (verb, reach) {
+        ("trust" | "unblock", _) => &["--yes"],
+        ("block", _) => &["--yes", "--note "],
+        ("revoke", "session") => &["--yes", "--dry-run"],
+        ("revoke" | "forget", "user") => &["--dry-run", "--confirm "],
+        _ => &[],
+    };
+    let alternatives = ["--yes", "--dry-run", "--confirm"];
+    let decided = prior.iter().any(|word| alternatives.contains(word));
+    flags
+        .iter()
+        .map(|flag| (*flag, flag.trim_end()))
+        .filter(|(_, flag)| !(prior.contains(flag) || decided && alternatives.contains(flag)))
+        .map(|(flag, _)| (flag.to_string(), None))
+        .collect()
+}
+
+/// `--user` and `--session` for `.mesh connect` once a word of the code is typed, `rest`
+/// being everything after the verb; neither once one is given, since they are
+/// alternatives.
+fn mesh_completion_connect(rest: &[&str]) -> Vec<(String, Option<String>)> {
+    let Some((_, prior)) = rest.split_last() else {
+        return Vec::new();
+    };
+    let has_code = prior.iter().any(|word| !word.starts_with("--"));
+    if !has_code || prior.contains(&"--user") || prior.contains(&"--session") {
+        return Vec::new();
+    }
+    map_completion_values(vec!["--user", "--session"])
 }
 
 /// Words for `.mesh invite create`, `rest` being everything after the verb: the flags not
@@ -1070,13 +1114,20 @@ impl RequestContext {
                 self.mesh_completion_destinations(DestinationFilter::Denied)
             }
             (mesh_path::ACCESS_UNBLOCK, ["user", _]) => self.mesh_completion_blocked(),
+            (
+                mesh_path::ACCESS_TRUST
+                | mesh_path::ACCESS_REVOKE
+                | mesh_path::ACCESS_BLOCK
+                | mesh_path::ACCESS_UNBLOCK
+                | mesh_path::ACCESS_FORGET,
+                [reach @ ("user" | "session"), _, after @ ..],
+            ) => access_flag_values(verb, reach, after),
+            (mesh_path::CONNECT, [_, ..]) => mesh_completion_connect(rest),
             (mesh_path::ENVOY_ANSWER, [_]) => {
                 self.mesh_completion_escalated_questions("envoy answer", SystemTime::now())
             }
             (mesh_path::MESSAGING_FOLLOW_UP, [_]) => self.mesh_completion_asked_questions(),
-            (mesh_path::ENVOY_DISMISS, [_]) => {
-                self.mesh_completion_escalated_questions("envoy dismiss", SystemTime::now())
-            }
+            (mesh_path::ENVOY_DISMISS, [_, ..]) => self.mesh_completion_dismiss(rest),
             (mesh_path::ENVOY_BRIEF, [_]) => {
                 map_completion_values(vec!["note ", "auto", "manual", "off"])
             }
@@ -1160,6 +1211,36 @@ impl RequestContext {
                 (record.id, Some(description))
             })
             .collect()
+    }
+
+    /// Words for `.mesh envoy dismiss`, `rest` being everything after the verb: the
+    /// escalated questions and `--all` until one is given; after an id, `--silent`; after
+    /// `--all`, `--silent`, `--yes` and `--dry-run`, the last two dropping once either is
+    /// present.
+    fn mesh_completion_dismiss(&self, rest: &[&str]) -> Vec<(String, Option<String>)> {
+        let Some((_, prior)) = rest.split_last() else {
+            return Vec::new();
+        };
+        let all = prior.contains(&"--all");
+        let has_id = prior.iter().any(|word| !word.starts_with("--"));
+        let (mut values, flags): (_, &[&str]) = if all {
+            (Vec::new(), &["--silent", "--yes", "--dry-run"])
+        } else if has_id {
+            (Vec::new(), &["--silent"])
+        } else {
+            let mut ids =
+                self.mesh_completion_escalated_questions("envoy dismiss", SystemTime::now());
+            ids.push(("--all".to_string(), None));
+            (ids, &[])
+        };
+        let decided = prior.contains(&"--yes") || prior.contains(&"--dry-run");
+        for flag in flags {
+            if prior.contains(flag) || (decided && matches!(*flag, "--yes" | "--dry-run")) {
+                continue;
+            }
+            values.push(((*flag).to_string(), None));
+        }
+        values
     }
 
     /// Ids for `.mesh messaging follow-up <TAB>`: the questions this node asked, each a
@@ -1440,7 +1521,9 @@ impl RequestContext {
     /// `list`, the sessions it can ask, until a flag that reads your own rules is typed),
     /// then the flags not yet used, each of `--global`/`--workspace`, `--yes`/`--dry-run` and
     /// `--peer`/`--force` dropping once its partner is present, and `--force` once the
-    /// positional is a glob, since an override names one exact file.
+    /// positional is a glob, since an override names one exact file. `list` offers
+    /// `--prefix` and `--next` only once its session is given, and nothing while the value
+    /// of either is typed.
     fn mesh_completion_share_verb(
         &self,
         verb: &str,
@@ -1462,6 +1545,9 @@ impl RequestContext {
                 self.mesh_completion_destinations(DestinationFilter::DestinationRecord);
             push_missing(&mut values, self.mesh_completion_trusted_identities());
             return values;
+        }
+        if matches!(prior.last(), Some(&("--prefix" | "--next"))) {
+            return Vec::new();
         }
         let positional = prior.iter().enumerate().find_map(|(index, token)| {
             (!token.starts_with("--") && (index == 0 || prior[index - 1] != "--peer"))
@@ -1492,7 +1578,7 @@ impl RequestContext {
                 "--dry-run",
             ],
             "deny" | "unshare" => &["--global", "--workspace", "--yes", "--dry-run"],
-            _ => &["--peer ", "--effective", "--all"],
+            _ => &["--peer ", "--effective", "--all", "--prefix ", "--next "],
         };
         let excluded = |flag: &str| match flag {
             "--global" => prior.contains(&"--workspace"),
@@ -1501,6 +1587,7 @@ impl RequestContext {
             "--dry-run" => prior.contains(&"--yes"),
             "--peer " => prior.contains(&"--force"),
             "--all" => !prior.contains(&"--effective"),
+            "--prefix " | "--next " => positional.is_none(),
             "--force" => {
                 prior.contains(&"--peer")
                     || positional.is_some_and(|token| token.contains(GLOB_METACHARACTERS))
@@ -2489,6 +2576,60 @@ mod tests {
         }
     }
 
+    /// The words typed after a command before one of the flags it declares is offered,
+    /// one list per place a flag can come; a command not listed offers its flags straight
+    /// after the verb.
+    #[cfg(unix)]
+    fn words_before_flags(group: &str, verb: &str) -> &'static [&'static [&'static str]] {
+        match (group, verb) {
+            ("", "connect") => &[&["mesh-ab12"]],
+            ("", "session") => &[&["name", "ann/laptop"]],
+            ("people", "name") => &[&["ann"]],
+            ("access", "trust" | "block" | "unblock") => &[&["user", "ann"]],
+            ("access", "revoke") => &[&["session", "ann"], &["user", "ann"], &[], &["--stale"]],
+            ("access", "forget") => &[&["user", "ann"]],
+            ("messaging", "send") => &[&[], &["ann", "hi"], &["ann", "hi", "--attach", "a.md"]],
+            ("messaging", "follow-up") | ("envoy", "answer") => {
+                &[&["p1", "hi"], &["p1", "hi", "--attach", "a.md"]]
+            }
+            ("messaging", "inbox") => &[&[], &["clear"], &["--purge-files"]],
+            ("envoy", "memory") => &[&["forget", "all"]],
+            ("envoy", "dismiss") => &[&[], &["--all"]],
+            ("files", "list") => &[&[], &["--effective"], &["ann"]],
+            ("files", "grant") => &[&["r1"], &["r1", "--standing"]],
+            ("files", "request" | "fetch") => &[&["ann"]],
+            _ => &[&[]],
+        }
+    }
+
+    /// Completion offers every flag a command row declares, so a flag added to the table
+    /// cannot go without it.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn every_flag_a_command_declares_completes() {
+        let _guard = HelperConfigDirGuard::new();
+        let fixture = seed_mesh_completion_fixture("rc-mesh-complete-declared-flags").await;
+        for spec in crate::repl::mesh::COMMANDS {
+            let path: Vec<&str> = [spec.group, spec.verb]
+                .into_iter()
+                .filter(|word| !word.is_empty())
+                .collect();
+            for flag in spec.flags {
+                let offered = words_before_flags(spec.group, spec.verb)
+                    .iter()
+                    .any(|words| {
+                        fixture
+                            .complete(&[&path[..], words, &[""]].concat())
+                            .iter()
+                            .any(|(value, _)| value.trim_end() == *flag)
+                    });
+                assert!(offered, "`.mesh {}` never offers {flag}", path.join(" "));
+            }
+        }
+        fixture.stop().await;
+    }
+
     #[test]
     fn repl_complete_mesh_invite_offers_its_commands_then_the_create_flags() {
         let ctx = create_test_ctx();
@@ -2523,6 +2664,27 @@ mod tests {
             values(&["people", "--yes", ""]).is_empty(),
             "a group without a default command reads no flag first"
         );
+    }
+
+    #[test]
+    fn repl_complete_mesh_connect_offers_one_scope_after_the_code() {
+        let ctx = create_test_ctx();
+        let values = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert!(values(&["connect", ""]).is_empty(), "the code comes first");
+        assert_eq!(
+            values(&["connect", "mesh-ab12", ""]),
+            ["--user", "--session"]
+        );
+        assert!(
+            values(&["connect", "mesh-ab12", "--user", ""]).is_empty(),
+            "one scope drops both"
+        );
+        assert!(values(&["connect", "mesh-ab12", "--session", ""]).is_empty());
     }
 
     #[test]
@@ -5020,7 +5182,7 @@ mod tests {
             "an access request is decided, not answered: {ids:?}"
         );
 
-        // `.mesh envoy dismiss <TAB>` offers the questions peers escalated and nothing else:
+        // `.mesh envoy dismiss <TAB>` offers the questions peers escalated and `--all`:
         // not this node's own question (only the peer's reply closes it), not the access
         // request (`grant`/`refuse` decide it), each row the shape the answer row has.
         let dismissals = crate::testing::completion_pairs(ctx.repl_complete(
@@ -5028,6 +5190,9 @@ mod tests {
             &["envoy", "dismiss", ""],
             "",
         ));
+        let (all, dismissals): (Vec<_>, Vec<_>) =
+            dismissals.into_iter().partition(|(id, _)| id == "--all");
+        assert_eq!(all, [("--all".to_string(), None)]);
         let mut offered: Vec<&str> = dismissals.iter().map(|(id, _)| id.as_str()).collect();
         offered.sort_unstable();
         assert_eq!(offered, ["p1", "p2", "p3"], "{dismissals:?}");
@@ -5044,23 +5209,25 @@ mod tests {
                 .unwrap_or_else(|| panic!("{id} is also an answer row: {answers:?}"));
             assert_eq!(description, &twin, "one row shape for both verbs: {id}");
         }
-        assert!(
-            crate::testing::completion_pairs(ctx.repl_complete(
-                ".mesh",
-                &["envoy", "dismiss", "p1", ""],
-                ""
-            ))
-            .is_empty(),
-            "nothing is offered after the id"
+        let flags = |args: &[&str]| -> Vec<String> {
+            crate::testing::completion_pairs(ctx.repl_complete(".mesh", args, ""))
+                .into_iter()
+                .map(|(value, _)| value)
+                .collect()
+        };
+        assert_eq!(
+            flags(&["envoy", "dismiss", "p1", ""]),
+            ["--silent"],
+            "no id after the id, only the flag that goes with it"
         );
-        assert!(
-            crate::testing::completion_pairs(ctx.repl_complete(
-                ".mesh",
-                &["envoy", "dismiss", "--all", ""],
-                ""
-            ))
-            .is_empty(),
-            "nothing is offered after --all"
+        assert_eq!(
+            flags(&["envoy", "dismiss", "--all", ""]),
+            ["--silent", "--yes", "--dry-run"],
+            "no id after --all, only the flags that go with it"
+        );
+        assert_eq!(
+            flags(&["envoy", "dismiss", "--all", "--dry-run", ""]),
+            ["--silent"]
         );
 
         assert!(ctx.app.mesh.stop().await.unwrap());

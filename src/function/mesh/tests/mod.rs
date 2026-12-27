@@ -633,7 +633,7 @@ const PINNED_DECLARATIONS_JSON: &str = r##"[
       "properties": {
         "ids": {
           "type": "array",
-          "description": "The question ids returned by mesh__ask to watch, at most 32 (default: every open question this session asked)",
+          "description": "The question ids returned by mesh__ask to watch, at most 32. Omit or pass an empty list to watch every open question this session asked",
           "items": {
             "type": "string"
           }
@@ -2631,6 +2631,51 @@ async fn wait_times_out_with_the_questions_still_waiting_and_open() {
     assert!(slot.correlations().is_open("q1"));
 }
 
+/// An escalated question the wait does not watch neither ends it nor shows as ready.
+#[tokio::test(start_paused = true)]
+async fn wait_on_ids_passes_over_an_escalated_question_it_does_not_watch() {
+    let ctx = plain_ctx();
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_question(&slot, "q1");
+    open_question(&slot, "q2");
+    slot.deliver_peer(PeerMessage::new(RawPeerMessage {
+        disposition: Some(Disposition::Escalated),
+        ..raw_message(PeerKind::Reply, "r2", Some("q2"))
+    }));
+
+    let waited = handle_wait(&ctx, &json!({"ids": ["q1"], "timeout_secs": 5}))
+        .await
+        .unwrap();
+    assert_eq!(waited["status"], "timeout", "{waited}");
+    assert_eq!(waited["ready"], json!([]), "{waited}");
+    assert_eq!(waited["waiting"], json!(["q1"]), "{waited}");
+    assert_eq!(
+        slot.correlations().get("q2").unwrap().record.state,
+        PendingState::Escalated
+    );
+}
+
+/// A timeout above the cap waits the cap and no longer.
+#[tokio::test(start_paused = true)]
+async fn wait_caps_a_longer_timeout_at_the_collect_cap() {
+    let ctx = plain_ctx();
+    open_question(&ctx.app.mesh, "q1");
+
+    let started = tokio::time::Instant::now();
+    let waited = handle_wait(&ctx, &json!({"timeout_secs": 100_000}))
+        .await
+        .unwrap();
+    assert_eq!(started.elapsed().as_secs(), MAX_COLLECT_TIMEOUT.as_secs());
+    assert_eq!(waited["status"], "timeout", "{waited}");
+    assert!(
+        waited["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("No watched question was ready after 600 s."),
+        "{waited}"
+    );
+}
+
 /// A watched question that goes away mid-wait is reported as gone, and the wait goes on
 /// for the others instead of ending early.
 #[tokio::test]
@@ -2736,6 +2781,39 @@ async fn wait_refuses_more_ids_than_the_cap() {
         )),
         "{waited}"
     );
+}
+
+#[tokio::test]
+async fn wait_counts_every_id_given_against_the_cap_repeats_included() {
+    let ctx = plain_ctx();
+    open_question(&ctx.app.mesh, "q1");
+    let ids = vec!["q1"; MAX_WAIT_IDS + 1];
+    let (waited, elapsed) = timed_wait(&ctx, json!({"ids": ids, "timeout_secs": 600})).await;
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(waited["kind"], "too_many_ids", "{waited}");
+    assert!(
+        waited["message"].as_str().unwrap().starts_with(&format!(
+            "mesh__wait watches at most {MAX_WAIT_IDS} ids and 33 were given;"
+        )),
+        "{waited}"
+    );
+}
+
+/// An empty `ids` is the same as leaving it out: every open question this session asked.
+#[tokio::test]
+async fn wait_on_an_empty_ids_list_watches_every_open_question() {
+    let ctx = plain_ctx();
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_question(&slot, "q1");
+    open_question(&slot, "q2");
+    open_correlation(&slot, "m1", CorrelationKind::Message);
+    slot.deliver_peer(peer_message(PeerKind::Reply, "r1", Some("q1")));
+
+    let (waited, elapsed) = timed_wait(&ctx, json!({"ids": [], "timeout_secs": 600})).await;
+    assert!(elapsed < Duration::from_secs(1), "{elapsed:?}");
+    assert_eq!(waited["status"], "ready", "{waited}");
+    assert_eq!(waited["ready"][0]["id"], "q1", "{waited}");
+    assert_eq!(waited["waiting"], json!(["q2"]), "{waited}");
 }
 
 #[tokio::test]

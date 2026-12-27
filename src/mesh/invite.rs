@@ -4,7 +4,7 @@
 
 use crate::mesh::connects::ConnectStore;
 use crate::mesh::hex_lower;
-use crate::mesh::invites::{InviteScope, InviteStore, Redeemed, Spend};
+use crate::mesh::invites::{InviteScope, InviteStore, Redeemed};
 use crate::mesh::message::own_session_refusal;
 use crate::mesh::trust::{
     LiveMesh, MESH_OFF, TrustChange, TrustOptions, TrustOutcome, TrustStore, row_derives,
@@ -452,17 +452,17 @@ pub(crate) fn accept_reply(
                 (identity_hash, change)
             }
         };
-        Ok(Spend::Consume(AcceptOutcome::Trusted {
+        Ok(AcceptOutcome::Trusted {
             scope: record.scope,
             destination_hash: destination_hash.clone(),
             identity_hash,
             change,
             label: record.label.clone(),
-        }))
+        })
     })?;
     Ok(match redeemed {
         Redeemed::NoOpenInvite => AcceptOutcome::Refused(AcceptRefusal::NoOpenInvite),
-        Redeemed::Spent(outcome) | Redeemed::Kept(outcome) => outcome,
+        Redeemed::Spent(outcome) => outcome,
     })
 }
 

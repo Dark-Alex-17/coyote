@@ -813,6 +813,20 @@ const RECENT_QUESTIONS_SHOWN: usize = 10;
 /// escalations, but for any of several questions, and takes no reply: each ready one is
 /// still there for `mesh__collect`.
 pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Value> {
+    // Counted as given, before `wait_ids_arg` drops repeats.
+    let given = args
+        .get("ids")
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if given > MAX_WAIT_IDS {
+        return Ok(json!({
+            "status": "error",
+            "kind": "too_many_ids",
+            "message": format!(
+                "mesh__wait watches at most {MAX_WAIT_IDS} ids and {given} were given; nothing was waited on. Pass fewer ids, or leave `ids` out to watch every open question."
+            ),
+        }));
+    }
     let requested = wait_ids_arg(args)?;
     let timeout = collect_timeout(args)?;
     let slot = &ctx.app.mesh;
@@ -878,16 +892,6 @@ fn watched_questions(listed: &[Correlation], requested: Vec<String>) -> Result<V
         .collect();
     if requested.is_empty() {
         return Ok(questions.into_iter().map(String::from).collect());
-    }
-    if requested.len() > MAX_WAIT_IDS {
-        return Err(json!({
-            "status": "error",
-            "kind": "too_many_ids",
-            "message": format!(
-                "mesh__wait watches at most {MAX_WAIT_IDS} ids and {} were given; nothing was waited on. Pass fewer ids, or leave `ids` out to watch every open question.",
-                requested.len()
-            ),
-        }));
     }
     for id in &requested {
         match listed

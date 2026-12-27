@@ -1788,6 +1788,7 @@ fn mesh_table_dispatches_groups_their_verbs_and_top_level_verbs_only() {
         "session",
         "session name",
         "invite --uses",
+        "network --keep",
     ] {
         assert!(mesh_table_dispatches(path), "{path}");
     }

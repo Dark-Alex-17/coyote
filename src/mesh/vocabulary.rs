@@ -384,6 +384,35 @@ fn no_production_mesh_string_spells_a_retired_term() {
 }
 
 #[test]
+fn the_scan_reads_the_invite_setup_network_and_service_modules() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let read: BTreeSet<String> = sources(root)
+        .iter()
+        .map(|path| source_scan::crate_relative(path))
+        .collect();
+    for file in [
+        "src/mesh/service_install.rs",
+        "src/mesh/public_nodes.rs",
+        "src/mesh/service_restart.rs",
+        "src/repl/mesh/network.rs",
+        "src/repl/mesh/service_restart.rs",
+        "src/mesh/invite.rs",
+        "src/mesh/invites.rs",
+        "src/mesh/doctor.rs",
+        "src/mesh/setup.rs",
+        "src/mesh/overview.rs",
+        "src/repl/mesh/invite.rs",
+        "src/repl/mesh/doctor.rs",
+        "src/repl/mesh/setup.rs",
+        "src/repl/mesh/overview.rs",
+        "src/config/mesh_block.rs",
+        "src/config/rns_block.rs",
+    ] {
+        assert!(read.contains(file), "the scan does not read {file}");
+    }
+}
+
+#[test]
 fn every_allowed_entry_is_a_retired_term_listed_once() {
     let mut seen = BTreeSet::new();
     for (file, term, _) in ALLOW {
