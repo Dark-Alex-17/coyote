@@ -8,7 +8,8 @@ use super::super::kit::dialog::TypedConfirm;
 use super::dialogs::{self, Body, Modal, OpenModal};
 use super::test_support::{CX, open_on, press, select, state_of};
 use super::view::MessageId;
-use super::{DIALOG_HINTS, RowKey, Tab, fixtures};
+use super::{DIALOG_HINTS, RowKey, State, Tab, fixtures};
+use crate::repl::mesh::Confirm;
 use crate::tui::tests::Harness;
 use crate::tui::tests::grid::dark_truecolor_theme;
 use crate::tui::theme::Theme;
@@ -19,6 +20,7 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::{Position, Rect};
 use ratatui::style::Style;
 use ratatui::widgets::Widget;
+use std::sync::mpsc;
 
 const SIZES: [(u16, u16); 2] = [(120, 36), (80, 24)];
 const CORNERS: [&str; 4] = ["┌", "┐", "└", "┘"]; // debris-exempt: drawn glyphs
@@ -193,32 +195,84 @@ fn the_reading_pane_menu_snapshots() {
     }
 }
 
-#[test]
-fn a_confirm_and_a_typed_confirm_over_the_area_fill_the_raised_surface() {
+type Opens<'a> = (&'a str, &'a dyn Fn(&mut State));
+
+/// Each of `dialogs`, opened over `tab`, is a box on the raised surface
+/// but for its highlight and its fields, at every size.
+fn assert_dialogs_fill(tab: Tab, dialogs: &[Opens]) {
     let theme = dark_truecolor_theme();
-    let typed = || OpenModal {
-        kind: Modal::Confirm,
-        body: Body::Typed(Box::new(TypedConfirm::new(
-            Modal::Confirm.title(),
-            Vec::new(),
-            "forget",
-            DIALOG_HINTS,
-        ))),
-        on_yes: Some(PopupOutcome::None),
-        row: None,
-    };
-    let choice = || dialogs::confirm::open(Some(".mesh off".to_string()), PopupOutcome::None);
-    let dialogs: [(&str, &dyn Fn() -> OpenModal); 2] = [("confirm", &choice), ("typed", &typed)];
+    let marks = [theme.selection, theme.surface_base];
     for (width, height) in SIZES {
         for (what, open) in dialogs {
             let what = format!("{what} {width}x{height}");
-            let mut harness = on_tab(width, height, Tab::Inbox, None);
+            let mut harness = on_tab(width, height, tab, None);
             let before = screen(&mut harness, width, height);
-            state_of(&mut harness).show_modal(open(), &CX);
+            open(state_of(&mut harness));
             let after = screen(&mut harness, width, height);
             let boxed = new_box(&before, &after);
-            let marks = [theme.selection, theme.surface_base];
             assert_raised(&after, boxed, &marks, &theme, &what);
         }
     }
+}
+
+fn typed_modal(confirm: TypedConfirm) -> OpenModal {
+    OpenModal {
+        kind: Modal::Confirm,
+        body: Body::Typed(Box::new(confirm)),
+        on_yes: Some(PopupOutcome::None),
+        row: None,
+    }
+}
+
+fn forget() -> TypedConfirm {
+    TypedConfirm::new(Modal::Confirm.title(), Vec::new(), "forget", DIALOG_HINTS)
+}
+
+#[test]
+fn a_confirm_and_a_typed_confirm_over_the_area_fill_the_raised_surface() {
+    let choice = |state: &mut State| {
+        let open = dialogs::confirm::open(Some(".mesh off".to_string()), PopupOutcome::None);
+        state.show_modal(open, &CX);
+    };
+    let typed = |state: &mut State| state.show_modal(typed_modal(forget()), &CX);
+    assert_dialogs_fill(Tab::Inbox, &[("confirm", &choice), ("typed", &typed)]);
+}
+
+#[test]
+fn the_message_form_over_the_area_fills_the_raised_surface() {
+    let view = fixtures::view();
+    let to = fixtures::session_id("ephemeris");
+    let addressed = |state: &mut State| {
+        let open = dialogs::compose::message_form(&view, Some(&to));
+        state.show_modal(open, &CX);
+    };
+    let blank = |state: &mut State| {
+        let open = dialogs::compose::message_form(&view, None);
+        state.show_modal(open, &CX);
+    };
+    assert_dialogs_fill(
+        Tab::Inbox,
+        &[("addressed form", &addressed), ("blank form", &blank)],
+    );
+}
+
+#[test]
+fn a_preview_and_a_typed_preview_over_the_area_fill_the_raised_surface() {
+    let asked = |state: &mut State| {
+        let confirm = Confirm::Preview {
+            token: "f".repeat(64),
+            text: "`docs/*.md` matches 2 file(s).\nWould allow `docs/*.md`.".into(),
+        };
+        let (reply, _answer) = mpsc::channel();
+        let request = Box::new(confirm.prompt_request());
+        assert!(state.take_question(request, reply).is_ok());
+    };
+    let typed = |state: &mut State| {
+        let lines = vec!["docs/a.md".to_string(), "docs/b.md".to_string()];
+        state.show_modal(typed_modal(forget().preview("Matches", lines)), &CX);
+    };
+    assert_dialogs_fill(
+        Tab::Shares,
+        &[("asked preview", &asked), ("typed preview", &typed)],
+    );
 }
