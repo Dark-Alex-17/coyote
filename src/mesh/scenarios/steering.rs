@@ -433,6 +433,14 @@ impl<C> Owner<C> {
         )
     }
 
+    /// The line a proposal filed as a steer prints while autonomous turns are on.
+    fn steer_line(&self, id: &str) -> String {
+        format!(
+            "{} sent a steer: {ENVOY_QUESTION}; an autonomous turn of your model may answer it, or answer it with `.mesh envoy answer {id} \"<text>\"`",
+            unnamed_who(&self.b_identity(), &self.b_destination())
+        )
+    }
+
     async fn stop(self) {
         self.envoy.stop().await;
         assert!(self.app.mesh.stop().await.unwrap());
@@ -584,7 +592,7 @@ async fn an_eligible_proposal_over_a_link_reaches_the_model_by_every_route() {
     assert_eq!(record.steer.unwrap().handle, owner.handle(&ask.id));
     assert_eq!(routes_of!(owner.ctx, &ask.content), Routes::EVERY);
     let lines = owner.lines();
-    assert!(lines.contains(&owner.escalation_line(&ask.id)), "{lines:?}");
+    assert!(lines.contains(&owner.steer_line(&ask.id)), "{lines:?}");
     let inbox = check_inbox!(owner);
     assert!(!inbox.contains(&ask.content), "{inbox}");
 
@@ -882,6 +890,7 @@ async fn a_steer_whose_origin_is_unproven_is_offered_by_no_route() {
     let refused = answer::handle(
         owner.slot(),
         &json!({"steer": handle.to_string(), "answer": "no"}),
+        |handed| owner.ctx.steer_handed_here(handed),
     )
     .await;
     assert_eq!(refused["status"], "error", "{refused}");

@@ -2232,6 +2232,15 @@ impl RequestContext {
         !self.deliverable_steers(now).is_empty()
     }
 
+    /// Whether `handle` was handed to this context's model, which may still be shown
+    /// steers. Dispatch admits an answer to such a steer after it closes, so the model
+    /// is told who closed it rather than that the tool does not exist.
+    pub(crate) fn steer_handed_here(&self, handle: &SteerHandle) -> bool {
+        !self.steers_withheld()
+            && self.steering_capable()
+            && self.steers_handed.lock().contains(handle)
+    }
+
     /// `deliverable_steers` less the ones handed to the model, saved delivered, or in
     /// flight on a request: what every route that hands a steer over may still hand.
     /// A steer claimed for an autonomous turn stays out, since some session may have
@@ -10864,8 +10873,9 @@ mod steer_delivery_tests {
         assert!(crate::config::begin_steer_turn(&session.ctx, SystemTime::now()).is_none());
 
         let answer = |steer: String| json!({"steer": steer, "answer": "yes"});
-        let not_open = answer::handle(&mesh, &answer("not a handle".into())).await;
-        let refused = answer::handle(&mesh, &answer(held.to_string())).await;
+        let handed_here = |handle: &SteerHandle| session.ctx.steer_handed_here(handle);
+        let not_open = answer::handle(&mesh, &answer("not a handle".into()), handed_here).await;
+        let refused = answer::handle(&mesh, &answer(held.to_string()), handed_here).await;
         assert_eq!(refused, not_open, "answer handler");
         assert_eq!(refused["status"], "error");
         assert!(mesh.inbound_store().unwrap().get("u1").unwrap().is_some());

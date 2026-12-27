@@ -5,7 +5,7 @@ use crate::function::mesh::MESH_FUNCTION_PREFIX;
 use crate::function::{FunctionDeclaration, JsonSchema};
 use crate::mesh::display_text;
 use crate::mesh::message::PEER_CONTENT_MAX_CHARS;
-use crate::mesh::node::{Closer, MeshSlot};
+use crate::mesh::node::{CloseError, Closer, MeshSlot};
 
 use indexmap::IndexMap;
 use serde_json::{Value, json};
@@ -57,21 +57,31 @@ pub(crate) fn declaration() -> FunctionDeclaration {
 /// handle, a question that is no steer, and a steer that was closed, has expired or
 /// whose sender may no longer steer are all refused alike and send nothing. The owner's
 /// line and the review entry come from the reply path, as for an owner's answer.
-pub(crate) async fn handle(slot: &MeshSlot, args: &Value) -> Value {
-    // The parse error quotes the raw argument, which a peer may have steered the model
-    // into writing, so it is dropped.
-    let handle = args
-        .get("steer")
-        .and_then(Value::as_str)
-        .and_then(|text| SteerHandle::parse(text.trim()).ok())
-        .filter(|handle| {
-            slot.open_steers(SystemTime::now())
-                .iter()
-                .any(|open| open.handle == *handle)
-        });
-    let Some(handle) = handle else {
+/// A steer `handed_here` says this model was handed, which the user or the envoy has
+/// since closed, is refused naming who closed it.
+pub(crate) async fn handle(
+    slot: &MeshSlot,
+    args: &Value,
+    handed_here: impl Fn(&SteerHandle) -> bool,
+) -> Value {
+    let Some(handle) = named_steer(args) else {
         return refusal(NOT_OPEN);
     };
+    let open = slot
+        .open_steers(SystemTime::now())
+        .iter()
+        .any(|open| open.handle == handle);
+    if !open {
+        let id = handle.correlation_id();
+        return match handed_here(&handle)
+            .then(|| slot.closed_by(id))
+            .flatten()
+            .filter(|by| *by != Closer::Model)
+        {
+            Some(by) => lost(id, CloseError::AlreadyClosed { by: Some(by) }),
+            None => refusal(NOT_OPEN),
+        };
+    }
     let Some(answer) = args
         .get("answer")
         .and_then(Value::as_str)
@@ -83,6 +93,20 @@ pub(crate) async fn handle(slot: &MeshSlot, args: &Value) -> Value {
     answer_open(slot, &handle, answer).await
 }
 
+/// The handle a call's `steer` argument names, with the arguments given as an object or
+/// as JSON text.
+pub(crate) fn named_steer(args: &Value) -> Option<SteerHandle> {
+    let parsed = args
+        .as_str()
+        .and_then(|text| serde_json::from_str::<Value>(text).ok());
+    let args = parsed.as_ref().unwrap_or(args);
+    // The parse error quotes the raw argument, which a peer may have steered the model
+    // into writing, so it is dropped.
+    args.get("steer")
+        .and_then(Value::as_str)
+        .and_then(|text| SteerHandle::parse(text.trim()).ok())
+}
+
 /// Answers the steer under `handle`, which was open when looked up; a closer that got
 /// there since wins, and the model is told who.
 async fn answer_open(slot: &MeshSlot, handle: &SteerHandle, answer: &str) -> Value {
@@ -92,13 +116,16 @@ async fn answer_open(slot: &MeshSlot, handle: &SteerHandle, answer: &str) -> Val
             "status": "replied",
             "message": "Your answer goes to the session that proposed the steer as this session's reply, and the user is told.",
         }),
-        // The id is the peer's, and a failure quotes it as it stands, so the whole
-        // message is cleaned and capped before the model reads it.
-        Err(err) => {
-            let message = format!("{:#}", err.into_error(id, Closer::Model));
-            refusal(&display_text(&message, PEER_CONTENT_MAX_CHARS).unwrap_or_default())
-        }
+        Err(err) => lost(id, err),
     }
+}
+
+/// The model's refusal for a close of `id` it did not win.
+fn lost(id: &str, err: CloseError) -> Value {
+    // The id is the peer's, and a failure quotes it as it stands, so the whole message
+    // is cleaned and capped before the model reads it.
+    let message = format!("{:#}", err.into_error(id, Closer::Model));
+    refusal(&display_text(&message, PEER_CONTENT_MAX_CHARS).unwrap_or_default())
 }
 
 fn refusal(message: &str) -> Value {
@@ -130,7 +157,7 @@ mod tests {
     mod live {
         use super::*;
         use crate::config::reserved_agents::ENVOY_AGENT_NAME;
-        use crate::config::{Agent, AgentConfig, RoleLike, WorkingMode, create_test_ctx};
+        use crate::config::{Agent, AgentConfig, Input, RoleLike, WorkingMode, create_test_ctx};
         use crate::function::ToolCall;
         use crate::function::mesh::handle_mesh_tool;
         use crate::function::user_interaction::USER_FUNCTION_PREFIX;
@@ -211,7 +238,7 @@ mod tests {
         }
 
         async fn answer_steer(slot: &MeshSlot, steer: Value, answer: &str) -> Value {
-            handle(slot, &json!({"steer": steer, "answer": answer})).await
+            handle(slot, &json!({"steer": steer, "answer": answer}), |_| false).await
         }
 
         async fn stop(slot: &MeshSlot, stub: PeerStub, started: StartedRuntime) {
@@ -447,6 +474,73 @@ mod tests {
             stop(&slot, stub, started).await;
         }
 
+        /// A steer handed to the model in one turn and answered by the user with `.mesh
+        /// envoy answer` before the next is refused at the model's later call naming the
+        /// user, though the tool is no longer declared. A steer never handed here, and
+        /// one handed but withheld from a branch, are still refused as an unknown tool.
+        /// The sender hears the user's answer alone.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_handed_steer_the_user_answered_tells_the_model_who_answered_it() {
+            let app = create_test_ctx().app;
+            let slot = Arc::clone(&app.mesh);
+            let (stub, started) = steering_peer(&slot, "steer-answer-handed-closed").await;
+            let mut ctx = steering_ctx!(&app);
+            let store = slot.inbound_store().unwrap();
+            let now = SystemTime::now();
+            store.upsert(steer(&stub, "s1", now), now).unwrap();
+
+            let mut input = Input::from_str(&ctx, "hi", None).unwrap();
+            ctx.apply_steering(&mut input);
+            ctx.commit_steer_handoffs(&input);
+            assert!(
+                ctx.steers_handed
+                    .lock()
+                    .contains(&steer_handle(&stub, "s1"))
+            );
+            store.upsert(steer(&stub, "s2", now), now).unwrap();
+            // The close `.mesh envoy answer` makes for a steer with no file attached.
+            for id in ["s1", "s2"] {
+                slot.answer_inbound(id, "done").await.unwrap();
+            }
+            assert!(!ctx.steer_answer_open(SystemTime::now()));
+
+            let lost = answer_call(&stub, "s1").eval(&mut ctx).await.unwrap();
+
+            assert_eq!(lost["status"], "error", "{lost}");
+            assert!(
+                lost["message"].as_str().unwrap().starts_with(
+                    "`s1` was already answered by your user, so nothing more was sent."
+                ),
+                "{lost}"
+            );
+            let never_handed = answer_call(&stub, "s2").eval(&mut ctx).await.unwrap_err();
+            assert!(
+                format!("{never_handed:#}").contains("Unexpected call"),
+                "{never_handed:#}"
+            );
+            let mut branch = steering_ctx!(&app);
+            branch.forked_branch = true;
+            branch
+                .steers_handed
+                .lock()
+                .insert(steer_handle(&stub, "s1"));
+            let withheld = answer_call(&stub, "s1")
+                .eval(&mut branch)
+                .await
+                .unwrap_err();
+            assert!(
+                format!("{withheld:#}").contains("Unexpected call"),
+                "{withheld:#}"
+            );
+            let replies: Vec<String> = stub
+                .seen()
+                .into_iter()
+                .filter_map(|body| body.in_reply_to)
+                .collect();
+            assert_eq!(replies, ["s1", "s2"]);
+            stop(&slot, stub, started).await;
+        }
+
         /// A user agent whose catalogue declares the mesh tools but not the answer tool
         /// answers an open steer the same way.
         #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -664,7 +758,10 @@ mod tests {
             );
 
             let raced = json!({"steer": steer_handle(&stub, "raced").to_string(), "answer": "go"});
-            let (first, second) = tokio::join!(handle(&slot, &raced), handle(&slot, &raced));
+            let (first, second) = tokio::join!(
+                handle(&slot, &raced, |_| false),
+                handle(&slot, &raced, |_| false)
+            );
             let mut statuses = [first["status"].clone(), second["status"].clone()];
             statuses.sort_by_key(Value::to_string);
             assert_eq!(statuses, [json!("error"), json!("replied")]);

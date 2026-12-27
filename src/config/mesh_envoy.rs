@@ -1375,6 +1375,12 @@ impl EnvoyRunner {
         app.mesh.announce_expired(displaced);
         let who = app.mesh.sender(message);
         let line = match envoy_question {
+            Some(question) if filing.is_steer() => steer_escalation_line(
+                &who,
+                question,
+                &message.message_id,
+                autonomous_turns_on(&app.mesh),
+            ),
             Some(question) => escalation_line(&who, question, &message.message_id),
             None => unclassified_escalation_line(&who, &message.content, &message.message_id),
         };
@@ -1990,6 +1996,11 @@ fn steer_may_be_answered(slot: &MeshSlot) -> bool {
     })
 }
 
+fn autonomous_turns_on(slot: &MeshSlot) -> bool {
+    slot.snapshot()
+        .is_some_and(|snapshot| snapshot.steering.autonomous)
+}
+
 /// The owner's line for a proposal filed plain because its sender used its bound. It
 /// names the sender and never the message, which the escalation line already shows.
 fn over_steer_bound_line(who: &str, identity: &str, max: u32) -> NoticeText {
@@ -2007,6 +2018,26 @@ fn over_steer_bound_line(who: &str, identity: &str, max: u32) -> NoticeText {
 /// The name and the question are peer runs, printed as the peer wrote them.
 /// A cut line carries the whole question, with no pointer, as its full form.
 pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> NoticeText {
+    question_line(who, " asks: ", question, "answer with", message_id)
+}
+
+/// `escalation_line` for a proposal filed as a steer, which also says the session's
+/// model may answer it: in an autonomous turn when those are on, else at the next turn.
+pub(crate) fn steer_escalation_line(
+    who: &str,
+    question: &str,
+    message_id: &str,
+    autonomous: bool,
+) -> NoticeText {
+    let how = if autonomous {
+        "an autonomous turn of your model may answer it, or answer it with"
+    } else {
+        "your model may answer it at your next turn, or answer it with"
+    };
+    question_line(who, " sent a steer: ", question, how, message_id)
+}
+
+fn question_line(who: &str, lead: &str, question: &str, how: &str, message_id: &str) -> NoticeText {
     let words = capped_peer_text(question, PEER_LINE_MAX_CHARS).unwrap_or_default();
     let pointer = if words.cut {
         format!(" {PENDING_FULL_TEXT_POINTER}")
@@ -2016,9 +2047,9 @@ pub(crate) fn escalation_line(who: &str, question: &str, message_id: &str) -> No
     let line = |words: CappedText, pointer: &str| {
         NoticeText::default()
             .peer(who)
-            .frame(" asks: ")
+            .frame(lead)
             .peer(words.text)
-            .frame(format!("{pointer}; answer with `.mesh envoy answer "))
+            .frame(format!("{pointer}; {how} `.mesh envoy answer "))
             .peer(message_id)
             .frame(" \"<text>\"`")
     };
@@ -2643,6 +2674,20 @@ mod tests {
             )
         );
         assert!(line.ends_with("`.mesh envoy answer 0123456789abcdef0123456789abcdef \"<text>\"`"));
+    }
+
+    /// A steer's line says it is a steer and who may answer it, keeping the label, the
+    /// question and the answer command of the escalation line.
+    #[test]
+    fn the_steer_line_names_the_steer_and_who_may_answer_it() {
+        assert_eq!(
+            steer_escalation_line("alice", "Should we merge?", "q-1", false).plain(),
+            "alice sent a steer: Should we merge?; your model may answer it at your next turn, or answer it with `.mesh envoy answer q-1 \"<text>\"`"
+        );
+        assert_eq!(
+            steer_escalation_line("alice", "Should we merge?", "q-1", true).plain(),
+            "alice sent a steer: Should we merge?; an autonomous turn of your model may answer it, or answer it with `.mesh envoy answer q-1 \"<text>\"`"
+        );
     }
 
     /// The unclassified line is the escalation line behind one frame span, in its cut
@@ -6007,7 +6052,7 @@ mod tests {
         assert_eq!(steers_of(&app, &identity), 2);
         assert!(hand_answer(&runner, "live-asked-twice", "yes"));
         wait_until("the second question to be held", || {
-            idle.has("asks: And deploy?") && runner.holds("live-asked-twice")
+            idle.has("sent a steer: And deploy?") && runner.holds("live-asked-twice")
         })
         .await;
         let record = store.get("live-asked-twice").unwrap().unwrap();
@@ -6272,11 +6317,11 @@ mod tests {
         assert!(!holding);
         assert!(reply_rx.await.is_err(), "the reply channel is dropped");
         let who = app.mesh.sender(&idle_ask);
+        let line = format!(
+            "{who} sent a steer: May I tidy the module?; your model may answer it at your next turn, or answer it with `.mesh envoy answer live-idle \"<text>\"`"
+        );
         assert!(
-            idle.texts().iter().any(|text| {
-                text.contains(&format!("{who} asks: May I tidy the module?"))
-                    && text.contains("`.mesh envoy answer live-idle \"<text>\"`")
-            }),
+            idle.texts().iter().any(|text| text.ends_with(&line)),
             "{:?}",
             idle.texts()
         );

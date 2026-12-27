@@ -23,6 +23,7 @@
 
 mod context_target;
 
+use super::placeholder_edit::DraftView;
 use crate::config::{
     AppState, CommandPrefix, RequestContext, autonomous_candidates, claimable_steers,
 };
@@ -135,7 +136,8 @@ impl IdleSink for IdleHandle {
 }
 
 /// Steers a typed draft held back from an autonomous turn, shared by the REPL, which
-/// records and clears them, and the idle driver, which breaks for none of them.
+/// records and clears them, and the idle driver, which breaks for none of them while
+/// the prompt still holds a draft.
 #[derive(Clone, Default)]
 pub(crate) struct DeferredSteers(Arc<Mutex<HashSet<SteerHandle>>>);
 
@@ -151,10 +153,16 @@ impl DeferredSteers {
     }
 
     /// Whether some steer that could open a turn now was not held back. A steer filed
-    /// after the draft held the others back is one.
-    fn any_ready_undeferred(&self, ctx: &RequestContext, now: SystemTime) -> bool {
+    /// after the draft held the others back is one, and once the prompt is empty again
+    /// nothing is held back.
+    fn any_ready_undeferred(
+        &self,
+        ctx: &RequestContext,
+        now: SystemTime,
+        draft: &DraftView,
+    ) -> bool {
         let candidates = autonomous_candidates(ctx, now);
-        if self.0.lock().is_empty() {
+        if draft.is_empty() || self.0.lock().is_empty() {
             return ctx.app.mesh.steer_turn_ready(candidates);
         }
         let claimable = ctx.app.mesh.claimable_steers(candidates);
@@ -169,6 +177,7 @@ pub(crate) struct SteerWatch {
     ctx: Arc<RwLock<RequestContext>>,
     flag: Arc<AtomicBool>,
     deferred: DeferredSteers,
+    draft: DraftView,
 }
 
 impl SteerWatch {
@@ -176,17 +185,20 @@ impl SteerWatch {
         ctx: Arc<RwLock<RequestContext>>,
         flag: Arc<AtomicBool>,
         deferred: DeferredSteers,
+        draft: DraftView,
     ) -> Self {
         Self {
             ctx,
             flag,
             deferred,
+            draft,
         }
     }
 
     /// Does nothing while a turn holds the context: the turn's own start hands steers
-    /// over, and the next tick after it asks again.
-    fn poll(&self) {
+    /// over, and the next tick after it asks again. A steer a draft held back breaks on
+    /// the first tick after the draft is cleared, with no line submitted.
+    pub(super) fn poll(&self) {
         if self.flag.load(Ordering::Acquire) {
             return;
         }
@@ -194,7 +206,7 @@ impl SteerWatch {
             return;
         };
         let now = SystemTime::now();
-        if self.deferred.any_ready_undeferred(&ctx, now) {
+        if self.deferred.any_ready_undeferred(&ctx, now, &self.draft) {
             self.flag.store(true, Ordering::Release);
         }
     }

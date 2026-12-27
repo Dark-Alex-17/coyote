@@ -28,7 +28,7 @@ use crate::config::mesh_config::{
 use crate::config::mesh_digest::{MESH_DIGEST_MIN_INTERVAL, MESH_DIGEST_MIN_NEW_MESSAGES};
 use crate::config::mesh_envoy::{
     DECLINED_FALLBACK_TEXT, PROVIDER_REFUSAL_TEXT, SHUTTING_DOWN_REPLY_TEXT, TIMED_OUT_REPLY_TEXT,
-    UNAVAILABLE_REPLY_TEXT,
+    UNAVAILABLE_REPLY_TEXT, steer_escalation_line,
 };
 use crate::config::paths::log_config;
 use crate::config::todo::TodoList;
@@ -3175,7 +3175,8 @@ fn the_configuration_page_gives_every_steering_key_the_code_default() {
 }
 
 /// Mesh.md's and Mesh-Trust-Model.md's steering sections say steering is off until the
-/// user turns it on.
+/// user turns it on, and Mesh.md and Mesh-Commands.md quote the line a filed steer prints
+/// and say a cleared draft lets a steer turn start.
 #[test]
 fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
     let declarations = mesh_function_declarations();
@@ -3193,6 +3194,14 @@ fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
         "the steering help no longer says {records:?}"
     );
     let off = "Steering is off unless you turn it on".to_string();
+    let autonomous_answer = "an autonomous turn of your model may answer it";
+    assert!(
+        steer_escalation_line("<who>", "<text>", "<id>", true)
+            .plain()
+            .contains(autonomous_answer),
+        "the autonomous steer line no longer says {autonomous_answer:?}"
+    );
+    let filed_line = steer_escalation_line("<who>", "<text>", "<id>", false).plain();
     let mesh_needles = [
         off.clone(),
         format!(
@@ -3203,14 +3212,24 @@ fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
         "an escalated proposal reaches the model only as a steer".to_string(),
         "`mesh.steering.autonomous_turns: true`".to_string(),
         "In the REPL such a turn starts only while the prompt is empty".to_string(),
+        "Clearing the line without pressing Enter starts the turn within about a second"
+            .to_string(),
+        format!("`` {filed_line} ``"),
+        format!("`{autonomous_answer}`"),
+        "is refused by naming who answered it".to_string(),
     ];
     let trust_needles = [
         off,
         "An exclusion is one of the granted user's sending session addresses".to_string(),
         records.to_string(),
     ];
+    let commands_needles = [
+        "clearing that line without pressing Enter lets the turn start".to_string(),
+        format!("`{autonomous_answer}` with them on"),
+    ];
     assert_phrase_fixture(&mesh_needles);
     assert_phrase_fixture(&trust_needles);
+    assert_phrase_fixture(&commands_needles);
 
     let Some(wiki) = wiki_dir() else { return };
     let mut hits = Vec::new();
@@ -3226,6 +3245,15 @@ fn the_mesh_and_trust_pages_describe_steering_as_the_code_runs_it() {
             needles,
         ));
     }
+    let label = "Mesh-Commands.md";
+    let heading = "### `.mesh steering autonomous`";
+    let autonomous = section(&wiki_page(&wiki, label), heading)
+        .unwrap_or_else(|| panic!("{label} has a {heading} section"));
+    hits.extend(phrase_hits(
+        &format!("{label}'s {heading} section"),
+        &autonomous,
+        &commands_needles,
+    ));
     report("steering statements the pages do not make", &hits);
 }
 

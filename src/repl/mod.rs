@@ -14,7 +14,9 @@ pub(crate) use self::completer::{ReplCompleter, command_candidates, macro_candid
 pub(crate) use self::highlighter::{CommandSpan, classify_command};
 use self::highlighter::{MacroNames, ReplHighlighter};
 use self::idle::{DeferredSteers, IdleDriver, SteerWatch};
-use self::placeholder_edit::{PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot};
+use self::placeholder_edit::{
+    DraftView, PlaceholderAwareEditMode, PlaceholderDelete, SharedLineSnapshot,
+};
 pub(crate) use self::placeholder_edit::{
     placeholder_ending_at, placeholder_starting_at, recorded_placeholder_indices,
     strip_recorded_placeholders,
@@ -669,12 +671,14 @@ impl Repl {
         let ctx = Arc::new(RwLock::new(ctx));
         let macro_names = MacroNames::default();
         let steer_break = Arc::new(AtomicBool::new(false));
+        let snapshot = SharedLineSnapshot::default();
         let editor = Self::create_editor(
             Arc::clone(&ctx),
             app.as_ref(),
             &printer,
             macro_names.clone(),
             Arc::clone(&steer_break),
+            Arc::clone(&snapshot),
         )?;
         let prompt = ReplPrompt::new(Arc::clone(&ctx));
         let abort_signal = create_abort_signal();
@@ -683,7 +687,12 @@ impl Repl {
         let idle = IdleDriver::start_with_steering(
             Arc::clone(&ctx),
             Arc::clone(&app_state),
-            SteerWatch::new(Arc::clone(&ctx), steer_break, deferred_steers.clone()),
+            SteerWatch::new(
+                Arc::clone(&ctx),
+                steer_break,
+                deferred_steers.clone(),
+                DraftView::new(snapshot),
+            ),
         );
         let envoy = EnvoyRunner::start(app_state);
         envoy.attach();
@@ -980,9 +989,9 @@ impl Repl {
         printer: &PromptPrinter,
         macro_names: MacroNames,
         steer_break: Arc<AtomicBool>,
+        snapshot: SharedLineSnapshot,
     ) -> Result<Reedline> {
         let completer = ReplCompleter::new(Arc::clone(&ctx));
-        let snapshot = SharedLineSnapshot::default();
         let highlighter =
             ReplHighlighter::new(Arc::clone(&ctx), macro_names, Arc::clone(&snapshot));
         let menu = Self::create_menu();
@@ -2373,7 +2382,8 @@ pub(crate) async fn ask(
 }
 
 /// The turn a break from the idle driver opens. A draft the owner has started holds
-/// back every steer ready now and opens none; an empty prompt claims the newest.
+/// back every steer ready now and opens none; an empty prompt claims the newest, and
+/// the draft that held steers back is gone, so they are held back no more.
 fn steer_turn_at_break(
     ctx: &RequestContext,
     draft: &str,
@@ -2384,6 +2394,7 @@ fn steer_turn_at_break(
         deferred.defer_claimable(ctx, now);
         return None;
     }
+    deferred.clear();
     begin_steer_turn(ctx, now)
 }
 
@@ -16430,14 +16441,23 @@ mod steer_turn_tests {
         source[start..start + len].to_string()
     }
 
-    /// A driver watching `ctx` for a ready steer; returns it with its break flag.
+    /// The prompt's line as the highlighter would leave it, and the watch's view of it.
+    fn draft_of(line: &str) -> (SharedLineSnapshot, DraftView) {
+        let snapshot = SharedLineSnapshot::default();
+        snapshot.lock().line = line.to_string();
+        (Arc::clone(&snapshot), DraftView::new(snapshot))
+    }
+
+    /// A driver watching `ctx` for a ready steer behind a prompt holding `draft`;
+    /// returns it with its break flag.
     fn watch(
         ctx: &Arc<RwLock<RequestContext>>,
         deferred: &DeferredSteers,
+        draft: DraftView,
     ) -> (IdleDriver, Arc<AtomicBool>) {
         let flag = Arc::new(AtomicBool::new(false));
         let app = Arc::clone(&ctx.read().app);
-        let watch = SteerWatch::new(Arc::clone(ctx), Arc::clone(&flag), deferred.clone());
+        let watch = SteerWatch::new(Arc::clone(ctx), Arc::clone(&flag), deferred.clone(), draft);
         let driver = IdleDriver::start_with_steering(Arc::clone(ctx), app, watch);
         (driver, flag)
     }
@@ -16546,7 +16566,7 @@ mod steer_turn_tests {
         let (steering, ctx) = SteeringNode::start("repl-steer-held").await;
         steering.file_steer("s1", "held-probe");
         let ctx = Arc::new(RwLock::new(ctx));
-        let (driver, flag) = watch(&ctx, &DeferredSteers::default());
+        let (driver, flag) = watch(&ctx, &DeferredSteers::default(), draft_of("").1);
 
         {
             let mut turn = ctx.write();
@@ -16572,7 +16592,7 @@ mod steer_turn_tests {
         steering.file_steer("s1", "first-probe");
         let ctx = Arc::new(RwLock::new(ctx));
         let deferred = DeferredSteers::default();
-        let (driver, flag) = watch(&ctx, &deferred);
+        let (driver, flag) = watch(&ctx, &deferred, draft_of("half a line").1);
 
         assert!(
             !raised_within(&flag, POLLS).await,
@@ -16610,6 +16630,43 @@ mod steer_turn_tests {
         steering.stop().await;
     }
 
+    /// A steer a typed draft held back stays held while the prompt holds any draft,
+    /// and breaks on the next poll once the draft is erased without Enter; the break
+    /// at the empty prompt starts the steer turn and lifts the hold.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn clearing_the_draft_that_held_a_steer_back_breaks_for_it_on_the_next_poll() {
+        let (steering, mut ctx) = SteeringNode::start("repl-steer-cleared").await;
+        autonomous(&mut ctx);
+        let handle = steering.file_steer("s1", "cleared-probe");
+        let deferred = DeferredSteers::default();
+        assert!(steer_turn_at_break(&ctx, "half a line", &deferred).is_none());
+        let ctx = Arc::new(RwLock::new(ctx));
+        let flag = Arc::new(AtomicBool::new(false));
+        let (line, draft) = draft_of("half a line");
+        let watch = SteerWatch::new(Arc::clone(&ctx), Arc::clone(&flag), deferred.clone(), draft);
+
+        watch.poll();
+        assert!(!flag.load(Ordering::Acquire), "a draft still holds it back");
+        line.lock().line = "half".to_string();
+        watch.poll();
+        assert!(
+            !flag.load(Ordering::Acquire),
+            "a shorter draft still holds it back"
+        );
+
+        line.lock().line.clear();
+        watch.poll();
+        assert!(
+            flag.load(Ordering::Acquire),
+            "the erased draft lets the steer break"
+        );
+
+        let turn = steer_turn_at_break(&ctx.read(), "", &deferred).expect("the steer turn");
+        assert_eq!(turn.handle, handle);
+        assert!(steer_mark(&steering.mesh, "s1").turn_begun);
+        steering.stop().await;
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_steer_no_turn_can_claim_never_breaks_past_a_held_back_one() {
         let (steering, mut ctx) = SteeringNode::start("repl-steer-unclaimable").await;
@@ -16629,7 +16686,7 @@ mod steer_turn_tests {
         );
         assert!(steer_turn_ready(&ctx, now), "the held-back steer is ready");
         let ctx = Arc::new(RwLock::new(ctx));
-        let (driver, flag) = watch(&ctx, &deferred);
+        let (driver, flag) = watch(&ctx, &deferred, draft_of("half a line").1);
 
         assert!(
             !raised_within(&flag, POLLS).await,

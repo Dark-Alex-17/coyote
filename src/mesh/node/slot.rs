@@ -1405,6 +1405,16 @@ impl MeshSlot {
         close_question(&store, record, by, &self.closes)
     }
 
+    /// Who in this process closed the question `id`, once it is no longer filed. `None`
+    /// while it is still filed, and when another process closed it or the close is no
+    /// longer remembered.
+    pub(crate) fn closed_by(&self, id: &str) -> Option<Closer> {
+        match self.open_to_close(id) {
+            Err(CloseError::AlreadyClosed { by }) => by,
+            _ => None,
+        }
+    }
+
     /// `open_question`, with a question already gone read as a close lost to whoever in
     /// this process closed it.
     fn open_to_close(&self, id: &str) -> Result<(Arc<InboundStore>, InboundRecord), CloseError> {
