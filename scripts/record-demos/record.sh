@@ -116,7 +116,7 @@ usage() {
   echo "tape sets \"start_after\" to one word, such as \"Joined\", and its trigger"
   echo "is one word too."
   echo "An optional \"mesh\" string in the scenario holds more YAML lines for the"
-  echo "mesh: block, such as \"steering:\\n  enabled: true\\n\"."
+  printf '%s\n' "mesh: block, such as \"steering:\\n  enabled: true\\n\"."
   echo "Start the filmed session with --session, and have the tape wait for what"
   echo "the peer's message causes."
   echo

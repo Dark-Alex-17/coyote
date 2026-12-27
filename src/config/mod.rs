@@ -134,7 +134,7 @@ pub use self::skill_registry::SkillRegistry;
 pub(crate) use self::skill_registry::mcp_not_enabled_warning;
 pub(crate) use self::skill_registry::{ActivatedSkill, SkillBodyMode, skill_unloaded_block};
 pub(crate) use self::steer_turn::SteerTurn;
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) use self::steer_turn::steer_turn_ready;
 pub(crate) use self::steer_turn::{autonomous_candidates, begin_steer_turn, claimable_steers};
 #[cfg(test)]

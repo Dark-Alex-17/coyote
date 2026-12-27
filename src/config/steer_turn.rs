@@ -55,7 +55,7 @@ pub(crate) fn begin_steer_turn(ctx: &RequestContext, now: SystemTime) -> Option<
 }
 
 /// Whether `begin_steer_turn` would begin a turn now; claims nothing.
-#[cfg(test)]
+#[cfg(all(test, unix))]
 pub(crate) fn steer_turn_ready(ctx: &RequestContext, now: SystemTime) -> bool {
     ctx.app
         .mesh

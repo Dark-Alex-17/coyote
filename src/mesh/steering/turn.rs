@@ -108,7 +108,7 @@ impl MeshSlot {
     }
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
     use crate::client::{Model, ModelData};
@@ -127,7 +127,6 @@ mod tests {
     use std::time::{Duration, SystemTime};
     use tokio::task::JoinHandle;
 
-    #[cfg(unix)]
     /// A node from `steering_node` for a sender derived from `tag`, which it has not
     /// heard.
     async fn steering_node_for(
@@ -138,23 +137,19 @@ mod tests {
         (node, slot, sender, relay_handle)
     }
 
-    #[cfg(unix)]
     fn begin(slot: &MeshSlot, now: SystemTime) -> Option<SteerTurn> {
         slot.begin_steer_turn(slot.open_steers(now))
     }
 
-    #[cfg(unix)]
     fn ready(slot: &MeshSlot, now: SystemTime) -> bool {
         slot.steer_turn_ready(slot.open_steers(now))
     }
 
-    #[cfg(unix)]
     fn claimed(slot: &MeshSlot, id: &str) -> bool {
         steer_mark(slot, id).turn_begun
     }
 
     /// A test context on `$slot`, steering-capable with autonomous turns off.
-    #[cfg(unix)]
     macro_rules! capable_ctx {
         ($slot:expr) => {{
             let mut ctx = create_test_ctx();
@@ -175,7 +170,6 @@ mod tests {
         }};
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_session_takes_a_steer_turn_only_when_autonomous_and_capable() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-session").await;
@@ -235,7 +229,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_steer_already_handed_to_the_model_is_not_claimed_as_a_turn() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-handed").await;
@@ -271,7 +264,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial_test::serial]
     async fn in_a_headless_run_only_the_owner_s_autonomous_session_takes_a_steer_turn() {
@@ -313,7 +305,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_unproven_or_withheld_session_takes_no_steer_turn() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-unproven").await;
@@ -354,7 +345,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn two_open_steers_give_two_turns_then_none() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-two").await;
@@ -411,7 +401,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_expired_steer_is_not_claimed() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-expired").await;
@@ -433,7 +422,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_steer_claimed_elsewhere_gives_no_turn() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-double").await;
@@ -450,7 +438,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn noting_a_steer_step_tells_taken_from_refused_and_unsaved() {
         let (_node, slot, sender, relay_handle) = steering_node_for("steer-turn-note").await;
@@ -494,7 +481,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_record_without_a_steer_gives_no_turn() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-question").await;
@@ -516,7 +502,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn a_claimed_steer_stays_claimed_after_a_restart() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-restart").await;
@@ -545,7 +530,6 @@ mod tests {
         relay_handle.abort();
     }
 
-    #[cfg(unix)]
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn an_untitled_steer_taken_as_a_turn_is_named_by_its_first_line_to_the_owner() {
         let (node, slot, sender, relay_handle) = steering_node_for("steer-turn-untitled").await;
