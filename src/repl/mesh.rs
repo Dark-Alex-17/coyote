@@ -130,8 +130,8 @@ pub(crate) struct VerbSpec {
     pub(crate) verb: &'static str,
     id: Verb,
     pub(crate) usage: &'static str,
-    /// The flags `parse_mutation_args` reads for it, each named in `usage`. A command whose
-    /// handler reads its own arguments has none.
+    /// Every flag it accepts, each named in `usage`, whether `parse_mutation_args` or its
+    /// own handler reads it.
     pub(crate) flags: &'static [&'static str],
     /// The flags `parse_mutation_args` reads for it only to refuse them with what to pass
     /// instead, so `usage` does not name them.
@@ -259,7 +259,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "on",
         id: Verb::On,
         usage: ".mesh on [--yes] [--fresh]",
-        flags: &[],
+        flags: &["--yes", "--fresh"],
         refused_flags: &[],
         summary: "Join the mesh for this session only; config.yaml is not changed",
         note: Some(
@@ -271,7 +271,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "off",
         id: Verb::Off,
         usage: ".mesh off [--yes]",
-        flags: &[],
+        flags: &["--yes"],
         refused_flags: &[],
         summary: "Leave the mesh and drop the mesh__* tools",
         note: Some(
@@ -283,7 +283,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "connect",
         id: Verb::Connect,
         usage: ".mesh connect <code> [--user|--session]",
-        flags: &[],
+        flags: &["--user", "--session"],
         refused_flags: &[],
         summary: "Use an invite code someone sent you: trust them and get a reply code to send back",
         note: Some(
@@ -307,7 +307,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "session",
         id: Verb::Session,
         usage: ".mesh session name <user>/<session> \"label\" | <user>/<session> --clear",
-        flags: &[],
+        flags: &["--clear"],
         refused_flags: &[],
         summary: "Give one session the label you call it, or clear it; the user's name is `.mesh people name`",
         note: Some(
@@ -355,7 +355,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "name",
         id: Verb::PeopleName,
         usage: ".mesh people name <user> \"name\" | <user> --clear",
-        flags: &[],
+        flags: &["--clear"],
         refused_flags: &[],
         summary: "Give a user the name you call them, or clear it; `.mesh session name` labels one session",
         note: Some(
@@ -521,7 +521,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "find",
         id: Verb::NetworkFind,
         usage: ".mesh network find [--keep] [--yes]",
-        flags: &[],
+        flags: &["--keep", "--yes"],
         refused_flags: &[],
         summary: "Add 1 to 3 public entries to the mesh service config, then restart it",
         note: Some(
@@ -543,7 +543,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "remove",
         id: Verb::NetworkRemove,
         usage: ".mesh network remove <name> [--yes]",
-        flags: &[],
+        flags: &["--yes"],
         refused_flags: &[],
         summary: "Remove a public entry Coyote added, then restart the mesh service",
         note: Some(
@@ -555,7 +555,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "send",
         id: Verb::MessagingSend,
         usage: ".mesh messaging send <session> [--yes] \"text\" [--attach <path> [--force]]",
-        flags: &[],
+        flags: &["--yes", "--attach", "--force"],
         refused_flags: &[],
         summary: "Send your own text to one session, bypassing the model",
         note: Some(REPLY_LANDS_NOTE),
@@ -565,7 +565,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "broadcast",
         id: Verb::MessagingBroadcast,
         usage: ".mesh messaging broadcast [--yes] \"text\"",
-        flags: &[],
+        flags: &["--yes"],
         refused_flags: &[],
         summary: "Send a bulletin to every trusted session that is reachable",
         note: Some(
@@ -613,7 +613,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "follow-up",
         id: Verb::MessagingFollowUp,
         usage: ".mesh messaging follow-up <id> [\"text\"] [--attach <path> [--force]]",
-        flags: &[],
+        flags: &["--attach", "--force"],
         refused_flags: &[],
         summary: "Follow up on a message you sent or a question you asked",
         note: Some(
@@ -637,7 +637,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "memory",
         id: Verb::EnvoyMemory,
         usage: ".mesh envoy memory forget <user|all> [thread] [--yes|--dry-run]",
-        flags: &[],
+        flags: &["--yes", "--dry-run"],
         refused_flags: &[],
         summary: "Forget what the envoy remembers of a user's threads: one user, one of their threads, or everything",
         note: Some(
@@ -661,7 +661,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "answer",
         id: Verb::EnvoyAnswer,
         usage: ".mesh envoy answer <id> [\"text\"] [--attach <path> [--force]]",
-        flags: &[],
+        flags: &["--attach", "--force"],
         refused_flags: &[],
         summary: "Answer a question another session escalated to you",
         note: Some(
@@ -772,7 +772,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "request",
         id: Verb::FilesRequest,
         usage: ".mesh files request <session> <path>... [--reason \"text\"] [--yes]",
-        flags: &[],
+        flags: &["--reason", "--yes"],
         refused_flags: &[],
         summary: "Ask a trusted session's user for access to files it does not share yet",
         note: Some(
@@ -784,7 +784,7 @@ pub(crate) const COMMANDS: &[VerbSpec] = &[
         verb: "fetch",
         id: Verb::FilesFetch,
         usage: ".mesh files fetch <session> <path> [--if-sha256 <hex>]",
-        flags: &[],
+        flags: &["--if-sha256"],
         refused_flags: &[],
         summary: "Fetch one file a trusted session shares into your session's staging inbox",
         note: Some(
@@ -5434,9 +5434,24 @@ mod tests {
                 "--label",
             ];
 
-            /// The verbs read through `parse_mutation_args` and every flag each accepts,
-            /// refused-with-teaching ones included.
-            const ACCEPTED: [(&str, &str, &[&str]); 15] = [
+            /// Every verb that takes a flag and every flag each accepts, refused-with-teaching
+            /// ones included, whether `parse_mutation_args` or the verb's own handler reads
+            /// them.
+            const ACCEPTED: [(&str, &str, &[&str]); 29] = [
+                ("", "on", &["--yes", "--fresh"]),
+                ("", "off", &["--yes"]),
+                ("", "connect", &["--user", "--session"]),
+                ("", "session", &["--clear"]),
+                ("people", "name", &["--clear"]),
+                ("network", "find", &["--keep", "--yes"]),
+                ("network", "remove", &["--yes"]),
+                ("messaging", "send", &["--yes", "--attach", "--force"]),
+                ("messaging", "broadcast", &["--yes"]),
+                ("messaging", "follow-up", &["--attach", "--force"]),
+                ("envoy", "memory", &["--yes", "--dry-run"]),
+                ("envoy", "answer", &["--attach", "--force"]),
+                ("files", "request", &["--reason", "--yes"]),
+                ("files", "fetch", &["--if-sha256"]),
                 (
                     "messaging",
                     "inbox",
@@ -5505,12 +5520,34 @@ mod tests {
                 ),
             ];
 
-            /// `files grant` reads its flags after the request id.
+            /// The verbs whose line ends in a name or a message, where a word starting `--`
+            /// that they do not read is part of that text rather than refused.
+            const FREE_TEXT: [(&str, &str); 6] = [
+                ("", "session"),
+                ("people", "name"),
+                ("messaging", "send"),
+                ("messaging", "broadcast"),
+                ("messaging", "follow-up"),
+                ("envoy", "answer"),
+            ];
+
+            /// The verbs that refuse a flag they do not take, each with what it accepts.
+            fn refusing()
+            -> impl Iterator<Item = (&'static str, &'static str, &'static [&'static str])>
+            {
+                ACCEPTED
+                    .into_iter()
+                    .filter(|(group, verb, _)| !FREE_TEXT.contains(&(*group, *verb)))
+            }
+
+            /// `files grant` reads its flags after the request id and `envoy memory` after
+            /// `forget`.
             fn line(group: &str, verb: &str, tail: &str) -> String {
-                if (group, verb) == ("files", "grant") {
-                    format!(".mesh files grant req-1 {tail}")
-                } else {
-                    format!(".mesh {group} {verb} {tail}")
+                match (group, verb) {
+                    ("files", "grant") => format!(".mesh files grant req-1 {tail}"),
+                    ("envoy", "memory") => format!(".mesh envoy memory forget {tail}"),
+                    ("", verb) => format!(".mesh {verb} {tail}"),
+                    (group, verb) => format!(".mesh {group} {verb} {tail}"),
                 }
             }
 
@@ -5518,8 +5555,9 @@ mod tests {
                 match flag {
                     "--older-than" | "--for" | "--expires" => format!("{flag} 30m"),
                     "--uses" => format!("{flag} 2"),
+                    "--if-sha256" => format!("{flag} {}", "ab".repeat(32)),
                     "--note" | "--intro" | "--confirm" | "--peer" | "--prefix" | "--next"
-                    | "--label" => format!("{flag} x"),
+                    | "--label" | "--reason" => format!("{flag} x"),
                     _ => flag.to_string(),
                 }
             }
@@ -5569,9 +5607,10 @@ mod tests {
                 let _capture = capture::install();
                 let _script = prompt_script::install(&[]);
                 let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
-                for (group, verb, accepted) in ACCEPTED {
+                for (group, verb, accepted) in refusing() {
                     let refused = KNOWN_FLAGS
                         .into_iter()
+                        .chain(COMMANDS.iter().flat_map(|spec| spec.flags.iter().copied()))
                         .filter(|flag| !accepted.contains(flag))
                         .chain(["--bogus"]);
                     for flag in refused {
@@ -5594,7 +5633,7 @@ mod tests {
                 let _capture = capture::install();
                 let _script = prompt_script::install(&[]);
                 let mut ctx = test_ctx(CtxMode::Tools, MeshConfig::default());
-                for (group, verb, accepted) in ACCEPTED {
+                for (group, verb, accepted) in refusing() {
                     for flag in accepted {
                         let line = line(group, verb, &format!("{} --bogus", with_value(flag)));
                         assert_eq!(

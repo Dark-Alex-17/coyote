@@ -184,21 +184,10 @@ pub(crate) struct NewInvite {
     pub label: Option<String>,
 }
 
-/// What the caller of `redeem` decided, with whatever it wants handed back.
-pub(crate) enum Spend<T> {
-    Consume(T),
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "no caller of redeem declines a use yet")
-    )]
-    Keep(T),
-}
-
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum Redeemed<T> {
     NoOpenInvite,
     Spent(T),
-    Kept(T),
 }
 
 pub(crate) struct InviteStore {
@@ -271,30 +260,29 @@ impl InviteStore {
         Ok(cancelled.unwrap_or(false))
     }
 
-    /// Runs `act` on the open invite `token` matches, with the store locked from the
-    /// lookup through the write, so a use is checked, acted on and spent once even when
-    /// two redeems race. `act` is not called when no open invite matches; when it fails,
-    /// nothing is written and its error comes back. When `act` succeeds but the write
-    /// then fails, what `act` did stands, no use is spent and the write's error comes back.
+    /// Runs `act` on the open invite `token` matches and spends one of its uses, with the
+    /// store locked from the lookup through the write, so a use is checked, acted on and
+    /// spent once even when two redeems race. `act` is not called when no open invite
+    /// matches; when it fails, nothing is written, no use is spent and its error comes
+    /// back. When `act` succeeds but the write then fails, what `act` did stands, no use
+    /// is spent and the write's error comes back.
     pub(crate) fn redeem<T>(
         &self,
         token: &[u8; TOKEN_LEN],
         now: SystemTime,
-        act: impl FnOnce(&InviteRecord) -> Result<Spend<T>>,
+        act: impl FnOnce(&InviteRecord) -> Result<T>,
     ) -> Result<Redeemed<T>> {
         let redeemed = self.file.with_locked_if_exists(|mut records| {
             let outcome = match find_open(&records, token, now) {
                 None => Redeemed::NoOpenInvite,
-                Some(index) => match act(&records[index])? {
-                    Spend::Keep(value) => Redeemed::Kept(value),
-                    Spend::Consume(value) => {
-                        records[index].uses_left -= 1;
-                        if records[index].uses_left == 0 {
-                            records.remove(index);
-                        }
-                        Redeemed::Spent(value)
+                Some(index) => {
+                    let value = act(&records[index])?;
+                    records[index].uses_left -= 1;
+                    if records[index].uses_left == 0 {
+                        records.remove(index);
                     }
-                },
+                    Redeemed::Spent(value)
+                }
             };
             if prune(&mut records, now) || matches!(outcome, Redeemed::Spent(_)) {
                 self.file.write_all(&records)?;
@@ -345,9 +333,7 @@ mod tests {
     }
 
     fn consume(store: &InviteStore, token: &[u8; TOKEN_LEN], now: SystemTime) -> Redeemed<()> {
-        store
-            .redeem(token, now, |_| Ok(Spend::Consume(())))
-            .unwrap()
+        store.redeem(token, now, |_| Ok(())).unwrap()
     }
 
     fn on_disk(store: &InviteStore) -> Vec<InviteRecord> {
@@ -445,40 +431,19 @@ mod tests {
         token_of(&store, invite(1, 600), t_epoch(1_000));
 
         let seen = store
-            .redeem(&token, t_epoch(1_100), |record| {
-                Ok(Spend::Consume(record.uses_left))
-            })
+            .redeem(&token, t_epoch(1_100), |record| Ok(record.uses_left))
             .unwrap();
 
         assert_eq!(seen, Redeemed::Spent(2));
     }
 
     #[test]
-    fn an_act_that_declines_consumes_nothing() {
-        let (store, _tmp) = store("invites-keep");
-        let token = token_of(&store, invite(1, 600), t_epoch(1_000));
-        let before = fs::read_to_string(store.path()).unwrap();
-
-        let kept = store
-            .redeem(&token, t_epoch(1_100), |_| Ok(Spend::Keep("no")))
-            .unwrap();
-
-        assert_eq!(kept, Redeemed::Kept("no"));
-        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
-        assert_eq!(consume(&store, &token, t_epoch(1_200)), Redeemed::Spent(()));
-    }
-
-    #[test]
-    fn a_decline_still_prunes_expired_invites() {
-        let (store, _tmp) = store("invites-keep-prunes");
+    fn redeeming_also_prunes_expired_invites() {
+        let (store, _tmp) = store("invites-redeem-prunes");
         token_of(&store, invite(1, 100), t_epoch(1_000));
-        let token = token_of(&store, invite(1, 600), t_epoch(1_000));
+        let token = token_of(&store, invite(2, 600), t_epoch(1_000));
 
-        let kept = store
-            .redeem(&token, t_epoch(1_200), |_| Ok(Spend::Keep(())))
-            .unwrap();
-
-        assert_eq!(kept, Redeemed::Kept(()));
+        assert_eq!(consume(&store, &token, t_epoch(1_200)), Redeemed::Spent(()));
         assert_eq!(on_disk(&store).len(), 1);
         assert_eq!(on_disk(&store)[0].uses_left, 1);
     }
@@ -500,6 +465,23 @@ mod tests {
     }
 
     #[test]
+    fn an_act_that_errors_leaves_every_use_and_a_later_redeem_spends_one() {
+        let (store, _tmp) = store("invites-act-error-multi-use");
+        let token = token_of(&store, invite(3, 600), t_epoch(1_000));
+        let before = fs::read_to_string(store.path()).unwrap();
+
+        let err = store
+            .redeem::<()>(&token, t_epoch(1_100), |_| Err(anyhow!("trust failed")))
+            .unwrap_err();
+
+        assert_eq!(err.to_string(), "trust failed");
+        assert_eq!(fs::read_to_string(store.path()).unwrap(), before);
+        assert_eq!(on_disk(&store)[0].uses_left, 3);
+        assert_eq!(consume(&store, &token, t_epoch(1_200)), Redeemed::Spent(()));
+        assert_eq!(on_disk(&store)[0].uses_left, 2);
+    }
+
+    #[test]
     fn an_act_that_succeeds_before_the_write_fails_stands_and_spends_nothing() {
         let (store, tmp) = store("invites-act-then-write-fails");
         let token = token_of(&store, invite(1, 600), t_epoch(1_000));
@@ -512,7 +494,7 @@ mod tests {
                 acted.fetch_add(1, Ordering::SeqCst);
                 fs::rename(store.path(), &aside)?;
                 fs::create_dir_all(store.path().join("blocks-the-rename"))?;
-                Ok(Spend::Consume(()))
+                Ok(())
             })
             .unwrap_err();
 
@@ -545,7 +527,7 @@ mod tests {
             ("unknown", unknown, t_epoch(1_000)),
         ] {
             let outcome = store
-                .redeem(&token, now, |_| -> Result<Spend<()>> {
+                .redeem(&token, now, |_| -> Result<()> {
                     panic!("the act ran for the {name} invite")
                 })
                 .unwrap();
@@ -811,7 +793,7 @@ mod tests {
                         .redeem(&token, t_epoch(1_100), |_| {
                             acts.fetch_add(1, Ordering::SeqCst);
                             std::thread::sleep(Duration::from_millis(50));
-                            Ok(Spend::Consume(()))
+                            Ok(())
                         })
                         .unwrap()
                 })

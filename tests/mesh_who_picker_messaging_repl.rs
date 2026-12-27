@@ -674,8 +674,7 @@ fn bare_envoy_memory_forget_offers_remembered_users() {
     exit_clean(&mut session);
 }
 
-/// Spec (owner ruling): files list and files allow --peer take `<who>` as optional, so
-/// they get no picker.
+/// Files list and files allow --peer take `<who>` as optional, so they get no picker.
 #[test]
 fn optional_who_verbs_get_no_picker() {
     let probe = new_probe("optional");
