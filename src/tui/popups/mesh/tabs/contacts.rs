@@ -62,6 +62,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     }),
     header: Some(HEADER),
     folded: &[RowKey::Group(Standing::Blocked)],
+    empty: "No contacts yet.",
     ..TabSpec::EMPTY
 };
 
@@ -702,7 +703,7 @@ fn card_pane(
         toned_value(trust, Tone::Standing(session.standing), why, tone),
     );
     if let Some(heard) = session.last_heard {
-        fields = fields.field("Last heard", format!("{} ago", elapsed(heard, now)));
+        fields = fields.field("Last seen", format!("{} ago", elapsed(heard, now)));
     }
     pane = pane.section(fields);
     if let Some(refusal) = &view.pins_refusal {

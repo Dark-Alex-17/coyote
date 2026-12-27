@@ -1,5 +1,5 @@
 //! The Me tab: this session on the mesh, the card others see, the envoy that
-//! answers for it, the mesh settings config.yaml holds and the mesh key.
+//! answers for it, the mesh settings config.yaml holds and the user ID.
 
 use super::super::actions::{ActionSpec, Target};
 use super::super::tree::{self, MeRow, RowKey, Tone, Tree, printable};
@@ -28,7 +28,7 @@ const ON_MESH: &str = "On the mesh";
 const CARD: &str = "Your status card";
 const ENVOY: &str = "Envoy";
 const SETTINGS: &str = "Settings";
-const KEY: &str = "Mesh key";
+const KEY: &str = "User ID";
 const TITLE_MARK: &str = "◆"; // debris-exempt: the glyph is drawn
 const BETWEEN: &str = " · "; // debris-exempt: the glyph is drawn
 const PLACEHOLDER: &str = "\"…\""; // debris-exempt: the glyph is drawn
@@ -42,15 +42,17 @@ const ENVOY_FOOTER: &[&str] = &[
     "F forget all memory…", // debris-exempt: the ellipsis is drawn
 ];
 const LEAVE_FOOTER: &[&str] = &["l leave the mesh…"]; // debris-exempt: the ellipsis is drawn
-const KEY_FOOTER: &[&str] = &["R rotate key…"]; // debris-exempt: the ellipsis is drawn
+const KEY_FOOTER: &[&str] = &["R new user ID…"]; // debris-exempt: the ellipsis is drawn
 /// Room for the longest setting's name, wider than a ruled pane's field names.
 const SETTING_NAME_COLUMNS: usize = 15;
 /// How `mesh_settings_rows` shows a setting config.yaml leaves unset.
 const UNSET: &str = "null";
+/// The config section that names the mesh service, shown as written.
+const SERVICE_KEY: &str = "mesh.rnsd";
 const NOT_CARD: &str = "Highlight your status card";
 const NOT_ENVOY: &str = "Highlight the envoy";
 const NOT_LEAVING: &str = "Highlight On the mesh or Settings";
-const NOT_KEY: &str = "Highlight the mesh key";
+const NOT_KEY: &str = "Highlight your user ID";
 const NO_NOTE: &str = "There is no note to clear";
 const BRIEF_MODES: [MeshBrief; 3] = [MeshBrief::Auto, MeshBrief::Manual, MeshBrief::Off];
 /// Narrower than the other tabs' lists: the rows are short and the panes
@@ -238,7 +240,7 @@ static ACTIONS: &[ActionSpec] = &[
     ActionSpec {
         verb: Some(Verb::ConfigRotateIdentity),
         key: "R",
-        label: "Rotate the mesh key...",
+        label: "Get a new user ID...",
         applies: |target, _| key(target),
         command: |target| {
             key(target).ok()?;
@@ -673,9 +675,9 @@ fn settings_pane(view: &MeshView, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
         ))
         .line(line(
             "Mesh service",
-            "rnsd on this machine".to_string(),
+            "On this machine".to_string(),
             Tone::Name,
-            format!("mesh.rnsd ({instance} instance{port})"),
+            format!("{SERVICE_KEY} ({instance} instance{port})"),
         ))
         .line(line("Mailbox", mailbox, mailbox_tone, mailbox_key))
         .line(line("Limits", limit, Tone::Name, "mesh.peer_max_*".into()))
@@ -702,7 +704,7 @@ fn key_pane(this: &ThisSession, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
             toned(
                 printable(this.user.short()),
                 Tone::Name,
-                Some("your key".into()),
+                Some("your user ID".into()),
                 tone,
             ),
         )
@@ -720,7 +722,7 @@ fn key_pane(this: &ThisSession, tone: &dyn Fn(Tone) -> Style) -> DetailPane {
         .footer(KEY_FOOTER)
         .section(fields)
         .section(note(
-            "A new key is minted only while the mesh is off; everyone who trusted you must trust the new one.",
+            "A new user ID is made only while the mesh is off; everyone who trusted you must trust you again.",
             tone,
         ))
 }
@@ -1040,6 +1042,10 @@ mod tests {
             .iter()
             .filter(|row| row.context == HelpContext::Popups)
             .flat_map(|row| row.keys.split(" / "))
+            .flat_map(|keys| match keys {
+                "v/1-9" => vec!["v", "1-9"],
+                keys => vec![keys],
+            })
             .chain(actions().iter().map(|spec| spec.key))
             .collect();
         fn send(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {

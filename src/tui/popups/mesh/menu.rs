@@ -87,7 +87,12 @@ impl State {
         let open = self.menu_open();
         Some(match key {
             PopupKey::Space => {
-                self.menu = !self.menu;
+                // The first load hands the area no context, so the actions
+                // are read afresh before an empty list keeps the menu shut.
+                if !open {
+                    self.on_context(cx);
+                }
+                self.menu = !open && !self.actions.is_empty();
                 if self.menu {
                     self.actions.reset_highlight();
                 }

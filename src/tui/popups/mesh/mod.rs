@@ -13,6 +13,9 @@ mod menu;
 mod off;
 #[cfg(test)]
 mod overlay_tests;
+mod status;
+#[cfg(test)]
+mod status_tests;
 mod tabs;
 #[cfg(test)]
 mod test_support;
@@ -209,7 +212,10 @@ pub(crate) struct State {
     /// The action last chosen from the menu, until its result returns or
     /// its dialog closes.
     chosen: Option<menu::Chosen>,
+    /// The last action's result, which the status line shows.
     banner: Option<Banner>,
+    /// Whether the status line's whole text is open in a dialog.
+    status_open: bool,
     /// The actions of the dialog open, else of the tab, as of the last
     /// context the area was told of.
     actions: ActionList,
@@ -257,6 +263,7 @@ impl State {
             menu: false,
             chosen: None,
             banner: None,
+            status_open: false,
             actions: ActionList::default(),
             recount: false,
             #[cfg(test)]
@@ -301,8 +308,12 @@ impl State {
         };
         let on = data.view.on;
         if !on {
+            if let Some(outcome) = self.status_key(key) {
+                return outcome;
+            }
             return match key {
                 PopupKey::Act('j') => PopupOutcome::Leave(command_line(off::JOIN)),
+                PopupKey::Esc if self.clear_status() => PopupOutcome::None,
                 PopupKey::Esc => PopupOutcome::Close,
                 _ => PopupOutcome::None,
             };
@@ -311,6 +322,10 @@ impl State {
             self.hub.get_mut().on_key(key, cx.width);
             return PopupOutcome::None;
         }
+        if let Some(outcome) = self.status_key(key) {
+            return outcome;
+        }
+        let cleared = key == PopupKey::Esc && self.clear_status();
         let selected = self.selected();
         if let Some(outcome) = self.menu_key(key, cx) {
             return outcome;
@@ -321,6 +336,8 @@ impl State {
                 self.hub.get_mut().set_detail_open(false);
                 PopupOutcome::None
             }
+            // An Esc that clears a result leaves the area open for the next.
+            PopupKey::Esc if cleared => PopupOutcome::None,
             PopupKey::Right if !self.hub.get_mut().detail_open() && self.row_pane().is_some() => {
                 self.focus_pane(cx);
                 PopupOutcome::None
@@ -368,7 +385,7 @@ impl State {
                 }
                 Some(Enter::Run(core)) => {
                     self.focus_pane(cx);
-                    self.show_banner(None);
+                    self.clear_status();
                     PopupOutcome::Run(core_job(core))
                 }
                 None => {
@@ -422,7 +439,7 @@ impl State {
         }
     }
 
-    /// A result that printed nothing and failed with nothing shows no banner.
+    /// A result that printed nothing and failed with nothing shows no status.
     /// The shown tab drops what the job may have made stale, and its panes
     /// count afresh when it says so.
     pub(crate) fn on_result(&mut self, result: RunResult) {
@@ -434,14 +451,14 @@ impl State {
         {
             self.recount = true;
         }
-        self.show_banner(result_banner(&result));
+        self.show_status(result_banner(&result));
     }
 
-    /// Shows the warnings a core job raised as a warn banner on the screen,
+    /// Shows the warnings a core job raised on the screen's status line,
     /// where the user is looking, rather than in the transcript under it.
     pub(crate) fn on_warnings(&mut self, warnings: Vec<String>) -> Result<(), Vec<String>> {
         if !warnings.is_empty() {
-            self.show_banner(Some(Banner {
+            self.show_status(Some(Banner {
                 kind: BannerKind::Warn,
                 paragraphs: warnings,
             }));
@@ -458,6 +475,8 @@ impl State {
             } else {
                 PopupPane::Dialog
             }
+        } else if self.status_open {
+            PopupPane::Dialog
         } else if self.view.as_ref().is_some_and(|data| !data.view.on) {
             PopupPane::Page
         } else if self.hub.borrow().filtering() {
@@ -496,6 +515,7 @@ impl State {
         let mut hub = self.hub.borrow_mut();
         hub.set_command(frame_state(&data.view));
         hub.set_rows(self.hub_rows(theme));
+        hub.set_empty(self.spec().empty);
         hub.set_list_header(if headed { HEADER_ROWS } else { 0 });
         let chrome = |body: Rect, buf: &mut Buffer| {
             if body.is_empty() {
@@ -507,7 +527,18 @@ impl State {
                 width: body.width + 1,
                 ..body
             };
-            let below = tab_strip(inner, buf, &tabs, self.tabs.active(), theme);
+            let mut below = tab_strip(inner, buf, &tabs, self.tabs.active(), theme);
+            if let Some(banner) = &self.banner
+                && below.height >= 2
+            {
+                below.height -= 1;
+                let row = Rect {
+                    y: below.bottom(),
+                    height: 1,
+                    ..below
+                };
+                status::draw_status(row, buf, banner, theme);
+            }
             if !on {
                 off::render(below, buf, theme);
                 return None;
@@ -534,7 +565,6 @@ impl State {
                 pane.resume_from(before);
             }
             pane.set_focused(pane_keys);
-            pane.set_banner(self.banner.clone());
             (pane, None)
         });
         drop(hub);
@@ -543,7 +573,7 @@ impl State {
             match (views, heading) {
                 (Some(views), _) => draw_views(header, buf, views, self.tab, theme),
                 (None, Some(heading)) => draw_heading(header, buf, heading, theme),
-                (None, None) => self.draw_filters(header, drawn.body.bottom(), buf, theme),
+                (None, None) => self.draw_filters(header, buf, theme),
             }
             draw_header_rule(header, drawn.detail, buf, !pane_keys, theme);
         }
@@ -556,6 +586,13 @@ impl State {
                 theme,
             }
             .render(self.actions.boxed_area(body), buf);
+        }
+        if let Some(banner) = self.banner.as_ref().filter(|_| self.status_open) {
+            DialogView {
+                dialog: &status::status_dialog(banner),
+                theme,
+            }
+            .render(area, buf);
         }
         let shown_under = self.under.as_deref().filter(|_| self.asked.is_some());
         for open in shown_under.into_iter().chain(self.modal.as_deref()) {
@@ -644,6 +681,7 @@ impl State {
     /// asks for the detail its highlighted row's pane waits on. The action
     /// menu stays as it was: `v` switches view under an open menu.
     fn show_tab(&mut self, tab: Tab, cx: &PopupCx) -> PopupOutcome {
+        self.clear_status();
         self.tab = tab;
         self.filter = 0;
         self.hub.get_mut().set_detail_open(false);
@@ -829,12 +867,13 @@ impl State {
         }
         if matches!(outcome, PopupOutcome::Run(_)) {
             self.menu = false;
-            self.show_banner(None);
+            self.clear_status();
         }
         outcome
     }
 
     fn show_modal(&mut self, open: OpenModal, cx: &PopupCx) {
+        self.clear_status();
         self.menu = false;
         self.modal = Some(Box::new(open));
         self.on_context(cx);
@@ -902,7 +941,7 @@ impl State {
             (Answer::Chose(i), _) if i < actions.len() => self.run(&actions[i], cx),
             (Answer::Chose(0) | Answer::Typed(_), Some(outcome)) => {
                 if matches!(outcome, PopupOutcome::Run(_)) {
-                    self.show_banner(None);
+                    self.clear_status();
                 }
                 outcome
             }
@@ -937,22 +976,9 @@ impl State {
         }
         self.under = next.aside;
         if matches!(next.outcome, PopupOutcome::Run(_)) {
-            self.show_banner(None);
+            self.clear_status();
         }
         self.watched_run(next.outcome)
-    }
-
-    /// Shows `banner` in the reading pane and at the foot of the list, where
-    /// a narrow screen still shows it.
-    fn show_banner(&mut self, banner: Option<Banner>) {
-        if banner.is_some() || self.banner.is_some() {
-            let text = banner
-                .as_ref()
-                .map(|banner| banner.paragraphs.join(" "))
-                .unwrap_or_default();
-            self.hub.get_mut().set_footer(Line::raw(text));
-        }
-        self.banner = banner;
     }
 }
 

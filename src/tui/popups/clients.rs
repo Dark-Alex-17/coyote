@@ -920,6 +920,7 @@ clients:
     }
 
     #[test]
+    #[serial]
     fn no_clients_says_none_are_configured() {
         let state = state_with(Data {
             clients: vec![],

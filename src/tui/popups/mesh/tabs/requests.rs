@@ -27,6 +27,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     on_enter,
     filters: FILTERS,
     badge: |view| view.requests.len(),
+    empty: "No requests.",
     ..TabSpec::EMPTY
 };
 
@@ -345,7 +346,7 @@ fn contact_pane(
     }
     let mut details = details(&sender, tone);
     if let Some((_, session)) = found {
-        details = details.line(address("Heard", heard_text(target, session), tone));
+        details = details.line(address("Last seen", heard_text(target, session), tone));
     }
     let said = match intro {
         Some(intro) => sender.said("wrote:", intro, tone).line(Line::default()),
@@ -381,7 +382,7 @@ fn standing_text(person: &Person, session: &Session) -> String {
 fn heard_text(target: &Target<'_>, session: &Session) -> String {
     let heard = session
         .last_heard
-        .map_or_else(|| "not heard yet".to_string(), |at| ago(at, target.now));
+        .map_or_else(|| "not seen yet".to_string(), |at| ago(at, target.now));
     match session.hops {
         Some(1) => format!("1 hop away, {heard}"),
         Some(hops) => format!("{hops} hops away, {heard}"),
@@ -958,6 +959,10 @@ mod tests {
             .iter()
             .filter(|row| row.context == HelpContext::Popups)
             .flat_map(|row| row.keys.split(" / "))
+            .flat_map(|keys| match keys {
+                "v/1-9" => vec!["v", "1-9"],
+                keys => vec![keys],
+            })
             .chain(actions().iter().map(|spec| spec.key))
             .collect();
         fn send(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {

@@ -13,7 +13,7 @@ expression: harness.draw()
 " │     ▾ ● ephemeris a71c04d2                       1 new │  ▾ Details (d shows addresses)                            │ "
 " │       ● ? Rebase parser-fix onto main first?        2m │    Session address  e2c9f3105a7c19be04d27f33aa01c9d8      │ "
 "R│   ▾ Bea c41d77a0                                       │    User ID          7d20e5a1c0ffee12ab34cd56ef7890a1      │ "
-" │     ▾ ○ laptop 88f2b0c4                          1 new │    Heard            3 hops away, 14 min ago               │ "
+" │     ▾ ○ laptop 88f2b0c4                          1 new │    Last seen        3 hops away, 14 min ago               │ "
 " │       ● ▣ Wants 2 files                             9m │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
 " │ ▾ KNOWN (1)                                            │  ▌ Jo (build-bot) wrote:                                  │ "
 " │   ▾ Jo 7d20e5a1                                        │  ▌ Jo's CI bot; it posts build results                    │ "

@@ -1083,7 +1083,7 @@ pub(crate) const KEY_HELP: &[HelpRow] = {
         row(Popups, "/", "Filter the list"),
         row(
             Popups,
-            "v / 1-9",
+            "v/1-9",
             "Switch to the next view or filter, or to the numbered one, where the pop-up has them",
         ),
         row(
@@ -5100,7 +5100,7 @@ mod tests {
             ),
             (
                 H::Popups,
-                "v / 1-9",
+                "v/1-9",
                 ['v', '1', '2', '3', '4', '5', '6', '7', '8', '9']
                     .map(acts)
                     .to_vec(),
@@ -5494,6 +5494,10 @@ mod tests {
         for token in label.split(" / ") {
             match token {
                 "1-9" => keys.extend(('1'..='9').map(|c| (KeyCode::Char(c), KeyModifiers::NONE))),
+                "v/1-9" => keys.extend(
+                    ['v', '1', '2', '3', '4', '5', '6', '7', '8', '9']
+                        .map(|c| (KeyCode::Char(c), KeyModifiers::NONE)),
+                ),
                 "dd" => keys.push((KeyCode::Char('d'), KeyModifiers::NONE)),
                 "Shift+Tab" => keys.push((KeyCode::BackTab, KeyModifiers::NONE)),
                 _ => {

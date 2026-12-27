@@ -32,6 +32,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     detail,
     on_enter,
     badge: |view| view.received.iter().filter(|row| row.new).count() + view.requests.len(),
+    empty: "No messages yet.",
     ..TabSpec::EMPTY
 };
 
@@ -285,7 +286,7 @@ fn received_pane(
         (None, false) => "Seen",
     };
     let delivery = if received.via_mailbox {
-        "By a propagation node that held it"
+        "By a mailbox server that held it"
     } else {
         "Directly"
     };
@@ -1110,6 +1111,10 @@ mod tests {
             .iter()
             .filter(|row| row.context == HelpContext::Popups)
             .flat_map(|row| row.keys.split(" / "))
+            .flat_map(|keys| match keys {
+                "v/1-9" => vec!["v", "1-9"],
+                keys => vec![keys],
+            })
             .chain(actions().iter().map(|spec| spec.key))
             .collect();
         fn send(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {

@@ -8,6 +8,7 @@ use crate::tui::popups::kit::list::{Column, FilterList, FilterListView, ListItem
 use crate::tui::theme::Theme;
 use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
+#[cfg(test)]
 use ratatui::text::Line;
 use ratatui::widgets::Widget;
 
@@ -87,8 +88,14 @@ impl<D> Hub<D> {
         self.list.set_items(items);
     }
 
+    #[cfg(test)]
     pub(crate) fn set_footer(&mut self, footer: Line<'static>) {
         self.list.set_footer(footer);
+    }
+
+    /// What the list says while it has no rows and no filter.
+    pub(crate) fn set_empty(&mut self, empty: &'static str) {
+        self.list.set_empty(empty);
     }
 
     pub(crate) fn set_query(&mut self, query: String) {

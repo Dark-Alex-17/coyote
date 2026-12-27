@@ -29,6 +29,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
     hints: HINTS,
     detail,
     on_enter,
+    empty: "No trusted sessions yet.",
     ..TabSpec::EMPTY
 };
 
@@ -38,6 +39,7 @@ pub(super) static DOWNLOADED: TabSpec = TabSpec {
     rows: Rows::Tree(downloaded_tree),
     hints: DOWNLOADED_HINTS,
     detail: downloaded_detail,
+    empty: "Nothing downloaded yet.",
     ..TabSpec::EMPTY
 };
 
@@ -255,9 +257,9 @@ fn presence(session: &Session, now: SystemTime) -> String {
     };
     match session.presence {
         Presence::ThisSession | Presence::Online => "Online".to_string(),
-        Presence::Quiet => heard("Quiet, last heard", session.last_heard),
+        Presence::Quiet => heard("Quiet, last seen", session.last_heard),
         Presence::Left => heard("Left", session.left_at),
-        Presence::Unheard => "Not heard from".to_string(),
+        Presence::Unheard => "Never seen".to_string(),
     }
 }
 
@@ -1006,6 +1008,10 @@ mod tests {
             .iter()
             .filter(|row| row.context == HelpContext::Popups)
             .flat_map(|row| row.keys.split(" / "))
+            .flat_map(|keys| match keys {
+                "v/1-9" => vec!["v", "1-9"],
+                keys => vec![keys],
+            })
             .chain(table.iter().map(|spec| spec.key))
             .collect();
         fn send(harness: &mut Harness, code: KeyCode, modifiers: KeyModifiers) -> Option<Command> {
@@ -1090,7 +1096,7 @@ mod tests {
                     assert_eq!(runs, enter_runs, "{chord}");
                     assert_eq!(state.pane(), PopupPane::Detail, "{chord}");
                 }
-                "Space" => assert!(state.menu, "{chord}"),
+                "Space" => assert_eq!(state.menu, !table.is_empty(), "{chord}"),
                 "/" => assert_eq!(state.pane(), PopupPane::Filter, "{chord}"),
                 "r" => {
                     assert!(command.is_none(), "{chord}");

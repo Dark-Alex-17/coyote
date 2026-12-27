@@ -40,6 +40,8 @@ pub(super) struct TabSpec {
     /// action under the default title.
     pub(super) menu: Option<MenuSpec>,
     pub(super) header: Option<&'static str>,
+    /// What the list says while it has no rows, in place of them.
+    pub(super) empty: &'static str,
     /// The rows folded the first time the tab is shown.
     pub(super) folded: &'static [RowKey],
     /// The list's width beside the reading pane while the tab is shown.
@@ -105,6 +107,7 @@ impl TabSpec {
         on_tick: |_, _| PopupOutcome::None,
         menu: None,
         header: None,
+        empty: "Nothing here yet.",
         folded: &[],
         list_columns: LIST_COLUMNS,
         filters: &[],

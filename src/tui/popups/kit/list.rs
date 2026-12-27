@@ -135,6 +135,8 @@ pub(crate) struct FilterList {
     columns: Vec<Column>,
     items: Vec<ListItem>,
     footer: Option<Line<'static>>,
+    /// Drawn faded in place of the rows while there are none and no filter.
+    empty: Option<&'static str>,
     query: String,
     filtering: bool,
     /// Whether a filter lists its matches best first, without the groups.
@@ -151,6 +153,7 @@ impl FilterList {
             columns,
             items: Vec::new(),
             footer: None,
+            empty: None,
             query: String::new(),
             filtering: false,
             ranked: false,
@@ -195,6 +198,10 @@ impl FilterList {
 
     pub(crate) fn set_footer(&mut self, footer: Line<'static>) {
         self.footer = Some(footer);
+    }
+
+    pub(crate) fn set_empty(&mut self, empty: &'static str) {
+        self.empty = Some(empty);
     }
 
     /// Narrows the list to the rows whose key matches `query` and selects
@@ -410,12 +417,19 @@ impl Widget for FilterListView<'_> {
         let shown = list.shown();
         let keys = list.shown_keys();
         let Some(selected) = list.selected_index(&keys) else {
-            if !list.query.is_empty() && !rows.is_empty() {
+            let note = if !list.query.is_empty() {
+                Some(NO_MATCHES)
+            } else {
+                list.empty.filter(|_| shown.is_empty())
+            };
+            if let Some(note) = note
+                && !rows.is_empty()
+            {
                 let mark = list.mark_columns();
                 buf.set_stringn(
                     rows.x + mark,
                     rows.y,
-                    NO_MATCHES,
+                    note,
                     usize::from(rows.width.saturating_sub(mark)),
                     theme.faded,
                 );

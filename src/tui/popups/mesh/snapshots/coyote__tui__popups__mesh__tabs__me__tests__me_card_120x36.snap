@@ -12,7 +12,7 @@ expression: harness.draw()
 " │▸  Your status card                     │  Doing      Working · since 13:02                                         │ "
 " │   Envoy                           auto │  Objective  Fix the flaky parser CI                                       │ "
 " │   Settings                             │  Repo       coyote · on fix/parser-ci                                     │ "
-"R│   Mesh key                             │  Todo       2 of 5 done                                                   │ "
+"R│   User ID                              │  Todo       2 of 5 done                                                   │ "
 " │                                        │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
 " │                                        │    Only sessions you trust can fetch this card.                           │ "
 " │                                        │                                                                           │ "

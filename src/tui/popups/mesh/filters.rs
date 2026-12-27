@@ -12,8 +12,6 @@ use ratatui::buffer::Buffer;
 use ratatui::layout::Rect;
 use ratatui::style::Modifier;
 
-const NOTHING_KEPT: &str = "Nothing to show";
-
 impl State {
     pub(super) fn filters(&self) -> &'static [Filter] {
         self.spec().filters
@@ -41,6 +39,7 @@ impl State {
     /// Shows the filter at `at` with the reading pane closed, the list
     /// rebuilt to the items it keeps.
     pub(super) fn show_filter(&mut self, at: usize, cx: &PopupCx) {
+        self.clear_status();
         self.filter = at;
         self.hub.get_mut().set_detail_open(false);
         *self.pane.get_mut() = None;
@@ -49,11 +48,11 @@ impl State {
     }
 
     /// Draws each of the tab's filters with its count on the top row of
-    /// `header`, over the list that ends above `bottom`.
-    pub(super) fn draw_filters(&self, header: Rect, bottom: u16, buf: &mut Buffer, theme: &Theme) {
+    /// `header`, over the list.
+    pub(super) fn draw_filters(&self, header: Rect, buf: &mut Buffer, theme: &Theme) {
         if let Some(data) = &self.view {
             let counts = counts(&data.view, self.spec(), self.filters());
-            draw(header, bottom, buf, &counts, self.filter, theme);
+            draw(header, buf, &counts, self.filter, theme);
         }
     }
 }
@@ -80,17 +79,8 @@ fn counts(view: &MeshView, spec: &TabSpec, filters: &[Filter]) -> Vec<(&'static 
 
 /// Draws each filter's label and count on the top row of `header`, over
 /// the list, the one at `shown` in the accent, and the keys that switch
-/// among them at the right edge. When the one shown keeps nothing, says
-/// so under the header, above `bottom`, as the list draws no text of its
-/// own for an empty tree.
-fn draw(
-    header: Rect,
-    bottom: u16,
-    buf: &mut Buffer,
-    counts: &[(&str, usize)],
-    shown: usize,
-    theme: &Theme,
-) {
+/// among them at the right edge.
+fn draw(header: Rect, buf: &mut Buffer, counts: &[(&str, usize)], shown: usize, theme: &Theme) {
     let right = header.right();
     let mut x = header.x + 2;
     for (at, (label, count)) in counts.iter().enumerate() {
@@ -107,15 +97,5 @@ fn draw(
     }
     if counts.len() > 1 {
         draw_switch_hint(header, buf, x, counts.len(), theme);
-    }
-    if counts.get(shown).is_some_and(|(_, count)| *count == 0) && header.bottom() < bottom {
-        let room = usize::from(header.width.saturating_sub(2));
-        buf.set_stringn(
-            header.x + 2,
-            header.bottom(),
-            NOTHING_KEPT,
-            room,
-            theme.faded,
-        );
     }
 }

@@ -10,7 +10,7 @@ expression: harness.draw()
 "•│────────────────────────────────────────────────────────────────────────────│ "
 "•│ Join at start  yes · mesh.enabled                                         ┃│ "
 " │ Your name      Alex · mesh.display_name                                   ┃│ "
-" │ Mesh service   rnsd on this machine · mesh.rnsd (default instance)        ┃│ "
+" │ Mesh service   On this machine · mesh.rnsd (default instance)             ┃│ "
 " │ Mailbox        6be1f0a2 · mesh.propagation_nodes; syncs every 5 min       ┃│ "
 "R│ Limits         60 messages / hour per user · mesh.peer_max_*              ││ "
 " │ Downloads      ~/.cache/coyote/mesh/inbox · mesh.fetch.inbox_dir          ││ "

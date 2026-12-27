@@ -33,6 +33,7 @@ pub(super) static SPEC: TabSpec = TabSpec {
         view.share_matches.clear();
         true
     },
+    empty: "Nothing shared yet.",
     ..TabSpec::EMPTY
 };
 
@@ -1164,6 +1165,10 @@ mod tests {
             .iter()
             .filter(|row| row.context == HelpContext::Popups)
             .flat_map(|row| row.keys.split(" / "))
+            .flat_map(|keys| match keys {
+                "v/1-9" => vec!["v", "1-9"],
+                keys => vec![keys],
+            })
             .chain(actions().iter().map(|spec| spec.key))
             .collect();
         fn press_chord(

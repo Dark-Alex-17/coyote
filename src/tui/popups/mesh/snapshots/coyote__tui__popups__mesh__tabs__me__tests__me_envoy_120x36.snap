@@ -12,7 +12,7 @@ expression: harness.draw()
 " │   Your status card                     │  Note       Ask me before sharing anything under src/                     │ "
 " │▸  Envoy                           auto │  Memory     on · 3 users, 7 threads                                       │ "
 " │   Settings                             │  Hands off  at once · mesh.envoy_escalation_timeout (config.yaml)         │ "
-"R│   Mesh key                             │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
+"R│   User ID                              │  ┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄┄  │ "
 " │                                        │  What your envoy tells other sessions                                     │ "
 " │                                        │  Working on the parser tests on `fix/parser-ci`; objective: fix the       │ "
 " │                                        │  flaky parser CI. Ask me before sharing anything under src/.              │ "

@@ -76,6 +76,7 @@ fn on_the_off_page_only_a_bare_j_joins() {
 /// 120x36 and at 80x24, with the main status hint shown
 /// in full below the area.
 #[test]
+#[serial]
 fn the_off_page_names_only_join_and_close_at_both_sizes() {
     for (width, height) in [(120, 36), (80, 24)] {
         let mut harness = open_on(width, height, fixtures::off());

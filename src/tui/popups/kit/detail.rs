@@ -33,7 +33,7 @@ pub(crate) enum BannerKind {
 }
 
 impl BannerKind {
-    fn glyph(self) -> &'static str {
+    pub(crate) fn glyph(self) -> &'static str {
         match self {
             BannerKind::Ok => "✓",
             BannerKind::Warn => "⚠",
@@ -41,7 +41,7 @@ impl BannerKind {
         }
     }
 
-    fn style(self, theme: &Theme) -> Style {
+    pub(crate) fn style(self, theme: &Theme) -> Style {
         let colour = match self {
             BannerKind::Ok => theme.thread_completed,
             BannerKind::Warn => theme.thread_running,
