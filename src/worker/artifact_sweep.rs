@@ -7,6 +7,7 @@ use crate::mesh::periodic::{FirstTick, run_periodic};
 use crate::mesh::redact_hashes;
 use crate::mesh::work::artifacts::ArtifactIndex;
 use log::warn;
+use std::future::Future;
 use std::ops::ControlFlow;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -14,18 +15,33 @@ use tokio_util::sync::CancellationToken;
 
 const ARTIFACT_SWEEP_EVERY: Duration = Duration::from_secs(600);
 
-/// Sweeps the index at once and then every `ARTIFACT_SWEEP_EVERY`, revoking from the grant
-/// store the publishes granted from. Dropping it stops the sweeps; one in progress runs to
-/// its end on its blocking thread.
-pub(crate) struct ArtifactSweep {
+/// Runs `work` while sweeping the index at once and then every `ARTIFACT_SWEEP_EVERY`,
+/// revoking from the grant store the publishes granted from. The sweeps stop when `work`
+/// ends or is dropped.
+pub(crate) async fn sweeping<F: Future>(
+    index: Arc<ArtifactIndex>,
+    grants: Arc<GrantStore>,
+    work: F,
+) -> F::Output {
+    sweeping_every(index, grants, ARTIFACT_SWEEP_EVERY, work).await
+}
+
+async fn sweeping_every<F: Future>(
+    index: Arc<ArtifactIndex>,
+    grants: Arc<GrantStore>,
+    every: Duration,
+    work: F,
+) -> F::Output {
+    let _sweep = ArtifactSweep::start_every(index, grants, every);
+    work.await
+}
+
+/// Dropping it stops the sweeps; one in progress runs to its end on its blocking thread.
+struct ArtifactSweep {
     cancel: CancellationToken,
 }
 
 impl ArtifactSweep {
-    pub(crate) fn start(index: Arc<ArtifactIndex>, grants: Arc<GrantStore>) -> Self {
-        Self::start_every(index, grants, ARTIFACT_SWEEP_EVERY)
-    }
-
     fn start_every(index: Arc<ArtifactIndex>, grants: Arc<GrantStore>, every: Duration) -> Self {
         let cancel = CancellationToken::new();
         tokio::spawn(run_periodic(
@@ -140,7 +156,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn the_first_sweep_runs_at_start_and_retires_only_the_lapsed_artifacts() {
+    async fn the_first_sweep_retires_only_the_lapsed_artifacts_while_the_work_runs() {
         let fx = Fixture::new("artifact-sweep-first");
         // The live one first: a publish evicts what has lapsed by its own clock.
         fx.publish("new", "new.txt", SystemTime::now());
@@ -148,17 +164,51 @@ mod tests {
         assert_eq!(fx.grant_count(), 2);
         let old = fx.area.session_dir().join("old.txt");
 
-        let _sweep =
-            ArtifactSweep::start_every(Arc::clone(&fx.index), Arc::clone(&fx.grants), NEVER_AGAIN);
-
-        tokio::time::timeout(Duration::from_secs(5), async {
+        let work = async {
             while old.exists() || fx.grant_count() != 1 {
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        };
+        let swept = sweeping_every(
+            Arc::clone(&fx.index),
+            Arc::clone(&fx.grants),
+            NEVER_AGAIN,
+            work,
+        );
+
+        tokio::time::timeout(Duration::from_secs(5), swept)
+            .await
+            .expect("the first sweep retires the lapsed artifact");
+        assert!(fx.area.session_dir().join("new.txt").exists());
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn the_sweeps_end_when_the_work_ends() {
+        let fx = Fixture::new("artifact-sweep-ends");
+
+        let output = sweeping_every(
+            Arc::clone(&fx.index),
+            Arc::clone(&fx.grants),
+            Duration::from_millis(10),
+            async { 7 },
+        )
+        .await;
+
+        assert_eq!(output, 7);
+        // The sweep loop holds a clone of the index until it ends.
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while Arc::strong_count(&fx.index) != 1 {
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }
         })
         .await
-        .expect("the first sweep retires the lapsed artifact");
-        assert!(fx.area.session_dir().join("new.txt").exists());
+        .expect("the sweep loop ends with the work");
+    }
+
+    #[test]
+    fn the_production_sweep_interval_is_bounded() {
+        assert!(ARTIFACT_SWEEP_EVERY >= Duration::from_secs(1));
+        assert!(ARTIFACT_SWEEP_EVERY <= Duration::from_secs(3_600));
     }
 
     #[tokio::test]
