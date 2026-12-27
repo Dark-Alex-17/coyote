@@ -217,6 +217,7 @@ pub(crate) struct CompiledProfile {
     run_timeout_secs: Option<u64>,
     /// Globs over the session dir, as `WorkArea::collect_outputs` takes them.
     outputs: Vec<String>,
+    restartable: bool,
 }
 
 impl CompiledProfile {
@@ -247,6 +248,12 @@ impl CompiledProfile {
 
     pub(crate) fn outputs(&self) -> &[String] {
         &self.outputs
+    }
+
+    /// Whether a task whose run died with a worker restart runs again rather than
+    /// failing interrupted; its input is kept until it ends for that.
+    pub(crate) fn restartable(&self) -> bool {
+        self.restartable
     }
 
     /// Refuses an undeclared key, a missing required param and a value the param's schema
@@ -462,6 +469,7 @@ impl CompiledProfile {
             expressible,
             run_timeout_secs: profile.run_timeout_secs,
             outputs: profile.outputs.clone(),
+            restartable: profile.restartable,
         })
     }
 }

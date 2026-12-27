@@ -1,0 +1,309 @@
+//! Restart reconcile: what a scheduler does first with the runs and tasks a previous
+//! worker process left in flight. `untracked` and `task::reconcile` decide, with no I/O;
+//! `Scheduler::reattach` carries their decisions out.
+
+use super::runs_bridge::{
+    self, RunId, RunStatus, RunsSnapshot, WorkerRun, WorkerRunChange, WorkerRunEvent,
+};
+use super::{BoxRuntime, CompiledProfile, Scheduler, run_of};
+use crate::mesh::work::input::TaskInput;
+use crate::mesh::work::queue::QueueSnapshot;
+use crate::mesh::work::task::{
+    Reconciled, RunObserved, TaskEvent, TaskRecord, TaskState, reconcile,
+};
+use crate::worker_run::protocol::{RunOutcome, WorkerTaskId};
+
+use log::{debug, warn};
+
+/// What becomes of an unfinished run in a worker group that no task holds.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Untracked {
+    /// The run of a task still waiting for one: a submit whose answer was lost.
+    Adopt {
+        task: WorkerTaskId,
+        run: RunId,
+        started: bool,
+    },
+    Kill(RunId),
+}
+
+/// Every unfinished run no task holds. A task still `Accepted` adopts the newest of its
+/// runs; every other run is killed.
+pub(super) fn untracked(records: &[TaskRecord], runs: &[WorkerRun]) -> Vec<Untracked> {
+    let loose: Vec<&WorkerRun> = runs
+        .iter()
+        .filter(|run| {
+            !run.status.is_finished()
+                && !records.iter().any(|record| {
+                    record.id == run.task.as_str() && run_of(record) == Some(run.run.0)
+                })
+        })
+        .collect();
+    loose
+        .iter()
+        .map(|run| {
+            let waiting = records.iter().any(|record| {
+                record.id == run.task.as_str()
+                    && matches!(record.state(), TaskState::Accepted { .. })
+            });
+            let newest = loose
+                .iter()
+                .filter(|other| other.task == run.task)
+                .all(|other| other.run <= run.run);
+            if waiting && newest {
+                Untracked::Adopt {
+                    task: run.task.clone(),
+                    run: run.run,
+                    started: has_started(run.status),
+                }
+            } else {
+                Untracked::Kill(run.run)
+            }
+        })
+        .collect()
+}
+
+fn has_started(status: RunStatus) -> bool {
+    matches!(status, RunStatus::Running | RunStatus::Paused)
+}
+
+impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
+    /// Decides every task a previous worker process left in flight: an untracked run is
+    /// adopted or killed, the inputs a crash left staged for a task not yet submitted
+    /// are removed, and each task holding a run is decided by `reconcile`. A run still
+    /// alive, and one that ended with an outcome, go through the plan as run events.
+    /// False when a step did not take effect; every step can be taken again, so the next
+    /// tick does.
+    pub(super) async fn reattach(
+        &mut self,
+        queue: &QueueSnapshot,
+        runs: &RunsSnapshot,
+        now: u64,
+    ) -> bool {
+        let worker_runs = runs_bridge::worker_runs(runs);
+        let mut done = true;
+        for loose in untracked(queue.records(), &worker_runs) {
+            done &= self.take_untracked(loose, now).await;
+        }
+        let queue = match self.queue.snapshot() {
+            Ok(queue) => queue,
+            Err(err) => {
+                warn!("Work tasks left in flight were not reattached: {err}");
+                return false;
+            }
+        };
+        for record in queue.records() {
+            if matches!(record.state(), TaskState::Accepted { .. }) {
+                // A crash between staging and the submit leaves the dir, which the next
+                // submit would refuse to make again.
+                if let Some(placement) = self.placement_of(record) {
+                    self.remove_inputs(&placement);
+                }
+            } else if let Some(run_id) = run_of(record) {
+                done &= self
+                    .reattach_run(record, RunId(run_id), &worker_runs, now)
+                    .await;
+            }
+        }
+        done
+    }
+
+    async fn take_untracked(&mut self, loose: Untracked, now: u64) -> bool {
+        match loose {
+            Untracked::Kill(run) => self.kill(run).await,
+            Untracked::Adopt { task, run, started } => {
+                let id = task.as_str();
+                let submit = TaskEvent::Submit { run_id: run.0 };
+                if let Err(err) = self.queue.transition(id, submit, now) {
+                    warn!("Work task {id} could not take back its run {run}: {err}");
+                    return false;
+                }
+                debug!("Work task {id} took back its run {run}");
+                if started {
+                    self.replay_once(WorkerRunEvent {
+                        run,
+                        task,
+                        change: WorkerRunChange::Started,
+                    });
+                }
+                true
+            }
+        }
+    }
+
+    async fn reattach_run(
+        &mut self,
+        record: &TaskRecord,
+        run: RunId,
+        runs: &[WorkerRun],
+        now: u64,
+    ) -> bool {
+        let found = runs
+            .iter()
+            .find(|worker| worker.run == run && worker.task.as_str() == record.id);
+        let observed = found.map_or(RunObserved::Missing, WorkerRun::observed);
+        let placement = self.placement_of(record);
+        let outcome = placement.as_ref().and_then(|placement| {
+            RunOutcome::read_from(&placement.area.outcome_dir(&placement.task)).ok()
+        });
+        let restartable = placement.as_ref().is_some_and(|placement| {
+            self.setup
+                .profiles
+                .get(&record.profile)
+                .is_some_and(CompiledProfile::restartable)
+                && matches!(
+                    TaskInput::load(&self.setup.cache_dir, &placement.task),
+                    Ok(Some(_))
+                )
+        });
+        match reconcile(record, observed, outcome.is_some(), restartable, now) {
+            Reconciled::Observe => {
+                if let Some(worker) = found
+                    && has_started(worker.status)
+                    && matches!(record.state(), TaskState::Submitted { .. })
+                {
+                    self.replay_once(WorkerRunEvent {
+                        run,
+                        task: worker.task.clone(),
+                        change: WorkerRunChange::Started,
+                    });
+                }
+                true
+            }
+            Reconciled::Settle => {
+                if let Some(placement) = placement {
+                    let status = found.map_or(RunStatus::Success, |worker| worker.status);
+                    self.replay_once(WorkerRunEvent {
+                        run,
+                        task: placement.task,
+                        change: WorkerRunChange::Finished { status, outcome },
+                    });
+                }
+                true
+            }
+            Reconciled::Apply(TaskEvent::Finish(ended)) => {
+                self.stop_box_of(record).await;
+                self.finish(record, ended, None, now)
+            }
+            Reconciled::Apply(event) => {
+                self.stop_box_of(record).await;
+                if let Some(placement) = &placement {
+                    self.remove_inputs(placement);
+                }
+                let task = &record.id;
+                if let Err(err) = self.queue.transition(task, event, now) {
+                    warn!("Work task {task} could not be queued again: {err}");
+                    return false;
+                }
+                debug!("Work task {task} lost its run {run} to a restart and is queued again");
+                true
+            }
+        }
+    }
+
+    /// `observe` reports each change once, so a run decided again after a failed step
+    /// must not be replayed twice.
+    fn replay_once(&mut self, event: WorkerRunEvent) {
+        if !self.replay.iter().any(|kept| kept.run == event.run) {
+            self.replay.push(event);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mesh::work::fields::SessionFlag;
+    use crate::mesh::work::task::TerminalOutcome;
+
+    const ACCEPTED_ID: &str = "t1";
+
+    fn record(id: &str, events: Vec<TaskEvent>) -> TaskRecord {
+        let mut record = TaskRecord::admit(
+            id.to_string(),
+            "ab".repeat(16),
+            "cd".repeat(16),
+            format!("th-{id}"),
+            "coding".to_string(),
+            1_700_000_000,
+            None,
+        );
+        for event in events {
+            record.apply(event).expect("a legal event");
+        }
+        record
+    }
+
+    fn accepted(id: &str) -> TaskRecord {
+        record(
+            id,
+            vec![TaskEvent::Accept {
+                session: SessionFlag::Fresh,
+                position: None,
+            }],
+        )
+    }
+
+    fn worker_run(run: u64, task: &str, status: RunStatus) -> WorkerRun {
+        WorkerRun {
+            run: RunId(run),
+            task: WorkerTaskId::parse(task).unwrap(),
+            status,
+        }
+    }
+
+    #[test]
+    fn an_accepted_task_adopts_its_newest_untracked_run_and_every_other_is_killed() {
+        let submitted = {
+            let mut record = accepted("t2");
+            record.apply(TaskEvent::Submit { run_id: 5 }).unwrap();
+            record
+        };
+        let finished = record("t3", vec![TaskEvent::Finish(TerminalOutcome::Answered {})]);
+        let records = vec![accepted(ACCEPTED_ID), submitted, finished, accepted("t4")];
+        let runs = vec![
+            worker_run(3, ACCEPTED_ID, RunStatus::Queued),
+            worker_run(4, ACCEPTED_ID, RunStatus::Running),
+            worker_run(5, "t2", RunStatus::Running),
+            worker_run(6, "t2", RunStatus::Queued),
+            worker_run(7, "t3", RunStatus::Running),
+            worker_run(8, "gone", RunStatus::Waiting),
+            worker_run(9, "t4", RunStatus::Failed),
+            worker_run(10, "t4", RunStatus::Paused),
+        ];
+
+        assert_eq!(
+            untracked(&records, &runs),
+            [
+                Untracked::Kill(RunId(3)),
+                Untracked::Adopt {
+                    task: WorkerTaskId::parse(ACCEPTED_ID).unwrap(),
+                    run: RunId(4),
+                    started: true,
+                },
+                Untracked::Kill(RunId(6)),
+                Untracked::Kill(RunId(7)),
+                Untracked::Kill(RunId(8)),
+                Untracked::Adopt {
+                    task: WorkerTaskId::parse("t4").unwrap(),
+                    run: RunId(10),
+                    started: true,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn a_queued_untracked_run_is_adopted_as_not_started_and_tracked_runs_are_left_alone() {
+        let records = vec![accepted(ACCEPTED_ID)];
+        assert_eq!(
+            untracked(&records, &[worker_run(3, ACCEPTED_ID, RunStatus::Queued)]),
+            [Untracked::Adopt {
+                task: WorkerTaskId::parse(ACCEPTED_ID).unwrap(),
+                run: RunId(3),
+                started: false,
+            }]
+        );
+        assert!(untracked(&records, &[]).is_empty());
+    }
+}

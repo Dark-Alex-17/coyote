@@ -35,7 +35,7 @@ use anyhow::{Context, Result, anyhow, bail};
 use log::warn;
 use std::future::Future;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 use tokio::sync::oneshot;
 
@@ -75,6 +75,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     enter_work_root(&work_root)?;
     let queue = WorkQueue::open(&cache_dir).map_err(queue_refusal)?;
     let boxes = Arc::new(Boxes::default());
+    let sessions_lock = Arc::new(Mutex::new(()));
     ctx.app.mesh.offer_work(Arc::new(profiles.clone()));
     let slot = &ctx.app.mesh;
     let reports = TaskReports::worker(slot);
@@ -85,15 +86,17 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         config.function_calling_support,
         paths,
         |runtime| {
-            slot.set_work_inbox(Arc::new(WorkIntake::new(
-                &worker,
-                runtime.trust(),
-                profiles.clone(),
-                queue,
-                cache_dir.clone(),
-                Arc::clone(&boxes),
-                reports.clone(),
-            )));
+            slot.set_work_inbox(Arc::new(
+                WorkIntake::new(
+                    &worker,
+                    runtime.trust(),
+                    profiles.clone(),
+                    queue,
+                    cache_dir.clone(),
+                    reports.clone(),
+                )
+                .with_sessions_lock(Arc::clone(&sessions_lock)),
+            ));
         },
     )
     .await?;
@@ -108,6 +111,7 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
         trust: runtime.trust(),
         profiles,
         boxes,
+        sessions_lock,
         replies: Arc::clone(slot) as Arc<dyn ReplySender>,
         inputs: Arc::clone(slot) as Arc<dyn InputFetcher>,
         grants: runtime.serving().grants(),
@@ -133,7 +137,6 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     );
     drop(runtime);
     let scheduling = |stop: oneshot::Receiver<()>| {
-        reattach_on_start();
         scheduler.run(async {
             let _ = stop.await;
         })
@@ -142,10 +145,6 @@ pub async fn run_worker(ctx: RequestContext) -> Result<()> {
     eprintln!("Worker node stopped.");
     Ok(())
 }
-
-/// Runs once before the scheduler's first tick: the place to pick up runs a previous
-/// worker process left in flight.
-fn reattach_on_start() {}
 
 /// `paths` and the work root made absolute against the launch dir, so every user after
 /// `enter_work_root` moves the cwd sees the same dirs.
@@ -403,6 +402,50 @@ mod tests {
 
     async fn idle_scheduler(stop: oneshot::Receiver<()>) {
         let _ = stop.await;
+    }
+
+    #[test]
+    fn an_unreadable_queue_refuses_the_start_telling_the_owner_what_is_wrong() {
+        let cases: [(&str, &[u8], &str); 4] = [
+            ("read", b"", "a work queue it cannot read"),
+            ("unversioned", b"[1]", "a work queue it cannot parse"),
+            (
+                "malformed",
+                br#"{"v": 1, "tasks": 3}"#,
+                "a work queue it cannot parse",
+            ),
+            (
+                "version",
+                br#"{"v": 2, "tasks": []}"#,
+                "a work queue another version of Coyote wrote",
+            ),
+        ];
+        for (case, content, what) in cases {
+            let tmp = TempDir::new("worker-queue-refusal");
+            let path = tmp.path.join("queue.json");
+            if case == "read" {
+                std::fs::create_dir(&path).unwrap();
+            } else {
+                std::fs::write(&path, content).unwrap();
+            }
+            let Err(unreadable) = WorkQueue::open_in(&tmp.path) else {
+                panic!("{case}: the queue opened");
+            };
+            let kind_matches = match unreadable.kind() {
+                UnreadableKind::Read(_) => case == "read",
+                UnreadableKind::Unversioned(_) => case == "unversioned",
+                UnreadableKind::Malformed(_) => case == "malformed",
+                UnreadableKind::Version(_) => case == "version",
+            };
+            assert!(kind_matches, "{case}: {unreadable}");
+            let detail = unreadable.to_string();
+            let refusal = queue_refusal(unreadable).to_string();
+            assert!(
+                refusal.starts_with(&format!("The worker does not start on {what}. ")),
+                "{case}: {refusal}"
+            );
+            assert!(refusal.ends_with(&detail), "{case}: {refusal}");
+        }
     }
 
     #[test]

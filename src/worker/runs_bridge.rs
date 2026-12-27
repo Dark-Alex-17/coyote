@@ -6,6 +6,7 @@ use crate::hooks::HookEvent;
 use crate::mesh::request::short;
 use crate::mesh::work::constants::WORK_MAX_CONCURRENT_DEFAULT;
 use crate::mesh::work::isolation::Isolation;
+use crate::mesh::work::task::RunObserved;
 use crate::runs::actions::{self, ActionReport, OutcomeKind, RunsAction, groups, perform};
 use crate::runs::model::RunRecord;
 pub(crate) use crate::runs::model::{RunId, RunStatus, RunsSnapshot};
@@ -266,6 +267,45 @@ pub(crate) async fn snapshot(paths: &RunsPaths) -> Result<RunsSnapshot> {
     actions::snapshot(paths).await
 }
 
+/// A run in a requester's group and the task it runs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct WorkerRun {
+    pub(crate) run: RunId,
+    pub(crate) task: WorkerTaskId,
+    pub(crate) status: RunStatus,
+}
+
+impl WorkerRun {
+    pub(crate) fn observed(&self) -> RunObserved {
+        match self.status {
+            RunStatus::Killed => RunObserved::Killed,
+            status if status.is_finished() => RunObserved::Finished,
+            _ => RunObserved::Alive,
+        }
+    }
+}
+
+/// Every run in a `work-` group with its task, read from its worker tag or, for a run
+/// whose meta is gone, from the argv the bridge gave it. A run naming no task is left out.
+pub(crate) fn worker_runs(snapshot: &RunsSnapshot) -> Vec<WorkerRun> {
+    snapshot
+        .runs
+        .iter()
+        .filter(|run| run.group.starts_with(WORK_GROUP_PREFIX))
+        .filter_map(|run| {
+            let task = match &run.worker {
+                Some(tag) => WorkerTaskId::parse(&tag.task).ok(),
+                None => argv_task(run),
+            }?;
+            Some(WorkerRun {
+                run: run.id,
+                task,
+                status: run.status,
+            })
+        })
+        .collect()
+}
+
 #[derive(Debug)]
 pub(crate) struct WorkerRunEvent {
     pub(crate) run: RunId,
@@ -342,12 +382,16 @@ fn removed_task(run: &RunRecord) -> Option<WorkerTaskId> {
     if run.status.is_finished() || !run.group.starts_with(WORK_GROUP_PREFIX) {
         return None;
     }
+    argv_task(run)
+}
+
+fn argv_task(run: &RunRecord) -> Option<WorkerTaskId> {
     let args: Vec<OsString> = run.argv.iter().map(OsString::from).collect();
     match WorkerRunInvocation::parse(&args) {
         Ok(invocation) => invocation?.task().cloned(),
         Err(error) => {
             let id = run.id;
-            warn!("Removed run {id} is not observed, its worker argv is malformed: {error:#}");
+            warn!("Run {id} is not observed, its worker argv is malformed: {error:#}");
             None
         }
     }
