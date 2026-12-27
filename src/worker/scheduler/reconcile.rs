@@ -6,13 +6,14 @@ use super::runs_bridge::{
     self, RunId, RunStatus, RunsSnapshot, WorkerRun, WorkerRunChange, WorkerRunEvent,
 };
 use super::{BoxRuntime, CompiledProfile, Scheduler, run_of};
+use crate::mesh::CappedReadError;
 use crate::mesh::trust::parse_hash;
 use crate::mesh::work::input::TaskInput;
 use crate::mesh::work::queue::QueueSnapshot;
 use crate::mesh::work::task::{
     Reconciled, RunObserved, TaskEvent, TaskRecord, TaskState, reconcile,
 };
-use crate::worker_run::protocol::{RunOutcome, WorkerTaskId};
+use crate::worker_run::protocol::{ProtocolError, RunOutcome, WorkerTaskId};
 
 use log::{debug, warn};
 
@@ -25,13 +26,18 @@ pub(super) enum Untracked {
         run: RunId,
         started: bool,
     },
-    Kill(RunId),
+    Kill {
+        run: RunId,
+        /// The ended task in the run's requester group the run names, whose box the run
+        /// may still hold a process in.
+        ended: Option<WorkerTaskId>,
+    },
 }
 
 /// Every unfinished run no task holds. A task still `Accepted` adopts the newest of its
 /// runs in its requester's group; every other run is killed. The task id in a run's tag
 /// is the requester's choice, so a run naming it from another requester's group is
-/// never adopted.
+/// never adopted, nor has that task's box stopped.
 pub(super) fn untracked(records: &[TaskRecord], runs: &[WorkerRun]) -> Vec<Untracked> {
     let loose: Vec<&WorkerRun> = runs
         .iter()
@@ -45,13 +51,14 @@ pub(super) fn untracked(records: &[TaskRecord], runs: &[WorkerRun]) -> Vec<Untra
     loose
         .iter()
         .map(|run| {
-            let waiting = records.iter().any(|record| {
+            let named = records.iter().find(|record| {
                 record.id == run.task.as_str()
-                    && matches!(record.state(), TaskState::Accepted { .. })
                     && parse_hash(&record.requester).is_some_and(|identity| {
                         runs_bridge::requester_group(&identity) == run.group
                     })
             });
+            let waiting =
+                named.is_some_and(|record| matches!(record.state(), TaskState::Accepted { .. }));
             let newest = loose
                 .iter()
                 .filter(|other| other.task == run.task && other.group == run.group)
@@ -63,7 +70,12 @@ pub(super) fn untracked(records: &[TaskRecord], runs: &[WorkerRun]) -> Vec<Untra
                     started: has_started(run.status),
                 }
             } else {
-                Untracked::Kill(run.run)
+                Untracked::Kill {
+                    run: run.run,
+                    ended: named
+                        .filter(|record| !record.is_open())
+                        .map(|_| run.task.clone()),
+                }
             }
         })
         .collect()
@@ -89,7 +101,7 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         let worker_runs = runs_bridge::worker_runs(runs);
         let mut done = true;
         for loose in untracked(queue.records(), &worker_runs) {
-            done &= self.take_untracked(loose, now).await;
+            done &= self.take_untracked(queue, loose, now).await;
         }
         let queue = match self.queue.snapshot() {
             Ok(queue) => queue,
@@ -114,9 +126,32 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         done
     }
 
-    async fn take_untracked(&mut self, loose: Untracked, now: u64) -> bool {
+    async fn take_untracked(&mut self, queue: &QueueSnapshot, loose: Untracked, now: u64) -> bool {
         match loose {
-            Untracked::Kill(run) => self.kill(run).await,
+            Untracked::Kill { run, ended } => {
+                // The box is stopped before the run is killed: a stop that fails leaves
+                // the run alive and untracked, so the next tick finds it and stops again.
+                // A box another task still runs in is left running.
+                let placement = ended
+                    .and_then(|task| {
+                        let record = queue
+                            .records()
+                            .iter()
+                            .find(|record| record.id == task.as_str())?;
+                        self.placement_of(record)
+                    })
+                    .filter(|placement| !self.session_in_use(queue, &placement.key));
+                if let Some(placement) = placement
+                    && let Err(err) = self.stop_box(&placement).await
+                {
+                    warn!(
+                        "Work task {} box could not be stopped: {err:#}",
+                        placement.task.as_str()
+                    );
+                    return false;
+                }
+                self.kill(run).await
+            }
             Untracked::Adopt { task, run, started } => {
                 let id = task.as_str();
                 let submit = TaskEvent::Submit { run_id: run.0 };
@@ -150,7 +185,21 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         let observed = found.map_or(RunObserved::Missing, WorkerRun::observed);
         let placement = self.placement_of(record);
         let outcome = placement.as_ref().and_then(|placement| {
-            RunOutcome::read_from(&placement.area.outcome_dir(&placement.task)).ok()
+            match RunOutcome::read_from(&placement.area.outcome_dir(&placement.task)) {
+                Ok(outcome) => Some(outcome),
+                Err(ProtocolError::Unreadable {
+                    source: CappedReadError::NotFound,
+                    ..
+                }) => None,
+                // The run writes the file, so none of its text reaches the log.
+                Err(_) => {
+                    warn!(
+                        "Work task {} left an outcome that could not be read and is decided as having none",
+                        record.id
+                    );
+                    None
+                }
+            }
         });
         let restartable = placement.as_ref().is_some_and(|placement| {
             self.setup
@@ -299,15 +348,15 @@ mod tests {
         assert_eq!(
             untracked(&records, &runs),
             [
-                Untracked::Kill(RunId(3)),
+                kill(3, None),
                 Untracked::Adopt {
                     task: WorkerTaskId::parse(ACCEPTED_ID).unwrap(),
                     run: RunId(4),
                     started: true,
                 },
-                Untracked::Kill(RunId(6)),
-                Untracked::Kill(RunId(7)),
-                Untracked::Kill(RunId(8)),
+                kill(6, None),
+                kill(7, Some("t3")),
+                kill(8, None),
                 Untracked::Adopt {
                     task: WorkerTaskId::parse("t4").unwrap(),
                     run: RunId(10),
@@ -332,12 +381,14 @@ mod tests {
     }
 
     #[test]
-    fn a_run_naming_a_waiting_task_from_another_requesters_group_is_killed() {
-        let records = vec![accepted(ACCEPTED_ID), accepted("t2")];
+    fn a_run_naming_a_task_from_another_requesters_group_is_killed_and_never_stops_its_box() {
+        let finished = record("t3", vec![TaskEvent::Finish(TerminalOutcome::Answered {})]);
+        let records = vec![accepted(ACCEPTED_ID), accepted("t2"), finished];
         let runs = vec![
             worker_run(3, ACCEPTED_ID, RunStatus::Queued),
             in_group(4, ACCEPTED_ID, RunStatus::Running, OTHER_GROUP),
             in_group(5, "t2", RunStatus::Running, OTHER_GROUP),
+            in_group(6, "t3", RunStatus::Running, OTHER_GROUP),
         ];
 
         assert_eq!(
@@ -348,9 +399,17 @@ mod tests {
                     run: RunId(3),
                     started: false,
                 },
-                Untracked::Kill(RunId(4)),
-                Untracked::Kill(RunId(5)),
+                kill(4, None),
+                kill(5, None),
+                kill(6, None),
             ]
         );
+    }
+
+    fn kill(run: u64, ended: Option<&str>) -> Untracked {
+        Untracked::Kill {
+            run: RunId(run),
+            ended: ended.map(|task| WorkerTaskId::parse(task).unwrap()),
+        }
     }
 }

@@ -1213,12 +1213,14 @@ impl<R: BoxRuntime + Send + Sync + 'static> Scheduler<R> {
         Ok(true)
     }
 
+    /// A task holding a run that cannot be placed, its profile gone from the config,
+    /// may be running in any session, so it counts as using every one.
     fn session_in_use(&self, queue: &QueueSnapshot, key: &WorkSessionKey) -> bool {
         queue.records().iter().any(|record| {
             run_of(record).is_some()
                 && self
                     .placement_of(record)
-                    .is_some_and(|placement| placement.key == *key)
+                    .is_none_or(|placement| placement.key == *key)
         })
     }
 
@@ -4149,6 +4151,84 @@ mod tests {
             driver.replies(),
             [closing("t1", FailureReason::Cancelled.into(), "")]
         );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn after_a_restart_an_untracked_run_of_an_ended_task_has_its_box_stopped_until_it_stops()
+    {
+        let driver = Driver::new("scheduler-restart-kill-untracked-box").await;
+        let record = advanced(
+            driver.task(&driver.fixture.requester, "t1", BOXED_PROFILE),
+            vec![
+                TaskEvent::Finish(FailureReason::Cancelled.into()),
+                TaskEvent::MarkSent,
+            ],
+        );
+        driver.seed(vec![record.clone()]);
+        let mut scheduler = driver.scheduler();
+        let session = driver.session_dir(&scheduler, &record);
+        let identity = driver.identity(&driver.fixture.requester);
+        start_tagged(
+            driver.paths(),
+            RunId(1),
+            "t1",
+            &identity,
+            &session,
+            "sleep 30",
+        )
+        .await;
+        wait_for(driver.paths(), RunId(1), RunStatus::Running).await;
+        *driver.boxes.runtime().fail_stop.lock().unwrap() = 1;
+
+        scheduler.tick(WORK_NOW + 1).await.unwrap();
+
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+        let runs = driver.runs().await;
+        assert_eq!(runs.runs[0].status, RunStatus::Running);
+        assert!(!scheduler.reattached);
+
+        scheduler.tick(WORK_NOW + 2).await.unwrap();
+
+        assert_eq!(driver.calls(), box_stop(&scheduler, &record));
+        wait_for(driver.paths(), RunId(1), RunStatus::Killed).await;
+        assert!(scheduler.reattached);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_task_holding_a_run_with_no_profile_keeps_every_session_from_being_removed() {
+        let driver = Driver::new("scheduler-session-unplaceable").await;
+        let identity = driver.identity(&driver.fixture.requester);
+        runs_bridge::ensure_group(driver.paths(), &identity, 3)
+            .await
+            .unwrap();
+        pause_group(driver.paths(), &identity).await;
+        let key = driver.expired_session("th-t1", IsolationKind::Box);
+        let mut sessions = driver.sessions();
+        sessions.evict_expired(t_epoch(WORK_NOW));
+        sessions.save().unwrap();
+        let next = driver.accepted("t1", BOXED_PROFILE);
+        driver.seed(vec![driver.running("t0", "gone", 1), next.clone()]);
+        driver.save_input("t1", Vec::new());
+        let mut scheduler = driver.scheduler();
+
+        scheduler.sweep_sessions(WORK_NOW).await;
+
+        assert!(driver.calls().is_empty());
+        assert!(key.state_dir(&driver.fixture.cache_dir()).exists());
+        assert_eq!(driver.sessions().pending_removals().len(), 1);
+
+        scheduler.submit(&next, WORK_NOW).await;
+
+        assert!(driver.calls().is_empty());
+        assert!(matches!(
+            driver.record("t1").state(),
+            TaskState::Accepted { .. }
+        ));
+        assert_eq!(driver.sessions().pending_removals().len(), 1);
+        assert!(driver.replies().is_empty());
     }
 
     #[tokio::test]
