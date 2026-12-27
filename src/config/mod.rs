@@ -1282,7 +1282,8 @@ pub async fn create_config_file(config_path: &Path) -> Result<()> {
 
     let config_data =
         render_config_template(&model, Some(&secrets), &clients_config, command_prefix)?;
-    write_config_file(config_path, &config_data)
+    write_config_file(config_path, &config_data)?;
+    crate::repl::mesh::first_run_offer(&prompter, config_path).await
 }
 
 #[expect(

@@ -1,7 +1,6 @@
 use super::*;
 use crate::config::mesh_block;
 use crate::config::mesh_config::{MeshRnsd, is_mailbox_server_address};
-use crate::mesh::RnsdLocator;
 use crate::mesh::public_nodes::Platform;
 use crate::mesh::service_install::{
     CHECKING, DECLINED, INSTALL_QUESTION, INSTALLING, JOIN_WITH_MESH_ON, Relay, ScriptRunner,
@@ -13,6 +12,8 @@ use crate::mesh::setup::{
     self as mesh_setup, DEFAULT_SERVICE, Install, NextStep, ServiceSeen, SettingChange,
     SetupAnswers, service_text,
 };
+use crate::mesh::{MeshSlot, RnsdLocator};
+use crate::prompt::PromptCancelled;
 use crate::sandbox::SANDBOX_ENV_FLAG;
 
 const SANDBOX_REFUSAL: &str = "Setting up the mesh is not supported inside a sandbox; \
@@ -62,6 +63,12 @@ const WROTE: &str = "Wrote the mesh settings to config.yaml; the old file is con
 const ALREADY_MATCH: &str = "The mesh settings already match; config.yaml was not changed.";
 const NOT_SET: &str = "not set";
 
+const FIRST_RUN_HELP: &str =
+    "The mesh lets your sessions talk to your other sessions and to people you trust.";
+const FIRST_RUN_QUESTION: &str = "Set up the mesh now?";
+const SET_UP_LATER: &str = "You can set up the mesh any time with `.mesh setup`.";
+const SETUP_DID_NOT_FINISH: &str = "The mesh setup did not finish";
+
 /// `.mesh setup`: asks for the mesh settings, shows what changes, and writes the `mesh:`
 /// block of config.yaml once the human agrees.
 pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Result<()> {
@@ -76,12 +83,58 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
             path.display()
         );
     }
+    let live = SessionMesh {
+        slot: Arc::clone(&ctx.app.mesh),
+        rnsd: ctx.app.config.mesh.rnsd.clone(),
+    };
+    let prompter = Arc::clone(&ctx.prompter);
+    run_setup(prompter.as_ref(), Some(live), &path, |mesh| {
+        ctx.update_app_config(|app| app.mesh = mesh);
+    })
+    .await
+}
+
+/// The end of the first-run config wizard: offers to run `.mesh setup` on the config file
+/// just written. Only an interrupt fails it, so a mesh problem never undoes a first run
+/// whose config is already on disk.
+pub(crate) async fn first_run_offer(prompter: &dyn Prompter, config_path: &Path) -> Result<()> {
+    out_text(FIRST_RUN_HELP);
+    if crate::prompt::confirm_or_cancel(prompter, FIRST_RUN_QUESTION, true)? != Some(true) {
+        out_text(SET_UP_LATER);
+        return Ok(());
+    }
+    // The wizard's caller loads config.yaml again, so the written settings are not kept.
+    match run_setup(prompter, None, config_path, drop).await {
+        Err(err) if !PromptCancelled::interrupted(&err) => {
+            err_text(&format!("{SETUP_DID_NOT_FINISH}: {err:#}"));
+            out_text(SET_UP_LATER);
+            Ok(())
+        }
+        result => result,
+    }
+}
+
+/// The running session's mesh slot, read once the answers are in since the node can join
+/// while the questions stand, and the mesh service the session joins through.
+struct SessionMesh {
+    slot: Arc<MeshSlot>,
+    rnsd: MeshRnsd,
+}
+
+/// Asks for the mesh settings, shows what changes, and once the human agrees writes the
+/// `mesh:` block of the config file at `path`, handing the new settings to `on_written`.
+async fn run_setup(
+    prompter: &dyn Prompter,
+    live: Option<SessionMesh>,
+    path: &Path,
+    on_written: impl FnOnce(MeshConfig),
+) -> Result<()> {
     let original =
-        fs::read_to_string(&path).with_context(|| format!("Failed to read {}", path.display()))?;
+        fs::read_to_string(path).with_context(|| format!("Failed to read {}", path.display()))?;
     let current = mesh_block::current(&original)?;
     let now = mesh_setup::effective(&current)?;
 
-    let answers = match ask_answers(ctx.prompter.as_ref(), &now)? {
+    let answers = match ask_answers(prompter, &now)? {
         Asked::Answered(answers) => answers,
         // The first question has printed the usage instead.
         Asked::NoTerminal => return Ok(()),
@@ -90,8 +143,8 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
             return Ok(());
         }
     };
-    let service = service_seen(ctx, &answers.rnsd).await;
-    let mesh_on = ctx.app.mesh.get().is_some();
+    let service = service_seen(live.as_ref(), &answers.rnsd).await;
+    let mesh_on = live.is_some_and(|live| live.slot.get().is_some());
     let plan = mesh_setup::plan(&current, &answers, mesh_on, service, Platform::current())?;
     let locator = RnsdLocator::default();
     let probe = ConfigProbe::new(locator.clone(), &answers.rnsd);
@@ -103,20 +156,20 @@ pub(super) async fn setup(ctx: &mut RequestContext, rest: Option<&str>) -> Resul
     };
     if plan.changes.is_empty() {
         out_text(ALREADY_MATCH);
-        print_next_steps(ctx.prompter.as_ref(), &deps, &plan.next_steps, mesh_on).await;
+        print_next_steps(prompter, &deps, &plan.next_steps, mesh_on).await;
         return Ok(());
     }
     // Printed byte for byte: the rows hold config keys and the user's own names, which a
     // hint rewrite could take for commands.
     let preview = render_changes(&plan.changes);
     out_path_text(&preview);
-    if !confirm_preview(ctx.prompter.as_ref(), &preview, CONFIRM_QUESTION)? {
+    if !confirm_preview(prompter, &preview, CONFIRM_QUESTION)? {
         out_text(NOTHING_CHANGED);
         return Ok(());
     }
-    mesh_block::apply(ctx, &path, &original, &plan.block)?;
+    on_written(mesh_block::write(path, &original, &plan.block)?);
     out_text(WROTE);
-    print_next_steps(ctx.prompter.as_ref(), &deps, &plan.next_steps, mesh_on).await;
+    print_next_steps(prompter, &deps, &plan.next_steps, mesh_on).await;
     Ok(())
 }
 
@@ -372,9 +425,9 @@ fn ask_wider_network(prompter: &dyn Prompter) -> Result<Option<bool>> {
 
 /// The running node's mesh service row when the answer keeps the service it joined
 /// through, else a fresh dial.
-async fn service_seen(ctx: &RequestContext, rnsd: &MeshRnsd) -> ServiceSeen {
-    match ctx.app.mesh.get() {
-        Some(runtime) if *rnsd == ctx.app.config.mesh.rnsd => runtime
+async fn service_seen(live: Option<&SessionMesh>, rnsd: &MeshRnsd) -> ServiceSeen {
+    match live.and_then(|live| Some((live.slot.get()?, &live.rnsd))) {
+        Some((runtime, joined_through)) if rnsd == joined_through => runtime
             .interface_states()
             .first()
             .map_or(ServiceSeen::Unknown, |status| {
@@ -993,6 +1046,164 @@ clients:
         assert_eq!(prompt_script::prompts_asked(), 0);
     }
 
+    #[tokio::test]
+    #[serial]
+    async fn a_refused_write_leaves_the_session_settings_alone() {
+        let (_listener, port) = listening();
+        let wizard = Wizard::new(
+            &format!("  {{display_name: old, rnsd: {{port: {port}}}}}\n"),
+            prompt_script::install_answers(
+                &[true],
+                &[Some("Ada")],
+                &[
+                    keep("old"),
+                    keep(&format!("port {port}")),
+                    selected("No"),
+                    selected(BRIEF_OPTIONS[0].1),
+                    keep_list(0),
+                    selected(ONLY_THIS_NETWORK),
+                ],
+            ),
+        );
+        let mut ctx = ctx();
+        let before = ctx.app.config.mesh.clone();
+
+        let err = setup(&mut ctx, None).await.unwrap_err().to_string();
+
+        assert!(err.contains("flow mapping"), "{err}");
+        wizard.assert_untouched();
+        assert_eq!(ctx.app.config.mesh, before);
+    }
+
+    fn first_run_lines(then: &[&str]) -> Vec<String> {
+        std::iter::once(FIRST_RUN_HELP)
+            .chain(then.iter().copied())
+            .map(str::to_string)
+            .collect()
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn yes_at_the_first_run_offer_runs_the_setup_and_writes_the_mesh_block() {
+        let (_listener, port) = listening();
+        let wizard = Wizard::new(
+            &format!("  rnsd:\n    port: {port}\n"),
+            prompt_script::install_answers(
+                &[true, true],
+                &[Some("Ada"), Some("")],
+                &[
+                    keep(&format!("port {port}")),
+                    selected("No"),
+                    selected(BRIEF_OPTIONS[0].1),
+                    keep_list(0),
+                    selected(ONLY_THIS_NETWORK),
+                ],
+            ),
+        );
+
+        first_run_offer(&prompt_script::Scripted, &paths::config_file())
+            .await
+            .unwrap();
+
+        let written = wizard.written();
+        assert_eq!(
+            mesh_block::current(&written).unwrap()["display_name"],
+            json!("Ada")
+        );
+        assert_eq!(
+            fs::read_to_string(wizard.backup()).unwrap(),
+            wizard.original
+        );
+        let preview = render_changes(&[change("mesh.display_name", None, Some("Ada"))]);
+        assert_eq!(capture::stdout_lines(), first_run_lines(&[&preview, WROTE]));
+        let requests = prompt_script::requests();
+        assert_eq!(requests[0].question, FIRST_RUN_QUESTION);
+        assert_eq!(requests[0].action, PromptAction::Confirm);
+        assert_eq!(requests[0].default, Some(json!(true)));
+        assert_eq!(requests[1].question, DISPLAY_NAME_QUESTION);
+        assert_eq!(requests.last().unwrap().question, CONFIRM_QUESTION);
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn no_or_esc_at_the_first_run_offer_prints_the_pointer_and_asks_nothing_else() {
+        for answer in [PromptAnswer::Confirmed(false), PromptAnswer::Cancelled] {
+            let wizard = Wizard::new("", prompt_script::install(&[]));
+            let prompter = crate::prompt::ScriptedPrompter::new(vec![answer.clone()]);
+
+            first_run_offer(&prompter, &paths::config_file())
+                .await
+                .unwrap();
+
+            wizard.assert_untouched();
+            assert_eq!(
+                capture::stdout_lines(),
+                first_run_lines(&[SET_UP_LATER]),
+                "{answer:?}"
+            );
+            let [req] = prompter.requests().try_into().unwrap();
+            assert_eq!(req.question, FIRST_RUN_QUESTION);
+            assert_eq!(req.default, Some(json!(true)));
+            assert_eq!(prompt_script::prompts_asked(), 0);
+        }
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn esc_inside_the_first_run_setup_changes_nothing_and_succeeds() {
+        let wizard = Wizard::new("", prompt_script::install_answers(&[true], &[None], &[]));
+
+        first_run_offer(&prompt_script::Scripted, &paths::config_file())
+            .await
+            .unwrap();
+
+        wizard.assert_untouched();
+        assert_eq!(capture::stdout_lines(), first_run_lines(&[NOTHING_CHANGED]));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn ctrl_c_at_the_first_run_offer_or_inside_its_setup_is_an_error() {
+        let wizard = Wizard::new("  display_name: old\n", prompt_script::install(&[]));
+        let prompter = crate::prompt::ScriptedPrompter::new(vec![PromptAnswer::Interrupted]);
+        let err = first_run_offer(&prompter, &paths::config_file())
+            .await
+            .unwrap_err();
+        assert!(PromptCancelled::interrupted(&err), "{err:#}");
+        wizard.assert_untouched();
+        assert_eq!(capture::stdout_lines(), first_run_lines(&[]));
+
+        let wizard = Wizard::new(
+            "  display_name: old\n",
+            prompt_script::install_answers(&[true], &[], &[PromptAnswer::Interrupted]),
+        );
+        let err = first_run_offer(&prompt_script::Scripted, &paths::config_file())
+            .await
+            .unwrap_err();
+        assert!(PromptCancelled::interrupted(&err), "{err:#}");
+        wizard.assert_untouched();
+        assert_eq!(capture::stdout_lines(), first_run_lines(&[]));
+    }
+
+    #[tokio::test]
+    #[serial]
+    async fn a_setup_error_after_yes_prints_why_and_the_pointer_and_still_succeeds() {
+        let wizard = Wizard::new("  enabled: [true\n", prompt_script::install(&[true]));
+        let why = mesh_block::current(&wizard.original).unwrap_err();
+
+        first_run_offer(&prompt_script::Scripted, &paths::config_file())
+            .await
+            .unwrap();
+
+        wizard.assert_untouched();
+        assert_eq!(capture::stdout_lines(), first_run_lines(&[SET_UP_LATER]));
+        assert_eq!(
+            capture::stderr_lines(),
+            [format!("{SETUP_DID_NOT_FINISH}: {why:#}")]
+        );
+        assert_eq!(prompt_script::prompts_asked(), 1);
+    }
+
     const RNSD_DIR: &str = "/Users/ada/.reticulum";
 
     fn agent_running(call: &str) -> (i32, String) {
@@ -1244,6 +1455,10 @@ clients:
             WROTE,
             ALREADY_MATCH,
             NOT_SET,
+            FIRST_RUN_HELP,
+            FIRST_RUN_QUESTION,
+            SET_UP_LATER,
+            SETUP_DID_NOT_FINISH,
         ];
         for text in texts.into_iter().chain(BRIEF_OPTIONS.map(|(_, text)| text)) {
             assert_glossary(text);

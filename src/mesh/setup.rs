@@ -1,6 +1,6 @@
 //! The plan behind `.mesh setup`: the user's answers merged into the `mesh:` block of
 //! config.yaml, the settings that change, and the steps left to the user. Asks nothing,
-//! prints nothing and writes nothing; `config::mesh_block::apply` writes the block.
+//! prints nothing and writes nothing; `config::mesh_block::write` writes the block.
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, MeshRnsd};
 use crate::mesh::public_nodes::Platform;
