@@ -14834,11 +14834,12 @@ mod tests {
     }
 
     /// A steer the envoy escalated leaves its own message and the interim notice in the
-    /// thread, marked, and its hand-off lists neither as an earlier turn: in a new thread
-    /// it lists none, and in a resumed one only the unmarked turns it already held.
+    /// thread, marked, and the steer shown to the model lists neither as an earlier turn:
+    /// in a new thread it lists none, and in a resumed one only the unmarked turns it
+    /// already held.
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     #[serial]
-    async fn a_steers_hand_off_leaves_out_what_the_envoy_kept_of_that_steer() {
+    async fn a_steer_shown_to_the_model_leaves_out_what_the_envoy_kept_of_it() {
         use crate::mesh::steering::handoff::HandOff;
 
         let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-steer-handoff");

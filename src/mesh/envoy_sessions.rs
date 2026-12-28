@@ -174,9 +174,10 @@ pub(crate) struct EnvoyTurn {
     /// turn of a record written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
-    /// The id of the inbound message the turn carries or answers, so a steer's hand-off
-    /// can leave out the turns of its own message. Storage only, never shown. `None` on
-    /// every turn of a record written before the field existed.
+    /// The id of the inbound message the turn carries or answers, so the turns of a
+    /// steer's own message can be left out when the steer is shown to the model. Storage
+    /// only, never shown. `None` on every turn of a record written before the field
+    /// existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub correlation: Option<String>,
     /// The envoy's interim escalation notice, which a later answer supersedes.
