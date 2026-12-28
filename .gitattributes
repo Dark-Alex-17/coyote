@@ -8,6 +8,7 @@
 Cargo.lock text eol=lf
 NOTICE text eol=lf
 assets/config-template.yaml text eol=lf
+assets/mesh/public_nodes.json text eol=lf
 assets/hooks/*.sh text eol=lf
 assets/agents/** text eol=lf
 assets/envoy/** text eol=lf
