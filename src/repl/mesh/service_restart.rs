@@ -1,6 +1,6 @@
 use super::*;
 use crate::config::rns_block::{Applied, Change};
-use crate::mesh::public_nodes::Platform;
+use crate::mesh::platform::Platform;
 pub(super) use crate::mesh::quoted_names;
 use crate::mesh::service_restart::{
     Detection, Expectation, InterfaceProbe, RestartFailed, Service, ServiceTools, TOOL_TIMEOUT,

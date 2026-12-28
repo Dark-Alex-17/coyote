@@ -4,7 +4,6 @@
 //! it again. A row clears once that session answers a request from this node, or when
 //! it, or its user, is untrusted or blocked.
 
-use crate::mesh::invite::forget_connect;
 use crate::mesh::invites::InviteScope;
 use crate::mesh::jsonl::{JsonlStore, KeyedRecord, LockWait, StoreOptions, StoreRecord};
 use crate::mesh::schema::{Remedy, Store};
@@ -131,25 +130,18 @@ impl ConnectStore {
         self.file.list()
     }
 
-    /// Drops every row whose session or user is `hash`; `true` when one was there. A
-    /// missing file is left uncreated.
+    /// Drops every row whose session or user is `hash`, every one of a user's sessions
+    /// included; `true` when one was there. A missing file is left uncreated. An answer
+    /// from the session, an untrust and a block all end the wait the same way.
     pub(crate) fn forget(&self, hash: &str) -> Result<bool> {
-        let removed = self.file.with_locked_if_exists(|mut records| {
-            let before = records.len();
-            records.retain(|record| {
-                !record.destination.eq_ignore_ascii_case(hash)
-                    && !record
-                        .identity
-                        .as_deref()
-                        .is_some_and(|identity| identity.eq_ignore_ascii_case(hash))
-            });
-            if records.len() == before {
-                return Ok(false);
-            }
-            self.file.write_all(&records)?;
-            Ok(true)
+        let removed = self.file.remove_where(|record| {
+            record.destination.eq_ignore_ascii_case(hash)
+                || record
+                    .identity
+                    .as_deref()
+                    .is_some_and(|identity| identity.eq_ignore_ascii_case(hash))
         })?;
-        Ok(removed.unwrap_or(false))
+        Ok(removed > 0)
     }
 }
 
@@ -220,7 +212,7 @@ impl PendingConnects {
         if !self.fresh().1.contains_key(destination) {
             return;
         }
-        if let Err(err) = forget_connect(&self.cache_dir, destination) {
+        if let Err(err) = self.store.forget(destination) {
             warn!(
                 "Failed to clear an answered session from the mesh list of pending connections: {}",
                 redact_hashes(&format!("{err:#}"))
@@ -316,7 +308,7 @@ mod tests {
             .unwrap();
         assert_eq!(pending.get(&destination), Some(row(&destination, None)));
 
-        assert!(forget_connect(&tmp.path, &destination).unwrap());
+        assert!(ConnectStore::new(&tmp.path).forget(&destination).unwrap());
         assert_eq!(pending.get(&destination), None);
     }
 
@@ -418,13 +410,21 @@ mod tests {
             .unwrap();
         store.record(row(&"dd".repeat(16), None)).unwrap();
 
-        assert!(forget_connect(&tmp.path, &user).unwrap());
+        assert!(ConnectStore::new(&tmp.path).forget(&user).unwrap());
         assert_eq!(destinations(&store), ["cc".repeat(16), "dd".repeat(16)]);
 
-        assert!(forget_connect(&tmp.path, &"DD".repeat(16)).unwrap());
+        assert!(
+            ConnectStore::new(&tmp.path)
+                .forget(&"DD".repeat(16))
+                .unwrap()
+        );
         assert_eq!(destinations(&store), ["cc".repeat(16)]);
 
-        assert!(!forget_connect(&tmp.path, &"ee".repeat(16)).unwrap());
+        assert!(
+            !ConnectStore::new(&tmp.path)
+                .forget(&"ee".repeat(16))
+                .unwrap()
+        );
         assert_eq!(destinations(&store), ["cc".repeat(16)]);
     }
 
@@ -432,7 +432,11 @@ mod tests {
     fn forgetting_with_no_file_creates_none() {
         let tmp = TempDir::new("connects-forget-none");
 
-        assert!(!forget_connect(&tmp.path, &"aa".repeat(16)).unwrap());
+        assert!(
+            !ConnectStore::new(&tmp.path)
+                .forget(&"aa".repeat(16))
+                .unwrap()
+        );
         assert!(!mesh_cache_dir(&tmp.path).exists());
     }
 }

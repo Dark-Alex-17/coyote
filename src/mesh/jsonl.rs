@@ -184,6 +184,21 @@ impl<R: StoreRecord> JsonlStore<R> {
         self.with_locked(mutate).map(Some)
     }
 
+    /// Drops every record `drop` picks and returns how many went. The file is rewritten
+    /// only when one did, and a missing file is left uncreated.
+    pub(crate) fn remove_where(&self, drop: impl Fn(&R) -> bool) -> Result<usize> {
+        let removed = self.with_locked_if_exists(|mut records| {
+            let before = records.len();
+            records.retain(|record| !drop(record));
+            let removed = before - records.len();
+            if removed > 0 {
+                self.write_all(&records)?;
+            }
+            Ok(removed)
+        })?;
+        Ok(removed.unwrap_or(0))
+    }
+
     /// An exclusive lock on `<path>.lock`, held until the returned `File` drops. Every
     /// Coyote process of one identity shares the cache directory, and the write renames
     /// over the file itself, so the lock lives on a sibling that is never replaced. The
@@ -232,16 +247,7 @@ impl<R: KeyedRecord> JsonlStore<R> {
 
     /// `true` when a record with `id` was there to remove.
     pub(crate) fn remove(&self, id: &str) -> Result<bool> {
-        let removed = self.with_locked_if_exists(|mut records| {
-            let before = records.len();
-            records.retain(|record| record.id() != id);
-            if records.len() == before {
-                return Ok(false);
-            }
-            self.write_all(&records)?;
-            Ok(true)
-        })?;
-        Ok(removed.unwrap_or(false))
+        Ok(self.remove_where(|record| record.id() == id)? > 0)
     }
 
     /// Validates `record` before taking any lock, then files it in place of the record
@@ -329,8 +335,11 @@ pub(crate) mod lock_waits {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::mesh::pending::PendingRecord;
-    use crate::mesh::test_support::TempDir;
+    use crate::mesh::pending::{
+        CorrelationKind, PENDING_RECORD_VERSION, PendingRecord, PendingState,
+    };
+    use crate::mesh::test_support::{TempDir, t_epoch};
+    use crate::mesh::{Rfc3339, hex_lower};
     use std::sync::Arc;
     use std::time::Duration;
 
@@ -341,6 +350,22 @@ mod tests {
                 lock_wait: LockWait::Blocking,
             },
         )
+    }
+
+    fn record(id: &str) -> PendingRecord {
+        PendingRecord {
+            version: PENDING_RECORD_VERSION,
+            id: id.to_string(),
+            peer_destination: hex_lower(&[0xab; 16]),
+            peer_identity: hex_lower(&[0xcd; 16]),
+            thread: id.to_string(),
+            question: format!("question {id}"),
+            sent_at: Rfc3339::at(t_epoch(1_000)),
+            timeout_at: Rfc3339::at(t_epoch(2_000)),
+            state: PendingState::Open,
+            reply: None,
+            kind: CorrelationKind::Ask,
+        }
     }
 
     #[cfg(unix)]
@@ -404,6 +429,48 @@ mod tests {
 
         store.write_all(&[]).unwrap();
         assert_eq!(mode_of(store.path()), 0o600, "after a write");
+    }
+
+    #[test]
+    fn remove_where_with_no_file_removes_nothing_and_creates_nothing() {
+        let tmp = TempDir::new("jsonl-remove-where-missing");
+        let store = store(&tmp);
+
+        assert_eq!(store.remove_where(|_| true).unwrap(), 0);
+
+        assert!(!store.path().exists());
+        assert!(!store.path().with_added_extension("lock").exists());
+        assert!(!store.path().parent().unwrap().exists());
+    }
+
+    #[test]
+    fn remove_where_drops_the_matching_rows_and_counts_them() {
+        let tmp = TempDir::new("jsonl-remove-where-count");
+        let store = store(&tmp);
+        store
+            .write_all(&[record("a"), record("b"), record("c")])
+            .unwrap();
+
+        assert_eq!(store.remove_where(|record| record.id != "b").unwrap(), 2);
+
+        assert_eq!(store.list().unwrap(), [record("b")]);
+    }
+
+    /// A write renames a fresh 0600 file in, so a file left 0644 shows it was not
+    /// rewritten.
+    #[cfg(unix)]
+    #[test]
+    fn remove_where_matching_nothing_leaves_the_file_unwritten() {
+        use std::os::unix::fs::PermissionsExt;
+        let tmp = TempDir::new("jsonl-remove-where-none");
+        let store = store(&tmp);
+        store.write_all(&[record("a"), record("b")]).unwrap();
+        fs::set_permissions(store.path(), fs::Permissions::from_mode(0o644)).unwrap();
+
+        assert_eq!(store.remove_where(|record| record.id == "z").unwrap(), 0);
+
+        assert_eq!(mode_of(store.path()), 0o644);
+        assert_eq!(store.list().unwrap(), [record("a"), record("b")]);
     }
 
     #[cfg(unix)]

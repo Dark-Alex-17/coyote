@@ -4,6 +4,7 @@
 //! rnstatus asks it, and its AutoInterfaces are summed; the same answer says whether it
 //! sits on a TCP relay.
 
+use crate::mesh::platform::Platform;
 use crate::mesh::redact_hashes;
 use async_trait::async_trait;
 use log::debug;
@@ -507,7 +508,7 @@ impl RnsdLanReader {
         let resolved = dir
             .ok_or_else(|| "no home directory to look for the mesh service's config in".to_string())
             .and_then(|dir| {
-                let abstract_sockets = cfg!(any(target_os = "linux", target_os = "android"));
+                let abstract_sockets = Platform::current() == Platform::Linux;
                 resolve_target(&dir, &self.instance, abstract_sockets)
                     .map(|(endpoint, key)| (dir, endpoint, key))
             });

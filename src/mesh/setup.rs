@@ -3,7 +3,7 @@
 //! prints nothing and writes nothing; `config::mesh_block::write` writes the block.
 
 use crate::config::mesh_config::{MeshBrief, MeshConfig, MeshRnsd};
-use crate::mesh::public_nodes::Platform;
+use crate::mesh::platform::Platform;
 use crate::mesh::service_install::{self, Relay, served_by_relay};
 use crate::mesh::{DialAdvice, DialFailure, InterfaceState, LocalEndpoint};
 

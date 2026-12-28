@@ -11,6 +11,7 @@
 
 use crate::config::rns_block::{Change, RnsConfig, Setting, block_name, config_bool};
 use crate::mesh::parse_rfc3339;
+use crate::mesh::platform::Platform;
 use crate::mesh::service_restart::{InterfaceHosts, InterfaceProbe};
 
 use anyhow::{Context, Result, anyhow, bail};
@@ -141,28 +142,6 @@ pub(crate) struct Candidate {
     /// Every kind can be written once mapped for the platform, so every kept entry is.
     pub supported_here: bool,
     pub hidden_reason: Option<Hidden>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Platform {
-    Linux,
-    MacOs,
-    Windows,
-    Other,
-}
-
-impl Platform {
-    pub(crate) fn current() -> Self {
-        if cfg!(any(target_os = "linux", target_os = "android")) {
-            Self::Linux
-        } else if cfg!(target_os = "macos") {
-            Self::MacOs
-        } else if cfg!(target_os = "windows") {
-            Self::Windows
-        } else {
-            Self::Other
-        }
-    }
 }
 
 /// The client for the directory. It honours `HTTPS_PROXY`, `ALL_PROXY` and `NO_PROXY`, as

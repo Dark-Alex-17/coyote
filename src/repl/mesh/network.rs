@@ -3,11 +3,12 @@ use super::*;
 use crate::config::mesh_config::MeshRnsd;
 use crate::config::rns_block::{self, Applied, ManualStep, Setting};
 use crate::mesh::RnsdLocator;
+use crate::mesh::platform::Platform;
 use crate::mesh::public_nodes::{
     AddedEntry, Candidate, CandidateList, DIRECTORY_URL, EntryState, Hidden, HostResolver,
-    ListSource, Platform, PreviewRow, SystemResolver, WiderNetwork, added_entries, added_entry,
-    bundled, candidates, directory_client, entry_states, first_private, is_last_with_discovery,
-    offerable, pick_for_me, plan_add, plan_remove, read_wider,
+    ListSource, PreviewRow, SystemResolver, WiderNetwork, added_entries, added_entry, bundled,
+    candidates, directory_client, entry_states, first_private, is_last_with_discovery, offerable,
+    pick_for_me, plan_add, plan_remove, read_wider,
 };
 use crate::mesh::service_restart::{
     ConfigProbe, Detection, InterfaceProbe, ServiceTools, SystemTools, Unidentified, detect,

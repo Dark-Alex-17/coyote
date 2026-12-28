@@ -641,6 +641,48 @@ fn name_open_question(slot: &MeshSlot, id: &str, result: &mut Value) {
     Naming::of(slot).name(result, identity.as_deref(), &destination);
 }
 
+enum SlicedWait<T> {
+    /// The last outcome: settled, or the one in hand when the deadline passed.
+    Done(T),
+    Interrupted,
+    Escalations(Vec<Value>),
+}
+
+/// Runs `wait` in slices of at most `COLLECT_WAIT_SLICE` until `settled` holds or
+/// `timeout` passes. Between slices a user interrupt ends the wait, and so do pending
+/// child escalations, which are handed back so the caller can return them.
+async fn sliced_wait<T, F, Fut>(
+    ctx: &RequestContext,
+    timeout: Duration,
+    mut wait: F,
+    settled: impl Fn(&T) -> bool,
+) -> SlicedWait<T>
+where
+    F: FnMut(Duration) -> Fut,
+    Fut: Future<Output = T>,
+{
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        let slice = remaining.min(COLLECT_WAIT_SLICE);
+        let outcome = tokio::select! {
+            outcome = wait(slice) => outcome,
+            _ = wait_user_interrupt(ctx.session_abort.as_ref()) => return SlicedWait::Interrupted,
+        };
+        if settled(&outcome) {
+            return SlicedWait::Done(outcome);
+        }
+        if let Some(queue) = ctx.root_escalation_queue()
+            && queue.has_pending()
+        {
+            return SlicedWait::Escalations(queue.pending_summary());
+        }
+        if tokio::time::Instant::now() >= deadline {
+            return SlicedWait::Done(outcome);
+        }
+    }
+}
+
 async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Value {
     let correlations = ctx.app.mesh.correlations();
     if let Some(correlation) = correlations.get(id)
@@ -648,36 +690,30 @@ async fn wait_for_reply(ctx: &RequestContext, id: &str, timeout: Duration) -> Va
     {
         return message_has_nothing_to_collect(id, &correlation.record.thread);
     }
-    let deadline = tokio::time::Instant::now() + timeout;
-    let outcome = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let slice = remaining.min(COLLECT_WAIT_SLICE);
-        let outcome = tokio::select! {
-            outcome = correlations.wait(id, slice) => outcome,
-            _ = wait_user_interrupt(ctx.session_abort.as_ref()) => {
-                return json!({
-                    "status": "interrupted",
-                    "id": id,
-                    "message": "mesh__collect was interrupted; the question stays open. Collect it again later.",
-                });
-            }
-        };
-        if outcome != WaitOutcome::Pending {
-            break outcome;
+    let waited = sliced_wait(
+        ctx,
+        timeout,
+        |slice| correlations.wait(id, slice),
+        |outcome| *outcome != WaitOutcome::Pending,
+    )
+    .await;
+    let outcome = match waited {
+        SlicedWait::Done(outcome) => outcome,
+        SlicedWait::Interrupted => {
+            return json!({
+                "status": "interrupted",
+                "id": id,
+                "message": "mesh__collect was interrupted; the question stays open. Collect it again later.",
+            });
         }
-        if let Some(queue) = ctx.root_escalation_queue()
-            && queue.has_pending()
-        {
+        SlicedWait::Escalations(pending) => {
             return json!({
                 "status": "pending",
                 "id": id,
                 "next_action": collect_next_action(id),
-                "pending_escalations": queue.pending_summary(),
+                "pending_escalations": pending,
                 "message": "The question is still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__collect again.",
             });
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break outcome;
         }
     };
     match outcome {
@@ -845,37 +881,31 @@ pub(super) async fn handle_wait(ctx: &RequestContext, args: &Value) -> Result<Va
     }
 
     let correlations = slot.correlations();
-    let deadline = tokio::time::Instant::now() + timeout;
-    let readiness = loop {
-        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
-        let slice = remaining.min(COLLECT_WAIT_SLICE);
-        let readiness = tokio::select! {
-            readiness = correlations.wait_any(&watched, slice) => readiness,
-            _ = wait_user_interrupt(ctx.session_abort.as_ref()) => {
-                return Ok(json!({
-                    "status": "interrupted",
-                    "ready": [],
-                    "waiting": watched,
-                    "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
-                }));
-            }
-        };
-        if wait_any_settled(&readiness) {
-            break readiness;
+    let waited = sliced_wait(
+        ctx,
+        timeout,
+        |slice| correlations.wait_any(&watched, slice),
+        |readiness| wait_any_settled(readiness),
+    )
+    .await;
+    let readiness = match waited {
+        SlicedWait::Done(readiness) => readiness,
+        SlicedWait::Interrupted => {
+            return Ok(json!({
+                "status": "interrupted",
+                "ready": [],
+                "waiting": watched,
+                "message": "mesh__wait was interrupted; the questions stay open. Wait again later or collect them with mesh__collect.",
+            }));
         }
-        if let Some(queue) = ctx.root_escalation_queue()
-            && queue.has_pending()
-        {
+        SlicedWait::Escalations(pending) => {
             return Ok(json!({
                 "status": "pending",
                 "ready": [],
                 "waiting": watched,
-                "pending_escalations": queue.pending_summary(),
+                "pending_escalations": pending,
                 "message": "The questions are still open, but child agents have pending escalations that need your reply. Reply via agent__reply_escalation, then call mesh__wait again.",
             }));
-        }
-        if tokio::time::Instant::now() >= deadline {
-            break readiness;
         }
     };
     Ok(wait_result(slot, &listed, readiness, timeout))

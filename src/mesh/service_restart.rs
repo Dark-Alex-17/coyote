@@ -8,7 +8,7 @@ pub(crate) use super::lan_count::InterfaceHosts;
 use super::lan_count::RnsdLanReader;
 use crate::config::mesh_config::MeshRnsd;
 use crate::config::rns_block::{self, Change};
-use crate::mesh::public_nodes::Platform;
+use crate::mesh::platform::Platform;
 use crate::mesh::{RnsdLocator, canonicalize};
 
 use anyhow::Result;
