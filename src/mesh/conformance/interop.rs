@@ -4,15 +4,18 @@
 //! the reference is the TCP server and transport node, this crate's runtime dials it as a
 //! `TcpClient`, the production relay topology.
 
-use crate::config::mesh_config::{MeshConfig, MeshRnsd};
+use crate::config::mesh_config::{DEFAULT_INLINE_MAX_BYTES, MeshConfig, MeshRnsd};
 use crate::config::{AppState, Session};
 use crate::hooks::HookEvent;
 use crate::mesh::announce::ANNOUNCE_MAGIC;
 use crate::mesh::conformance::interop_node_options;
 use crate::mesh::envoy::EnvoySink;
 use crate::mesh::events::RecordingHookSink;
+use crate::mesh::instances::{self, InstanceSession};
 use crate::mesh::knock::{KnockIntro, KnockOutcome, KnockVia};
-use crate::mesh::lan_count::{LanReading, ReadEffort, RnsdLanReader, RnsdLocator};
+use crate::mesh::lan_count::{
+    LanReading, ReadEffort, RnsdLanReader, RnsdLocator, TEST_RNSD_CONFIG_DIR_ENV,
+};
 use crate::mesh::message::{OutboundPeer, PEER_MESSAGE_TYPE, PeerKind, PeerVia};
 use crate::mesh::node::{
     ANNOUNCE_STAMP_GRACE, FullEnvoy, InterfaceState, MeshRuntime, MeshSlot, NodeOptions,
@@ -20,15 +23,17 @@ use crate::mesh::node::{
 };
 use crate::mesh::notify::{NotificationSink, RenderedNotification};
 use crate::mesh::propagation_nodes::PROPAGATION_NODE_TABLE_FILE;
-use crate::mesh::request::FETCH_PATH;
+use crate::mesh::request::{FETCH_PATH, MESSAGE_PATH};
 use crate::mesh::test_support::{
     Compatibility, OriginName, TempDir, TrustList, disable_ingress_control, mesh_paths,
     rnsd_config, snapshot_fixture, wait_past_the_second_of, wait_until,
 };
 use crate::mesh::trust::TrustOptions;
+use crate::mesh::work::area::RUN_STATE_DIR;
 use crate::mesh::{decode_hex, hex_lower, mesh_cache_dir, mesh_config_dir, short};
 use crate::repl::idle::testing::driver_on_a_fresh_state;
 use crate::supervisor::mailbox::EnvelopePayload;
+use crate::worker_run::protocol::{PROTOCOL_VERSION, RunOutcome, RunOutcomeStatus, RunUsage};
 
 use rns_transport::rand_core::{OsRng, RngCore};
 use rns_transport::stamp::{
@@ -415,6 +420,26 @@ impl Reference {
         }
     }
 
+    /// Every event heard until `window` has passed, the ones already heard first. Unlike
+    /// `next_event`, an empty window is not a failure.
+    async fn events_within(&mut self, window: Duration) -> Vec<Value> {
+        let deadline = Instant::now() + window;
+        let mut heard: Vec<Value> = self.events.drain(..).collect();
+        while Instant::now() < deadline {
+            match self.lines.try_recv() {
+                Ok(line) => heard.push(
+                    serde_json::from_str(&line)
+                        .unwrap_or_else(|err| panic!("the reference wrote {line:?}: {err}")),
+                ),
+                Err(TryRecvError::Disconnected) => {
+                    panic!("the reference exited: {:?}", self.child.try_wait())
+                }
+                Err(TryRecvError::Empty) => sleep(POLL).await,
+            }
+        }
+        heard
+    }
+
     async fn announce(&mut self, display_name: Option<&str>) {
         self.send(
             "announce",
@@ -455,11 +480,26 @@ impl Reference {
         envelope: Value,
         timeout: Duration,
     ) -> Value {
+        let destination = node.runtime.current_destination_hash();
+        self.request_to(&destination, &node.instance_id, path, envelope, timeout)
+            .await
+    }
+
+    /// `request_receipt` for the session `instance_id` at `destination`, which need not
+    /// be a node of this process.
+    async fn request_to(
+        &mut self,
+        destination: &str,
+        instance_id: &str,
+        path: &str,
+        envelope: Value,
+        timeout: Duration,
+    ) -> Value {
         self.send(
             "request",
             json!({
-                "destination_hash": node.runtime.current_destination_hash(),
-                "instance_id": node.instance_id,
+                "destination_hash": destination,
+                "instance_id": instance_id,
                 "path": path,
                 "envelope": envelope,
                 "timeout_secs": timeout.as_secs(),
@@ -2324,6 +2364,511 @@ fn short_reply(reply: &Value) -> String {
         shown["bytes"] = json!(format!("<{} hex chars>", hex.len()));
     }
     shown.to_string()
+}
+
+const WORKER_UP_LINE: &str = "Worker node up as ";
+/// The profile the worker offers: `sandbox: false`, collecting what its run leaves under
+/// `out/`.
+const WORKER_PROFILE: &str = "open";
+/// A worker start, which grinds the announce stamp of the node it starts.
+const WORKER_START_TIMEOUT: Duration = Duration::from_secs(90);
+/// A task's whole round on the worker: the runs daemon started, the run, its outputs
+/// published and the reply sent.
+const TASK_ANSWER_TIMEOUT: Duration = Duration::from_secs(120);
+/// How long the reference keeps listening after the terminal reply: many times the
+/// worker's one-second scheduler tick, which is also when it sends any reply it owes.
+const TERMINAL_REPLY_SETTLE: Duration = Duration::from_secs(12);
+/// How long a stopped worker and its runs daemon may take to exit.
+const WORKER_EXIT_GRACE: Duration = Duration::from_secs(60);
+
+/// The `coyote` binary cargo builds into the profile dir whose `deps/` holds this test
+/// binary, which cargo names after that binary plus `-<hash>`. Only an integration test
+/// is told where it is, so a run that builds no integration test (`cargo test --bin
+/// coyote`) may find none here, or a stale one.
+fn built_coyote() -> PathBuf {
+    let exe = env::current_exe().unwrap();
+    let name = exe
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .and_then(|stem| stem.rsplit_once('-'))
+        .map(|(name, _hash)| format!("{name}{}", env::consts::EXE_SUFFIX))
+        .unwrap_or_else(|| panic!("{} is not named <binary>-<hash>", exe.display()));
+    let binary = exe
+        .parent()
+        .and_then(Path::parent)
+        .map(|profile_dir| profile_dir.join(name))
+        .unwrap_or_else(|| panic!("{} has no profile dir", exe.display()));
+    assert!(
+        binary.is_file(),
+        "{} is missing; build it with `cargo build --bin coyote`",
+        binary.display()
+    );
+    binary
+}
+
+/// A real `coyote --worker` joined to the reference's relay port, granting work to one
+/// requester identity. Its runs go to a stand-in child (`COYOTE_RUNS_CHILD_EXE`) that
+/// copies `artifact` to `out/` in the run's session dir and leaves an `answered` outcome.
+struct WorkerProcess {
+    child: Child,
+    lines: Receiver<String>,
+    seen: Vec<String>,
+    tmp: TempDir,
+    runs_daemon_stopped: bool,
+}
+
+impl WorkerProcess {
+    fn spawn(relay_port: u16, requester_identity: &str, artifact: &[u8], answer: &str) -> Self {
+        use std::os::unix::fs::PermissionsExt;
+
+        let tmp = TempDir::new("interop-worker");
+        let config = tmp.path.join("config");
+        for dir in [
+            &config,
+            &tmp.path.join("home"),
+            &tmp.path.join("rnsd-config"),
+        ] {
+            fs::create_dir_all(dir).unwrap();
+        }
+        let vault_pass = config.join("vault-pass");
+        fs::write(&vault_pass, "test-password\n").unwrap();
+        fs::write(
+            config.join("config.yaml"),
+            format!(
+                "model: dryrun:dry-model\n\
+                 dry_run: true\n\
+                 vault_password_file: '{vault}'\n\
+                 function_calling_support: true\n\
+                 clients:\n\
+                 \x20 - type: openai\n\
+                 \x20   name: dryrun\n\
+                 \x20   auth: none\n\
+                 \x20   api_key: unused\n\
+                 \x20   models:\n\
+                 \x20     - name: dry-model\n\
+                 \x20       max_input_tokens: 100000\n\
+                 \x20       supports_function_calling: true\n\
+                 save: false\n\
+                 mesh:\n\
+                 \x20 announce: true\n\
+                 \x20 rnsd: {{port: {relay_port}}}\n\
+                 \x20 worker: {{enabled: true, profiles: [{{name: {WORKER_PROFILE}, macro: [hi], sandbox: false, outputs: ['out/**']}}]}}\n",
+                vault = vault_pass.display(),
+            ),
+        )
+        .unwrap();
+        TrustList::default()
+            .identity(requester_identity, true)
+            .write(&config);
+        let trust = mesh_config_dir(&config).join("trust.yaml");
+        let mut text = fs::read_to_string(&trust).unwrap();
+        text.push_str(&format!(
+            "delegations:\n  {requester_identity}:\n  - kind: work\n    profiles: all\n    granted_at: 2025-01-01T00:00:00Z\n"
+        ));
+        fs::write(&trust, text).unwrap();
+
+        fs::write(tmp.path.join("artifact.bin"), artifact).unwrap();
+        let outcome = RunOutcome {
+            v: PROTOCOL_VERSION,
+            status: RunOutcomeStatus::Answered,
+            content: answer.to_string(),
+            usage: RunUsage::default(),
+            interaction_question: None,
+        };
+        fs::write(tmp.path.join("outcome.json"), outcome.to_json().unwrap()).unwrap();
+        // The run starts in its session dir with the plan on stdin and the task id after
+        // `--worker-task`; the worker reads the outcome back from the run state dir there.
+        let script = tmp.path.join("child.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\n\
+                 cat > /dev/null\n\
+                 while [ $# -gt 0 ]; do\n\
+                 \x20 if [ \"$1\" = --worker-task ]; then task=$2; fi\n\
+                 \x20 shift\n\
+                 done\n\
+                 mkdir -p out \"{RUN_STATE_DIR}/$task\"\n\
+                 cp '{artifact}' out/tally.bin\n\
+                 cp '{outcome}' \"{RUN_STATE_DIR}/$task/outcome.json\"\n",
+                artifact = tmp.path.join("artifact.bin").display(),
+                outcome = tmp.path.join("outcome.json").display(),
+            ),
+        )
+        .unwrap();
+        fs::set_permissions(&script, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mut command = Command::new(built_coyote());
+        for (key, _) in env::vars_os() {
+            if key.to_string_lossy().starts_with("COYOTE_") {
+                command.env_remove(key);
+            }
+        }
+        let mut child = command
+            .arg("--worker")
+            .env("COYOTE_CONFIG_DIR", &config)
+            .env("COYOTE_CACHE_DIR", tmp.path.join("cache"))
+            .env("HOME", tmp.path.join("home"))
+            .env("XDG_CACHE_HOME", tmp.path.join("xdg-cache"))
+            // A debug build reads rnsd's stats from here instead of the host's rnsd.
+            .env(TEST_RNSD_CONFIG_DIR_ENV, tmp.path.join("rnsd-config"))
+            .env("COYOTE_RUNS_CHILD_EXE", &script)
+            .env("NO_COLOR", "1")
+            .env_remove("IS_SANDBOX")
+            .current_dir(tmp.path.join("home"))
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::piped())
+            .spawn()
+            .unwrap_or_else(|err| panic!("failed to spawn coyote --worker: {err}"));
+        let stderr = child.stderr.take().unwrap();
+        let (tx, lines) = mpsc::channel();
+        thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                if tx.send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self {
+            child,
+            lines,
+            seen: Vec::new(),
+            tmp,
+            runs_daemon_stopped: false,
+        }
+    }
+
+    fn line_starting(&mut self, prefix: &str) -> String {
+        let deadline = Instant::now() + WORKER_START_TIMEOUT;
+        loop {
+            if let Some(line) = self.seen.iter().find(|line| line.starts_with(prefix)) {
+                return line.clone();
+            }
+            let left = deadline.saturating_duration_since(Instant::now());
+            match self.lines.recv_timeout(left) {
+                Ok(line) => self.seen.push(line),
+                Err(_) => panic!(
+                    "the worker printed no line starting {prefix:?}: {:#?}",
+                    self.seen
+                ),
+            }
+        }
+    }
+
+    /// The destination and identity hashes the worker's up line names.
+    fn hashes(&mut self) -> (String, String) {
+        let line = self.line_starting(WORKER_UP_LINE);
+        let rest = &line[WORKER_UP_LINE.len()..];
+        let identity = rest
+            .split("(identity ")
+            .nth(1)
+            .and_then(|tail| tail.get(..32))
+            .unwrap_or_else(|| panic!("no identity in {line:?}"));
+        (rest[..32].to_string(), identity.to_string())
+    }
+
+    /// The instance id of the worker's node, the only one its cache dir's instance
+    /// registry runs. A worker fires no hooks, so the registry is where it shows.
+    fn instance_id(&self) -> String {
+        let cache = self.tmp.path.join("cache");
+        let deadline = Instant::now() + WORKER_START_TIMEOUT;
+        loop {
+            let sessions = instances::sessions_by_instance(&cache);
+            let running: Vec<&String> = sessions
+                .iter()
+                .filter(|(_, session)| matches!(session, InstanceSession::Running(_)))
+                .map(|(instance_id, _)| instance_id)
+                .collect();
+            if let [instance_id] = running.as_slice() {
+                return (*instance_id).clone();
+            }
+            assert!(
+                Instant::now() < deadline,
+                "the worker's instance registry under {} runs no one node: {sessions:?}",
+                cache.display()
+            );
+            thread::sleep(POLL);
+        }
+    }
+
+    /// SIGTERM, then the exit status; a worker still running `WORKER_EXIT_GRACE` later
+    /// is killed. The runs daemon it started is stopped too.
+    fn terminate(&mut self) -> ExitStatus {
+        signal(self.child.id(), "-TERM");
+        let deadline = Instant::now() + WORKER_EXIT_GRACE;
+        let status = loop {
+            if let Ok(Some(status)) = self.child.try_wait() {
+                break status;
+            }
+            if Instant::now() >= deadline {
+                let _ = self.child.kill();
+                break self.child.wait().unwrap();
+            }
+            thread::sleep(POLL);
+        };
+        self.stop_runs_daemon();
+        status
+    }
+
+    /// Stops the runs daemon at most once, so a later call cannot signal a pid the
+    /// system has since handed to another process.
+    fn stop_runs_daemon(&mut self) {
+        if self.runs_daemon_stopped {
+            return;
+        }
+        let info = self.tmp.path.join("cache").join("runs").join("daemon.json");
+        let Some(pid) = fs::read_to_string(info)
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .and_then(|info| info["pid"].as_u64())
+            .and_then(|pid| u32::try_from(pid).ok())
+        else {
+            return;
+        };
+        self.runs_daemon_stopped = true;
+        signal(pid, "-TERM");
+        let deadline = Instant::now() + WORKER_EXIT_GRACE;
+        while signal(pid, "-0") && Instant::now() < deadline {
+            thread::sleep(POLL);
+        }
+        if signal(pid, "-0") {
+            signal(pid, "-KILL");
+        }
+    }
+}
+
+/// Kills a worker a failed assertion left running, and its runs daemon, before the dir
+/// they write to goes. A root that outlives its removal fails the test, unless the test
+/// is already failing.
+impl Drop for WorkerProcess {
+    fn drop(&mut self) {
+        if matches!(self.child.try_wait(), Ok(None)) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+        self.stop_runs_daemon();
+        let deadline = Instant::now() + WORKER_EXIT_GRACE;
+        loop {
+            let _ = fs::remove_dir_all(&self.tmp.path);
+            thread::sleep(POLL);
+            if !self.tmp.path.exists() || Instant::now() >= deadline {
+                break;
+            }
+        }
+        if self.tmp.path.exists() {
+            let message = format!("the worker left {} behind", self.tmp.path.display());
+            if thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
+    }
+}
+
+/// Whether `kill <flag> <pid>` succeeded.
+fn signal(pid: u32, flag: &str) -> bool {
+    Command::new("kill")
+        .arg(flag)
+        .arg(pid.to_string())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+/// The body of `heard`, a `/message` request the reference took from the worker, once
+/// it reads as a SCOPE peer body: the Envelope's three keys, version 1, a known kind,
+/// and a disposition only on a reply.
+fn peer_body<'a>(heard: &'a Value, worker_identity: &str) -> &'a Value {
+    assert_eq!(heard["remote_identity"], json!(worker_identity), "{heard}");
+    let envelope = &heard["envelope"];
+    assert_eq!(keys(envelope), ["v", "name_hash", "body"], "{heard}");
+    assert_eq!(envelope["v"], json!(1), "{heard}");
+    let body = &envelope["body"];
+    assert_eq!(body["v"], json!(1), "{heard}");
+    assert!(body["id"].is_string(), "{heard}");
+    assert!(body["ts"].is_number(), "{heard}");
+    let kind = body["kind"].as_str().unwrap_or_else(|| panic!("{heard}"));
+    assert!(
+        ["message", "ask", "reply", "bulletin"].contains(&kind),
+        "{heard}"
+    );
+    assert_eq!(
+        body.get("disposition").is_some(),
+        kind == "reply",
+        "{heard}"
+    );
+    body
+}
+
+/// The worker is a separate `coyote --worker` process with a work grant for the
+/// reference's identity, so every frame the reference hears crossed the wire between
+/// the two implementations. Its run leaves one file past the inline cap, so the
+/// artifact goes as a reference part the reference then fetches under its grant.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+#[ignore = "needs COYOTE_MESH_INTEROP=1 and scripts/mesh-interop/setup.sh"] // owned by the Mesh Interop CI job (ci.yaml)
+async fn a_reference_task_to_a_worker_is_accepted_then_answered_once_with_a_fetchable_artifact() {
+    const TASK_ID: &str = "py-task-1";
+    const ANSWER: &str = "The zebra ledger is tallied by quarter.";
+    let Some(mut reference) = Reference::spawn().await else {
+        return;
+    };
+    let mut artifact = vec![0u8; usize::try_from(DEFAULT_INLINE_MAX_BYTES).unwrap() + 4096];
+    RngCore::fill_bytes(&mut OsRng, &mut artifact);
+    let mut worker = WorkerProcess::spawn(
+        reference.ready.relay_port,
+        &reference.ready.identity_hash,
+        &artifact,
+        ANSWER,
+    );
+    let (destination, worker_identity) = worker.hashes();
+    let instance_id = worker.instance_id();
+    reference.announce(Some("Reference")).await;
+    reference
+        .send(
+            "wait_path",
+            json!({ "destination_hash": destination, "timeout_secs": LINK_TIMEOUT.as_secs() }),
+            LINK_TIMEOUT + POLL,
+        )
+        .await;
+
+    let task = json!({
+        "v": 1,
+        "kind": "task",
+        "id": TASK_ID,
+        "content": "tally the zebra ledger by quarter",
+        "ts": unix_now(),
+        "fields": { "work": { "profile": WORKER_PROFILE } },
+    });
+    let ack = reference
+        .request_to(
+            &destination,
+            &instance_id,
+            MESSAGE_PATH,
+            reference.envelope(task),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    assert_eq!(ack["status"], json!("ready"), "{ack}");
+    assert_eq!(ack["response"], json!({ "received": true, "id": TASK_ID }));
+
+    let mut heard = Vec::new();
+    loop {
+        let event = reference.next_event("request", TASK_ANSWER_TIMEOUT).await;
+        if event["path"] != json!(MESSAGE_PATH) {
+            continue;
+        }
+        let body = &event["envelope"]["body"];
+        let answered = body["kind"] == json!("reply") && body["disposition"] == json!("answered");
+        heard.push(event);
+        if answered {
+            break;
+        }
+    }
+    heard.extend(
+        reference
+            .events_within(TERMINAL_REPLY_SETTLE)
+            .await
+            .into_iter()
+            .filter(|event| {
+                event["event"] == json!("request") && event["path"] == json!(MESSAGE_PATH)
+            }),
+    );
+
+    let about_task: Vec<&Value> = heard
+        .iter()
+        .map(|event| peer_body(event, &worker_identity))
+        .filter(|body| body["in_reply_to"] == json!(TASK_ID))
+        .collect();
+    for body in &about_task {
+        assert_eq!(body["thread"], json!(TASK_ID), "{body}");
+        if let Some(work) = body["fields"].get("work") {
+            for key in keys(work) {
+                assert!(
+                    ["session", "queue_position", "percent", "failure"].contains(&key),
+                    "{body}"
+                );
+            }
+        }
+    }
+    let replies: Vec<&Value> = about_task
+        .iter()
+        .copied()
+        .filter(|body| body["kind"] == json!("reply"))
+        .collect();
+    let dispositions: Vec<&Value> = replies.iter().map(|body| &body["disposition"]).collect();
+    assert_eq!(
+        dispositions,
+        [&json!("accepted"), &json!("answered")],
+        "one accepted, then exactly one terminal reply: {heard:#?}"
+    );
+    let accepted_work = &replies[0]["fields"]["work"];
+    assert!(
+        [json!("fresh"), json!("resumed")].contains(&accepted_work["session"]),
+        "{}",
+        replies[0]
+    );
+    assert!(
+        accepted_work
+            .get("queue_position")
+            .is_none_or(Value::is_u64),
+        "{}",
+        replies[0]
+    );
+
+    let answered = replies[1];
+    assert!(
+        answered["content"]
+            .as_str()
+            .is_some_and(|content| content.contains(ANSWER)),
+        "the answer stands in the content without the artifact: {answered}"
+    );
+    let parts = answered["parts"]
+        .as_array()
+        .unwrap_or_else(|| panic!("{answered}"));
+    let [part] = parts.as_slice() else {
+        panic!("not one part: {answered}");
+    };
+    assert_eq!(part["type"], json!("file"), "{answered}");
+    assert!(part.get("bytes").is_none(), "{answered}");
+    assert_eq!(part["size"], json!(artifact.len()), "{answered}");
+    let sha256 = hex_lower(&Sha256::digest(&artifact));
+    assert_eq!(part["sha256"], json!(sha256), "{answered}");
+    let path = part["ref"]["path"]
+        .as_str()
+        .unwrap_or_else(|| panic!("a file past the inline cap goes by reference: {answered}"));
+
+    let fetched = reference
+        .request_to(
+            &destination,
+            &instance_id,
+            FETCH_PATH,
+            reference.envelope(json!({ "v": 1, "path": path, "if_sha256": null })),
+            REQUEST_TIMEOUT,
+        )
+        .await;
+    assert_eq!(
+        fetched["status"],
+        json!("ready"),
+        "{}",
+        short_reply(&fetched)
+    );
+    let reply = &fetched["response"];
+    assert_eq!(
+        reply["status"],
+        json!("ok"),
+        "fetching {path} named by {answered}: {}\n{:#?}",
+        short_reply(reply),
+        worker.seen
+    );
+    let bytes = decode_hex(reply["bytes"].as_str().expect("bytes travel as hex"))
+        .expect("the reference renders bytes as hex");
+    assert_eq!(hex_lower(&Sha256::digest(&bytes)), sha256);
+
+    let status = worker.terminate();
+    assert!(status.success(), "{status}: {:#?}", worker.seen);
+    drop(reference);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -114,34 +114,54 @@ impl Node {
             .current_dir(&dirs.home);
         command
     }
-}
 
-impl Drop for Node {
-    fn drop(&mut self) {
+    /// SIGTERM to the runs daemon `daemon.json` names, then SIGKILL if it outlives ten
+    /// seconds.
+    fn stop_runs_daemon(&self) {
         let daemon = self.dirs().cache.join("runs").join("daemon.json");
         let pid = fs::read_to_string(daemon)
             .ok()
             .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())
             .and_then(|info| info["pid"].as_i64())
             .and_then(|pid| libc::pid_t::try_from(pid).ok());
-        if let Some(pid) = pid {
-            // SAFETY: kill takes a pid and a signal number and touches no memory.
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-            let deadline = Instant::now() + Duration::from_secs(10);
-            // SAFETY: as above; signal 0 only probes whether the pid is alive.
-            while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
-                thread::sleep(Duration::from_millis(50));
-            }
+        let Some(pid) = pid else { return };
+        // SAFETY: kill takes a pid and a signal number and touches no memory.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+        let deadline = Instant::now() + Duration::from_secs(10);
+        // SAFETY: as above; signal 0 only probes whether the pid is alive.
+        while unsafe { libc::kill(pid, 0) } == 0 && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        // SAFETY: as above.
+        if unsafe { libc::kill(pid, 0) } == 0 {
             // SAFETY: as above.
-            if unsafe { libc::kill(pid, 0) } == 0 {
-                // SAFETY: as above.
-                unsafe { libc::kill(pid, libc::SIGKILL) };
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+        }
+    }
+}
+
+impl Drop for Node {
+    fn drop(&mut self) {
+        // A daemon still starting records itself, and a run's wrapper its record, after
+        // a first removal, bringing the root back; so each pass stops whatever daemon is
+        // recorded, and the root only counts as gone once it stays gone a while.
+        let deadline = Instant::now() + Duration::from_secs(30);
+        loop {
+            self.stop_runs_daemon();
+            let _ = fs::remove_dir_all(&self.root);
+            thread::sleep(Duration::from_millis(250));
+            if !self.root.exists() || Instant::now() >= deadline {
+                break;
             }
         }
-        let _ = fs::remove_dir_all(&self.root);
-        // A run's wrapper can still write its record back as the daemon's children go.
-        thread::sleep(Duration::from_millis(500));
-        let _ = fs::remove_dir_all(&self.root);
+        if self.root.exists() {
+            let message = format!("the node left {} behind", self.root.display());
+            if thread::panicking() {
+                eprintln!("{message}");
+            } else {
+                panic!("{message}");
+            }
+        }
     }
 }
 
@@ -755,6 +775,10 @@ fn a_task_to_a_repl_session_is_refused_even_with_a_work_grant() {
     exit_repl(&mut target_session);
 }
 
+/// An ungranted requester is never shown `work` on the card, so its own session would
+/// refuse the task unsent. The grant is held while the sender reads the card and
+/// revoked before the send, so the task crosses the wire and meets the worker's grant
+/// check, which re-reads the trust list on every task.
 #[test]
 fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
     let Some(relay) = RnsdRelay::start("ungranted-task") else {
@@ -776,30 +800,67 @@ fn a_task_from_a_trusted_identity_without_a_work_grant_queues_no_run() {
          \x20 worker: {{enabled: true, profiles: [{{name: open, macro: [hi], sandbox: false}}]}}\n",
         relay.port
     ));
-    // Trusted, but holding no work delegation.
-    worker.write_trust(&trust_list(&sender_identity, None));
+    worker.write_trust(&trust_list(
+        &sender_identity,
+        Some(&format!(
+            "  - kind: work\n    profiles: all\n    granted_at: {STAMP}\n"
+        )),
+    ));
     let child = held_child(&worker);
-    let mut running = Worker::spawn(worker.command().env("COYOTE_RUNS_CHILD_EXE", &child.script));
+    let log = worker.root.join("worker.log");
+    let mut running = Worker::spawn(
+        worker
+            .command()
+            .env("COYOTE_RUNS_CHILD_EXE", &child.script)
+            .env("COYOTE_LOG_PATH", &log)
+            .env("COYOTE_LOG_LEVEL", "debug"),
+    );
     let (worker_destination, worker_identity) = running.hashes();
 
     sender.write_trust(&trust_list(&worker_identity, None));
     let mut session = sender_repl(&sender);
-    // Whether the sender refuses locally (no work on the card it is shown) or the worker
-    // refuses the task, it must never be accepted nor queue a run.
-    let deadline = Instant::now() + Duration::from_secs(30);
-    while Instant::now() < deadline {
-        command(
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let status = command(
             &mut session,
             &format!(".mesh people status {worker_destination}"),
         );
-        let sent = command(
-            &mut session,
-            &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
-        );
-        if sent.contains("`.mesh task list` follows it") {
+        let caps = status
+            .lines()
+            .find(|line| line.trim_start().starts_with("caps:"));
+        if caps.is_some_and(|caps| caps.contains("work")) {
             break;
         }
+        assert!(Instant::now() < deadline, "no work on the card: {status}");
         thread::sleep(Duration::from_secs(1));
+    }
+    // Trusted, but holding no work delegation any more.
+    worker.write_trust(&trust_list(&sender_identity, None));
+    let sent = command(
+        &mut session,
+        &format!(".mesh task send {worker_destination} \"{TASK_TEXT}\" --profile open --yes"),
+    );
+    assert!(!sent.contains("nothing was sent"), "{sent}");
+    assert!(sent.contains("invalid data"), "{sent}");
+    let refusal = format!("from {} ", &sender_identity[..8]);
+    // The intake answers a task it is not accepting with the `Kind` refusal; with work
+    // enabled and the sender still trusted, only the missing grant leaves it there.
+    let deadline = Instant::now() + WAIT;
+    loop {
+        let text = fs::read_to_string(&log).unwrap_or_default();
+        if text.lines().any(|line| {
+            line.contains(&refusal)
+                && line
+                    .trim_end()
+                    .ends_with("refused by the work inbox with InvalidData: Kind")
+        }) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "the worker's grant check never refused the task: {text}"
+        );
+        thread::sleep(Duration::from_millis(200));
     }
     let settle = Instant::now() + Duration::from_secs(15);
     while Instant::now() < settle {

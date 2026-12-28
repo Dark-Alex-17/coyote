@@ -144,4 +144,18 @@ mod tests {
         assert_eq!(WORK_ARTIFACT_GRANT_USES, 3);
         assert_eq!(WORK_ARTIFACT_MAX_BYTES_PER_IDENTITY, 268_435_456);
     }
+
+    #[test]
+    fn every_worker_config_cap_equals_its_wire_cap() {
+        use crate::config::mesh_config::{
+            WORKER_PARAM_NAME_MAX_CHARS, WORKER_PARAM_VALUE_MAX_CHARS, WORKER_PARAM_VALUES_MAX,
+            WORKER_PROFILE_NAME_MAX_CHARS, WORKER_PROFILE_PARAMS_MAX, WORKER_PROFILES_MAX,
+        };
+        assert_eq!(WORKER_PROFILES_MAX, WORK_PROFILES_MAX);
+        assert_eq!(WORKER_PROFILE_NAME_MAX_CHARS, WORK_PROFILE_MAX_CHARS);
+        assert_eq!(WORKER_PROFILE_PARAMS_MAX, WORK_PARAMS_MAX);
+        assert_eq!(WORKER_PARAM_NAME_MAX_CHARS, WORK_PARAM_NAME_MAX_CHARS);
+        assert_eq!(WORKER_PARAM_VALUES_MAX, WORK_PARAM_VALUES_MAX);
+        assert_eq!(WORKER_PARAM_VALUE_MAX_CHARS, WORK_PARAM_VALUE_MAX_CHARS);
+    }
 }
