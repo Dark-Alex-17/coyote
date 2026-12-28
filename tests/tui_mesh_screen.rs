@@ -17,6 +17,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
+use common::fake_llm::{Chunk, FakeLlm, Reply};
 use common::pty::{Pty, strip_ansi};
 use common::tui_harness::*;
 
@@ -152,4 +153,161 @@ fn a_question_from_another_session_is_listed_new_on_the_mesh_screen() {
     let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
     assert_eq!(exit_code(&transcript), 0, "{transcript}");
     assert_tty_restored(&transcript);
+}
+
+/// The footer the mesh screen draws while it is open (TUI.md, Opening a pop-up).
+const MESH_OPEN_FOOTER: &str = "Alt+M = close mesh";
+
+/// The dim tip a `.mesh` command with arguments ends with (TUI.md, Command hints).
+const MESH_TIP: &str = "Tip: Alt+M opens the mesh screen.";
+
+fn boot_joined(scenario: &str) -> (Pty, TempDirGuard) {
+    let port = silent_relay();
+    let dir = fresh_config_dir(scenario);
+    let guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(port));
+    let mut pty = spawn_mesh_tui(&dir);
+    wait_for_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    (pty, guard)
+}
+
+fn quit(mut pty: Pty) {
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+}
+
+/// TUI.md, Command hints: "a bare `.mesh` opens the mesh screen itself", and
+/// Alt+M then closes it again.
+#[test]
+fn a_bare_dot_mesh_typed_in_the_composer_opens_the_mesh_screen() {
+    let (mut pty, _guard) = boot_joined("mesh-screen-bare-dot-mesh");
+    let typed = pty.raw().len();
+    pty.send(b".mesh\r").unwrap();
+    wait_for_text(&mut pty, MESH_OPEN_FOOTER, typed, "the open mesh screen");
+
+    let closed = pty.raw().len();
+    pty.send(b"\x1bm").unwrap();
+    wait_for_text(&mut pty, "Alt+M = mesh", closed, "the idle row after Alt+M");
+    quit(pty);
+}
+
+/// TUI.md, Command hints: after a `.mesh` command with arguments the output
+/// ends with `Tip: Alt+M opens the mesh screen.`, on every successful run,
+/// the empty list included; the command does what it always did and the
+/// screen stays closed. `.mesh invite list` is one of the newer verbs
+/// (Mesh-Commands.md: "List your open invites", state "either"), so it also
+/// shows the TUI running the merged verb set at once.
+#[test]
+fn mesh_commands_with_arguments_run_in_place_and_end_with_the_mesh_tip() {
+    let (mut pty, _guard) = boot_joined("mesh-screen-command-tip");
+
+    let status_at = pty.raw().len();
+    pty.send(b".mesh status\r").unwrap();
+    wait_for_text(
+        &mut pty,
+        "envoy memory:",
+        status_at,
+        "the `.mesh status` card",
+    );
+    wait_for_text(
+        &mut pty,
+        MESH_TIP,
+        status_at,
+        "the tip after `.mesh status`",
+    );
+    let frame = repainted_frame_showing(&mut pty, MESH_TIP, "the tip left the screen");
+    assert!(
+        !squeezed(&frame).contains(&squeezed(MESH_OPEN_FOOTER)),
+        "`.mesh status` opened the mesh screen instead of running in place:\n{frame}"
+    );
+
+    let list_at = pty.raw().len();
+    pty.send(b".mesh invite list\r").unwrap();
+    wait_for_text(
+        &mut pty,
+        MESH_TIP,
+        list_at,
+        "the tip after `.mesh invite list`",
+    );
+    let out = squeezed(&since(&pty, list_at));
+    for refusal in ["Unknown", "unknown", "Usage:", "Error"] {
+        assert!(
+            !out.contains(refusal),
+            "`.mesh invite list` was refused in the TUI ({refusal}):\n{out}"
+        );
+    }
+    quit(pty);
+}
+
+/// TUI.md, Command hints: the tip "shows on every successful run ... and not
+/// when the command fails".
+#[test]
+fn a_failing_mesh_command_ends_without_the_mesh_tip() {
+    let (mut pty, _guard) = boot_joined("mesh-screen-failed-no-tip");
+    let at = pty.raw().len();
+    pty.send(b".mesh people info 0123456789abcdef\r").unwrap();
+    wait_for_text(
+        &mut pty,
+        "0123456789abcdef",
+        at,
+        "the echo of the failing command",
+    );
+    // Fixed: room for the failure line and any tip to be drawn.
+    pty.read_for(Duration::from_millis(2500));
+    let out = since(&pty, at);
+    assert!(
+        squeezed(&out).contains("notbeenseen") || squeezed(&out).contains("noonestarts"),
+        "`.mesh people info` with an unknown prefix did not fail as Mesh-Commands.md says:\n{out}"
+    );
+    assert!(
+        !squeezed(&out).contains(&squeezed(MESH_TIP)),
+        "a failing `.mesh people info` still drew the mesh tip:\n{out}"
+    );
+    quit(pty);
+}
+
+/// TUI.md, During a turn: `.mesh invite` runs "At once" while a turn runs, so
+/// `.mesh invite list` typed during a held stream shows its output (and the
+/// mesh tip) before the turn ends.
+#[test]
+fn during_a_turn_mesh_invite_list_runs_at_once() {
+    let port = silent_relay();
+    let dir = fresh_config_dir("mesh-screen-invite-mid-turn");
+    let _guard = TempDirGuard(dir.clone());
+    let release = dir.join("release");
+    let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+        Chunk::Text("part one inv7 ".to_string()),
+        Chunk::WaitFor(release.clone()),
+        Chunk::Text("reply one inv7".to_string()),
+    ])]);
+    let mesh = mesh_config(port).replacen("save_session: false\n", "", 1);
+    write_fake_llm_config_with(&dir, &fake, &mesh);
+    let mut pty = spawn_mesh_tui(&dir);
+    wait_for_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+
+    let turn_at = pty.raw().len();
+    pty.send(b"first prompt inv7\r").unwrap();
+    wait_for_squeezed_after(&mut pty, "part one inv7", turn_at, "the held stream");
+    pty.read_for(Duration::from_millis(300));
+
+    let list_at = pty.raw().len();
+    pty.send(b".mesh invite list\r").unwrap();
+    wait_for_text(
+        &mut pty,
+        MESH_TIP,
+        list_at,
+        "the tip after `.mesh invite list` mid-turn",
+    );
+    let shown = since(&pty, list_at);
+    assert!(
+        !squeezed(&shown).contains("reply one inv7") && !squeezed(&shown).contains("pending:1"),
+        "`.mesh invite list` waited for the turn instead of running at once:\n{shown}"
+    );
+
+    fs::write(&release, b"").unwrap();
+    wait_for_squeezed_after(&mut pty, "reply one inv7", list_at, "the end of the turn");
+    quit(pty);
+    assert_eq!(fake.served(), 1);
 }
