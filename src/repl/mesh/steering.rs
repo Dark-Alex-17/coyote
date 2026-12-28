@@ -155,8 +155,17 @@ pub(super) fn steering_grant(ctx: &RequestContext, rest: Option<&str>) -> Result
             " (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml)",
         );
     }
+    if let Some(hint) = model_steering_hint(ctx) {
+        line.push_str(&format!(" ({hint})"));
+    }
     out_text(&line);
     Ok(())
+}
+
+/// `model: not steering-capable (<model>)` when the current model could not take a steer.
+fn model_steering_hint(ctx: &RequestContext) -> Option<String> {
+    (!ctx.model_can_steer())
+        .then(|| format!("model: not steering-capable ({})", ctx.current_model().id()))
 }
 
 /// Takes back the grant alone and says so; the user's exclusions stay for a later grant.
@@ -355,7 +364,11 @@ pub(super) fn steering_list(ctx: &RequestContext, rest: Option<&str>) -> Result<
             session_who(ctx, &store, destination)
         ));
     }
-    lines.push(format!("This session: {}", session_steering_text(ctx)));
+    let mut here_line = format!("This session: {}", session_steering_text(ctx));
+    if let Some(hint) = model_steering_hint(ctx) {
+        here_line.push_str(&format!("; {hint}"));
+    }
+    lines.push(here_line);
     out_text(&lines.join("\n"));
     Ok(())
 }

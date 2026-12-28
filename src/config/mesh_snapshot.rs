@@ -64,9 +64,14 @@ impl RequestContext {
         };
         self.working_mode.is_repl()
             && self.owns_mesh_session()
-            && self.app.config.function_calling_support
-            && self.current_model().supports_function_calling()
+            && self.model_can_steer()
             && functions.has_mesh_functions()
+    }
+
+    /// The model half of `steering_capable`: function calling is on and the current model
+    /// supports it.
+    pub(crate) fn model_can_steer(&self) -> bool {
+        self.app.config.function_calling_support && self.current_model().supports_function_calling()
     }
 }
 

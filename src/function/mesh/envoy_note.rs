@@ -1,6 +1,7 @@
 //! The `mesh__envoy_note` tool declaration and handler.
 
 use super::MESH_FUNCTION_PREFIX;
+use crate::config::mesh_config::OMIT_OTHER_SESSIONS_RULE;
 use crate::function::{FunctionDeclaration, JsonSchema};
 use crate::mesh::MeshSlot;
 use crate::mesh::brief::SESSION_NOTE_MAX_CHARS;
@@ -30,8 +31,9 @@ pub(crate) fn declaration() -> FunctionDeclaration {
              when your direction, a decision or a blocker changes. Write only what any \
              trusted session may be told. Never put a secret in it, and never quote the \
              transcript or a message from another session: the envoy relays the note to \
-             every session it answers. The status card, the todo list and the user's own \
-             note are in the brief already, and this note never replaces the user's. \
+             every session it answers. {OMIT_OTHER_SESSIONS_RULE} The status card, the todo \
+             list and the user's own note are in the brief already, and this note never \
+             replaces the user's. \
              `text` replaces the note (the first {SESSION_NOTE_MAX_CHARS} characters are \
              served); `clear: true` removes it."
         ),
@@ -201,6 +203,25 @@ mod tests {
                 .description
                 .contains("never quote the transcript")
         );
+    }
+
+    #[test]
+    fn the_declaration_and_the_digest_prompt_carry_one_omission_rule() {
+        use crate::config::mesh_config::MESH_DIGEST_PROMPT;
+
+        let description = declaration().description;
+        for phrase in [
+            "steer proposals",
+            "answers or replies given to other sessions",
+            "steering grants",
+        ] {
+            assert!(OMIT_OTHER_SESSIONS_RULE.contains(phrase), "{phrase}");
+        }
+        assert!(
+            description.contains(OMIT_OTHER_SESSIONS_RULE),
+            "{description}"
+        );
+        assert!(MESH_DIGEST_PROMPT.contains(OMIT_OTHER_SESSIONS_RULE));
     }
 
     #[tokio::test]

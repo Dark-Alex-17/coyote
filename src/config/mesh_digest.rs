@@ -3,7 +3,7 @@
 //! and fold-forward helpers but never its entry point, since compression leaves the last
 //! turns unsummarised and a digest must cover every one of them.
 //!
-//! Lock rule: `mesh_digest_request` runs under the caller's context guard and copies out
+//! Lock rule: `digest_request_with` runs under the caller's context guard and copies out
 //! the messages and settings the model calls need; `run_mesh_digest` then chunks, renders
 //! and calls with no guard at all. The transcript enters the model request and nothing
 //! else: not the digest, not a log line. Peer and steering material is stripped from it
@@ -26,8 +26,8 @@ use crate::client::{
     Message, MessageContent, MessageContentToolCalls, MessageRole, Model, ModelType,
 };
 use crate::config::mesh_config::MeshBrief;
-use crate::function::ToolResult;
 use crate::function::mesh::MeshTool;
+use crate::function::{ToolResult, withdraw_steer_notifications};
 use crate::mesh::brief::{DIGEST_MAX_CHARS, Digest, render_todo, sanitize_block};
 use crate::mesh::steering::{answer, handoff};
 use crate::mesh::{MeshSlot, redact_hashes};
@@ -64,8 +64,9 @@ const DIGEST_TODO_MAX_CHARS: usize = 4_000;
 /// in the transcript's place) go nowhere but into the requests. `session_model` estimates
 /// tokens for the `chunk_budget` slicing. `template` is a detached input on the session
 /// model; `model`, when set, is the configured brief model to try first. `todo` is the
-/// task list as the brief renders it, `None` when empty: the tool rounds of the turn in
-/// progress are not in the session yet, so this is the only account of them.
+/// task list as the brief renders it, `None` when empty: the tool round still running is
+/// in neither the session nor the turn's in-flight messages, so this is the only account
+/// of it. `covered_messages` counts session messages only, never in-flight ones.
 pub(crate) struct DigestRequest {
     pub messages: Vec<Message>,
     pub prior_summary: String,
@@ -111,11 +112,32 @@ impl DigestUsage {
 }
 
 impl RequestContext {
-    /// Copies every message of the session (`FOLD_EVERYTHING`: only a leading system
-    /// message is skipped) together with the recap of anything compression has already
-    /// folded away. `None` when there is no session or it has no user messages yet.
-    /// Synchronous, so the caller's guard is held for the copy alone.
+    /// `digest_request_with` without the turn in progress, as a turn boundary sees it.
+    #[cfg(test)]
     pub(crate) fn mesh_digest_request(&self) -> Option<DigestRequest> {
+        self.digest_request_with(Vec::new())
+    }
+
+    /// The request of the turn in progress when it carries tool rounds the session will
+    /// record as a new turn but does not hold yet. `None` outside a tool loop, for a
+    /// regenerate or a continuation, and once the turn's reply is in. The rounds lag one
+    /// behind a progress point: the batch that just completed is merged into the request
+    /// only after the progress point runs.
+    fn in_flight_input(&self) -> Option<&Input> {
+        let last = self.last_message.as_ref()?;
+        let input = &last.input;
+        let fresh_turn = last.output.is_empty()
+            && !input.regenerate()
+            && input.continue_output().is_none()
+            && input.session(&self.session).is_some();
+        (fresh_turn && input.tool_calls().is_some()).then_some(input)
+    }
+
+    /// Copies every message of the session (`FOLD_EVERYTHING`: only a leading system
+    /// message is skipped), then `in_flight`, together with the recap of anything
+    /// compression has already folded away. `None` when there is no session or it has no
+    /// user messages yet. Synchronous, so the caller's guard is held for the copy alone.
+    fn digest_request_with(&self, in_flight: Vec<Message>) -> Option<DigestRequest> {
         let session = self
             .session
             .as_ref()
@@ -127,8 +149,10 @@ impl RequestContext {
             .or(session.model().max_input_tokens())
             .unwrap_or(SUMMARIZATION_WINDOW_FALLBACK_TOKENS);
         let chunk_budget = (window as f32 * SUMMARIZATION_CHUNK_BUDGET_RATIO) as usize;
+        let mut messages = session.foldable_messages(FOLD_EVERYTHING).to_vec();
+        messages.extend(in_flight);
         Some(DigestRequest {
-            messages: session.foldable_messages(FOLD_EVERYTHING).to_vec(),
+            messages,
             prior_summary: prior_summary(
                 session,
                 self.app.config.summary_context_prompt.as_deref(),
@@ -192,6 +216,25 @@ fn prior_summary(session: &Session, configured_marker: Option<&str>) -> String {
 /// archived), so only a history edit reads as a shrink.
 fn digest_message_count(session: &Session) -> usize {
     session.compressed_messages().len() + session.foldable_messages(FOLD_EVERYTHING).len()
+}
+
+/// The in-flight turn as `Session::add_message` will record it: the user's message, then
+/// the tool rounds.
+fn in_flight_messages(input: &Input) -> Vec<Message> {
+    let mut messages = vec![Message::new(MessageRole::User, input.message_content())];
+    if let Some(tool_calls) = input.tool_calls() {
+        messages.push(Message::new(
+            MessageRole::Tool,
+            MessageContent::ToolCalls(tool_calls.clone()),
+        ));
+    }
+    messages
+}
+
+fn in_flight_result_count(input: Option<&Input>) -> usize {
+    input
+        .and_then(|input| input.tool_calls().as_ref())
+        .map_or(0, |tool_calls| tool_calls.tool_results.len())
 }
 
 /// The configured brief model when it differs from the session model and resolves;
@@ -282,9 +325,10 @@ where
 
 /// The session less what other sessions put in it or were sent from it: a turn a steer
 /// opened (the user message carrying `STEER_OPENING_PREAMBLE` up to the next user
-/// message), the steer handoff part of a user's message, and every result of a tool that
-/// carries peer messages or the owner's answers to them. Matched by structure only, never
-/// by the peers' words.
+/// message), the steer handoff part of a user's message, the steer entries a tool
+/// result's notifications hand over, and every result of a tool that carries peer
+/// messages or the owner's answers to them. Matched by structure only, never by the
+/// peers' words.
 fn digest_input(messages: Vec<Message>) -> Vec<Message> {
     let mut kept = Vec::with_capacity(messages.len());
     let mut in_steer_turn = false;
@@ -307,6 +351,10 @@ fn digest_input(messages: Vec<Message>) -> Vec<Message> {
             }
             MessageContent::Array(_) => true,
             MessageContent::ToolCalls(tool_calls) => {
+                // The flag only words the image advice of the notifications left behind.
+                for result in &mut tool_calls.tool_results {
+                    withdraw_steer_notifications(result, true);
+                }
                 !drop_peer_results(tool_calls)
                     || !tool_calls.tool_results.is_empty()
                     || !tool_calls.text.is_empty()
@@ -428,6 +476,7 @@ impl Drop for InFlightGuard {
 /// epoch it started under and the in-flight claim it holds until it ends.
 struct PlannedDigest {
     request: DigestRequest,
+    in_flight_results: usize,
     mesh: Arc<MeshSlot>,
     epoch: u64,
     guard: InFlightGuard,
@@ -478,13 +527,17 @@ impl SessionFingerprint {
 /// `in_turn_covered` is the message count of the last attempt when a progress point made
 /// it, so the boundary that ends that turn is held back by neither the interval nor the
 /// growth threshold when the turn went on to add messages that attempt never saw: a turn
-/// ends by adding only two or three.
+/// ends by adding only two or three. `in_turn_in_flight` is the count of the turn's
+/// in-flight tool results that attempt saw, so a progress point regenerates once the turn
+/// has run `MESH_DIGEST_MIN_NEW_MESSAGES` more, though the session gains nothing until the
+/// turn ends.
 pub(crate) struct MeshDigestDriver {
     in_flight: Arc<AtomicBool>,
     task: Option<JoinHandle<()>>,
     pending_covered: Option<usize>,
     last_attempt: Option<Instant>,
     in_turn_covered: Option<usize>,
+    in_turn_in_flight: usize,
     last_todo: TodoList,
     last_session: Option<SessionFingerprint>,
     /// Whether a node must be installed before tokens are spent. Always so in
@@ -514,6 +567,7 @@ impl MeshDigestDriver {
             pending_covered: None,
             last_attempt: None,
             in_turn_covered: None,
+            in_turn_in_flight: 0,
             last_todo: TodoList::default(),
             last_session: None,
             node_required,
@@ -633,6 +687,7 @@ impl MeshDigestDriver {
     {
         let PlannedDigest {
             request,
+            in_flight_results,
             mesh,
             epoch,
             guard,
@@ -640,6 +695,7 @@ impl MeshDigestDriver {
         self.last_attempt = Some(now);
         self.pending_covered = Some(request.covered_messages);
         self.in_turn_covered = in_turn.then_some(request.covered_messages);
+        self.in_turn_in_flight = in_flight_results;
         self.task = Some(tokio::spawn(async move {
             let _guard = guard;
             match run_mesh_digest(request, fetch).await {
@@ -659,7 +715,8 @@ impl MeshDigestDriver {
     }
 
     /// The gates both entries share; see `maybe_refresh_with`. `at_boundary` is set by the
-    /// turn boundary only.
+    /// turn boundary only. A progress point also digests the turn's in-flight tool rounds,
+    /// and their growth since its last attempt in this turn is a change worth a digest.
     fn plan_from(
         &mut self,
         ctx: &RequestContext,
@@ -698,7 +755,20 @@ impl MeshDigestDriver {
             && self
                 .in_turn_covered
                 .is_some_and(|attempted| len > attempted);
-        if !grew && !shrunk && !todo_changed && !outgrew_in_turn_attempt {
+        let in_flight = if at_boundary {
+            None
+        } else {
+            ctx.in_flight_input()
+        };
+        let in_flight_results = in_flight_result_count(in_flight);
+        let attempted_in_flight = if self.in_turn_covered == Some(len) {
+            self.in_turn_in_flight
+        } else {
+            0
+        };
+        let in_flight_grew =
+            in_flight_results >= attempted_in_flight + MESH_DIGEST_MIN_NEW_MESSAGES;
+        if !grew && !shrunk && !todo_changed && !outgrew_in_turn_attempt && !in_flight_grew {
             return None;
         }
         if !outgrew_in_turn_attempt
@@ -716,10 +786,12 @@ impl MeshDigestDriver {
             return None;
         }
         let guard = InFlightGuard(Arc::clone(&self.in_flight));
-        let request = ctx.mesh_digest_request()?;
+        let request =
+            ctx.digest_request_with(in_flight.map(in_flight_messages).unwrap_or_default())?;
         self.last_todo = ctx.todo().list().clone();
         Some(PlannedDigest {
             request,
+            in_flight_results,
             mesh: Arc::clone(&app.mesh),
             epoch: app.mesh.digest_epoch(),
             guard,
@@ -1405,7 +1477,10 @@ mod tests {
     mod peer_material {
         use super::*;
         use crate::client::{MessageContentPart, ToolCall};
+        use crate::config::SteerTurn;
+        use crate::function::hand_over_steer_on;
         use crate::mesh::steering::handoff::{STEER_HANDOFF_PREAMBLE, STEER_OPENING_PREAMBLE};
+        use crate::mesh::steering::{SteerHandle, SteerNotice};
         use serde_json::{Value, json};
 
         const PEER_WORDS: [&str; 11] = [
@@ -1634,6 +1709,132 @@ mod tests {
                 MESH_DIGEST_PROMPT.contains("steering grants or steering state"),
                 "{MESH_DIGEST_PROMPT}"
             );
+        }
+
+        #[test]
+        fn a_steer_handed_on_a_tool_round_is_taken_off_its_result() {
+            let mut handed = result("fs_cat", json!({}), json!("KEPT-TOOL-OUTPUT-MARKER"));
+            hand_over_steer_on(&mut handed, "LATER-ROUND-STEER-MARKER");
+            let untouched = json!({
+                "output": "b",
+                "system_notifications": [{"event": "job_completed", "id": "job_1"}],
+                "notification_instruction": "INSTRUCTION-AS-STORED",
+            });
+            let plain = result("fs_ls", json!({}), untouched.clone());
+
+            let stripped = digest_input(vec![tool_calls(vec![handed, plain], vec![1])]);
+
+            let MessageContent::ToolCalls(tool_calls) = &stripped[0].content else {
+                panic!("{stripped:?}");
+            };
+            assert_eq!(
+                tool_calls.tool_results[0].output,
+                json!({"output": "KEPT-TOOL-OUTPUT-MARKER"})
+            );
+            assert_eq!(tool_calls.tool_results[1].output, untouched);
+        }
+
+        fn steer_handle(id: &str) -> SteerHandle {
+            SteerHandle::mint(&"ab".repeat(16), &"cd".repeat(16), id).unwrap()
+        }
+
+        /// The digest requests a progress point sends while the turn `start_turn` builds
+        /// is in flight, after those of the boundary digest before it.
+        async fn progress_point_requests(
+            start_turn: impl FnOnce(&RequestContext) -> Input,
+        ) -> String {
+            let mut ctx = test_ctx(MeshBrief::Auto);
+            add_n_turns(&mut ctx, 4);
+            let ctx = shared(ctx);
+            let model = Arc::new(FakeModel::default());
+            let mut driver = MeshDigestDriver::without_node_gate();
+            let start = Instant::now();
+            driver.maybe_refresh_with(&ctx, start, model.fetch(FIXED_DIGEST));
+            wait_for_task(&mut driver).await;
+            let boundary_calls = model.calls();
+            {
+                let mut turn = ctx.write();
+                let input = start_turn(&turn);
+                turn.before_chat_completion(&input).unwrap();
+                driver.maybe_refresh_in_turn(
+                    &turn,
+                    start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1),
+                    model.fetch(FIXED_DIGEST),
+                );
+            }
+            wait_for_task(&mut driver).await;
+            model.requests()[boundary_calls..].join("\n")
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_progress_point_strips_the_steers_and_peer_text_of_the_turn_in_flight() {
+            let requests = progress_point_requests(|ctx| {
+                let mut input = Input::from_str(ctx, "USER-WORDS-MARKER", None).unwrap();
+                let handle = steer_handle("handed-at-start");
+                input.add_steer_handoff([(handle.clone(), "HANDOFF-PROPOSAL-MARKER".into())]);
+                input.attach_steers([(handle, SteerNotice::fixture("a sender", "a title"))]);
+                let mut last = result("fs_cat", json!({}), json!("KEPT-TOOL-OUTPUT-MARKER"));
+                hand_over_steer_on(&mut last, "LATER-ROUND-STEER-MARKER");
+                input.merge_tool_results(
+                    "reading".into(),
+                    vec![
+                        result("mesh__check_inbox", json!({}), json!("PEER-INBOX-MARKER")),
+                        result("fs_ls", json!({}), json!("FIRST-LISTING-MARKER")),
+                        result("fs_ls", json!({}), json!("SECOND-LISTING-MARKER")),
+                        last,
+                    ],
+                )
+            })
+            .await;
+
+            for kept in [
+                "USER-WORDS-MARKER",
+                "FIRST-LISTING-MARKER",
+                "KEPT-TOOL-OUTPUT-MARKER",
+            ] {
+                assert!(requests.contains(kept), "{kept} was stripped: {requests}");
+            }
+            for stripped in [
+                STEER_HANDOFF_PREAMBLE,
+                "HANDOFF-PROPOSAL-MARKER",
+                "PEER-INBOX-MARKER",
+                "LATER-ROUND-STEER-MARKER",
+            ] {
+                assert!(
+                    !requests.contains(stripped),
+                    "{stripped} reached the model: {requests}"
+                );
+            }
+        }
+
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_progress_point_skips_the_turn_a_steer_opened() {
+            let requests = progress_point_requests(|ctx| {
+                let turn = SteerTurn {
+                    handle: steer_handle("opening"),
+                    notice: SteerNotice::fixture("a sender", "a title"),
+                    header: "Steer from a sender: a title".into(),
+                    opening: format!("{STEER_OPENING_PREAMBLE}\n\nOPENING-PROPOSAL-MARKER"),
+                };
+                let input = turn.into_input(ctx).unwrap();
+                let results = (0..MESH_DIGEST_MIN_NEW_MESSAGES)
+                    .map(|i| result("fs_cat", json!({}), json!(format!("OPENING-ROUND-{i}"))))
+                    .collect();
+                input.merge_tool_results("acting on it".into(), results)
+            })
+            .await;
+
+            assert!(requests.contains("turn-03"), "{requests}");
+            for stripped in [
+                STEER_OPENING_PREAMBLE,
+                "OPENING-PROPOSAL-MARKER",
+                "OPENING-ROUND-",
+            ] {
+                assert!(
+                    !requests.contains(stripped),
+                    "{stripped} reached the model: {requests}"
+                );
+            }
         }
     }
 
@@ -2128,7 +2329,7 @@ mod tests {
         use crate::config::request_context::Delegate;
         use crate::config::tool_scope::McpRuntime;
         use crate::config::{Agent, AgentConfig};
-        use crate::function::Functions;
+        use crate::function::{Functions, ToolCall};
 
         fn test_agent(name: &str) -> Agent {
             Agent::test_new(AgentConfig {
@@ -2474,6 +2675,88 @@ mod tests {
                 requests[1]
             );
             assert!(ctx.app.mesh.digest().is_some());
+        }
+
+        /// The session gains nothing until the turn ends, so the second point has only the
+        /// tool round merged into the turn's request to digest.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        async fn a_progress_point_digests_the_tool_rounds_of_the_turn_in_progress() {
+            let mut ctx = test_ctx(MeshBrief::Auto);
+            add_n_turns(&mut ctx, 4);
+            let ctx = shared(ctx);
+            let model = Arc::new(FakeModel::default());
+            let mut driver = MeshDigestDriver::without_node_gate();
+            let start = Instant::now();
+            driver.maybe_refresh_with(&ctx, start, model.fetch(FIXED_DIGEST));
+            wait_for_task(&mut driver).await;
+            let session_len = message_count(&ctx);
+            let first_point = start + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1);
+            let second_point = first_point + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1);
+            {
+                let mut turn = ctx.write();
+                let input = Input::from_str(&turn, "port the tokenizer", None).unwrap();
+                turn.before_chat_completion(&input).unwrap();
+                turn.edit_todos(|t| t.add("write the seam", None)).unwrap();
+                driver.maybe_refresh_in_turn(&turn, first_point, model.fetch(FIXED_DIGEST));
+            }
+            wait_for_task(&mut driver).await;
+            assert_eq!(model.calls(), 2, "the first point digested the todo");
+            assert!(!model.requests()[1].contains("port the tokenizer"));
+
+            {
+                let mut turn = ctx.write();
+                let results = (0..MESH_DIGEST_MIN_NEW_MESSAGES)
+                    .map(|i| {
+                        let call = ToolCall::new(
+                            "fs_read".into(),
+                            serde_json::json!({"path": format!("src/lexer_{i}.rs")}),
+                            Some(format!("call-{i}")),
+                        );
+                        ToolResult::new(call, serde_json::json!(format!("lexer part {i}")))
+                    })
+                    .collect();
+                let input = turn
+                    .last_message
+                    .as_ref()
+                    .unwrap()
+                    .input
+                    .clone()
+                    .merge_tool_results("reading the lexer".into(), results);
+                turn.before_chat_completion(&input).unwrap();
+                driver.maybe_refresh_in_turn(
+                    &turn,
+                    first_point + MESH_DIGEST_MIN_INTERVAL / 2,
+                    model.fetch(FIXED_DIGEST),
+                );
+                assert!(driver.task.is_none(), "the interval still holds");
+                driver.maybe_refresh_in_turn(&turn, second_point, model.fetch(FIXED_DIGEST));
+            }
+            wait_for_task(&mut driver).await;
+
+            assert_eq!(model.calls(), 3, "the second point regenerated the digest");
+            assert_eq!(message_count(&ctx), session_len, "no new session messages");
+            let requests = model.requests();
+            for expected in ["port the tokenizer", "lexer part 3"] {
+                assert!(
+                    requests[2].contains(expected),
+                    "{expected}: {}",
+                    requests[2]
+                );
+            }
+            assert_eq!(
+                ctx.read().app.mesh.digest().unwrap().covered_messages,
+                session_len
+            );
+
+            driver.maybe_refresh_in_turn(
+                &ctx.read(),
+                second_point + MESH_DIGEST_MIN_INTERVAL + Duration::from_secs(1),
+                model.fetch(FIXED_DIGEST),
+            );
+            assert!(
+                driver.task.is_none(),
+                "nothing ran in the turn since the second point"
+            );
         }
     }
 

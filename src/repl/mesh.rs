@@ -44815,7 +44815,7 @@ mod tests {
                         .unwrap();
                         assert!(
                             out.ends_with(&format!(
-                                "Granted Tia steering, bound 3 per hour. .mesh steering revoke user {id} takes it back. (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml)"
+                                "Granted Tia steering, bound 3 per hour. .mesh steering revoke user {id} takes it back. (steering is off on this Coyote: set mesh.steering.enabled: true in config.yaml) (model: not steering-capable ())"
                             )),
                             "{out}"
                         );
@@ -44832,6 +44832,74 @@ mod tests {
                             "{listed}"
                         );
                         assert!(listed.contains("  3 per hour\n"), "{listed}");
+
+                        assert!(ctx.app.mesh.stop().await.unwrap());
+                        started.relay_handle.abort();
+                    });
+                }
+
+                /// A model that calls no functions leaves steering inert, so the list's
+                /// session line and a grant made then name it; a model that does gets
+                /// neither hint.
+                #[test]
+                #[serial]
+                fn list_and_grant_name_a_model_that_cannot_steer() {
+                    use crate::client::{Model, ModelData};
+
+                    let _guard = TestConfigDirGuard::new("repl-mesh-steering-model");
+                    let _capture = capture::install();
+                    run_async(async {
+                        let started = started_runtime("repl-mesh-steering-model").await;
+                        let mut mesh = MeshConfig::default();
+                        mesh.steering.enabled = true;
+                        let mut ctx = test_ctx(CtxMode::Tools, mesh);
+                        ctx.app.mesh.install(started.runtime.clone()).unwrap();
+                        let (_, id) = known_peer(&started.runtime, ctx.app.mesh.as_ref(), "Tia");
+                        let model = |function_calling: bool| {
+                            let mut data = ModelData::new("chat-model");
+                            data.supports_function_calling = function_calling;
+                            Model::from_config("openai", &[data]).remove(0)
+                        };
+                        let hint = "model: not steering-capable (openai:chat-model)";
+
+                        ctx.model = model(false);
+                        let _script = prompt_script::install(&[true, true]);
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.ends_with(&format!(
+                                ".mesh steering revoke user {id} takes it back. ({hint})"
+                            )),
+                            "{out}"
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.trim_end().ends_with(&format!(
+                                "This session: opt-in: on; switch: on; autonomous: off (config); {hint}"
+                            )),
+                            "{listed}"
+                        );
+
+                        ctx.model = model(true);
+                        let out = out_of(&mut ctx, ".mesh steering grant user Tia")
+                            .await
+                            .unwrap();
+                        assert!(
+                            out.ends_with(&format!(
+                                ".mesh steering revoke user {id} takes it back."
+                            )),
+                            "{out}"
+                        );
+                        let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
+                        assert!(
+                            listed.trim_end().ends_with(
+                                "This session: opt-in: on; switch: on; autonomous: off (config)"
+                            ),
+                            "{listed}"
+                        );
+                        assert!(!out.contains("steering-capable"), "{out}");
+                        assert!(!listed.contains("steering-capable"), "{listed}");
 
                         assert!(ctx.app.mesh.stop().await.unwrap());
                         started.relay_handle.abort();
@@ -44958,7 +45026,7 @@ mod tests {
                         assert!(lines[5].ends_with(&format!("  {uma_dest}")), "{listed}");
                         assert_eq!(
                             lines[6],
-                            "This session: opt-in: off; switch: on; autonomous: off (config)",
+                            "This session: opt-in: off; switch: on; autonomous: off (config); model: not steering-capable ()",
                             "{listed}"
                         );
                         assert_eq!(lines.len(), 7, "{listed}");
@@ -45074,7 +45142,7 @@ mod tests {
                         let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
                         assert!(
                             listed.trim_end().ends_with(
-                                "This session: opt-in: off; switch: off; autonomous: off (config)"
+                                "This session: opt-in: off; switch: off; autonomous: off (config); model: not steering-capable ()"
                             ),
                             "{listed}"
                         );
@@ -45124,13 +45192,13 @@ mod tests {
                         let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
                         assert_eq!(
                             last_listed(listed),
-                            "This session: opt-in: off; switch: on; autonomous: off (config)"
+                            "This session: opt-in: off; switch: on; autonomous: off (config); model: not steering-capable ()"
                         );
                         ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = true);
                         let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
                         assert_eq!(
                             last_listed(listed),
-                            "This session: opt-in: off; switch: on; autonomous: on (config)"
+                            "This session: opt-in: off; switch: on; autonomous: on (config); model: not steering-capable ()"
                         );
                         ctx.update_app_config(|app| app.mesh.steering.autonomous_turns = false);
 
@@ -45145,7 +45213,7 @@ mod tests {
                         let listed = out_of(&mut ctx, ".mesh steering list").await.unwrap();
                         assert_eq!(
                             last_listed(listed),
-                            "This session: opt-in: off; switch: on; autonomous: on (session)"
+                            "This session: opt-in: off; switch: on; autonomous: on (session); model: not steering-capable ()"
                         );
                         let shown = out_of(&mut ctx, ".mesh config show").await.unwrap();
                         assert_eq!(
@@ -45270,7 +45338,7 @@ mod tests {
                         assert!(out.contains(", bound 3 per hour."), "{out}");
                         assert!(
                             out.ends_with(&format!(
-                                "Granted Tia steering, bound 5 per hour; it replaces the grant they held. .mesh steering revoke user {tia} takes it back."
+                                "Granted Tia steering, bound 5 per hour; it replaces the grant they held. .mesh steering revoke user {tia} takes it back. (model: not steering-capable ())"
                             )),
                             "{out}"
                         );

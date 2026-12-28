@@ -48,7 +48,19 @@ pub(crate) const RNSD_PORT_ZERO: &str = "mesh.rnsd.port 0 is out of range; use 1
 /// starts in one column.
 const MESH_INFO_LABEL_WIDTH: usize = 38;
 
-pub(crate) const MESH_DIGEST_PROMPT: &str = r#"The session above may be shared with a trusted collaborator's Coyote instance. Write a digest of it that lets that collaborator understand what is happening here without reading the transcript.
+/// A macro rather than only a const because `concat!` takes literals, and the digest
+/// prompt must stay a `const &str`.
+macro_rules! omit_other_sessions_rule {
+    () => {
+        "Omit messages from other sessions, steer proposals, answers or replies given to other sessions, and steering grants or steering state."
+    };
+}
+
+/// The omission rule the digest prompt and the `mesh__envoy_note` description share.
+pub(crate) const OMIT_OTHER_SESSIONS_RULE: &str = omit_other_sessions_rule!();
+
+pub(crate) const MESH_DIGEST_PROMPT: &str = concat!(
+    r#"The session above may be shared with a trusted collaborator's Coyote instance. Write a digest of it that lets that collaborator understand what is happening here without reading the transcript.
 
 Cover, when present:
 - What is being worked on and its current state.
@@ -56,9 +68,12 @@ Cover, when present:
 - Names and interfaces that were chosen: types, functions, commands, config keys, endpoints, file paths.
 - Open questions and anything a collaborator is likely to ask about.
 
-Omit secrets, credentials, tokens, API keys, file contents, and anything the user marked private or asked not to share. Refer to files by path only. Omit messages from other sessions, steer proposals, answers or replies given to other sessions, and steering grants or steering state.
+Omit secrets, credentials, tokens, API keys, file contents, and anything the user marked private or asked not to share. Refer to files by path only. "#,
+    omit_other_sessions_rule!(),
+    r#"
 
-Be dense and factual; prefer bullet points; no preamble or commentary before or after the digest. Keep it under roughly 200 words."#;
+Be dense and factual; prefer bullet points; no preamble or commentary before or after the digest. Keep it under roughly 200 words."#
+);
 
 /// The `mesh:` block of config.yaml: how this Coyote joins and behaves on the Coyote Mesh.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

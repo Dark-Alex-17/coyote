@@ -767,8 +767,23 @@ const STEER_EVENT: &str = "steer";
 fn steer_notifications(ctx: &RequestContext) -> Vec<Value> {
     ctx.hand_over_steers(SystemTime::now())
         .iter()
-        .map(|handoff| json!({"event": STEER_EVENT, "text": handoff.as_notification()}))
+        .map(|handoff| steer_notification(handoff.as_notification()))
         .collect()
+}
+
+fn steer_notification(text: String) -> Value {
+    json!({"event": STEER_EVENT, "text": text})
+}
+
+/// Merges a steer entry carrying `text` into `last`, as a tool round hands one over.
+#[cfg(test)]
+pub(crate) fn hand_over_steer_on(last: &mut ToolResult, text: &str) {
+    merge_system_channel(
+        last,
+        vec![],
+        vec![steer_notification(text.to_string())],
+        true,
+    );
 }
 
 type ToolGate = fn(&RequestContext) -> bool;
@@ -1017,7 +1032,8 @@ fn notification_instruction(notifications: &[Value], accepts_user_after_tool: bo
 
 /// Takes the steer entries back out of `last`'s notifications, for a result stored
 /// after the request that would have sent it failed: its steers are offered again,
-/// so the stored copy must not hand them over a second time.
+/// so the stored copy must not hand them over a second time. A result with no steer
+/// entry is left untouched.
 pub(crate) fn withdraw_steer_notifications(last: &mut ToolResult, accepts_user_after_tool: bool) {
     let Some(map) = last.output.as_object_mut() else {
         return;
@@ -1025,7 +1041,11 @@ pub(crate) fn withdraw_steer_notifications(last: &mut ToolResult, accepts_user_a
     let Some(Value::Array(notifications)) = map.get_mut("system_notifications") else {
         return;
     };
+    let before = notifications.len();
     notifications.retain(|n| n.get("event").and_then(Value::as_str) != Some(STEER_EVENT));
+    if notifications.len() == before {
+        return;
+    }
     if notifications.is_empty() {
         map.remove("system_notifications");
         map.remove("notification_instruction");

@@ -2719,8 +2719,9 @@ fn the_commands_page_tables_list_the_repl_command_table_row_for_row() {
 }
 
 /// The Commands page's `steering` section quotes the group's line, each steering command's
-/// help note, the grant's warning and question as `steering_grant` formats them, and the
-/// refusal a grant gets with no prompt to answer.
+/// help note, the grant's warning and question as `steering_grant` formats them, the
+/// refusal a grant gets with no prompt to answer, and the hint naming a model that cannot
+/// steer.
 #[test]
 fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
     let path = "src/repl/mesh/steering.rs";
@@ -2749,6 +2750,11 @@ fn the_steering_section_quotes_the_help_notes_and_the_grant_warning() {
             "`{}`",
             source_reads::const_str(path, "GRANT_NEEDS_A_PROMPT")
         ),
+        source_reads::string_literals(&source_reads::fn_body(path, "model_steering_hint"))
+            .iter()
+            .find(|literal| literal.starts_with("model: "))
+            .map(|hint| format!("`{}`", hint.replace("{}", "<model>")))
+            .unwrap_or_else(|| panic!("{path}'s model_steering_hint formats no hint")),
     ];
     needles.extend(
         COMMANDS
@@ -5733,6 +5739,7 @@ fn the_pending_lists_section_shows_the_block_shape_render_pending_prints() {
     assert!(
         lines.iter().any(|line| {
             line.contains(&format!("{PENDING_STEER_TURN_BEGUN}{PENDING_ID_LEAD}"))
+                || line.contains(&format!("{PENDING_STEER_HANDED}{PENDING_ID_LEAD}"))
                 || line.contains(&format!("{PENDING_STEER_NO_TURN_YET}{PENDING_ID_LEAD}"))
         }),
         "the pending-lists sample shows no steer mark before an id:\n{sample}"
