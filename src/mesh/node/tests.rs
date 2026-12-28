@@ -5578,6 +5578,42 @@ fn a_late_duplicate_reply_is_a_message_and_the_first_answer_stays() {
     assert_eq!(filed.disposition(), Disposition::Answered);
 }
 
+/// A question's refusal keeps the wait it names; a task's is filed as if it named none.
+#[test]
+fn a_refused_reply_to_a_task_is_filed_without_its_retry_after() {
+    let slot = MeshSlot::default();
+    slot.correlations().open(pending("q-1")).unwrap();
+    slot.correlations()
+        .open(PendingRecord {
+            kind: CorrelationKind::Task,
+            ..pending("t-1")
+        })
+        .unwrap();
+    for (id, reply_id) in [("q-1", "r-q"), ("t-1", "r-t")] {
+        let mut refused = peer_message(PeerKind::Reply, reply_id, Some(id));
+        refused.disposition = Some(Disposition::Refused);
+        refused.retry_after = Some(3600);
+        slot.deliver_peer(refused);
+    }
+
+    let (envelopes, _) = slot.peer_inbox().drain();
+    let delivered: Vec<_> = envelopes.iter().map(peer_payload).collect();
+    assert_eq!(
+        delivered
+            .iter()
+            .map(|message| (message.kind, message.disposition, message.retry_after))
+            .collect::<Vec<_>>(),
+        [
+            (PeerKind::Reply, Some(Disposition::Refused), Some(3600)),
+            (PeerKind::Reply, Some(Disposition::Refused), None),
+        ]
+    );
+    let question = slot.correlations().take_answer("q-1").unwrap();
+    assert_eq!(question.retry_after, Some(3600));
+    let task = slot.correlations().take_answer("t-1").unwrap();
+    assert_eq!(task.retry_after, None);
+}
+
 /// A `bulletin` that names one of our open questions in `in_reply_to` arrives on both
 /// routes as a bulletin naming nothing. Off the link it is acknowledged and filed with
 /// `in_reply_to` absent, its own thread and no disposition; the question stays open

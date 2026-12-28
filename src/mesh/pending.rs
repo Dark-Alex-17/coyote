@@ -1121,8 +1121,9 @@ impl Correlations {
     /// collects it. A reply from any other identity, one to a correlation already
     /// answered, or a second `Escalated` or `Accepted` reply to one already in that
     /// state, or one that would move a task between the two, does not match: it is an
-    /// ordinary message.
-    pub(crate) fn answer(&self, in_reply_to: &str, reply: PeerMessage) -> Option<Answered> {
+    /// ordinary message. A `Refused` reply to a task is kept without its `retry_after`,
+    /// since waiting does not change how the same task is answered.
+    pub(crate) fn answer(&self, in_reply_to: &str, mut reply: PeerMessage) -> Option<Answered> {
         let _order = self.store_order.lock();
         let mut state = self.state.lock();
         let CorrelationState { store, entries } = &mut *state;
@@ -1170,6 +1171,11 @@ impl Correlations {
         } else if entry.record.kind == CorrelationKind::Message {
             Answered::ClosedMessage
         } else {
+            if entry.record.kind == CorrelationKind::Task
+                && reply.disposition() == Disposition::Refused
+            {
+                reply.retry_after = None;
+            }
             entry.record.state = PendingState::Answered;
             entry.record.reply = Some(reply.clone());
             entry.reply = Some(reply);
@@ -4111,6 +4117,43 @@ mod tests {
     #[test]
     fn a_budget_exhausted_reply_closes_the_question_like_a_refusal() {
         a_closing_disposition_ends_the_question(Disposition::BudgetExhausted, 3600);
+    }
+
+    #[test]
+    fn a_refused_task_reply_is_kept_as_if_it_named_no_wait() {
+        let tmp = TempDir::new("pending-task-refused-wait");
+        let now = SystemTime::now();
+        let correlations = Correlations::new();
+        correlations
+            .attach_store(PendingStore::new(&tmp.path, "inst"), now)
+            .unwrap();
+        correlations.open(task("t1", now)).unwrap();
+
+        assert_eq!(
+            correlations.answer("t1", reply_with("t1", Disposition::Refused, Some(3600))),
+            Some(Answered::TaskResult)
+        );
+
+        let without_wait = reply_with("t1", Disposition::Refused, None);
+        let listed = correlations.list();
+        assert_eq!(listed[0].record.reply.as_ref(), Some(&without_wait));
+        assert_eq!(listed[0].reply.as_ref(), Some(&without_wait));
+        let on_disk = PendingStore::new(&tmp.path, "inst").list(now).unwrap();
+        assert_eq!(on_disk[0].reply.as_ref(), Some(&without_wait));
+        assert_eq!(correlations.take_answer("t1"), Some(without_wait));
+    }
+
+    #[test]
+    fn a_budget_exhausted_task_reply_keeps_its_wait() {
+        let correlations = Correlations::new();
+        correlations.open(task("t1", SystemTime::now())).unwrap();
+        let reply = reply_with("t1", Disposition::BudgetExhausted, Some(3600));
+
+        assert_eq!(
+            correlations.answer("t1", reply.clone()),
+            Some(Answered::TaskResult)
+        );
+        assert_eq!(correlations.take_answer("t1"), Some(reply));
     }
 
     #[test]

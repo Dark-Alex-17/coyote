@@ -2581,6 +2581,45 @@ async fn collect_surfaces_the_disposition_and_retry_after_of_a_refused_reply() {
     assert!(slot.correlations().get("q1").is_none(), "collected");
 }
 
+#[tokio::test]
+async fn a_refused_task_reply_shows_no_retry_after_in_the_inbox_or_the_collected_result() {
+    let ctx = plain_ctx();
+    let slot = Arc::clone(&ctx.app.mesh);
+    open_correlation(&slot, "t1", CorrelationKind::Task);
+    slot.deliver_peer(PeerMessage::new(RawPeerMessage {
+        disposition: Some(Disposition::Refused),
+        retry_after: Some(3600),
+        ..raw_message(PeerKind::Reply, "r1", Some("t1"))
+    }));
+
+    let inbox = handle_check_inbox(&slot);
+    let filed = inbox["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|entry| &entry["payload"])
+        .find(|payload| payload["message_id"] == "r1")
+        .unwrap_or_else(|| panic!("the refusal lands in the inbox: {inbox}"));
+    assert_eq!(filed["disposition"], "refused", "{filed}");
+    assert!(
+        filed.get("retry_after").is_none_or(Value::is_null),
+        "{filed}"
+    );
+
+    let replied = handle_collect(&ctx, &json!({"id": "t1", "timeout_secs": 1}))
+        .await
+        .unwrap();
+    assert_eq!(replied["status"], "replied", "{replied}");
+    assert_eq!(replied["disposition"], "refused");
+    assert!(replied.get("retry_after").is_none(), "{replied}");
+    assert!(
+        replied["reply"]
+            .get("retry_after")
+            .is_none_or(Value::is_null),
+        "{replied}"
+    );
+}
+
 /// A final reply while the question is `Escalated` closes it. `budget_exhausted` with
 /// a retry hint collects as `replied` with the disposition and `retry_after` surfaced
 /// in the question's thread, the correlation is gone and the inbox stops listing it as
