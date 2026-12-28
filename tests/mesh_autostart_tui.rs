@@ -388,6 +388,38 @@ fn the_tui_with_mesh_disabled_never_joins() {
     assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
 }
 
+/// `--no-mesh` under `mesh.enabled: true` with a session held skips the join the
+/// UI runs before its first prompt: a `.info` typed after it answers with no
+/// joined line drawn, no start hook and no connection to the relay.
+#[test]
+fn the_tui_with_no_mesh_skips_the_join_before_the_first_prompt() {
+    let relay = SilentRelay::start();
+    let dir = fresh_config_dir("mesh-autostart-no-mesh");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(&dir, relay.port));
+    let mut pty = spawn_mesh_tui(&dir, &["--no-mesh", "--session", "probe"]);
+
+    pty.wait_for("probe", MESH_DEADLINE).unwrap();
+    // The start-up join is awaited before the loop reads a line, so an answered
+    // `.info` comes after any join there would have been.
+    let typed_at = pty.raw().len();
+    pty.send(b".info\r").unwrap();
+    wait_for_mesh_text(&mut pty, INFO_LAST_ROW, typed_at, "`.info`");
+    pty.send(b"\x04").unwrap();
+    let transcript = pty.wait_for("tty-probe-done", MESH_DEADLINE).unwrap();
+
+    assert_eq!(exit_code(&transcript), 0, "{transcript}");
+    assert_tty_restored(&transcript);
+    for joining in ["Joining the mesh", MESH_ON_SUMMARY] {
+        assert!(
+            !squeezed(&transcript).contains(&squeezed(joining)),
+            "{joining:?}: {transcript}"
+        );
+    }
+    assert_eq!(marker_count(&dir, "MESH_STARTED"), 0);
+    assert_eq!(relay.accepted.load(Ordering::SeqCst), 0);
+}
+
 /// A bulletin without `--yes` asks in a dialog that shows what a bulletin reaches: a
 /// no or an Esc sends nothing, a yes goes on to the empty report of a mesh with no
 /// trusted session, and a `--yes` after the quoted text goes there without asking.

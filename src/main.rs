@@ -293,6 +293,9 @@ async fn async_main() -> Result<()> {
     if cli.no_workspace_macros {
         app_config.no_workspace_macros = true;
     }
+    if cli.no_mesh {
+        app_config.mesh.enabled = false;
+    }
     app_config.ui = Some(config::run_ui(
         cli.macro_name.is_some(),
         io::stdin().is_terminal(),
