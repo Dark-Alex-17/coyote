@@ -52,7 +52,7 @@ const MESH_INFO_LABEL_WIDTH: usize = 38;
 /// prompt must stay a `const &str`.
 macro_rules! omit_other_sessions_rule {
     () => {
-        "Omit messages from other sessions, steer proposals, answers or replies given to other sessions, and steering grants or steering state."
+        "Omit messages from other sessions, steer proposals, answers or replies given to other sessions, and steering grants or steering state, including anything proposed to this session that it has not adopted (dismissed, declined or unanswered), which is never presented as this session's own open question or undecided item."
     };
 }
 

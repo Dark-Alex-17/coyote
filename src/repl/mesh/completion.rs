@@ -6967,11 +6967,15 @@ mod tests {
                 role: EnvoyRole::User,
                 text: "where were we?".into(),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             },
             EnvoyTurn {
                 role: EnvoyRole::Assistant,
                 text: "the build".into(),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             },
         ];
         let own = EnvoySessions::open(cache_dir, "inst", &config).unwrap();
@@ -7142,6 +7146,8 @@ mod tests {
             role: crate::mesh::envoy_sessions::EnvoyRole::User,
             text: "where were we?".into(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         }];
         store
             .save(

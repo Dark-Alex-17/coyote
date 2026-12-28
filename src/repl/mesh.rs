@@ -12131,11 +12131,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let (_, id_a) = heard_peer(&started.runtime, "Ann", now);
@@ -19639,11 +19643,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -19804,6 +19812,8 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     }];
                     store
                         .save(
@@ -19970,11 +19980,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20119,11 +20133,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20292,11 +20310,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20530,11 +20552,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     let dest_a = heard_trusted_peer(&started.runtime, slot);
@@ -20828,11 +20854,15 @@ mod tests {
                                     role: EnvoyRole::User,
                                     text: "where were we?".into(),
                                     answered_by: None,
+                                    correlation: None,
+                                    interim: false,
                                 },
                                 EnvoyTurn {
                                     role: EnvoyRole::Assistant,
                                     text: "the build".into(),
                                     answered_by: None,
+                                    correlation: None,
+                                    interim: false,
                                 },
                             ],
                             now,
@@ -21418,11 +21448,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "where were we?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: "the build".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                     ];
                     store
@@ -39448,6 +39482,8 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "which one?".to_string(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         };
                         memory
                             .save(&identity, &to, id, vec![asked.clone()], now)
@@ -39583,6 +39619,8 @@ mod tests {
                                     answered_by: Some(
                                         crate::mesh::steering::review::AnsweredBy::Owner
                                     ),
+                                    correlation: Some(id.to_string()),
+                                    interim: false,
                                 }
                             ],
                             "the sent refusal is the thread's next turn"
@@ -45544,11 +45582,15 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "where were we?".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "the build".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ];
                 let first = EnvoySessions::open(cache_dir, "inst-a", &enabled()).unwrap();
@@ -46874,6 +46916,8 @@ mod tests {
                                 role: EnvoyRole::User,
                                 text: "behind the link".into(),
                                 answered_by: None,
+                                correlation: None,
+                                interim: false,
                             }],
                             now,
                         )

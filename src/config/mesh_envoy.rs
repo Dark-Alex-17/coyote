@@ -1565,7 +1565,9 @@ impl EnvoyRunner {
                 if still_known {
                     let spoken = human_answer.clone().unwrap_or_else(|| reply_text.clone());
                     let answered_by = human_answer.as_ref().and(human_closer);
-                    remember_exchange(&memory, &message, card, spoken, answered_by);
+                    let interim =
+                        human_answer.is_none() && matches!(outcome, EnvoyOutcome::Escalated { .. });
+                    remember_exchange(&memory, &message, card, spoken, answered_by, interim);
                 } else {
                     debug!(
                         "Mesh envoy memory for thread {} not written: {} is no longer trusted; nothing remembered",
@@ -1811,20 +1813,27 @@ fn first_pending(queue: &EscalationQueue) -> Option<EscalationRequest> {
 /// session's exchange is the whole record under the message's own id. Nothing is ever
 /// written under a thread the store did not hold when the run began. The store cuts and
 /// evicts; a record it refuses stays as it was. `answered_by` is the closer of the
-/// human's held answer when `spoken` is that answer.
+/// human's held answer when `spoken` is that answer; `interim` marks `spoken` as the
+/// escalation notice that the human's answer supersedes. Both turns carry the message's
+/// id; `remember_human_answer` marks its turn the same way, so an answer both write is
+/// equal and kept once.
 fn remember_exchange(
     memory: &RunMemory,
     message: &PeerMessage,
     card: &PeerCard,
     spoken: String,
     answered_by: Option<Closer>,
+    interim: bool,
 ) {
+    let id = &message.message_id;
     let answer = match answered_by {
-        Some(by) => EnvoyTurn::settled_by(spoken, by),
+        Some(by) => EnvoyTurn::settled_by(spoken, by).with_correlation(id),
         None => EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: spoken,
             answered_by: None,
+            correlation: Some(id.clone()),
+            interim,
         },
     };
     let exchange = vec![
@@ -1832,6 +1841,8 @@ fn remember_exchange(
             role: EnvoyRole::User,
             text: peer_turn(card, message),
             answered_by: None,
+            correlation: Some(id.clone()),
+            interim: false,
         },
         answer,
     ];
@@ -12995,6 +13006,8 @@ mod tests {
             role,
             text: text.into(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         };
         let memory = RunMemory {
             store: Arc::new(EnvoySessions::open(&tmp.path, "inst-a", &config).unwrap()),
@@ -13471,11 +13484,15 @@ mod tests {
                             role: EnvoyRole::User,
                             text: "can we ship?".into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         EnvoyTurn {
                             role: EnvoyRole::Assistant,
                             text: ESCALATED.into(),
                             answered_by: None,
+                            correlation: None,
+                            interim: false,
                         },
                         answer,
                     ],
@@ -13648,6 +13665,8 @@ mod tests {
                     role: EnvoyRole::Assistant,
                     text: format!("{OWNER_ANSWER_MARK}\nyes, ship it {RETIRED_MODEL_ANSWER_MARK}"),
                     answered_by: None,
+                    correlation: None,
+                    interim: false,
                 },
             )
             .await;
@@ -13877,6 +13896,8 @@ mod tests {
                     role: EnvoyRole::Assistant,
                     text: "the owner says yes".into(),
                     answered_by: None,
+                    correlation: None,
+                    interim: false,
                 }],
                 SystemTime::now(),
                 false,
@@ -13939,11 +13960,15 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "an older conversation".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "its answer".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ],
                 SystemTime::now(),
@@ -14112,11 +14137,15 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "earlier".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "earlier answer".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ],
                 SystemTime::now(),
@@ -14199,11 +14228,15 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "earlier".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "earlier answer".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ],
                 SystemTime::now(),
@@ -14292,11 +14325,15 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "earlier".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "earlier answer".into(),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ],
                 two_hours_ago,
@@ -14796,6 +14833,107 @@ mod tests {
         source.remove_dir();
     }
 
+    /// A steer the envoy escalated leaves its own message and the interim notice in the
+    /// thread, marked, and its hand-off lists neither as an earlier turn: in a new thread
+    /// it lists none, and in a resumed one only the unmarked turns it already held.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    #[serial]
+    async fn a_steers_hand_off_leaves_out_what_the_envoy_kept_of_that_steer() {
+        use crate::mesh::steering::handoff::HandOff;
+
+        let _cfg = TestConfigDirGuard::new("mesh-envoy-memory-steer-handoff");
+        let (source, _source) = stub_envoy_source();
+        let tmp = TempDir::new("mesh-envoy-memory-steer-handoff");
+        let app = test_app();
+        let store = memory_for(&app, &tmp);
+        let inbound = Arc::new(InboundStore::new(&tmp.path, "inst-a"));
+        app.mesh.set_inbound_store_for_tests(Arc::clone(&inbound));
+        let identity = hex_lower(&PEER_IDENTITY);
+        let unmarked = |role, text: &str| EnvoyTurn {
+            role,
+            text: text.into(),
+            answered_by: None,
+            correlation: None,
+            interim: false,
+        };
+        store
+            .save(
+                &identity,
+                &sent_from(),
+                "t-9",
+                vec![
+                    unmarked(EnvoyRole::User, "is the build slow?"),
+                    unmarked(EnvoyRole::Assistant, "about twelve minutes"),
+                ],
+                SystemTime::now(),
+            )
+            .unwrap();
+        let idle = RecordingIdleSink::attach(&app);
+        let runner = EnvoyRunner::start_with(
+            Arc::clone(&app),
+            escalating_drive(|value| format!("got {value}")),
+        );
+        for (n, job) in [
+            root_job(&PEER_IDENTITY, "q-new", "tidy the module"),
+            threaded_job(&PEER_IDENTITY, "q-esc", "t-9", "tidy the module"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            assert!(runner.accept(job).is_ok());
+            wait_until("the escalation", || {
+                idle.count("envoy escalated to the human") == n + 1
+            })
+            .await;
+        }
+        runner.stop().await;
+
+        let kept = turns_of(&store, &PEER_IDENTITY, "q-new");
+        assert_eq!(kept.len(), 2, "{kept:?}");
+        assert!(
+            kept.iter()
+                .all(|turn| turn.correlation.as_deref() == Some("q-new")),
+            "{kept:?}"
+        );
+        assert_eq!(
+            kept.iter().map(|turn| turn.interim).collect::<Vec<_>>(),
+            [false, true]
+        );
+        let hand_off = |id: &str| {
+            let filed = inbound.get(id).unwrap().expect("the steer is filed");
+            let record = InboundRecord {
+                steer: InboundRecord::steer_fixture(&identity, &sent_from(), id).steer,
+                ..filed
+            };
+            HandOff::load(&app.mesh, &record)
+                .expect("the record carries a steer")
+                .as_notification()
+        };
+
+        let fresh = hand_off("q-new");
+        assert!(!fresh.contains("earlier turns"), "{fresh}");
+        assert!(!fresh.contains("tidy the module"), "{fresh}");
+        let resumed = hand_off("q-esc");
+        let headings: Vec<&str> = resumed
+            .lines()
+            .filter(|line| line.starts_with("turn "))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                "turn 1 (the sending session):",
+                "turn 2 (your envoy's earlier reply):"
+            ],
+            "{resumed}"
+        );
+        assert!(resumed.contains("is the build slow?"), "{resumed}");
+        assert!(resumed.contains("about twelve minutes"), "{resumed}");
+        assert!(!resumed.contains("tidy the module"), "{resumed}");
+        assert!(!resumed.contains("no answer yet"), "{resumed}");
+        assert_eq!(turns_of(&store, &PEER_IDENTITY, "t-9").len(), 4);
+        source.remove_dir();
+    }
+
     /// A run that failed said nothing of its own: the "cannot answer right now" line
     /// is not a turn, so the thread is not opened for it, and a thread already held
     /// gains nothing from it either.
@@ -15138,6 +15276,8 @@ mod tests {
             role,
             text: text.into(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         };
         let on_disk = vec![
             turn(EnvoyRole::User, "where were we?"),
@@ -15249,11 +15389,15 @@ mod tests {
                         role: EnvoyRole::User,
                         text: "q ".repeat(600),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                     EnvoyTurn {
                         role: EnvoyRole::Assistant,
                         text: "a ".repeat(600),
                         answered_by: None,
+                        correlation: None,
+                        interim: false,
                     },
                 ]
             })
@@ -16015,11 +16159,15 @@ mod tests {
                 role: EnvoyRole::User,
                 text: "where were we?".into(),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             },
             EnvoyTurn {
                 role: EnvoyRole::Assistant,
                 text: "the build".into(),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             },
         ];
         store

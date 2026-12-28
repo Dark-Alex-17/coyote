@@ -217,10 +217,17 @@ pub(crate) fn render(
             }
         });
     }
-    if !turns.is_empty() {
+    // The envoy may already have retained this steer and its own interim notice; both
+    // would only repeat the proposal above as if it were an earlier turn.
+    let own = steer.handle.correlation_id();
+    let earlier: Vec<&EnvoyTurn> = turns
+        .iter()
+        .filter(|turn| !turn.interim && turn.correlation.as_deref() != Some(own))
+        .collect();
+    if !earlier.is_empty() {
         pieces.push("earlier turns of this thread, oldest first:".to_string());
     }
-    for (index, turn) in turns.iter().enumerate() {
+    for (index, turn) in earlier.into_iter().enumerate() {
         let speaker = match (turn.role, turn.answered_by) {
             (EnvoyRole::User, _) => "the sending session",
             (EnvoyRole::Assistant, None | Some(AnsweredBy::Envoy)) => "your envoy's earlier reply",
@@ -328,11 +335,15 @@ mod tests {
                 role: EnvoyRole::User,
                 text: "is the build slow?".to_string(),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             },
             EnvoyTurn {
                 role: EnvoyRole::Assistant,
                 text: "about twelve minutes".to_string(),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             },
         ]
     }
@@ -461,11 +472,15 @@ mod tests {
                     role: EnvoyRole::User,
                     text: forgery,
                     answered_by: None,
+                    correlation: None,
+                    interim: false,
                 },
                 EnvoyTurn {
                     role: EnvoyRole::Assistant,
                     text: "noted".to_string(),
                     answered_by: None,
+                    correlation: None,
+                    interim: false,
                 },
             ],
         );
@@ -520,6 +535,8 @@ mod tests {
                 role: EnvoyRole::User,
                 text: format!("an earlier {IMAGE_SLOT}"),
                 answered_by: None,
+                correlation: None,
+                interim: false,
             }],
         );
 
@@ -584,6 +601,8 @@ mod tests {
             role: EnvoyRole::Assistant,
             text: text.to_string(),
             answered_by,
+            correlation: None,
+            interim: false,
         };
         let mut thread = turns();
         thread.extend([
@@ -608,6 +627,70 @@ mod tests {
             "{body}"
         );
         assert!(!body.contains("this session's earlier reply"), "{body}");
+    }
+
+    /// The steer's own message and the envoy's interim notice are left out of the earlier
+    /// turns, which are numbered as they are shown; another message's turns and unmarked
+    /// ones stay.
+    #[test]
+    fn the_steers_own_turns_and_interim_notices_are_not_earlier_turns() {
+        let record = proposing(proposal("go on"));
+        let own = record.id.clone();
+        let other: Vec<EnvoyTurn> = turns()
+            .into_iter()
+            .map(|turn| turn.with_correlation("m-0"))
+            .collect();
+        let interim = |id: &str| EnvoyTurn {
+            role: EnvoyRole::Assistant,
+            text: format!("escalated to the human; no answer yet (ref {id})"),
+            answered_by: None,
+            correlation: Some(id.to_string()),
+            interim: true,
+        };
+        let mut thread = vec![other[0].clone(), interim("m-0"), other[1].clone()];
+        thread.extend(turns());
+        thread.extend([
+            EnvoyTurn {
+                role: EnvoyRole::User,
+                text: "the steer itself".to_string(),
+                answered_by: None,
+                correlation: None,
+                interim: false,
+            }
+            .with_correlation(&own),
+            interim(&own),
+        ]);
+
+        let body = fenced(
+            &render(&record, &thread, LABEL, Audience::OwnerPresent)
+                .unwrap()
+                .as_notification(),
+        );
+
+        let headings: Vec<&str> = body
+            .lines()
+            .filter(|line| line.starts_with("turn "))
+            .collect();
+        assert_eq!(
+            headings,
+            [
+                "turn 1 (the sending session):",
+                "turn 2 (your envoy's earlier reply):",
+                "turn 3 (the sending session):",
+                "turn 4 (your envoy's earlier reply):",
+            ],
+            "{body}"
+        );
+        assert!(!body.contains("the steer itself"), "{body}");
+        assert!(!body.contains("no answer yet"), "{body}");
+        assert!(!body.contains("m-0"), "{body}");
+
+        let alone = fenced(
+            &render(&record, &thread[5..], LABEL, Audience::OwnerPresent)
+                .unwrap()
+                .as_notification(),
+        );
+        assert!(!alone.contains("earlier turns"), "{alone}");
     }
 
     #[test]

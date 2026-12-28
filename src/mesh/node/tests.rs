@@ -16578,11 +16578,15 @@ fn peer_turns() -> Vec<EnvoyTurn> {
             role: EnvoyRole::User,
             text: "where were we?".to_string(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         },
         EnvoyTurn {
             role: EnvoyRole::Assistant,
             text: "the build".to_string(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         },
     ]
 }
@@ -16729,6 +16733,8 @@ fn a_late_answer_keeps_who_answered_it() {
                 role: EnvoyRole::Assistant,
                 text: "the answer".to_string(),
                 answered_by: kept,
+                correlation: Some("a-1".to_string()),
+                interim: false,
             },
             "{by:?}"
         );

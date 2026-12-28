@@ -1632,7 +1632,7 @@ impl MeshSlot {
         }
         let now = SystemTime::now();
         let thread = store.filed_thread(record, now);
-        let answer = EnvoyTurn::settled_by(spoken.to_string(), by);
+        let answer = EnvoyTurn::settled_by(spoken.to_string(), by).with_correlation(&record.id);
         if let Err(err) = store.append_once(
             &record.peer_identity,
             &record.peer_destination,

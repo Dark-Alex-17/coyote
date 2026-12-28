@@ -214,6 +214,8 @@ mod tests {
             "steer proposals",
             "answers or replies given to other sessions",
             "steering grants",
+            "anything proposed to this session that it has not adopted",
+            "never presented as this session's own open question or undecided item",
         ] {
             assert!(OMIT_OTHER_SESSIONS_RULE.contains(phrase), "{phrase}");
         }

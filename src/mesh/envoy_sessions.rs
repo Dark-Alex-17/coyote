@@ -174,6 +174,14 @@ pub(crate) struct EnvoyTurn {
     /// turn of a record written before the field existed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub answered_by: Option<AnsweredBy>,
+    /// The id of the inbound message the turn carries or answers, so a steer's hand-off
+    /// can leave out the turns of its own message. Storage only, never shown. `None` on
+    /// every turn of a record written before the field existed.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correlation: Option<String>,
+    /// The envoy's interim escalation notice, which a later answer supersedes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub interim: bool,
 }
 
 impl EnvoyTurn {
@@ -189,7 +197,15 @@ impl EnvoyTurn {
             role: EnvoyRole::Assistant,
             text,
             answered_by,
+            correlation: None,
+            interim: false,
         }
+    }
+
+    /// The turn as part of the exchange about inbound message `id`.
+    pub(crate) fn with_correlation(mut self, id: &str) -> Self {
+        self.correlation = Some(id.to_string());
+        self
     }
 }
 
@@ -1760,6 +1776,8 @@ mod tests {
             role: EnvoyRole::User,
             text: text.to_string(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         }
     }
 
@@ -1768,6 +1786,8 @@ mod tests {
             role: EnvoyRole::Assistant,
             text: text.to_string(),
             answered_by: None,
+            correlation: None,
+            interim: false,
         }
     }
 
@@ -1850,6 +1870,33 @@ mod tests {
         assert_eq!(turns[4], assistant("done"));
         let old: EnvoyTurn = serde_yaml::from_str("role: assistant\ntext: yes\n").unwrap();
         assert_eq!(old, assistant("yes"));
+    }
+
+    /// The message a turn belongs to and the interim mark are written only when set, so
+    /// an unmarked turn is laid out as before and an old turn loads unmarked.
+    #[test]
+    fn a_turn_keeps_its_message_and_interim_mark_only_when_set() {
+        let notice = EnvoyTurn {
+            interim: true,
+            ..assistant("escalated to the human; no answer yet (ref q-1)")
+        }
+        .with_correlation("q-1");
+        let turns = vec![
+            user("can we ship?").with_correlation("q-1"),
+            notice,
+            assistant("earlier"),
+        ];
+
+        let yaml = serde_yaml::to_string(&turns).unwrap();
+        let back: Vec<EnvoyTurn> = serde_yaml::from_str(&yaml).unwrap();
+
+        assert_eq!(back, turns);
+        assert_eq!(yaml.matches("correlation: q-1\n").count(), 2, "{yaml}");
+        assert_eq!(yaml.matches("interim").count(), 1, "{yaml}");
+        assert!(yaml.contains("interim: true\n"), "{yaml}");
+        let old: EnvoyTurn = serde_yaml::from_str("role: user\ntext: can we ship?\n").unwrap();
+        assert_eq!(old.correlation, None);
+        assert!(!old.interim);
     }
 
     #[test]
