@@ -1745,6 +1745,112 @@ mod tests {
         }
     }
 
+    /// A cache dir where sibling `inst-a` sent tasks `t-open`, `t-accepted` and
+    /// `t-answered`, asked question `q-ask`, and sent task `t-other` in thread `t-shared`,
+    /// which its sent-threads list also holds; this session, `inst-c`, sent task `t-own`.
+    /// Every record is addressed to the 0xcd identity.
+    fn task_owner_fixture(name: &str) -> (TempDir, SystemTime) {
+        use crate::mesh::sent_threads::SentThreads;
+
+        let tmp = TempDir::new(name);
+        let now = t_epoch(3_000_000);
+        let a = PendingStore::new(&tmp.path, "inst-a");
+        for (id, state) in [
+            ("t-open", PendingState::Open),
+            ("t-accepted", PendingState::Accepted),
+            ("t-answered", PendingState::Answered),
+        ] {
+            a.upsert(
+                PendingRecord {
+                    state,
+                    ..task(id, now)
+                },
+                now,
+            )
+            .unwrap();
+        }
+        a.upsert(record("q-ask", now, PendingState::Open), now)
+            .unwrap();
+        a.upsert(
+            PendingRecord {
+                thread: "t-shared".to_string(),
+                ..task("t-other", now)
+            },
+            now,
+        )
+        .unwrap();
+        SentThreads::open(&tmp.path, "inst-a")
+            .unwrap()
+            .record_sent("t-shared")
+            .unwrap();
+        PendingStore::new(&tmp.path, "inst-c")
+            .upsert(task("t-own", now), now)
+            .unwrap();
+        (tmp, now)
+    }
+
+    fn task_owner(tmp: &TempDir, task_id: &str, identity: &str, now: SystemTime) -> Option<String> {
+        sibling_task_owner(&tmp.path, "inst-c", task_id, identity, now)
+    }
+
+    #[test]
+    fn sibling_task_owner_names_the_sibling_whose_task_awaits_its_result() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-awaiting");
+        let signer = hex_lower(&[0xcd; 16]);
+        for id in ["t-open", "t-accepted"] {
+            assert_eq!(
+                task_owner(&tmp, id, &signer, now).as_deref(),
+                Some("inst-a"),
+                "{id}"
+            );
+        }
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_an_answered_task() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-answered");
+        assert_eq!(
+            task_owner(&tmp, "t-answered", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_task_sent_to_another_identity() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-stranger");
+        assert_eq!(
+            task_owner(&tmp, "t-open", &hex_lower(&[0xee; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_task_this_session_sent() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-own");
+        assert_eq!(
+            task_owner(&tmp, "t-own", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_for_a_question_with_that_id() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-ask");
+        assert_eq!(
+            task_owner(&tmp, "q-ask", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
+    #[test]
+    fn sibling_task_owner_names_nobody_when_only_a_thread_matches() {
+        let (tmp, now) = task_owner_fixture("pending-task-owner-thread");
+        assert_eq!(
+            task_owner(&tmp, "t-shared", &hex_lower(&[0xcd; 16]), now),
+            None
+        );
+    }
+
     #[test]
     fn pending_store_survives_reopen_and_prunes_by_ttl_and_cap() {
         let tmp = TempDir::new("pending-reopen");

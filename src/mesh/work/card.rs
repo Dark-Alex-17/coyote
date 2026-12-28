@@ -544,7 +544,6 @@ mod tests {
     #[test]
     fn a_work_value_that_is_not_a_map_is_absent() {
         for value in [
-            Value::Nil,
             Value::from("work"),
             Value::from(1u64),
             Value::Array(vec![appendix_d_work()]),
@@ -552,6 +551,11 @@ mod tests {
         ] {
             assert_eq!(WorkOffer::from_value(&value), None, "{value}");
         }
+    }
+
+    #[test]
+    fn a_nil_work_value_is_absent() {
+        assert_eq!(WorkOffer::from_value(&Value::Nil), None);
     }
 
     #[test]
@@ -574,13 +578,18 @@ mod tests {
 
     #[test]
     fn absent_profiles_offer_none() {
-        for value in [map(Vec::new()), map(vec![("profiles", Value::Nil)])] {
-            assert_eq!(
-                WorkOffer::from_value(&value),
-                Some(WorkOffer::default()),
-                "{value}"
-            );
-        }
+        assert_eq!(
+            WorkOffer::from_value(&map(Vec::new())),
+            Some(WorkOffer::default())
+        );
+    }
+
+    #[test]
+    fn nil_profiles_offer_none() {
+        assert_eq!(
+            WorkOffer::from_value(&map(vec![("profiles", Value::Nil)])),
+            Some(WorkOffer::default())
+        );
     }
 
     #[test]
@@ -603,10 +612,17 @@ mod tests {
             profiles_of(vec![
                 Value::from("x"),
                 named("a"),
-                Value::Nil,
                 Value::Array(vec![named("b")]),
                 named("c"),
             ]),
+            [profile("a", None), profile("c", None)]
+        );
+    }
+
+    #[test]
+    fn a_nil_profile_entry_is_skipped_and_the_others_kept() {
+        assert_eq!(
+            profiles_of(vec![named("a"), Value::Nil, named("c")]),
             [profile("a", None), profile("c", None)]
         );
     }
@@ -690,13 +706,19 @@ mod tests {
 
     #[test]
     fn a_default_that_is_not_a_bool_reads_as_absent() {
-        for default in [Value::from("true"), Value::from(1u64), Value::Nil] {
+        for default in [Value::from("true"), Value::from(1u64)] {
             let entry = map(vec![
                 ("name", Value::from("a")),
                 ("default", default.clone()),
             ]);
             assert_eq!(profiles_of(vec![entry]), [profile("a", None)], "{default}");
         }
+    }
+
+    #[test]
+    fn a_nil_default_reads_as_absent() {
+        let entry = map(vec![("name", Value::from("a")), ("default", Value::Nil)]);
+        assert_eq!(profiles_of(vec![entry]), [profile("a", None)]);
     }
 
     #[test]
@@ -716,8 +738,12 @@ mod tests {
     }
 
     #[test]
-    fn absent_params_are_undescribed_and_an_empty_list_declares_none() {
+    fn absent_params_are_undescribed() {
         assert_eq!(profiles_of(vec![named("a")])[0].params, None);
+    }
+
+    #[test]
+    fn an_empty_params_list_declares_none() {
         assert_eq!(params_of(Value::Array(Vec::new())), Some(Vec::new()));
     }
 
@@ -749,23 +775,33 @@ mod tests {
         assert_eq!(params_of(entries(WORK_PARAMS_MAX + 1)), None);
     }
 
-    #[test]
-    fn one_invalid_param_entry_leaves_every_param_undescribed() {
+    /// A profile whose params list a valid `uint` descriptor followed by `bad` keeps
+    /// its name and has its params undescribed.
+    fn assert_params_undescribed_by(bad: Value) {
         let good = map(vec![
             ("name", Value::from("a")),
             ("type", Value::from("uint")),
         ]);
-        for bad in [
-            Value::from("b"),
-            Value::Nil,
-            map(vec![("name", Value::from("b"))]),
-        ] {
-            assert_eq!(
-                params_of(Value::Array(vec![good.clone(), bad.clone()])),
-                None,
-                "{bad}"
-            );
-        }
+        let entry = map(vec![
+            ("name", Value::from("p")),
+            ("params", Value::Array(vec![good, bad.clone()])),
+        ]);
+        assert_eq!(profiles_of(vec![entry]), [profile("p", None)], "{bad}");
+    }
+
+    #[test]
+    fn a_param_entry_that_is_not_a_map_leaves_every_param_undescribed() {
+        assert_params_undescribed_by(Value::from("b"));
+    }
+
+    #[test]
+    fn a_nil_param_entry_leaves_every_param_undescribed() {
+        assert_params_undescribed_by(Value::Nil);
+    }
+
+    #[test]
+    fn a_param_entry_that_is_not_a_valid_descriptor_leaves_every_param_undescribed() {
+        assert_params_undescribed_by(map(vec![("name", Value::from("b"))]));
     }
 
     /// A `bool` param descriptor with `name` (or none) is not a valid descriptor.
@@ -953,12 +989,12 @@ mod tests {
 
     #[test]
     fn a_values_entry_cleaning_would_change_is_invalid() {
-        for values in [
-            strs(vec!["main".to_string(), " dev".to_string()]),
-            strs(vec![String::new()]),
-        ] {
-            assert_str_values_invalid(values);
-        }
+        assert_str_values_invalid(strs(vec!["main".to_string(), " dev".to_string()]));
+    }
+
+    #[test]
+    fn a_blank_values_entry_is_invalid() {
+        assert_str_values_invalid(strs(vec![String::new()]));
     }
 
     #[test]
@@ -1017,38 +1053,63 @@ mod tests {
     }
 
     #[test]
-    fn unknown_keys_are_ignored_and_the_first_of_a_repeated_key_wins() {
+    fn unknown_work_keys_are_ignored() {
+        let value = Value::Map(vec![
+            (Value::from(1u64), Value::from("x")),
+            (Value::from("colour"), Value::from("red")),
+            (Value::from("profiles"), Value::Array(vec![named("a")])),
+        ]);
+        assert_eq!(
+            WorkOffer::from_value(&value).unwrap().profiles,
+            [profile("a", None)]
+        );
+    }
+
+    #[test]
+    fn unknown_profile_keys_are_ignored() {
+        let entry = map(vec![
+            ("name", Value::from("a")),
+            ("extra", Value::from(1u64)),
+        ]);
+        assert_eq!(profiles_of(vec![entry]), [profile("a", None)]);
+    }
+
+    #[test]
+    fn unknown_param_keys_are_ignored() {
+        assert_eq!(
+            param_of(vec![
+                ("name", Value::from("q")),
+                ("type", Value::from("uint")),
+                ("hint", Value::from("x")),
+            ]),
+            Some(vec![param("q", ParamType::Uint)])
+        );
+    }
+
+    #[test]
+    fn the_first_of_a_repeated_key_wins() {
         let value = map(vec![
-            ("colour", Value::from("red")),
             (
                 "profiles",
                 Value::Array(vec![map(vec![
                     ("name", Value::from("a")),
                     ("name", Value::from("b")),
-                    ("extra", Value::from(1u64)),
                     (
                         "params",
                         Value::Array(vec![map(vec![
                             ("name", Value::from("q")),
                             ("type", Value::from("uint")),
                             ("type", Value::from("str")),
-                            ("hint", Value::from("x")),
                         ])]),
                     ),
                 ])]),
             ),
             ("profiles", Value::Nil),
         ]);
-        let mut extra_key = Value::Map(vec![(Value::from(1u64), Value::from("x"))]);
-        if let Value::Map(entries) = &mut extra_key {
-            entries.extend(value.as_map().unwrap().iter().cloned());
-        }
-        for value in [value, extra_key] {
-            assert_eq!(
-                WorkOffer::from_value(&value).unwrap().profiles,
-                [profile("a", Some(vec![param("q", ParamType::Uint)]))]
-            );
-        }
+        assert_eq!(
+            WorkOffer::from_value(&value).unwrap().profiles,
+            [profile("a", Some(vec![param("q", ParamType::Uint)]))]
+        );
     }
 
     struct Rng(u64);

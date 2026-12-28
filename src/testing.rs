@@ -29,6 +29,7 @@ static INFO_MESSAGES: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
 /// Debug and info capture are restricted to the modules whose tests assert
 /// on that output so the buffers are not flooded by the rest of the crate.
 /// `repl::mesh::completion` is in for the completer's knock-cache read pin.
+/// `worker` is in for the pin that no task text or params reach a log line.
 /// Matching is module-boundary-aware: only these exact modules or their `::`
 /// submodules qualify, so a sibling like `hooks_registry` would not.
 const DEBUG_TARGET_PREFIXES: [&str; 7] = [

@@ -5736,10 +5736,10 @@ fn lxmf_data(kind: PeerKind, edit: impl FnOnce(&mut Vec<(Value, Value)>)) -> Inb
 /// sent and still awaits, is left on the node. A reply finds its owner through the thread
 /// as well; a message never does. Every other body is taken: a message (an interim note
 /// naming the question, one in a task's thread naming nothing and one naming no task in a
-/// thread the other session holds included),
-/// a bulletin, an ask, a knock, an access request, a body that is not laid out as a peer
-/// message, a reply or task notice this session owns, one from an identity the question
-/// or task was not sent to and one nobody owns.
+/// thread the other session holds included), a bulletin, an ask, a knock, an access
+/// request, a body that is not laid out as a peer message, a reply or task notice this
+/// session owns, one from an identity the question or task was not sent to and one nobody
+/// owns.
 #[test]
 fn only_a_reply_or_task_notice_another_session_owns_is_left_on_the_node() {
     use crate::mesh::Rfc3339;
