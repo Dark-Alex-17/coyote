@@ -228,9 +228,7 @@ fn mark_of(line: &str) -> Option<&'static str> {
 fn layout_failures(printed: &Printed) -> Vec<String> {
     let mut failures = Vec::new();
     let Some(lines) = report_lines(&printed.text) else {
-        return vec![format!(
-            "no report: no marked check followed by a `Summary:` line"
-        )];
+        return vec!["no report: no marked check followed by a `Summary:` line".to_string()];
     };
     let header = lines[0];
     if mark_of(header).is_some() || header.trim().is_empty() || header.starts_with(' ') {
