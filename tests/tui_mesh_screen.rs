@@ -311,3 +311,166 @@ fn during_a_turn_mesh_invite_list_runs_at_once() {
     quit(pty);
     assert_eq!(fake.served(), 1);
 }
+
+/// TUI.md, During a turn: `.mesh network` is "At once", while `.mesh setup`
+/// is "Queued" because it "asks questions while it runs"; `Ctrl+C`
+/// "interrupts the turn and drops every held line, with `Dropped <n> queued
+/// line(s)`". Both verbs come from the mesh-ux side of the merge, so this
+/// pins the TUI's turn classes for them.
+#[test]
+fn during_a_turn_mesh_network_runs_at_once_and_mesh_setup_is_held() {
+    let port = silent_relay();
+    let dir = fresh_config_dir("mesh-screen-network-setup-mid-turn");
+    let _guard = TempDirGuard(dir.clone());
+    let release = dir.join("release");
+    let fake = FakeLlm::start(vec![Reply::Streamed(vec![
+        Chunk::Text("part one net8 ".to_string()),
+        Chunk::WaitFor(release.clone()),
+        Chunk::Text("reply one net8".to_string()),
+    ])]);
+    let mesh = mesh_config(port).replacen("save_session: false\n", "", 1);
+    write_fake_llm_config_with(&dir, &fake, &mesh);
+    let mut pty = spawn_mesh_tui(&dir);
+    wait_for_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+    // `.mesh network list` reads the mesh service config (Mesh-Commands.md);
+    // one Coyote added no entry to gives the empty-state line.
+    fs::create_dir_all(dir.join("rnsd-config")).unwrap();
+    fs::write(
+        dir.join("rnsd-config").join("config"),
+        format!(
+            "[reticulum]\n  share_instance = Yes\n  shared_instance_type = tcp\n  \
+             shared_instance_port = {port}\n\n[interfaces]\n"
+        ),
+    )
+    .unwrap();
+
+    let turn_at = pty.raw().len();
+    pty.send(b"first prompt net8\r").unwrap();
+    wait_for_squeezed_after(&mut pty, "part one net8", turn_at, "the held stream");
+    pty.read_for(Duration::from_millis(300));
+
+    let list_at = pty.raw().len();
+    pty.send(b".mesh network list\r").unwrap();
+    let tip = squeezed(MESH_TIP);
+    let tipped = pty.read_until(list_at, MESH_DEADLINE, |raw| {
+        squeezed(&strip_ansi(&String::from_utf8_lossy(raw))).contains(&tip)
+    });
+    assert!(
+        tipped,
+        "the tip after `.mesh network list` mid-turn never appeared; drawn since:\n{}",
+        squeezed(&since(&pty, list_at))
+    );
+    let shown = squeezed(&since(&pty, list_at));
+    assert!(
+        // The line names a long temp path, so only its opening is matched.
+        shown.contains(&squeezed("Coyote has not added a public entry")),
+        "`.mesh network list` did not print its empty-state line:\n{shown}"
+    );
+    assert!(
+        !shown.contains("replyonenet8") && !shown.contains("pending:"),
+        "`.mesh network list` waited for the turn instead of running at once:\n{shown}"
+    );
+    for refusal in ["Unknown", "unknown", "Usage:"] {
+        assert!(
+            !shown.contains(refusal),
+            "`.mesh network list` was refused in the TUI ({refusal}):\n{shown}"
+        );
+    }
+
+    let setup_at = pty.raw().len();
+    pty.send(b".mesh setup\r").unwrap();
+    wait_for_squeezed_after(&mut pty, "pending:", setup_at, "the held `.mesh setup`");
+
+    let cancel_at = pty.raw().len();
+    pty.send(b"\x03").unwrap();
+    wait_for_text(
+        &mut pty,
+        "Dropped 1 queued line",
+        cancel_at,
+        "the dropped `.mesh setup`",
+    );
+    fs::write(&release, b"").unwrap();
+    quit(pty);
+    assert_eq!(fake.served(), 1);
+}
+
+/// The application name hash every coyote session address is derived from.
+const NAME_HASH: &str = "ea4f596696414cef9e38";
+
+/// A peer seen a minute ago, planted in the cache's table of seen sessions
+/// before the TUI starts; returns its (user ID, session address).
+fn plant_a_peer(dir: &Path) -> (String, String) {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::PermissionsExt;
+    let user = uuid::Uuid::new_v4().simple().to_string();
+    let bytes = |text: &str| -> Vec<u8> {
+        (0..text.len())
+            .step_by(2)
+            .map(|i| u8::from_str_radix(&text[i..i + 2], 16).unwrap())
+            .collect()
+    };
+    let mut hasher = Sha256::new();
+    hasher.update(bytes(NAME_HASH));
+    hasher.update(bytes(&user));
+    let session: String = hasher.finalize()[..16]
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    let at = chrono::Utc::now().timestamp() - 60;
+    let row = format!(
+        r#"{{"destination_hash":"{session}","identity_hash":"{user}","name_hash":"{NAME_HASH}","public_key":null,"display_name":null,"protocol_version":1,"compatibility":"compatible","first_seen":{{"secs_since_epoch":{at},"nanos_since_epoch":0}},"last_seen":{{"secs_since_epoch":{at},"nanos_since_epoch":0}}}}"#
+    );
+    let cache = dir.join("cache");
+    let mesh = cache.join("mesh");
+    fs::create_dir_all(&mesh).unwrap();
+    for d in [&cache, &mesh] {
+        fs::set_permissions(d, fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    let path = mesh.join("peers.json");
+    fs::write(&path, format!(r#"{{"version":2,"peers":[{row}]}}"#)).unwrap();
+    fs::set_permissions(&path, fs::Permissions::from_mode(0o600)).unwrap();
+    (user, session)
+}
+
+/// Mesh-Commands.md, Picking from a list: "`.mesh people info` ... offer[s]
+/// the ones [it] name[s]" when typed without whom, "when there is a terminal to
+/// answer it and this session is on the mesh"; the commands "work in the TUI
+/// and the REPL alike" (Mesh.md). In the TUI the pick is a Select in the
+/// prompt modal (TUI.md, Prompt modal); picking runs the verb as if typed, so
+/// the full user ID and address are shown and the run ends with the mesh tip.
+#[test]
+fn a_bare_mesh_people_info_picks_a_session_in_the_prompt_modal() {
+    let port = silent_relay();
+    let dir = fresh_config_dir("mesh-screen-who-picker");
+    let _guard = TempDirGuard(dir.clone());
+    write_config(&dir, &mesh_config(port));
+    let (user, session) = plant_a_peer(&dir);
+    let mut pty = spawn_mesh_tui(&dir);
+    wait_for_text(&mut pty, MESH_ON_SUMMARY, 0, "the joined line");
+
+    let at = pty.raw().len();
+    pty.send(b".mesh people info\r").unwrap();
+    wait_for_text(
+        &mut pty,
+        &session[..8],
+        at,
+        "the planted session in the picker",
+    );
+    let picker = squeezed(&since(&pty, at));
+    assert!(
+        !picker.contains("Usage:"),
+        "a bare `.mesh people info` printed its usage instead of picking:\n{picker}"
+    );
+    // TUI.md, Prompt modal: Enter only works after a second without a key.
+    pty.read_for(Duration::from_millis(1500));
+    let picked = pty.raw().len();
+    pty.send(b"\r").unwrap();
+    wait_for_text(&mut pty, &user, picked, "the picked user's full ID");
+    wait_for_text(&mut pty, MESH_TIP, picked, "the tip after the picked info");
+    let shown = squeezed(&since(&pty, picked));
+    assert!(
+        shown.contains(&session),
+        "info on the pick does not name the full session address:\n{shown}"
+    );
+    quit(pty);
+}
